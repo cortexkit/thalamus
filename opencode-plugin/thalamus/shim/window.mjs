@@ -11,6 +11,8 @@ const midOf = (message) => message?.info?.id;
 const lastPart = (message) => message?.parts?.at(-1)?.id ?? null;
 const invalid = () => Object.assign(new Error("invalid_window"), { code: "invalid_window" });
 const bytes = (text) => Buffer.byteLength(text ?? "");
+const landingEdit = (edit) => (edit.op === "append" && edit.field === "output") ||
+  (edit.op === "insert" && edit.messages?.some((message) => midOf(message)?.startsWith("thalamus-send-")));
 const messageChars = (message) => message.parts.reduce((sum, part) => sum + (part.type === "text" || part.type === "reasoning" ? bytes(part.text) : part.type === "tool" ? bytes(JSON.stringify(part.state?.input ?? null)) + bytes(part.state?.output) : part.type === "file" ? bytes(part.url) : 0), 0);
 
 // Counter storage is deliberately injected: the host can collect just the hook's
@@ -66,7 +68,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       next.compiled = previous.compiled;
       next.landed = previous.landed;
     } else {
-      const landed = (edit) => edit.op === "append" && edit.field === "output";
+      const landed = landingEdit;
       next.compiled = compile(next.view.view_version, next.view.edits.filter((edit) => !landed(edit)));
       next.landed = compile(next.view.view_version, next.view.edits.filter(landed));
     }
@@ -302,6 +304,8 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       const edits = [...change.view.edits];
       for (const receipt of receipts) {
         if (!edits.some((edit) => edit.op === "append" && edit.mid === receipt.mid && edit.part === receipt.part && edit.text === receipt.rendered)) edits.push({ op: "append", mid: receipt.mid, part: receipt.part, field: "output", text: receipt.rendered });
+        const file = current.view.edits.find((edit) => edit.op === "insert" && edit.anchor_mid === receipt.mid && edit.messages?.some((message) => message.info?.id === templates.get(receipt.id)?.file_message?.info?.id));
+        if (file && !edits.some((edit) => edit.op === "insert" && edit.messages?.some((message) => message.info?.id === file.messages[0].info.id))) edits.push(file);
       }
       const version = JSON.stringify(edits) === JSON.stringify(prior.view.edits) ? prior.view.view_version : Math.max(2 ** 52, prior.view.view_version + 1);
       change = { ...change, view: { view_version: version, edits } };
@@ -431,7 +435,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     get controlVersion() { return (pending ?? current).view.view_version; },
     get receipts() { return receipts; },
     get landingState() { return { lineage: current.lineage, seq: current.seq ?? 0, landing_receipts: receipts, steer_receipts: steerReceipts,
-      landing_edits: (pending ?? current).view.edits.filter((edit) => edit.op === "append" && edit.field === "output"),
+      landing_edits: (pending ?? current).view.edits.filter(landingEdit),
       landing_templates: [...templates.values()], staged_landings: desired.map((landing) => landing.id), staged_steers: stagedSteers }; },
     get withdrawn() { return withdrawn; },
     get passed() { return [...passed]; },
@@ -501,6 +505,11 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
           receipt.rendered_sha256 = createHash("sha256").update(receipt.rendered).digest("hex");
           carrier.parts[part] = { ...carrier.parts[part], state: { ...carrier.parts[part].state, output: carrier.parts[part].state.output + receipt.rendered } };
           edits.push({ op: "append", mid: receipt.mid, part, field: "output", text: receipt.rendered });
+          if (landing.file_message) {
+            const message = landing.file_message;
+            tagged.output.splice(tagged.output.indexOf(carrier) + 1 + applied.filter((item) => templates.get(item.id)?.file_message).length, 0, message);
+            edits.push({ op: "insert", anchor_mid: receipt.mid, position: "after", messages: [message] });
+          }
           applied.push(receipt);
           receipts.push(receipt);
         }

@@ -160,6 +160,21 @@ async fn run_whose_last_message_arrives_by_event_completes() {
 async fn tool_result_landing_confirmed_by_next_batch() {
     let f = fixture();
     let (_, parent) = active(&f).await;
+    let digest = format!("{:x}", sha2::Sha256::digest(b"image"));
+    let upload = call(
+        &f,
+        "session.upload_begin",
+        json!({"mime":"image/png","bytes":5,"sha256":digest}),
+    )
+    .await;
+    let upload_id = upload["upload_id"].as_str().unwrap();
+    call(
+        &f,
+        "session.upload_append",
+        json!({"upload_id":upload_id,"offset":0,"data":"aW1hZ2U="}),
+    )
+    .await;
+    call(&f, "session.upload_commit", json!({"upload_id":upload_id})).await;
     batch(
         &f,
         vec![],
@@ -172,7 +187,7 @@ async fn tool_result_landing_confirmed_by_next_batch() {
     let pending = call(
         &f,
         "session.send",
-        json!({"send_id":"reminder","prompt":"keep §77§ exactly\n\n🦀","delivery":["tool_result"]}),
+        json!({"send_id":"reminder","prompt":"keep §77§ exactly\n\n🦀","delivery":["tool_result"],"content":[{"type":"upload","upload_id":upload_id}]}),
     )
     .await;
     let submission = pending["submission_id"].as_str().unwrap().to_owned();
@@ -180,6 +195,10 @@ async fn tool_result_landing_confirmed_by_next_batch() {
     let state = f.runner.open(&key()).await.unwrap();
     let landing = &state.fields["pending_landings"][0];
     assert_eq!(landing["id"], id);
+    assert_eq!(
+        landing["file_message"]["parts"][0]["url"],
+        "data:image/png;base64,aW1hZ2U="
+    );
     batch(
         &f,
         vec![],
@@ -228,6 +247,16 @@ async fn tool_result_landing_confirmed_by_next_batch() {
         .snapshot(&key(), |tx| tx.entry_catalog(&lineage))
         .unwrap();
     assert_eq!(entries.entry_count, 3, "a replay appended another reminder");
+    let media = call(
+        &f,
+        "session.media_read",
+        json!({"sha256":digest,"offset":0,"length":5}),
+    )
+    .await;
+    assert_eq!(
+        media,
+        json!({"size":5,"mime":"image/png","data":"aW1hZ2U="})
+    );
 }
 
 #[tokio::test]

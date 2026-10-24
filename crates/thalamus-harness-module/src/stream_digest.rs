@@ -47,6 +47,55 @@ impl State {
         Ok(state)
     }
 
+    /// Rebuild the hash state of a stream prefix [0, floor) from Engram's
+    /// `midstate` on a cut-bound `session.read`: `chaining` is SHA-256's eight
+    /// state words (hex, big-endian) after every complete 64-byte block of the
+    /// prefix, and `tail` (hex) is the `floor mod 64` bytes after them. Feeding
+    /// the bytes from `floor` onward then finishes the whole-stream digest, so a
+    /// reader holding only the bytes above a trimmed floor can still check it.
+    pub(crate) fn from_midstate(
+        chaining: &str,
+        tail: &str,
+        floor: u64,
+    ) -> Result<Self, crate::Error> {
+        let hex = |text: &str| -> Result<Vec<u8>, crate::Error> {
+            if !text.len().is_multiple_of(2) {
+                return Err("stream_digest_midstate_invalid".into());
+            }
+            (0..text.len())
+                .step_by(2)
+                .map(|i| {
+                    u8::from_str_radix(&text[i..i + 2], 16)
+                        .map_err(|_| "stream_digest_midstate_invalid".into())
+                })
+                .collect()
+        };
+        let words = hex(chaining)?;
+        let tail = hex(tail)?;
+        if words.len() != 32 || tail.len() >= 64 || tail.len() as u64 != floor % 64 {
+            return Err("stream_digest_midstate_invalid".into());
+        }
+        let mut h = [0u32; 8];
+        for (word, bytes) in h.iter_mut().zip(words.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        Ok(Self {
+            version: 1,
+            h,
+            hashed_len: floor - tail.len() as u64,
+            tail,
+        })
+    }
+
+    /// The `midstate` encoding of this state, as Engram sends it: the chaining
+    /// words and the incomplete tail, both hex. Tests use it to play Engram.
+    #[cfg(test)]
+    pub(crate) fn midstate(&self) -> (String, String) {
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let words: Vec<u8> = self.h.iter().flat_map(|w| w.to_be_bytes()).collect();
+        (hex(&words), hex(&self.tail))
+    }
+
     pub(crate) fn save(&self) -> Result<String, crate::Error> {
         Ok(serde_json::to_string(self)?)
     }
@@ -185,6 +234,28 @@ mod tests {
                 assert_eq!(state.finalize(), expected, "length={length}, split={split}");
             }
         }
+    }
+
+    #[test]
+    fn midstate_from_any_floor_finishes_the_whole_stream_digest() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x6d696473);
+        let mut input = vec![0; 5 * 64 + 17];
+        rng.fill_bytes(&mut input);
+        let expected: [u8; 32] = Sha256::digest(&input).into();
+        // Floors on and off a 64-byte block boundary, including zero, where
+        // Engram sends the fresh state.
+        for floor in [0, 1, 63, 64, 65, 128, 200, 320, input.len()] {
+            let mut prefix = State::default();
+            prefix.update(&input[..floor]);
+            let (chaining, tail) = prefix.midstate();
+            let mut state = State::from_midstate(&chaining, &tail, floor as u64).unwrap();
+            assert_eq!(state.len(), floor as u64);
+            state.update(&input[floor..]);
+            assert_eq!(state.finalize(), expected, "floor={floor}");
+        }
+        let (chaining, tail) = State::default().midstate();
+        assert!(State::from_midstate(&chaining, &tail, 1).is_err());
+        assert!(State::from_midstate(&chaining[2..], &tail, 0).is_err());
     }
 
     #[test]

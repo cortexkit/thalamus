@@ -83,16 +83,33 @@ pub(crate) fn append_spooled_bounded(
     writer.finish()
 }
 
+/// Fold a stream read from byte zero.
+#[cfg(test)]
 pub(crate) fn fold(
     engine: &Engine,
     stream: &Segment,
     reference: &str,
 ) -> Result<(Staged, Vec<u8>)> {
+    fold_from(engine, stream, 0, reference)
+}
+
+/// Fold a stream whose file holds the bytes from `floor` onward. A stream read
+/// from byte zero starts with the magic; one read from a trimmed floor starts
+/// at a checkpoint's first frame, whose cut has no base, so the final cut's
+/// ancestry ends inside the bytes held and folds to the same session.
+pub(crate) fn fold_from(
+    engine: &Engine,
+    stream: &Segment,
+    floor: u64,
+    reference: &str,
+) -> Result<(Staged, Vec<u8>)> {
     let mut file = stream.reader()?;
-    let mut magic = [0; 8];
-    file.read_exact(&mut magic)?;
-    if &magic != MAGIC {
-        return Err("unsupported agent-data stream format".into());
+    if floor == 0 {
+        let mut magic = [0; 8];
+        file.read_exact(&mut magic)?;
+        if &magic != MAGIC {
+            return Err("unsupported agent-data stream format".into());
+        }
     }
     let mut frames = Vec::new();
     while file.stream_position()? < stream.length {

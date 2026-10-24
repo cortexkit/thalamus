@@ -36,6 +36,10 @@ import sys
 import time
 
 LEDGER = "/state/data/cortexkit/magic-context/store.db"
+# How the module appears in the daemon's own list and on its command line.
+CONSUMER_NAME = "ck-mc --subc"
+# The daemon names this module and stops or starts it; nothing here signals a pid.
+SUPERVISOR = "ck-mc"
 
 
 def ledger_command_ids():
@@ -89,49 +93,79 @@ def intercepted_since(baseline):
     return interception_count() > baseline
 
 
-def consumer_pid():
-    """The live consumer process, confirmed to exist at the moment it is returned.
+def observed_consumer_pid():
+    """A pid found by name, kept for the report only.
 
-    A process name lookup can return a pid that has since exited: modules are restarted
-    by their supervisor, and a stale pid signals nothing while every later step behaves
-    as though the outage began.
+    This search proves nothing: any process whose command line contains the name matches,
+    and a number can be recycled before anyone uses it. It is therefore never authority for
+    a signal. The consumer is stopped and resumed through the daemon that supervises it
+    (see `suspend_consumer`), which addresses the module it started rather than a number
+    guessed from the process table.
     """
     out = subprocess.run(
-        ["pgrep", "-f", "ck-mc --subc"], capture_output=True, text=True
+        ["pgrep", "-f", CONSUMER_NAME], capture_output=True, text=True
     ).stdout.split()
     for candidate in out:
-        if os.path.exists(f"/proc/{candidate}"):
-            return int(candidate)
+        if not candidate.isdigit():
+            continue
+        pid = int(candidate)
+        if pid <= 1:
+            continue
+        try:
+            argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        # The module runs a `ck-mc` program; a shell whose command line merely mentions the
+        # name is not the consumer and must never be suspended.
+        if argv and Path(os.fsdecode(argv[0])).name == "ck-mc":
+            return pid
     return None
 
 
-def process_state(pid):
-    """The kernel's single-letter run state for `pid`, or None if it is gone."""
-    try:
-        with open(f"/proc/{pid}/stat") as handle:
-            return handle.read().rsplit(")", 1)[1].split()[0]
-    except (OSError, IndexError):
-        return None
+def run_subc_query(supervisor, *arguments):
+    """Ask the daemon's own control socket, which is the only thing that names its modules."""
+    return subprocess.run(
+        ["subc-query", "/run/ck/subc-connection.json", "management", supervisor, *arguments],
+        capture_output=True, text=True,
+    )
 
 
-def signal_consumer(pid, sig):
-    subprocess.run(["kill", sig, str(pid)], check=False)
+def suspend_consumer(supervisor, name):
+    """Suspend the consumer through the daemon that started it, and confirm by its state.
 
-
-def suspend_and_confirm(pid):
-    """Suspend the consumer and confirm the kernel actually stopped it.
-
-    Sending the signal is not the same as the outage existing. If it fails, or the
-    process exits first, every later step still runs and the result reads as an outage
-    the delivery survived -- which is exactly the reading this script exists to produce,
-    arrived at without an outage.
+    Nothing here signals a pid found by name: the daemon stops the module it supervises,
+    and the confirmation reads the module's own reported state. Returns its state or None.
     """
-    signal_consumer(pid, "-STOP")
+    run_subc_query(supervisor, "stop", name)
     for _ in range(20):
-        if process_state(pid) == "T":
+        state = module_state(supervisor, name)
+        if state in ("stopped", "suspended"):
+            return state
+        time.sleep(0.05)
+    return module_state(supervisor, name)
+
+
+def resume_consumer(supervisor, name):
+    run_subc_query(supervisor, "start", name)
+    for _ in range(20):
+        if module_state(supervisor, name) == "running":
             return True
-        time.sleep(0.1)
-    return False
+        time.sleep(0.05)
+    return module_state(supervisor, name) == "running"
+
+
+def module_state(supervisor, name):
+    """The state the daemon reports for one module, or None when it cannot be read."""
+    out = run_subc_query(supervisor, "list").stdout
+    try:
+        rows = json.loads(out)
+    except ValueError:
+        return None
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and row.get("name") == name:
+            state = row.get("state")
+            return state.lower() if isinstance(state, str) else None
+    return None
 
 
 CONTROL = os.environ.get("FAKE_CONTROL", "/state/fake/control.json")
@@ -204,10 +238,11 @@ def main():
     )
     args = ap.parse_args()
 
-    pid = consumer_pid()
+    pid = observed_consumer_pid()
     if pid is None:
         print("REFUSED: the consumer is not running, so there is no outage to induce")
         return 2
+    print(f"  consumer pid observed by name: {pid} (report only; the daemon is what stops it)")
 
     before = ledger_command_ids()
     interceptions_before = interception_count()
@@ -254,10 +289,11 @@ def main():
         print("REFUSED: no reduction call on the wire, so there was nothing to lose")
         return 2
 
-    if not suspend_and_confirm(pid):
+    state = suspend_consumer(SUPERVISOR, CONSUMER_NAME)
+    if not state:
         print(
-            f"REFUSED: the consumer ({pid}) did not stop, so there was no outage; "
-            f"its state is {process_state(pid)!r}"
+            f"REFUSED: the consumer ({CONSUMER_NAME}) did not stop, so there was no outage; "
+            f"the daemon reports state {state!r}"
         )
         return 2
     began = time.time()
@@ -273,7 +309,7 @@ def main():
     # Refused rather than reported, because the two are indistinguishable afterwards: a
     # row that arrived early and a row that arrived late look identical in the ledger.
     if ledger_command_ids() - before:
-        signal_consumer(pid, "-CONT")
+        resume_consumer(SUPERVISOR, CONSUMER_NAME)
         print(
             "REFUSED: the delivery completed before the outage began, so nothing was "
             "interrupted; this run cannot say whether the budget covers an outage"
@@ -298,9 +334,8 @@ def main():
     if remaining > 0:
         time.sleep(remaining)
     held = time.time() - began
-    signal_consumer(pid, "-CONT")
-    if process_state(pid) == "T":
-        print(f"REFUSED: the consumer ({pid}) did not resume, so nothing could arrive")
+    if not resume_consumer(SUPERVISOR, CONSUMER_NAME):
+        print(f"REFUSED: the consumer ({CONSUMER_NAME}) did not resume, so nothing could arrive")
         return 2
     print(f"  consumer resumed after {held:.0f}s stopped")
 

@@ -11,9 +11,9 @@ const tools = [{ module_id: "aft", name: "bash", description: "Owner's exact bas
   required: ["filePath"], additionalProperties: false,
 } }];
 
-async function fixture(t, decide = () => ({}), catalogTools = tools) {
+async function fixture(t, decide = () => ({}), catalogTools = tools, heldCalls = false) {
   const module = await fakeModule(async (request, response, body) => {
-    if (request.url.endsWith("/catalog")) return { catalog: { tools: catalogTools, fallback_ms: 120_000, relay_margin_ms: 10 } };
+    if (request.url.endsWith("/catalog")) return { catalog: { tools: catalogTools, fallback_ms: 120_000, relay_margin_ms: 10, held_calls: heldCalls } };
     if (request.url.endsWith("/execute")) return decide(body);
     return {};
   });
@@ -59,6 +59,14 @@ test("native execution does not use the one-second gate budget", async (t) => {
     return { result: { outcome: "completed", result: "long-running-result" } };
   });
   assert.equal(await bridge.hooks.tool.bash.execute({ command: "wait" }, { sessionID: "ses_host", callID: "call_long" }), "long-running-result");
+});
+
+test("native held results outlive the first-reply deadline", async (t) => {
+  const { bridge } = await fixture(t, async () => {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    return { result: { outcome: "completed", result: "late answer" } };
+  }, [{ ...tools[0], reply: { max_ms: 5 } }], true);
+  assert.equal(await bridge.hooks.tool.bash.execute({ command: "held" }, { sessionID: "ses_host", callID: "held_call" }), "late answer");
 });
 
 test("native flag off does not discover tools or alter capabilities", async (t) => {
@@ -108,6 +116,17 @@ test("native first-party images and sidecars reach OpenCode result slots", async
     output: "image preview", attachments: [{ type: "file", mime: "image/png", url: "data:image/png;base64,aW1hZ2U=" }],
     metadata: { aft: { success: true, image: "fixture" } },
   });
+});
+
+test("interleaved native media preserves order without duplicating payload bytes", async (t) => {
+  const { bridge } = await fixture(t, () => ({ result: { outcome: "completed", result: {
+    content: [{ type: "text", text: "before" }, { type: "image", mimeType: "image/png", data: "YWJj" }, { type: "text", text: "after" }],
+  } } }));
+  const result = await bridge.hooks.tool.read.execute({}, { sessionID: "ses_host", callID: "call_order" });
+  assert.equal(result.output, "before\nafter");
+  assert.deepEqual(result.metadata.media_order, [{ text: "before" }, { attachment: 0 }, { text: "after" }]);
+  assert.equal(JSON.stringify(result.metadata).includes("YWJj"), false);
+  assert.equal(result.attachments[0].url, "data:image/png;base64,YWJj");
 });
 
 test("native calls carry arguments and results sized to a delivered frame, not the 1 MiB default", async (t) => {

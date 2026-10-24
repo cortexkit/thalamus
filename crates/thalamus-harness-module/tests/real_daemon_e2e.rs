@@ -24,13 +24,10 @@ use process::set_test_child_umask;
 
 struct Daemon {
     child: std::process::Child,
-    group: u32,
 }
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", "--", &format!("-{}", self.group)])
-            .status();
+        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
@@ -217,8 +214,7 @@ async fn real_daemon_handshake_role_describe_and_clean_eof() {
     // inherited umask must not make those paths group-writable on shared CI runners.
     set_test_child_umask(&mut command);
     let child = command.spawn().unwrap();
-    let group = child.id();
-    let mut daemon = Daemon { child, group };
+    let mut daemon = Daemon { child };
     let connection_file = runtime.join("subc-connection.json");
     wait_for_file(&connection_file).await;
     let connection = connection_file::read(&connection_file).unwrap();

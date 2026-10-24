@@ -127,6 +127,9 @@ pub(crate) fn retire_lifetime(
         tx.put_send(&send.send_id.clone(), send)?;
     }
     tx.erase_content()?;
+    if let Some(host) = &session.host {
+        tx.erase_held_inbox(&host.id.0)?;
+    }
     tx.start_cleanup(
         &session.lineage,
         session.host.as_ref().map(|host| host.native_id.0.as_str()),

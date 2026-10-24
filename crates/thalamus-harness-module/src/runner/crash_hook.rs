@@ -8,7 +8,7 @@
 //! `cortexkit_role_llm_runner::points`) to `arm` in the owner-only directory named by
 //! [`CRASH_DIR_ENV`]. When the runner reaches that point, immediately after the durable
 //! write that defines it, the process stops itself with SIGSTOP. Only then does a
-//! helper publish `reached`, holding exactly `{"point", "pid"}`. The rig answers by
+//! helper publish `reached`, holding the point, PID and kernel creation identity. The rig answers by
 //! killing the stopped process with SIGKILL, so nothing after the point can reach
 //! storage, and then restarts the runner on the same state root.
 
@@ -39,6 +39,9 @@ pub(crate) fn reached(point: &str) {
     // this point by accident.
     let _ = std::fs::remove_file(dir.join("arm"));
     let pid = std::process::id();
+    let Ok(Some(identity)) = thalamus_harness::process_identity::read_identity(pid) else {
+        return;
+    };
     let pending = dir.join("reached.pending");
     let written = std::fs::OpenOptions::new()
         .write(true)
@@ -48,7 +51,7 @@ pub(crate) fn reached(point: &str) {
         .open(&pending)
         .and_then(|mut file| {
             file.write_all(
-                serde_json::json!({"point": point, "pid": pid})
+                serde_json::json!({"point": point, "pid": pid, "identity": identity})
                     .to_string()
                     .as_bytes(),
             )?;

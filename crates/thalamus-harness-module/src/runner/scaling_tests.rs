@@ -39,6 +39,7 @@
 //! at nextest's limit never runs the module's shutdown and an OpenCode 1 server does not
 //! notice its owner's death by itself. The driver then checks that nothing from the run's
 //! private folder is still running (`drive.py` `survivors`).
+#![cfg(target_os = "linux")]
 use super::{tests::owner, *};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -84,50 +85,6 @@ struct Params {
     turn_timeout: Duration,
     /// The most the whole run may take, cleanup excluded.
     budget: Duration,
-}
-
-/// The step path as the module wires it (`wire::start_compaction`): a compaction service on
-/// the runner and the runner's own step hook on the bridge, so each model step runs the
-/// runner's real step (`Runner::compaction_step`). Sessions here name no compaction
-/// provider, so the service never calls one; its routes and bus are inert stand-ins.
-pub(super) fn production_steps(
-    runner: &Arc<Runner>,
-    store: &Arc<cortexkit_store::SqliteStore>,
-) -> Arc<dyn crate::bridge::shim::StepHook> {
-    use crate::compaction::client::{Client, Error as ClientError, Transport};
-    struct NoProvider;
-    #[async_trait::async_trait]
-    impl Transport for NoProvider {
-        async fn request(&self, _: Vec<u8>, _: Duration) -> Result<Vec<u8>, ClientError> {
-            Err(ClientError::Unavailable)
-        }
-    }
-    struct NoRoutes;
-    impl crate::compaction::service::Routes for NoRoutes {
-        fn client(&self, _: &str, _: &str) -> Client {
-            Client::new(Arc::new(NoProvider))
-        }
-    }
-    struct NoBus;
-    #[async_trait::async_trait]
-    impl crate::compaction::publisher::Bus for NoBus {
-        async fn publish_advance(
-            &self,
-            _: &crate::compaction::contract::notice::AdvanceNotice,
-        ) -> Result<(), &'static str> {
-            Ok(())
-        }
-    }
-    let compaction = crate::compaction::service::Compaction::open(
-        store.clone(),
-        crate::high_water::test_handle(store),
-        Arc::new(NoRoutes),
-        Arc::new(NoBus),
-        Arc::new(|| crate::now().0),
-    )
-    .expect("the compaction service opens on the test store");
-    runner.set_compaction(compaction);
-    Arc::new(crate::runner::compaction::Steps(Arc::downgrade(runner)))
 }
 
 /// One runner method call that gives up at `until`. A runner wedged on a lock or a host
@@ -352,11 +309,7 @@ impl Live {
         let stopped = tokio::time::timeout(Duration::from_secs(30), self.manager.shutdown()).await;
         if stopped.is_err() {
             if let Some(group) = self.host_group {
-                // `kill` with a negative id signals the whole process group: the private
-                // host and every tool process it started.
-                let _ = std::process::Command::new("kill")
-                    .args(["-s", "KILL", "--", &format!("-{group}")])
-                    .status();
+                eprintln!("host shutdown timed out; unproven saved group left running: {group}");
             }
         }
         drop(self.runner);
@@ -442,7 +395,7 @@ async fn start(repo: &Path, params: &Params, n: u64, root: PathBuf) -> Live {
         None,
     )
     .unwrap();
-    manager.set_step_hook(production_steps(&runner, &store));
+    manager.set_step_hook(super::test_steps::production_steps(&runner, &store));
     let _watcher = runner.spawn_watcher();
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();

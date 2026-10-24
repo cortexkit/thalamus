@@ -3,13 +3,13 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use thalamus_harness::process_identity::{self as identity, ProcessIdentity};
 
-// Keeping a supervisor alive after Bun exits preserves the kernel identity that grants
-// permission to kill the group. Otherwise successful EOF can orphan grandchildren before
-// signal_checked can authorize their cleanup. A descendant that detaches into a different
+// Keeping a supervisor alive after Bun exits keeps the group's leader running, so the stop can
+// still signal the group through the launch's authority. Otherwise successful EOF can orphan
+// grandchildren before the stop reaches them. A descendant that detaches into a different
 // group is outside this cleanup: real tools stay disabled until that case is tested (§4.3).
 // The supervisor ignores TERM rather than catching it, so TERM cannot interrupt its guard
 // read and release the group identity. The child restores TERM's default action before exec.
@@ -27,7 +27,7 @@ read -r release <&3
 "#;
 
 pub(crate) struct Group {
-    pub child: Child,
+    pub child: identity::OwnedChild,
     pub identity: ProcessIdentity,
     // The supervisor reads the other end after Bun exits. Keeping this writer open
     // prevents EOF from releasing the supervisor before the identity-checked group kill.
@@ -46,10 +46,7 @@ pub(crate) fn spawn(command: &mut Command, token: &[u8]) -> Result<Group> {
     if unsafe { libc::fcntl(status_read.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error().into());
     }
-    command
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
     // All original descriptors are >=10 and close-on-exec. Only the fork's copies
     // are installed on 3/4/5, so unrelated execs cannot inherit the token.
     unsafe {
@@ -63,32 +60,19 @@ pub(crate) fn spawn(command: &mut Command, token: &[u8]) -> Result<Group> {
             Ok(())
         });
     }
-    let mut child = command.spawn()?;
-    let found = identity::read_identity(child.id());
-    match found {
-        Ok(Some(record)) if record.pid == record.group => {
-            let mut group = Group {
-                child,
-                identity: record,
-                guard: File::from(guard_write),
-                status: status_read,
-            };
-            // Bun cannot start until its supervisor has a recorded group identity.
-            // An identity-read failure therefore leaves only a directly owned child.
-            group.guard.write_all(b"launch\n")?;
-            Ok(group)
-        }
-        other => {
-            // Without a live kernel identity for the group leader, group signalling is
-            // unsafe. Kill only the directly owned Child; no prompt has been sent yet.
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(match other {
-                Err(e) => Error::Identity(e),
-                _ => Error::Refused("missing private process group"),
-            })
-        }
-    }
+    // The launch reads the supervisor's identity as the leader of a new session and refuses
+    // one it cannot read, killing only that directly owned child; Bun has not started then.
+    let child = identity::OwnedChild::spawn(command).map_err(Error::Identity)?;
+    let record = child.group().identity().clone();
+    let mut group = Group {
+        child,
+        identity: record,
+        guard: File::from(guard_write),
+        status: status_read,
+    };
+    // Bun cannot start until its supervisor has a recorded group identity.
+    group.guard.write_all(b"launch\n")?;
+    Ok(group)
 }
 
 pub(crate) fn command() -> Command {
@@ -137,17 +121,27 @@ impl Group {
         count == 2 && bytes[..2] == *b"0\n"
     }
 
+    /// TERM and KILL to the group, then the reap once the supervisor has exited. A group
+    /// signal is only safe while the supervisor is unreaped, so nothing reaps it earlier.
     pub fn stop(&mut self) -> Result<()> {
-        if self.child.try_wait()?.is_some() {
+        let group = self.child.group();
+        if group.is_reaped() {
+            return Ok(());
+        }
+        if self.child.peek_exit()?.is_some() {
+            identity::signal_owned_group(&group, identity::KILL).map_err(Error::Identity)?;
+            self.child.wait()?;
             return Ok(());
         }
         self.child.stdin.take();
         stop_ladder(|signal| {
-            identity::signal_checked(&self.identity, signal).map_err(Error::Identity)
+            identity::signal_owned_group(&group, signal).map_err(Error::Identity)
         })?;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            if self.child.try_wait()?.is_some() {
+            if self.child.peek_exit()?.is_some() {
+                identity::signal_owned_group(&group, identity::KILL).map_err(Error::Identity)?;
+                self.child.wait()?;
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -180,6 +174,7 @@ fn stop_ladder(mut signal: impl FnMut(i32) -> Result<bool>) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn supervisor_keeps_identity_when_child_ignores_term() {
         use std::io::BufRead;
@@ -200,13 +195,26 @@ mod tests {
         let child_pid: u32 = line.trim().parse().unwrap();
         let child = identity::read_identity(child_pid).unwrap().unwrap();
         assert_eq!(child.group, group.identity.group);
-        assert!(identity::signal_checked(&group.identity, identity::TERM).unwrap());
+        assert!(identity::signal_process(&group.identity, identity::TERM).unwrap());
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(
             identity::read_identity(group.identity.pid).unwrap(),
             Some(group.identity.clone())
         );
+        let authority = group.child.group();
         group.stop().unwrap();
+        let journal = authority.journal();
+        assert_eq!(
+            journal.last(),
+            Some(&identity::GroupEvent::Reaped),
+            "the stop must end with the reap: {journal:?}"
+        );
+        assert!(
+            journal[..journal.len() - 1]
+                .iter()
+                .all(|event| matches!(event, identity::GroupEvent::Signalled(_))),
+            "every group signal must come before the reap: {journal:?}"
+        );
         assert!(identity::read_identity(child_pid).unwrap().is_none());
         assert!(identity::read_identity(group.identity.pid)
             .unwrap()

@@ -43,13 +43,19 @@ pub const FILE_NAME: &str = "engram-catalog.json";
 /// discards a copy that does not belong to the store beside it, so a restored one
 /// would only be thrown away, and an empty one takes its place. It sits directly in the data
 /// directory, outside `removals/`, the one directory captured as a file tree.
+///
+/// `upload-blobs/` holds the pieces of phone uploads that haven't finished yet. They
+/// are never backed up: an upload lives at most 24 hours, and after a restore the
+/// module reads a missing or short blob as the prefix it holds, so the phone sends
+/// the rest again. Finished uploads live in their projects, not here.
 pub const CATALOG_JSON: &str = concat!(
     r#"{"schema_version":1,"module_id":"thalamus-harness","entries":["#,
     r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"whole-db","#,
     r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
     r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"},"#,
     r#"{"entry_id":"thalamus-harness/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"},"#,
-    r#"{"entry_id":"thalamus-harness/scan-state","class":"excluded","path":"scan.db","reason":"rebuildable head-backup scan cache; re-verified against the stream after a restore"}]}"#
+    r#"{"entry_id":"thalamus-harness/scan-state","class":"excluded","path":"scan.db","reason":"rebuildable head-backup scan cache; re-verified against the stream after a restore"},"#,
+    r#"{"entry_id":"thalamus-harness/upload-blobs","class":"excluded","path":"upload-blobs","reason":"unfinished phone uploads; the phone sends any missing pieces again"}]}"#
 );
 
 /// What [`write`] did to the data directory.
@@ -167,13 +173,22 @@ mod tests {
                 r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
                 r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"},"#,
                 r#"{"entry_id":"thalamus-harness/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"},"#,
-                r#"{"entry_id":"thalamus-harness/scan-state","class":"excluded","path":"scan.db","reason":"rebuildable head-backup scan cache; re-verified against the stream after a restore"}]}"#
+                r#"{"entry_id":"thalamus-harness/scan-state","class":"excluded","path":"scan.db","reason":"rebuildable head-backup scan cache; re-verified against the stream after a restore"},"#,
+                r#"{"entry_id":"thalamus-harness/upload-blobs","class":"excluded","path":"upload-blobs","reason":"unfinished phone uploads; the phone sends any missing pieces again"}]}"#
             )
         );
         let parsed: serde_json::Value = serde_json::from_slice(&written).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["module_id"], "thalamus-harness");
-        assert_eq!(parsed["entries"].as_array().unwrap().len(), 4);
+        assert_eq!(parsed["entries"].as_array().unwrap().len(), 5);
+        // Unfinished upload blobs are excluded, by the folder name the uploads use,
+        // and sit outside every file tree captured whole.
+        assert_eq!(parsed["entries"][4]["class"], "excluded");
+        assert_eq!(
+            parsed["entries"][4]["path"],
+            crate::app_reader::uploads::BLOB_DIR
+        );
+        assert!(parsed["entries"][4].get("mechanism").is_none());
         // The scan cache is excluded with Engram's stated reason. It needs no
         // mechanism, and it must not sit inside the file tree captured whole,
         // or that capture would carry it anyway.
@@ -195,6 +210,10 @@ mod tests {
             assert!(
                 !std::path::Path::new("scan.db").starts_with(tree),
                 "scan.db sits inside the file tree {tree}"
+            );
+            assert!(
+                !std::path::Path::new(crate::app_reader::uploads::BLOB_DIR).starts_with(tree),
+                "upload blobs sit inside the file tree {tree}"
             );
         }
         // The removals journal is backed up as its own directory, copied after the
@@ -248,8 +267,16 @@ mod tests {
         let dir = scratch("idempotent");
         assert_eq!(write(&dir).unwrap(), WriteOutcome::Written);
         let path = dir.join(FILE_NAME);
+        // A known old timestamp makes even an in-place rewrite distinguishable,
+        // without depending on the filesystem clock's resolution.
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+            )
+            .unwrap();
         let first = std::fs::metadata(&path).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(write(&dir).unwrap(), WriteOutcome::Unchanged);
         let second = std::fs::metadata(&path).unwrap();
         use std::os::unix::fs::MetadataExt;

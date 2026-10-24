@@ -1226,16 +1226,26 @@ def write_discovered_bundle(describe_raw, output):
 
 
 def stop_private_processes(processes):
+    """Stop the processes this replay launched, each through its own child handle.
+
+    The handle reserves the pid until the child is reaped, so a signal through it can only
+    reach that child. Its process group is not signalled: other members were started by the
+    daemon, not by this replay, and none of them was recorded when it started.
+    """
     for child in processes:
+        if child.poll() is not None:
+            continue
         try:
-            os.killpg(child.pid, signal.SIGTERM)
+            child.terminate()
             child.wait(timeout=10)
         except (ProcessLookupError, subprocess.TimeoutExpired):
+            child.kill()
             try:
-                os.killpg(child.pid, signal.SIGKILL)
                 child.wait(timeout=5)
-            except ProcessLookupError:
-                pass
+            except subprocess.TimeoutExpired:
+                # Reporting is all that is left: the handle is still ours, so the pid is
+                # reserved, and no other process's number can stand in for this one.
+                print('replay child %s survived SIGKILL' % child.pid)
 
 
 def discover_bundle(args):

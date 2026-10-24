@@ -72,6 +72,16 @@ fn append(path: &Path) -> Result<std::fs::File, HarnessError> {
         .open(path)
         .map_err(error)
 }
+fn progress(event: &str, detail: &str) {
+    if std::env::var_os("THALAMUS_CONFORMANCE_PROGRESS").is_some() {
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        eprintln!("KIT_PROGRESS unix_seconds={seconds} {event} {detail}");
+    }
+}
+
 async fn wait_file(path: &Path) -> Result<(), HarnessError> {
     tokio::time::timeout(Duration::from_secs(60), async {
         while !path.exists() {
@@ -93,23 +103,19 @@ impl Drop for Instance {
         // Let the daemon stop its modules before killing anything: an ordinary
         // handle drop exercises planned shutdown, not crash recovery.
         if self.planned_stop {
-            unsafe {
-                libc::kill(daemon.id() as i32, libc::SIGTERM);
-            }
+            let _ = thalamus_harness_module::process_identity::signal_child(daemon, libc::SIGTERM);
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
             while matches!(daemon.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
         if matches!(daemon.try_wait(), Ok(None)) {
-            unsafe {
-                libc::kill(-(daemon.id() as i32), libc::SIGKILL);
-            }
+            let _ = daemon.kill();
         }
         let _ = daemon.wait();
         // OpenCode servers run in their own process groups and outlive a killed
-        // harness. Reap them with the harness's own inventory sweep, which only
-        // terminates identity-matching servers whose owning harness is gone.
+        // harness. The harness's own inventory sweep removes records of servers that
+        // are gone and reports live ones whose owning harness is gone; it signals none.
         let data = self.root.join("data");
         let _ = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -301,7 +307,14 @@ impl Subject {
         if !initialized.success() {
             return Err(error("could not isolate the scratch project repository"));
         }
-        let models: Map<String, Value> = (0..1024).map(|n| (format!("script-{n}"), json!({"name":format!("Script {n}"),"limit":{"context":1048576,"output":32768}}))).collect();
+        let models: Map<String, Value> = (0..1024).flat_map(|n| {
+            [None,Some(true),Some(false)].into_iter().map(move |media| {
+                let suffix = match media {None => "",Some(true) => "-media",Some(false) => "-text"};
+                let mut model = json!({"name":format!("Script {n}{suffix}"),"limit":{"context":1048576,"output":32768}});
+                if let Some(accepts) = media { model["attachment"] = json!(accepts); model["modalities"] = json!({"input":if accepts {vec!["text","image","pdf"]} else {vec!["text"]},"output":["text"]}); }
+                (format!("script-{n}{suffix}"), model)
+            })
+        }).collect();
         let harness_config = root.join("harness.json");
         json_file(
             &harness_config,
@@ -424,7 +437,13 @@ impl Harness for Subject {
         .collect()
     }
     async fn spawn(&self, root: &Path) -> Result<Instance, HarnessError> {
-        self.launch(root).await
+        progress("SPAWN_START", &root.display().to_string());
+        let result = self.launch(root).await;
+        progress(
+            "SPAWN_END",
+            &format!("{} ok={}", root.display(), result.is_ok()),
+        );
+        result
     }
     async fn route(
         &self,
@@ -434,6 +453,7 @@ impl Harness for Subject {
         self.bound(handle, "management", stamp).await
     }
     async fn restart(&self, root: &Path) -> Result<Instance, HarnessError> {
+        progress("RESTART", &root.display().to_string());
         for name in ["arm", "reached", "reached.pending"] {
             match std::fs::remove_file(root.join("crash").join(name)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(error(e)),
@@ -460,8 +480,12 @@ impl Harness for Subject {
             },
         };
         // Stop supervision first so it cannot race the test's same-root restart.
-        crash::signal(handle.daemon.lock().unwrap().id() as i32, libc::SIGSTOP)?;
-        crash::signal(pid, libc::SIGKILL)?;
+        thalamus_harness_module::process_identity::signal_child(
+            &mut handle.daemon.lock().unwrap(),
+            libc::SIGSTOP,
+        )
+        .map_err(error)?;
+        crash::signal(&pid, libc::SIGKILL)?;
         handle.planned_stop = false;
         drop(handle);
         Ok(KillReport {
@@ -541,6 +565,7 @@ impl LlmRunnerSubject for Subject {
         // The one fixture capability the rig implements: the provider holds a call
         // with `hold: true` until the case releases it.
         declared.insert(Capability::HoldToolCalls);
+        declared.insert(Capability::RenderedModelInput);
         // The run limits (step limit, output-token cap, no tools). The module declares
         // each one in `role.describe` only while it can enforce it, which needs its
         // compaction service's step hook; that service runs in this rig. Each case also
@@ -554,6 +579,93 @@ impl LlmRunnerSubject for Subject {
     }
     fn owner_stamp(&self) -> RouteStamp {
         stamp("conformance-owner")
+    }
+    async fn install_held_reply(
+        &self,
+        _session: &str,
+        arguments: &Value,
+        reason: &str,
+    ) -> Result<(), HarnessError> {
+        model::held::install(&self.model.shared, arguments, reason);
+        Ok(())
+    }
+    async fn await_held_reply(&self, arguments: &Value) -> Result<String, HarnessError> {
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                if let Some(key) = model::held::call_key(&self.model.shared, arguments) {
+                    return key;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| error("the provider never received the held call"))
+    }
+    async fn publish_late_entry(
+        &self,
+        arguments: &Value,
+        entry: cortexkit_role_llm_runner_conformance::ScriptedLateEntry,
+    ) -> Result<(), HarnessError> {
+        model::held::publish(&self.model.shared, arguments, entry).map_err(error)
+    }
+    fn attachment_model_fields(&self, session: &str, accepts: bool) -> Option<Map<String, Value>> {
+        let mut state = self.model.shared.0.lock().unwrap();
+        let old = model::model_id(&mut state, session);
+        let base = old.trim_end_matches("-media").trim_end_matches("-text");
+        let id = format!("{base}-{}", if accepts { "media" } else { "text" });
+        let script = state.scripts.get(&old)?.clone();
+        state.scripts.insert(id.clone(), script);
+        state.sessions.insert(session.into(), id.clone());
+        Some(
+            json!({"model":{"provider":"conformance","model":id}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+    }
+    fn attachment_tool_result(&self, png: &[u8]) -> Option<Value> {
+        let mut result = image_result(png);
+        let parts = result["conformance_mcp_result"]["content"].as_array_mut()?;
+        parts.insert(0, json!({"type":"text","text":"before-media"}));
+        parts.push(json!({"type":"text","text":"after-media"}));
+        Some(result)
+    }
+    async fn restart_attachments(
+        &self,
+        handle: &Instance,
+        session: &str,
+    ) -> Result<route::Route, HarnessError> {
+        // The daemon is our own unreaped child, so signal it through its child handle.
+        thalamus_harness_module::process_identity::signal_child(
+            &mut handle.daemon.lock().unwrap(),
+            libc::SIGTERM,
+        )
+        .map_err(error)?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if handle
+                    .daemon
+                    .lock()
+                    .unwrap()
+                    .try_wait()
+                    .map_err(error)?
+                    .is_some()
+                {
+                    return Ok::<_, HarnessError>(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| error("the daemon did not stop for attachment restart"))??;
+        let mut replacement = self.launch(&handle.root).await?;
+        std::mem::swap(
+            &mut *handle.daemon.lock().unwrap(),
+            &mut *replacement.daemon.lock().unwrap(),
+        );
+        replacement.planned_stop = false;
+        drop(replacement);
+        self.bound(handle, session, &self.owner_stamp()).await
     }
     fn stranger_stamp(&self) -> RouteStamp {
         stamp("conformance-stranger")
@@ -573,6 +685,13 @@ impl LlmRunnerSubject for Subject {
         members: &Map<String, Value>,
     ) -> Option<Map<String, Value>> {
         let mut fields = self.send_fields(session, true);
+        // The kit builds an attachment case's plan session, such as one whose plan names a
+        // sender that uploads, with this hook rather than attachment_model_fields. Run it
+        // on the media-capable model the other attachment cases use; the default model
+        // takes text only, so the runner would rightly refuse the case's image.
+        if attachment_case(session) {
+            fields.extend(self.attachment_model_fields(session, true)?);
+        }
         let plan = fields.get_mut("plan")?.as_object_mut()?;
         for (name, value) in members {
             plan.insert(name.clone(), value.clone());
@@ -705,6 +824,7 @@ impl LlmRunnerSubject for Subject {
             .collect()
     }
     async fn install_script(&self, session: &str, script: Script) -> Result<(), HarnessError> {
+        progress("SESSION_SCRIPT", session);
         model::install(&self.model.shared, session, script);
         Ok(())
     }
@@ -797,6 +917,20 @@ impl LlmRunnerSubject for Subject {
     }
 }
 
+/// Whether `session` belongs to one of the kit's attachment cases. The kit names each
+/// session `cf-<case label>-<n>`, and every attachment case's label starts with
+/// `attachments_`.
+fn attachment_case(session: &str) -> bool {
+    session.starts_with("cf-attachments_")
+}
+
+#[test]
+fn only_attachment_case_sessions_take_the_media_model() {
+    assert!(attachment_case("cf-attachments_plan_sender-12"));
+    assert!(!attachment_case("cf-delivery_order_sender_named-3"));
+    assert!(!attachment_case("cf-tags-attachments_-4"));
+}
+
 /// The kit's capabilities for the groups the runner advertises in `role.describe`.
 /// A group the kit has no capability for (`plans`) declares nothing.
 fn advertised(groups: &[&str]) -> BTreeSet<Capability> {
@@ -834,10 +968,10 @@ fn declared_groups_are_exactly_the_runner_advertised_ones() {
         .collect();
     assert_eq!(
         unmatched,
-        ["plans"],
+        ["held_calls", "plans"],
         "advertised groups the kit cannot name"
     );
-    assert_eq!(declared.len(), groups.len() - 1);
+    assert_eq!(declared.len(), groups.len() - 2);
     // Unadvertised groups stay undeclared, so their cases skip by name.
     for absent in [Capability::Adopt, Capability::ModelView] {
         assert!(!advertised(groups).contains(&absent));

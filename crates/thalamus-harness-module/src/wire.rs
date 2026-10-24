@@ -62,9 +62,9 @@ pub(crate) fn manifest_declaring(
         .trust_tier(Some(TrustTier::FirstParty))
         .capabilities(Some(CapabilityDeclarations {
             provides: if declare_agent_data {
-                vec![cortexkit_role_agent_data::PROVIDES.into(), subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into()]
+                vec![cortexkit_role_agent_data::PROVIDES.into(), subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(), subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into()]
             } else {
-                vec![subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into()]
+                vec![subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(), subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into()]
             },
             requires: vec![],
             must_never_reach: vec![],
@@ -75,7 +75,7 @@ pub(crate) fn manifest_declaring(
                 ManagementOperation {
                     name: crate::runner::DELETE_EXTENSION.into(), kind: ManagementOperationKind::Mutate, description: None,
                 },
-            ],
+            ].into_iter().chain(crate::app_reader::operations()).collect(),
             // The supervisor supplies THALAMUS_HARNESS_CONFIG with these module-owned launch settings.
             config_schema: serde_json::json!({"type":"object","properties":{"allowed_roots":{"type":"array","items":{"type":"string"},"default":[]},"session_events":{"type":"boolean","default":false},"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"},"opencode_rows":{"type":"object","properties":{"database":{"type":"string"},"server_url":{"type":"string"},"busy_timeout_ms":{"type":"integer","minimum":0}},"required":["database","server_url"],"additionalProperties":false},"native_tools":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"},"project_root":{"type":"string"}},"additionalProperties":false},"mc_ui":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"}},"additionalProperties":false}},"required":["executable","plugin"],"additionalProperties":false}),
             observability: vec![],
@@ -102,6 +102,9 @@ pub(crate) fn manifest_declaring(
                 .chain([EventDeclaration::new("compaction.advanced", 1)])
                 .collect(),
         ))
+        .operation_delivery(crate::app_reader::operation_delivery())
+        // Only `upload.chunk` takes a raw payload, up to 8 MiB per framed request.
+        .operation_payload(crate::app_reader::uploads::operation_payload())
         .provenance(Some(cli::provenance(nonce)))
         .build()
 }
@@ -184,9 +187,7 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
 /// The host-readiness reason when the OpenCode adapter has no usable configuration.
 pub(crate) const OPENCODE_CONFIG_UNAVAILABLE: &str = "OpenCode configuration missing or unreadable";
 
-pub fn open_ledger(
-    ack: &ModuleHelloAckBody,
-) -> Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error> {
+fn storage_descriptor(ack: &ModuleHelloAckBody) -> Result<StorageDescriptor, Error> {
     let descriptor: StorageDescriptor = serde_json::from_value(
         ack.storage
             .clone()
@@ -195,13 +196,24 @@ pub fn open_ledger(
     if descriptor.module_id != MODULE_ID {
         return Err("storage descriptor belongs to another module".into());
     }
-    let root = match &descriptor.backend {
-        cortexkit_store_types::StorageBackend::Sqlite { path } => PathBuf::from(path)
+    Ok(descriptor)
+}
+
+fn module_data_root(descriptor: &StorageDescriptor) -> Result<PathBuf, Error> {
+    match &descriptor.backend {
+        cortexkit_store_types::StorageBackend::Sqlite { path } => Ok(PathBuf::from(path)
             .parent()
             .ok_or("store path has no parent")?
-            .to_path_buf(),
-        _ => return Err("harness ledger requires sqlite storage".into()),
-    };
+            .to_path_buf()),
+        _ => Err("harness ledger requires sqlite storage".into()),
+    }
+}
+
+pub fn open_ledger(
+    ack: &ModuleHelloAckBody,
+) -> Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error> {
+    let descriptor = storage_descriptor(ack)?;
+    let root = module_data_root(&descriptor)?;
     // Opened with the removals journal, which replays every deletion the database has
     // not applied (a restored older copy) before anything reads it. A journal error
     // stops the start with its reason name on the storage health detail.
@@ -227,6 +239,13 @@ pub(crate) struct Opened {
     pub(crate) runner: Option<Arc<crate::runner::Runner>>,
     /// Session events and compaction notices share one renewable bus credential.
     pub(crate) bus: Arc<crate::session_events::live::LiveBus>,
+    /// Receipts that answer a repeated app send without sending it again.
+    pub(crate) app_sends: Arc<crate::app_reader::send_store::Receipts>,
+    /// The phone's file uploads: their rows in the store, their blobs in the data
+    /// directory.
+    pub(crate) uploads: Arc<crate::app_reader::uploads::Uploads>,
+    #[cfg(test)]
+    pub(crate) scan_move: tokio::sync::watch::Receiver<bool>,
 }
 
 /// Everything a start opens after the ledger: the agent-data participant and head
@@ -278,9 +297,17 @@ pub(crate) fn open_runtime(
     if let (Some(participant), Some(source)) = (&participant, head_source) {
         participant.set_head_source(source);
     }
+    #[cfg(test)]
+    let (scan_done, scan_move) = tokio::sync::watch::channel(false);
     if let Some(participant) = &participant {
         let health = health.clone();
-        participant.start_scan_move(move |reason| health.scan_cache(reason))?;
+        participant.start_scan_move(move |reason| {
+            #[cfg(test)]
+            if reason.as_deref() != Some("scan_cache_moving") {
+                let _ = scan_done.send(true);
+            }
+            health.scan_cache(reason);
+        })?;
     }
     let manager = configure_opencode(
         config,
@@ -318,11 +345,17 @@ pub(crate) fn open_runtime(
         }
         _ => None,
     };
+    let app_sends = crate::app_reader::send_store::Receipts::open(store.clone())?;
+    let uploads = crate::app_reader::uploads::Uploads::open(store.clone(), root)?;
     Ok(Opened {
         manager,
         participant,
         runner,
         bus,
+        app_sends,
+        uploads,
+        #[cfg(test)]
+        scan_move,
     })
 }
 
@@ -434,8 +467,18 @@ async fn run_inner(
         .machine_id
         .as_deref()
         .and_then(|id| subc_protocol::MachineId::parse(id).ok());
+    // The lookup bind uses this module's data directory, the same parent as its
+    // SQLite store, so it never depends on the daemon's working directory.
+    let app_root = storage_descriptor(&ack)
+        .and_then(|descriptor| module_data_root(&descriptor))
+        .map_err(|error| {
+            thalamus_app_reader::source::ReadError::new(
+                "provider_unavailable",
+                format!("Broca reader data directory unavailable: {error}"),
+            )
+        });
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
-    let (ledger, manager, door, participant, runner) = match boot {
+    let (ledger, manager, door, participant, runner, app_sends, uploads) = match boot {
         Ok((store, ledger, root)) => {
             let high_water = ledger
                 .lock()
@@ -463,6 +506,9 @@ async fn run_inner(
                 participant,
                 runner,
                 bus,
+                app_sends,
+                uploads,
+                ..
             } = open_runtime(
                 runtime_config()?,
                 &store,
@@ -481,7 +527,15 @@ async fn run_inner(
                 events.start_with_bus(bus);
                 observe(events.clone());
             }
-            (Some(ledger), manager, door, participant, runner)
+            (
+                Some(ledger),
+                manager,
+                door,
+                participant,
+                runner,
+                Some(app_sends),
+                Some(uploads),
+            )
         }
         Err(e) => {
             health.storage(Some(e.to_string()));
@@ -490,6 +544,8 @@ async fn run_inner(
                 None,
                 Arc::new(thalamus_harness::agent_data::UnwiredDoor)
                     as Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
+                None,
+                None,
                 None,
                 None,
             )
@@ -507,6 +563,16 @@ async fn run_inner(
             None
         }
     };
+    let app_resolver = Arc::new(crate::app_reader::broca::LazyBrocaSources::live(
+        connection_file_path.clone(),
+        nonce
+            .as_ref()
+            .map(|nonce| subc_client_rs::ConsumerIdentity {
+                module_id: crate::MODULE_ID.into(),
+                launch_nonce: nonce.value().into(),
+            }),
+        app_root,
+    ));
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
     let mut writer_task = tokio::spawn(async move {
@@ -516,7 +582,7 @@ async fn run_inner(
         Ok::<_, Error>(())
     });
     let result = tokio::select! {
-        result = serve_with_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant, runner.clone()) => result,
+        result = serve_with_app_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant, runner.clone(), AppReaderInit::Lazy(app_resolver, app_sends, uploads)) => result,
         result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
     };
     let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
@@ -598,7 +664,7 @@ fn error(request: &Frame, code: &str, message: &str) -> Result<Frame, Error> {
         serde_json::json!({"code":code,"message":message}),
     )
 }
-async fn send(tx: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), Error> {
+pub(crate) async fn send(tx: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), Error> {
     tokio::time::timeout(WRITE_TIMEOUT, tx.send(frame))
         .await
         .map_err(|_| "control egress congested")?
@@ -677,6 +743,108 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
     participant: Option<Arc<crate::agent_data::Participant>>,
     runner: Option<Arc<crate::runner::Runner>>,
 ) -> Result<(), Error> {
+    serve_with_app_participant(
+        reader,
+        tx,
+        ledger,
+        health,
+        manager,
+        door,
+        participant,
+        runner,
+        AppReaderInit::Ready(Arc::new(crate::app_reader::AppReader::default())),
+    )
+    .await
+}
+
+enum AppReaderInit {
+    Ready(Arc<crate::app_reader::AppReader>),
+    /// The daemon-backed reader and sender, with the store that keeps send receipts
+    /// (absent when the store could not be opened: sends then go unrecorded, and
+    /// only the runner's own key keeps a repeat from being delivered twice).
+    Lazy(
+        Arc<crate::app_reader::broca::LazyBrocaSources>,
+        Option<Arc<crate::app_reader::send_store::Receipts>>,
+        Option<Arc<crate::app_reader::uploads::Uploads>>,
+    ),
+}
+
+#[cfg(test)]
+pub(crate) async fn serve_with_lazy_app_reader<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    health: Arc<Health>,
+    app_resolver: Arc<crate::app_reader::broca::LazyBrocaSources>,
+) -> Result<(), Error> {
+    serve_with_app_participant(
+        reader,
+        tx,
+        None,
+        health,
+        None,
+        Arc::new(thalamus_harness::agent_data::UnwiredDoor),
+        None,
+        None,
+        AppReaderInit::Lazy(app_resolver, None, None),
+    )
+    .await
+}
+
+/// Supply source resolution and the session display hub without changing the transport path.
+pub async fn serve_with_app_reader<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    health: Arc<Health>,
+    app: Arc<crate::app_reader::AppReader>,
+) -> Result<(), Error> {
+    serve_with_app_participant(
+        reader,
+        tx,
+        None,
+        health,
+        None,
+        Arc::new(thalamus_harness::agent_data::UnwiredDoor),
+        None,
+        None,
+        AppReaderInit::Ready(app),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_with_app_participant<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    ledger: Option<SharedLedger>,
+    health: Arc<Health>,
+    manager: Option<Arc<crate::opencode::Manager>>,
+    door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
+    participant: Option<Arc<crate::agent_data::Participant>>,
+    runner: Option<Arc<crate::runner::Runner>>,
+    app: AppReaderInit,
+) -> Result<(), Error> {
+    let (app, background) = match app {
+        AppReaderInit::Ready(app) => (app, Vec::new()),
+        AppReaderInit::Lazy(app_resolver, receipts, uploads) => {
+            let sends = Arc::new(crate::app_reader::send::Sender::new(
+                app_resolver.clone(),
+                receipts,
+            ));
+            // Receipt pruning, and the sweep that resumes worker steers held when
+            // the module last stopped; both run in the background.
+            let mut background = sends.start();
+            // Expired and finished uploads are cleaned up off the request path.
+            background.extend(uploads.as_ref().map(|uploads| uploads.start()));
+            (
+                Arc::new(
+                    crate::app_reader::AppReader::with_sender(app_resolver, sends)
+                        .with_uploads(uploads),
+                ),
+                background,
+            )
+        }
+    };
+    let mut app_connection = crate::app_reader::Connection::new(app);
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     if let Some(runner) = &runner {
         health.runner(runner);
@@ -700,13 +868,41 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
     let mut role_versions =
         std::collections::BTreeMap::<(u16, u32), std::collections::BTreeMap<String, String>>::new();
     let mut agent_jobs = tokio::task::JoinSet::new();
+    let mut closing = std::collections::BTreeSet::new();
+    let result = async {
     loop {
-        let frame = match read_frame(reader).await? {
+        let mut frame = match read_frame(reader).await? {
             Some(frame) => frame,
             None => return Ok(()),
         };
         match frame.header.ty {
             FrameType::Goodbye if frame.header.channel == 0 => return Ok(()),
+            FrameType::Goodbye => {
+                let key = (frame.header.channel, frame.header.epoch);
+                app_connection.end_route(key.0, key.1);
+                routes.remove(&key);
+                role_versions.remove(&key);
+                closing.remove(&key);
+            }
+            FrameType::Push if frame.header.channel == 0 => {
+                if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&frame.body) {
+                    if matches!(body["op"].as_str(), Some("route.closing" | "route.closed")) {
+                        let channels: Vec<u16> = body["channels"].as_array().into_iter().flatten()
+                            .filter_map(|v| v.as_u64().and_then(|n| u16::try_from(n).ok())).collect();
+                        let affected: Vec<_> = routes.keys().copied().filter(|(c, _)| channels.contains(c)).collect();
+                        for key in affected {
+                            if body["op"] == "route.closing" {
+                                closing.insert(key);
+                            } else {
+                                app_connection.end_route(key.0, key.1);
+                                routes.remove(&key);
+                                role_versions.remove(&key);
+                                closing.remove(&key);
+                            }
+                        }
+                    }
+                }
+            }
             FrameType::Ping if frame.header.channel == 0 => {
                 let pong = Frame::build_with_version(
                     frame.header.ver,
@@ -738,6 +934,10 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                                     if let Ok(target) =
                                         serde_json::from_value(body["target"].clone())
                                     {
+                                        for (old_channel, old_epoch) in routes.keys().filter(|(c, _)| *c == channel) {
+                                            app_connection.end_route(*old_channel, *old_epoch);
+                                        }
+                                        closing.retain(|(c, _)| *c != channel);
                                         routes.retain(|(bound_channel, _), _| {
                                             *bound_channel != channel
                                         });
@@ -773,6 +973,24 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                 let binding = routes
                     .get(&(frame.header.channel, frame.header.epoch))
                     .cloned();
+                if let Some(crate::app_reader::AppRequest { method, params, payload }) = crate::app_reader::request(&mut frame) {
+                    let key = (frame.header.channel, frame.header.epoch);
+                    let refusal = if closing.contains(&key) {
+                        Some(("route_closing", "route admission is closed"))
+                    } else if binding.is_none() {
+                        if routes.keys().any(|(channel, _)| *channel == key.0) {
+                            Some(("stale_route_epoch", "the request names a stale route epoch"))
+                        } else {
+                            Some(("unknown_channel", "the request names an absent channel"))
+                        }
+                    } else { None };
+                    if let Some((code, message)) = refusal {
+                        send(tx, error(&frame, code, message)?).await?;
+                    } else {
+                        app_connection.dispatch(frame, binding, method, params, payload, tx).await?;
+                    }
+                    continue;
+                }
                 if binding.as_ref().is_some_and(|(_, target, _, _)| matches!(target, subc_protocol::RouteTarget::InternalService { module_id, service_id } if module_id == MODULE_ID && service_id == cortexkit_role_agent_data::SERVICE_ID)) {
                     let principal = binding.and_then(|(p, _, _, _)| p);
                     if !crate::agent_data::admitted(principal.as_ref()) {
@@ -904,14 +1122,20 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
                 }
                 // Every operation this module serves is matched above; anything else
                 // is refused.
-                let message = if frame.body.len() <= MAX_REQUEST_BYTES {
-                    "unknown management method"
+                let message = if frame.header.flags.is_binary() {
+                    match subc_protocol::framed_body::decode(&frame.body) {
+                        Err(error) => format!("malformed framed body: {error}"),
+                        Ok(_) => "unknown management method".into(),
+                    }
+                } else if frame.body.len() <= MAX_REQUEST_BYTES {
+                    "unknown management method".into()
                 } else {
-                    "request exceeds 64 KiB"
+                    "request exceeds 64 KiB".into()
                 };
-                send(tx, error(&frame, "invalid_request", message)?).await?;
+                send(tx, error(&frame, "invalid_request", &message)?).await?;
             }
             FrameType::Cancel => {
+                app_connection.cancel((frame.header.channel, frame.header.epoch, frame.header.corr));
                 if let Some(handle) = subscriptions.remove(&(
                     frame.header.channel,
                     frame.header.epoch,
@@ -923,6 +1147,12 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
             _ => {}
         }
     }
+    }.await;
+    app_connection.shutdown().await;
+    for task in background {
+        task.abort();
+    }
+    result
 }
 
 /// The method and params of a request this module's `llm-runner/v1` surface serves.

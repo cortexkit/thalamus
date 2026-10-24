@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import http from "node:http";
 import test from "node:test";
-import { MAX_TOKEN_BYTES, settingsFromEnv } from "../transport.mjs";
+import { exchange, MAX_TOKEN_BYTES, settingsFromEnv } from "../transport.mjs";
 
 const TRANSPORT = new URL("../transport.mjs", import.meta.url).href;
 const BASE = { THALAMUS_BRIDGE_URL: "http://127.0.0.1:12345", THALAMUS_OPENCODE_VERSION: "2.0.26" };
@@ -121,4 +122,24 @@ test("launch settings carry the private shim state directory and refuse a relati
   const options = { readToken: () => "pipe-token" };
   assert.equal(settingsFromEnv(env, options).stateDirectory, env.THALAMUS_BRIDGE_STATE_DIRECTORY);
   assert.throws(() => settingsFromEnv({ ...env, THALAMUS_BRIDGE_STATE_DIRECTORY: ".state" }, options), {code:"invalid_launch_settings"});
+});
+
+test("a deadline whose timer fires before the clock reaches it is still a deadline", async (t) => {
+  // A module that accepts the request and never answers.
+  const server = http.createServer(() => {});
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => {
+    server.closeAllConnections();
+    server.close(resolve);
+  }));
+  const settings = { origin: `http://127.0.0.1:${server.address().port}`, token: "token" };
+  // `exchange` reads the clock once to arm its abort timer at 200 ms. `within` reads it again,
+  // sees 150 and arms the shorter 50 ms timer, which fires while the clock still reads below
+  // the deadline, as a timer firing early on a loaded host does.
+  const readings = [0, 150];
+  const now = () => (readings.length > 1 ? readings.shift() : readings[0]);
+  await assert.rejects(
+    exchange(settings, "/bridge/v2/admit", { request_id: "r" }, 200, now),
+    (error) => error.code === "deadline",
+  );
 });

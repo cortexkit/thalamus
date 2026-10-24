@@ -1,5 +1,5 @@
 use super::*;
-use std::io::{Read, Write};
+use std::future::{poll_fn, Future};
 
 struct Refusal {
     name: String,
@@ -216,7 +216,7 @@ fn refusals(bridge: &Bridge, f: &crate::mc_ui::tests::Fixture) -> Vec<Refusal> {
 }
 
 fn headers(case: &Refusal, length: usize) -> String {
-    format!("{} {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {}\r\nContent-Length: {length}\r\n{}\r\n", case.method, case.path, case.token, case.headers)
+    format!("{} {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {}\r\nX-Upload-Case: {}\r\nContent-Length: {length}\r\n{}\r\n", case.method, case.path, case.token, case.name, case.headers)
 }
 
 fn assert_reply(case: &Refusal, reply: &[u8]) {
@@ -243,7 +243,10 @@ fn assert_reply(case: &Refusal, reply: &[u8]) {
     serde_json::from_slice::<Value>(&reply[split + 4..]).unwrap();
 }
 
-async fn ordering_server(state: Arc<State>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+async fn ordering_server(
+    state: Arc<State>,
+    polled: tokio::sync::mpsc::UnboundedSender<(String, bool)>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
@@ -253,10 +256,26 @@ async fn ordering_server(state: Arc<State>) -> (std::net::SocketAddr, tokio::tas
                 accepted = listener.accept() => {
                     let (socket, _) = accepted.unwrap();
                     let state = state.clone();
+                    let polled = polled.clone();
                     connections.spawn(async move {
                         hyper::server::conn::http1::Builder::new()
                             .keep_alive(false)
-                            .serve_connection(TokioIo::new(socket), service_fn(move |request| exchange(state.clone(), request)))
+                            .serve_connection(TokioIo::new(socket), service_fn(move |request| {
+                                let name = request.headers()["X-Upload-Case"].to_str().unwrap().to_owned();
+                                let polled = polled.clone();
+                                let mut reply = Box::pin(exchange(state.clone(), request));
+                                let mut reported = false;
+                                async move {
+                                    poll_fn(move |cx| {
+                                        let result = reply.as_mut().poll(cx);
+                                        if !reported {
+                                            polled.send((name.clone(), result.is_pending())).unwrap();
+                                            reported = true;
+                                        }
+                                        result
+                                    }).await
+                                }
+                            }))
                             .await
                             .unwrap();
                     });
@@ -279,32 +298,46 @@ async fn refusals_read_upload_before_response() {
     .unwrap();
     let cases = refusals(&bridge, &f);
     let count = cases.len();
-    let (address, server) = ordering_server(bridge.state.clone()).await;
-    // Freeze the server's production one-second budget while clients use real
-    // five-second socket timeouts. A runnable task prevents Tokio's paused clock
-    // from auto-advancing while the OS waits for withheld uploads.
+    let (polled, mut observations) = tokio::sync::mpsc::unbounded_channel();
+    let (address, server) = ordering_server(bridge.state.clone(), polled).await;
+    // Every refusal must read or drain the body before sending its response. The
+    // server's first poll of exchange must be Pending while clients withhold the body.
+    // Freeze the upload budget while sockets send headers and clients wait at the barrier.
     let clock = tokio::spawn(async {
         loop {
             tokio::task::yield_now().await;
         }
     });
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
     let mut clients = tokio::task::JoinSet::new();
     for case in cases {
-        clients.spawn_blocking(move || {
+        let release = release.clone();
+        clients.spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let body = vec![0xff; 128 * 1024];
-            let mut socket = std::net::TcpStream::connect(address).unwrap();
-            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            socket.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
-            socket.write_all(headers(&case, body.len()).as_bytes()).unwrap();
-            let read = socket.read(&mut [0]);
-            assert!(matches!(read, Err(ref e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)),
-                "early refusal was sent before upload completed: {}: {read:?}", case.name);
-            socket.write_all(&body).unwrap();
+            let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+            socket
+                .write_all(headers(&case, body.len()).as_bytes())
+                .await
+                .unwrap();
+            release.acquire().await.unwrap().forget();
+            socket.write_all(&body).await.unwrap();
             let mut reply = Vec::new();
-            socket.read_to_end(&mut reply).expect("refusal must not reset the connection");
+            socket
+                .read_to_end(&mut reply)
+                .await
+                .expect("refusal must not reset the connection");
             assert_reply(&case, &reply);
         });
     }
+    for _ in 0..count {
+        let (name, pending) = observations.recv().await.unwrap();
+        assert!(
+            pending,
+            "early refusal was sent before upload completed: {name}"
+        );
+    }
+    release.add_permits(count);
     let mut failures = Vec::new();
     while let Some(result) = clients.join_next().await {
         if let Err(error) = result {
@@ -317,5 +350,5 @@ async fn refusals_read_upload_before_response() {
         failures.is_empty(),
         "refused upload clients failed: {failures:?}"
     );
-    eprintln!("checked {count} concurrent refusal uploads with five-second absence checks");
+    eprintln!("checked {count} concurrent refusal uploads after observing Pending responses");
 }

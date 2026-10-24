@@ -2,6 +2,8 @@
 use crate as hm;
 #[path = "tests_admission.rs"]
 mod admission;
+#[path = "tests_attachments.rs"]
+mod attachments;
 #[path = "tests_compaction.rs"]
 mod compaction_tests;
 #[path = "tests_035.rs"]
@@ -62,6 +64,7 @@ pub(super) fn fixture() -> Fixture {
     let host = FakeHost::new(ledger.clone(), Some(provider.clone()));
     let clock = Arc::new(AtomicU64::new(1_000_000));
     let runner = runner_on(&store, &ledger, &host, &provider, &clock);
+    *host.files.lock().unwrap() = Some(Arc::new(super::store::uploads::PromptFiles(store.clone())));
     Fixture {
         _dir: dir,
         runner,
@@ -1812,7 +1815,7 @@ fn runner_deliveries_and_provider_notices_are_current_and_nothing_else_is() {
     ));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn only_an_outcome_of_a_runner_delivery_wakes_the_runner() {
     use thalamus_harness::{contract::*, ledger::*};
     let f = fixture();
@@ -1867,7 +1870,7 @@ async fn only_an_outcome_of_a_runner_delivery_wakes_the_runner() {
 /// it: the module stops in between, so nothing wakes the next runner for that change.
 /// The next runner's watcher still finds it, because its sweep reads the receipt of
 /// every outstanding send from the ledger.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_outcome_recorded_just_before_a_restart_is_picked_up_by_the_next_runner() {
     use thalamus_harness::{contract::*, ledger::*};
     let mut f = fixture();
@@ -1924,11 +1927,10 @@ async fn an_outcome_recorded_just_before_a_restart_is_picked_up_by_the_next_runn
     let events = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let mut seen = Vec::new();
         loop {
-            seen.extend(f.runner.poll(&mut stream).unwrap());
+            seen.extend(f.runner.next_events(&mut stream).await.unwrap());
             if delivered(&seen) {
                 break seen;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
     .await

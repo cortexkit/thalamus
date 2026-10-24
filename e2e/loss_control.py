@@ -3,7 +3,8 @@
 A module the daemon launched from its config is replaced about eighty seconds after it
 stops answering, so an outage induced by suspending one cannot last longer than that
 however long it is asked for. Reaching the end of the retry budget therefore needs the
-replacement prevented rather than a bigger number, which is what the loop below does.
+replacement prevented rather than a bigger number, which is what the loop below does: it
+keeps asking the daemon to stop the module it supervises.
 
 Somewhere the consumer is not configured -- a provider that merely connected, which the
 daemon never relaunches because it has no recorded program to run -- none of this is
@@ -13,18 +14,21 @@ import os, subprocess, sys, time
 sys.path.insert(0, "/e2e")
 import assert_outage_survival as m
 
-SELF = {str(os.getpid()), str(os.getppid())}
+def hold_consumer_down(deadline):
+    """Keep the consumer stopped through the daemon that supervises it, until `deadline`.
 
-
-def consumer_pids():
-    """Live consumer pids, never including this process or its parent.
-
-    A process search by name matches anything whose command line contains the name,
-    including a shell running a script that mentions it. Killing that set kills the
-    search itself, which reads as the experiment crashing.
+    The consumer used to be found by name and killed every 300 ms, which signalled whatever
+    process matched -- another copy of the module, or a shell whose command line mentioned
+    it -- and could never say which processes it had actually hit. The daemon names the
+    module it started, so stopping is asked of the daemon instead, repeated until the hold
+    ends because the daemon may restart an unresponsive module on its own.
     """
-    out = subprocess.run(["pgrep", "-f", "ck-mc --subc"], capture_output=True, text=True).stdout
-    return [p for p in out.split() if p not in SELF and os.path.exists(f"/proc/{p}")]
+    stopped = 0
+    while time.time() < deadline:
+        if m.suspend_consumer(m.SUPERVISOR, m.CONSUMER_NAME):
+            stopped += 1
+        time.sleep(0.3)
+    return stopped
 
 
 before = m.ledger_command_ids()
@@ -62,15 +66,14 @@ print(f"  reduction called: {sorted(called)}")
 
 held_for = 240
 end = time.time() + held_for
-while time.time() < end:
-    for pid in consumer_pids():
-        subprocess.run(["kill", "-9", pid], check=False)
-    time.sleep(0.3)
+holds = hold_consumer_down(end)
 try:
     driver.wait(timeout=120)
 except subprocess.TimeoutExpired:
     driver.kill()
-print(f"  consumer held down {held_for}s, against a retry budget of about 150s")
+m.resume_consumer(m.SUPERVISOR, m.CONSUMER_NAME)
+print(f"  consumer held down {held_for}s ({holds} stops asked of the daemon), "
+      "against a retry budget of about 150s")
 
 # Asked now rather than before the hold, because collection could not be observed without
 # also waiting out the delivery it precedes. A call the gateway never collected was never

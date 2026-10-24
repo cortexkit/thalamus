@@ -230,10 +230,11 @@ fn role_describe_reply_is_pinned() {
             "majors": [{"version": "llm-runner/v1", "ops": [
                 "role.describe", "session.baseline", "session.send", "send.status", "session.read", "session.head",
                 "run.result", "run.status", "run.cancel", "session.retract", "session.subscribe", "run.tool_calls",
-                "session.resolve", "session.user_command", "session.user_command_status"
+                "session.resolve", "session.user_command", "session.user_command_status",
+                "session.upload_begin", "session.upload_append", "session.upload_status", "session.upload_commit", "session.media_read"
             ], "stability": "alpha"}],
             "implementation_version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["transcript_reads", "run_ops", "run_status", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "plans", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "tags", "compaction", "user_commands"],
+            "capabilities": ["transcript_reads", "run_ops", "run_status", "held_calls", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "plans", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "tags", "compaction", "user_commands", "attachments"],
             "delivery_order_modes": ["tool_result", "steer", "idle_start"],
             "session_capabilities_from": "admission",
             "max_bytes": {"default": 1048576, "maximum": 3145728},

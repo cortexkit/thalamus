@@ -173,10 +173,10 @@ fn pi_first_copy_and_outage_keep_one_bounded_batch_and_resume_exact_bytes() {
     reopened.set_space(f.backup.space.clone());
     reopened.set_source(Arc::new(Heads(vec![f.head.clone()])));
     f.backup = reopened;
-    assert!(f.backup.tick(&door, 90).is_err());
+    f.backup.tick(&door, 90).unwrap();
     assert_eq!(f.state().stream, first.stream);
     failing.store(false, Ordering::Relaxed);
-    f.backup.tick(&door, 150).unwrap();
+    f.backup.tick(&door, 180).unwrap();
     assert_eq!(pending(&f), 0);
     let mut restored = Vec::new();
     pi::unwrap(&f.full_stream(&f.state().stream), &mut restored).unwrap();
@@ -217,7 +217,7 @@ fn opencode_first_copy_and_outage_preserve_dirty_rows_and_tombstones() {
     assert_eq!(f.state().stream, first.stream);
     assert_eq!(pending(&f), first.stream.length);
     failing.store(false, Ordering::Relaxed);
-    f.backup.tick(&door, 120).unwrap();
+    f.backup.tick(&door, 180).unwrap();
     assert_eq!(pending(&f), 0);
     assert!(!f.backup.remaining(&f.head, &f.state()).unwrap());
     let p = f.backup.opencode.as_ref().unwrap();

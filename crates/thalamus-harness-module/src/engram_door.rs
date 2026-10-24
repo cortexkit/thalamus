@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::io::Write;
 pub use thalamus_harness::agent_data::CutRange;
 use thalamus_harness::agent_data::{
-    digest, CutItem, CutSource, DigestWriter, Door, MemorySource, FORMAT, STREAM,
+    digest, CutItem, CutSource, Door, MemorySource, FORMAT, STREAM,
 };
 
 mod live;
@@ -100,14 +100,12 @@ impl CauseKind {
 
 impl DoorError {
     fn participant(self) -> ErrorBody {
-        let stop = match self.code.as_str() {
-            "offset_mismatch" => Some("head_backup_stream_diverged"),
-            "taken_over" => Some("head_backup_taken_over"),
-            code if code.contains("lease") => Some("head_backup_lease_refused"),
-            _ => None,
-        };
+        let stop = stop_for_code(&self.code);
         if let Some(code) = stop {
-            return unavailable(code);
+            return unavailable(&format!(
+                "{code}: session door code={}; cause={:?}",
+                self.code, self.cause
+            ));
         }
         let code = match self.code.as_str() {
             "caller_forbidden" => RefusalCode::CallerForbidden,
@@ -115,13 +113,32 @@ impl DoorError {
             "verify_failed" | "decrypt_failed" => RefusalCode::DigestMismatch,
             _ => RefusalCode::Unavailable,
         };
-        // Name the observed cause, not just `unavailable`, so the head-backup
-        // notice says why. Stop decisions above read only `self.code`.
+        // Keep the most specific observed code and the complete diagnostic
+        // cause so a retry or pause remains explainable after a restart.
         let reported = self
             .cause
             .as_ref()
             .map_or(self.code.as_str(), |cause| cause.code.as_str());
-        ErrorBody::new(code, format!("session door refused: {reported}"))
+        ErrorBody::new(
+            code,
+            format!(
+                "session door refused: {reported}; code={reported}; cause={:?}",
+                self.cause
+            ),
+        )
+    }
+}
+
+fn stop_for_code(code: &str) -> Option<&'static str> {
+    match code {
+        "offset_mismatch" => Some("head_backup_stream_diverged"),
+        "taken_over" => Some("head_backup_taken_over"),
+        "lease_held_elsewhere"
+        | "container_handed_off"
+        | "cut_pending_handoff"
+        | "takeover_verification_failed"
+        | "lease_not_writable" => Some("head_backup_lease_refused"),
+        _ => None,
     }
 }
 
@@ -169,8 +186,36 @@ impl<C: Client> EngramDoor<C> {
         cut: Option<&CutId>,
         sink: &mut dyn Write,
     ) -> Result<CutRange, ErrorBody> {
-        let mut writer = DigestWriter::new(sink);
+        let range = self.range(session_ref, cut, sink)?;
+        // These callers hash or store the stream from byte zero. Bytes below a
+        // trimmed floor never reached the sink, so a floor read is refused by
+        // name instead of being passed off as the whole stream.
+        if range.floor > 0 {
+            return Err(unavailable(&format!(
+                "{STREAM_TRIMMED}: the stream starts at its committed floor {}",
+                range.floor
+            )));
+        }
+        Ok(CutRange {
+            end_offset: range.end_offset,
+            digest: range.digest,
+        })
+    }
+    /// Read a stream page by page into `sink`, starting at byte zero or, when
+    /// Engram has trimmed the stream, at the committed floor its `below_floor`
+    /// refusal names. The digest is always SHA-256 over the whole stream
+    /// [0, end): a read from a floor starts its hash from the midstate a
+    /// cut-bound reply carries. A read with no way to check that digest from
+    /// what it holds is refused by `floor_start`, never let through unchecked.
+    fn range(
+        &self,
+        session_ref: &str,
+        cut: Option<&CutId>,
+        sink: &mut dyn Write,
+    ) -> Result<Range, ErrorBody> {
         let mut from = 0;
+        let mut floor = 0;
+        let mut state: Option<crate::stream_digest::State> = None;
         let mut sealed = None;
         let mut stream_end = None;
         loop {
@@ -179,7 +224,26 @@ impl<C: Client> EngramDoor<C> {
             if let Some(cut) = cut {
                 params["cutId"] = json!(cut.as_str());
             }
-            let reply: ReadReply = self.call("session.read", params)?;
+            let reply = match self.client.call("session.read", params) {
+                Ok(value) => serde_json::from_value::<ReadReply>(value)
+                    .map_err(|_| unavailable("invalid session-door reply"))?,
+                Err(error) if state.is_none() && raw_code(&error) == "below_floor" => {
+                    let committed = below_floor(&error)?;
+                    if committed <= from {
+                        return Err(unavailable(
+                            "session door refused below_floor without a higher floor",
+                        ));
+                    }
+                    from = committed;
+                    floor = committed;
+                    continue;
+                }
+                Err(error) => return Err(error.participant()),
+            };
+            if state.is_none() {
+                state = Some(floor_start(floor, cut.is_some(), &reply)?);
+            }
+            let state = state.as_mut().expect("hash state set above");
             if reply.bytes.len() > 2 * PAYLOAD_CAP {
                 return Err(unavailable("session-door page exceeds payload cap"));
             }
@@ -203,22 +267,71 @@ impl<C: Client> EngramDoor<C> {
                 }
                 sealed = Some(hash);
             }
-            writer
-                .write_all(&page)
+            sink.write_all(&page)
                 .map_err(|_| unavailable("cut sink write failed"))?;
+            state.update(&page);
             from = reply.end_offset;
             if reply.end_offset == reply.stream_end {
                 break;
             }
         }
-        let (_, digest) = writer.finish();
+        let state = state.expect("at least one page was read");
+        let digest = state.hex();
         if sealed.as_ref().is_some_and(|hash| hash != &digest) {
             return Err(mismatch("cut bytes differ from the sealed digest"));
         }
-        Ok(CutRange {
+        Ok(Range {
+            floor,
             end_offset: from,
             digest,
+            state,
         })
+    }
+    /// Declare bytes [start, end) of this session's stream a complete
+    /// checkpoint with `session.checkpoint`. Engram keeps the larger end when
+    /// the same start is declared again, so a reply with a different start or
+    /// a smaller end is not the checkpoint asked for.
+    pub fn checkpoint(
+        &self,
+        session_ref: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<(u64, u64), ErrorBody> {
+        identity(session_ref, STREAM)?;
+        let reply = self
+            .client
+            .call(
+                "session.checkpoint",
+                json!({"sessionRef":session_ref,"start":start,"end":end}),
+            )
+            .map_err(retention_error)?;
+        let reply: CheckpointReply =
+            serde_json::from_value(reply).map_err(|_| unavailable("invalid session-door reply"))?;
+        if reply.start != start || reply.end < end {
+            return Err(unavailable("session door recorded a different checkpoint"));
+        }
+        Ok((reply.start, reply.end))
+    }
+    /// Ask Engram to drop the stream below `floor` with `session.trim`. The
+    /// floor takes effect at a later fold, so the committed floor in the reply
+    /// can lag the requested one.
+    pub fn trim(&self, session_ref: &str, floor: u64) -> Result<(u64, u64), ErrorBody> {
+        identity(session_ref, STREAM)?;
+        let reply = self
+            .client
+            .call(
+                "session.trim",
+                json!({"sessionRef":session_ref,"floor":floor}),
+            )
+            .map_err(retention_error)?;
+        let reply: TrimReply =
+            serde_json::from_value(reply).map_err(|_| unavailable("invalid session-door reply"))?;
+        if reply.committed_floor > reply.requested_floor.max(floor) {
+            return Err(unavailable(
+                "session door committed a floor nobody requested",
+            ));
+        }
+        Ok((reply.requested_floor, reply.committed_floor))
     }
     /// Read where Engram stands on this session's stream with `session.offsets`.
     /// It answers at once, without uploading anything: `durableOffset` is the
@@ -271,12 +384,20 @@ impl<C: Client> EngramDoor<C> {
         self.covered(session_ref, source.len(), source)
     }
 
-    /// Prove Engram's current stream is exactly a recorded baseline. This is
-    /// the only explicit baseline operation that rereads remote bytes: a
-    /// durable length alone cannot prove the baseline's identity. Lost-reply
-    /// recovery in `checked_offset` also rereads the remote prefix whenever
-    /// the door sends no durable digest, which against today's Engram is
-    /// every time. The bytes are hashed page by page into a discard sink.
+    /// Prove Engram's current stream is exactly a recorded baseline.
+    ///
+    /// A producer that records which prefix Engram acknowledged (head
+    /// backup's spool) proves it by its suffix, the same way every admission
+    /// does: Engram's end must equal the baseline's, and any part of it this
+    /// producer had not seen acknowledged must be bytes it journaled as in
+    /// flight, compared byte for byte by `checked_offset`. Nothing below the
+    /// acknowledged end is reread, so this works on a stream Engram trimmed
+    /// (our acknowledged end is never below the floor: we only trim to bytes
+    /// we hold).
+    ///
+    /// A source with no such record has only its whole-stream digest, so the
+    /// whole stream is reread from byte zero and hashed into a discard sink;
+    /// above a trimmed floor that read refuses by name.
     pub fn verify_source(
         &self,
         session_ref: &str,
@@ -285,6 +406,16 @@ impl<C: Client> EngramDoor<C> {
     ) -> Result<(), ErrorBody> {
         identity(session_ref, stream)?;
         if source.is_empty() {
+            return Ok(());
+        }
+        if source
+            .durable_prefix()
+            .map_err(|_| unavailable("producer checkpoint unavailable"))?
+            .is_some()
+        {
+            if self.checked_offset(session_ref, source)?.durable_offset != source.len() {
+                return Err(mismatch("door does not hold the recorded baseline"));
+            }
             return Ok(());
         }
         let prior = self.range_to(session_ref, None, &mut std::io::sink())?;
@@ -352,21 +483,68 @@ impl<C: Client> EngramDoor<C> {
         {
             return Err(diverged());
         }
-        let digest = source.digest_at(from).map_err(|_| diverged())?;
         // The `session.offsets` reply has no digest, so recovery always takes
-        // the second branch and reads Engram's whole stream back to compare it.
+        // the second branch: it reads back only Engram's bytes beyond the
+        // acknowledged end and compares them byte for byte with the journaled
+        // bytes this producer still holds. The acknowledged end is never below
+        // a trimmed floor, so this read works on a trimmed stream too.
         if let Some(remote) = &offsets.durable_digest {
-            if remote != &digest {
+            if remote != &source.digest_at(from).map_err(|_| diverged())? {
                 return Err(diverged());
             }
-        } else {
-            let remote = self.range_to(session_ref, None, &mut std::io::sink())?;
-            if remote.end_offset != from || remote.digest != digest {
-                return Err(diverged());
-            }
+        } else if !self.suffix_matches(session_ref, prefix.end_offset, from, source)? {
+            return Err(diverged());
         }
         tracing::info!(target: "head_backup", reason = "head_backup_verified_inflight_recovery", session_ref, end = from, "verified a lost admission reply before confirming its prefix");
         Ok(offsets)
+    }
+
+    /// Whether Engram's stream ends at `to` and its bytes [from, to) equal the
+    /// source's, read with unbound reads that start at `from` and compared
+    /// page by page. A stream that changes length while it is read, or a page
+    /// that makes no progress, does not match.
+    fn suffix_matches(
+        &self,
+        session_ref: &str,
+        mut from: u64,
+        to: u64,
+        source: &dyn CutSource,
+    ) -> Result<bool, ErrorBody> {
+        let mut local = vec![0; PAYLOAD_CAP];
+        while from < to {
+            let reply: ReadReply = self.call(
+                "session.read",
+                json!({"sessionRef":session_ref,"fromOffset":from,"limit":PAYLOAD_CAP}),
+            )?;
+            if reply.bytes.len() > 2 * PAYLOAD_CAP {
+                return Err(unavailable("session-door page exceeds payload cap"));
+            }
+            let page = unhex(&reply.bytes)?;
+            if reply.from_offset != from
+                || reply.end_offset.checked_sub(from) != Some(page.len() as u64)
+                || page.is_empty()
+                || page.len() > PAYLOAD_CAP
+                || reply.end_offset > to
+                || reply.stream_end != to
+            {
+                return Ok(false);
+            }
+            let mut filled = 0;
+            while filled < page.len() {
+                let n = source
+                    .read_at(from + filled as u64, &mut local[filled..page.len()])
+                    .map_err(|_| unavailable("cut source read failed"))?;
+                if n == 0 {
+                    return Err(unavailable("cut source made no progress"));
+                }
+                filled += n;
+            }
+            if local[..page.len()] != page[..] {
+                return Ok(false);
+            }
+            from = reply.end_offset;
+        }
+        Ok(true)
     }
 
     /// Admit the not-yet-durable suffix, then wait until Engram's cloud holds
@@ -560,6 +738,36 @@ impl<C: Client> Door for EngramDoor<C> {
     ) -> Result<CutRange, ErrorBody> {
         EngramDoor::read_to(self, session_ref, cut, sink)
     }
+    fn read_cut_from_floor(
+        &self,
+        session_ref: &str,
+        cut: &CutId,
+        sink: &mut dyn Write,
+    ) -> Result<thalamus_harness::agent_data::FloorRange, ErrorBody> {
+        identity(session_ref, STREAM)?;
+        let range = self.range(session_ref, Some(cut), sink)?;
+        Ok(thalamus_harness::agent_data::FloorRange {
+            floor: range.floor,
+            end_offset: range.end_offset,
+            digest: range.digest,
+            hash_state: if range.floor > 0 {
+                Some(
+                    range
+                        .state
+                        .save()
+                        .map_err(|e| unavailable(&e.to_string()))?,
+                )
+            } else {
+                None
+            },
+        })
+    }
+    fn checkpoint(&self, session_ref: &str, start: u64, end: u64) -> Result<(u64, u64), ErrorBody> {
+        EngramDoor::checkpoint(self, session_ref, start, end)
+    }
+    fn trim(&self, session_ref: &str, floor: u64) -> Result<(u64, u64), ErrorBody> {
+        EngramDoor::trim(self, session_ref, floor)
+    }
     fn cover(&self, session_ref: &str, stream: &str, bytes: &[u8]) -> Result<(), ErrorBody> {
         self.cover_source(
             session_ref,
@@ -608,6 +816,145 @@ struct ReadReply {
     end_offset: u64,
     stream_end: u64,
     digest: Option<String>,
+    /// The stream's committed floor; cut-bound replies carry it with
+    /// `midstate`, the hash state of the trimmed prefix [0, floor).
+    #[serde(default)]
+    floor: Option<u64>,
+    #[serde(default)]
+    midstate: Option<Midstate>,
+}
+#[derive(Deserialize)]
+struct Midstate {
+    chaining: String,
+    tail: String,
+}
+#[derive(Deserialize)]
+struct CheckpointReply {
+    start: u64,
+    end: u64,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrimReply {
+    requested_floor: u64,
+    committed_floor: u64,
+}
+struct Range {
+    floor: u64,
+    end_offset: u64,
+    digest: String,
+    /// Hash state of the whole stream [0, end_offset).
+    state: crate::stream_digest::State,
+}
+
+/// A read refused because the stream starts above byte zero and the caller
+/// needs every byte from zero.
+pub(crate) const STREAM_TRIMMED: &str = "head_stream_trimmed";
+/// A read from a trimmed floor whose whole-stream digest cannot be checked
+/// from what the reply carries: unbound reads have no digest or midstate.
+pub(crate) const FLOOR_UNVERIFIABLE: &str = "head_stream_floor_unverifiable";
+
+/// The hash state a read starts from. At byte zero it is SHA-256's fresh
+/// state. From a trimmed floor it is the midstate a cut-bound reply carries,
+/// which must describe exactly the bytes below where the read starts; a door
+/// without trimming sends floor 0 and the fresh midstate, or none at all.
+fn floor_start(
+    from: u64,
+    cut_bound: bool,
+    reply: &ReadReply,
+) -> Result<crate::stream_digest::State, ErrorBody> {
+    match (&reply.midstate, cut_bound) {
+        (Some(midstate), true) => {
+            if reply.floor.unwrap_or(0) != from {
+                return Err(unavailable(
+                    "session door floor differs from where the read started",
+                ));
+            }
+            crate::stream_digest::State::from_midstate(&midstate.chaining, &midstate.tail, from)
+                .map_err(|e| unavailable(&format!("session door midstate refused: {e}")))
+        }
+        _ if from == 0 => Ok(crate::stream_digest::State::default()),
+        _ => Err(unavailable(&format!(
+            "{FLOOR_UNVERIFIABLE}: a read from offset {from} carries no midstate to check the stream digest"
+        ))),
+    }
+}
+
+/// The most specific code Engram sent: a module error frame's or a reply
+/// error member's own code, which the decision code collapses for anything
+/// that is not a stop code.
+fn raw_code(error: &DoorError) -> &str {
+    error
+        .cause
+        .as_ref()
+        .map_or(error.code.as_str(), |cause| cause.code.as_str())
+}
+
+/// The committed floor a `below_floor` refusal names in `detail.floor`.
+fn below_floor(error: &DoorError) -> Result<u64, ErrorBody> {
+    error
+        .cause
+        .as_ref()
+        .and_then(|cause| cause.detail.as_ref())
+        .and_then(|detail| detail.get("floor"))
+        .and_then(Value::as_u64)
+        .ok_or_else(|| unavailable("session door refused below_floor without detail.floor"))
+}
+
+/// What head backup does after Engram refuses `session.checkpoint` or
+/// `session.trim`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retention {
+    /// Pause the head by name until someone looks.
+    Stop,
+    /// Try again on a later pass, with the usual backoff.
+    Retry,
+    /// Engram's plane cannot trim: record it and do nothing else.
+    Unsupported,
+}
+
+/// Engram's retention refusals (its `RETENTION_REFUSALS` table). Engram sends
+/// every code it does not list as `unavailable`, so an unknown code is retried.
+pub(crate) fn retention_class(code: &str) -> Retention {
+    match code {
+        "invalid_request"
+        | "caller_forbidden"
+        | "stream_label_too_long"
+        | "checkpoint_invalid_offsets"
+        | "checkpoint_unindexed"
+        | "trim_checkpoint_unknown"
+        | "container_handed_off" => Retention::Stop,
+        "plane_version_unsupported" => Retention::Unsupported,
+        _ => Retention::Retry,
+    }
+}
+
+const RETENTION_REFUSED: &str = "retention_refused";
+
+/// A refused retention call keeps Engram's own code, not the stop/retry
+/// decision the admission path derives from it: admission stops on
+/// `cut_pending_handoff`, but a retention call retries it.
+fn retention_error(error: DoorError) -> ErrorBody {
+    ErrorBody::new(
+        RefusalCode::Unavailable,
+        format!(
+            "{RETENTION_REFUSED}: code={}; cause={:?}",
+            raw_code(&error),
+            error.cause
+        ),
+    )
+}
+
+/// The code a refused `session.checkpoint` or `session.trim` carries:
+/// Engram's own code, or the client's `door_*` code when Engram never
+/// answered. `None` for an error that did not come from a retention call.
+pub(crate) fn retention_code(error: &ErrorBody) -> Option<&str> {
+    error
+        .message
+        .strip_prefix(RETENTION_REFUSED)?
+        .strip_prefix(": code=")?
+        .split(';')
+        .next()
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

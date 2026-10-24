@@ -217,7 +217,7 @@ impl Runner {
         let mut entry = HistoryEntry::new(position.id, position.time, row);
         entry.ordinal = assigned.map(|a| a.ordinal);
         if request.media == Some(MediaMode::Descriptors) {
-            let (described, _) = media::describe(&entry.message, false)
+            let (described, _, _) = media::describe(&entry.message, false)
                 .map_err(|_| Refusal::transient("host media descriptors unavailable"))?;
             entry.digest = Some(described.digest.clone());
             entry.part_digests = Some(described.part_digests.clone());

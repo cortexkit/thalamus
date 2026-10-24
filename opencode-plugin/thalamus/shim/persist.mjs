@@ -78,7 +78,9 @@ export function createPersistence(directory, sessionID) {
             });
             value.steer_receipts = landed.steer_receipts ?? [];
             const edits = [...value.view.edits];
-            for (const edit of landed.landing_edits ?? []) if (!edits.some((known) => known.op === "append" && known.mid === edit.mid && known.part === edit.part && known.text === edit.text)) edits.push(edit);
+            for (const edit of landed.landing_edits ?? []) if (!edits.some((known) => known.op === edit.op && (edit.op === "append"
+              ? known.mid === edit.mid && known.part === edit.part && known.text === edit.text
+              : edit.op === "insert" && known.anchor_mid === edit.anchor_mid && known.messages?.[0]?.info?.id === edit.messages?.[0]?.info?.id))) edits.push(edit);
             for (const receipt of value.landing_receipts) if (!edits.some((edit) => edit.op === "append" && edit.mid === receipt.mid && edit.part === receipt.part && edit.text === receipt.rendered)) edits.push({ op: "append", mid: receipt.mid, part: receipt.part, field: "output", text: receipt.rendered });
             value.view = { view_version: Math.max(2 ** 52, value.view.view_version + 1), edits };
           }

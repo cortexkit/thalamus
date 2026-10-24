@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -460,7 +460,7 @@ fn command(binary: &Path, config: &SealedConfig, instance: &InstanceToken) -> Co
 }
 
 struct GroupOwner {
-    child: Child,
+    child: identity::OwnedChild,
     identity: identity::ProcessIdentity,
     stopped: bool,
 }
@@ -471,7 +471,9 @@ impl GroupOwner {
         if self.stopped {
             return ExitReason::Stopped;
         }
-        match self.child.try_wait() {
+        // Observe the exit without reaping: the later stop still signals the group, which is
+        // only safe while the leader is unreaped.
+        match self.child.peek_exit() {
             Ok(Some(status)) => exit_status_reason(&status),
             Ok(None) => match identity::read_identity(self.identity.pid) {
                 Ok(Some(current)) if current == self.identity => ExitReason::TransportLost,
@@ -482,33 +484,15 @@ impl GroupOwner {
     }
 
     fn spawn(cmd: &mut Command) -> Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
         #[cfg(not(unix))]
         {
             return Err("sealed launch requires Unix process groups".into());
         }
-        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-        let pid = child.id();
-        let identity = match identity::read_identity(pid) {
-            Ok(Some(id)) if id.pid == id.group && identity::current_uid().ok() == Some(id.uid) => {
-                id
-            }
-            result => {
-                // process_group(0) created a group numbered by this child's PID.
-                // Even if the child exits before its kernel start stamp is read,
-                // retaining the unreaped Child prevents reuse of that PID/group.
-                // Kill the reserved group before wait releases the reservation.
-                let _ = reserved_group_signal(pid, identity::KILL);
-                let _ = child.wait();
-                return Err(format!(
-                    "could not capture private process identity: {result:?}"
-                ));
-            }
-        };
+        // The launch captures the new session leader's identity, and refuses a child whose
+        // identity it could not read, so the group number comes only from this spawn.
+        let child = identity::OwnedChild::spawn(cmd)
+            .map_err(|e| format!("could not capture private process identity: {e}"))?;
+        let identity = child.group().identity().clone();
         Ok(Self {
             child,
             identity,
@@ -519,22 +503,15 @@ impl GroupOwner {
         if self.stopped {
             return Ok(());
         }
-        // Do not try_wait/wait before the final group signal. An unreaped leader
-        // reserves its PID, so its group number cannot be reused after leader exit.
-        // The shared check verifies a live leader's start stamp, group and user.
-        // For an exited leader, retaining the unreaped Child prevents PID reuse.
-        let checked =
-            identity::signal_checked(&self.identity, identity::TERM).map_err(|e| e.to_string());
-        let term = match checked {
-            Ok(true) => Ok(()),
-            Ok(false) => reserved_group_signal(self.identity.group, identity::TERM),
-            Err(e) => Err(e),
-        };
+        // TERM, a grace period, KILL, and only then the reap. An unreaped leader reserves
+        // its PID, so its group number cannot be reused after the leader exits; the launch's
+        // group authority refuses any signal once the leader has been reaped.
+        let group = self.child.group();
+        let term = identity::signal_owned_group(&group, identity::TERM)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
         thread::sleep(Duration::from_millis(50));
-        let kill = reserved_group_signal(self.identity.group, identity::KILL);
-        kill?;
-        // wait reaps the child and releases its PID. A subsequent signal could
-        // target an unrelated group if the kernel reused that number.
+        identity::signal_owned_group(&group, identity::KILL).map_err(|e| e.to_string())?;
         self.stopped = true;
         self.child.wait().map_err(|e| e.to_string())?;
         term
@@ -557,22 +534,5 @@ impl Drop for GroupOwner {
         let _ = self.stop();
     }
 }
-fn reserved_group_signal(group: u32, signal: i32) -> Result<()> {
-    if group == 0 || group > i32::MAX as u32 {
-        return Err("invalid private group".into());
-    }
-    #[cfg(unix)]
-    {
-        identity::signal_owned_group(group, signal)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = signal;
-        Err("process groups unsupported".into())
-    }
-}
-
 #[cfg(test)]
 mod tests;

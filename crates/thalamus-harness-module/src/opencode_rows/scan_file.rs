@@ -584,8 +584,14 @@ pub(super) fn apply_cut(c: &Connection, reference: &str, cut: &str) -> Result<()
         .optional()?;
     let current = tag(&tx, reference)?;
     if let Some(base) = incremental {
-        if current != base {
+        // A cut with no base is a stream's first frame or a head-backup
+        // checkpoint's first frame: it starts the row log again, so the rows
+        // it wrote replace every hash the reference had.
+        if base.is_some() && current != base {
             return Ok(());
+        }
+        if base.is_none() {
+            tx.execute("DELETE FROM scan.oc_rows_hash WHERE ref=?1", [reference])?;
         }
         tx.execute("DELETE FROM scan.oc_rows_hash WHERE ref=?1 AND (table_name,row_key) IN (SELECT table_name,row_key FROM scan.hb_scan_delta WHERE token=?2)",params![reference,cut])?;
         tx.execute("INSERT INTO scan.oc_rows_hash SELECT ?1,table_name,row_key,hash FROM scan.hb_scan_delta WHERE token=?2 AND hash IS NOT NULL",params![reference,cut])?;

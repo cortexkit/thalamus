@@ -112,11 +112,8 @@ test("hook payloads and admission match the README's 2.x hook payloads byte for 
 const failureModes = [
   { name: "module down", down: true },
   { name: "admission timeout", decide: (req) => req.url === "/bridge/v2/admit" ? null : {}, reason: "deadline", noHook: true },
-  // The two hook-timeout modes assert the refusal but not its `deadline` label:
-  // transport.mjs can label a deadline that fires a millisecond early as
-  // `unreachable`, which still refuses.
-  { name: "hook timeout", decide: (req) => req.url === "/bridge/v2/hook" ? null : {} },
-  { name: "partial hook body", decide: (req, res) => {
+  { name: "hook timeout", decide: (req) => req.url === "/bridge/v2/hook" ? null : {}, reason: "deadline" },
+  { name: "partial hook body", reason: "deadline", decide: (req, res) => {
     if (req.url !== "/bridge/v2/hook") return {};
     res.writeHead(200, { "Content-Type": "application/json" });
     res.write('{"protocol_version":2,');

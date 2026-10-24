@@ -88,6 +88,9 @@ impl Manager {
             .and_then(Value::as_object_mut)
         {
             scope.remove("epoch");
+            // Project attribution can arrive on a retry from a newer daemon; it
+            // must not turn the same host launch into a different open request.
+            scope.remove("project_id");
         }
         let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&digest_params)?));
         let open_id = params.open_id.to_string();

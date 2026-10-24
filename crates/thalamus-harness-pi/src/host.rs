@@ -31,7 +31,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Child, Command, Stdio};
+#[cfg(all(test, target_os = "linux"))]
+use std::process::Child;
+use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex, PoisonError,
@@ -226,8 +228,9 @@ fn current_uid() -> Result<u32, HostError> {
 fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>, HostError> {
     Ok(identity::read_identity(pid)?)
 }
+#[cfg(all(test, target_os = "linux"))]
 fn signal_checked(recorded: &ProcessIdentity, signal: i32) -> Result<bool, HostError> {
-    Ok(identity::signal_checked(recorded, signal)?)
+    Ok(identity::signal_process(recorded, signal)?)
 }
 
 /// The durable record of one Pi child. It is on disk before `start` returns, so the child
@@ -376,15 +379,17 @@ impl Drop for PiStdin {
 /// Owns one Pi child: its durable record, the stop ladder and the exit status.
 pub struct PiHost {
     record: HostRecord,
+    /// The only authority to signal Pi's process group; it lapses when Pi is reaped.
+    group: identity::OwnedProcessGroup,
     record_path: PathBuf,
     stdin: StdinSlot,
     exit: watch::Receiver<Option<HostExit>>,
     stopped: bool,
     stop_requested: Arc<AtomicBool>,
-    ownership: Option<fs::File>,
+    ownership: Option<ManagedOwnership>,
     /// Device and inode of the token pipe's read end, so tests can prove the module kept no
     /// descriptor for it.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     token_pipe: (u64, u64),
 }
 
@@ -406,7 +411,8 @@ impl PiHost {
         self.record.launch_dir.join(STDERR_LOG_FILE)
     }
 
-    /// The exit status, once the child has exited and been reaped.
+    /// The exit status, once the child has exited. It is reaped only after the stop ladder's
+    /// final group signal.
     pub fn exited(&self) -> Option<HostExit> {
         *self.exit.borrow()
     }
@@ -440,18 +446,19 @@ impl PiHost {
         self.stopped = true;
         self.mark_stop_requested();
         let record = self.record.clone();
+        let group = self.group.clone();
         let record_path = self.record_path.clone();
         let stdin = self.stdin.clone();
         let ownership = self.ownership.take();
         let step = tokio::task::spawn_blocking(move || {
             let _ownership = ownership;
-            let step = stop_recorded(&record, Some(&stdin))?;
+            let step = stop_recorded(&group, &record, Some(&stdin))?;
             remove_record(&record_path)?;
             Ok::<_, HostError>(step)
         })
         .await
         .map_err(|e| HostError::Worker(e.to_string()))??;
-        // The waiter thread reaps the child right after it exits; a gone process whose
+        // The waiter thread reports the exit as soon as it happens; a gone process whose
         // status never arrives is reported without one rather than waited for forever.
         let exit =
             tokio::time::timeout(Duration::from_secs(1), self.exit.wait_for(Option::is_some))
@@ -470,6 +477,7 @@ impl Drop for PiHost {
         }
         self.mark_stop_requested();
         let record = self.record.clone();
+        let group = self.group.clone();
         let record_path = self.record_path.clone();
         let stdin = self.stdin.clone();
         let ownership = self.ownership.take();
@@ -480,7 +488,7 @@ impl Drop for PiHost {
             .name("pi-host-stop".into())
             .spawn(move || {
                 let _ownership = ownership;
-                if stop_recorded(&record, Some(&stdin)).is_ok() {
+                if stop_recorded(&group, &record, Some(&stdin)).is_ok() {
                     let _ = remove_record(&record_path);
                 }
             });
@@ -499,10 +507,27 @@ pub async fn start(
     start_with_policy(config, session, bridge, None).await
 }
 
+pub(crate) struct ManagedOwnership(fs::File);
+
+impl ManagedOwnership {
+    pub(crate) fn from_locked_file(file: fs::File) -> Self {
+        Self(file)
+    }
+}
+
+impl Drop for ManagedOwnership {
+    fn drop(&mut self) {
+        // A concurrent fork can retain this open-file description until exec, even
+        // with CLOEXEC. Closing our descriptor alone would leave its flock held.
+        // SAFETY: this guard still owns the live descriptor and its exclusive lock.
+        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 pub(crate) struct ManagedLaunch {
     pub generation: u64,
     pub exact_file: Option<PathBuf>,
-    pub ownership: fs::File,
+    pub ownership: ManagedOwnership,
 }
 
 pub(crate) async fn start_managed(
@@ -610,7 +635,7 @@ struct Prepared {
     env: Vec<(&'static str, OsString)>,
     bridge: BridgeLaunch,
     node_binary: Option<PathBuf>,
-    ownership: Option<fs::File>,
+    ownership: Option<ManagedOwnership>,
 }
 
 fn prepare_with_policy(
@@ -915,15 +940,16 @@ async fn check_version(
 
 fn spawn(prepared: Prepared, version: String) -> Result<(PiHost, PiStdio), HostError> {
     // The waiter and stderr threads exist before the child does, so a failed thread start
-    // can never leave a child that nobody reaps.
-    let (child_tx, child_rx) = mpsc::channel::<Child>();
+    // can never leave a child whose exit nobody reports. The waiter only observes the exit;
+    // the stop ladder reaps the child after its last group signal.
+    let (child_tx, child_rx) = mpsc::channel::<identity::OwnedChild>();
     let (exit_tx, exit_rx) = watch::channel(None);
     std::thread::Builder::new()
         .name("pi-host-wait".into())
         .spawn(move || {
-            if let Ok(mut child) = child_rx.recv() {
+            if let Ok(child) = child_rx.recv() {
                 let exit = child
-                    .wait()
+                    .wait_for_exit()
                     .map(|status| HostExit {
                         code: status.code(),
                         signal: status.signal(),
@@ -944,7 +970,7 @@ fn spawn(prepared: Prepared, version: String) -> Result<(PiHost, PiStdio), HostE
 
     let spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let token_read = token_pipe(prepared.bridge.token.as_bytes())?;
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     let token_pipe_id = fd_identity(token_read.as_raw_fd())?;
     let token_fd = token_read.as_raw_fd();
     if token_fd <= 2 {
@@ -974,8 +1000,7 @@ fn spawn(prepared: Prepared, version: String) -> Result<(PiHost, PiStdio), HostE
         .env("THALAMUS_PI_VERSION", &version)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
     // SAFETY: runs in the forked child before exec and only calls fcntl, which is
     // async-signal-safe. The module's own descriptor stays close-on-exec, so no other child
     // inherits it; only this child's copy is released across exec.
@@ -987,7 +1012,7 @@ fn spawn(prepared: Prepared, version: String) -> Result<(PiHost, PiStdio), HostE
             Ok(())
         });
     }
-    let spawned = command.spawn();
+    let spawned = identity::OwnedChild::spawn(&mut command);
     // The child has its own copy now. Keeping none here means the extension's read reaches
     // end of file, and nothing in the module can read the token back.
     drop(token_read);
@@ -1011,10 +1036,7 @@ fn spawn(prepared: Prepared, version: String) -> Result<(PiHost, PiStdio), HostE
             let error = HostError::IdentityMismatch(process.pid);
             return Err(abandon(child, Some(Box::new(stdin)), error));
         }
-        Ok(None) => {
-            let _ = child.wait();
-            return Err(HostError::ChildExited);
-        }
+        Ok(None) => return Err(abandon(child, None, HostError::ChildExited)),
         Err(error) => return Err(abandon(child, Some(Box::new(stdin)), error)),
     };
     let stdin = match tokio::process::ChildStdin::from_std(stdin) {
@@ -1025,6 +1047,7 @@ fn spawn(prepared: Prepared, version: String) -> Result<(PiHost, PiStdio), HostE
         Ok(stdout) => stdout,
         Err(error) => return Err(abandon(child, Some(Box::new(stdin)), error.into())),
     };
+    let group = child.group();
     let record = HostRecord {
         module: MODULE.into(),
         schema: 1,
@@ -1047,19 +1070,20 @@ fn spawn(prepared: Prepared, version: String) -> Result<(PiHost, PiStdio), HostE
     if let Err(error) = persist_record(&record_path, &record) {
         return Err(abandon(child, Some(Box::new(stdin)), error));
     }
-    // The waiter refuses the child only if its thread panicked. The child then stays
-    // unreaped, but it is recorded and the host's ladder still stops it.
+    // The waiter refuses the child only if its thread panicked. The child is recorded and the
+    // host keeps the group authority, so the ladder still stops and reaps it.
     let _ = child_tx.send(child);
     let mut exit = exit_rx.clone();
     let host = PiHost {
         record,
+        group,
         record_path,
         stdin: stdin.clone(),
         exit: exit_rx,
         stopped: false,
         stop_requested: Arc::new(AtomicBool::new(false)),
         ownership: prepared.ownership,
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         token_pipe: token_pipe_id,
     };
     let stdio = PiStdio {
@@ -1080,11 +1104,16 @@ trait StdinHandle: Send {}
 impl StdinHandle for std::process::ChildStdin {}
 impl StdinHandle for StdinSlot {}
 
-/// Stops a child that has no durable record. Until it is waited for, its PID and private
-/// group number cannot be reused, so signalling the group needs no identity record; the
-/// same ladder applies, stdin first.
-fn abandon(mut child: Child, stdin: Option<Box<dyn StdinHandle>>, cause: HostError) -> HostError {
+/// Stops a child that has no durable record. Until it is reaped, its PID and private group
+/// number cannot be reused, so the launch's group authority suffices; the same ladder applies,
+/// stdin first, and the reap comes only after the final group KILL.
+fn abandon(
+    child: identity::OwnedChild,
+    stdin: Option<Box<dyn StdinHandle>>,
+    cause: HostError,
+) -> HostError {
     let pid = child.id();
+    let group = child.group();
     let mut stdin = stdin;
     let had_stdin = stdin.is_some();
     let mut close = || {
@@ -1096,19 +1125,26 @@ fn abandon(mut child: Child, stdin: Option<Box<dyn StdinHandle>>, cause: HostErr
     let stopped = stop_ladder(
         pid,
         close,
-        || Ok(child.try_wait()?.is_none()),
-        |signal| signal_group(pid, signal),
+        || Ok(group.peek_exit()?.is_none()),
+        |signal| signal_group(&group, signal),
     );
     if stopped.is_ok() {
-        let _ = child.wait();
+        let _ = kill_and_reap(&group);
     }
+    drop(child);
     cause
 }
 
-fn signal_group(pid: u32, signal: i32) -> Result<bool, HostError> {
-    Ok(thalamus_harness::process_identity::signal_owned_group(
-        pid, signal,
-    )?)
+fn signal_group(group: &identity::OwnedProcessGroup, signal: i32) -> Result<bool, HostError> {
+    Ok(identity::signal_owned_group(group, signal)?)
+}
+
+/// The end of every stop: KILL whatever is left of the group while the exited leader still
+/// reserves its number, and only then reap the leader.
+fn kill_and_reap(group: &identity::OwnedProcessGroup) -> Result<(), HostError> {
+    signal_group(group, identity::KILL)?;
+    group.reap()?;
+    Ok(())
 }
 
 /// A pipe holding exactly the token, write end already closed; returns the read end. A
@@ -1136,7 +1172,7 @@ fn token_pipe(token: &[u8]) -> io::Result<OwnedFd> {
     Ok(read)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn fd_identity(fd: std::os::fd::RawFd) -> io::Result<(u64, u64)> {
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut stat) } != 0 {
@@ -1217,9 +1253,13 @@ fn wait_gone(
     }
 }
 
-/// The ladder for a recorded child: every signal re-checks the kernel identity, and a PID
-/// now held by another process counts as gone, never as a target.
-fn stop_recorded(record: &HostRecord, stdin: Option<&StdinSlot>) -> Result<StopStep, HostError> {
+/// The ladder for this module's own child: every group signal goes through the launch's
+/// authority, which re-checks the leader's identity and lapses once the leader is reaped.
+fn stop_recorded(
+    group: &identity::OwnedProcessGroup,
+    record: &HostRecord,
+    stdin: Option<&StdinSlot>,
+) -> Result<StopStep, HostError> {
     let mut close = || {
         if let Some(stdin) = stdin {
             stdin.close();
@@ -1230,12 +1270,14 @@ fn stop_recorded(record: &HostRecord, stdin: Option<&StdinSlot>) -> Result<StopS
     } else {
         None
     };
-    stop_ladder(
+    let step = stop_ladder(
         record.process.pid,
         close,
-        || Ok(read_identity(record.process.pid)?.as_ref() == Some(&record.process)),
-        |signal| signal_checked(&record.process, signal),
-    )
+        || Ok(group.peek_exit()?.is_none()),
+        |signal| signal_group(group, signal),
+    )?;
+    kill_and_reap(group)?;
+    Ok(step)
 }
 
 /// The working directory of every session header in `session_dir` carrying `session_id`,
@@ -1384,16 +1426,19 @@ fn remove_record(path: &Path) -> Result<(), HostError> {
 
 #[derive(Default, Debug)]
 pub struct SweepReport {
-    pub reaped: usize,
+    /// Children launched by an earlier module instance whose owner is gone. Recovery has no
+    /// launch authority over them, so they are reported and left running with their records.
+    pub orphans: Vec<identity::RecoveryReport>,
+    /// Records whose process no longer exists, deleted.
     pub removed: usize,
     /// Records from other modules or users, malformed or unreadable records, and records
     /// whose process identity no longer matches are kept without signalling anything.
     pub refused: Vec<PathBuf>,
 }
 
-/// Stops only this module's identity-matching children whose recorded owner is gone, and
-/// removes records of children already gone. Also runs before every launch; a live owner
-/// keeps exclusive authority over its child.
+/// Reports this module's identity-matching children whose recorded owner is gone, and removes
+/// records of children already gone; never signals. Also runs before every launch; a live
+/// owner keeps its records to itself.
 pub async fn sweep(inventory_dir: PathBuf) -> Result<SweepReport, HostError> {
     tokio::task::spawn_blocking(move || sweep_sync(&inventory_dir))
         .await
@@ -1497,16 +1542,14 @@ fn sweep_sync(inventory_dir: &Path) -> Result<SweepReport, HostError> {
             }
             _ => {}
         }
-        // The owner is gone, and with it Pi's stdin; the ladder starts at SIGTERM.
-        if stop_recorded(&record, None).is_err() {
-            report.refused.push(path);
-            continue;
-        }
-        remove_record(&path)?;
-        report.reaped += 1;
+        // The owner is gone, and with it the unreaped child that was the only authority to
+        // signal this Pi's group. Report it; a person can stop it from the kept record.
+        report
+            .orphans
+            .push(identity::report_recovery(MODULE, &path, &record.process));
     }
     Ok(report)
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

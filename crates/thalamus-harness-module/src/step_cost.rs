@@ -278,7 +278,8 @@ pub(crate) fn finish() -> Vec<StepRecord> {
     GLOBAL.finish()
 }
 
-/// See [`Recorder::snapshot`].
+/// See [`Recorder::snapshot`]. Only the Linux-only scaling benchmark reads it.
+#[cfg(target_os = "linux")]
 pub(crate) fn snapshot() -> Vec<StepRecord> {
     GLOBAL.snapshot()
 }

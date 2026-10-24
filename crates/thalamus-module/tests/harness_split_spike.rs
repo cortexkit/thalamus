@@ -101,9 +101,7 @@ fn terminate_child(child: &mut Child) {
     if child.try_wait().ok().flatten().is_some() {
         return;
     }
-    let _ = Command::new("/bin/kill")
-        .args(["-TERM", "--", &child.id().to_string()])
-        .status();
+    let _ = thalamus_harness_module::process_identity::signal_child(child, libc::SIGTERM);
     let grace_deadline = Instant::now() + Duration::from_millis(100);
     while Instant::now() < grace_deadline {
         if child.try_wait().ok().flatten().is_some() {
@@ -472,29 +470,22 @@ fn store_child() {
 
 struct DaemonRig {
     child: tokio::process::Child,
-    group: u32,
     path: PathBuf,
     connection: PathBuf,
 }
 
-impl DaemonRig {
-    fn signal_group_if_leader_running(&mut self, signal: libc::c_int) {
-        let group = self.group;
-        let _ = signal_if_leader_running(
-            || self.child.try_wait().map(|status| status.is_none()),
-            || signal_process_group(group, signal),
-        );
-    }
-}
-
 impl Drop for DaemonRig {
     fn drop(&mut self) {
-        let marker = self.path.to_string_lossy().into_owned();
-        self.signal_group_if_leader_running(libc::SIGTERM);
-        signal_marked_processes(&marker, libc::SIGTERM);
-        std::thread::sleep(Duration::from_millis(100));
-        self.signal_group_if_leader_running(libc::SIGKILL);
-        signal_marked_processes(&marker, libc::SIGKILL);
+        // Only the daemon this rig spawned is signalled, never its process group or anything
+        // found by its marker; the daemon stops the modules it supervises.
+        let _ = thalamus_harness_module::process_identity::signal_tokio_child(
+            &mut self.child,
+            libc::SIGTERM,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && matches!(self.child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let _ = self.child.start_kill();
         loop {
             match self.child.try_wait() {
@@ -502,61 +493,9 @@ impl Drop for DaemonRig {
                 Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             }
         }
+        report_marked_processes(&self.path.to_string_lossy());
         println!("MEASURE daemon evidence={}", self.path.display());
     }
-}
-
-fn signal_if_leader_running(
-    leader_is_running: impl FnOnce() -> std::io::Result<bool>,
-    signal_group: impl FnOnce() -> std::io::Result<()>,
-) -> std::io::Result<bool> {
-    if !leader_is_running()? {
-        return Ok(false);
-    }
-    signal_group()?;
-    Ok(true)
-}
-
-#[allow(unsafe_code)]
-fn signal_process_group(group: u32, signal: libc::c_int) -> std::io::Result<()> {
-    // SAFETY: killpg accepts integer identifiers; the group belongs to the live child.
-    if unsafe { libc::killpg(group as libc::pid_t, signal) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[test]
-fn daemon_rig_does_not_signal_group_after_leader_reaped() {
-    let mut leader = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-    let mut signal_attempts = 0;
-    let signalled_while_running = signal_if_leader_running(
-        || leader.try_wait().map(|status| status.is_none()),
-        || {
-            signal_attempts += 1;
-            Ok(())
-        },
-    )
-    .unwrap();
-    assert!(signalled_while_running);
-    assert_eq!(signal_attempts, 1);
-
-    leader.kill().unwrap();
-    leader.wait().unwrap();
-    let signalled_after_reap = signal_if_leader_running(
-        || leader.try_wait().map(|status| status.is_none()),
-        || {
-            signal_attempts += 1;
-            Ok(())
-        },
-    )
-    .unwrap();
-    assert!(!signalled_after_reap);
-    assert_eq!(
-        signal_attempts, 1,
-        "a reaped leader's process group must not be signalled"
-    );
 }
 
 async fn daemon_rig(program: Option<PathBuf>, extra_env: serde_json::Value) -> DaemonRig {
@@ -597,11 +536,9 @@ async fn daemon_rig(program: Option<PathBuf>, extra_env: serde_json::Value) -> D
     common::isolate_child_homes(command.as_std_mut(), &path);
     common::set_test_child_umask(command.as_std_mut());
     let child = command.spawn().unwrap();
-    let group = child.id().unwrap();
     let connection = path.join("runtime/subc-connection.json");
     let mut daemon = DaemonRig {
         child,
-        group,
         path,
         connection,
     };
@@ -989,24 +926,50 @@ fn control_child() {
     });
 }
 
-#[allow(unsafe_code)]
-fn signal_process(pid: u32, signal: libc::c_int) -> std::io::Result<()> {
-    // SAFETY: kill accepts integer identifiers and sends only the requested signal.
-    if unsafe { libc::kill(pid as libc::pid_t, signal) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+/// Reports processes whose listing line mentions `marker` and returns their PIDs. A marker in
+/// a command line or environment is no proof of who started a process, so none of them is
+/// signalled.
+fn report_marked_processes(marker: &str) -> Vec<u32> {
+    let pids: Vec<u32> = process_ids_with_marker(marker)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|pid| *pid != std::process::id())
+        .collect();
+    for pid in &pids {
+        eprintln!("process {pid} mentioning {marker} left running; it is not signalled");
     }
+    pids
 }
 
-fn signal_marked_processes(marker: &str, signal: libc::c_int) {
-    if let Some(pids) = process_ids_with_marker(marker) {
-        for pid in pids {
-            if pid != std::process::id() {
-                let _ = signal_process(pid, signal);
-            }
-        }
-    }
+/// Another of the user's processes can mention the rig's marker. Reporting the marked
+/// processes must leave it running.
+#[cfg(target_os = "linux")]
+#[test]
+fn marked_processes_are_reported_not_signalled() {
+    let marker = format!(
+        "split-spike-unrelated-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let mut unrelated = KillChild(
+        Command::new("sleep")
+            .arg("30")
+            .env("SPLIT_SPIKE_UNRELATED", &marker)
+            .spawn()
+            .unwrap(),
+    );
+    let listed = wait_for_process_marker(&marker, true, Duration::from_secs(5))
+        .expect("kernel process listing was unavailable");
+    assert_eq!(listed, [unrelated.id()]);
+    assert_eq!(report_marked_processes(&marker), [unrelated.id()]);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        unrelated.try_wait().unwrap().is_none(),
+        "reporting marked processes signalled one"
+    );
 }
 
 fn process_ids_with_marker(marker: &str) -> Option<Vec<u32>> {
@@ -1073,10 +1036,9 @@ fn control_child_dies_when_test_panics() {
     let exited_during_unwind = wait_for_process_marker(&marker, false, Duration::from_secs(2))
         .is_some_and(|remaining| remaining.is_empty());
     if !exited_during_unwind {
-        // Keep a failed regression from leaving its deliberately TERM-resistant child behind.
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", "--", &child_pid.to_string()])
-            .status();
+        // The guard that owned the child has been dropped, so its PID is no longer reserved
+        // and is not signalled from here; the TERM-resistant child is reported instead.
+        report_marked_processes(&marker);
     }
     let panic_result = panic_thread.join();
     let child_gone = wait_for_process_marker(&marker, false, Duration::from_secs(2))

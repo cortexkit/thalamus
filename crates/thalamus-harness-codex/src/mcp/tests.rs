@@ -521,7 +521,10 @@ async fn invalid_catalogs_and_deadlines_are_rejected_before_listening() {
 /// while the test thread blocks on Codex.
 pub(crate) struct LiveFront {
     pub(crate) server: McpServer,
+    // Read only by the Linux-only live tests; the macOS test build still constructs it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) owners: Arc<Owners>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) carrier: Arc<Carrier>,
     // Declared last so it is dropped after the server's accept task is aborted.
     _runtime: tokio::runtime::Runtime,

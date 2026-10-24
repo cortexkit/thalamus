@@ -98,6 +98,7 @@ impl PiSessionDriver {
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(Error::Refused("session_already_owned"));
         }
+        let lock = host::ManagedOwnership::from_locked_file(lock);
         let session_dir = root.join("sessions");
         host::private_dir(&session_dir)?;
         let mut binding = PiSessionBinding {

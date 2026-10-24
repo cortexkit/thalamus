@@ -35,6 +35,11 @@ panic = "unwind"
 [profile.dev]
 panic = "unwind"
 
+# Large unit-test fixtures spend most of their time in hashing, JSON and SQLite.
+# Optimise dependencies without slowing rebuilds of the workspace crates we edit.
+[profile.dev.package."*"]
+opt-level = 2
+
 [workspace.dependencies]
 # Sibling contract crates are git-rev dependencies pinned to a specific pushed
 # commit, not local relative paths. Relative `../sibling` paths only resolve when
@@ -71,17 +76,17 @@ panic = "unwind"
 # from a fresh clone. When re-pinning after such a rewrite, compare the `crates/`
 # tree hash at the old and new revs rather than the full tree, since the consumed
 # code can be identical while docs differ.
-subc-protocol = "=0.32.9"
-subc-transport = "=0.13.0"
-subc-client-rs = "=0.30.6"
+subc-protocol = "=0.33.0"
+subc-transport = "=0.14.0"
+subc-client-rs = "=0.31.0"
 subc-os = "0.1.15"
 # Claude Code's asynchronous compaction: compaction-provider is the gateway's contract
 # with Magic Context, and llm-runner defines the history reads and message tags the
 # gateway serves as the session's runner (the gateway assigns the tags itself).
-cortexkit-role-compaction-provider = "=0.5.1"
-cortexkit-role-tool-provider = "=0.10.1"
+cortexkit-role-compaction-provider = "=0.6.0"
+cortexkit-role-tool-provider = "=0.11.0"
 cortexkit-role-agent-data = "0.1"
-cortexkit-role-llm-runner = "=0.5.2"
+cortexkit-role-llm-runner = "=0.6.2"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.
 cortexkit-paths = "=0.1.2"
 
@@ -94,7 +99,7 @@ cortexkit-paths = "=0.1.2"
 broca-ck = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
 broca-provider = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
 cortexkit-anthropic-policy = "=0.1.0"
-cortexkit-claustrum-client = "=0.7.0"
+cortexkit-claustrum-client = "=0.7.3"
 
 # Managed storage crates share a crates.io source so the daemon's HELLO_ACK
 # descriptor and the leased store opener use the same StorageDescriptor type.
@@ -169,4 +174,4 @@ tokio-stream = "0.1"
 # commit lacks a linked subc crate or declares an older version of it than Cargo.lock.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "81f6f4a22bf0b8c11fde1d0c79d03747442523b5"
+rev = "5353a1589878dcb77c226bd037b11d954dc0bdb1"

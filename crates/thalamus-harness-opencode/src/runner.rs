@@ -58,6 +58,11 @@ pub trait Clock: Send + Sync {
 pub trait Admission: Send + Sync {
     fn admitted(&self, native_id: &NativeSessionId) -> bool;
 }
+/// Durable file parts resolved at the same handoff as the delivery's saved text.
+/// The default text-only runner does not need an upload store.
+pub trait PromptFiles: Send + Sync {
+    fn files(&self, delivery_id: &str) -> Result<Vec<Value>, String>;
+}
 struct Unadmitted;
 impl Admission for Unadmitted {
     fn admitted(&self, _: &NativeSessionId) -> bool {
@@ -80,6 +85,7 @@ pub struct RunnerOptions {
     /// input): each OpenCode built-in the session's plan did not register, switched off.
     pub tools: Option<Value>,
     pub admission: Arc<dyn Admission>,
+    pub files: Option<Arc<dyn PromptFiles>>,
     pub open_timeout: Duration,
     pub http_timeout: Duration,
     pub currentness_timeout: Duration,
@@ -97,6 +103,7 @@ impl Default for RunnerOptions {
             host_directory: None,
             tools: None,
             admission: Arc::new(Unadmitted),
+            files: None,
             open_timeout: Duration::from_secs(30),
             http_timeout: Duration::from_secs(5),
             currentness_timeout: Duration::from_secs(1),
@@ -277,14 +284,21 @@ impl Runner {
             )
             .await
     }
-    fn matches(receipt: &Receipt, handle: &SessionHandle, row: &Value) -> bool {
+    fn matches(&self, receipt: &Receipt, handle: &SessionHandle, row: &Value) -> bool {
         let Some(ids) = &receipt.host_metadata else {
             return false;
         };
         let Some(parts) = row.get("parts").and_then(Value::as_array) else {
             return false;
         };
-        if parts.len() != 1 {
+        let Ok(files) = self.prompt_files(receipt) else {
+            return false;
+        };
+        if parts.len() != 1 + files.len()
+            || !parts.iter().skip(1).zip(&files).all(|(stored, file)| {
+                file_part_matches(stored, file, &ids.message_id.0, &handle.native_id.0)
+            })
+        {
             return false;
         }
         let part = &parts[0];
@@ -304,6 +318,21 @@ impl Runner {
                 == synthetic
             && (part.get("synthetic").is_none() || part["synthetic"].is_boolean())
             && (part.get("ignored").is_none() || part["ignored"] == false)
+    }
+    fn prompt_files(&self, receipt: &Receipt) -> Result<Vec<Value>, RunnerError> {
+        if receipt.request.origin == DeliveryOrigin::SystemNotice {
+            return Ok(Vec::new());
+        }
+        self.inner
+            .options
+            .files
+            .as_ref()
+            .map(|files| {
+                files
+                    .files(&receipt.request.delivery_id.0)
+                    .map_err(|_| RunnerError::InvalidResponse)
+            })
+            .unwrap_or_else(|| Ok(Vec::new()))
     }
     fn land(&self, receipt: &Receipt) -> Result<Receipt, RunnerError> {
         if receipt.state == ReceiptState::Accepted {
@@ -347,7 +376,7 @@ impl Runner {
             .as_ref()
             .ok_or(RunnerError::InvalidResponse)?;
         if let Ok(Some(row)) = self.exact_history(&state.checkpoint.handle, ids).await {
-            if Self::matches(receipt, &state.checkpoint.handle, &row) {
+            if self.matches(receipt, &state.checkpoint.handle, &row) {
                 let landed = self.land(receipt)?;
                 self.emit(
                     state,
@@ -502,7 +531,7 @@ impl Runner {
             .as_ref()
             .ok_or(RunnerError::InvalidResponse)?;
         match self.exact_history(&state.checkpoint.handle, ids).await {
-            Ok(Some(row)) if Self::matches(&receipt, &state.checkpoint.handle, &row) => {
+            Ok(Some(row)) if self.matches(&receipt, &state.checkpoint.handle, &row) => {
                 let landed = self.land(&receipt)?;
                 self.emit(
                     state,
@@ -538,6 +567,7 @@ impl Runner {
             self.inner.options.variant.as_deref(),
             self.inner.options.tools.as_ref(),
         );
+        append_files(&mut body, self.prompt_files(&receipt)?);
         let route = if notice {
             body["noReply"] = json!(true);
             "message"
@@ -584,7 +614,7 @@ impl Runner {
         }
         let in_flight = self.record(&receipt.request.delivery_id)?;
         match self.exact_history(&state.checkpoint.handle, ids).await {
-            Ok(Some(row)) if Self::matches(&receipt, &state.checkpoint.handle, &row) => {
+            Ok(Some(row)) if self.matches(&receipt, &state.checkpoint.handle, &row) => {
                 let landed = self.land(&in_flight)?;
                 self.emit(
                     state,
@@ -716,9 +746,109 @@ fn prompt_body(
     body
 }
 
+/// Whether `stored`, a part of a user row in OpenCode's history, is the file part the
+/// runner sent as `sent` in that message.
+///
+/// OpenCode 1.18.35 may re-encode an image before it saves the message: every image
+/// file part passes through `Image.normalize` (packages/opencode/src/session/prompt.ts,
+/// in `createUserMessage`), which resizes and re-encodes, as PNG or JPEG, an image whose
+/// base64 is over 5 MiB or whose sides are over 2000 pixels
+/// (packages/opencode/src/image/image.ts). The saved image then has other bytes, and
+/// possibly another image type, than the one sent. The row is still the runner's: the
+/// message id is the runner's own and the text part must match byte for byte. So a sent
+/// image is matched by an image data URL in the same position; every other file must be
+/// stored exactly as sent.
+pub fn file_part_matches(stored: &Value, sent: &Value, message_id: &str, native_id: &str) -> bool {
+    let ours = stored["type"] == "file"
+        && stored["messageID"] == message_id
+        && stored["sessionID"] == native_id;
+    let image = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|mime| mime.starts_with("image/"))
+    };
+    if image(&sent["mime"]) && image(&stored["mime"]) {
+        return ours
+            && stored["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("data:image/"));
+    }
+    ours && stored["mime"] == sent["mime"] && stored["url"] == sent["url"]
+}
+
+fn append_files(body: &mut Value, files: Vec<Value>) {
+    body["parts"]
+        .as_array_mut()
+        .expect("prompt parts")
+        .extend(files);
+}
+
 #[cfg(test)]
 mod prompt_body_tests {
     use super::*;
+    #[test]
+    fn a_sent_image_opencode_re_encoded_still_confirms_its_file_part() {
+        let sent = json!({"type":"file","mime":"image/webp","url":"data:image/webp;base64,YWJj"});
+        let stored = |mime: &str, url: &str| json!({"type":"file","mime":mime,"url":url,"messageID":"msg_1","sessionID":"ses_1"});
+        // Stored exactly as sent, and as OpenCode's resize saves it: other bytes, as JPEG.
+        assert!(file_part_matches(
+            &stored("image/webp", "data:image/webp;base64,YWJj"),
+            &sent,
+            "msg_1",
+            "ses_1"
+        ));
+        assert!(file_part_matches(
+            &stored("image/jpeg", "data:image/jpeg;base64,eHl6"),
+            &sent,
+            "msg_1",
+            "ses_1"
+        ));
+        // Never another message's part, a URL that is not image data, or a non-image.
+        let resized = stored("image/jpeg", "data:image/jpeg;base64,eHl6");
+        assert!(!file_part_matches(&resized, &sent, "msg_2", "ses_1"));
+        assert!(!file_part_matches(&resized, &sent, "msg_1", "ses_2"));
+        assert!(!file_part_matches(
+            &stored("image/png", "file:///tmp/a.png"),
+            &sent,
+            "msg_1",
+            "ses_1"
+        ));
+        let pdf = json!({"type":"file","mime":"application/pdf","url":"data:application/pdf;base64,cGRm"});
+        assert!(file_part_matches(
+            &stored("application/pdf", "data:application/pdf;base64,cGRm"),
+            &pdf,
+            "msg_1",
+            "ses_1"
+        ));
+        assert!(!file_part_matches(
+            &stored("application/pdf", "data:application/pdf;base64,eHl6"),
+            &pdf,
+            "msg_1",
+            "ses_1"
+        ));
+        assert!(!file_part_matches(&resized, &pdf, "msg_1", "ses_1"));
+    }
+    #[test]
+    fn uploaded_files_follow_text_and_empty_files_preserve_prompt_bytes() {
+        let ids = HostDeliveryMetadata {
+            encoding: ENCODING.into(),
+            message_id: MessageId("msg_1".into()),
+            part_id: "prt_1".into(),
+        };
+        let mut body = prompt_body(&ids, "hello", false, None, None, None);
+        append_files(&mut body, Vec::new());
+        assert_eq!(
+            body.to_string(),
+            r#"{"messageID":"msg_1","parts":[{"id":"prt_1","synthetic":false,"text":"hello","type":"text"}]}"#
+        );
+        let files = vec![
+            json!({"type":"file","mime":"image/png","url":"data:image/png;base64,YWJj"}),
+            json!({"type":"file","mime":"application/pdf","url":"data:application/pdf;base64,cGRm"}),
+        ];
+        append_files(&mut body, files.clone());
+        assert_eq!(body["parts"].as_array().unwrap()[1..], files);
+        assert_eq!(body["parts"][0]["text"], "hello");
+    }
     #[test]
     fn every_prompt_carries_the_session_variant_beside_its_model() {
         let ids = HostDeliveryMetadata {

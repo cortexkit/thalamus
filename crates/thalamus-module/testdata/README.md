@@ -1,35 +1,31 @@
 # Gateway test data
 
-## `role-describe-compaction-provider.json`: a converted stand-in
+## `role-describe-compaction-provider.ck-mc-203fea8b.json`: Magic Context's served describe
 
-The gateway's reminder tests, and the `cc_step_replay` probe's reminder mode
-(`probes/cc_step_replay/src/bin/fake-async-provider.rs`), need Magic Context's
-`role.describe` answer with its reminder-template catalog. The only real one we
-hold is a capture from ck-mc 0.49.11, which speaks llm-runner 0.3:
-`role-describe-compaction-provider.ck-mc-0.3.json`, SHA-256
-`b67bc15512dffe02a7f1273b9cd01ea47469c86dae97f3c350c33681311228ac`.
+The gateway's reminder tests (`src/reminders/tests.rs`, `src/runner_read/tests.rs`),
+the `cc_step_replay` probe's reminder mode
+(`probes/cc_step_replay/src/bin/fake-async-provider.rs`) and the Claude Code live
+reminder probe (`probes/claude-code/reminder_live_probe.mjs`) need Magic Context's
+`role.describe` answer with its reminder-template catalog. This file is that answer
+as the ck-mc build that ships serves it (`implementation_version` `ck-mc 0.49.13`),
+speaking the 0.5 contracts: 77 reminder templates with 77 declared digests, one
+`ttl_ms` of 300000, tag slots that name parts by identity (`part_tag`), and
+`setup_descends_from: true`.
 
-llm-runner 0.4.0 no longer decodes that catalog. A template slot that named a
-tag number (`{"type": "tag"}`) is now spelled `{"type": "part_tag"}` and takes a
-`{mid, part}` value instead of `§N§`, and every affected template's
-`template_digest` changes with the spelling.
+- **Source:** `crates/mc-module/testdata/role-describe-compaction-provider.json` in
+  `cortexkit/magic-context` at commit `203fea8b8c742a824421bcbce885865caf69d7c2`.
+  ck-mc's mc-module describe test keeps that file byte-identical to the answer the
+  module serves.
+- **Copied byte for byte:** 44,221 bytes, no trailing newline, SHA-256
+  `c37fe5eca467740623122707f59780d5ff384ec02d55f07aa87daee817dec951`.
+- **Verify:** `shasum -a 256 role-describe-compaction-provider.ck-mc-203fea8b.json`
+  here should print that SHA-256. The unit test
+  `reminders::tests::reminder_fixture_is_ck_mc_203fea8b_describe_byte_for_byte`
+  pins the length and SHA-256, so an edited file fails the suite.
 
-`role-describe-compaction-provider.json` is therefore a **mechanical conversion**
-of that capture, not something ck-mc produced. The conversion respells each `tag`
-slot as `part_tag` and recomputes each declared digest with llm-runner 0.4.0's own
-`delivery_order::template_digest`. It changes nothing else: template ids and texts,
-the other slots, delivery modes and every other describe member keep their
-captured values.
-
-- The conversion is `reminder_fixture_conversion.rs`. Regenerate the file with
-  `cargo run -p thalamus-module --example convert-reminder-fixture`, which prints
-  both files' SHA-256.
-- The unit test
-  `reminders::tests::reminder_fixture_is_the_mechanical_conversion_of_the_ck_mc_capture`
-  pins the capture's SHA-256 and checks that the committed file equals the
-  conversion's output, so the two cannot drift apart.
-
-**Replace it with ck-mc's real 0.4.0 describe when that build is available.** The
-swap is a gate before the gateway goes live. If the tests fail against the real
-catalog, that is a finding about the gateway or the catalog, not a reason to
-adjust the real file.
+**Never edit this file.** Magic Context sends a new path and checksum whenever its
+describe changes. Replace the whole file with the new one, rename it after the new
+ck-mc commit, update the loaders above and the pinned length and SHA-256, and
+update the source line here. If a test fails against the new catalog, find out
+whether the gateway or the describe is wrong. Do not change the file to make the
+test pass.

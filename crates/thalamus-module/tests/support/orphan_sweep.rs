@@ -1,27 +1,28 @@
-//! Startup sweep for daemons and gateways left behind by killed runs of this harness.
+//! Startup report of daemons and gateways left behind by killed runs of this harness.
 //!
-//! Each test starts a real `ck-subc` daemon in its own process group, and the daemon
-//! supervises a `ck-thalamus` gateway. `RealDaemon`'s `Drop` kills that group, so an
-//! ordinary finish leaves nothing. A harness killed outright (a nextest timeout, Ctrl-C,
-//! SIGKILL) never runs `Drop`: the daemon survives, reparented, and keeps its gateway
-//! alive, respawning it if only the gateway dies. Cleanup that runs at exit cannot cover
-//! being killed; the next start is the only point that always arrives. An orphan matters
-//! beyond the process: it holds loopback ports, a SQLite lease and open files under a
-//! directory an operator may be about to reclaim.
+//! Each test starts a real `ck-subc` daemon, and the daemon supervises a `ck-thalamus`
+//! gateway. `RealDaemon`'s `Drop` stops the daemon it spawned, so an ordinary finish leaves
+//! nothing. A harness killed outright (a nextest timeout, Ctrl-C, SIGKILL) never runs `Drop`:
+//! the daemon survives, reparented, and keeps its gateway alive. Such leftovers are found by
+//! reading the process table, and a listing proves nothing about who created a process or
+//! whether its PID still names it, so they are reported and never signalled. Destructive
+//! real-daemon runs happen on the Linux build server, where a leftover goes with the job.
 
 use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
 #[cfg(target_os = "macos")]
 use std::collections::HashMap;
 
-/// One process that the sweep signalled, with the listing line that condemned it.
-pub struct Reaped {
+/// One leftover process the report found, with the listing line that names it.
+#[derive(Debug)]
+pub struct Orphan {
     pub pid: u32,
+    pub kind: Kind,
     pub line: String,
 }
 
@@ -39,59 +40,47 @@ pub enum Kind {
     Gateway,
 }
 
-/// Kill the daemons and gateways that earlier, killed runs of this harness left behind.
+/// Reports the daemons and gateways that earlier, killed runs of this harness left behind.
+/// Reads only; never signals.
 ///
 /// A process qualifies only if it lies under `runs_root` -- a daemon by its
 /// `XDG_DATA_HOME` or `XDG_RUNTIME_DIR`, a gateway by its `--subc` path -- AND the test
 /// process that created its run directory is no longer running. The first condition
-/// is the boundary against everything that is not this harness: the production daemon
-/// and gateway, and other repositories' test daemons built from the same `ck-subc`
-/// sources, all live elsewhere. The second protects runs that are still in progress:
-/// nextest runs each test in its own process, concurrently, so a sweep at one test's
-/// start sees other tests' live daemons under the same root.
+/// keeps the report to this harness: the production daemon and gateway, and other
+/// repositories' test daemons built from the same `ck-subc` sources, all live elsewhere.
+/// The second leaves out runs that are still in progress: nextest runs each test in its
+/// own process, concurrently, so a report at one test's start sees other tests' live
+/// daemons under the same root.
 ///
-/// Daemons are killed first. The daemon is what keeps a gateway alive and respawns it,
-/// so a gateway killed while its daemon lives simply comes back. Once the daemon is gone
-/// the gateway sees its control connection close and exits by itself; the sweep then
-/// lists again for a bounded time and kills any matching gateway still standing, which
-/// covers a gateway orphaned on its own and one that has not yet noticed.
-///
-/// Returns what was signalled. Any failure to list processes ends the sweep quietly: a
-/// missed sweep costs one stale process that the next run will find, while refusing to
-/// start costs every test in the file.
-pub fn sweep(runs_root: &Path) -> Vec<Reaped> {
-    const GATEWAY_WINDOW: Duration = Duration::from_secs(5);
-    let mut reaped = Vec::new();
+/// Any failure to list processes ends the report quietly with nothing found.
+pub fn sweep(runs_root: &Path) -> Vec<Orphan> {
     let Some(marker) = runs_root.to_str().map(|root| root.trim_end_matches('/')) else {
-        return reaped;
+        return Vec::new();
     };
     let Some(listing) = process_listing(runs_root) else {
-        return reaped;
+        return Vec::new();
     };
-    let found = orphans(&listing, marker);
-    if found.is_empty() {
-        return reaped;
+    report(&listing, marker)
+}
+
+/// The leftovers in `listing`, each logged; pure over the listing apart from that log.
+pub fn report(listing: &str, marker: &str) -> Vec<Orphan> {
+    let found: Vec<Orphan> = orphans(listing, marker)
+        .into_iter()
+        .map(|(process, kind)| Orphan {
+            pid: process.pid,
+            kind,
+            line: process.command,
+        })
+        .collect();
+    for orphan in &found {
+        eprintln!(
+            "{:?} {} from an earlier killed run left running; it was found by listing \
+             processes, not created by this run, so it is not signalled: {}",
+            orphan.kind, orphan.pid, orphan.line
+        );
     }
-    for (process, kind) in &found {
-        if *kind == Kind::Daemon {
-            kill(process, &mut reaped);
-        }
-    }
-    let deadline = Instant::now() + GATEWAY_WINDOW;
-    while let Some(listing) = process_listing(runs_root) {
-        let left = orphans(&listing, marker);
-        if left.is_empty() {
-            break;
-        }
-        for (process, _) in &left {
-            kill(process, &mut reaped);
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    reaped
+    found
 }
 
 const MIN_FINISHED_RUN_AGE: Duration = Duration::from_secs(60 * 60);
@@ -342,22 +331,6 @@ fn command_mentions_path(command: &str, path: &Path) -> bool {
     })
 }
 
-// Signals the process directly. Spawning `/bin/kill` would put a subprocess launch in
-// front of the first test, and on macOS a launch can stall for tens of seconds.
-#[allow(unsafe_code)]
-fn kill(process: &Listed, reaped: &mut Vec<Reaped>) {
-    let Ok(pid) = libc::pid_t::try_from(process.pid) else {
-        return;
-    };
-    // SAFETY: kill(2) takes plain integers and touches no memory of this process. A pid
-    // that has already exited fails with ESRCH, which leaves nothing to reap.
-    let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
-    reaped.push(Reaped {
-        pid: process.pid,
-        line: process.command.clone(),
-    });
-}
-
 /// Every orphan of this harness in `listing`, with what kind of process it is.
 ///
 /// Pure over the listing text so the whole decision -- which processes are this
@@ -543,6 +516,8 @@ pub use process_listing::process_listing;
 #[cfg(test)]
 mod sweep_tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    use std::time::Instant;
 
     #[cfg(target_os = "linux")]
     use std::{
@@ -1018,6 +993,73 @@ mod sweep_tests {
                 (60000, Kind::Gateway)
             ],
             "only the dead harness's daemon and the gateways without a live owner are orphans"
+        );
+    }
+
+    /// A daemon line of a run whose owner is gone, naming `pid` and launched from
+    /// `executable`.
+    fn dead_owner_daemon(pid: u32, executable: &str) -> String {
+        format!(
+            "{pid} {executable} XDG_DATA_HOME={}/data\n",
+            run_dir(53_534)
+        )
+    }
+
+    /// A process of this test stands in for whatever the listing names; the report must find
+    /// it as an orphan and leave it running.
+    #[cfg(target_os = "linux")]
+    fn assert_reported_and_left_running(listing: impl Fn(u32) -> String) {
+        let mut stand_in = ChildGuard(Command::new("sleep").arg("30").spawn().unwrap());
+        let pid = stand_in.0.id();
+        let found = report(&listing(pid), RUNS_ROOT);
+        assert_eq!(
+            found.iter().map(|orphan| orphan.pid).collect::<Vec<_>>(),
+            [pid],
+            "{found:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            stand_in.0.try_wait().unwrap().is_none(),
+            "the orphan report signalled a process it did not create"
+        );
+    }
+
+    /// The PID in a listing can belong to another process by the time anything acts on it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn report_leaves_a_reused_listing_pid_running() {
+        assert_reported_and_left_running(|pid| {
+            dead_owner_daemon(pid, "/tmp/ckdev-run/bin/ckdev-subc")
+        });
+    }
+
+    /// A partial listing that omits a live owner makes its run look orphaned.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn report_leaves_a_live_run_with_a_missing_owner_row_running() {
+        assert_reported_and_left_running(|pid| {
+            dead_owner_daemon(pid, "/tmp/ckdev-run/bin/ckdev-subc")
+        });
+        // With the owner's row present, even without a command, the run is not an orphan.
+        let listing = format!("{}53534 \n", dead_owner_daemon(4400, "/x/ckdev-subc"));
+        assert!(report(&listing, RUNS_ROOT).is_empty());
+    }
+
+    /// An environment marker says nothing about where the executable came from.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn report_leaves_a_marker_only_process_running() {
+        assert_reported_and_left_running(|pid| dead_owner_daemon(pid, "/shared/ckdev-subc"));
+    }
+
+    /// PID 0 in a listing would mean this test's own process group to kill(2). The report
+    /// returns it like any other row and signals nothing, so this test survives to assert.
+    #[test]
+    fn report_of_pid_zero_signals_nothing() {
+        let found = report(&dead_owner_daemon(0, "/shared/ckdev-subc"), RUNS_ROOT);
+        assert_eq!(
+            found.iter().map(|orphan| orphan.pid).collect::<Vec<_>>(),
+            [0]
         );
     }
 }

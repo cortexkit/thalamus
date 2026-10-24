@@ -211,6 +211,7 @@ impl Tx<'_> {
             params![self.session_ref, lineage, cut.first_ordinal],
         )?;
         self.tx.execute("DELETE FROM harness_runner_entry_media WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3", params![self.session_ref,lineage,cut.first_ordinal])?;
+        self.tx.execute("DELETE FROM harness_runner_media WHERE session_ref=?1 AND lineage=?2 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1 AND e.lineage=?2 AND e.mid=harness_runner_media.mid)", params![self.session_ref,lineage])?;
         self.tx.execute("DELETE FROM harness_runner_entry_part WHERE session_ref=?1 AND lineage=?2 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1 AND e.lineage=?2 AND e.mid=harness_runner_entry_part.mid)", params![self.session_ref,lineage])?;
         self.tx.execute("DELETE FROM harness_runner_window_tag WHERE session_ref=?1 AND lineage=?2 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1 AND e.lineage=?2 AND e.mid=harness_runner_window_tag.mid)", params![self.session_ref,lineage])?;
         self.prune_window_facts(lineage)?;
@@ -518,6 +519,39 @@ mod tests {
                 .collect::<Vec<_>>(),
             [first, first + 1]
         );
+    }
+
+    #[tokio::test]
+    async fn cut_reclaims_media_index_rows_with_their_messages() {
+        let (f, s) = setup().await;
+        let mut old = message("m0");
+        old["parts"].as_array_mut().unwrap().push(json!({"id":"photo","type":"file","mime":"image/png","url":"data:image/png;base64,aGk="}));
+        let assigned = ingest(
+            &f.runner.store,
+            &s,
+            &[old, message("m1"), message("m2")],
+            None,
+        );
+        let digest = cortexkit_role_llm_runner::content_digest::sha256_hex(b"hi");
+        assert!(f
+            .runner
+            .store
+            .snapshot(&s.key, |tx| tx.indexed_media(&s.lineage, &digest))
+            .unwrap()
+            .is_some());
+        ingest(&f.runner.store, &s, &[], Some(&cut(assigned[2].ordinal)));
+        assert!(f
+            .runner
+            .store
+            .snapshot(&s.key, |tx| tx.indexed_media(&s.lineage, &digest))
+            .unwrap()
+            .is_none());
+        assert!(f
+            .runner
+            .store
+            .snapshot(&s.key, |tx| tx.message_assignment("m0"))
+            .unwrap()
+            .is_some());
     }
 
     fn prompt(mid: &str, model: &str) -> Value {

@@ -61,7 +61,7 @@ impl Drop for RecoveryPass<'_> {
     }
 }
 
-fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row]) -> bool {
+fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row], files: &[Value]) -> bool {
     let Some(ids) = &receipt.host_metadata else {
         return false;
     };
@@ -70,9 +70,22 @@ fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row]) -> bool {
             return false;
         }
         let value: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
-        let Some(parts) = value["parts"].as_array().filter(|p| p.len() == 1) else {
+        let Some(parts) = value["parts"]
+            .as_array()
+            .filter(|p| p.len() == 1 + files.len())
+        else {
             return false;
         };
+        if !parts.iter().skip(1).zip(files).all(|(stored, file)| {
+            thalamus_harness_opencode::runner::file_part_matches(
+                stored,
+                file,
+                &ids.message_id.0,
+                native_id,
+            )
+        }) {
+            return false;
+        }
         let part = &parts[0];
         value["info"]["sessionID"] == native_id
             && part["id"] == ids.part_id
@@ -493,7 +506,7 @@ impl Runner {
         Ok(())
     }
 
-    /// Reconcile host history and commit any replacement with its durable transition.
+    /// Reconcile outstanding receipts and open runs from indexed window witnesses.
     /// Answers the host state the observation found, or `Unknown` when it has no usable
     /// one: it did not ask the host, or the host's state could not be read.
     async fn observe_inner(
@@ -701,6 +714,7 @@ impl Runner {
                     changed_runs.insert(active.run_id.clone());
                 } else {
                     runs.push(RunRecord {
+                        held_calls: Vec::new(),
                         tag_rendered: session.render_tags,
                         directives: send.directives.clone().unwrap_or_default(),
                         run_id: send.run_id.clone(),
@@ -889,7 +903,17 @@ impl Runner {
                     }
                 }
                 let landed = evidence.is_some_and(|row| {
-                    history_confirms(&receipt, &host.native_id.0, &parse_rows(vec![row]))
+                    self.store
+                        .delivery_files(&receipt.request.delivery_id.0)
+                        .ok()
+                        .is_some_and(|files| {
+                            history_confirms(
+                                &receipt,
+                                &host.native_id.0,
+                                &parse_rows(vec![row]),
+                                &files,
+                            )
+                        })
                 });
                 let resolved = if landed {
                     Some(ReceiptState::Landed {
@@ -979,6 +1003,7 @@ impl Runner {
                                 &receipt,
                                 &host.native_id.0,
                                 &parse_rows(vec![raw.clone()]),
+                                &self.store.delivery_files(&receipt.request.delivery_id.0)?,
                             ) {
                                 let value: Value = serde_json::from_str(raw.get())?;
                                 let delivery=send.ordered.as_ref().and_then(|order| order.landed_as).map(|mode| serde_json::to_string(&cortexkit_role_llm_runner::delivery_order::EntryDelivery::new(mode)).expect("delivery JSON"));
@@ -1246,6 +1271,24 @@ impl Runner {
                 session.last_activity = now;
                 events
                     .push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
+            }
+        }
+        let held = self.host.held_calls(&session.key).await;
+        for run in runs.iter_mut().filter(|r| r.lineage == session.lineage) {
+            let calls = if run.state == "active" {
+                held.clone()
+            } else {
+                Vec::new()
+            };
+            if run.held_calls != calls {
+                run.held_calls = calls;
+                changed_runs.insert(run.run_id.clone());
+                let mut event =
+                    json!({"event":"run_status", "run_id":run.run_id, "state":run.state});
+                if !run.held_calls.is_empty() {
+                    event["held_calls"] = json!(run.held_calls);
+                }
+                events.push(event);
             }
         }
         for (index, send) in sends.iter_mut().enumerate() {

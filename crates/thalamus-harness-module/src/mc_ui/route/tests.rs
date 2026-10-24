@@ -28,6 +28,32 @@ fn scoped_ui_route_names_the_admitted_session_and_module_identity() {
 }
 
 #[test]
+fn ui_route_carries_optional_project_attribution_without_changing_the_scope() {
+    let mut scope: SessionScope = serde_json::from_value(
+        serde_json::json!({"owner":"reserved:prefrontal-core","ref":"relay-agent","epoch":11}),
+    )
+    .unwrap();
+    let plain = subc::open_body(
+        &scope,
+        std::path::Path::new("/project"),
+        "opencode",
+        "session",
+        "nonce",
+    );
+    assert!(plain["identity"].get("project_id").is_none());
+    scope.project_id = Some("opaque-project".into());
+    let attributed = subc::open_body(
+        &scope,
+        std::path::Path::new("/project"),
+        "opencode",
+        "session",
+        "nonce",
+    );
+    assert_eq!(attributed["identity"]["project_id"], "opaque-project");
+    assert_eq!(attributed["scope"], plain["scope"]);
+}
+
+#[test]
 fn diagnostic_warning_sanitizes_upstream_code_and_never_logs_the_message() {
     let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = warnings.clone();

@@ -10,6 +10,8 @@ use std::{
 #[derive(Default)]
 pub(crate) struct ReferenceLocks {
     references: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    #[cfg(test)]
+    pub(crate) acquisitions: Mutex<Option<std::sync::mpsc::Sender<(String, bool)>>>,
 }
 impl ReferenceLocks {
     pub(crate) fn reference(&self, reference: &str) -> Arc<Mutex<()>> {
@@ -56,9 +58,17 @@ pub(crate) fn request<T>(
     refs.sort();
     refs.dedup();
     let locks: Vec<_> = refs.iter().map(|r| shared.reference(r)).collect();
-    let _guards: Vec<_> = locks
+    let _guards: Vec<_> = refs
         .iter()
-        .map(|l| {
+        .zip(&locks)
+        .map(|(_reference, l)| {
+            // Report actual contention before blocking, so concurrency tests can
+            // wait for a competing request rather than guess when it was scheduled.
+            #[cfg(test)]
+            if let Some(observer) = shared.acquisitions.lock().unwrap().as_ref() {
+                let blocked = matches!(l.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+                let _ = observer.send((_reference.clone(), blocked));
+            }
             if request.op() == role::Op::Activate {
                 l.try_lock().map_err(|e| match e {
                     std::sync::TryLockError::WouldBlock => {

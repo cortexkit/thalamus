@@ -24,9 +24,7 @@
 //! already inside the append) are moved onto the neighbouring host messages or
 //! dropped before they reach the shim.
 use super::*;
-#[cfg(test)]
-use crate::bridge::shim::InsertPosition;
-use crate::bridge::shim::{Edit, Field};
+use crate::bridge::shim::{Edit, Field, InsertPosition};
 use crate::compaction::opencode::DELIVERED_SEND;
 #[cfg(test)]
 use cortexkit_role_llm_runner::delivery_order::Boundary;
@@ -149,21 +147,36 @@ pub(super) fn carrier(message: &Value) -> Option<(String, u32, String)> {
 }
 
 /// The id of a send's own transcript entry. Send ids are unique within a session.
-fn entry_mid(send_id: &str) -> String {
+pub(super) fn entry_mid(send_id: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(send_id.as_bytes());
     let hex: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
     format!("thalamus-send-{hex}")
 }
 
-/// The send's own transcript entry: a user message holding its text, marked as the
-/// runner's (see [`DELIVERED_SEND`]).
-fn entry(send_id: &str, native: &str, mid: &str, call_key: &str, text: &str, at: u64) -> String {
+/// The send's own transcript entry: a user message holding its text and ordered
+/// files, marked as the runner's (see [`DELIVERED_SEND`]).
+pub(super) fn entry(
+    send_id: &str,
+    native: &str,
+    mid: &str,
+    call_key: &str,
+    text: &str,
+    at: u64,
+    files: Vec<Value>,
+) -> String {
     let delivered = EntryDelivery::new(Mode::ToolResult).with_call_key(call_key);
     let mut info = json!({"id": mid, "sessionID": native, "role": "user", "time": {"created": at}});
     info[DELIVERED_SEND] =
         json!({"send_id": send_id, "mode": delivered.mode, "call_key": delivered.call_key});
-    json!({"info": info, "parts": [{"id": format!("runner:{mid}:text"), "type": "text", "text": text}]}).to_string()
+    let mut parts = vec![json!({"id": format!("runner:{mid}:text"), "type": "text", "text": text})];
+    for (index, mut file) in files.into_iter().enumerate() {
+        file["id"] = json!(format!("runner:{mid}:file:{index}"));
+        file["messageID"] = json!(mid);
+        file["sessionID"] = json!(native);
+        parts.push(file);
+    }
+    json!({"info": info, "parts": parts}).to_string()
 }
 
 /// The landings of a lineage's sends, in the order they were delivered.
@@ -181,24 +194,42 @@ pub(super) fn landings<'a>(
     found
 }
 
-/// The `append` edits that replay every delivered send of the lineage.
+/// The edits that replay each delivered send's text and files in the lineage.
 pub(super) fn appends(
     sends: &[SendRecord],
     lineage: &str,
     tx: &store::Tx<'_>,
 ) -> rusqlite::Result<Vec<Edit>> {
-    landings(sends, lineage)
-        .into_iter()
-        .map(|(_, landing)| {
-            let position = tx.native_part_position(lineage, &landing.mid, &landing.call_key)?;
-            Ok(Edit::Append {
-                mid: landing.mid.clone(),
-                part: position.ok_or(rusqlite::Error::InvalidQuery)?,
-                text: landing.rendered.clone(),
-                field: Field::Output,
-            })
-        })
-        .collect()
+    let mut edits = Vec::new();
+    for (_, landing) in landings(sends, lineage) {
+        let position = tx.native_part_position(lineage, &landing.mid, &landing.call_key)?;
+        edits.push(Edit::Append {
+            mid: landing.mid.clone(),
+            part: position.ok_or(rusqlite::Error::InvalidQuery)?,
+            text: landing.rendered.clone(),
+            field: Field::Output,
+        });
+        let mut message: Value =
+            serde_json::from_str(&landing.entry).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let files: Vec<_> = message["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|part| part["type"] == "file")
+            .cloned()
+            .collect();
+        if !files.is_empty() {
+            // The text already rides the tool output. Insert only the files after
+            // that result, using the same durable entry on every later model step.
+            message["parts"] = json!(files);
+            edits.push(Edit::Insert {
+                anchor_mid: landing.mid.clone(),
+                position: InsertPosition::After,
+                messages: vec![message],
+            });
+        }
+    }
+    Ok(edits)
 }
 
 /// Moves edits that address the runner's own entries onto the host messages around
@@ -403,7 +434,15 @@ impl Runner {
                     .as_ref()
                     .map(|h| h.native_id.0.as_str())
                     .unwrap_or("");
-                let entry = entry(&send_id, native, &entry_mid, &applied.call_key, &text, now);
+                let entry = entry(
+                    &send_id,
+                    native,
+                    &entry_mid,
+                    &applied.call_key,
+                    &text,
+                    now,
+                    tx.delivery_files(&sends[index].delivery_id)?,
+                );
                 let owner = carrier
                     .run_id
                     .clone()
@@ -617,7 +656,7 @@ impl Runner {
     }
 
     /// The model-step boundary for tool results. Lands every held send this step's
-    /// fresh tool result can carry, durably, then adds the appends of every send the
+    /// fresh tool result can carry, durably, then adds the text and files of every send the
     /// lineage delivered that way to the engine's view. An `Err` refuses the step: a
     /// view missing an earlier append would change bytes already sent. `None` means
     /// the landing moved the session to a new lineage (a number already shown
@@ -886,7 +925,15 @@ impl Runner {
                             part,
                             call_key: call_key.clone(),
                             rendered: String::new(),
-                            entry: entry(&send.send_id, &native, &entry_mid, &call_key, &text, now),
+                            entry: entry(
+                                &send.send_id,
+                                &native,
+                                &entry_mid,
+                                &call_key,
+                                &text,
+                                now,
+                                self.store.delivery_files(&send.delivery_id)?,
+                            ),
                             entry_mid,
                             at: now,
                         },

@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -336,7 +337,7 @@ async fn record_is_durable_before_admission_and_live_owner_is_retained() {
         .unwrap()
         .contains("opaque-instance-token"));
     let report = sweep(f.plan.data_dir.join("processes")).await.unwrap();
-    assert_eq!((report.reaped, report.removed), (0, 0));
+    assert_eq!((report.orphans.len(), report.removed), (0, 0));
     assert!(matches!(
         start(f.plan.clone()).await,
         Err(HostError::ActiveSession(_))
@@ -349,9 +350,7 @@ impl Drop for ChildGuard {
     fn drop(&mut self) {
         // Kill the owned test process group on drop, including when an assertion panics.
         // These test helpers never spawn Claude shell tools, so this cannot strand tools.
-        unsafe {
-            libc::kill(-(self.0.id() as i32), libc::SIGKILL);
-        }
+        let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
@@ -424,14 +423,37 @@ fn stop_ladder_closes_stdin_then_terms_then_kills() {
 async fn idle_stdin_eof_stops_without_signals() {
     let f = Fixture::new();
     let child = start(f.plan.clone()).await.unwrap();
+    let group = child.group.clone();
     assert!(matches!(
         stop(child).await.unwrap(),
         StopStep::StdinClosed | StopStep::AlreadyGone
     ));
+    assert_group_signals_precede_reap(&group);
+}
+
+/// Every group signal reached the kernel while the child was still unreaped, and the stop
+/// ended with the reap: a signal attempted after the reap shows up as `RefusedAfterReap`.
+fn assert_group_signals_precede_reap(group: &identity::OwnedProcessGroup) {
+    let journal = group.journal();
+    assert_eq!(
+        journal.last(),
+        Some(&identity::GroupEvent::Reaped),
+        "the stop must end with the reap: {journal:?}"
+    );
+    assert!(
+        journal[..journal.len() - 1]
+            .iter()
+            .all(|event| matches!(event, identity::GroupEvent::Signalled(_))),
+        "every group signal must come before the reap: {journal:?}"
+    );
+    assert!(
+        journal.contains(&identity::GroupEvent::Signalled(identity::KILL)),
+        "the stop must end the group with KILL: {journal:?}"
+    );
 }
 
 #[test]
-fn sweep_reaps_busy_dead_owner_orphan() {
+fn sweep_reports_busy_dead_owner_orphan_without_signalling() {
     let f = Fixture::new();
     let p = prepare(&f.plan).unwrap();
     let (mut child, process, _temp) = stubborn_child();
@@ -453,13 +475,23 @@ fn sweep_reaps_busy_dead_owner_orphan() {
     };
     let path = record_path(&p.inventory_dir, &record);
     persist_record(&path, &record).unwrap();
+    // Recovery has no launch authority over a dead owner's child: it reports the orphan,
+    // keeps its record, and signals nothing.
     let report = sweep_sync(&p.inventory_dir).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
     assert_eq!(
-        report.reaped, 1,
-        "sweep must stop a busy orphan even though its owner is dead"
+        read_identity(process.pid).unwrap().as_ref(),
+        Some(&process),
+        "recovery signalled the orphan"
     );
+    assert_eq!(report.orphans.len(), 1, "{report:?}");
+    assert!(report.orphans[0].alive);
+    assert_eq!(report.orphans[0].recorded, process);
+    assert!(path.exists(), "the record is the evidence and must stay");
+    drop(child);
+    let report = sweep_sync(&p.inventory_dir).unwrap();
+    assert_eq!((report.orphans.len(), report.removed), (0, 1));
     assert!(!path.exists());
-    assert!(read_identity(process.pid).unwrap().is_none());
 }
 
 #[test]
@@ -533,23 +565,30 @@ fn tree_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     out
 }
 
+/// Reports what a failed live assertion left running. A record read back from disk and a tool
+/// PID another process wrote are not proof that this test created those processes, so they are
+/// never signalled.
 struct LiveCleanup(PathBuf);
 impl Drop for LiveCleanup {
     fn drop(&mut self) {
-        // A failed live assertion must not leave an installed CLI or its long-running tool.
         if let Ok(entries) = fs::read_dir(self.0.join("processes")) {
             for entry in entries.flatten() {
                 if let Ok(bytes) = fs::read(entry.path()) {
                     if let Ok(record) = serde_json::from_slice::<ProcessRecord>(&bytes) {
-                        let _ = stop_recorded(&record.process, false);
+                        if read_identity(record.process.pid)
+                            .is_ok_and(|current| current.as_ref() == Some(&record.process))
+                        {
+                            eprintln!("Claude Code host left running: {:?}", record.process);
+                        }
                     }
                 }
             }
         }
         if let Ok(pid) = fs::read_to_string(self.0.join("tool-started")) {
-            if let Ok(Some(process)) = read_identity(pid.trim().parse().unwrap()) {
-                let _ = signal_checked(&process, identity::TERM);
-            }
+            eprintln!(
+                "Claude Code tool process {} may be left running",
+                pid.trim()
+            );
         }
     }
 }
@@ -734,12 +773,16 @@ async fn real_claude_private_host_init_eof_and_busy_owner_sweep() {
     );
     let report = sweep(inventory).await.unwrap();
     assert_eq!(
-        report.reaped, 1,
-        "sweep must find and stop the busy owner-death orphan"
+        report.orphans.len(),
+        1,
+        "sweep must find and report the busy owner-death orphan"
     );
+    assert!(report.orphans[0].alive);
     assert!(report.refused.is_empty());
-    assert!(!path.exists());
-    assert!(read_identity(orphan.process.pid).unwrap().is_none());
+    assert!(path.exists(), "the record is the evidence and must stay");
+    // This test started the owner, whose launch recorded the orphan's creation identity; that
+    // record lets the test, not recovery, stop the orphan after rechecking its start time.
+    assert!(identity::signal_process(&orphan.process, identity::TERM).unwrap());
     assert_eq!(
         tree_snapshot(&f.plan.mod_dir),
         before,

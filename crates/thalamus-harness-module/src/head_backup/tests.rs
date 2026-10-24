@@ -14,10 +14,14 @@ use thalamus_harness::{
 
 #[path = "audit_regressions.rs"]
 mod audit_regressions;
+#[path = "checkpoint_tests.rs"]
+mod checkpoint_tests;
 #[path = "cloud_tests.rs"]
 mod cloud_tests;
 #[path = "door_failure_tests.rs"]
 mod door_failure_tests;
+#[path = "identity_tests.rs"]
+mod identity_tests;
 #[path = "resource_tests.rs"]
 mod resource_tests;
 #[path = "scan_cache_tests.rs"]

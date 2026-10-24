@@ -38,6 +38,7 @@ struct ScriptedTransport {
     script: Mutex<Option<Script>>,
     admits: Arc<Mutex<usize>>,
     deadlines: Arc<Mutex<Vec<(String, Duration)>>>,
+    clock: Arc<Mutex<std::time::Instant>>,
 }
 impl Transport for ScriptedTransport {
     fn send(
@@ -76,8 +77,9 @@ impl Transport for ScriptedTransport {
         let Some(script) = self.script.lock().unwrap().take() else {
             return forward();
         };
-        // Long enough that a dropped elapsed time cannot read as zero.
-        std::thread::sleep(Duration::from_millis(5));
+        // Advance the same monotonic clock the client measures around this call,
+        // so losing elapsed time is detectable without delaying the transport.
+        *self.clock.lock().unwrap() += Duration::from_millis(5);
         match script {
             Script::Call {
                 error,
@@ -202,13 +204,19 @@ impl Harness {
             .unwrap();
         let admits = Arc::new(Mutex::new(0));
         let deadlines = Arc::new(Mutex::new(Vec::new()));
-        let door = EngramDoor::new(LiveClient::with_transport(ScriptedTransport {
-            inner: f.fake.client(),
-            scripted,
-            script: Mutex::new(script),
-            admits: admits.clone(),
-            deadlines: deadlines.clone(),
-        }));
+        let clock = Arc::new(Mutex::new(std::time::Instant::now()));
+        let read_clock = clock.clone();
+        let door = EngramDoor::new(
+            LiveClient::with_transport(ScriptedTransport {
+                inner: f.fake.client(),
+                scripted,
+                script: Mutex::new(script),
+                admits: admits.clone(),
+                deadlines: deadlines.clone(),
+                clock,
+            })
+            .with_clock(Arc::new(move || *read_clock.lock().unwrap())),
+        );
         Self {
             f,
             door,
@@ -592,4 +600,172 @@ fn offsets_failure_is_logged_by_name_and_retried_without_falling_back_to_cover()
     assert!(!h.called("session.cover"), "fell back to session.cover");
     h.assert_retried();
     assert!(!h.called("session.cover"), "fell back to session.cover");
+}
+
+#[test]
+fn retryable_lease_refusal_backs_off_persists_and_resets_on_success() {
+    let h = Harness::new(Script::Reply(br#"{"error":{"code":"lease_acquiring","message":"writer_fold_failed: storage_ceiling_exceeded"}}"#));
+    h.failing_tick();
+    assert!(h.f.backup.paused(&h.f.head.reference()).unwrap().is_none());
+    let status = h.f.backup.retry_status().unwrap();
+    assert_eq!(status[0]["code"], "lease_acquiring");
+    assert_eq!(status[0]["next_attempt_at"], 60);
+    assert!(status[0]["cause"]
+        .as_str()
+        .unwrap()
+        .contains("storage_ceiling_exceeded"));
+    let reopened = h.f.reopen();
+    assert_eq!(reopened.retry_status().unwrap(), status);
+    reopened.set_source(Arc::new(Heads(vec![h.f.head.clone()])));
+    for attempt in 1..=7 {
+        let now = reopened.retry_status().unwrap()[0]["next_attempt_at"]
+            .as_u64()
+            .unwrap();
+        reopened
+            .retry_later(
+                &h.f.head.reference(),
+                "session door refused: lease_acquiring; code=lease_acquiring; cause=full cloud",
+                now,
+            )
+            .unwrap();
+        let next = reopened.retry_status().unwrap()[0]["next_attempt_at"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(next - now, (60 * (1u64 << attempt)).min(1800));
+    }
+    let next = reopened.retry_status().unwrap()[0]["next_attempt_at"]
+        .as_u64()
+        .unwrap();
+    reopened.tick(&h.door, next - CHECK_SECONDS).unwrap();
+    assert_eq!(
+        *h.admits.lock().unwrap(),
+        1,
+        "retried before backoff expired"
+    );
+    reopened.tick(&h.door, next).unwrap();
+    assert_eq!(reopened.retry_status().unwrap(), json!([]));
+}
+
+#[test]
+fn old_lumped_lease_pause_rechecks_offsets_and_resumes_next_real_batch() {
+    let mut f = Fixture::new("pi");
+    f.head.native_id = "7a230cbc".into();
+    let path = f.pi_file();
+    let mut header: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    header["id"] = f.head.native_id.clone().into();
+    let named = path.with_file_name("timestamp_7a230cbc.jsonl");
+    fs::remove_file(path).unwrap();
+    fs::write(&named, format!("{header}\n")).unwrap();
+    f.backup.set_source(Arc::new(Heads(vec![f.head.clone()])));
+    f.tick(0);
+    f.tick(BACKSTOP_SECONDS);
+    let state = f.state();
+    f.fake.hold_cloud(Some(0));
+    super::identity_tests::before_pause_detail_migration(&f);
+    f.backup
+        .store
+        .with_conn(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO hb_pause VALUES (?1,'head_backup_lease_refused')",
+                [f.head.reference()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let backup = f.reopen();
+    backup.set_source(Arc::new(Heads(vec![f.head.clone()])));
+    let admits = f.fake.method_count("session.admit");
+    let offsets = f.fake.method_count("session.offsets");
+    backup.tick(&f.door(), 0).unwrap();
+    assert!(backup.paused(&f.head.reference()).unwrap().is_none());
+    assert!(f.fake.method_count("session.offsets") > offsets);
+    assert_eq!(f.fake.method_count("session.admit"), admits);
+    assert_eq!(
+        f.fake.stream(&f.head.reference(), STREAM),
+        f.stream_bytes(&state.stream)
+    );
+    f.fake.hold_cloud(None);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(named)
+        .unwrap()
+        .write_all(b"new native bytes\n")
+        .unwrap();
+    backup.tick(&f.door(), CHECK_SECONDS).unwrap();
+    assert_eq!(f.fake.method_count("session.admit"), admits);
+    backup
+        .tick(&f.door(), CHECK_SECONDS + BACKSTOP_SECONDS)
+        .unwrap();
+    assert_eq!(f.fake.method_count("session.admit"), admits + 1);
+    let calls = f.fake.calls();
+    let (_, params) = calls
+        .iter()
+        .rev()
+        .find(|(method, _)| method == "session.admit")
+        .unwrap();
+    assert_eq!(params["fromOffset"], state.stream.length);
+    assert!(!params["bytes"].as_str().unwrap().is_empty());
+}
+
+#[test]
+fn old_lumped_lease_pause_cannot_lift_when_durable_end_diverged() {
+    let mut f = Fixture::new("pi");
+    f.pi_file();
+    f.tick(0);
+    f.tick(BACKSTOP_SECONDS);
+    f.backup
+        .store
+        .with_conn(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO hb_pause VALUES (?1,'head_backup_lease_refused')",
+                [f.head.reference()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    f.fake.reset_stream(&f.head.reference());
+    let backup = f.reopen();
+    backup.set_source(Arc::new(Heads(vec![f.head.clone()])));
+    assert!(backup
+        .tick(&f.door(), 0)
+        .unwrap_err()
+        .to_string()
+        .contains("head_backup_stream_diverged"));
+    assert_eq!(
+        backup.paused(&f.head.reference()).unwrap().as_deref(),
+        Some("head_backup_stream_diverged")
+    );
+}
+
+#[test]
+fn reply_ownership_codes_pause_with_complete_details() {
+    for reply in [
+        br#"{"error":{"code":"lease_held_elsewhere","message":"other writer","detail":{"state":"held"}}}"#.as_slice(),
+        br#"{"error":{"code":"container_handed_off","message":"move owns container"}}"#,
+        br#"{"error":{"code":"cut_pending_handoff","message":"move owns cut"}}"#,
+        br#"{"error":{"code":"takeover_verification_failed","message":"not verified"}}"#,
+        br#"{"error":{"code":"lease_not_writable","message":"not writable","detail":{"state":"forked"}}}"#,
+    ] {
+        let h = Harness::new(Script::Reply(reply));
+        h.failing_tick();
+        assert_eq!(h.f.backup.paused(&h.f.head.reference()).unwrap().as_deref(), Some("head_backup_lease_refused"));
+        let pauses = h.f.backup.pause_status().unwrap();
+        let expected: Value = serde_json::from_slice(reply).unwrap();
+        assert!(pauses[0]["cause"].as_str().unwrap().contains(expected["error"]["code"].as_str().unwrap()));
+        assert!(pauses[0]["cause"].as_str().unwrap().contains(expected["error"]["message"].as_str().unwrap()));
+        h.f.backup.tick(&h.door, 60).unwrap();
+        assert_eq!(*h.admits.lock().unwrap(), 1);
+    }
+}
+
+#[test]
+fn retry_cause_quoting_stop_codes_does_not_pause() {
+    let h = Harness::new(Script::Reply(br#"{"error":{"code":"lease_unavailable","message":"previous head_backup_lease_refused: head_backup_stream_diverged: pi_session_rewritten","detail":{"oldCode":"head_backup_taken_over"}}}"#));
+    h.failing_tick();
+    assert!(h.f.backup.paused(&h.f.head.reference()).unwrap().is_none());
+    assert_eq!(
+        h.f.backup.retry_status().unwrap()[0]["code"],
+        "lease_unavailable"
+    );
+    h.assert_retried();
 }

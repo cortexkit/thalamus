@@ -6,8 +6,8 @@ use super::*;
 use crate::compaction::{
     opencode::WrittenMarker,
     service::{
-        Lineage, LostFloors, SetupFailure, SetupInput, StepInput, StepOutcome, StepRefusal,
-        Transition,
+        Lineage, LostFloors, Project, SetupFailure, SetupInput, StepInput, StepOutcome,
+        StepRefusal, Transition,
     },
     source::EntrySource,
 };
@@ -59,6 +59,7 @@ pub const RUNNER_ROLE_VERSION: &str = "v1";
 const PROVIDER_OPS: &[&str] = &[
     ops::ROLE_DESCRIBE,
     ops::SESSION_READ,
+    ops::SESSION_MEDIA_READ,
     ops::SESSION_HEAD,
     ops::SESSION_RESOLVE,
 ];
@@ -166,7 +167,8 @@ impl Runner {
     }
     /// Admit the caller before recovery, observation, or operation-specific store reads.
     /// Provider authority comes from the recorded principal, never the bind harness.
-    /// Modules named as senders in the frozen plan may send and read their own send.status.
+    /// Modules named as senders in the frozen plan may send, upload, read their own
+    /// send.status and read the session head.
     pub(super) fn admit_session(&self, binding: &Binding, method: &str) -> Result<(), Refusal> {
         if method == ops::ROLE_DESCRIBE {
             return Ok(());
@@ -205,11 +207,24 @@ impl Runner {
             }
             _ => {}
         }
-        if matches!(method, ops::SESSION_SEND | ops::SEND_STATUS)
-            && session
-                .senders
-                .iter()
-                .any(|sender| &sender.module == module)
+        // A plan-named sender may send, read its own send status, read the head, and
+        // upload attachments for its sends. In llm-runner 0.6.2 the head's `sender`
+        // member is the calling sender's own grant, and its `input` tells a sender what
+        // a send can carry before it uploads. None of these reveal history; every
+        // history read stays refused below.
+        if matches!(
+            method,
+            ops::SESSION_SEND
+                | ops::SEND_STATUS
+                | ops::SESSION_HEAD
+                | ops::SESSION_UPLOAD_BEGIN
+                | ops::SESSION_UPLOAD_APPEND
+                | ops::SESSION_UPLOAD_STATUS
+                | ops::SESSION_UPLOAD_COMMIT
+        ) && session
+            .senders
+            .iter()
+            .any(|sender| &sender.module == module)
         {
             return window();
         }
@@ -303,7 +318,10 @@ impl Runner {
                 SetupInput {
                     session_ref,
                     session: &session.session,
-                    project_root: &project_root,
+                    project: Project {
+                        root: &project_root,
+                        id: session.project_id(),
+                    },
                     model: &model,
                     variant: session.launch.variant.as_deref(),
                     // The runner mints the lineage at admission and its reads report it
@@ -768,7 +786,10 @@ impl Runner {
             .step(
                 StepInput {
                     lin: lineage_of(session_ref, &session, source.as_ref()),
-                    project_root: &project_root,
+                    project: Project {
+                        root: &project_root,
+                        id: session.project_id(),
+                    },
                 },
                 &mut record,
             )
@@ -864,6 +885,14 @@ impl Runner {
             .message(ordinal)
             .map_err(|error| unavailable(&error))?
             .ok_or_else(unknown)?;
+        let rendered = if request.media.unwrap_or_default()
+            == cortexkit_role_llm_runner::read::MediaMode::Inline
+        {
+            super::attachments::inline(&message)
+        } else {
+            None
+        };
+        let message = rendered.as_ref().unwrap_or(&message);
         let part = shown
             .part
             .parse::<usize>()
@@ -971,7 +1000,10 @@ impl Runner {
                         Some((
                             lineage_of(&session_ref, session, source.as_ref()),
                             provider.as_str(),
-                            &project_root,
+                            Project {
+                                root: &project_root,
+                                id: session.project_id(),
+                            },
                         )),
                     )
                     .await

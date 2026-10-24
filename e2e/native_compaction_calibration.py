@@ -994,6 +994,13 @@ class PtySession:
             self.returncode = os.waitstatus_to_exitcode(status)
 
     def finish(self):
+        """Stop this session's own pty child, asked to exit first and signalled only by pid.
+
+        The pty child was forked here, so it is this process's direct child and its pid is
+        reserved until it is reaped. Its process group is never signalled: members of that
+        group were started by the child, not here. Once the child is reaped there is no
+        reservation left, so nothing is sent to that number afterwards.
+        """
         if self.returncode is None:
             try:
                 self.send("/exit")
@@ -1003,29 +1010,31 @@ class PtySession:
             while self.returncode is None and time.monotonic() < deadline:
                 self.pump(0.1)
         if self.returncode is None:
-            try:
-                if os.getpgid(self.pid) == self.pid:
-                    os.killpg(self.pid, signal.SIGTERM)
-                else:
-                    os.kill(self.pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
+            self.signal_own_child(signal.SIGTERM)
             deadline = time.monotonic() + 3
             while self.returncode is None and time.monotonic() < deadline:
                 self.pump(0.1)
         if self.returncode is None:
-            try:
-                if os.getpgid(self.pid) == self.pid:
-                    os.killpg(self.pid, signal.SIGKILL)
-                else:
-                    os.kill(self.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            self.signal_own_child(signal.SIGKILL)
             try:
                 _, status = os.waitpid(self.pid, 0)
                 self.returncode = os.waitstatus_to_exitcode(status)
             except ChildProcessError:
                 pass
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        self.raw_handle.close()
+
+    def signal_own_child(self, signum):
+        """Signal the pty child by its own pid, and only while it is still unreaped."""
+        if self.returncode is not None or self.pid <= 1:
+            return
+        try:
+            os.kill(self.pid, signum)
+        except (ProcessLookupError, PermissionError):
+            pass
         try:
             os.close(self.fd)
         except OSError:
@@ -1067,20 +1076,26 @@ def settle_screen(session, seconds=1.5):
 
 
 def process_stop(proc):
+    """Stop one child this call started, through the handle that reserves its pid.
+
+    Its process group is not signalled: other members were started by the child, and none of
+    them was recorded when it started. A child that outlives SIGKILL is reported rather than
+    signalled again after its pid has been released by the reap.
+    """
     if proc is None or proc.poll() is not None:
         return
+    proc.terminate()
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
+        proc.wait(timeout=3)
         return
+    except subprocess.TimeoutExpired:
+        pass
+    if proc.poll() is None:
+        proc.kill()
     try:
         proc.wait(timeout=3)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait(timeout=3)
+        print("calibration child %s survived SIGKILL" % proc.pid)
 
 
 def snapshot_native_transcript(case_dir, config_dir, home_dir, phase):

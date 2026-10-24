@@ -1328,9 +1328,9 @@ fn reminder_sends_refuse_non_mc_callers_before_decoding_or_writing() {
 fn plugin_native_reminder_is_read_byte_exact_after_restart_and_fork() {
     let fixture = Fixture::new();
     let reference = session_ref("/project", "session", None);
-    // A converted stand-in for ck-mc's 0.4.0 describe; see testdata/README.md.
+    // Magic Context's served describe at ck-mc 203fea8b; see testdata/README.md.
     let describe: Value = serde_json::from_str(include_str!(
-        "../../testdata/role-describe-compaction-provider.json"
+        "../../testdata/role-describe-compaction-provider.ck-mc-203fea8b.json"
     ))
     .unwrap();
     let set = crate::reminders::templates_from_describe(&describe)
@@ -1536,7 +1536,7 @@ fn media_values_are_accepted_or_refused_by_name_on_read_and_resolve() {
         inline, default,
         "explicit inline must be today's default bytes"
     );
-    for media in [json!("bogus"), json!(null), json!(3)] {
+    for media in [json!("bogus"), json!("blocks"), json!(null), json!(3)] {
         for (method, params) in [
             (ops::SESSION_READ, json!({"media": media})),
             (ops::SESSION_RESOLVE, json!({"tag":"§1§","media": media})),

@@ -151,7 +151,6 @@ const THREAD: &str = "019a1b2c-3d4e-7f00-8a9b-0c1d2e3f4a5b";
 /// the root it was launched in.
 #[cfg(unix)]
 fn scripted_codex(dir: &Path, log: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let fixture = dir.join("effective-clean.json");
     std::fs::write(
         &fixture,
@@ -199,8 +198,7 @@ for line in sys.stdin:
         log = log.display().to_string(),
         fixture = fixture.display().to_string(),
     );
-    std::fs::write(&script, body).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    thalamus_harness::test_support::write_fixture_executable(&script, &body, || {});
     script
 }
 

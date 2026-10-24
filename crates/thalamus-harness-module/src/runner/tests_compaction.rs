@@ -12,7 +12,7 @@ use crate::compaction::{
         view::{CompactionView, ViewCut, ViewRange},
     },
     publisher,
-    service::{Compaction, LostFloors, Routes, StepOutcome, StepRefusal},
+    service::{Compaction, LostFloors, Project, Routes, StepOutcome, StepRefusal},
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use thalamus_runner_core::compaction::notice::message_digest;
@@ -27,6 +27,8 @@ mod model_capture_tests;
 #[derive(Default)]
 pub(super) struct Mc {
     pub calls: Mutex<Vec<Value>>,
+    pub roots: Mutex<Vec<String>>,
+    pub project_ids: Mutex<Vec<Option<String>>>,
     pub setup: Mutex<Option<Value>>,
     pub views: Mutex<BTreeMap<u64, CompactionView>>,
     pub ride: Mutex<Option<Value>>,
@@ -77,7 +79,13 @@ impl Transport for McTransport {
 }
 struct McRoutes(Arc<Mc>);
 impl Routes for McRoutes {
-    fn client(&self, _provider: &str, _root: &str) -> Client {
+    fn client(&self, _provider: &str, project: Project<'_>) -> Client {
+        self.0.roots.lock().unwrap().push(project.root.into());
+        self.0
+            .project_ids
+            .lock()
+            .unwrap()
+            .push(project.id.map(str::to_owned));
         Client::new(Arc::new(McTransport(self.0.clone())))
     }
 }
@@ -245,6 +253,93 @@ fn replaced_text(outcome: &StepOutcome) -> Option<String> {
         }
         _ => None,
     })
+}
+
+async fn assert_session_project(binding: &Binding, expected: &str, expected_id: Option<&str>) {
+    let h = hosted();
+    let expected_ref = cortexkit_role_llm_runner::session_ref(
+        "opencode",
+        &canonical_root(std::path::Path::new(expected)).unwrap(),
+        "s1",
+    );
+    assert_eq!(binding.session_ref().unwrap(), expected_ref);
+    let mut params = send("hello", "first");
+    if binding.stamp.is_some() {
+        params["plan"] = plan();
+    }
+    h.f.call(binding, "session.send", params).await.unwrap();
+    assert_eq!(h.f.host.launches.lock().unwrap()[0].project_root, expected);
+    let record =
+        h.f.runner
+            .store
+            .read(&expected_ref, |tx| tx.session::<SessionRecord>())
+            .unwrap()
+            .unwrap();
+    assert_eq!(record.project_root, expected);
+    assert_eq!(record.project_id(), expected_id);
+    let persisted: SessionRecord =
+        serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
+    assert_eq!(persisted.project_id(), expected_id);
+    let mut provider = binding.clone();
+    provider.identity.harness = crate::compaction::RUNNER_BIND_HARNESS.into();
+    assert_eq!(provider.session_ref().unwrap(), expected_ref);
+    if binding.stamp.is_some() {
+        assert_eq!(
+            h.f.provider.roots.lock().unwrap().as_slice(),
+            [std::path::Path::new(expected)]
+        );
+        assert_eq!(
+            h.mc.roots.lock().unwrap().as_slice(),
+            [canonical_root(std::path::Path::new(expected)).unwrap()]
+        );
+        assert_eq!(
+            h.mc.project_ids.lock().unwrap().as_slice(),
+            [expected_id.map(str::to_owned)]
+        );
+        let route = crate::native_tools::route_open_body(
+            std::path::Path::new(&record.launch.project_root),
+            "tools",
+            Some("ses_host"),
+            record.launch.scope.as_ref(),
+            subc_client_rs::ConsumerIdentity {
+                module_id: crate::MODULE_ID.into(),
+                launch_nonce: "test".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(route["identity"]["project_root"], expected);
+        assert_eq!(route["identity"]["project_id"], json!(expected_id));
+        let setups = setup_calls(&h);
+        assert_eq!(setups.len(), 1);
+        assert_eq!(setups[0]["params"]["session"], "s1");
+        assert_eq!(setups[0]["params"]["harness"], "opencode");
+    }
+}
+
+#[tokio::test]
+async fn scope_workdir_wins_for_runner_routes_launch_and_setup() {
+    let mut binding = owner();
+    binding.stamp.as_mut().unwrap().workdir = Some("/tmp/session-workdir".into());
+    binding.stamp.as_mut().unwrap().project_id = Some("project-from-scope".into());
+    binding.identity.project_id = Some("untrusted-bind-project".into());
+    assert_session_project(&binding, "/tmp/session-workdir", Some("project-from-scope")).await;
+}
+
+#[tokio::test]
+async fn missing_scope_fields_fall_back_to_bind_project_root() {
+    let mut binding = owner();
+    binding.identity.project_id = Some("untrusted-bind-project".into());
+    // Decode the old wire shape rather than relying on a constructor's defaults.
+    binding.stamp = Some(
+        serde_json::from_value(json!({
+            "owner": principal("prefrontal-core"), "ref": "agent-scope",
+            "scope_epoch": 1, "kind": "worker", "owner_authorized": false
+        }))
+        .unwrap(),
+    );
+    assert_session_project(&binding, "/tmp/project", None).await;
+    binding.stamp = None;
+    assert_session_project(&binding, "/tmp/project", None).await;
 }
 
 #[tokio::test]

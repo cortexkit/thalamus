@@ -199,13 +199,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             if let (Some(channel), Some(epoch)) =
                 (body["route_channel"].as_u64(), body["epoch"].as_u64())
             {
-                bindings.insert((channel, epoch), body["identity"].clone());
+                bindings.insert((channel, epoch), body.clone());
             }
         }
-        let route_identity = bindings
+        let bind = bindings
             .get(&(request.header.channel as u64, request.header.epoch as u64))
             .cloned()
             .unwrap_or(Value::Null);
+        let route_identity = bind["identity"].clone();
         // A held tool call must not block route binds, health checks or sibling calls.
         tokio::spawn(async move {
             let mut ty = if request.header.ty == FrameType::Ping {
@@ -228,11 +229,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 json!({"op":"route.bind"})
             } else if body["op"] == "health.check" {
                 json!({"status":"ok","reason":null,"metrics":{}})
+            } else if id == "conformance-tools" && body["name"] == "late_results.ack" {
+                json!({})
             } else if matches!(
                 body["name"].as_str(),
                 Some("user_command.invoke" | "late_results")
             ) {
-                let path = if body["name"] == "user_command.invoke" {
+                let path = if id == "conformance-tools" && body["name"] == "late_results" {
+                    "/native-late"
+                } else if body["name"] == "user_command.invoke" {
                     "/user-command/invoke"
                 } else {
                     "/user-command/late"
@@ -253,6 +258,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let mut catalog = json!({"generation":"conformance-v1","catalog_digest":"conformance-v1","tools":[{"name":"conformance_echo","description":"Return the scripted conformance result","input_schema":{"type":"object","properties":{},"additionalProperties":true},"schema_digest":"a".repeat(64),"semantics":1,"capabilities":[]}]});
                 if id != "conformance-tools" {
                     catalog["tools"] = json!([]);
+                } else {
+                    catalog["capabilities"] = json!({"late_results":true});
+                    catalog["tools"][0]["result_format"] = json!("content/v1");
                 }
                 if let Some(session) = body["arguments"]["params"].get("user_command_fixture") {
                     match post(
@@ -279,7 +287,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
                 catalog
             } else if body["name"] == "conformance_echo" {
-                match tool(body["arguments"].clone()).await {
+                match tool(json!({"native_call":body,"bind":bind})).await {
                     // A scripted result that is itself a tool result (an image, or a
                     // structured result) goes out exactly as scripted, so the host stores
                     // it in its own result slots rather than as echoed text.

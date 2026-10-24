@@ -107,6 +107,15 @@ LIVE_STATES = {
     ("crates/thalamus-harness-module/src/claude.rs", "admission"): "published per-child "
     "admission handle: its launch permission is revoked at stop and the handle is "
     "discarded on close, never reused across launches",
+    ("crates/thalamus-harness-module/src/app_reader/broca.rs", "resolver"): "Entorhinal "
+    "lookup handle installed once when the source is created, not a health verdict",
+    ("crates/thalamus-harness-module/src/app_reader/broca.rs", "retired"): "end-of-life mark "
+    "for one source whose Entorhinal binding changed: the registry replaces it with a new "
+    "source, so no later read uses a retired one",
+    ("crates/thalamus-harness-module/src/app_reader/broca.rs", "activity"): "latest run "
+    "activity from Broca's live events, replaced on each event and cleared when the feed is lost",
+    ("crates/thalamus-harness-module/src/app_reader/broca.rs", "feed_live"): "live "
+    "subscription state: true when Broca's feed starts and false when it is lost or retired",
 }
 
 # UI lifecycle handles use Option/watch rather than the one-shot containers above.

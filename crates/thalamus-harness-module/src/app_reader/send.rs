@@ -1,0 +1,737 @@
+//! The apps' send: `session.enqueue_user_message`, from an app through Thalamus to the
+//! session's runner.
+//!
+//! The request, its refusals and its duplicate handling are core's (see
+//! `thalamus_app_reader::send` and `send_store`). What changes is the path: core put
+//! the message on its own delivery outbox, while Thalamus hands it to the runner that
+//! hosts the session, through the runner contract's `session.send`, as a sender the
+//! session's plan names (`thalamus-harness`). The runner's reply is final for the
+//! app, except for a worker steer, which Thalamus follows until it lands or expires.
+//!
+//! Receipts are decoded by code (`thalamus_app_reader::send::codes`):
+//! - `{ok: true, effectId, clientMessageId, duplicate}`: the runner holds the message;
+//! - `{ok: false, code: "not_sent", terminal: false}`: nothing reached the runner, or a
+//!   resend is harmless because the runner key is derived from the app's id;
+//! - an error with `enqueue_not_authorized`: the session's plan does not let this
+//!   path send what was asked;
+//! - any other code, as an error or as `{ok: false, terminal: true}`, is final.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use cortexkit_role_llm_runner::{
+    delivery_order::{DeliveryOrder, Mode as Order},
+    send::{states, Delivery, SendReply, SendRequest as RunnerSend},
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use thalamus_app_reader::send::{codes, Mode, SendRefusal, SendRequest};
+use tokio::sync::broadcast;
+
+use super::{resolve::SessionRef, send_store::Receipts};
+
+/// A worker steer that no run takes within this long expires and is never written:
+/// a message meant for the run in flight makes no sense in a later one.
+pub const WORKER_STEER_EXPIRY: Duration = Duration::from_secs(60);
+
+/// How often a held worker steer is checked until it lands or expires.
+pub const FOLLOW_INTERVAL: Duration = Duration::from_secs(5);
+
+/// A steer still undelivered at its expiry can never be delivered: the runner drops
+/// it at its next boundary. Past the expiry and this margin for clock reads, an
+/// answer of `pending` therefore settles it as expired.
+pub const SETTLE_GRACE: Duration = Duration::from_secs(5);
+
+/// How often stored worker steers that no task follows are picked up again.
+pub const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Rows resumed per recovery sweep, oldest deadline first.
+pub const RECOVERY_BATCH: usize = 64;
+
+/// How often expired receipts are removed. Repeats never read an expired row, so
+/// this bounds the table's size, not correctness.
+pub const PRUNE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// Chunks removed per prune pass, each [`super::send_store::PRUNE_CHUNK`] rows.
+const PRUNE_CHUNKS_PER_PASS: usize = 8;
+
+/// Whether the session is a lead agent's (a head) or a worker's. Core's plans grant
+/// them different deliveries: a head lets Thalamus queue, steer and interrupt; a
+/// worker lets it only steer the run in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Head,
+    Worker,
+}
+
+/// What the runner answered a call with, when it did not answer a result.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunnerError {
+    /// A named refusal: the runner wrote nothing.
+    Refused {
+        code: String,
+        message: String,
+        detail: Option<Value>,
+    },
+    /// The call never reached the runner, or its outcome is unknown. A resend
+    /// under the same derived `send_id` cannot deliver twice.
+    Unreachable(String),
+}
+
+/// One resolved runner session, ready to take calls as `thalamus-harness`.
+#[async_trait]
+pub trait SendTarget: Send + Sync {
+    fn reference(&self) -> &SessionRef;
+    async fn call(&self, method: &'static str, params: Value) -> Result<Value, RunnerError>;
+}
+
+/// Resolution of the app's `session` to the runner session that hosts it.
+#[async_trait]
+pub trait SendTargets: Send + Sync {
+    /// Recheck placement before replaying a receipt without opening the runner.
+    async fn validate(&self, _session: &str) -> Result<(), thalamus_app_reader::source::ReadError> {
+        Ok(())
+    }
+
+    /// `Err` with `session_unknown` for a session no runner is registered for;
+    /// any other error means the lookup itself failed.
+    async fn open(
+        &self,
+        session: &str,
+    ) -> Result<Arc<dyn SendTarget>, thalamus_app_reader::source::ReadError>;
+}
+
+/// A send's late outcome, put on the session's transcript watches. Today the only
+/// one is a worker steer that expired before a run took it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LateOutcome {
+    pub session: String,
+    pub notice: Value,
+}
+
+type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+/// One lock per session and `clientMessageId`, dropped when no attempt holds it.
+type MessageLocks = HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>;
+
+pub struct Sender {
+    targets: Arc<dyn SendTargets>,
+    receipts: Option<Arc<Receipts>>,
+    clock: Clock,
+    locks: Mutex<MessageLocks>,
+    late: broadcast::Sender<LateOutcome>,
+    /// Sends a task here follows, by session and runner `send_id`.
+    following: Arc<Mutex<HashSet<(String, String)>>>,
+    /// The follow tasks; dropping the sender stops them.
+    tasks: Mutex<tokio::task::JoinSet<()>>,
+}
+
+fn wall_clock() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64)
+}
+
+impl Sender {
+    pub fn new(targets: Arc<dyn SendTargets>, receipts: Option<Arc<Receipts>>) -> Self {
+        Self::with_clock(targets, receipts, Arc::new(wall_clock))
+    }
+
+    pub fn with_clock(
+        targets: Arc<dyn SendTargets>,
+        receipts: Option<Arc<Receipts>>,
+        clock: Clock,
+    ) -> Self {
+        Self {
+            targets,
+            receipts,
+            clock,
+            locks: Mutex::new(HashMap::new()),
+            late: broadcast::channel(64).0,
+            following: Arc::default(),
+            tasks: Mutex::default(),
+        }
+    }
+
+    /// Late outcomes for every session; a transcript watch keeps those for its own.
+    pub fn late_outcomes(&self) -> broadcast::Receiver<LateOutcome> {
+        self.late.subscribe()
+    }
+
+    /// Remove expired receipts in bounded chunks, every [`PRUNE_INTERVAL`].
+    fn spawn_pruning(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let receipts = self.receipts.clone()?;
+        let clock = self.clock.clone();
+        Some(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(PRUNE_INTERVAL);
+            loop {
+                tick.tick().await;
+                let receipts = receipts.clone();
+                let now = clock();
+                let _ = tokio::task::spawn_blocking(move || {
+                    for _ in 0..PRUNE_CHUNKS_PER_PASS {
+                        match receipts.prune(now) {
+                            Ok(removed) if removed == super::send_store::PRUNE_CHUNK => {}
+                            Ok(_) => break,
+                            Err(error) => {
+                                tracing::warn!(target: "app_send", reason = "receipt_prune_failed", %error, "app send receipt pruning failed");
+                                break;
+                            }
+                        }
+                    }
+                })
+                .await;
+            }
+        }))
+    }
+
+    fn lock(&self, session: &str, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.locks.lock().expect("app send locks");
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let slot = locks.entry((session.into(), id.into())).or_default();
+        match slot.upgrade() {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                *slot = Arc::downgrade(&lock);
+                lock
+            }
+        }
+    }
+
+    /// Answer one admitted send. `Err` is a refusal the route sends as an error;
+    /// `Ok` is a receipt, delivered or not.
+    pub async fn send(&self, params: Value) -> Result<Value, SendRefusal> {
+        let request = SendRequest::parse(&params)?;
+        let requested = request.mode.unwrap_or(Mode::Queue);
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&request.content()).expect("content serializes"))
+        );
+        // Concurrent attempts for one message are answered one after the other,
+        // so the second sees the first one's receipt instead of racing it.
+        let lock = request
+            .client_message_id
+            .as_deref()
+            .map(|id| self.lock(&request.session, id));
+        let _guard = match &lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        if let Some(id) = request.client_message_id.as_deref() {
+            if let Some(stored) = self.stored(&request.session, id)? {
+                self.targets
+                    .validate(&request.session)
+                    .await
+                    .map_err(|error| SendRefusal {
+                        code: error.code,
+                        message: error.message,
+                        detail: error.detail,
+                    })?;
+                if stored.digest != digest || stored.mode != requested.as_str() {
+                    return Err(conflict());
+                }
+                let mut receipt = stored.receipt;
+                receipt["duplicate"] = json!(true);
+                return Ok(receipt);
+            }
+        }
+
+        let target = match self.targets.open(&request.session).await {
+            Ok(target) => target,
+            Err(error) if error.code == "session_on_other_machine" => {
+                return Err(SendRefusal {
+                    code: error.code,
+                    message: error.message,
+                    detail: error.detail,
+                });
+            }
+            Err(error) if error.code == "session_unknown" => {
+                return Err(SendRefusal::new(
+                    codes::NOT_FOUND,
+                    format!("no runner hosts session {}", request.session),
+                ))
+            }
+            Err(error) if error.code == "invalid_provider_reply" => {
+                if error
+                    .detail
+                    .as_ref()
+                    .is_some_and(|detail| detail["field"] == "heldOn")
+                {
+                    return Err(SendRefusal {
+                        code: error.code,
+                        message: error.message,
+                        detail: error.detail,
+                    });
+                }
+                // The reader answers a session another harness hosts this way:
+                // Thalamus does not send to it on this path yet.
+                return Err(SendRefusal::new("provider_unavailable", error.message));
+            }
+            Err(error) => return Ok(not_sent(None, &request, &error.message)),
+        };
+
+        // Neither Entorhinal nor the runner says whether a session is a head or a
+        // worker; the session's plan does, through what it grants this module. A
+        // head's entry grants `idle_start` and `interrupt`, a worker's neither. So
+        // the head delivery goes first, and a refusal naming `delivery` (which writes
+        // nothing) means the plan grants only steers into a running turn.
+        let head_id = runner_send_id(target.reference(), &request, Role::Head);
+        let head = match requested {
+            Mode::Queue => Planned::Order(DeliveryOrder::new(vec![Order::IdleStart])),
+            Mode::Steer => Planned::Order(DeliveryOrder::new(vec![Order::Steer, Order::IdleStart])),
+            Mode::Interrupt => Planned::String(Delivery::Interrupt),
+        };
+        let body = runner_body(&request, &head_id, &head);
+        let outcome = target.call("session.send", body).await;
+        let worker = matches!(&outcome, Err(RunnerError::Refused { code, detail, .. })
+            if code == "invalid_params" && names_delivery(detail.as_ref()));
+        // A worker takes steers only, and a mode the app did not name is a queue:
+        // both become the worker steer. An interrupt is never turned into a steer:
+        // the runner's refusal of it is the answer, since only the worker's owner
+        // (Prefrontal core) may interrupt a worker.
+        let (send_id, reply, follow_until) = if worker && requested != Mode::Interrupt {
+            match self.worker_steer(target.as_ref(), &request).await? {
+                Ok(sent) => sent,
+                Err(message) => return Ok(not_sent(None, &request, &message)),
+            }
+        } else {
+            match outcome {
+                Ok(reply) => (head_id, reply, None),
+                Err(RunnerError::Unreachable(message)) => {
+                    return Ok(not_sent(Some(&head_id), &request, &message))
+                }
+                Err(RunnerError::Refused {
+                    code,
+                    message,
+                    detail,
+                }) => return Err(refused(&code, &message, detail.as_ref())),
+            }
+        };
+        let reply: SendReply = serde_json::from_value(reply).map_err(|error| {
+            SendRefusal::new(
+                "invalid_provider_reply",
+                format!("runner send reply: {error}"),
+            )
+        })?;
+        let receipt = match reply.state.as_str() {
+            states::EXPIRED => steer_expired_for(&send_id, request.client_message_id.as_deref()),
+            states::SUPERSEDED | states::TEMPLATE_PART_GONE => json!({
+                "ok": false, "effectId": send_id, "code": reply.state, "terminal": true,
+            }),
+            _ => accepted(&send_id, &request),
+        };
+        // A steer the runner holds for its next boundary answers `pending`; one it
+        // already rendered answers the run's state with `delivered`.
+        let held = follow_until.filter(|_| reply.state == states::PENDING && !settled(&reply));
+        if let (Some(id), Some(receipts)) = (&request.client_message_id, &self.receipts) {
+            let (session, id, row) = (request.session.clone(), id.clone(), receipt.clone());
+            let receipts = receipts.clone();
+            let mode = requested.as_str();
+            let now = (self.clock)();
+            let sid = send_id.clone();
+            tokio::task::spawn_blocking(move || {
+                receipts.record(&session, &id, &digest, mode, &sid, &row, held, now)
+            })
+            .await
+            .map_err(|error| store_error(error.to_string()))?
+            .map_err(|error| store_error(error.to_string()))?;
+        }
+        if let Some(until) = held {
+            self.follow(
+                target,
+                request.session.clone(),
+                request.client_message_id.clone(),
+                send_id,
+                until,
+            );
+        }
+        Ok(receipt)
+    }
+
+    fn stored(
+        &self,
+        session: &str,
+        id: &str,
+    ) -> Result<Option<super::send_store::Stored>, SendRefusal> {
+        let Some(receipts) = &self.receipts else {
+            return Ok(None);
+        };
+        receipts
+            .get(session, id, (self.clock)())
+            .map_err(|error| store_error(error.to_string()))
+    }
+
+    /// A worker message joins the run in progress or is refused at once: the
+    /// session head says whether a run is active. The steer expires
+    /// [`WORKER_STEER_EXPIRY`] from now if no run step takes it. The inner `Err`
+    /// is a call that did not reach the runner.
+    #[allow(clippy::type_complexity)]
+    async fn worker_steer(
+        &self,
+        target: &dyn SendTarget,
+        request: &SendRequest,
+    ) -> Result<Result<(String, Value, Option<i64>), String>, SendRefusal> {
+        let head = match target.call("session.head", json!({})).await {
+            Ok(head) => head,
+            Err(RunnerError::Unreachable(message)) => return Ok(Err(message)),
+            Err(RunnerError::Refused {
+                code,
+                message,
+                detail,
+            }) => return Err(refused(&code, &message, detail.as_ref())),
+        };
+        if head["last_run_state"]["state"].as_str()
+            != Some(cortexkit_role_llm_runner::run::states::ACTIVE)
+        {
+            return Err(SendRefusal::new(
+                codes::TASK_PAUSED,
+                "the worker has no run in progress; a message to a worker can only join a running turn",
+            ));
+        }
+        let send_id = runner_send_id(target.reference(), request, Role::Worker);
+        let expires = (self.clock)().saturating_add(WORKER_STEER_EXPIRY.as_millis() as i64);
+        let steer = Planned::Order(
+            DeliveryOrder::new(vec![Order::Steer]).with_expires_at_ms(expires.max(0) as u64),
+        );
+        let body = runner_body(request, &send_id, &steer);
+        match target.call("session.send", body).await {
+            Ok(reply) => Ok(Ok((send_id, reply, Some(expires)))),
+            Err(RunnerError::Unreachable(message)) => Ok(Err(message)),
+            Err(RunnerError::Refused {
+                code,
+                message,
+                detail,
+            }) => Err(refused(&code, &message, detail.as_ref())),
+        }
+    }
+
+    /// Follow a held worker steer until it lands or expires, asking the runner with
+    /// `send.status`, which reads the send's durable fate and never acts on it.
+    ///
+    /// Before the deadline an unanswered check just waits for the next one. After
+    /// it, the send is settled from one answer: delivered keeps the first receipt,
+    /// expired or never landed (still pending, or unknown to the runner) becomes
+    /// `steer_expired`. A runner that cannot be asked leaves the row followed, and
+    /// the recovery sweep tries again; no outcome is ever assumed.
+    fn follow(
+        &self,
+        target: Arc<dyn SendTarget>,
+        session: String,
+        client_message_id: Option<String>,
+        send_id: String,
+        until: i64,
+    ) {
+        let key = (session.clone(), send_id.clone());
+        if !self
+            .following
+            .lock()
+            .expect("followed sends")
+            .insert(key.clone())
+        {
+            return;
+        }
+        let following = self.following.clone();
+        let receipts = self.receipts.clone();
+        let late = self.late.clone();
+        let clock = self.clock.clone();
+        let mut tasks = self.tasks.lock().expect("follow tasks");
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move {
+            let settle_after = until.saturating_add(SETTLE_GRACE.as_millis() as i64);
+            // A row recovered after its deadline is settled at once.
+            let mut wait = clock() <= settle_after;
+            loop {
+                if wait {
+                    tokio::time::sleep(FOLLOW_INTERVAL).await;
+                }
+                wait = true;
+                let past = clock() > settle_after;
+                let answer = target
+                    .call("send.status", json!({"send_id": send_id}))
+                    .await;
+                let fate = match answer {
+                    Ok(reply) => match serde_json::from_value::<SendReply>(reply) {
+                        Ok(reply) if reply.state == states::EXPIRED => Fate::Expired,
+                        Ok(reply) if reply.state != states::PENDING || settled(&reply) => {
+                            Fate::Delivered
+                        }
+                        Ok(_) if past => Fate::Expired,
+                        Ok(_) => Fate::Waiting,
+                        Err(_) => Fate::Unanswered,
+                    },
+                    // The runner keeps no record of a send it never wrote.
+                    Err(RunnerError::Refused { code, .. })
+                        if code == cortexkit_role_llm_runner::errors::UNKNOWN_SEND && past =>
+                    {
+                        Fate::Expired
+                    }
+                    Err(_) => Fate::Unanswered,
+                };
+                match fate {
+                    Fate::Expired => {
+                        let mut receipt = steer_expired_for(&send_id, client_message_id.as_deref());
+                        settle(
+                            &receipts,
+                            &session,
+                            client_message_id.as_deref(),
+                            Some(&receipt),
+                        )
+                        .await;
+                        receipt["session"] = json!(session);
+                        let _ = late.send(LateOutcome {
+                            session: session.clone(),
+                            notice: json!({"sendOutcome": receipt}),
+                        });
+                        break;
+                    }
+                    Fate::Delivered => {
+                        settle(&receipts, &session, client_message_id.as_deref(), None).await;
+                        break;
+                    }
+                    Fate::Unanswered if past => break,
+                    Fate::Waiting | Fate::Unanswered => {}
+                }
+            }
+            following.lock().expect("followed sends").remove(&key);
+        });
+    }
+
+    /// Resume following every stored worker steer no task here follows yet: those
+    /// held when the module last stopped, and those a sweep could not settle
+    /// because the runner did not answer. Bounded by [`RECOVERY_BATCH`] per sweep.
+    async fn recover(&self) {
+        let Some(receipts) = self.receipts.clone() else {
+            return;
+        };
+        let rows = match tokio::task::spawn_blocking(move || receipts.followed(RECOVERY_BATCH))
+            .await
+        {
+            Ok(Ok(rows)) => rows,
+            _ => {
+                tracing::warn!(target: "app_send", reason = "followed_sends_unreadable", "held app sends could not be read");
+                return;
+            }
+        };
+        for row in rows {
+            let key = (row.session.clone(), row.send_id.clone());
+            if self
+                .following
+                .lock()
+                .expect("followed sends")
+                .contains(&key)
+            {
+                continue;
+            }
+            // An unreachable lookup leaves the row for the next sweep.
+            let Ok(target) = self.targets.open(&row.session).await else {
+                continue;
+            };
+            self.follow(
+                target,
+                row.session,
+                Some(row.client_message_id),
+                row.send_id,
+                row.follow_until,
+            );
+        }
+    }
+
+    /// Start the background work a serving module runs: receipt pruning, and the
+    /// recovery sweep that resumes held worker steers, first at once and then every
+    /// [`RECOVERY_INTERVAL`]. Neither blocks the caller. The sweep holds the sender
+    /// weakly, so it ends with it.
+    pub fn start(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut started = Vec::new();
+        started.extend(self.spawn_pruning());
+        let sender = Arc::downgrade(self);
+        started.push(tokio::spawn(async move {
+            loop {
+                match sender.upgrade() {
+                    Some(sender) => sender.recover().await,
+                    None => return,
+                }
+                tokio::time::sleep(RECOVERY_INTERVAL).await;
+            }
+        }));
+        started
+    }
+}
+
+enum Fate {
+    Delivered,
+    Expired,
+    Waiting,
+    Unanswered,
+}
+
+/// Record a followed send's end: `receipt` replaces the first one when the outcome
+/// changed it, and the row is no longer followed either way.
+async fn settle(
+    receipts: &Option<Arc<Receipts>>,
+    session: &str,
+    id: Option<&str>,
+    receipt: Option<&Value>,
+) {
+    let (Some(receipts), Some(id)) = (receipts.clone(), id) else {
+        return;
+    };
+    let (session, id, receipt) = (session.to_owned(), id.to_owned(), receipt.cloned());
+    let result =
+        tokio::task::spawn_blocking(move || receipts.settle(&session, &id, receipt.as_ref())).await;
+    if !matches!(result, Ok(Ok(()))) {
+        tracing::warn!(target: "app_send", reason = "receipt_settle_failed", "an app send's final outcome was not recorded");
+    }
+}
+
+enum Planned {
+    String(Delivery),
+    Order(DeliveryOrder),
+}
+
+/// The runner key: derived from what is delivered, never from the attempt, so every
+/// retry of one app message names the same send, and two sessions' messages never
+/// share one.
+///
+/// Every mode to a head shares one key, so a later repeat in another mode is
+/// refused by the runner instead of delivered again. A worker steer has its own
+/// key: the head delivery tried first on a worker is refused without being
+/// recorded, but keeping the two apart means a retry of that probe can never be
+/// mistaken for a reuse of the steer's key.
+pub fn runner_send_id(reference: &SessionRef, request: &SendRequest, role: Role) -> String {
+    let (kind, id) = match (&request.client_message_id, &request.send_id) {
+        (Some(id), _) => ("client_message_id", id.clone()),
+        (None, Some(id)) => ("send_id", id.clone()),
+        // Core's sends without either id were not idempotent either.
+        (None, None) => ("attempt", uuid::Uuid::new_v4().to_string()),
+    };
+    let role = match role {
+        Role::Head => "head",
+        Role::Worker => "worker-steer",
+    };
+    let digest = Sha256::digest(
+        serde_json::to_vec(&json!([
+            "thalamus-app-send",
+            reference.runner,
+            reference.session,
+            kind,
+            id,
+            role
+        ]))
+        .expect("send identity serializes"),
+    );
+    format!("app-{:x}", digest)
+}
+
+fn runner_body(request: &SendRequest, send_id: &str, delivery: &Planned) -> Value {
+    let mut body = RunnerSend::new(request.text.clone(), send_id);
+    body = match delivery {
+        Planned::String(mode) => body.with_delivery(*mode),
+        Planned::Order(order) => body.with_delivery_order(order),
+    };
+    if let Some(id) = &request.client_message_id {
+        body = body.with_client_message_id(id.clone());
+    }
+    serde_json::to_value(&body).expect("runner send serializes")
+}
+
+/// Whether a refusal names `delivery` (`detail.field == "delivery"`).
+///
+/// The send reads an `invalid_params` refusal naming `delivery`, answered to the
+/// head delivery it tries first, as "this session is a worker". That rests on one
+/// assumption: core's plans grant a head's entry for `thalamus-harness`
+/// `idle_start` and `interrupt`, and a worker's entry neither, so only a worker's
+/// plan refuses the head delivery this way. The refusal writes nothing, so the
+/// probe is safe. No direct signal for the session's kind exists yet: Entorhinal's
+/// session replies and the runner's reads carry none. If one is added, it should
+/// replace this probe.
+fn names_delivery(detail: Option<&Value>) -> bool {
+    detail.and_then(|detail| detail["field"].as_str()) == Some("delivery")
+}
+
+/// Whether a reply says the send left the queue: rendered into a step or a turn,
+/// or handed to a run that cannot confirm it (`unknown`, which is never re-sent).
+fn settled(reply: &SendReply) -> bool {
+    reply.delivered.as_ref().is_some_and(|delivered| {
+        delivered.is_delivered()
+            || delivered.r#as() == cortexkit_role_llm_runner::send::DeliveredAs::Unknown
+    })
+}
+
+fn accepted(send_id: &str, request: &SendRequest) -> Value {
+    let mut receipt = accepted_for(send_id, request.client_message_id.as_deref());
+    if let Some(id) = &request.send_id {
+        receipt["sendId"] = json!(id);
+    }
+    receipt
+}
+
+fn accepted_for(send_id: &str, client_message_id: Option<&str>) -> Value {
+    let mut receipt = json!({"ok": true, "effectId": send_id});
+    if let Some(id) = client_message_id {
+        receipt["clientMessageId"] = json!(id);
+        receipt["duplicate"] = json!(false);
+    }
+    receipt
+}
+
+fn steer_expired_for(send_id: &str, client_message_id: Option<&str>) -> Value {
+    let mut receipt = json!({
+        "ok": false, "effectId": send_id, "code": codes::STEER_EXPIRED, "terminal": true,
+    });
+    if let Some(id) = client_message_id {
+        receipt["clientMessageId"] = json!(id);
+        receipt["duplicate"] = json!(false);
+    }
+    receipt
+}
+
+fn not_sent(send_id: Option<&str>, request: &SendRequest, message: &str) -> Value {
+    let mut receipt = json!({
+        "ok": false, "code": codes::NOT_SENT, "terminal": false, "message": message,
+    });
+    if let Some(send_id) = send_id {
+        receipt["effectId"] = json!(send_id);
+    }
+    if let Some(id) = &request.client_message_id {
+        receipt["clientMessageId"] = json!(id);
+    }
+    receipt
+}
+
+fn conflict() -> SendRefusal {
+    SendRefusal::new(
+        codes::CONFLICT,
+        "clientMessageId was already used for different text or attachments",
+    )
+}
+
+fn store_error(message: String) -> SendRefusal {
+    SendRefusal::new("store_error", message)
+}
+
+/// Map the runner's refusal onto the app's codes. Every refusal wrote nothing.
+fn refused(code: &str, message: &str, detail: Option<&Value>) -> SendRefusal {
+    let field = detail.and_then(|detail| detail["field"].as_str());
+    let said = format!("the runner answered {code}: {message}");
+    match code {
+        // The session's plan does not name this module as a sender, or does not
+        // grant it the delivery asked for.
+        "scope_owner_mismatch" => SendRefusal::new(codes::NOT_AUTHORIZED, said),
+        "invalid_params" if field == Some("delivery") => {
+            SendRefusal::new(codes::NOT_AUTHORIZED, said)
+        }
+        "send_id_reuse" => conflict(),
+        "session_unknown" | "unknown_session" => SendRefusal::new(codes::NOT_FOUND, said),
+        "delivery_unsupported" => SendRefusal::new(codes::UNSUPPORTED, said),
+        "run_paused" => SendRefusal::new("run_paused", said),
+        "context_ceiling" => SendRefusal::new("context_ceiling", said),
+        _ => SendRefusal::new("runner_refused", said),
+    }
+}
+
+#[cfg(test)]
+mod tests;

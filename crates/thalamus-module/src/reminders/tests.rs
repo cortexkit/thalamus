@@ -3,15 +3,12 @@ use crate::attach_check::{classify_describe, AttachCheck};
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 use thalamus_core::MidStore;
 
-// A mechanical conversion of ck-mc's captured 0.3 describe to llm-runner 0.4.0's
-// template spelling, used until ck-mc's real 0.4.0 describe replaces it; see
-// testdata/README.md.
-const FIXTURE: &str = include_str!("../../testdata/role-describe-compaction-provider.json");
-const CAPTURE: &str =
-    include_str!("../../testdata/role-describe-compaction-provider.ck-mc-0.3.json");
-
-#[path = "../../testdata/reminder_fixture_conversion.rs"]
-mod conversion;
+// Magic Context's own role.describe answer as the build that ships serves it: ck-mc's
+// committed fixture at ck-mc commit 203fea8b, copied byte for byte. See
+// testdata/README.md for where it comes from and how it is replaced.
+const FIXTURE: &str =
+    include_str!("../../testdata/role-describe-compaction-provider.ck-mc-203fea8b.json");
+const FIXTURE_SHA256: &str = "c37fe5eca467740623122707f59780d5ff384ec02d55f07aa87daee817dec951";
 
 /// The one part these tests treat as shown: it shows the number 7. Any other
 /// part, or a slot value that is not a part reference, is not shown.
@@ -70,24 +67,68 @@ impl Fixture {
 }
 
 #[test]
-fn reminder_fixture_is_the_mechanical_conversion_of_the_ck_mc_capture() {
+fn reminder_fixture_is_ck_mc_203fea8b_describe_byte_for_byte() {
+    // Magic Context sends a new file and checksum whenever its describe changes;
+    // the file is replaced whole, never edited here.
+    assert_eq!(FIXTURE.len(), 44_221);
     assert_eq!(
-        format!("{:x}", Sha256::digest(CAPTURE.as_bytes())),
-        "b67bc15512dffe02a7f1273b9cd01ea47469c86dae97f3c350c33681311228ac"
-    );
-    let capture: Value = serde_json::from_str(CAPTURE).unwrap();
-    assert_eq!(
-        conversion::convert(&capture),
-        serde_json::from_str::<Value>(FIXTURE).unwrap()
+        format!("{:x}", Sha256::digest(FIXTURE.as_bytes())),
+        FIXTURE_SHA256
     );
 }
 
 #[test]
-fn attach_refuses_a_declared_template_digest_mismatch_by_name() {
+fn attach_decodes_every_ck_mc_describe_member_through_the_contract_types() {
+    use cortexkit_role_compaction_provider::describe::{check_describe, RoleDescribe};
+    let value: Value = serde_json::from_str(FIXTURE).unwrap();
+    assert_eq!(classify_describe(FIXTURE.as_bytes()), AttachCheck::Ok);
+    // The same answer also lists the tool-provider/v1 major and its capability.
     assert_eq!(
-        format!("{:x}", Sha256::digest(FIXTURE.as_bytes())),
-        "11bd7d80188d352b44b1c58ea7a7159de573446e789cd8e904e91fded1d75331"
+        crate::attach_check::classify_tool_describe(FIXTURE.as_bytes()),
+        AttachCheck::Ok
     );
+    let checked = check_describe(&value).unwrap();
+    assert!(checked.setup_descends_from);
+    // The contract's RoleDescribe covers every top-level member except the two the
+    // gateway reads itself: re-encoding it reproduces the rest of the answer exactly,
+    // so no member was dropped or misread by the contract's decoder.
+    let decoded: RoleDescribe = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(decoded, checked);
+    let mut rest = value.as_object().unwrap().clone();
+    rest.remove("serializer_profiles");
+    rest.remove("reminder_templates");
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), Value::Object(rest));
+    let set = templates_from_describe(&value).unwrap().unwrap();
+    assert_eq!(set.sender.templates.len(), 77);
+    assert_eq!(set.ttl_ms, 300_000);
+}
+
+#[test]
+fn attach_refuses_each_changed_ck_mc_template_by_name() {
+    // Change one template's text at a time and keep its declared digest: attach must
+    // refuse every one of the 77, naming the template it found changed.
+    let value: Value = serde_json::from_str(FIXTURE).unwrap();
+    let count = value["reminder_templates"]["sender"]["templates"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(count, 77);
+    for index in 0..count {
+        let mut changed = value.clone();
+        let template = &mut changed["reminder_templates"]["sender"]["templates"][index];
+        let id = template["id"].as_str().unwrap().to_owned();
+        let text = template["text"].as_str().unwrap().to_owned();
+        template["text"] = json!(format!("{text} "));
+        assert_eq!(
+            classify_describe(&serde_json::to_vec(&changed).unwrap()),
+            AttachCheck::Structural(format!("reminder_template_digest_mismatch: {id}")),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn attach_refuses_a_declared_template_digest_mismatch_by_name() {
     let mut value: Value = serde_json::from_str(FIXTURE).unwrap();
     assert_eq!(
         value["reminder_templates"]["sender"]["templates"]

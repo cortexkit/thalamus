@@ -225,7 +225,7 @@ def checks(rows: list[dict], comparisons: list[dict]) -> list[dict]:
         survivors = (row.get("nextest") or {}).get("survivors")
         if survivors is not None:
             out.append({"check": f"no OpenCode server outlived the runner run at N={row['n']}",
-                        "value": f"{len(survivors)} processes left running (killed by the driver)",
+                        "value": f"{len(survivors)} processes left running (reported, not killed)",
                         "result": "fail" if survivors else "pass"})
         connected = row["unwired_steps"] == 0 and (row["steps"] == 0 or row["shim_steps"] > 0)
         out.append({"check": f"module counters connected to the step path at N={row['n']}",

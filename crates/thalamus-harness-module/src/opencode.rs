@@ -429,6 +429,19 @@ impl Manager {
             .ok_or(ReadError::NotAdmitted)?;
         live.runner.0.history_message(&live.session, mid).await
     }
+
+    pub(crate) async fn held_calls(
+        &self,
+        caller: &str,
+    ) -> Vec<cortexkit_role_llm_runner::run::HeldCall> {
+        self.slot(caller)
+            .await
+            .lock()
+            .await
+            .as_ref()
+            .map(|live| live.launch.held_calls())
+            .unwrap_or_default()
+    }
     pub(crate) async fn native_registrations(
         &self,
         caller: &str,
@@ -802,6 +815,15 @@ impl Manager {
                 host_directory,
                 tools: Some(runner::builtins::prompt_tools(&granted, no_tools)),
                 admission: Arc::new(launch.clone()),
+                files: runner_session_ref.map(|_| {
+                    Arc::new(crate::runner::store::uploads::PromptFiles(
+                        self.ledger
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .agent_data_store()
+                            .clone(),
+                    )) as Arc<dyn runner::PromptFiles>
+                }),
                 // The same selected model configures the host and every prompt.
                 model: effective_model
                     .as_ref()
@@ -1145,7 +1167,7 @@ impl Manager {
             .await?)
     }
 
-    /// One native message of the session the caller opened and still holds.
+    /// Execution state of the session the caller opened and still holds.
     pub(crate) async fn runner_state(
         &self,
         caller: &str,
@@ -1169,6 +1191,26 @@ impl Manager {
             .model_state(&live.session)
             .await
             .map_err(|_| ReadError::TransportUnavailable)
+    }
+
+    pub(crate) async fn model_input(
+        &self,
+        caller: &str,
+        session: &SessionId,
+        model: &crate::management::OpenModel,
+    ) -> Result<cortexkit_role_llm_runner::read::HeadInput, crate::Error> {
+        let owned = self.slot(caller).await;
+        let slot = owned.lock().await;
+        let live = slot
+            .as_ref()
+            .filter(|live| live.session.id == *session)
+            .ok_or("model_input_session_not_held")?;
+        let input = live
+            .runner
+            .0
+            .model_input(&model.provider, &model.id)
+            .await?;
+        Ok(serde_json::from_value(input)?)
     }
 
     /// The bounded recovery tail of the session the caller still holds.

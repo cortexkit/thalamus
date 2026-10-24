@@ -514,16 +514,14 @@ async fn live_call(connection: &Path, rig: &Path, module: &str, body: Value) -> 
 
 struct Daemon {
     child: std::process::Child,
-    group: u32,
 }
 impl Drop for Daemon {
     fn drop(&mut self) {
         // Give the supervisor time to stop its modules before killing it. An
         // immediate kill would bypass its cleanup and leave fixture processes
         // alive after an assertion failure in the test driver.
-        let _ = std::process::Command::new("/bin/kill")
-            .args(["-TERM", "--", &format!("-{}", self.group)])
-            .status();
+        let _ =
+            thalamus_harness_module::process_identity::signal_child(&mut self.child, libc::SIGTERM);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
             if self.child.try_wait().ok().flatten().is_some() {
@@ -531,9 +529,6 @@ impl Drop for Daemon {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let _ = std::process::Command::new("/bin/kill")
-            .args(["-KILL", "--", &format!("-{}", self.group)])
-            .status();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -644,8 +639,7 @@ fn start_credential_daemon_with_codex(
     common::isolate_child_homes(&mut command, &rig);
     common::set_test_child_umask(&mut command);
     let child = command.spawn().unwrap();
-    let group = child.id();
-    (Daemon { child, group }, rig)
+    (Daemon { child }, rig)
 }
 
 #[tokio::test]

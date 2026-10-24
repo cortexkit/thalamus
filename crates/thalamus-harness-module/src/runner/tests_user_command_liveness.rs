@@ -40,7 +40,7 @@ fn invoke_task(f: &Fixture, id: &str) -> tokio::task::JoinHandle<Result<Value, R
     })
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn user_command_invoke_releases_model_step_lock_and_duplicates_wait() {
     let h = super::super::compaction_tests::hosted();
     let f = &h.f;
@@ -338,7 +338,7 @@ async fn user_command_expired_result_is_unknown_not_failure() {
     assert_eq!(count(&f, "magic-context", "late_results"), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn user_command_before_forward_timeout_or_restart_is_failed() {
     for restart in [false, true] {
         let mut f = fixture();

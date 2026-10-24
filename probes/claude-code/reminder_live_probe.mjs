@@ -135,7 +135,7 @@ export async function run(args) {
     fake = await startFakeProvider()
     assertLoopback(fake.url)
     const fixture = path.join(root, 'fixture')
-    const describe = JSON.parse(fs.readFileSync(path.join(repository, 'crates/thalamus-module/testdata/role-describe-compaction-provider.json'), 'utf8'))
+    const describe = JSON.parse(fs.readFileSync(path.join(repository, 'crates/thalamus-module/testdata/role-describe-compaction-provider.ck-mc-203fea8b.json'), 'utf8'))
     const template = describe.reminder_templates.sender.templates.find((item) => item.id === 'mc.ctx_reduce.gentle.zero.h0.v1')
     const declaration = describe.reminder_templates.templates.find((item) => item.id === template.id)
     const expected = template.text.replaceAll('{tokens_k}', '24')
@@ -220,8 +220,13 @@ export async function run(args) {
   } catch (error) { report.error = String(error); report.passed = false }
   finally {
     for (const child of children.reverse()) {
-      try { process.kill(-child.pid, 'SIGKILL') } catch {}
-      if (child.exitCode === null && child.signalCode === null && !child.launchError) await new Promise((resolve) => child.once('exit', resolve))
+      // The ChildProcess handle reserves the pid until the exit is read back, so signalling
+      // through it reaches this child only. Its process group is not signalled: descendants
+      // were never created here, and after the exit comes back the pid may be someone else's.
+      if (child.exitCode === null && child.signalCode === null && !child.launchError) {
+        try { child.kill('SIGKILL') } catch {}
+        await new Promise((resolve) => child.once('exit', resolve))
+      }
     }
     await relay?.close()
     await fake?.close()

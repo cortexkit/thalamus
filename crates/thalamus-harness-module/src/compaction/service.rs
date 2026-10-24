@@ -241,9 +241,16 @@ pub struct MarkerRecord {
     pub written: WrittenMarker,
 }
 
+/// Session project attribution travels with its folder on every provider bind.
+#[derive(Clone, Copy)]
+pub struct Project<'a> {
+    pub root: &'a str,
+    pub id: Option<&'a str>,
+}
+
 /// The provider route a session's provider is reached on.
 pub trait Routes: Send + Sync {
-    fn client(&self, provider: &str, project_root: &str) -> Client;
+    fn client(&self, provider: &str, project: Project<'_>) -> Client;
 }
 
 /// What a model step renders: the shim's view version and the edits it applies.
@@ -342,7 +349,7 @@ fn store_error(error: impl std::fmt::Display) -> crate::Error {
 pub struct SetupInput<'a> {
     pub session_ref: &'a str,
     pub session: &'a str,
-    pub project_root: &'a str,
+    pub project: Project<'a>,
     pub model: &'a str,
     pub variant: Option<&'a str>,
     pub lineage: Option<&'a str>,
@@ -474,7 +481,7 @@ impl Compaction {
         record: &mut SessionCompaction,
         request: &crate::bridge::shim_v4::RewriteRide,
     ) -> Result<Value, crate::Error> {
-        let StepInput { lin, project_root } = input;
+        let StepInput { lin, project } = input;
         let session_ref = lin.session_ref;
         let setup = record.setup.as_ref().ok_or("compaction_setup_missing")?;
         let mut state = self.state(lin.session_ref)?;
@@ -505,7 +512,7 @@ impl Compaction {
         else {
             return Ok(serde_json::json!({"nothing":true}));
         };
-        let client = self.routes.client(&record.item.provider, project_root);
+        let client = self.routes.client(&record.item.provider, project);
         let call = RewriteCall {
             client: &client,
             ttl: Mutex::new(None),
@@ -757,9 +764,7 @@ impl Compaction {
             reason,
             provider_code: None,
         };
-        let client = self
-            .routes
-            .client(&record.item.provider, input.project_root);
+        let client = self.routes.client(&record.item.provider, input.project);
         let described = self
             .described
             .lock()
@@ -1227,7 +1232,7 @@ impl Compaction {
 /// The inputs of one model step.
 pub struct StepInput<'a> {
     pub lin: Lineage<'a>,
-    pub project_root: &'a str,
+    pub project: Project<'a>,
 }
 
 impl Compaction {
@@ -1249,21 +1254,21 @@ impl Compaction {
         input: StepInput<'_>,
         record: &mut SessionCompaction,
     ) -> Result<StepOutcome, crate::Error> {
-        let StepInput { lin, project_root } = input;
+        let StepInput { lin, project } = input;
         let Some(setup) = record.setup.clone() else {
             return Ok(StepOutcome::Unavailable("compaction_setup_missing"));
         };
         let engine = self.engine(lin.session_ref)?;
         let facts = lin.source.facts(lin.count())?;
         let (provider, model) = lin.step_model(&facts)?;
-        let client = self.routes.client(&record.item.provider, project_root);
+        let client = self.routes.client(&record.item.provider, project);
         let mut state = self.state(lin.session_ref)?;
         state.learn_overhead(&facts);
         // Legacy callers know only the model cause. Window callers select all
         // rebuild causes in the shim and enter the same executor directly.
         if state.step_model.as_deref().is_some_and(|m| m != model) {
             self.rewrite_ride(
-                StepInput { lin, project_root },
+                StepInput { lin, project },
                 record,
                 &crate::bridge::shim_v4::RewriteRide {
                     cause: RideCause::ModelChange,
@@ -1449,12 +1454,12 @@ impl Compaction {
     pub async fn receive(
         &self,
         delivery: &dyn super::consumer::Delivery,
-        lin: Option<(Lineage<'_>, &str, &str)>,
+        lin: Option<(Lineage<'_>, &str, Project<'_>)>,
     ) -> Result<(), crate::Error> {
         match lin {
-            Some((lin, provider, project_root)) if provider == delivery.provider() => {
+            Some((lin, provider, project)) if provider == delivery.provider() => {
                 let engine = self.engine(lin.session_ref)?;
-                let client = self.routes.client(provider, project_root);
+                let client = self.routes.client(provider, project);
                 match client
                     .view(
                         &ViewGetRequest::for_ready(delivery.ready()),
@@ -1553,6 +1558,7 @@ mod rewrite_tests {
     #[derive(Default)]
     struct Script {
         calls: Mutex<Vec<Value>>,
+        projects: Mutex<Vec<(String, Option<String>)>>,
         answer: Mutex<Value>,
         slow: AtomicBool,
     }
@@ -1571,7 +1577,12 @@ mod rewrite_tests {
     }
     struct TestRoutes(Arc<Script>);
     impl Routes for TestRoutes {
-        fn client(&self, _: &str, _: &str) -> Client {
+        fn client(&self, _: &str, project: Project<'_>) -> Client {
+            self.0
+                .projects
+                .lock()
+                .unwrap()
+                .push((project.root.to_owned(), project.id.map(str::to_owned)));
             Client::new(self.0.clone())
         }
     }
@@ -1616,7 +1627,10 @@ mod rewrite_tests {
                 render_tags: false,
                 model: Some(("p", "a")),
             },
-            project_root: "/root",
+            project: Project {
+                root: "/root",
+                id: None,
+            },
         }
     }
     fn request(cause: RideCause, model: &str) -> RewriteRide {
@@ -1655,6 +1669,34 @@ mod rewrite_tests {
             assert!(last["params"]["deadline_ms"].as_u64().unwrap() <= 10_000);
         }
         assert_eq!(script.calls.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn shim_rewrite_rides_keep_project_folder_and_attribution() {
+        let (_dir, compaction, script, mut record) = fixture();
+        let source = FullSlice::new(vec![]);
+        for id in [None, Some("project-id")] {
+            let mut input = input(&source);
+            input.project = Project {
+                root: "/session-folder",
+                id,
+            };
+            compaction
+                .rewrite_ride(
+                    input,
+                    &mut record,
+                    &request(RideCause::SurfaceChange, "p/a"),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            *script.projects.lock().unwrap(),
+            vec![
+                ("/session-folder".into(), None),
+                ("/session-folder".into(), Some("project-id".into())),
+            ]
+        );
     }
 
     #[tokio::test]

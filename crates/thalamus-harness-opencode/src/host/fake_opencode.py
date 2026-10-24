@@ -74,8 +74,9 @@ if options.get("tool_probe"):
                            close_fds=False, capture_output=True, text=True, timeout=10)
     (root / "tool_probe.txt").write_text(probe.stdout + probe.stderr)
 if options.get("tool_group"):
-    # OpenCode 2 starts each shell tool detached in its own process group.
-    tool = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    # OpenCode 2 starts each shell tool detached in its own process group. The host leaves such
+    # a tool running when it stops, so this one ends by itself.
+    tool = subprocess.Popen(["sleep", "20"], start_new_session=True)
     (root / "tool.pid").write_text(str(tool.pid))
 if options.get("ignore_term"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)

@@ -3,6 +3,7 @@
 //! and the operator's Codex home is never read. Ignored in CI, which has no Codex: run it by
 //! hand with `THALAMUS_CODEX_BIN` naming the pinned executable. It fails when that is unset
 //! rather than passing without Codex.
+#![cfg(target_os = "linux")]
 use super::tests::{facts, host, open_ledger, record_changes, Recheck, TestClock};
 use super::*;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -387,8 +388,8 @@ fn real_codex_runner_send_steer_queue_and_interrupt() {
     let answered = provider.release_arrived();
     provider.wait_arrival(answered);
     thread::sleep(Duration::from_millis(500));
-    let group = launcher.launched().last().unwrap().group;
-    assert_eq!(unsafe { libc::kill(-(group as i32), libc::SIGKILL) }, 0);
+    let identity = launcher.launched().last().unwrap().clone();
+    assert!(thalamus_harness::process_identity::signal_process(&identity, libc::SIGKILL).unwrap());
     thread::sleep(Duration::from_secs(1));
     // The next handoff finds the process dead before writing; the delivery waits.
     let waiting = runner

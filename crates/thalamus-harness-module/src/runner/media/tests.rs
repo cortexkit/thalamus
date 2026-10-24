@@ -32,7 +32,7 @@ fn aft_tool_row() -> Value {
 #[test]
 fn a_tool_results_output_and_each_large_metadata_string_are_described_separately_in_place() {
     let row = aft_tool_row();
-    let (described, parts) = describe(&row, false).unwrap();
+    let (described, parts, _) = describe(&row, false).unwrap();
     let served = described.serve(0).unwrap();
     let tool = &served["parts"][1];
     // The pairing and identity of the call stay as stored.
@@ -99,7 +99,7 @@ fn descriptors_describe_the_cleaned_model_text_of_a_tag_rendering_run() {
             {"id": "prt_b", "type": "text", "text": "§5§"}
         ]
     });
-    let (described, parts) = describe(&row, true).unwrap();
+    let (described, parts, _) = describe(&row, true).unwrap();
     let served = described.serve(0).unwrap();
     assert_eq!(served["parts"][0]["text"], "mine");
     assert_eq!(parts[0].tag_kind.as_deref(), Some("assistant_text"));
@@ -107,7 +107,7 @@ fn descriptors_describe_the_cleaned_model_text_of_a_tag_rendering_run() {
         parts[1].tag_kind, None,
         "a part cleaned to nothing does not count"
     );
-    let (described, parts) = describe(&row, false).unwrap();
+    let (described, parts, _) = describe(&row, false).unwrap();
     assert_eq!(described.serve(0).unwrap()["parts"][0]["text"], "§4§ mine");
     assert_eq!(parts[1].tag_kind.as_deref(), Some("assistant_text"));
 }
@@ -157,7 +157,7 @@ fn media_refs_replace_only_the_data_url_and_keep_every_identity_beside_it() {
         ]
     });
 
-    let (described, parts) = describe(&user, false).unwrap();
+    let (described, parts, _) = describe(&user, false).unwrap();
     let served = described.serve(0).unwrap();
     let mut expected = user.clone();
     expected["parts"][1] = with_url_ref(&user["parts"][1]);
@@ -171,7 +171,7 @@ fn media_refs_replace_only_the_data_url_and_keep_every_identity_beside_it() {
     assert_eq!(keys, ["0", "1"]);
     assert_eq!(parts[1].digest, content_digest(&user["parts"][1]));
 
-    let (described, parts) = describe(&assistant, false).unwrap();
+    let (described, parts, _) = describe(&assistant, false).unwrap();
     let served = described.serve(0).unwrap();
     let mut expected = assistant.clone();
     expected["parts"][0]["state"]["attachments"][0] =
@@ -191,7 +191,7 @@ fn byte_backed_file_parts_describe_their_url_in_place_and_url_files_stay_inline(
             {"id": "prt_url", "type": "file", "mime": "image/png", "url": "https://example.org/x.png"}
         ]
     });
-    let (described, parts) = describe(&row, false).unwrap();
+    let (described, parts, _) = describe(&row, false).unwrap();
     let served = described.serve(0).unwrap();
     assert_eq!(served["parts"][0], with_url_ref(&row["parts"][0]));
     let pdf = &served["parts"][1];

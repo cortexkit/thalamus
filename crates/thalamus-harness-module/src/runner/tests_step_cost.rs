@@ -81,7 +81,7 @@ pub(super) async fn runner_bridge(
         f.store.clone(),
     )
     .unwrap();
-    bridge.set_step_hook(super::super::scaling_tests::production_steps(
+    bridge.set_step_hook(super::super::test_steps::production_steps(
         &f.runner, &f.store,
     ));
     bridge.set_window_ingest(f.runner.clone());

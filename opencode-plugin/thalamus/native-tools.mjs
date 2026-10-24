@@ -86,7 +86,9 @@ export async function nativeTools({ settings, env, admit, now = () => performanc
         context.abort?.addEventListener("abort", cancel, { once: true });
         try {
           const response = await exchange(settings, "/bridge/v2/native-tools/execute", request,
-            now() + budget + catalog.relay_margin_ms, now, { maxBytes: NATIVE_REPLY_MAX_BYTES });
+            // The module enforces the first-reply budget. After a held reply it
+            // owns a deadline-free wait, which a bridge timer must not cut short.
+            catalog.held_calls === true ? null : now() + budget + catalog.relay_margin_ms, now, { maxBytes: NATIVE_REPLY_MAX_BYTES });
           const outcome = response.result;
            if (outcome?.outcome === "provider_unavailable") return `provider_unavailable: ${moduleID}`;
           if (outcome?.outcome !== "completed") {
@@ -124,7 +126,15 @@ function renderResult(result) {
     // First-party AFT replies can include images and structured sidecars. Keep
     // them in the host's result slots instead of degrading the reply to text.
     if (attachments.length || result.structuredContent !== undefined) {
-      return { output, attachments, metadata: { aft: result.structuredContent } };
+      const metadata = { aft: result.structuredContent };
+      // OpenCode stores output text separately from files. Keep interleaved order
+      // without copying image bytes, so history readers can render the same sequence.
+      let image = 0;
+      const order = result.content.flatMap((part) => part.type === "text" ? [{ text: part.text }]
+        : part.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string" ? [{ attachment: image++ }] : []);
+      const firstImage = order.findIndex((part) => part.attachment !== undefined);
+      if (firstImage >= 0 && order.slice(firstImage + 1).some((part) => part.text !== undefined)) metadata.media_order = order;
+      return { output, attachments, metadata };
     }
     return output;
   }

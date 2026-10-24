@@ -165,6 +165,8 @@ pub(super) struct Entry<'a> {
 /// [`store::Tx::put_run`] keeps it without its tool calls.
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct RunMeta {
+    #[serde(default)]
+    pub held_calls: Vec<cortexkit_role_llm_runner::run::HeldCall>,
     pub run_id: String,
     /// Native input that owns the run's pushed step checkpoint.
     #[serde(default)]
@@ -239,7 +241,10 @@ impl Runner {
         self.readable_snapshot(&session_ref)
     }
 
-    fn readable_snapshot(&self, session_ref: &str) -> Result<Option<SessionRecord>, Refusal> {
+    pub(super) fn readable_snapshot(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<SessionRecord>, Refusal> {
         self.observed(session_ref)?;
         let Some(session) = self.session(session_ref)? else {
             return Ok(None);
@@ -425,7 +430,14 @@ impl Runner {
             let tags = tag_rows(index, &row.id, &counts)?;
             // The model's text is served cleaned where the run that wrote it rendered
             // tags; every other message keeps its stored bytes.
-            let exposed = crate::compaction::opencode::exposed(&message, stored.tag_rendered)
+            let cleaned = crate::compaction::opencode::exposed(&message, stored.tag_rendered);
+            let rendered = if media == MediaMode::Inline {
+                super::attachments::inline(cleaned.as_ref().unwrap_or(&message))
+            } else {
+                None
+            };
+            let exposed = rendered
+                .or(cleaned)
                 .map(|cleaned| {
                     RawValue::from_string(cleaned.to_string())
                         .map_err(|_| unreadable(index, "not_json"))
@@ -494,13 +506,28 @@ impl Runner {
                 })?
                 .ok_or_else(|| unreadable(index, "entry_missing"))?;
             if size as u64 + FRAME_HEADER > FRAME_LIMIT {
-                return Err(Refusal::new(
-                    errors::REPLY_TOO_LARGE,
-                    "the message does not fit one transport frame",
-                    Some(
-                        json!({"bytes":size as u64 + FRAME_HEADER,"limit":FRAME_LIMIT,"subject":{"kind":"message","session":session_ref,"ordinal":index}}),
-                    ),
-                ));
+                // A marker read is bounded by the rendered bytes, not a photo's
+                // stored data URL. The descriptor record identifies those rows
+                // without loading an oversized text-only body just to reject it.
+                // Legacy rows without a record must be rendered to learn their size.
+                let marker_read = media == MediaMode::Inline
+                    && self
+                        .store
+                        .snapshot(session_ref, |tx| {
+                            tx.described_entry(&session.lineage, index as u64)
+                        })?
+                        .is_none_or(|entry| {
+                            super::attachments::has_media_refs(&entry.described.base)
+                        });
+                if !marker_read {
+                    return Err(Refusal::new(
+                        errors::REPLY_TOO_LARGE,
+                        "the message does not fit one transport frame",
+                        Some(
+                            json!({"bytes":size as u64 + FRAME_HEADER,"limit":FRAME_LIMIT,"subject":{"kind":"message","session":session_ref,"ordinal":index}}),
+                        ),
+                    ));
+                }
             }
             self.store
                 .snapshot(session_ref, |tx| {
@@ -636,7 +663,7 @@ impl Runner {
                 .write(session_ref, |tx| {
                     if let Some(entry) = tx.entry_at(lineage, ordinal)? {
                         tracing::info!(target: "runner", reason = "entry_descriptors_backfilled", ordinal, "descriptor record computed for an older entry");
-                        tx.describe_entry(lineage, ordinal, &entry.raw, entry.tag_rendered);
+                        tx.describe_entry(lineage, ordinal, &entry.mid, &entry.raw, entry.tag_rendered);
                     }
                     tx.described_entry(lineage, ordinal)
                 })?
@@ -750,6 +777,7 @@ impl Runner {
             session.last_activity,
         )
         .with_history_version(session.history_version);
+        meta = meta.with_input(self.attachment_input(&session).await?);
         if let Some(cut) = self
             .store
             .snapshot(&session_ref, |tx| tx.window_cut(&session.lineage))?
@@ -882,6 +910,7 @@ impl Runner {
             None => RunStatus::new(state),
         };
         status.context_ceiling = run.context_ceiling.clone();
+        status = status.with_held_calls(run.held_calls.clone());
         if let Some(reason) = &run.reason {
             status = status.with_reason(RunReason::from(reason.clone()));
         }

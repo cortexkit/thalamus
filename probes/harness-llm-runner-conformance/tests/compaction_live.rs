@@ -11,6 +11,13 @@
 //! republished under the same sequence number. It reports each point of the live
 //! attach checklist as passed, failed or not exercised, with the evidence the run
 //! observed, into a scrubbed evidence folder (`MC_LIVE_EVIDENCE`).
+//!
+//! It needs Magic Context's pinned staged test build (`CK_MC_BIN`, checked by SHA-256) and a
+//! ck-bus build (see this workspace's README for every input). No Linux build of Magic
+//! Context is pinned yet, so it runs only on macOS, where that build exists. It is ignored and
+//! refuses to start without its inputs. It signals only processes it spawned: the bus and the
+//! harness module through the identity-checked `process_identity` calls, and its daemon
+//! through the daemon's own `Child` handle.
 #![cfg(unix)]
 #[path = "support/crash.rs"]
 #[allow(dead_code)]
@@ -805,9 +812,11 @@ async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut 
         state_of(&status)
     ));
     let notices_before = rig.events_ending(advanced).len();
-    unsafe {
-        libc::kill(rig.bus.pid() as i32, libc::SIGSTOP);
-    }
+    assert!(thalamus_harness_module::process_identity::signal_process(
+        &rig.bus_identity,
+        libc::SIGSTOP
+    )
+    .unwrap());
     let (_, _, status) = turn(&route_b, "A turn while the bus is stopped.", "r2", false).await;
     // The turn's entries are written; their notice cannot be published.
     let recorded = until(Duration::from_secs(60), || {
@@ -822,9 +831,11 @@ async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut 
         pending.len()
     ));
     let (old, new) = rig.restart_harness().await;
-    unsafe {
-        libc::kill(rig.bus.pid() as i32, libc::SIGCONT);
-    }
+    assert!(thalamus_harness_module::process_identity::signal_process(
+        &rig.bus_identity,
+        libc::SIGCONT
+    )
+    .unwrap());
     report.step(format!(
         "harness module killed and restarted by the daemon: pid {old} -> {new}"
     ));

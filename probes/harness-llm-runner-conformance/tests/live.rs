@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 #[path = "support/crash.rs"]
 mod crash;
 #[path = "support/model.rs"]
@@ -14,8 +14,9 @@ mod route;
 #[ignore = "requires private pinned CK_SUBC_BIN, THALAMUS_SUBCONSCIOUS_ROOT and stock THALAMUS_OPENCODE_BIN; see README"]
 async fn real_runner_conformance() {
     let subject = rig::Subject::new();
-    // Remote checkouts may belong to another user. The daemon requires a trusted,
-    // owner-controlled path for its connection file, including the ancestors.
+    // Remote checkout ancestors can belong to a different uid. The daemon only
+    // trusts connection-file ancestors owned by itself or root, so allow private
+    // job storage instead of weakening that ownership check.
     let scratch = std::env::var_os("THALAMUS_CONFORMANCE_SCRATCH")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".scratch"));
@@ -29,7 +30,16 @@ async fn real_runner_conformance() {
     use cortexkit_role_llm_runner_conformance::{
         LlmRunnerSubject, RunnerRoute, Script, ScriptedPart, ScriptedToolCall, ScriptedTurn,
     };
-    let smoke = subject.spawn(&root.path().join("smoke")).await.unwrap();
+    let smoke = match subject.spawn(&root.path().join("smoke")).await {
+        Ok(smoke) => smoke,
+        Err(error) => {
+            let kept = root.keep();
+            panic!(
+                "preflight spawn failed: {error:?}; private daemon evidence: {}",
+                kept.display()
+            );
+        }
+    };
     let arguments = serde_json::json!({"probe":"live-adapter-preflight"});
     subject
         .install_script(

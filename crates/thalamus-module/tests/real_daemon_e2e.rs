@@ -73,7 +73,9 @@ const MOCK_TRANSFORM_ID: &str = "mock-transform";
 /// A real `ckdev-subc` daemon process plus its isolated rig dir; killed on drop.
 struct RealDaemon {
     child: Child,
-    process_group: u32,
+    // Read only by the Linux-only orphan-sweep tests.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pid: u32,
     rig: PathBuf,
     connection_file: PathBuf,
     capture_dir: PathBuf,
@@ -82,21 +84,18 @@ struct RealDaemon {
 
 impl Drop for RealDaemon {
     fn drop(&mut self) {
-        let process_group = format!("-{}", self.process_group);
-        let _ = std::process::Command::new("/bin/kill")
-            .args(["-TERM", "--", &process_group])
-            .status();
+        // Only the daemon this test spawned is signalled, never its process group: the
+        // gateway it supervises ends by itself once the daemon's connection closes.
+        let _ = thalamus_harness_module::process_identity::signal_tokio_child(
+            &mut self.child,
+            libc::SIGTERM,
+        );
         for _ in 0..20 {
             match self.child.try_wait() {
                 Ok(Some(_)) => break,
                 Ok(None) => std::thread::sleep(Duration::from_millis(10)),
                 Err(_) => break,
             }
-        }
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = std::process::Command::new("/bin/kill")
-                .args(["-KILL", "--", &process_group])
-                .status();
         }
         let _ = self.child.start_kill();
         let _ = self.child.try_wait();
@@ -105,11 +104,10 @@ impl Drop for RealDaemon {
     }
 }
 
-/// Reap daemons and gateways that killed earlier runs of this harness left behind, once
-/// per test process and before this process starts a daemon of its own.
-///
-/// `RealDaemon`'s `Drop` is the ordinary cleanup, and a harness killed outright never
-/// runs it, so the only point that reliably follows such a death is the next start.
+/// Report daemons and gateways that killed earlier runs of this harness left behind, once
+/// per test process and before this process starts a daemon of its own, and prune old run
+/// directories. Leftovers are only reported: the listing that finds them is not proof that
+/// this run created them.
 fn sweep_orphans_from_earlier_runs() {
     static SWEEP: std::sync::Once = std::sync::Once::new();
     SWEEP.call_once(|| {
@@ -298,7 +296,7 @@ async fn start_real_daemon_running(
         .spawn()
         .expect("spawn real ckdev-subc daemon");
 
-    let process_group = child.id().expect("spawned daemon must have a process id");
+    let pid = child.id().expect("spawned daemon must have a process id");
     let connection_file = runtime_dir.join("subc-connection.json");
     // Allow far longer than a daemon needs to publish its connection file. The first
     // execution of a freshly copied test binary can stall for several seconds on systems
@@ -341,7 +339,7 @@ async fn start_real_daemon_running(
 
     RealDaemon {
         child,
-        process_group,
+        pid,
         rig,
         connection_file,
         capture_dir,
@@ -1280,30 +1278,45 @@ async fn assert_ordinary_managed_turn(
     assert_eq!(status["transform"]["refusals"], 0);
 }
 
-/// A gateway supervised by a real daemon, with a wrapper shell between them that records
-/// the gateway's pid and, once it ends, its exit status. The daemon only ever sees the
-/// wrapper, so the test -- not the daemon -- is the one witness to how the gateway ended.
+/// A gateway supervised by a real daemon, with a wrapper between them that records the
+/// gateway's creation identity (PID, kernel start time, group and user) and, once it ends,
+/// its exit status. The daemon only ever sees the wrapper, so the test -- not the daemon --
+/// is the one witness to how the gateway ended. The wrapper reads `/proc`, so this is Linux
+/// only, where these destructive tests run.
+#[cfg(target_os = "linux")]
 struct WitnessedGateway {
     daemon: RealDaemon,
     pid_file: PathBuf,
     exit_file: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 async fn start_witnessed_gateway() -> WitnessedGateway {
     let (upstream_port, _) = spawn_mock_upstream().await;
     let rig = new_real_daemon_run("lifecycle");
     let pid_file = rig.join("gateway.pid");
     let exit_file = rig.join("gateway.exit");
-    let wrapper = rig.join("gateway-wrapper.sh");
+    let wrapper = rig.join("gateway-wrapper.py");
     let gateway = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus"));
-    // Backgrounded then waited on, so `$!` names the gateway itself rather than a
-    // subshell, and `$?` after `wait` is its exit status: its own code for an exit,
-    // 128 plus the signal number for a death by signal.
+    // The wrapper records the gateway's identity as `process_identity` reads it on Linux
+    // (start is the boot id and the start time in clock ticks), so the test can recheck it
+    // before signalling. The exit status follows the shell's convention: its own code for
+    // an exit, 128 plus the signal number for a death by signal.
     let script = format!(
-        "#!/bin/sh\n\"{gateway}\" \"$@\" &\nchild=$!\necho \"$child\" > \"{pid}\"\nwait \"$child\"\necho \"$?\" > \"{exit}\"\n",
-        gateway = gateway.display(),
-        pid = pid_file.display(),
-        exit = exit_file.display(),
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+child = subprocess.Popen([{gateway}] + sys.argv[1:], close_fds=False)
+stat = pathlib.Path('/proc/%d/stat' % child.pid).read_text()
+fields = stat[stat.rfind(')') + 2:].split()
+boot = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+identity = dict(pid=child.pid, group=int(fields[2]), uid=os.geteuid(), start=boot + ':' + fields[19])
+pathlib.Path({pid}).write_text(json.dumps(identity))
+status = child.wait()
+pathlib.Path({exit}).write_text(str(status if status >= 0 else 128 - status))
+"#,
+        gateway = serde_json::to_string(&gateway).unwrap(),
+        pid = serde_json::to_string(&pid_file).unwrap(),
+        exit = serde_json::to_string(&exit_file).unwrap()
     );
     std::fs::write(&wrapper, script).unwrap();
     {
@@ -1323,12 +1336,17 @@ async fn start_witnessed_gateway() -> WitnessedGateway {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl WitnessedGateway {
     fn gateway_pid(&self) -> String {
-        std::fs::read_to_string(&self.pid_file)
-            .expect("the wrapper records the gateway pid before the gateway registers")
-            .trim()
-            .to_string()
+        self.gateway_identity().pid.to_string()
+    }
+
+    fn gateway_identity(&self) -> thalamus_harness_module::process_identity::ProcessIdentity {
+        serde_json::from_slice(
+            &std::fs::read(&self.pid_file).expect("wrapper records the creation identity"),
+        )
+        .unwrap()
     }
 
     /// The gateway's exit status once it has ended, or `None` if it is still running
@@ -1356,16 +1374,12 @@ impl WitnessedGateway {
 /// shutting down gracefully signals its modules after a deadline and the test could not
 /// tell a gateway that stopped from one that was stopped. A killed daemon sends nothing:
 /// the only thing the gateway observes is its connection closing.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
 async fn gateway_exits_cleanly_when_its_daemon_connection_closes() {
-    let witnessed = start_witnessed_gateway().await;
-    let daemon_pid = witnessed.daemon.process_group.to_string();
-    let killed = std::process::Command::new("/bin/kill")
-        .args(["-KILL", &daemon_pid])
-        .status()
-        .unwrap();
-    assert!(killed.success(), "could not kill the daemon");
+    let mut witnessed = start_witnessed_gateway().await;
+    witnessed.daemon.child.start_kill().unwrap();
 
     // Every other module in the fleet exits within about three seconds of this; the
     // bound leaves room for a loaded host without approaching the daemon's own 25 s
@@ -1384,19 +1398,18 @@ async fn gateway_exits_cleanly_when_its_daemon_connection_closes() {
 /// catching it and reporting success. Kept beside the EOF test so the two endings stay
 /// distinguishable -- a change that turned SIGTERM into a clean exit, or EOF into a
 /// signal death, fails one of them by name.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
 async fn gateway_dies_by_signal_on_sigterm() {
     let witnessed = start_witnessed_gateway().await;
     let gateway_pid = witnessed.gateway_pid();
-    let signalled = std::process::Command::new("/bin/kill")
-        .args(["-TERM", &gateway_pid])
-        .status()
-        .unwrap();
-    assert!(
-        signalled.success(),
-        "could not signal gateway pid {gateway_pid}"
-    );
+    let signalled = thalamus_harness_module::process_identity::signal_process(
+        &witnessed.gateway_identity(),
+        libc::SIGTERM,
+    )
+    .unwrap();
+    assert!(signalled, "could not signal gateway pid {gateway_pid}");
 
     let status = witnessed.exit_status(Duration::from_secs(10)).await;
     assert_eq!(
@@ -1409,6 +1422,7 @@ async fn gateway_dies_by_signal_on_sigterm() {
 /// Whether `pid` is still a running process. A zombie counts as ended: it has exited and
 /// holds nothing, and one this test process spawned stays in the table as a zombie
 /// because the test deliberately never waits on it.
+#[cfg(target_os = "linux")]
 fn process_is_running(pid: u32) -> bool {
     let output = std::process::Command::new("/bin/ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
@@ -1419,107 +1433,20 @@ fn process_is_running(pid: u32) -> bool {
     !stat.is_empty() && !stat.starts_with('Z')
 }
 
-fn print_orphan_sweep_timeout(
-    daemon_pid: u32,
-    gateway_pid: u32,
-    before_sweep: &str,
-    marker: &str,
-    reaped: &[orphan_sweep::Reaped],
-) {
-    let signalled: Vec<_> = reaped.iter().map(|r| (r.pid, &r.line)).collect();
-    eprintln!("orphan sweep timeout: reaped (pid, line) = {signalled:?}");
-    let daemon_before = orphan_sweep::parse_listing(before_sweep)
-        .into_iter()
-        .find(|p| p.pid == daemon_pid);
-    eprintln!(
-        "daemon {daemon_pid} in pre-sweep listing = {}, daemon_run_owner = {:?}, line = {:?}",
-        daemon_before.is_some(),
-        daemon_before
-            .as_ref()
-            .and_then(|p| orphan_sweep::daemon_run_owner(&p.command, marker)),
-        daemon_before.as_ref().map(|p| &p.command),
-    );
-    for pid in [daemon_pid, gateway_pid] {
-        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
-        match std::fs::read_to_string(proc_dir.join("status")) {
-            Ok(status) => {
-                for line in status.lines().filter(|line| {
-                    [
-                        "State:", "PPid:", "Pgid:", "NSpgid:", "SigBlk:", "SigIgn:", "SigCgt:",
-                    ]
-                    .iter()
-                    .any(|field| line.starts_with(field))
-                }) {
-                    eprintln!("/proc/{pid}/status {line}");
-                }
-            }
-            Err(error) => eprintln!("/proc/{pid}/status unavailable: {error}"),
-        }
-        match std::fs::read(proc_dir.join("cmdline")) {
-            Ok(cmdline) => eprintln!(
-                "/proc/{pid}/cmdline = {:?}",
-                String::from_utf8_lossy(&cmdline).replace('\0', " ")
-            ),
-            Err(error) => eprintln!("/proc/{pid}/cmdline unavailable: {error}"),
-        }
-        // Linux status has NSpgid rather than Pgid; ps also supplies the group on macOS.
-        let identity = std::process::Command::new("/bin/ps")
-            .args([
-                "-o",
-                "pid=,ppid=,pgid=,stat=,command=",
-                "-p",
-                &pid.to_string(),
-            ])
-            .output();
-        eprintln!("pid {pid} identity (pid, ppid, pgid, stat, command) = {identity:?}");
-        // /bin/kill -0 calls kill(pid, 0) without delivering a signal to the process.
-        let probe = std::process::Command::new("/bin/kill")
-            .args(["-0", "--", &pid.to_string()])
-            .output();
-        eprintln!("kill({pid}, 0) = {probe:?}");
-    }
-}
-
-/// The production daemon and gateway in a listing, if they are running: the processes
-/// the sweep must never touch however it is changed.
-fn production_processes(listing: &str) -> Vec<(u32, String)> {
-    let home = std::env::var("HOME").expect("HOME");
-    let daemon = format!("{home}/.local/share/cortexkit/bin/ck-subc");
-    let gateway = format!(
-        "{home}/.local/share/cortexkit/bin/ck-thalamus --subc {home}/.local/share/cortexkit/run/subc-connection.json"
-    );
-    orphan_sweep::parse_listing(listing)
-        .into_iter()
-        .filter(|p| {
-            p.command.split_whitespace().next() == Some(daemon.as_str())
-                || p.command.starts_with(&format!("{gateway} "))
-                || p.command == gateway
-        })
-        .map(|p| (p.pid, p.command))
-        .collect()
-}
-
-/// A daemon whose harness died is reaped by the startup sweep, its gateway goes with
-/// it, and nothing outside this harness's runs root is touched.
+/// A daemon whose harness died is reported by the startup sweep together with its gateway,
+/// and the sweep signals neither: a process listing proves nothing about who created a
+/// process, so leftovers are reported and never killed.
 ///
 /// The harness's death is staged rather than performed: the run directory names as its
-/// owner a stand-in process rather than this test, the `RealDaemon` is forgotten so its
-/// `Drop` never runs, and the stand-in is then killed, which leaves exactly what a killed
-/// harness leaves. Everything else is the ordinary rig. The stand-in lives until setup is
-/// done because other tests' startup sweeps run concurrently and would, correctly, reap
-/// a daemon whose owner was already dead while this test was still starting it.
-///
-/// A concurrent sweep may also reap the daemon in the moment between the stand-in's
-/// death and this test's own sweep, so what is asserted is that the daemon and gateway
-/// are gone, not which sweep signalled them.
+/// owner a stand-in process rather than this test, and the stand-in is killed once setup is
+/// done, which leaves exactly what a killed harness leaves. This test still holds the
+/// daemon it spawned and stops it at the end.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "builds ck-subc in ../subconscious and binds loopback ports"]
-async fn startup_sweep_reaps_an_orphaned_daemon_and_its_gateway_and_nothing_else() {
+async fn startup_sweep_reports_an_orphaned_daemon_and_its_gateway_and_signals_nothing() {
     let runs_root = evidence::runs_root();
     let marker = runs_root.to_str().expect("runs root is UTF-8").to_string();
-    let at_start = orphan_sweep::process_listing(&runs_root).expect("process listing");
-    let production = production_processes(&at_start);
-    eprintln!("production processes at start: {production:?}");
 
     let mut stand_in = std::process::Command::new("/bin/sleep")
         .arg("600")
@@ -1535,7 +1462,7 @@ async fn startup_sweep_reaps_an_orphaned_daemon_and_its_gateway_and_nothing_else
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
     drop(consumer);
 
-    let daemon_pid = daemon.process_group;
+    let daemon_pid = daemon.pid;
     let subc_arg = format!("--subc {}", daemon.connection_file.display());
     let before_sweep = orphan_sweep::process_listing(&runs_root).expect("process listing");
     let gateway_pid = orphan_sweep::parse_listing(&before_sweep)
@@ -1546,75 +1473,44 @@ async fn startup_sweep_reaps_an_orphaned_daemon_and_its_gateway_and_nothing_else
         })
         .map(|p| p.pid)
         .expect("the registered gateway is in the listing");
-    // Never dropped, so the daemon is left running exactly as a killed harness leaves it.
-    std::mem::forget(daemon);
     stand_in.kill().expect("kill the stand-in harness");
     // Reaped so it leaves the process table rather than lingering as a zombie that would
     // still look like a running owner.
     stand_in.wait().expect("reap the stand-in harness");
 
-    let reaped = orphan_sweep::sweep(&runs_root);
-    let reaped_pids: Vec<u32> = reaped.iter().map(|r| r.pid).collect();
-    for r in &reaped {
+    let found = orphan_sweep::sweep(&runs_root);
+    for orphan in &found {
         assert!(
-            orphan_sweep::daemon_run_owner(&r.line, &marker).is_some()
-                || orphan_sweep::gateway_run_owner(&r.line, &marker).is_some(),
-            "the sweep signalled pid {} which is not under the runs root: {}",
-            r.pid,
-            r.line
+            orphan_sweep::daemon_run_owner(&orphan.line, &marker).is_some()
+                || orphan_sweep::gateway_run_owner(&orphan.line, &marker).is_some(),
+            "the sweep reported pid {} which is not under the runs root: {}",
+            orphan.pid,
+            orphan.line
         );
     }
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while process_is_running(daemon_pid) || process_is_running(gateway_pid) {
-        if tokio::time::Instant::now() >= deadline {
-            print_orphan_sweep_timeout(daemon_pid, gateway_pid, &before_sweep, &marker, &reaped);
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "within 10 s of the sweep: daemon {daemon_pid} running = {}, gateway {gateway_pid} running = {}",
-            process_is_running(daemon_pid),
-            process_is_running(gateway_pid)
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    let after = orphan_sweep::process_listing(&runs_root).expect("process listing");
-    let still_there: Vec<(u32, String)> = production_processes(&after);
-    for process in &production {
-        assert!(
-            still_there.contains(process),
-            "production process {process:?} changed across the sweep; now {still_there:?}"
-        );
-    }
-    // Processes come and go on a shared machine, so a vanished pid alone proves nothing;
-    // what must hold is that none that vanished from outside the runs root was one the
-    // sweep signalled.
-    let after_pids: std::collections::HashSet<u32> = orphan_sweep::parse_listing(&after)
-        .into_iter()
-        .map(|p| p.pid)
-        .collect();
-    let vanished_outside: Vec<u32> = orphan_sweep::parse_listing(&before_sweep)
-        .into_iter()
-        .filter(|p| !after_pids.contains(&p.pid))
-        .filter(|p| {
-            orphan_sweep::daemon_run_owner(&p.command, &marker).is_none()
-                && orphan_sweep::gateway_run_owner(&p.command, &marker).is_none()
-        })
-        .map(|p| p.pid)
-        .collect();
-    let touched_outside: Vec<&u32> = vanished_outside
-        .iter()
-        .filter(|pid| reaped_pids.contains(pid))
-        .collect();
+    let reported = |pid: u32, kind: orphan_sweep::Kind| {
+        found
+            .iter()
+            .any(|orphan| orphan.pid == pid && orphan.kind == kind)
+    };
     assert!(
-        touched_outside.is_empty(),
-        "the sweep signalled processes outside the runs root: {touched_outside:?}"
+        reported(daemon_pid, orphan_sweep::Kind::Daemon),
+        "the orphaned daemon {daemon_pid} was not reported: {found:?}"
     );
-    eprintln!(
-        "signalled {reaped_pids:?}; {} unrelated processes ended on their own meanwhile",
-        vanished_outside.len()
+    assert!(
+        reported(gateway_pid, orphan_sweep::Kind::Gateway),
+        "the orphaned gateway {gateway_pid} was not reported: {found:?}"
     );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        process_is_running(daemon_pid) && process_is_running(gateway_pid),
+        "the sweep signalled a reported orphan: daemon {daemon_pid} running = {}, gateway \
+         {gateway_pid} running = {}",
+        process_is_running(daemon_pid),
+        process_is_running(gateway_pid)
+    );
+    // The daemon is this test's own child; its drop stops it, and the gateway follows.
+    drop(daemon);
 }
 
 /// POST to a local plugin endpoint with explicitly supplied authentication headers.

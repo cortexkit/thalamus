@@ -489,7 +489,7 @@ def run_tree(binary):
             emit("TREE_DURING_TOOL_" + how, {"server_group": host.tree(), "tool_processes": tool_processes,
                                              "server_pid": host.process.pid})
             if how == "KILL" and host.process.poll() is None:
-                host.guard.signal_group(host.process, signal.SIGKILL)
+                host.guard.signal_member(host.process, signal.SIGKILL)
                 host.process.wait()
             time.sleep(0.5)
             left = sleepers(host)

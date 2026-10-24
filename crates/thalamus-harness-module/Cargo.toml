@@ -31,6 +31,7 @@ path = "examples/head-backup-cost.rs"
 required-features = ["test-support"]
 
 [dependencies]
+thalamus-app-reader = { path = "../thalamus-app-reader" }
 thalamus-high-water = { path = "../thalamus-high-water" }
 thalamus-harness = { path = "../thalamus-harness" }
 thalamus-harness-opencode = { path = "../thalamus-harness-opencode" }
@@ -61,6 +62,8 @@ cortexkit-store-types = { workspace = true }
 cortexkit-log = { workspace = true }
 tracing = { workspace = true }
 rusqlite = { workspace = true }
+# Unix open flags the standard library doesn't name (O_NOFOLLOW).
+libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true, features = ["compress"] }

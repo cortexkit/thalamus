@@ -2,6 +2,7 @@
 //! Register tool-use owners from stdout and isolate HOME, config and project settings so
 //! the test cannot consult the operator's Claude credentials or MCP servers.
 
+#![cfg(target_os = "linux")]
 use super::*;
 use std::{
     os::unix::{fs::OpenOptionsExt, process::CommandExt},
@@ -17,14 +18,7 @@ struct Process(Child);
 
 impl Drop for Process {
     fn drop(&mut self) {
-        if let Some(pid) = self.0.id() {
-            // Claude Code can leave a tool process outside its child's lifetime. Own a process
-            // group in this isolated rig so a panic cannot leave provider or agent work running.
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-            let _ = self.0.start_kill();
-        }
+        let _ = self.0.start_kill();
     }
 }
 
@@ -230,11 +224,7 @@ async fn real_claude_subagent_tool_attribution() {
     drop(input);
     let exit = tokio::time::timeout(Duration::from_secs(10), claude.0.wait()).await;
     if exit.is_err() {
-        if let Some(pid) = claude.0.id() {
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-        }
+        let _ = claude.0.start_kill();
         let _ = claude.0.wait().await;
     }
     let stderr = errors.await.unwrap();

@@ -1,19 +1,19 @@
 # Harness llm-runner private-daemon conformance
 
 `real_runner_conformance` is an opt-in Unix integration test of the published
-`cortexkit-role-llm-runner-conformance = 0.10.2` kit against the real
+`cortexkit-role-llm-runner-conformance = 0.12.0` kit against the real
 `ck-thalamus-harness` process and stock OpenCode **1.18.35**. It is not a CI job.
 The kit is a dev-dependency of this separate workspace, with its own lockfile;
-the kit, probes and production all resolve one SUBC 0.32 wire crate. The runner
-contract matches the production workspace's 0.5.2 pin. Results recorded below
-under older kits are historical, not results for 0.10.2; rerun the kit before
+the kit, probes and production all resolve one SUBC 0.33 wire crate. The runner
+contract matches the production workspace's 0.6.2 pin. Results recorded below
+under older kits are historical, not results for 0.12.0; rerun the kit before
 quoting a verdict. The dependency move does not declare the new history, display,
 live-event or client-message-id groups. Their cases remain gated on support.
 The module is consumed by path with its opt-in `test-support` and
 `runner-crash-hooks` features. The binary uses the module's actual `src/main.rs`,
 not a replacement wire server. The kit and runner contract are pinned exactly
-(`=0.10.2`, `=0.5.2`; the kit requires a matching llm-runner 0.5.x).
-The shared compaction-provider contract is pinned to `=0.5.1`. This probe remains
+(`=0.12.0`, `=0.6.2`; the kit requires a matching llm-runner 0.6.x).
+The shared compaction-provider contract is pinned to `=0.6.0`. This probe remains
 outside the root workspace so its fixture dependencies do not enter production.
 
 The `inventory` example prints all published cases with their requirements,
@@ -187,6 +187,121 @@ Paths below are relative to the downloaded registry package
 `probes/opencode/probe.py:79-123` answers fixed probe markers rather than accepting
 the kit's scripts. This workspace therefore implements a script-driven codec
 instead of silently substituting that model.
+
+## Run on the Linux runner
+
+The official kit and the runner's real-OpenCode correctness tests use stock Linux
+x64 OpenCode 1.18.35 (glibc, AVX2). No Mac build or security scan is needed. Keep Mac
+runs for checks against a private macOS OpenCode build.
+
+Before starting the Linux job, attach the full subconscious Git repository to the worker's
+`allow_paths` with `{path: <projects folder>/subconscious, mode: read, sibling: true}`.
+For the current checkout that entry is:
+
+```json
+{"path":"/Users/sampleuser/Work/Projects/CortexKit/subconscious","mode":"read","sibling":true}
+```
+
+From the Thalamus checkout, run it through the agent `bash` tool, which can send a command
+to the build server. Set its `runon` option to `"linux,16c,net"` (the remote target) and `wait` to
+`true` (wait for completion), with `timeout: 5400000` for the full suite. Supply
+this shell command in its `command` field (the fetch needs network; the tests use
+fake models):
+
+```sh
+set -euo pipefail
+export CARGO_TARGET_DIR="$PWD/target/linux-kit"
+probes/opencode-linux/fetch.sh "$CARGO_TARGET_DIR/opencode-linux-1.18.35"
+probes/harness-llm-runner-conformance/linux-kit.sh \
+  /Users/sampleuser/Work/Projects/CortexKit/subconscious \
+  "$CARGO_TARGET_DIR/opencode-linux-1.18.35/opencode"
+```
+
+The wrapper reads `[workspace.metadata.subc-test-daemon].rev` from `Cargo.toml`,
+archives that commit into writable job storage, and builds `ck-subc` there. The
+attachment is never modified. An optional third argument asserts the expected pin;
+a mismatch fails before building. Cached daemon artifacts live in
+`$CARGO_TARGET_DIR/daemon-<pin>`. Rust wrappers are cleared so nested Cargo calls do
+not pick up a host-only compiler cache. The wrapper sets
+`THALAMUS_CONFORMANCE_SCRATCH` to private job storage: remote checkout ancestors can
+belong to another uid, which the daemon correctly refuses for connection files.
+
+The wrapper runs the whole kit, prints PASS/FAIL/SKIP/N/A counts, then runs all
+seven real-OpenCode correctness tests in `thalamus-harness-module`, serially. It
+excludes the separately driven scaling benchmark. Any failed case, missing report,
+or failed Cargo command returns nonzero, even if the other suite passes.
+Reports, build/test logs and retained failing scratch go under
+`.cortexkit/internal-docs/investigations/linux-kit-<timestamp>-<pid>/`, outside build
+caches. Set `LINUX_KIT_EVIDENCE` to choose another absolute durable directory. Copy
+the evidence out before an ephemeral remote checkout is removed; remote writes
+are not copied into the Mac worktree automatically.
+
+The pinned kit 0.12.0 has a per-case progress observer, which this probe doesn't
+use yet. Instead, the wrapper emits
+timestamped suite heartbeats and adapter session/spawn events, snapshots live logs
+under the evidence directory's `inflight/` subdirectory every 15 seconds, and prints
+recent daemon/module logs every three minutes. These are diagnostic snapshots, not
+individual case outcomes or consistent database backups.
+
+The evidence directory's `host-samples.jsonl` records live `opencode serve` PIDs every
+30 seconds. A host belongs to this run when its environment contains a path under
+`THALAMUS_CONFORMANCE_SCRATCH`. The harness module's runner retains idle hosts until
+session deletion/expiry or module shutdown; it has no general idle-host unload
+policy. A long kit run can therefore accumulate many servers. Run only one heavy
+suite at a time and retain the samples when interpreting resource failures.
+
+For future offline jobs, run `probes/opencode-linux/fetch.sh` once on the Mac. It
+only downloads and verifies, never executes, the Linux binary, staging it at
+`~/Work/Projects/CortexKit-scratch/opencode-linux-1.18.35/opencode`. Once the runner
+admits scratch-folder siblings, attach that directory with
+`{path: <scratch folder>/opencode-linux-1.18.35, mode: read, sibling: true}` and pass
+its `opencode` path instead of fetching in the job; use `runon: "linux,16c"` then.
+
+Heavy suites (this kit, the real-daemon suite, or builds of every test target)
+must request 16 vCPUs. They stay on the build server with its warm cache and memory.
+Jobs requesting at most 8 vCPUs without `net` can spill after 45 seconds to a cold
+8-vCPU, 12.5-GiB sandbox, which cannot see an earlier job's files. Network-enabled
+jobs never spill. Fetch and use OpenCode in the same job, or use a 16-vCPU job with
+the staged binary attached. A 4-vCPU kit run reached its 16-GiB memory limit during
+the suite; that is an infrastructure limit, not a kit verdict.
+
+The fetch script pins the official npm package selected by `opencode-ai@1.18.35`:
+
+- URL: `https://registry.npmjs.org/opencode-linux-x64/-/opencode-linux-x64-1.18.35.tgz`
+- Archive SHA-256: `e5c8997d5d0024d9686a849f20d462766d83646e74d9751dfb172715f2216133`
+- Binary SHA-256: `77b2cfe4b97df6f15c3673b22100b9f79c711f25ecb9bf513bb82526b15d24fa`
+
+Both hashes must match before an existing staged binary is replaced. This is the
+Linux executable, not the npm JavaScript launcher or a locally patched build.
+
+Verified on `e94350bc5` with kit 0.10.2 and stock OpenCode 1.18.35: Linux reported
+**102 PASS, 3 FAIL, 78 SKIP, 42 N/A**, matching all 225 Mac case outcomes and details.
+The three existing failures are `media_descriptors_frame_budget`,
+`media_descriptors_stable_across_pages`, and `delivery_order_template_part_gone_refused`.
+The seven real-OpenCode correctness tests passed. An earlier run exhausted the
+shared inotify limit and differed on 38 cases; all 38 differences disappeared with
+`fs.inotify.max_user_instances=8192`. Idle-host residency still needs a runner fix:
+the successful comparison run peaked at 113 simultaneously resident private hosts.
+
+### Real-daemon integration tests
+
+With the same read-only subconscious attachment, use `functions.bash` with
+`runon: "linux,16c"`, `wait: true`, `timeout: 5400000`, and:
+
+```sh
+probes/real-daemon-linux.sh \
+  /Users/sampleuser/Work/Projects/CortexKit/subconscious \
+  thalamus-module thalamus-harness-module
+```
+
+These are the two crates containing `tests/real_daemon_e2e.rs`. The script takes
+the crate list explicitly, extracts and prebuilds the same pinned daemon without
+writing to the attachment, and runs the integration gate's nextest selection:
+`-E 'kind(test)' --run-ignored=all --no-fail-fast`. It prints nextest's summary and
+preserves its exit status. Logs go under
+`.cortexkit/internal-docs/investigations/real-daemon-linux-<timestamp>-<pid>/` (or
+`LINUX_DAEMON_EVIDENCE`); copy them out before the job is removed. This gate needs
+no OpenCode download or network access.
 
 ## Exact Mac command
 

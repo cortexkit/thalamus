@@ -70,7 +70,7 @@ impl Guards {
     ) -> Result<Capture> {
         let line = line(file, cache)?;
         if file.metadata()?.len() < offset {
-            return Err("pi_session_rewritten".into());
+            return Err("pi_session_rewritten: native length below recorded offset".into());
         }
         let length = offset.min(TAIL_BYTES as u64) as usize;
         let mut tail = vec![0; length];
@@ -194,40 +194,52 @@ pub(super) fn check_known(
     head: &Head,
     state: &State,
     cache: Option<&crate::spool_digest::Cache>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let Some(path) = &state.native_file else {
-        return Ok(());
+        return Ok(None);
     };
     if path.parent() != Some(project_directory(root, &head.project_root).as_path()) {
-        return Err("pi_session_rewritten".into());
+        return Err("pi_session_rewritten: native directory changed".into());
     }
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    let identity = crate::spool_digest::Cache::metadata_identity(&metadata)?;
     if !metadata.file_type().is_file()
-        || state.native_identity.as_deref()
-            != Some(crate::spool_digest::Cache::metadata_identity(&metadata)?.as_str())
+        || !state
+            .native_identity
+            .as_deref()
+            .is_some_and(|saved| crate::spool_digest::Cache::identity_matches(saved, &identity))
     {
-        return Err("pi_session_rewritten".into());
+        return Err("pi_session_rewritten: native identity changed or not a regular file".into());
     }
-    if stamp(&metadata)? != state.native_stamp {
+    // Migrating an identity requires content evidence even when the stamp is
+    // unchanged. Birth time can also be absent or reused (NTFS tunneling).
+    let migrating = state.native_identity.as_deref() != Some(identity.as_str());
+    if migrating
+        || cfg!(windows)
+        || identity.ends_with(":unknown")
+        || stamp(&metadata)? != state.native_stamp
+    {
         if let Some(guards) = &state.native_guards {
             let capture = Guards::capture(&mut File::open(path)?, state.native_offset, cache)
                 .map_err(|error| {
                     if error.to_string() == "pi_session_header_too_large" {
-                        "pi_session_rewritten".into()
+                        "pi_session_rewritten: session header too large".into()
                     } else {
                         error
                     }
                 })?;
             if !guards.matches(&capture, cache) {
-                return Err("pi_session_rewritten".into());
+                return Err("pi_session_rewritten: header or tail guard mismatch".into());
             }
+        } else if migrating {
+            return Err("pi_session_rewritten: content guards missing".into());
         }
     }
-    Ok(())
+    Ok(Some(identity))
 }
 
 pub(crate) fn find(root: &Path, head: &Head) -> Result<PathBuf> {
@@ -275,17 +287,24 @@ impl Backup {
         if state
             .native_identity
             .as_ref()
-            .is_some_and(|old| old != &identity)
+            .is_some_and(|old| !crate::spool_digest::Cache::identity_matches(old, &identity))
         {
-            return Err("pi_session_rewritten".into());
+            return Err("pi_session_rewritten: seed identity changed".into());
         }
         let capture = Guards::capture(&mut file, state.native_offset, Some(&self.digests))?;
+        if state
+            .native_guards
+            .as_ref()
+            .is_some_and(|guards| !guards.matches(&capture, Some(&self.digests)))
+        {
+            return Err("pi_session_rewritten: header or tail guard mismatch".into());
+        }
         let header: SessionHeader = serde_json::from_slice(&capture.line)?;
         if header.kind != "session"
             || header.id != head.native_id
             || header.cwd != head.project_root
         {
-            return Err("pi_session_rewritten".into());
+            return Err("pi_session_rewritten: seed session header identity changed".into());
         }
         state.native_identity = Some(identity);
         state.native_file = Some(path.into());
@@ -329,19 +348,25 @@ impl Backup {
             if old
                 .native_identity
                 .as_ref()
-                .is_some_and(|id| id != &identity)
+                .is_some_and(|id| !crate::spool_digest::Cache::identity_matches(id, &identity))
                 || complete_length < offset
                 || (complete_length == offset
                     && !old.native_stamp.is_empty()
                     && old.native_stamp != native_stamp)
             {
-                return Err("pi_session_rewritten".into());
+                return Err(
+                    "pi_session_rewritten: append identity, length or same-length stamp changed"
+                        .into(),
+                );
             }
             if ledger.is_empty() && old.native_stamp == native_stamp && old.native_guards.is_some()
             {
                 let mut old = old.clone();
-                if old.native_file.as_ref() != Some(&path) {
+                if old.native_file.as_ref() != Some(&path)
+                    || old.native_identity.as_ref() != Some(&identity)
+                {
                     old.native_file = Some(path);
+                    old.native_identity = Some(identity);
                     self.save(&head.reference(), &old)?;
                 }
                 return Ok(old);
@@ -354,29 +379,30 @@ impl Backup {
                             .as_deref()
                             .ok_or("native_digest_checkpoint_missing")?,
                     )
-                    .map_err(|_| "pi_session_rewritten")?;
+                    .map_err(|_| "pi_session_rewritten: native prefix digest mismatch")?;
             }
         }
         let before = Guards::capture(&mut input, offset, Some(&self.digests))?;
         let header = serde_json::from_slice::<SessionHeader>(&before.line)
-            .map_err(|_| "pi_session_rewritten")?;
+            .map_err(|_| "pi_session_rewritten: invalid session header")?;
         if header.kind != "session"
             || header.id != head.native_id
             || header.cwd != head.project_root
         {
-            return Err("pi_session_rewritten".into());
+            return Err("pi_session_rewritten: session header identity changed".into());
         }
         if old
             .as_ref()
             .and_then(|s| s.native_guards.as_ref())
             .is_some_and(|guards| !guards.matches(&before, Some(&self.digests)))
         {
-            return Err("pi_session_rewritten".into());
+            return Err("pi_session_rewritten: header or tail guard mismatch before append".into());
         }
         let length = complete_length.min(offset.saturating_add(limit.saturating_sub(4096)));
         if length == offset && ledger.is_empty() {
             if let Some(mut old) = old {
                 old.native_stamp = native_stamp;
+                old.native_identity = Some(identity);
                 old.native_file = Some(path);
                 old.native_guards = Some(before.guards);
                 self.save(&head.reference(), &old)?;
@@ -432,7 +458,7 @@ impl Backup {
                 || !before.guards.header_matches(&after, Some(&self.digests))
                 || after.guards.tail_sha256 != tail
             {
-                return Err("pi_session_rewritten".into());
+                return Err("pi_session_rewritten: content guards changed during append".into());
             }
             Ok((writer.finish()?, native_state, identity, after.guards))
         })();
@@ -441,7 +467,7 @@ impl Backup {
             Err(error) => {
                 self.digests.clean_files(&stream_path)?;
                 return Err(if error.to_string() == "pi_session_truncated" {
-                    "pi_session_rewritten".into()
+                    "pi_session_rewritten: native file truncated during append".into()
                 } else {
                     error
                 });

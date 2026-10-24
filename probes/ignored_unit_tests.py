@@ -77,6 +77,10 @@ LOCAL_HOST_BINARY = {
     # 5,000-line, 300 KB result reaches the model whole, with no truncation hint and no file
     # saved under the host's private data folder.
     "thalamus-harness-module runner::real_system_tests::real_opencode1_large_module_tool_result_is_not_truncated",
+    # THALAMUS_OPENCODE_BIN (1.18.35) and python3 (loopback model): an image upload
+    # OpenCode re-encodes before saving still completes its run, and media_read serves
+    # the uploaded bytes; a small image saved unchanged is the control.
+    "thalamus-harness-module runner::real_system_tests::real_opencode1_re_encoded_image_attachment_completes_and_stays_readable",
     # THALAMUS_OPENCODE_BIN (1.18.35), THALAMUS_SCALING_OUT and python3; started only by
     # probes/opencode-scaling/drive.py. Times real OpenCode steps through the runner and the
     # plugin on private hosts seeded with 1,000 and 150,000 messages, loopback model, no quota.
@@ -139,11 +143,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-opencode host::tests::real_opencode_bridge_token_stays_out_of_tool_shell",
     # THALAMUS_OPENCODE2_BIN: a private OpenCode 2.0.26 from `probes/opencode2/install.sh`, never
     # the operator's install. Readiness, auth, stop and failed-bridge refusal; the token proof
-    # above on 2.x; and SIGKILL escalation leaving no detached tool group behind.
+    # above on 2.x; and SIGKILL escalation reporting, not signalling, detached tool groups.
     "thalamus-harness-opencode host::tests::real_opencode2_private_host",
     "thalamus-harness-opencode host::tests::real_opencode2_refuses_v1_only_bridge",
     "thalamus-harness-opencode host::tests::real_opencode2_bridge_token_stays_out_of_tool_shell",
-    "thalamus-harness-opencode host::tests::real_opencode2_kill_escalation_reaps_tool_groups",
+    "thalamus-harness-opencode host::tests::real_opencode2_kill_escalation_reports_tool_groups",
     # THALAMUS_OPENCODE_BIN (1.18.35): native tools off and on through the private host's
     # bridge, with a loopback fake model and a fake tool provider.
     "thalamus-harness-module opencode::tests::real_opencode_native_tools_off_and_on_provider_envelope",
@@ -204,6 +208,29 @@ PENDING_SHIM_RESYNC = {
 }
 
 REGISTERED = CORPUS_REPLAYS | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY | PENDING_SHIM_RESYNC
+
+# Test modules that compile only on Linux (`#![cfg(target_os = "linux")]`): they start and
+# stop real host processes, which the fleet's process rule allows only on the Linux build
+# machines. On any other system their registered tests are missing from the listing by
+# design, so they are checked only on Linux. A new Linux-only module not named here shows up
+# on other systems as VANISHED, which is the safe way for this list to be out of date.
+LINUX_ONLY_MODULES = (
+    "harness-llm-runner-conformance::live ",
+    "thalamus-harness-claude host::tests::",
+    "thalamus-harness-claude mcp::tests::live::",
+    "thalamus-harness-codex host::tests::",
+    "thalamus-harness-codex mcp::tests::live_tests::",
+    "thalamus-harness-codex runner::live_tests::",
+    "thalamus-harness-module runner::scaling_tests::",
+    "thalamus-harness-opencode host::tests::",
+    "thalamus-harness-pi host::tests::",
+)
+for module in LINUX_ONLY_MODULES:
+    assert any(name.startswith(module) for name in REGISTERED), f"no registered test in {module!r}"
+if sys.platform != "linux":
+    REGISTERED = {
+        name for name in REGISTERED if not name.startswith(LINUX_ONLY_MODULES)
+    }
 
 
 def listed(run_ignored: str) -> set[str]:

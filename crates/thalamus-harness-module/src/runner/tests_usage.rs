@@ -5,6 +5,43 @@
 use super::*;
 use cortexkit_role_llm_runner::run::RunUsage;
 
+#[tokio::test]
+async fn held_status_omits_empty_and_preserves_legacy_bytes() {
+    let f = fixture();
+    let (run_id, _) = first_run(&f, false).await;
+    let key = owner().session_ref().unwrap();
+    let session = f.runner.session(&key).unwrap().unwrap();
+    let mut run: super::super::read::RunMeta = f
+        .runner
+        .store
+        .snapshot(&key, |tx| tx.run_summary(&run_id))
+        .unwrap()
+        .unwrap();
+    let before = f
+        .runner
+        .run_status_of(&key, &session, &run)
+        .unwrap()
+        .to_string();
+    assert!(!before.contains("held_calls"));
+    run.held_calls
+        .push(cortexkit_role_llm_runner::run::HeldCall::new(
+            "call", "read", "aft", "consent", 123,
+        ));
+    let status = f.runner.run_status_of(&key, &session, &run).unwrap();
+    assert_eq!(
+        status["held_calls"],
+        json!([{"call_key":"call","tool":"read","provider":"aft","reason":"consent","held_at_ms":123}])
+    );
+    run.held_calls.clear();
+    assert_eq!(
+        before,
+        f.runner
+            .run_status_of(&key, &session, &run)
+            .unwrap()
+            .to_string()
+    );
+}
+
 /// The run started by the session's first send, with its user row's host id.
 async fn first_run(f: &Fixture, plan: bool) -> (String, Value) {
     let mut params = send("hello", "first");
@@ -445,4 +482,30 @@ async fn embedded_open_call_reserves_its_ordinal_until_finished_and_then_freezes
         assert_eq!(calls[0]["result_bytes"], 18);
         assert_eq!(calls[0]["args"], args);
     }
+}
+
+#[tokio::test]
+async fn status_events_follow_the_provider_wait() {
+    let f = fixture();
+    let (run_id, _) = first_run(&f, false).await;
+    let call =
+        cortexkit_role_llm_runner::run::HeldCall::new("call", "read", "aft", "future_reason", 123);
+    *f.host.held.lock().unwrap() = vec![call.clone()];
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id":run_id}))
+        .await
+        .unwrap();
+    assert_eq!(status["held_calls"], json!([call]));
+    let last = || -> Value {
+        let raw: String = f.store.with_conn(|c|c.query_row("SELECT event FROM harness_runner_event WHERE json_extract(event,'$.event')='run_status' ORDER BY wal_seq DESC,sub_index DESC LIMIT 1",[],|r|r.get(0))).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    };
+    assert_eq!(last()["held_calls"], status["held_calls"]);
+    f.host.held.lock().unwrap().clear();
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id":run_id}))
+        .await
+        .unwrap();
+    assert!(status.get("held_calls").is_none());
+    assert!(last().get("held_calls").is_none());
 }

@@ -270,6 +270,7 @@ impl Health {
         if r.native_tools_configured {
             metrics["components"]["native_tools"] = json!({"configured":true,"offered":r.native_sessions.values().any(|s| s["offered"] == true),"sessions":r.native_sessions});
         }
+        metrics["host_orphans"] = json!(thalamus_harness::process_identity::recovery_snapshot());
         if let Some(runner) = self
             .runner
             .read()

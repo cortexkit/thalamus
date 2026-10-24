@@ -5,7 +5,9 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(all(test, target_os = "linux"))]
+use std::process::Child;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -196,8 +198,12 @@ fn current_uid() -> Result<u32, HostError> {
 fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>, HostError> {
     Ok(identity::read_identity(pid)?)
 }
+#[cfg(all(test, target_os = "linux"))]
 fn signal_checked(recorded: &ProcessIdentity, signal: i32) -> Result<bool, HostError> {
-    Ok(identity::signal_checked(recorded, signal)?)
+    Ok(identity::signal_process(recorded, signal)?)
+}
+fn signal_group(group: &identity::OwnedProcessGroup, signal: i32) -> Result<bool, HostError> {
+    Ok(identity::signal_owned_group(group, signal)?)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -225,7 +231,7 @@ pub struct HostHandle {
 }
 
 struct OwnedProcess {
-    child: Child,
+    child: identity::OwnedChild,
     record: HostRecord,
     record_path: PathBuf,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -290,9 +296,14 @@ impl Drop for HostHandle {
 }
 
 impl OwnedProcess {
+    /// TERM, wait, KILL, and only then reap: the group may be signalled only while its
+    /// leader is still our unreaped child, so no group signal can follow the reap.
     fn stop(mut self) -> Result<(), HostError> {
-        terminate(&self.record, || self.child.try_wait().map(|_| ()))?;
-        self.child.try_wait()?;
+        let group = self.child.group();
+        terminate(&group, &self.record)?;
+        // The leader may have exited on TERM while other members of its group did not.
+        signal_group(&group, identity::KILL)?;
+        self.child.wait()?;
         remove_record(&self.record_path)
     }
 }
@@ -516,7 +527,8 @@ async fn admit(
 async fn wait_ready(handle: &mut HostHandle) -> Result<(), HostError> {
     loop {
         let process = handle.process.as_mut().ok_or(HostError::ChildExited)?;
-        if process.child.try_wait()?.is_some() {
+        // Observe the exit without reaping, so shutdown can still signal the group.
+        if process.child.peek_exit()?.is_some() {
             return Err(HostError::ChildExited);
         }
         match handle.endpoint.health_version().await {
@@ -525,7 +537,14 @@ async fn wait_ready(handle: &mut HostHandle) -> Result<(), HostError> {
                 if version != handle.version {
                     return Err(HostError::VersionRefused(version));
                 }
-                if handle.process.as_mut().unwrap().child.try_wait()?.is_some() {
+                if handle
+                    .process
+                    .as_ref()
+                    .unwrap()
+                    .child
+                    .peek_exit()?
+                    .is_some()
+                {
                     return Err(HostError::ChildExited);
                 }
                 return Ok(());
@@ -1011,8 +1030,7 @@ fn prepare_spawn_mode(
             .current_dir(&session_folder)
             .stdin(Stdio::null())
             .stdout(stdout)
-            .stderr(stderr)
-            .process_group(0);
+            .stderr(stderr);
         // SUBC_* identifies the daemon-supervised harness module, not its OpenCode child.
         // Remove that identity so the private server has no daemon credentials.
         // Inherited OpenCode settings and provider keys must not affect this private server.
@@ -1113,7 +1131,7 @@ fn prepare_spawn_mode(
         // before spawn. If another listener claims the port, it cannot pass authenticated
         // readiness without this launch's unpredictable password.
         drop(listener);
-        let spawned = command.spawn();
+        let spawned = identity::OwnedChild::spawn(&mut command);
         // Only the child keeps the token pipe; this process never reads it back.
         drop(token_fd);
         let mut child = spawned?;
@@ -1127,7 +1145,7 @@ fn prepare_spawn_mode(
         let process = match initial_identity {
             Ok(Some(identity)) => identity,
             Ok(None) => {
-                let _ = child.wait();
+                reap_uninventoried_child(&mut child)?;
                 return Err(HostError::ReadinessFailed {
                     cause: Box::new(HostError::ChildExited),
                     log_path,
@@ -1181,10 +1199,10 @@ fn prepare_spawn_mode(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn reap_uninventoried_child(child: &mut Child) -> Result<(), HostError> {
-    // The unreaped Child reserves its PID and its private group number, even if the
-    // initial kernel identity read failed. Never use this exception for ledger recovery.
-    thalamus_harness::process_identity::signal_owned_group(child.id(), libc::SIGKILL)?;
+fn reap_uninventoried_child(child: &mut identity::OwnedChild) -> Result<(), HostError> {
+    // The unreaped child reserves its PID and its private group number, even if the
+    // initial kernel identity read failed. Kill the group before the reap gives them up.
+    signal_group(&child.group(), identity::KILL)?;
     child.wait()?;
     Ok(())
 }
@@ -1256,18 +1274,20 @@ fn remove_record(path: &Path) -> Result<(), HostError> {
     }
 }
 
+/// Stops the server's group without reaping its leader: TERM, a grace period, then STOP and
+/// KILL. Returns the detached tool groups found under the server, which this host did not
+/// create and therefore only reports.
 fn terminate(
+    group: &identity::OwnedProcessGroup,
     record: &HostRecord,
-    mut reap: impl FnMut() -> io::Result<()>,
-) -> Result<(), HostError> {
-    if !signal_checked(&record.process, identity::TERM)? {
-        return Ok(());
+) -> Result<Vec<ProcessIdentity>, HostError> {
+    if !signal_group(group, identity::TERM)? {
+        return Ok(Vec::new());
     }
     let deadline = Instant::now() + SHUTDOWN_GRACE;
     loop {
-        reap()?;
-        if read_identity(record.process.pid)?.is_none() {
-            return Ok(());
+        if group.peek_exit()?.is_some() {
+            return Ok(Vec::new());
         }
         if Instant::now() >= deadline {
             break;
@@ -1275,23 +1295,26 @@ fn terminate(
         std::thread::sleep(Duration::from_millis(25));
     }
     // Freeze the server group first so it cannot start another tool between the snapshot of
-    // its detached tool groups and the kill; those groups would otherwise outlive SIGKILL.
-    let tools = if signal_checked(&record.process, identity::STOP)? {
+    // its detached tool groups and the kill.
+    let tools = if signal_group(group, identity::STOP)? {
         identity::child_group_leaders(&record.process).unwrap_or_default()
     } else {
         Vec::new()
     };
-    signal_checked(&record.process, identity::KILL)?;
+    signal_group(group, identity::KILL)?;
     for tool in &tools {
-        // Each leader is re-read before signalling; one that exited or whose PID was reused
-        // is skipped rather than allowed to block stopping the server.
-        let _ = signal_checked(tool, identity::KILL);
+        // OpenCode 2 starts each shell tool in a new group of its own. That group escaped the
+        // server's group and was found by scanning, not created here, so it is left running.
+        eprintln!(
+            "opencode host {}: detached tool group {tool:?} left running; it was not started \
+             by this module, so it is not signalled",
+            record.process.pid
+        );
     }
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
-        reap()?;
-        if read_identity(record.process.pid)?.is_none() {
-            return Ok(());
+        if group.peek_exit()?.is_some() {
+            return Ok(tools);
         }
         if Instant::now() >= deadline {
             return Err(HostError::ShutdownTimeout(record.process.pid));
@@ -1302,15 +1325,18 @@ fn terminate(
 
 #[derive(Default, Debug)]
 pub struct SweepReport {
-    pub reaped: usize,
+    /// Hosts launched by an earlier module instance whose owner is gone. Recovery has no
+    /// launch authority over them, so they are reported and left running with their records.
+    pub orphans: Vec<identity::RecoveryReport>,
+    /// Records whose process no longer exists, deleted.
     pub removed: usize,
     /// Records from other modules/users, malformed or unreadable records, and mismatched
     /// process identities are retained without signalling their processes.
     pub refused: Vec<PathBuf>,
 }
 
-/// Reaps only this module's identity-matching inventory whose recorded owner is no longer alive.
-/// Also runs at startup; a live owner retains exclusive shutdown authority.
+/// Reports this module's inventory whose recorded owner is no longer alive; never signals.
+/// Runs at startup; a live owner keeps its records to itself.
 pub async fn sweep(inventory_dir: PathBuf) -> Result<SweepReport, HostError> {
     tokio::task::spawn_blocking(move || sweep_sync(&inventory_dir))
         .await
@@ -1408,12 +1434,11 @@ fn sweep_sync(inventory_dir: &Path) -> Result<SweepReport, HostError> {
             }
             _ => {}
         }
-        if terminate(&record, || Ok(())).is_err() {
-            report.refused.push(path);
-            continue;
-        }
-        remove_record(&path)?;
-        report.reaped += 1;
+        // The owner is gone, and with it the unreaped child that was the only authority to
+        // signal this host's group. Report it; a person can stop it from the kept record.
+        report
+            .orphans
+            .push(identity::report_recovery(MODULE, &path, &record.process));
     }
     Ok(report)
 }

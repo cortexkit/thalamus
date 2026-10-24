@@ -200,10 +200,16 @@ pub(super) fn open_body(
     identity: ConsumerIdentity,
 ) -> Result<Value, Outcome> {
     let scope = scope.ok_or(Outcome::SessionScopeMissing)?;
+    let mut binding = BindIdentity::new(
+        root.to_path_buf(),
+        "opencode",
+        session.unwrap_or("catalog-preflight"),
+    );
+    binding.project_id = scope.project_id.clone();
     Ok(
         json!({"op":"route.open","target":RouteTarget::ToolProvider { module_id: module_id.into() },
-        "identity":BindIdentity::new(root.to_path_buf(), "opencode", session.unwrap_or("catalog-preflight")), "consumer_identity":identity,
-        "scope":scope.selector(), "role_versions":{"tool-provider":"v1"}}),
+        "identity":binding, "consumer_identity":identity,
+        "scope":scope.selector(), "role_versions":{"tool-provider":"v1"}, "consumer_capabilities":["content/v1","held-reply/v1"]}),
     )
 }
 pub(super) async fn open(

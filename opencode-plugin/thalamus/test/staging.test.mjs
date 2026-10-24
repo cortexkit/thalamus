@@ -92,6 +92,35 @@ test("tool_result_landing_confirmed_by_next_batch", () => {
   assert.equal(batch.steps[0].landings[0].rendered, "\n\n" + send.text);
 });
 
+test("tool_result_attachments_survive_acknowledgement_and_restart", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "shim-landing-files-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const persistence = createPersistence(directory, "session");
+  const w = window();
+  await persistence.save(w.snapshot());
+  const message = { info: { id: "thalamus-send-files", sessionID: "session", role: "user" }, parts: [
+    { id: "photo", type: "file", mime: "image/png", url: "data:image/png;base64,cGhvdG8=" },
+    { id: "document", type: "file", mime: "application/pdf", url: "data:application/pdf;base64,cGRm" },
+  ] };
+  w.push({ seq: 1, pending_landings: [{ ...landing("files"), file_message: message }] });
+  const request = [user(), tool()];
+  const batch = w.step(request);
+  assert.deepEqual(request.map((row) => row.info.id), ["u1", "a1", "thalamus-send-files"]);
+  assert.deepEqual(request.at(-1), message);
+  assert.equal(batch.steps[0].landings[0].id, "files");
+  assert.deepEqual(batch.messages.map((row) => row.mid), ["a1"], "injected files are not host messages");
+  const next = [user(), tool(), tool("a2")];
+  w.step(next);
+  assert.deepEqual(next.filter((row) => row.info.id === message.info.id), [message]);
+  w.acknowledge({ accepted: true, assigned: [], seq: 2, acknowledged_proofs: [{ id: "files" }] });
+  await persistence.saveLanding(w.landingState);
+  const restarted = createWindow({ initial: await createPersistence(directory, "session").load() });
+  const afterRestart = [user(), tool(), tool("a2")];
+  restarted.step(afterRestart);
+  assert.deepEqual(afterRestart.filter((row) => row.info.id === message.info.id), [message]);
+  assert.equal(output(afterRestart), "tool bytes\n\n" + landing().text);
+});
+
 test("a_late_landing_waits_for_a_fresh_tool_result", () => {
   const w = window();
   w.step([user(), tool()]);

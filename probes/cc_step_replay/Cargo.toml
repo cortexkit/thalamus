@@ -12,23 +12,21 @@ path = "src/bin/scope-owner-fixture.rs"
 
 [dependencies]
 thalamus-core = { path = "../../crates/thalamus-core" }
-subc-protocol = "=0.32.9"
-subc-transport = "=0.13.0"
-subc-os = "=0.1.16"
+subc-protocol = "=0.33.0"
+subc-transport = "=0.14.0"
+subc-os = "=0.1.18"
 serde = "1"
 serde_json = "1"
 cortexkit-store = "=0.4.1"
 tempfile = "3"
 libc = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "io-util", "signal"] }
-subc-client-rs = "=0.30.6"
+subc-client-rs = "=0.31.0"
 async-trait = "0.1"
-cortexkit-role-compaction-provider = "=0.5.1"
-cortexkit-role-llm-runner = "=0.5.2"
-cortexkit-role-tool-provider = "=0.10.1"
-cortexkit-bus-testkit = "=0.1.1"
-# cortexkit-bus-testkit 0.1.1 depends on 0.29.3; replay-bus serves its signer with that client version.
-bus-subc-client-rs = { package = "subc-client-rs", version = "=0.29.3" }
+cortexkit-role-compaction-provider = "=0.6.0"
+cortexkit-role-llm-runner = "=0.6.2"
+cortexkit-role-tool-provider = "=0.11.0"
+cortexkit-bus-testkit = "=0.2.0"
 
 [dev-dependencies]
 sha2 = "0.10"

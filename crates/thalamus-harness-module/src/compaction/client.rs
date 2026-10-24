@@ -32,12 +32,15 @@ pub struct SubcTransport {
     root: PathBuf,
     provider: String,
     identity: ConsumerIdentity,
+    project_id: Option<String>,
 }
 
-fn shared_compaction_binding(root: &std::path::Path) -> BindIdentity {
+fn shared_compaction_binding(root: &std::path::Path, project_id: Option<&str>) -> BindIdentity {
     // Setup supplies the actual session. This module-level route is shared
     // across sessions, so it must not attest a different non-empty session.
-    BindIdentity::new(root, super::RUNNER_BIND_HARNESS, "")
+    let mut binding = BindIdentity::new(root, super::RUNNER_BIND_HARNESS, "");
+    binding.project_id = project_id.map(str::to_owned);
+    binding
 }
 impl SubcTransport {
     pub fn new(
@@ -45,12 +48,14 @@ impl SubcTransport {
         root: PathBuf,
         provider: String,
         identity: ConsumerIdentity,
+        project_id: Option<String>,
     ) -> Self {
         Self {
             consumer,
             root,
             provider,
             identity,
+            project_id,
         }
     }
 }
@@ -62,7 +67,7 @@ impl Transport for SubcTransport {
                 RouteTarget::ToolProvider {
                     module_id: self.provider.clone(),
                 },
-                shared_compaction_binding(&self.root),
+                shared_compaction_binding(&self.root, self.project_id.as_deref()),
                 body,
                 CallOptions {
                     timeout: budget,
@@ -103,6 +108,7 @@ struct LazyTransport {
     routes: Arc<SubcRoutes>,
     provider: String,
     root: PathBuf,
+    project_id: Option<String>,
 }
 #[async_trait]
 impl Transport for LazyTransport {
@@ -135,17 +141,19 @@ impl Transport for LazyTransport {
             self.root.clone(),
             self.provider.clone(),
             identity.clone(),
+            self.project_id.clone(),
         )
         .request(body, budget)
         .await
     }
 }
 impl super::service::Routes for Arc<SubcRoutes> {
-    fn client(&self, provider: &str, project_root: &str) -> Client {
+    fn client(&self, provider: &str, project: super::service::Project<'_>) -> Client {
         Client::new(Arc::new(LazyTransport {
             routes: self.clone(),
             provider: provider.to_owned(),
-            root: PathBuf::from(project_root),
+            root: PathBuf::from(project.root),
+            project_id: project.id.map(str::to_owned),
         }))
     }
 }
@@ -474,10 +482,18 @@ mod tests {
     }
     #[test]
     fn shared_compaction_route_binds_no_session() {
-        let binding = shared_compaction_binding(std::path::Path::new("/project"));
+        let binding = shared_compaction_binding(std::path::Path::new("/project"), None);
         assert_eq!(binding.project_root, std::path::PathBuf::from("/project"));
         assert_eq!(binding.harness, "runner");
         assert!(binding.session.is_empty());
         assert!(!setup_request().session.is_empty());
+    }
+    #[test]
+    fn compaction_binding_carries_optional_project_attribution() {
+        for project_id in [None, Some("opaque-project")] {
+            let binding = shared_compaction_binding(std::path::Path::new("/project"), project_id);
+            assert_eq!(binding.project_id.as_deref(), project_id);
+            assert!(binding.session.is_empty());
+        }
     }
 }

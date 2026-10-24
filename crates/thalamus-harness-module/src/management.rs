@@ -188,6 +188,9 @@ pub struct SessionScope {
     #[serde(rename = "ref")]
     pub scope_ref: String,
     pub epoch: u64,
+    /// Project attribution from the scope stamp, not part of delivery authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 fn scope_owner<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -217,7 +220,10 @@ impl SessionScope {
     }
     pub fn ledger_id(&self) -> ScopeId {
         // Preserve owner and epoch as well as ref: reuse of a scope name must
-        // not grant a provider the old epoch's delivery authority.
-        ScopeId(serde_json::to_string(self).expect("scope is JSON"))
+        // not grant a provider the old epoch's delivery authority. Project
+        // attribution must not change that authority or its persisted ledger key.
+        let mut identity = self.clone();
+        identity.project_id = None;
+        ScopeId(serde_json::to_string(&identity).expect("scope is JSON"))
     }
 }

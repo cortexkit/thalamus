@@ -502,7 +502,10 @@ fn decode<T: for<'de> Deserialize<'de>>(value: &Value, known: &[&str]) -> Result
             "tag" => member.is_string(),
             "range" => serde_json::from_value::<Option<tags::CharRange>>(member.clone()).is_ok(),
             // Only `inline` and `descriptors`; null and every other value name `media`.
-            "media" => serde_json::from_value::<read::MediaMode>(member.clone()).is_ok(),
+            "media" => matches!(
+                serde_json::from_value::<read::MediaMode>(member.clone()),
+                Ok(read::MediaMode::Inline | read::MediaMode::Descriptors)
+            ),
             _ => false,
         };
         if !valid {

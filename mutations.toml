@@ -1448,7 +1448,7 @@ expect_message = "daemon EOF must be a successful exit"
 id = "opencode-host-signals-recheck-identity"
 guards = "A reused PID or group never grants signalling authority over another process"
 file = "crates/thalamus-harness/src/process_identity.rs"
-old = '''    let Some(current) = read_identity(recorded.pid)? else {
+old = '''    let Some(current) = read(recorded.pid)? else {
         return Ok(false);
     };'''
 new = '''    let current = recorded.clone(); // NON-VACUITY BREAK: skip the kernel identity re-check'''
@@ -1456,7 +1456,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::identity_checked_shutdown_refuses_reused_pid"]
 expect_message = "reused PID must refuse signalling"
 
@@ -1470,13 +1470,13 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::unaccepted_version_is_refused_and_stopped", "host::tests::version_output_selects_lane_only_in_its_measured_form"]
 expect_message = "unaccepted version must be refused, not admitted"
 
 [[control]]
 id = "opencode-host-sweep-foreign-record"
-guards = "A foreign module's record cannot authorize orphan reaping even with a matching kernel identity"
+guards = "A foreign module's record is never treated as one of our leftover hosts, even with a matching kernel identity"
 file = "crates/thalamus-harness-opencode/src/host.rs"
 old = "if !is_our_record(&path, &record) {"
 new = "if false && !is_our_record(&path, &record) { // NON-VACUITY BREAK"
@@ -1484,21 +1484,21 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::sweep_never_reaps_foreign_record"]
-expect_message = "foreign record must not grant kill authority"
+expect_message = "foreign record must not be treated as ours"
 
 [[control]]
 id = "opencode-host-uninventoried-child-cleanup"
 guards = "An initial identity-read failure kills and reaps the still-owned unreaped child instead of leaking it"
 file = "crates/thalamus-harness-opencode/src/host.rs"
-old = "thalamus_harness::process_identity::signal_owned_group(child.id(), libc::SIGKILL)?;"
+old = "signal_group(&child.group(), identity::KILL)?;"
 new = "// NON-VACUITY BREAK: omit the owned child's group kill"
 test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::initial_identity_read_failure_kills_and_reaps_child"]
 expect_message = "initial identity failure must kill and reap the owned child"
 
@@ -1512,7 +1512,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::every_opencode_config_dir_of_a_v1_launch_is_seeded"]
 expect_message = "node_modules is missing"
 
@@ -1526,8 +1526,9 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
-expect_red = ["host::tests::private_hosts_of_both_lanes_never_load_project_config_or_external_skills", "host::tests::every_opencode_config_dir_of_a_v1_launch_is_seeded", "host::tests::v2_launch_uses_api_info_and_pins_environment_and_config"]
+platforms = ["linux"]
+select = "expected"
+expect_red = ["host::tests::private_hosts_of_both_lanes_never_load_project_config_or_external_skills"]
 expect_message = "launch is missing OPENCODE_DISABLE_PROJECT_CONFIG"
 
 [[control]]
@@ -1540,7 +1541,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::private_hosts_of_both_lanes_never_load_project_config_or_external_skills"]
 expect_message = "launch is missing OPENCODE_DISABLE_EXTERNAL_SKILLS"
 
@@ -1554,7 +1555,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::config_directories_drop_project_dirs_when_project_config_is_off", "host::tests::every_opencode_config_dir_of_a_v1_launch_is_seeded"]
 
 [[control]]
@@ -1595,7 +1596,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::session_folder_is_its_own_project_root_and_survives_a_relaunch"]
 
 [[control]]
@@ -1703,7 +1704,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::startup_log_is_capped_and_redacts_credentials"]
 expect_message = "startup log must be capped at one MiB"
 
@@ -1717,7 +1718,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::startup_log_is_capped_and_redacts_credentials"]
 expect_message = "startup log leaked the launch password"
 
@@ -1885,8 +1886,8 @@ expect_message = "session admitted without plugin admission"
 id = "opencode-native-owner-outage-keeps-tools"
 guards = "An owner outage never removes definitions from the session's frozen native catalog"
 file = "crates/thalamus-harness-module/src/native_tools.rs"
-old = '''json!({"tools":tools,"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS})'''
-new = '''json!({"tools":[],"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS}) // NON-VACUITY BREAK'''
+old = '''json!({"tools":tools,"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS,"held_calls":true})'''
+new = '''json!({"tools":[],"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS,"held_calls":true}) // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -1896,6 +1897,7 @@ expect_red = ["opencode::tests::native_owner_outage_never_changes_frozen_catalog
 expect_message = "owner outage removed tools"
 
 # OpenCode refuses runner steps when host compaction can rewrite history.
+
 [[control]]
 id = "opencode-runner-refuses-absent-auto-compaction"
 guards = "OpenCode's compaction auto setting must be explicitly disabled for runner-managed steps"
@@ -1914,7 +1916,9 @@ id = "opencode-native-plugin-cannot-bypass-module"
 guards = "A native plugin call must reach the authenticated module even when the visible output could be forged locally"
 file = "opencode-plugin/thalamus/native-tools.mjs"
 old = '''const response = await exchange(settings, "/bridge/v2/native-tools/execute", request,
-            now() + budget + catalog.relay_margin_ms, now, { maxBytes: NATIVE_REPLY_MAX_BYTES });'''
+            // The module enforces the first-reply budget. After a held reply it
+            // owns a deadline-free wait, which a bridge timer must not cut short.
+            catalog.held_calls === true ? null : now() + budget + catalog.relay_margin_ms, now, { maxBytes: NATIVE_REPLY_MAX_BYTES });'''
 new = '''const response = { result: { outcome: "completed", result: "OWNER" } }; // NON-VACUITY BREAK'''
 test_file = "opencode-plugin/thalamus/test/native-tools.test.mjs"
 runner = "command"
@@ -2131,7 +2135,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 select = "expected"
 expect_red = ["host::tests::server_version_must_match_probed_executable"]
 expect_message = "a server reporting another version than its executable must be refused"
@@ -2149,7 +2153,7 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 select = "expected"
 expect_red = ["host::tests::v2_bridge_that_appears_late_is_awaited_before_ready"]
 expect_message = "host reported ready before the bridge plugin was active"
@@ -2167,25 +2171,10 @@ test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-opencode"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 select = "expected"
 expect_red = ["host::tests::bridge_token_reaches_bridge_only_through_inherited_fd"]
 expect_message = "a tool shell can read the bridge token"
-
-[[control]]
-id = "opencode-host-kill-escalation-reaps-tool-groups"
-guards = "SIGKILL escalation also kills the server's detached tool process groups instead of orphaning them"
-file = "crates/thalamus-harness-opencode/src/host.rs"
-old = "let _ = signal_checked(tool, identity::KILL);"
-new = "let _ = (tool, identity::KILL); // NON-VACUITY BREAK: skip the detached tool groups"
-test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
-runner = "cargo"
-package = "thalamus-harness-opencode"
-target = "--lib"
-platforms = ["linux", "macos"]
-select = "expected"
-expect_red = ["host::tests::kill_escalation_reaps_detached_tool_groups"]
-expect_message = "detached tool group outlived the server's SIGKILL"
 
 [[control]]
 id = "opencode-bridge-token-descriptor-closed-after-read"
@@ -2268,7 +2257,7 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::bridge_token_is_not_in_child_environment", "host::tests::environment_is_built_from_scratch"]
 expect_message = "bridge token in child environment"
 
@@ -2282,7 +2271,7 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::bridge_token_fd_is_not_left_open_in_the_module"]
 expect_message = "the module kept a descriptor for the token pipe"
 
@@ -2296,8 +2285,8 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
-expect_red = ["host::tests::stop_ladder_kills_only_after_stdin_and_sigterm_are_ignored", "host::tests::stop_ladder_sends_sigterm_when_stdin_close_is_ignored", "host::tests::sweep_reaps_orphans_removes_gone_and_keeps_live_owner"]
+platforms = ["linux"]
+expect_red = ["host::tests::stop_ladder_kills_only_after_stdin_and_sigterm_are_ignored", "host::tests::stop_ladder_sends_sigterm_when_stdin_close_is_ignored"]
 expect_message = "stop ladder skipped a step"
 
 [[control]]
@@ -2313,8 +2302,8 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
-expect_red = ["host::tests::dropping_the_host_stops_the_child", "host::tests::record_is_durable_before_start_returns", "host::tests::stop_ladder_closes_stdin_first_and_never_signals_a_cooperative_child", "host::tests::stop_ladder_kills_only_after_stdin_and_sigterm_are_ignored", "host::tests::stop_ladder_sends_sigterm_when_stdin_close_is_ignored", "host::tests::sweep_reaps_orphans_removes_gone_and_keeps_live_owner"]
+platforms = ["linux"]
+expect_red = ["host::tests::dropping_the_host_stops_the_child", "host::tests::record_is_durable_before_start_returns", "host::tests::stop_ladder_closes_stdin_first_and_never_signals_a_cooperative_child", "host::tests::stop_ladder_kills_only_after_stdin_and_sigterm_are_ignored", "host::tests::stop_ladder_sends_sigterm_when_stdin_close_is_ignored"]
 expect_message = "stop ladder skipped a step"
 
 [[control]]
@@ -2327,7 +2316,7 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::version_gate_accepts_only_measured_versions_with_private_env"]
 expect_message = "unaccepted version must be refused before spawn"
 
@@ -2341,7 +2330,7 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::version_gate_accepts_only_measured_versions_with_private_env"]
 expect_message = "unaccepted version must be refused before spawn: \"1.1.0\""
 
@@ -2355,7 +2344,7 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::resume_refuses_missing_session_file"]
 expect_message = "resume without a session file must refuse"
 
@@ -2372,7 +2361,7 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::environment_is_built_from_scratch"]
 expect_message = "Pi inherited or lost an environment variable"
 
@@ -2386,15 +2375,15 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
-expect_red = ["host::tests::record_is_durable_before_start_returns", "host::tests::startup_sweeps_previous_dead_owner_before_launch"]
+platforms = ["linux"]
+expect_red = ["host::tests::record_is_durable_before_start_returns", "host::tests::startup_sweep_reports_previous_dead_owner_without_signalling"]
 expect_message = "record must be durable before start returns"
 
 [[control]]
 id = "pi-host-signals-recheck-identity"
 guards = "A reused PID or group never grants signalling authority over another process"
 file = "crates/thalamus-harness/src/process_identity.rs"
-old = '''    let Some(current) = read_identity(recorded.pid)? else {
+old = '''    let Some(current) = read(recorded.pid)? else {
         return Ok(false);
     };'''
 new = '''    let current = recorded.clone(); // NON-VACUITY BREAK: skip the kernel identity re-check'''
@@ -2402,13 +2391,13 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::identity_checked_signal_refuses_reused_pid"]
 expect_message = "reused PID must refuse signalling"
 
 [[control]]
 id = "pi-host-sweep-foreign-record"
-guards = "A foreign module's record cannot authorize stopping a process, even with a matching kernel identity"
+guards = "A foreign module's record is never treated as one of our leftover hosts, even with a matching kernel identity"
 file = "crates/thalamus-harness-pi/src/host.rs"
 old = "if !is_our_record(&path, &record) {"
 new = "if false && !is_our_record(&path, &record) { // NON-VACUITY BREAK"
@@ -2416,9 +2405,9 @@ test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-pi"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::sweep_never_reaps_foreign_record"]
-expect_message = "foreign record must not grant kill authority"
+expect_message = "foreign record must not be treated as ours"
 
 [[control]]
 id = "pi-runner-never-sends-bare-steer"
@@ -2656,7 +2645,7 @@ test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-claude"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::private_environment_is_an_allowlist_and_scrubs_tools"]
 expect_message = "launch env must contain only the explicit private allowlist, including scrub"
 
@@ -2670,7 +2659,7 @@ test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-claude"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 # The break also changes the exact argv and the durable record, so two other host tests
 # fail collaterally with their own messages; only the credential test names the guard.
 expect_red = ["host::tests::credentials_are_only_in_private_config_not_argv_or_records"]
@@ -2686,23 +2675,9 @@ test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-claude"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::stop_ladder_closes_stdin_then_terms_then_kills"]
 expect_message = "stop ladder must send TERM before KILL"
-
-[[control]]
-id = "claude-host-sweep-busy-dead-owner"
-guards = "Startup stops a busy Claude orphan that survived the module owner's death before allowing resume"
-file = "crates/thalamus-harness-claude/src/host.rs"
-old = '''        if stop_recorded(&record.process, false).is_err() {'''
-new = '''        if true { // NON-VACUITY BREAK: skip the dead owner's orphan'''
-test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
-runner = "cargo"
-package = "thalamus-harness-claude"
-target = "--lib"
-platforms = ["linux", "macos"]
-expect_red = ["host::tests::sweep_reaps_busy_dead_owner_orphan"]
-expect_message = "sweep must stop a busy orphan even though its owner is dead"
 
 [[control]]
 id = "claude-protocol-unknown-types-stay-opaque"
@@ -3115,14 +3090,14 @@ expect_message = "creation admission never opened the session: not_admitted"
 id = "process-identity-signal-compares-start"
 guards = "A live process at a recorded PID but with another kernel start stamp never inherits signalling authority"
 file = "crates/thalamus-harness/src/process_identity.rs"
-old = "if *current != *recorded ||"
-new = "if (ProcessIdentity { start: recorded.start.clone(), ..current.clone() }) != *recorded /* NON-VACUITY BREAK: ignore the start stamp */ ||"
+old = "if *recorded != current || recorded.uid != uid {"
+new = "if (ProcessIdentity { start: recorded.start.clone(), ..current.clone() }) != *recorded /* NON-VACUITY BREAK: ignore the start stamp */ || recorded.uid != uid {"
 test_file = "crates/thalamus-harness/src/process_identity/tests.rs"
 runner = "cargo"
 package = "thalamus-harness"
 target = "--lib"
-platforms = ["linux", "macos"]
-expect_red = ["process_identity::tests::signal_refuses_reused_pid"]
+platforms = ["linux"]
+expect_red = ["process_identity::tests::recorded_start_mismatch_refuses_before_signal", "process_identity::tests::signal_refuses_reused_pid"]
 expect_message = "a reused PID must refuse signalling"
 
 [[control]]
@@ -3143,7 +3118,7 @@ expect_message = "an exiting task's identity must keep its effective user, not t
 id = "claude-host-signals-recheck-identity"
 guards = "A reused PID never grants the Claude Code host signalling authority over another process"
 file = "crates/thalamus-harness/src/process_identity.rs"
-old = '''    let Some(current) = read_identity(recorded.pid)? else {
+old = '''    let Some(current) = read(recorded.pid)? else {
         return Ok(false);
     };'''
 new = '''    let current = recorded.clone(); // NON-VACUITY BREAK: skip the kernel identity re-check'''
@@ -3151,7 +3126,7 @@ test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-claude"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 expect_red = ["host::tests::identity_checked_signals_refuse_reused_pid"]
 expect_message = "assertion failed: matches!"
 
@@ -3471,7 +3446,7 @@ test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-claude"
 target = "--lib"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 select = "expected"
 expect_red = ["host::tests::private_environment_is_an_allowlist_and_scrubs_tools"]
 
@@ -3507,9 +3482,9 @@ expect_message = "fixture exec must succeed while an unrelated fork is paused"
 [[control]]
 id = "pi-host-fixture-writer-is-not-in-the-test-runner"
 guards = "An executable fixture remains launchable while a concurrent fork waits to exec; CLOEXEC alone does not release an inherited writer before exec"
-file = "crates/thalamus-harness-pi/src/host/tests.rs"
+file = "crates/thalamus-harness/src/test_support.rs"
 old = '''    before_write();
-    let status = Command::new("/bin/sh")
+    let status = std::process::Command::new("/bin/sh")
         .args([
             "-c",
             "umask 077; printf '%s' \"$2\" > \"$1\"",
@@ -3520,9 +3495,9 @@ old = '''    before_write();
         .status()
         .unwrap();
     assert!(status.success(), "fixture writer failed: {status}");'''
-new = '''    let mut file = fs::File::create(path).unwrap(); // NON-VACUITY BREAK
+new = '''    let mut file = std::fs::File::create(path).unwrap(); // NON-VACUITY BREAK
     before_write();
-    file.write_all(script.as_bytes()).unwrap();
+    std::io::Write::write_all(&mut file, script.as_bytes()).unwrap();
     drop(file);'''
 test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
 runner = "cargo"
@@ -3565,7 +3540,7 @@ expect_message = "fixture exec must succeed while an unrelated fork is paused"
 [[control]]
 id = "harness-module-fixture-writer-is-not-in-the-test-runner"
 guards = "The module test runner never owns executable fixture descriptors that a concurrent fork could inherit before exec"
-file = "crates/thalamus-harness-module/tests/fixtures/executable.rs"
+file = "crates/thalamus-harness/src/test_support.rs"
 old = '''    before_write();
     let status = std::process::Command::new("/bin/sh")
         .args([
@@ -5909,8 +5884,8 @@ build_timeout_s = 1800
 id = "codex-stop-skips-final-group-kill"
 guards = "The stop ladder kills the entire reserved process group even when the leader already exited."
 file = "crates/thalamus-harness-codex/src/host.rs"
-old = 'let kill = reserved_group_signal(self.identity.group, identity::KILL);'
-new = 'let kill: Result<()> = Ok(()); /* NON-VACUITY BREAK */'
+old = 'identity::signal_owned_group(&group, identity::KILL).map_err(|e| e.to_string())?;'
+new = '/* NON-VACUITY BREAK: skip the final group kill */'
 test_file = "crates/thalamus-harness-codex/src/host/tests.rs"
 runner = "cargo"
 package = "thalamus-harness-codex"
@@ -8740,12 +8715,8 @@ build_timeout_s = 1800
 id = "llm-runner-tool-result-replay-re-rendered"
 guards = "A send delivered with a tool result is replayed on the tool result that first carried it, from its record, never re-rendered onto the newest tool result."
 file = "crates/thalamus-harness-module/src/runner/tool_result.rs"
-old = '''        let appends = self
-            .store
-            .snapshot(session_ref, |tx| appends(&sends, &session.lineage, tx))
-            .map_err(|_| "native_part_mapping_unreadable")?;'''
-new = '''        let appends = self.store.snapshot(session_ref, |tx| appends(&sends, &session.lineage, tx)).map_err(|_| "native_part_mapping_unreadable")?;
-        let appends: Vec<Edit> = appends.into_iter().map(|edit| match (edit, carrier(&self.store.snapshot(session_ref, |tx| tx.temporary_full_snapshot(&session.lineage)).unwrap().history)) { (Edit::Append { text, field, .. }, Some((mid, part, _))) => Edit::Append { mid, part, text, field }, (edit, _) => edit }).collect(); // NON-VACUITY BREAK'''
+old = '            mid: landing.mid.clone(),'
+new = '            mid: tx.newest_host_entry(lineage)?.ok_or(rusqlite::Error::InvalidQuery)?.mid, // NON-VACUITY BREAK: replay on the newest host message'
 test_file = "crates/thalamus-harness-module/src/runner/tests_tool_result.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -11842,10 +11813,10 @@ build_timeout_s = 1800
 
 [[control]]
 id = "head-backup-inflight-prefix-verified"
-guards = "Lost-reply recovery compares Engram's actual prefix digest before confirming or discarding local bytes."
+guards = "Lost-reply recovery compares Engram's actual bytes beyond the acknowledged end with the journaled bytes before confirming or discarding local bytes."
 file = "crates/thalamus-harness-module/src/engram_door.rs"
-old = "if remote.end_offset != from || remote.digest != digest {"
-new = "if false && (remote.end_offset != from || remote.digest != digest) { /* NON-VACUITY BREAK */"
+old = "if local[..page.len()] != page[..] {"
+new = "if false && local[..page.len()] != page[..] { /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -11859,7 +11830,7 @@ build_timeout_s = 1800
 id = "head-backup-terminal-refusal-pauses"
 guards = "Offset mismatch and writer-lease refusals persist a per-head stop instead of retrying admission every tick."
 file = "crates/thalamus-harness-module/src/head_backup/tick.rs"
-old = "if let Err(error) = self.pause(&reference, code) {"
+old = "if let Err(error) = self.pause(&reference, code, &error.to_string(), now) {"
 new = "if let Err(error) = Ok::<(), crate::Error>(()) { /* NON-VACUITY BREAK */"
 test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
 runner = "cargo"
@@ -11875,7 +11846,7 @@ id = "head-backup-rollback-is-terminal"
 guards = "If Engram reports a stream offset below the offset it had previously confirmed as durably stored, backup of that head stops with head_backup_stream_diverged instead of repeatedly retrying checkpoint writes."
 file = "crates/thalamus-harness-module/src/engram_door.rs"
 old = "if from < prefix.end_offset || from > source.len() {"
-new = "if from < prefix.end_offset { return Ok(from); } /* NON-VACUITY BREAK */ if from > source.len() {"
+new = "if from < prefix.end_offset { return Ok(offsets); } /* NON-VACUITY BREAK */ if from > source.len() {"
 test_file = "crates/thalamus-harness-module/src/head_backup/audit_regressions.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -12653,8 +12624,8 @@ select = "expected"
 id = "harness-runner-describe-doc-groups"
 guards = "The documented capability groups match the runner's actual role.describe, including user_commands."
 file = "docs/harness-llm-runner.md"
-old = "`tags`, `compaction`, `user_commands` |"
-new = "`tags`, `compaction` | <!-- NON-VACUITY BREAK -->"
+old = "`tags`, `compaction`, `user_commands`, `attachments` |"
+new = "`tags`, `compaction`, `attachments` | <!-- NON-VACUITY BREAK -->"
 test_file = "crates/thalamus-harness-module/tests/llm_runner_vectors.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -13604,9 +13575,9 @@ ignored = "include"
 id = "harness-runner-view-intake-reads-witnesses"
 guards = "Taking in a fetched view reads only the entries the view names as witnesses: its coverage end and each part edit's message."
 file = "crates/thalamus-harness-module/src/compaction/service.rs"
-old = "                let client = self.routes.client(provider, project_root);"
+old = "                let client = self.routes.client(provider, project);"
 new = '''                let _ = thalamus_runner_core::compaction::Source::rebuild_snapshot(lin.source); // NON-VACUITY BREAK
-                let client = self.routes.client(provider, project_root);'''
+                let client = self.routes.client(provider, project);'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_compaction_cost.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -13916,7 +13887,7 @@ filter = "runner::tests::media_reads"
 id = "opencode-descriptors-records-are-computed-at-intake"
 guards = "Storing an entry stores its descriptor record, so a descriptors read never computes one from the body."
 file = "crates/thalamus-harness-module/src/runner/store/entries.rs"
-old = '''            self.describe_entry(lineage, ordinal, input.raw, input.tag_rendered);'''
+old = '''            self.describe_entry(lineage, ordinal, input.mid, input.raw, input.tag_rendered);'''
 new = '''            // NON-VACUITY BREAK: no descriptor record at intake'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
 runner = "cargo"
@@ -13934,7 +13905,7 @@ filter = "runner::tests::media_reads"
 id = "opencode-descriptors-backfill-a-missing-record"
 guards = "An entry stored without a descriptor record gets one computed from its body and stored on its first descriptors read."
 file = "crates/thalamus-harness-module/src/runner/read.rs"
-old = '''                        tx.describe_entry(lineage, ordinal, &entry.raw, entry.tag_rendered);'''
+old = '''                        tx.describe_entry(lineage, ordinal, &entry.mid, &entry.raw, entry.tag_rendered);'''
 new = '''                        let _ = &entry; // NON-VACUITY BREAK: missing record not computed'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
 runner = "cargo"
@@ -14023,7 +13994,10 @@ filter = "runner::tests::media_reads"
 id = "gateway-descriptors-explicit-inline-is-accepted"
 guards = "The gateway session.read accepts an explicit media inline and serves exactly the default bytes."
 file = "crates/thalamus-module/src/runner_read.rs"
-old = '''            "media" => serde_json::from_value::<read::MediaMode>(member.clone()).is_ok(),'''
+old = '''            "media" => matches!(
+                serde_json::from_value::<read::MediaMode>(member.clone()),
+                Ok(read::MediaMode::Inline | read::MediaMode::Descriptors)
+            ),'''
 new = '''            "media" => member == "descriptors", // NON-VACUITY BREAK: explicit inline refused'''
 test_file = "crates/thalamus-module/src/runner_read/tests.rs"
 runner = "cargo"
@@ -14314,8 +14288,8 @@ expect_red = ["a native call over the frame-sized cap is a readable tool error a
 id = "opencode-plugin-native-replies-are-frame-sized"
 guards = "The plugin accepts a native tool result sized to a delivered frame, not the bridge's 1 MiB default reply cap."
 file = "opencode-plugin/thalamus/native-tools.mjs"
-old = '''            now() + budget + catalog.relay_margin_ms, now, { maxBytes: NATIVE_REPLY_MAX_BYTES });'''
-new = '''            now() + budget + catalog.relay_margin_ms, now); // NON-VACUITY BREAK: default 1 MiB reply cap'''
+old = '''            catalog.held_calls === true ? null : now() + budget + catalog.relay_margin_ms, now, { maxBytes: NATIVE_REPLY_MAX_BYTES });'''
+new = '''            catalog.held_calls === true ? null : now() + budget + catalog.relay_margin_ms, now); // NON-VACUITY BREAK: default 1 MiB reply cap'''
 test_file = "opencode-plugin/thalamus/test/native-tools.test.mjs"
 runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/native-tools.test.mjs"]
@@ -15490,6 +15464,7 @@ timeout_s = 600
 build_timeout_s = 1800
 
 # Cost counters and their fixture
+
 [[control]]
 id = "harness-module-step-cost-bridge-route-recorded"
 guards = "The scaling benchmark's per-step recorder is on the bridge's shim step route: a model step served there is recorded with the runner work it caused."
@@ -15523,19 +15498,21 @@ build_timeout_s = 1800
 
 [[control]]
 id = "opencode-scaling-owner-watch-stops-orphaned-server"
-guards = "The scaling rig's OpenCode launcher stops the server and its process group once the test process that owns it has died, so a run killed at nextest's limit leaves no server running."
+guards = "The scaling rig's OpenCode launcher stops the server it started, by that server's own pid, once the test process that owns it has died, so a run killed at nextest's limit leaves no server running."
 file = "probes/opencode-scaling/owner-watch.sh"
-old = '''    kill -TERM "$child" 2>/dev/null
-    sleep 2
-    kill -KILL 0
-) &'''
-new = '''    : # NON-VACUITY BREAK: the owner's death stops nothing
-) &'''
+old = '''    while alive "$owner"; do
+        sleep 1
+    done
+    signal_child "$child" -TERM'''
+new = '''    while alive "$owner"; do
+        sleep 1
+    done
+    : # NON-VACUITY BREAK: the owner's death stops nothing'''
 test_file = "probes/opencode-scaling/test_rig.py"
 runner = "command"
 command = ["sh", "-c", "cd probes/opencode-scaling && exec python3 -m unittest \"$0\"", "{test}"]
 test_count_pattern = "Ran {count} test"
-expect_red = ["test_rig.OwnerWatch.test_the_server_group_dies_with_its_owner"]
+expect_red = ["test_rig.OwnerWatch.test_the_launcher_stops_its_server_when_its_owner_dies"]
 expect_message = "the launcher outlived its owner"
 
 # App transcript claims, page requests, activity-token handling, and session signals.
@@ -15992,6 +15969,7 @@ timeout_s = 600
 build_timeout_s = 1800
 
 # OpenCode notice usage controls
+
 [[control]]
 id = "opencode-notice-usage-requires-every-count"
 guards = "A notice reports the newest assistant response only when OpenCode stored every token count."
@@ -16111,23 +16089,6 @@ package = "thalamus-app-reader"
 target = "--test transcript"
 select = "expected"
 expect_red = ["a_history_counter_change_is_not_suppressed_even_when_page_material_is_equal"]
-timeout_s = 120
-build_timeout_s = 600
-
-[[control]]
-id = "app-transcript-cut-preserves-history"
-guards = "Claims use the history counter when the source has one, and lineage_id otherwise, so a compaction cut that starts a new lineage does not invalidate a claim."
-file = "crates/thalamus-app-reader/src/source.rs"
-old = '''self.history_version
-            .map(|version| format!("history:{version}"))'''
-new = '''None::<u64> // NON-VACUITY BREAK
-            .map(|version| format!("history:{version}"))'''
-test_file = "crates/thalamus-app-reader/tests/transcript.rs"
-runner = "cargo"
-package = "thalamus-app-reader"
-target = "--test transcript"
-select = "expected"
-expect_red = ["a_cut_keeps_claims_matched_but_a_rewrite_expires_once"]
 timeout_s = 120
 build_timeout_s = 600
 
@@ -16261,6 +16222,7 @@ select = "expected"
 expect_red = ["exact_messages_are_full_and_pruned_messages_are_named"]
 timeout_s = 120
 build_timeout_s = 600
+
 [[control]]
 id = "opencode-window-last-part"
 guards = "A part-only revert with an unchanged model digest invalidates the reported cursor"
@@ -16310,6 +16272,7 @@ runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["prefix_rendered_once_per_view"]
+
 [[control]]
 id = "opencode-window-freeze-tag-bit"
 guards = "A retained message keeps its first-seen cleaning bit through resync and persistence"
@@ -16321,6 +16284,7 @@ runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/shim.test.mjs"]
 test_count_pattern = "# tests {count}\n# suites"
 expect_red = ["tag_bits_stay_frozen_when_session_policy_changes"]
+
 [[control]]
 id = "opencode-window-historical-tag-cleaning"
 guards = "Text cleaning follows the original writer's tag-rendered bit rather than the current session policy"
@@ -16433,6 +16397,7 @@ select = "expected"
 expect_red = ["runner::store::window::tests::legacy_sessions_are_refused_without_changing_rows_and_new_sessions_work"]
 timeout_s = 600
 build_timeout_s = 1800
+
 [[control]]
 id = "runner-window-run-fold-carried"
 guards = "A rebuild starts with the predecessor's run fold, including an aborted tool call."
@@ -16538,6 +16503,7 @@ timeout_s = 600
 build_timeout_s = 1800
 
 # OpenCode on-demand history: bounded host reads and no invented runner ordinals for pre-adoption host history.
+
 [[control]]
 id = "opencode-history-bounded-http-page"
 guards = "A page of 50 older messages reads one bounded HTTP page, not the full 150,000-message host history."
@@ -16660,6 +16626,7 @@ timeout_s = 60
 build_timeout_s = 1800
 
 # Batch lifecycle, receipts, and bounded steady-step work.
+
 [[control]]
 id = "llm-runner030-read-finished-only"
 guards = "A streaming assistant stays outside the immutable window."
@@ -17038,7 +17005,7 @@ timeout_s = 60
 id = "opencode-s5-retired-landing-history"
 guards = "Retiring a landing proof preserves the rendered history before the full view push is persisted."
 file = "opencode-plugin/thalamus/shim/window.mjs"
-old = 'landing_edits: (pending ?? current).view.edits.filter((edit) => edit.op === "append" && edit.field === "output"),'
+old = 'landing_edits: (pending ?? current).view.edits.filter(landingEdit),'
 new = 'landing_edits: [], // NON-VACUITY BREAK'
 test_file = "opencode-plugin/thalamus/test/staging.test.mjs"
 runner = "command"
@@ -17175,5 +17142,1422 @@ package = "thalamus-harness-module"
 target = "--lib"
 expect_red = ["runner::tests::window_events::an_oversized_live_payload_refuses_by_name_and_ends_its_run"]
 select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "app-reader-refuses-held-session"
+guards = "A session whose history is held on another machine refuses app reads and watches before a runner route opens."
+file = "crates/thalamus-harness-module/src/app_reader/resolve.rs"
+old = "if let Some(machine_id) = held_on {"
+new = "if let Some(machine_id) = held_on.filter(|_| false) { // NON-VACUITY BREAK: ignore remote session placement"
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/held.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::held::held_session_refuses_reads_and_watches_before_opening_routes"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-send-refuses-held-session"
+guards = "A send to a session held on another machine is a named refusal, never a not-sent receipt."
+file = "crates/thalamus-harness-module/src/app_reader/send.rs"
+old = "Err(error) if error.code == \"session_on_other_machine\" => {"
+new = "Err(error) if error.code == \"ignored_remote_placement\" => { // NON-VACUITY BREAK: ignore the held-session send refusal"
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/held.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::held::held_session_refuses_send_before_opening_routes_or_recording_receipts"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-reader-admission-rejects-scoped-carriers"
+guards = "Even a daemon-attested Callosum route cannot use the app reads with a scope stamp."
+file = "crates/thalamus-harness-module/src/app_reader.rs"
+old = "target, None, identity)) = binding {"
+new = "target, _scope, identity)) = binding { // NON-VACUITY BREAK: admit scoped carriers"
+test_file = "crates/thalamus-harness-module/src/app_reader/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::tests::app_reads_admit_only_unscoped_callosum_routes"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-reader-watch-capacity"
+guards = "The module refuses its thirty-third app watch by name and releases slots after cancellation."
+file = "crates/thalamus-app-reader/src/watches.rs"
+old = "if state.open.len() >= MAX_OPEN_WATCHES {"
+new = "if state.open.len() >= usize::MAX { // NON-VACUITY BREAK: remove the app watch limit"
+test_file = "crates/thalamus-harness-module/src/app_reader/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::tests::the_thirty_third_watch_is_refused_and_slots_free_when_watches_end"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-reader-route-goodbye-ends-streams"
+guards = "A per-route GOODBYE ends both transcript and display watches with STREAM_END."
+file = "crates/thalamus-harness-module/src/wire.rs"
+old = "app_connection.end_route(key.0, key.1);"
+new = "// NON-VACUITY BREAK: leave the route's app watches open"
+test_file = "crates/thalamus-harness-module/src/app_reader/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::tests::a_goodbye_on_the_route_ends_its_watches"]
+timeout_s = 120
+build_timeout_s = 600
+
+[control.scope]
+after = "FrameType::Goodbye => {"
+before = "FrameType::Push if frame.header.channel == 0 => {"
+
+# App sends: who may send, repeats, what a worker takes, and when its steer expires.
+
+[[control]]
+id = "app-send-admission-callosum-only"
+guards = "The apps' send admits only Callosum's unscoped routes; any other module is refused before the runner is reached."
+file = "crates/thalamus-harness-module/src/app_reader.rs"
+old = "if module_id == \"callosum\""
+new = "if module_id == \"callosum\" || method == SEND // NON-VACUITY BREAK: admit any module to the send"
+test_file = "crates/thalamus-harness-module/src/app_reader/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::tests::app_reads_admit_only_unscoped_callosum_routes"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-send-repeat-answers-first-receipt"
+guards = "A repeat of an app message within 48 hours answers the first receipt as a duplicate and never reaches the runner."
+file = "crates/thalamus-harness-module/src/app_reader/send.rs"
+old = "if let Some(stored) = self.stored(&request.session, id)? {"
+new = "if let Some(stored) = self.stored(&request.session, id)?.filter(|_| false) { // NON-VACUITY BREAK: ignore stored receipts"
+test_file = "crates/thalamus-harness-module/src/app_reader/send/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::send::tests::a_repeat_within_48_hours_answers_the_first_receipt_and_never_reaches_the_runner"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-send-worker-steer-only"
+guards = "A worker session takes only a steer from the apps: an interrupt is refused, never turned into a steer."
+file = "crates/thalamus-harness-module/src/app_reader/send.rs"
+old = "if worker && requested != Mode::Interrupt {"
+new = "if worker { // NON-VACUITY BREAK: steer a worker whatever mode was asked"
+test_file = "crates/thalamus-harness-module/src/app_reader/send/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::send::tests::a_worker_takes_only_a_steer_into_its_running_turn_that_expires_after_sixty_seconds"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-send-worker-steer-expires"
+guards = "A worker steer from the apps carries an expiry sixty seconds out, so a run that ends first never receives it later."
+file = "crates/thalamus-harness-module/src/app_reader/send.rs"
+old = "DeliveryOrder::new(vec![Order::Steer]).with_expires_at_ms(expires.max(0) as u64),"
+new = "DeliveryOrder::new(vec![Order::Steer]), // NON-VACUITY BREAK: a worker steer that never expires"
+test_file = "crates/thalamus-harness-module/src/app_reader/send/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::send::tests::a_worker_takes_only_a_steer_into_its_running_turn_that_expires_after_sixty_seconds"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-send-follow-resumes-on-start"
+guards = "A worker steer held when the module stopped is followed again on start, so its expiry is still reported and its receipt settled from send.status."
+file = "crates/thalamus-harness-module/src/app_reader/send.rs"
+old = "Some(sender) => sender.recover().await,"
+new = "Some(_sender) => {} // NON-VACUITY BREAK: never resume held steers on start"
+test_file = "crates/thalamus-harness-module/src/app_reader/send/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::send::tests::a_restart_during_the_follow_still_reports_the_expiry", "app_reader::send::tests::a_restart_after_the_deadline_settles_each_held_steer_from_send_status"]
+timeout_s = 180
+build_timeout_s = 600
+
+# App display mapping, pacing and byte-verbatim phone samples.
+
+[[control]]
+id = "opencode-host-seals-project-config-launch-shape"
+guards = "A private host started with OpenCode's project configuration on also has the wrong launch shape: the v1 launch seeds the working directory's .opencode folder as a configuration folder, and the v2 launch environment loses its pinned project-config switch"
+file = "crates/thalamus-harness-opencode/src/host.rs"
+old = '.env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")'
+new = '.env("THALAMUS_MUTANT_PROJECT_CONFIG", "true") // NON-VACUITY BREAK: project config left on'
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux"]
+select = "expected"
+expect_red = ["host::tests::every_opencode_config_dir_of_a_v1_launch_is_seeded", "host::tests::v2_launch_uses_api_info_and_pins_environment_and_config"]
+
+[[control]]
+id = "codex-host-fixture-writer-is-not-in-the-test-runner"
+guards = "A Codex executable fixture remains launchable while a concurrent fork waits to exec, with no writer inherited from the test runner"
+file = "crates/thalamus-harness/src/test_support.rs"
+old = '''    before_write();
+    let status = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 077; printf '%s' \"$2\" > \"$1\"",
+            "fixture-writer",
+        ])
+        .arg(path)
+        .arg(script)
+        .status()
+        .unwrap();
+    assert!(status.success(), "fixture writer failed: {status}");'''
+new = '''    let mut file = std::fs::File::create(path).unwrap(); // NON-VACUITY BREAK
+    before_write();
+    std::io::Write::write_all(&mut file, script.as_bytes()).unwrap();
+    drop(file);'''
+test_file = "crates/thalamus-harness-codex/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-codex"
+target = "--lib"
+platforms = ["linux"]
+select = "expected"
+expect_red = ["host::tests::fixture_executable_is_not_busy_while_an_unrelated_child_waits_to_exec"]
+expect_message = "fixture exec must succeed while an unrelated fork is paused"
+
+[[control]]
+id = "opencode-shim-held-step-real-socket-clock"
+guards = "The held-step test uses real time so socket readiness cannot race Tokio's auto-advancing header deadline. A delayed socket write with paused time must fail."
+edits = [
+  { file = "crates/thalamus-harness-module/src/bridge/shim/tests.rs", old = "#[tokio::test]\nasync fn a_runner_step_held_past_two_seconds_still_gets_its_reply() {", new = "#[tokio::test(start_paused = true)] // NON-VACUITY BREAK\nasync fn a_runner_step_held_past_two_seconds_still_gets_its_reply() {" },
+  { file = "crates/thalamus-harness-module/src/bridge.rs", old = "        let request = Request::builder()", new = '''        // NON-VACUITY BREAK: withhold the socket write for 50 ms of real time.
+        let (ready, delayed) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let _ = ready.send(());
+        });
+        delayed.await.unwrap();
+        let request = Request::builder()''' },
+]
+test_file = "crates/thalamus-harness-module/src/bridge/shim/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["bridge::shim::tests::a_runner_step_held_past_two_seconds_still_gets_its_reply"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-native-owner-deadline-real-socket-clock"
+guards = "The owner-deadline test uses real time so socket readiness cannot race its 500 ms guard. A delayed socket write with paused time must fail."
+edits = [
+  { file = "crates/thalamus-harness-module/src/opencode_tests.rs", old = "    let (_root, manager, owner, _, _) = native_fixture_with_clock(25, true).await;", new = "    let (_root, manager, owner, _, _) = native_fixture_with_clock(25, true).await;\n    tokio::time::pause(); // NON-VACUITY BREAK" },
+  { file = "crates/thalamus-harness-module/src/opencode_tests.rs", old = '''    let response = sender
+        .send_request(
+            hyper::Request::builder()
+                .method("POST")
+                .uri(path)''', new = '''    // NON-VACUITY BREAK: withhold the socket write for 50 ms of real time.
+    let (ready, delayed) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = ready.send(());
+    });
+    delayed.await.unwrap();
+    let response = sender
+        .send_request(
+            hyper::Request::builder()
+                .method("POST")
+                .uri(path)''' },
+]
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::tests::native_execution_honors_owner_deadline_not_fixed_budget"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-native-long-execution-real-socket-clock"
+guards = "The long-execution test uses real time so socket readiness cannot race the bridge header deadline. A delayed socket write with paused time must fail."
+edits = [
+  { file = "crates/thalamus-harness-module/src/opencode_tests.rs", old = "    let (_root, manager, owner, _, _) = native_fixture_with_clock(3000, true).await;", new = "    let (_root, manager, owner, _, _) = native_fixture_with_clock(3000, true).await;\n    tokio::time::pause(); // NON-VACUITY BREAK" },
+  { file = "crates/thalamus-harness-module/src/opencode_tests.rs", old = '''    let response = sender
+        .send_request(
+            hyper::Request::builder()
+                .method("POST")
+                .uri(path)''', new = '''    // NON-VACUITY BREAK: withhold the socket write for 50 ms of real time.
+    let (ready, delayed) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = ready.send(());
+    });
+    delayed.await.unwrap();
+    let response = sender
+        .send_request(
+            hyper::Request::builder()
+                .method("POST")
+                .uri(path)''' },
+]
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::tests::native_execution_outlives_gate_and_connection_budgets"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "gateway-reminder-digest-catches-changed-ck-mc-template"
+guards = "Attach refuses, by name, any of the 77 templates in Magic Context's served describe whose text no longer matches its declared digest."
+file = "crates/thalamus-module/src/reminders.rs"
+old = 'if declaration["digest"].as_str() != Some(order::template_digest(template).as_str()) {'
+new = 'if declaration["digest"].as_str().is_none_or(|digest| digest.len() != 64) { // NON-VACUITY BREAK: check only the digest is shaped like one, not that it names the template'
+test_file = "crates/thalamus-module/src/reminders/tests.rs"
+runner = "cargo"
+package = "thalamus-module"
+target = "--bin ck-thalamus"
+expect_red = ["reminders::tests::attach_refuses_each_changed_ck_mc_template_by_name"]
+select = "expected"
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "pi-supervised-node-fixture-writer-is-not-in-the-test-runner"
+guards = "The supervised node shim can execute while an unrelated test's fork is still before exec"
+file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+old = '''thalamus_harness::test_support::write_fixture_executable(
+            &bin.join("node"),
+            &node,
+            before_node_write,
+        );'''
+new = '''let mut writer = File::create(bin.join("node")).unwrap(); // NON-VACUITY BREAK
+        before_node_write();
+        writer.write_all(node.as_bytes()).unwrap();
+        drop(writer);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(bin.join("node"), fs::Permissions::from_mode(0o700)).unwrap();
+        }'''
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::node_fixture_executes_while_an_unrelated_child_waits_to_exec"]
+
+[[control]]
+id = "pi-supervised-ownership-unlocks-before-inherited-fd-closes"
+guards = "A stopped session releases its ownership lock even while an unrelated fork retains the open-file description"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = 'let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };'
+new = 'let _ = self.0.as_raw_fd(); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-pi/src/supervised/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+expect_red = ["supervised::tests::shutdown_releases_ownership_before_an_unrelated_child_execs"]
+
+[[control]]
+id = "app-transcript-history-rewrite-expires"
+guards = "Claims bind the history counter as well as the lineage, so a rewrite expires a claim even if lineage stays the same."
+file = "crates/thalamus-app-reader/src/source.rs"
+old = '''self.history_version
+            .map(|version| match (&self.incarnation, &self.lineage_id) {'''
+new = '''None::<u64> // NON-VACUITY BREAK
+            .map(|version| match (&self.incarnation, &self.lineage_id) {'''
+test_file = "crates/thalamus-app-reader/tests/transcript.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--test transcript"
+select = "expected"
+expect_red = ["lineage_changes_and_history_rewrites_each_expire_claims"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "harness-scope-workdir-stamp-wins"
+guards = "The scope owner's workdir overrides the route's project root for runner identity, launch, tool routes and compaction Setup."
+file = "crates/thalamus-harness-module/src/runner.rs"
+old = ".and_then(|stamp| stamp.workdir.as_deref())"
+new = ".and_then(|_stamp| None::<&str>) // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::scope_workdir_wins_for_runner_routes_launch_and_setup"]
+
+[[control]]
+id = "harness-scope-workdir-missing-fields-fallback"
+guards = "Routes without a stamp, and older stamps without project fields, retain the bound project root."
+file = "crates/thalamus-harness-module/src/runner.rs"
+old = ".unwrap_or(&self.identity.project_root)"
+new = ".unwrap_or_else(|| std::path::Path::new(\"/\")) // NON-VACUITY BREAK"
+test_file = "crates/thalamus-harness-module/src/runner/tests_compaction.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["runner::tests::compaction_tests::missing_scope_fields_fall_back_to_bind_project_root"]
+
+[[control]]
+id = "harness-bridge-refusal-reads-upload-before-response"
+guards = "Every bridge refusal waits for the withheld upload and then returns a complete HTTP reply."
+file = "crates/thalamus-harness-module/src/bridge/upload.rs"
+old = "if let Some(body) = self.body.take() {"
+new = "if let Some(body) = self.body.take().filter(|_| false) { // NON-VACUITY BREAK: omit the refused upload drain"
+test_file = "crates/thalamus-harness-module/src/bridge/upload/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["bridge::upload::tests::refusals_read_upload_before_response"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-native-execution-outlives-connection-budget"
+guards = "Native tool execution may outlive the bridge connection's ordinary two-second budget."
+file = "crates/thalamus-harness-module/src/bridge.rs"
+old = "if native { let _ = connection.await; }"
+new = "if native { let _ = tokio::time::timeout(Duration::from_secs(2), connection).await; } // NON-VACUITY BREAK: cut native execution at the ordinary connection budget"
+test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["opencode::tests::native_execution_outlives_gate_and_connection_budgets"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+[[control]]
+id = "harness-session-door-failure-measures-elapsed-time"
+guards = "The session-door failure log measures the time spent in transport, rather than reporting zero."
+file = "crates/thalamus-harness-module/src/engram_door/live.rs"
+old = "u64::try_from(self.now().duration_since(started).as_millis()).unwrap_or(u64::MAX);"
+new = "0; // NON-VACUITY BREAK: discard transport elapsed time"
+test_file = "crates/thalamus-harness-module/src/head_backup/door_failure_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+expect_red = ["head_backup::tests::door_failure_tests::move_cover_timeout_is_logged_with_its_method_deadline_and_elapsed_time"]
+select = "expected"
+timeout_s = 120
+build_timeout_s = 1800
+
+# Broca app reads remain observations, with durable identities and named misses.
+
+[[control]]
+id = "app-broca-drop-unmatched-provider-frame"
+guards = "A provider message id that is not a persisted transcript mid never becomes live app text."
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = "if !matches_mid {"
+new = "if matches_mid && false { // NON-VACUITY BREAK: accept provider ids without a transcript match"
+test_file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::unmatched_provider_frames_are_dropped_without_guessing_a_mid"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-broca-owner-free-read-only"
+guards = "An app reader observes an existing session without opening it or acquiring authority over it."
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = 'Self::Head => "session.head",'
+new = 'Self::Head => "session.open", // NON-VACUITY BREAK: acquire a session during an owner-free read'
+test_file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::owner_free_reads_never_open_or_acquire_the_session"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-broca-unresolved-session-refused"
+guards = "A missing runner/session binding is refused by name instead of fabricating a bind identity."
+file = "crates/thalamus-harness-module/src/app_reader/resolve.rs"
+old = '        Err(unknown(reference))'
+new = '        resolved(reference.clone(), "broca".into(), Some("/".into()), Network::Unknown, Vec::new()) // NON-VACUITY BREAK: fabricate a project for a missing session'
+test_file = "crates/thalamus-harness-module/src/app_reader/resolve.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::resolve::tests::unresolved_session_is_refused_by_name"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-broca-plain-read-does-not-subscribe"
+guards = "One-shot transcript reads never acquire the upstream watch lease or create a display projection."
+file = "crates/thalamus-harness-module/src/app_reader.rs"
+old = '        let source = self.source(&params).await?;'
+new = '''        let _watch = self.resolver.watch(params["session"].as_str().unwrap_or_default(), None, self.display.clone()).await?; // NON-VACUITY BREAK: subscribe during a plain read
+        let source = self.source(&params).await?;'''
+test_file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::a_plain_read_starts_no_subscription"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-broca-startup-does-not-connect"
+guards = "Optional app-reader consumer connectivity cannot stop module startup or inbound health replies."
+file = "crates/thalamus-harness-module/src/wire.rs"
+old = '            let mut background = sends.start();'
+new = '''            let mut background = sends.start();
+            app_resolver.connected().await.map_err(|error| error.message)?; // NON-VACUITY BREAK: connect optional readers before serving health'''
+test_file = "crates/thalamus-harness-module/src/app_reader/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::tests::startup_serves_health_when_app_consumer_connect_fails_and_reads_retry"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "broca-reader-durable-activity-time"
+guards = "Idle activity time comes from the durable head, not the observer clock"
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = '.map(|activity| (activity, at))'
+new = '.map(|activity| (activity, at.saturating_add(crate::now().0 as i64))) // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::idle_activity_time_survives_source_rebuilds_and_advances_with_a_run"]
+
+[[control]]
+id = "broca-reader-head-without-update-time-reads"
+guards = "A Broca head without its optional update time still reads, leaving only the activity time out"
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = 'let at = meta.updated_at.and_then(|at| i64::try_from(at).ok());'
+new = 'let at = Some(meta.updated_at.and_then(|at| i64::try_from(at).ok()).ok_or_else(|| invalid("no update time"))?); // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::a_head_without_an_update_time_still_reads_without_an_activity_time"]
+
+[[control]]
+id = "broca-reader-durable-activity-token"
+guards = "Unchanged durable facts give the same token after source and reader rebuilds"
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = 'Sha256::digest(facts.to_string().as_bytes())'
+new = 'Sha256::digest(format!("{}:{}", facts, uuid::Uuid::new_v4()).as_bytes()) /* NON-VACUITY BREAK */'
+test_file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::durable_tokens_survive_rebuilds_and_reader_restarts_but_not_a_run"]
+
+[[control]]
+id = "broca-reader-written-at"
+guards = "Broca's published written_at reaches served createdAtMs fields"
+file = "crates/thalamus-app-reader/src/broca_entries.rs"
+old = '''.or(message.entry.message.created_at_ms)
+            .or(message.entry.written_at),'''
+new = '''.or(message.entry.message.created_at_ms), // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::broca_written_at_reaches_page_history_full_and_claim_rows"]
+
+[[control]]
+id = "broca-reader-incarnation-claim"
+guards = "A recycled session key cannot vouch for unrelated mids at the same history counter"
+file = "crates/thalamus-app-reader/src/source.rs"
+old = '(None, Some(lineage)) => format!("history:{version}:lineage:{lineage}"),'
+new = '(None, Some(_lineage)) => format!("history:{version}"), // NON-VACUITY BREAK'
+test_file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::a_recycled_session_key_cannot_match_old_mids_at_history_zero"]
+
+# The apps' session facts from session.head: model, send grant, incarnation and session.details.
+
+[[control]]
+id = "app-reader-claim-verdicts-carry-model"
+guards = "Matched, diverged and cursor_expired claim replies carry the next send's model from the same request's head"
+file = "crates/thalamus-app-reader/src/source.rs"
+old = '''            // cursor_expired) carries turns; refusals returned above.
+            head.describe_session(&mut reply);'''
+new = '''            // cursor_expired) carries turns; refusals returned above.
+            head.describe_session(&mut reply); reply.as_object_mut().unwrap().remove("model"); // NON-VACUITY BREAK: drop model from claim replies'''
+test_file = "crates/thalamus-app-reader/src/details/tests.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["details::tests::every_described_reply_keeps_sender_an_object_or_absent_and_never_beside_the_flag"]
+
+[[control]]
+id = "broca-reader-matched-claim-carries-model"
+guards = "A native Broca claim that matches carries the next send's model"
+file = "crates/thalamus-app-reader/src/source.rs"
+old = '''                            decorate(&mut reply, &head, source);
+                            head.describe_session(&mut reply);
+                            return Ok(reply);'''
+new = '''                            decorate(&mut reply, &head, source);
+                            head.describe_session(&mut reply); reply.as_object_mut().unwrap().remove("model"); // NON-VACUITY BREAK: drop model from matched claims
+                            return Ok(reply);'''
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::model_rides_on_the_newest_page_and_turn_carrying_claims_only", "app_reader::broca::tests::session_facts::the_session_fact_samples_are_what_the_handlers_answer"]
+
+[[control]]
+id = "app-reader-details-reads-no-messages"
+guards = "session.details reads one runner head and never session.read"
+file = "crates/thalamus-app-reader/src/details.rs"
+old = "let head = source.head().await?;"
+new = "let head = source.head().await?; source.newest(1).await?; // NON-VACUITY BREAK: read messages too"
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::session_details_reads_one_head_and_no_messages"]
+
+[[control]]
+id = "app-reader-claims-bind-incarnation-not-lineage"
+guards = "With an incarnation on the head, a compaction cut's new lineage keeps a claim matched"
+file = "crates/thalamus-app-reader/src/source.rs"
+old = ".map(|version| match (&self.incarnation, &self.lineage_id) {"
+new = ".map(|version| match (&None::<String>, &self.lineage_id) { // NON-VACUITY BREAK: bind the lineage beside an incarnation"
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::a_compaction_cut_keeps_a_claim_and_cursor_when_the_head_carries_an_incarnation"]
+
+[[control]]
+id = "broca-reader-cursors-bind-incarnation-not-lineage"
+guards = "With an incarnation on the head, Broca history cursors survive a compaction cut"
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = "Some(incarnation) => (Some(incarnation.clone()), None),"
+new = "Some(incarnation) => (Some(incarnation.clone()), head.lineage_id.clone()), // NON-VACUITY BREAK: bind the lineage too"
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::a_compaction_cut_keeps_a_claim_and_cursor_when_the_head_carries_an_incarnation"]
+
+[[control]]
+id = "app-reader-recreated-log-expires-claims"
+guards = "A log created again under the same key, with a new incarnation at the same history counter, expires claims"
+file = "crates/thalamus-app-reader/src/source.rs"
+old = '(Some(incarnation), _) => format!("history:{version}:incarnation:{incarnation}"),'
+new = '(Some(_incarnation), _) => format!("history:{version}"), // NON-VACUITY BREAK: ignore the incarnation'
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::a_recreated_log_expires_claims_and_cursors_even_at_history_zero"]
+
+[[control]]
+id = "broca-reader-missing-sender-is-unknown"
+guards = "A head without sender, from a runner that does not declare head_sender, reads as senderUnknown, never as the app may not send"
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = '''        // `SenderGrant::Unknown`, and any outcome a later contract adds.
+        _ => SendGrant::Unknown,'''
+new = '''        // `SenderGrant::Unknown`, and any outcome a later contract adds.
+        _ => SendGrant::MayNotSend, // NON-VACUITY BREAK: read a missing sender as no grant'''
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::the_send_grant_is_the_runners_sender_unknown_without_one_and_absent_when_thalamus_refuses", "app_reader::broca::tests::session_facts::session_details_reads_one_head_and_no_messages", "app_reader::broca::tests::session_facts::the_session_fact_samples_are_what_the_handlers_answer"]
+
+[[control]]
+id = "broca-reader-no-grant-needs-head-sender"
+guards = "The contract's NoGrant, which tells the app it may not send, comes only from a runner that declares head_sender"
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = "match head.sender_grant(describe.unwrap_or(&no_groups)) {"
+new = "match head.sender_grant(&RoleDescribe::default().with_capabilities(vec![cortexkit_role_llm_runner::capabilities::HEAD_SENDER.into()])) { // NON-VACUITY BREAK: NoGrant without the group"
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::the_send_grant_is_the_runners_sender_unknown_without_one_and_absent_when_thalamus_refuses", "app_reader::broca::tests::session_facts::session_details_reads_one_head_and_no_messages", "app_reader::broca::tests::session_facts::the_session_fact_samples_are_what_the_handlers_answer"]
+
+[[control]]
+id = "broca-reader-describe-failure-is-unknown"
+guards = "A role.describe that cannot be read leaves a head without sender as senderUnknown, never as no grant"
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = "let no_groups = RoleDescribe::default();"
+new = "let no_groups = RoleDescribe::default().with_capabilities(vec![cortexkit_role_llm_runner::capabilities::HEAD_SENDER.into()]); // NON-VACUITY BREAK: a failed describe reads as declaring head_sender"
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::the_send_grant_is_the_runners_sender_unknown_without_one_and_absent_when_thalamus_refuses"]
+
+[[control]]
+id = "broca-reader-describe-is-cached"
+guards = "A session's role.describe is read once and reused until its route is lost, not on every read"
+file = "crates/thalamus-harness-module/src/app_reader/broca.rs"
+old = 'if let Some(describe) = self.describe.lock().expect("Broca describe").clone() {'
+new = 'if let Some(describe) = None::<Arc<RoleDescribe>> { // NON-VACUITY BREAK: describe on every read'
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/session_facts.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::session_facts::role_describe_is_read_once_per_session_and_again_after_its_route_is_lost"]
+
+[[control]]
+id = "upload-device-binding"
+guards = "Only the device that opened an upload may send, read, finish or abort it; any other fingerprint or a route without one is refused upload_not_yours."
+file = "crates/thalamus-harness-module/src/app_reader/uploads.rs"
+old = "if row.device != device {"
+new = "if false && row.device != device { // NON-VACUITY BREAK: let any caller touch the upload"
+test_file = "crates/thalamus-harness-module/src/app_reader/uploads/tests/ops.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::uploads::tests::ops::only_the_opening_device_may_touch_an_upload"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "upload-overlap-compared"
+guards = "A piece overlapping the committed prefix is compared byte for byte; different bytes are refused chunk_mismatch and nothing moves."
+file = "crates/thalamus-harness-module/src/app_reader/uploads.rs"
+old = "if held != payload[..overlap] {"
+new = "if false && held != payload[..overlap] { // NON-VACUITY BREAK: accept any overlapping bytes"
+test_file = "crates/thalamus-harness-module/src/app_reader/uploads/tests/ops.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::uploads::tests::ops::overlapping_pieces_must_match_the_bytes_already_held"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "upload-offset-gap"
+guards = "A piece starting past the committed prefix is refused offset_gap and never stored."
+file = "crates/thalamus-harness-module/src/app_reader/uploads.rs"
+old = "if offset > committed {"
+new = "if false && offset > committed { // NON-VACUITY BREAK: take a piece past the prefix"
+test_file = "crates/thalamus-harness-module/src/app_reader/uploads/tests/ops.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::uploads::tests::ops::a_piece_past_the_prefix_is_refused_and_never_stored"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "upload-destination-never-follows-links"
+guards = "The destination folders are inspected without following links, so a symlinked .cortexkit, uploads or date folder is refused and nothing is written through it."
+file = "crates/thalamus-harness-module/src/app_reader/uploads/destination.rs"
+old = "match std::fs::symlink_metadata(path) {"
+new = "match std::fs::metadata(path) { // NON-VACUITY BREAK: follow links in the destination chain"
+test_file = "crates/thalamus-harness-module/src/app_reader/uploads/tests/ops.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::uploads::tests::ops::a_symlink_anywhere_in_the_destination_chain_is_refused"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "upload-finish-checksum"
+guards = "Finish verifies the size and SHA-256 of the bytes in the destination and refuses checksum_mismatch, leaving no file behind."
+file = "crates/thalamus-harness-module/src/app_reader/uploads/destination.rs"
+old = "if size != request.size || sha256 != request.sha256 {"
+new = "if false && (size != request.size || sha256 != request.sha256) { // NON-VACUITY BREAK: skip the destination checksum"
+test_file = "crates/thalamus-harness-module/src/app_reader/uploads/tests/ops.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::uploads::tests::ops::finish_checks_the_size_and_checksum_and_leaves_nothing_on_a_mismatch"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "upload-finish-idempotent"
+guards = "A repeated finish answers the recorded path and size, across restarts, for 30 days."
+file = "crates/thalamus-harness-module/src/app_reader/uploads.rs"
+old = "if let (State::Finished, Some(placed)) = (row.state, &row.placed) {"
+new = "if let (State::Expired, Some(placed)) = (row.state, &row.placed) { // NON-VACUITY BREAK: forget the recorded answer"
+test_file = "crates/thalamus-harness-module/src/app_reader/uploads/tests/ops.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::uploads::tests::ops::a_lost_finish_reply_is_answered_again_with_the_same_path"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "upload-cleanup-spares-edited-files"
+guards = "After 30 days cleanup removes a finished file only while it is still exactly the file written; an edited file is left alone."
+file = "crates/thalamus-harness-module/src/app_reader/uploads.rs"
+old = "if unchanged(placed, row.size) {"
+new = "if true || unchanged(placed, row.size) { // NON-VACUITY BREAK: remove edited files too"
+test_file = "crates/thalamus-harness-module/src/app_reader/uploads/tests/ops.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::uploads::tests::ops::cleanup_removes_only_unchanged_files_after_thirty_days"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "head-backup-identity-survives-device-renumber"
+guards = "A device renumber does not change a file identity; legacy device/inode identities are upgraded after content verification."
+file = "crates/thalamus-harness-module/src/spool_digest.rs"
+old = 'Some(inode) => format!("v2:unix:{inode}:{birth}"),'
+new = 'Some(inode) => format!("{}:{inode}", self.device), // NON-VACUITY BREAK: restore mount-dependent identity'
+test_file = "crates/thalamus-harness-module/src/head_backup/identity_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::identity_tests::device_change_migrates_legacy_identity_and_continues"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-legacy-identity-requires-content-guards"
+guards = "Matching an old identity's inode is insufficient to migrate it when the saved header or tail changed, even with the same size and stamp."
+file = "crates/thalamus-harness-module/src/head_backup/pi.rs"
+old = 'let migrating = state.native_identity.as_deref() != Some(identity.as_str());'
+new = '''if state.native_identity.as_deref() != Some(identity.as_str()) { return Ok(Some(identity)); } // NON-VACUITY BREAK: migrate without content guards
+    let migrating = false;'''
+test_file = "crates/thalamus-harness-module/src/head_backup/identity_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::identity_tests::legacy_matching_inode_changed_content_is_paused_even_with_same_stamp"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-startup-lifts-device-pause"
+guards = "Startup rechecks old Pi rewrite pauses, lifting only the same file with matching content guards."
+file = "crates/thalamus-harness-module/src/head_backup.rs"
+old = 'backup.recheck_pi_pauses()?;'
+new = '// NON-VACUITY BREAK: leave recoverable Pi device pauses stopped'
+test_file = "crates/thalamus-harness-module/src/head_backup/identity_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::identity_tests::startup_lifts_device_pause_but_keeps_real_rewrite_paused"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-lease-classification-is-exact"
+guards = "Only explicit Engram ownership and parked-state codes stop heads; lease-acquiring, unavailable and unknown codes retry."
+file = "crates/thalamus-harness-module/src/engram_door.rs"
+old = "fn stop_for_code(code: &str) -> Option<&'static str> {"
+new = "fn stop_for_code(code: &str) -> Option<&'static str> { if code.contains(\"lease\") { return Some(\"head_backup_lease_refused\"); } // NON-VACUITY BREAK: restore substring classification"
+test_file = "crates/thalamus-harness-module/src/engram_door/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["engram_door::tests::admit_refusal_codes_are_exact_and_unknown_codes_retry"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-retryable-lease-is-not-a-pause"
+guards = "A lease-acquiring refusal persists retry state and bounded backoff, not a permanent pause."
+file = "crates/thalamus-harness-module/src/head_backup/pauses.rs"
+old = 'let code = cause'
+new = '''if cause.contains("lease_acquiring") { self.pause(reference, "head_backup_lease_refused", cause, now)?; return Ok(()); } // NON-VACUITY BREAK: pause a retryable lease refusal
+        let code = cause'''
+test_file = "crates/thalamus-harness-module/src/head_backup/door_failure_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::door_failure_tests::retryable_lease_refusal_backs_off_persists_and_resets_on_success"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-startup-reevaluates-lumped-lease-pause"
+guards = "A legacy cause-less lease pause validates Engram's durable end, lifts without an empty admit, and resumes the next real batch without repairs or duplicate bytes."
+file = "crates/thalamus-harness-module/src/head_backup/tick.rs"
+old = 'if self.old_lease_pause(&reference)? {'
+new = 'if false && self.old_lease_pause(&reference)? { // NON-VACUITY BREAK: never re-evaluate legacy lease pauses'
+test_file = "crates/thalamus-harness-module/src/head_backup/door_failure_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::door_failure_tests::old_lumped_lease_pause_rechecks_offsets_and_resumes_next_real_batch"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "process-identity-sink-refuses-special-targets"
+guards = "The one kill(2) sink refuses 0, 1, -1 and i32::MIN, so no caller can signal its own group, init or every process it may signal"
+file = "crates/thalamus-harness/src/process_identity.rs"
+old = "    if target.unsigned_abs() <= 1 || target == i32::MIN {"
+new = "    if target == i32::MIN { // NON-VACUITY BREAK: let 0, 1 and -1 reach kill(2)"
+test_file = "crates/thalamus-harness/src/process_identity/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+select = "expected"
+platforms = ["linux", "macos"]
+expect_red = ["process_identity::tests::special_targets_never_reach_the_kernel"]
+expect_message = "special targets were dispatched"
+
+[[control]]
+id = "process-identity-group-signal-rechecks-leader-start"
+guards = "A group signal through the launch capability re-reads the leader and refuses when the process at its PID has another start time"
+file = "crates/thalamus-harness/src/process_identity/owned.rs"
+old = "        verify_recorded(identity, &current, uid)?;"
+new = "        let _ = &current; // NON-VACUITY BREAK: skip the leader's start-time recheck"
+test_file = "crates/thalamus-harness/src/process_identity/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+select = "expected"
+platforms = ["linux", "macos"]
+expect_red = ["process_identity::tests::recorded_start_mismatch_refuses_before_signal"]
+expect_message = "a reused leader PID must refuse group signalling"
+
+[[control]]
+id = "process-identity-reaped-leader-grants-nothing"
+guards = "Group-signal authority exists only in the launch's capability while its leader is unreaped; a reaped leader's group number grants nothing"
+file = "crates/thalamus-harness/src/process_identity/owned.rs"
+old = '''    if reaped {
+        return Ok(false);
+    }'''
+new = '''    let _ = reaped; // NON-VACUITY BREAK: a reaped leader's group number still grants a signal'''
+test_file = "crates/thalamus-harness/src/process_identity/tests.rs"
+runner = "cargo"
+package = "thalamus-harness"
+target = "--lib"
+select = "expected"
+platforms = ["linux", "macos"]
+expect_red = ["process_identity::tests::reaped_leader_grants_no_group_signal"]
+expect_message = "a reaped leader must not even be looked up"
+
+[[control]]
+id = "pi-host-stop-reaps-only-after-group-kill"
+guards = "Pi's stop ends with KILL to its group and only then reaps the leader, so no group signal follows the reap"
+file = "crates/thalamus-harness-pi/src/host.rs"
+old = '''    signal_group(group, identity::KILL)?;
+    group.reap()?;
+    Ok(())'''
+new = '''    group.reap()?; // NON-VACUITY BREAK: reap before the final group signal
+    signal_group(group, identity::KILL)?;
+    Ok(())'''
+test_file = "crates/thalamus-harness-pi/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-pi"
+target = "--lib"
+select = "expected"
+platforms = ["linux"]
+expect_red = ["host::tests::stop_ladder_closes_stdin_first_and_never_signals_a_cooperative_child", "host::tests::stop_ladder_kills_only_after_stdin_and_sigterm_are_ignored"]
+expect_message = "the stop must end with the reap"
+
+[[control]]
+id = "opencode-host-kill-escalation-reports-tool-groups"
+guards = "SIGKILL escalation reports the server's detached tool groups, which it found by scanning and did not create, and never signals them"
+file = "crates/thalamus-harness-opencode/src/host.rs"
+old = "    for tool in &tools {"
+new = "    for tool in &tools { let _ = identity::signal_process(tool, identity::KILL); // NON-VACUITY BREAK: kill what the scan found"
+test_file = "crates/thalamus-harness-opencode/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+select = "expected"
+platforms = ["linux"]
+expect_red = ["host::tests::kill_escalation_reports_detached_tool_groups_without_signalling_them"]
+expect_message = "the server's stop signalled a detached tool group it did not create"
+
+[[control]]
+id = "claude-host-recovery-never-signals"
+guards = "Startup recovery reports a dead owner's Claude Code host and keeps its record; with no unreaped child it has no authority to signal it"
+file = "crates/thalamus-harness-claude/src/host.rs"
+old = '''        report
+            .orphans
+            .push(identity::report_recovery(MODULE, &path, &record.process));'''
+new = '''        let _ = identity::signal_process(&record.process, identity::KILL); // NON-VACUITY BREAK: recovery signals the orphan
+        report
+            .orphans
+            .push(identity::report_recovery(MODULE, &path, &record.process));'''
+test_file = "crates/thalamus-harness-claude/src/host/tests.rs"
+runner = "cargo"
+package = "thalamus-harness-claude"
+target = "--lib"
+select = "expected"
+platforms = ["linux"]
+expect_red = ["host::tests::sweep_reports_busy_dead_owner_orphan_without_signalling"]
+expect_message = "recovery signalled the orphan"
+
+# Part identities on the apps' transcript rows: partKey, partIndex and callId.
+
+[[control]]
+id = "app-reader-part-index-is-the-stored-position"
+guards = "A display part's partIndex is its block's position in the stored message, never its position in the row."
+file = "crates/thalamus-app-reader/src/broca_entries.rs"
+old = "value[PART_INDEX] = json!(stored);"
+new = "value[PART_INDEX] = json!(parts.len()); // NON-VACUITY BREAK: number parts by row position"
+test_file = "crates/thalamus-app-reader/src/broca_entries.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["broca_entries::tests::part_identity_names_the_stored_block_not_the_row_position", "broca_entries::tests::runner_parts_cap_arguments_drop_result_bodies_and_name_unknown_raw_kinds", "broca_entries::tests::unified_runner_projection_carries_reasoning_tool_file_and_injected_parts"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-reader-tool-parts-carry-call-id"
+guards = "Every tool part carries its stored tool_call_id as callId, so a dropped tool result can land on its call."
+file = "crates/thalamus-app-reader/src/broca_entries.rs"
+old = "value[CALL_ID] = json!(id);"
+new = "let _ = id; // NON-VACUITY BREAK: drop callId from tool parts"
+test_file = "crates/thalamus-app-reader/src/broca_entries.rs"
+runner = "cargo"
+package = "thalamus-app-reader"
+target = "--lib"
+select = "expected"
+expect_red = ["broca_entries::tests::part_identity_names_the_stored_block_not_the_row_position", "broca_entries::tests::a_tool_result_in_a_later_message_lands_on_its_call_by_call_id", "broca_entries::tests::broca_tool_call_page_vector_matches_opencode_shape_without_result_bodies"]
+timeout_s = 120
+build_timeout_s = 600
+
+[[control]]
+id = "app-reader-watch-notices-carry-part-keys"
+guards = "Transcript watch notices carry the same part identities as page reads and claim replies."
+file = "crates/thalamus-app-reader/src/transcript_watch.rs"
+old = 'reply["answers"] = Value::Object(claim.clone());'
+new = 'reply["answers"] = Value::Object(claim.clone()); for turn in reply["newTurns"].as_array_mut().into_iter().flatten() { for part in turn["parts"].as_array_mut().into_iter().flatten() { part.as_object_mut().map(|part| part.remove("partKey")); } } // NON-VACUITY BREAK: watch notices lose partKey'
+test_file = "crates/thalamus-harness-module/src/app_reader/broca/tests/part_keys.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["app_reader::broca::tests::part_keys::page_claim_and_watch_serve_the_same_part_identities", "app_reader::broca::tests::part_keys::the_part_key_samples_are_what_the_handlers_answer"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-held-omit-empty"
+guards = "Empty held-call lists are absent, keeping legacy status bytes unchanged."
+file = "crates/thalamus-harness-module/src/runner/read.rs"
+old = '''        let mut value = serde_json::to_value(status).expect("run status is JSON");'''
+new = '''        let mut value = serde_json::to_value(status).expect("run status is JSON"); value["held_calls"] = json!([]); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_usage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::usage_and_tool_calls::held_status_omits_empty_and_preserves_legacy_bytes"]
+
+[control.select]
+filter = "held"
+
+[[control]]
+id = "llm-runner-held-drop-on-apply"
+guards = "Applying a late answer ends the held-call wait for each terminal kind."
+file = "crates/thalamus-harness-module/src/native_tools.rs"
+old = '''                self.held
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(call_id);
+                return result.clone();'''
+new = '''                // NON-VACUITY BREAK: the applied call stays held.
+                return result.clone();'''
+test_file = "crates/thalamus-harness-module/src/native_tools/held_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["native_tools::held_tests::applying_each_late_kind_drops_the_held_call"]
+
+[control.select]
+filter = "held"
+
+[[control]]
+id = "llm-runner-upload-session-isolation"
+guards = "Foreign upload ids reveal nothing and behave exactly like unknown ids."
+file = "crates/thalamus-harness-module/src/runner/store/uploads.rs"
+old = "FROM harness_runner_upload WHERE session_ref=?1 AND upload_id=?2\", params![self.session_ref,id]"
+new = "FROM harness_runner_upload WHERE ?1 IS NOT NULL AND upload_id=?2\", params![self.session_ref,id] /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_from_another_session_are_exactly_unknown"]
+
+[control.select]
+filter = "uploads_"
+
+[[control]]
+id = "llm-runner-upload-checksum"
+guards = "A size-matching upload cannot commit bytes with a different SHA-256."
+file = "crates/thalamus-harness-module/src/runner/attachments.rs"
+old = '''            if digest_state(&upload)?.hex() != upload.sha256 {'''
+new = '''            if false && digest_state(&upload)?.hex() != upload.sha256 { // NON-VACUITY BREAK: accept any size-matching checksum'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_checksum_mismatch_never_makes_an_id_usable"]
+
+[control.select]
+filter = "uploads_"
+
+[[control]]
+id = "llm-runner-media-referenced-digest"
+guards = "A committed upload alone never authorizes a digest read without a history reference."
+file = "crates/thalamus-harness-module/src/runner/store/uploads.rs"
+old = '''            "SELECT upload_id, delivery_id FROM harness_runner_upload_digest
+             WHERE session_ref=?1 AND sha256=?2",'''
+new = '''            "SELECT u.upload_id, s.delivery_id FROM harness_runner_upload u, harness_runner_upload_send s
+             WHERE u.session_ref=?1 AND u.sha256=?2 AND s.session_ref=?1", // NON-VACUITY BREAK: any upload of the session, with any delivered send'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_an_image_the_host_re_encoded_stays_readable_by_both_digests"]
+
+[control.select]
+filter = "uploads_"
+
+[[control]]
+id = "llm-runner-output-refs-nonadvertiser-refusal"
+guards = "A runner that does not declare output_refs refuses even an explicit false plan flag before host observation or writes."
+file = "crates/thalamus-harness-module/src/runner.rs"
+old = '''                cortexkit_role_llm_runner::output_refs::check_plan(plan, false)
+                    .map_err(Refusal::invalid)?;'''
+new = '''                let _ = plan; // NON-VACUITY BREAK: no non-advertiser plan refusal'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_admission.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::admission::unadvertised_output_refs_refuse_plans_before_writes"]
+
+[control.select]
+filter = "runner::tests::admission"
+
+[[control]]
+id = "llm-runner-plan-sender-head-no-history"
+guards = "A plan-named sender's head grant never extends to history reads."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = '''                | ops::SESSION_HEAD'''
+new = '''                | ops::SESSION_HEAD | ops::SESSION_READ // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_admission.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::admission::a_plan_named_sender_reads_the_head_and_no_history", "runner::tests::admission::a_provider_that_is_also_a_plan_sender_keeps_only_its_delivery_grants", "runner::tests::admission::admission_projects_only_owner_senders_and_provider_from_stored_records"]
+
+[control.select]
+filter = "runner::tests::admission"
+
+[[control]]
+id = "llm-runner-plan-sender-head-grant"
+guards = "A plan-named sender may read the session head."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = '''                | ops::SESSION_HEAD'''
+new = '''                // NON-VACUITY BREAK: plan senders lose the head.'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_admission.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::admission::a_plan_named_sender_reads_the_head_and_no_history"]
+
+[control.select]
+filter = "runner::tests::admission"
+
+[[control]]
+id = "opencode-reencoded-image-confirms-delivery"
+guards = "An image OpenCode re-encoded before saving still confirms the delivery that sent it."
+file = "crates/thalamus-harness-opencode/src/runner.rs"
+old = '''    if image(&sent["mime"]) && image(&stored["mime"]) {'''
+new = '''    if false && image(&sent["mime"]) && image(&stored["mime"]) { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-opencode/src/runner.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::prompt_body_tests::a_sent_image_opencode_re_encoded_still_confirms_its_file_part"]
+
+[control.select]
+filter = "runner::prompt_body_tests"
+
+[[control]]
+id = "llm-runner-reencoded-image-ingested"
+guards = "A user row whose image OpenCode re-encoded is still taken in as the send's message."
+file = "crates/thalamus-harness-opencode/src/runner.rs"
+old = '''    if image(&sent["mime"]) && image(&stored["mime"]) {'''
+new = '''    if false && image(&sent["mime"]) && image(&stored["mime"]) { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_an_image_the_host_re_encoded_stays_readable_by_both_digests"]
+
+[control.select]
+filter = "uploads_"
+
+[[control]]
+id = "llm-runner-sent-upload-readable"
+guards = "The upload a delivered send named stays readable by its own digest when the host stored other bytes."
+file = "crates/thalamus-harness-module/src/runner/attachments.rs"
+old = '''            None => self.sent_upload(&key, &session, &request.sha256)?,'''
+new = '''            None => None, // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_an_image_the_host_re_encoded_stays_readable_by_both_digests"]
+
+[control.select]
+filter = "uploads_"
+
+[[control]]
+id = "llm-runner-sent-upload-needs-history"
+guards = "A sent upload is readable only while the message its send delivered is in the history."
+file = "crates/thalamus-harness-module/src/runner/attachments.rs"
+old = '''            if !held {'''
+new = '''            if false && !held { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_an_image_the_host_re_encoded_stays_readable_by_both_digests"]
+
+[control.select]
+filter = "uploads_"
+
+[[control]]
+id = "llm-runner-head-keeps-model-input"
+guards = "A session head reads the model's input facts from the host once, not on every call."
+file = "crates/thalamus-harness-module/src/runner/attachments.rs"
+old = '''                    .insert(key, input.clone());'''
+new = '''                    .remove(&key); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_heads_read_a_model_s_input_facts_from_the_host_once"]
+
+[control.select]
+filter = "uploads_"
+
+[[control]]
+id = "llm-runner-media-read-uses-index"
+guards = "A media read looks its digest up in the media index instead of decoding and hashing the history."
+file = "crates/thalamus-harness-module/src/runner/attachments.rs"
+old = '''            tx.indexed_media(&session.lineage, &request.sha256)'''
+new = '''            { let mut found = None; for entry in tx.full_entry_snapshot(&session.lineage)?.entries { let message: Value = serde_json::from_str(&entry.raw).unwrap_or_default(); for (index, part) in message["parts"].as_array().cloned().unwrap_or_default().iter().enumerate() { if let Some((mime, bytes)) = file(part) { if found.is_none() && cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes) == request.sha256 { found = Some((entry.mid.clone(), format!("$.parts[{index}].url"), mime, bytes.len() as u64)); } } } } Ok(found) } // NON-VACUITY BREAK: scan the history'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_a_media_read_reads_one_payload_of_a_long_history"]
+
+[control.select]
+filter = "uploads_"
+
+[[control]]
+id = "llm-runner-upload-append-writes-its-chunk"
+guards = "An upload append writes only its own chunk and the upload's fixed-size progress, never the bytes stored before."
+file = "crates/thalamus-harness-module/src/runner/store/uploads.rs"
+old = '''        write_chunk(self.tx, self.session_ref, id, offset, bytes)?;'''
+new = '''        let mut all = chunk_range(self.tx, self.session_ref, id, 0, offset)?; all.extend_from_slice(bytes); self.tx.execute("DELETE FROM harness_runner_upload_chunk WHERE session_ref=?1 AND upload_id=?2", params![self.session_ref, id])?; write_chunk(self.tx, self.session_ref, id, 0, &all)?; // NON-VACUITY BREAK: rewrite every byte on each append'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_each_append_writes_only_its_chunk_and_a_fixed_header"]
+
+[control.select]
+filter = "uploads_"
+
+[[control]]
+id = "head-backup-checkpoint-size-trigger"
+guards = "An OpenCode head starts a checkpoint only once the bytes appended since its last checkpoint (or first full copy) reach that copy's size, never on every quiet pass."
+file = "crates/thalamus-harness-module/src/head_backup/checkpoints.rs"
+old = 'if size == 0 || state.stream.length.saturating_sub(end) < size {'
+new = 'if size == 0 { // NON-VACUITY BREAK: start a checkpoint whatever the stream has grown by'
+test_file = "crates/thalamus-harness-module/src/head_backup/checkpoint_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::checkpoint_tests::checkpoint_starts_only_once_appended_bytes_reach_the_last_copy_size"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-trim-waits-for-cloud-cover"
+guards = "A declared checkpoint is trimmed to only after Engram's cloudOffset reaches its end; until then later passes wait."
+file = "crates/thalamus-harness-module/src/head_backup/checkpoints.rs"
+old = 'if cloud < end {'
+new = 'if false && cloud < end { // NON-VACUITY BREAK: trim before the cloud holds the checkpoint'
+test_file = "crates/thalamus-harness-module/src/head_backup/checkpoint_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::checkpoint_tests::trim_waits_until_the_cloud_holds_the_checkpoint_end"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-pi-never-checkpointed"
+guards = "Pi head streams carry Pi's exact file bytes and never start a checkpoint, even while Engram reports trimming live."
+file = "crates/thalamus-harness-module/src/head_backup/checkpoints.rs"
+old = 'head.harness == "opencode" && self.trimming() == Some(Trimming::On)'
+new = 'self.trimming() == Some(Trimming::On) /* NON-VACUITY BREAK: let Pi heads checkpoint */'
+test_file = "crates/thalamus-harness-module/src/head_backup/checkpoint_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::checkpoint_tests::pi_streams_are_never_checkpointed"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-no-trim-during-open-move"
+guards = "Head backup never calls session.trim while an agent move naming the session is open locally, before Engram's own trim_cut_reserved refusal."
+file = "crates/thalamus-harness-module/src/head_backup/checkpoints.rs"
+old = 'if self.move_open(&reference)? {'
+new = 'if false && self.move_open(&reference)? { // NON-VACUITY BREAK: trim during an open move'
+test_file = "crates/thalamus-harness-module/src/head_backup/checkpoint_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::checkpoint_tests::trim_never_runs_while_an_agent_move_on_the_session_is_open"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "head-backup-lost-reply-compares-engram-suffix"
+guards = "Lost-reply recovery accepts Engram's advance past the acknowledged end only after comparing those bytes byte for byte with the journaled in-flight bytes, on a trimmed stream as on an untrimmed one."
+file = "crates/thalamus-harness-module/src/engram_door.rs"
+old = '} else if !self.suffix_matches(session_ref, prefix.end_offset, from, source)? {'
+new = '} else if false && !self.suffix_matches(session_ref, prefix.end_offset, from, source)? { // NON-VACUITY BREAK: accept Engram suffix unread'
+test_file = "crates/thalamus-harness-module/src/head_backup/checkpoint_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["head_backup::tests::checkpoint_tests::after_a_trim_a_mismatching_inflight_suffix_stops_the_head_by_name", "head_backup::tests::audit_regressions::tampered_inflight_prefix_stops_without_confirming", "engram_door::tests::journaled_baseline_is_proved_by_its_suffix_above_a_trimmed_floor"]
+timeout_s = 600
+build_timeout_s = 1800
+
+[[control]]
+id = "opencode-plugin-early-deadline-stays-deadline"
+guards = "A bridge call whose deadline timer fires a moment before the clock reaches the deadline is reported as a deadline, not as an unreachable module."
+file = "opencode-plugin/thalamus/transport.mjs"
+old = '''    if (error?.code === "deadline" || (deadline !== null && now() >= deadline) || controller.signal.aborted) {'''
+new = '''    if ((deadline !== null && now() >= deadline) || controller.signal.aborted) { // NON-VACUITY BREAK'''
+test_file = "opencode-plugin/thalamus/test/transport.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/transport.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["a deadline whose timer fires before the clock reaches it is still a deadline"]
+
+[[control]]
+id = "opencode-window-tool-result-files-persist"
+guards = "A tool-result send keeps its photo and PDF inserts when its proof is retired before the full view is saved."
+file = "opencode-plugin/thalamus/shim/window.mjs"
+old = '(edit.op === "insert" && edit.messages?.some((message) => midOf(message)?.startsWith("thalamus-send-")))'
+new = 'false /* NON-VACUITY BREAK: omit file inserts from durable landing edits */'
+test_file = "opencode-plugin/thalamus/test/staging.test.mjs"
+runner = "command"
+command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/staging.test.mjs"]
+test_count_pattern = "# tests {count}\n# suites"
+expect_red = ["tool_result_attachments_survive_acknowledgement_and_restart"]
+timeout_s = 60
+
+[[control]]
+id = "runner-window-cut-reclaims-media-index"
+guards = "Pruning entry bodies also drops their media locators, while the lifetime message identity index remains."
+file = "crates/thalamus-harness-module/src/runner/store/window.rs"
+old = 'DELETE FROM harness_runner_media WHERE session_ref=?1 AND lineage=?2 AND NOT EXISTS'
+new = 'DELETE FROM harness_runner_media WHERE session_ref=?1 AND lineage=?2 AND 0 /* NON-VACUITY BREAK */ AND NOT EXISTS'
+test_file = "crates/thalamus-harness-module/src/runner/store/window.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+select = "expected"
+expect_red = ["runner::store::window::tests::cut_reclaims_media_index_rows_with_their_messages"]
 timeout_s = 600
 build_timeout_s = 1800

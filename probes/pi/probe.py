@@ -328,11 +328,19 @@ class Pi:
         return code, round((time.monotonic() - started) * 1000, 1)
 
     def terminate(self, sig=signal.SIGTERM, timeout=10):
+        """Signal this probe's own unreaped Pi child, and nothing else.
+
+        Pi was started as a directly held child, which reserves its pid; that is the whole
+        authority here. Pi starts tool children in their own sessions, and those were never
+        created by this probe, so its process group is not signalled: what survives is
+        reported by the phase that measured it.
+        """
         started = time.monotonic()
-        try:
-            os.killpg(self.process.pid, sig)
-        except ProcessLookupError:
-            pass
+        if self.process.poll() is None:
+            try:
+                self.process.send_signal(sig)
+            except ProcessLookupError:
+                pass
         try:
             code = self.process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -342,40 +350,58 @@ class Pi:
     def cleanup(self):
         if self.process.poll() is None:
             try:
-                os.killpg(self.process.pid, signal.SIGTERM)
-                self.process.wait(timeout=5)
-            except (ProcessLookupError, subprocess.TimeoutExpired):
-                try:
-                    os.killpg(self.process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                self.process.wait()
+                self.terminate(signal.SIGTERM, timeout=5)
+                if self.process.poll() is None:
+                    self.terminate(signal.SIGKILL)
+            finally:
+                if self.process.poll() is None:
+                    self.process.wait()
         self.stderr.close()
 
     def stderr_text(self):
         return self.stderr_path.read_text(errors="replace")[-3000:]
 
 
-def long_tool_processes():
-    """Processes running exactly the mock's long tool command (pid, pgid, ppid). Falls back to
-    pgrep (ppid reported as null) where a sandbox refuses the setuid `ps`."""
+LONG_TOOL_SLEEP = "sleep 41.731"
+
+
+def long_tool_processes(pi=None):
+    """The measured long-tool command's processes: (pid, pgid, ppid) rows.
+
+    This is an observation, not a target list: the exact command text `sleep 41.731` names a
+    process that merely behaves the same way, and any of the operator's own identical sleeps
+    would match it. Nothing here is signalled; a survivor is reported instead (see
+    `report_survivors`). Every field is required, so a partial table yields no row rather
+    than a row with an unknown parent.
+    """
+    del pi  # Kept in the signature so a caller can pass the session it is describing.
     try:
         out = subprocess.run(["ps", "-axo", "pid=,pgid=,ppid=,command="], capture_output=True, text=True).stdout
-    except PermissionError:
-        found = []
-        pids = subprocess.run(["pgrep", "-f", "^sleep 41\\.731$"], capture_output=True, text=True).stdout.split()
-        for pid in pids:
-            try:
-                found.append([int(pid), os.getpgid(int(pid)), None])
-            except ProcessLookupError:
-                pass
-        return found
+    except (PermissionError, OSError):
+        # A sandbox that refuses `ps` gives no parent, and a parent is part of the evidence.
+        return []
     found = []
     for line in out.splitlines():
         parts = line.split(None, 3)
-        if len(parts) == 4 and parts[3].strip() == "sleep 41.731":
-            found.append([int(parts[0]), int(parts[1]), int(parts[2])])
+        if len(parts) == 4 and parts[3].strip() == LONG_TOOL_SLEEP:
+            try:
+                pid, pgid, ppid = int(parts[0]), int(parts[1]), int(parts[2])
+            except ValueError:
+                continue
+            if pid > 1 and pgid > 1 and ppid > 1:
+                found.append([pid, pgid, ppid])
     return found
+
+
+def report_survivors(stage, survivors):
+    """Report long-tool processes still running after a stop, without killing them.
+
+    A process found by its command text is not proven to be this probe's child: its parent,
+    its start time and its executable are all unknown. Reporting keeps the measurement,
+    which is what the phase is for, and leaves the decision to the operator.
+    """
+    say("SURVIVORS_NOT_KILLED", {"stage": stage, "processes": survivors})
+    return survivors
 
 
 # ---------------------------------------------------------------------------------------------
@@ -906,12 +932,8 @@ def phase_process(scratch):
             say("STOP_" + how, results[how])
         finally:
             pi.cleanup()
-            for pid, _, _ in survivors:
-                # Only the exact probe command found above; never a pattern kill.
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            if survivors:
+                report_survivors("process-stop-" + how, survivors)
     check("TOOL_CHILD_IN_OWN_PROCESS_GROUP", all(not r["tool_child_in_pi_group"] and r["tool_children"]
                                                  for r in results.values()))
     check("SIGTERM_REAPS_TOOL_CHILD", results["SIGTERM"]["survivors_after_stop"] == [])
@@ -946,7 +968,10 @@ def phase_parent_death(scratch):
     while not children and time.monotonic() < deadline:
         time.sleep(0.2)
         children = long_tool_processes()
-    os.killpg(parent.pid, signal.SIGKILL)
+    # The stand-in parent is this probe's own direct child and is still unreaped, so its pid
+    # is reserved: it is signalled by pid, never together with its process group.
+    if parent.poll() is None:
+        parent.kill()
     parent.wait()
     killed_at = time.monotonic()
     pi_alive = True
@@ -964,16 +989,12 @@ def phase_parent_death(scratch):
                          "pi_exit_after_ms": exited_ms, "survivors": survivors})
     check("PI_EXITS_WHEN_OWNER_DIES", bool(children) and not pi_alive)
     check("OWNER_DEATH_REAPS_TOOL_CHILD", bool(children) and survivors == [])
-    for pid, _, _ in survivors:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    if survivors:
+        report_survivors("parent-death", survivors)
+    # The Pi process itself was started by the stand-in parent, not by this probe, and the
+    # parent is now reaped. A number outliving that proof is observed, never signalled.
     if pi_alive:
-        try:
-            os.killpg(pi_pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        say("PI_STILL_RUNNING_NOT_KILLED", {"pid": pi_pid})
 
 
 # ---------------------------------------------------------------------------------------------

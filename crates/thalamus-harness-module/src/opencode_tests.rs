@@ -651,6 +651,19 @@ async fn native_fixture(
     SessionHandle,
     SharedLedger,
 ) {
+    native_fixture_with_clock(budget_ms, false).await
+}
+
+async fn native_fixture_with_clock(
+    budget_ms: u64,
+    local_clock: bool,
+) -> (
+    Scratch,
+    Managed,
+    Arc<crate::native_tools::tests::FakeAft>,
+    SessionHandle,
+    SharedLedger,
+) {
     let root = Scratch(scratch::scratch("fake-native-tools"));
     let (_store, ledger) = open(&root.0.join("ledger.db"));
     let health = Arc::new(Health::default());
@@ -661,6 +674,9 @@ async fn native_fixture(
         health,
     )
     .unwrap();
+    if local_clock {
+        instance.bridge = Bridge::on_test_runtime(instance.health.clone(), None).unwrap();
+    }
     let owner = crate::native_tools::tests::FakeAft::new(budget_ms);
     instance.config.native_tools.enabled = true;
     instance.native_provider = Some(owner.clone());
@@ -861,8 +877,10 @@ async fn native_owner_outage_never_changes_frozen_catalog() {
 
 #[tokio::test]
 async fn native_execution_honors_owner_deadline_not_fixed_budget() {
-    let (_root, manager, owner, _, _) = native_fixture(25).await;
+    let (_root, manager, owner, _, _) = native_fixture_with_clock(25, true).await;
     owner.mode.store(2, std::sync::atomic::Ordering::SeqCst);
+    // Keep the socket request and its guard on real time. A paused clock can skip
+    // straight to the guard while the runtime is waiting for loopback I/O.
     let reply = tokio::time::timeout(
         Duration::from_millis(500),
         native_http(
@@ -972,8 +990,10 @@ async fn provider_notice_is_current_locally_and_reaches_the_host() {
 
 #[tokio::test]
 async fn native_execution_outlives_gate_and_connection_budgets() {
-    let (_root, manager, owner, _, _) = native_fixture(3000).await;
+    let (_root, manager, owner, _, _) = native_fixture_with_clock(3000, true).await;
     owner.mode.store(4, std::sync::atomic::Ordering::SeqCst);
+    // The bridge uses a real socket; paused time can expire its header deadline
+    // before the owner starts the deliberately slow execution.
     let reply = native_http(
         &manager,
         "/bridge/v2/native-tools/execute",
@@ -1716,7 +1736,7 @@ async fn read_status_reports_observed_host_exit_without_inventing_usage() {
             .process
             .clone()
     };
-    thalamus_harness::process_identity::signal_checked(
+    thalamus_harness::process_identity::signal_process(
         &process,
         thalamus_harness::process_identity::KILL,
     )

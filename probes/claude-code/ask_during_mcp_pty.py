@@ -93,16 +93,16 @@ def main():
                     send(b"\x03", "exit completed private TUI")
                     break
     finally:
-        # Kill the isolated process group too, including the stdio MCP child.
-        try:
-            os.killpg(child.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            child.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            os.killpg(child.pid, signal.SIGKILL)
-            child.wait()
+        # Only this probe's own pty child, through the handle that reserves its pid while it
+        # runs. The process group is not signalled: the stdio MCP child inside it was started
+        # by the CLI, not by this probe, and was never recorded when it started.
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
         os.close(master)
         root.mkdir(parents=True, exist_ok=True)
         (root / "screen.txt").write_bytes(screen)
