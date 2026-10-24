@@ -426,9 +426,7 @@ struct DaemonEvents(Subscription);
 impl EventStream for DaemonEvents {
     async fn next(&mut self) -> Result<Option<Value>, ReadError> {
         match self.0.events().recv().await {
-            Some(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|error| invalid(error.to_string())),
+            Some(bytes) => decode_subscription_frame(&bytes).map(Some),
             None => {
                 let end = self.0.ended().await;
                 Err(ReadError::new(
@@ -438,6 +436,10 @@ impl EventStream for DaemonEvents {
             }
         }
     }
+}
+
+fn decode_subscription_frame(bytes: &[u8]) -> Result<Value, ReadError> {
+    serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))
 }
 
 /// The serving layer keeps this registry for its lifetime. Repeated resolutions
@@ -1044,17 +1046,17 @@ impl BrocaSource {
         let event = &mut normalized["event"];
         let name = event["type"].as_str().unwrap_or_default().to_string();
         if matches!(name.as_str(), "text_delta" | "reasoning_delta") {
-            // Today's id is a provider id, not a transcript mid. Never infer a mapping
-            // from order, a run id, or an empty Gemini id. Deltas that explicitly carry
-            // the persisted transcript mid will not need this provider-id check.
+            // An explicit runner mid can precede its durable message, including on
+            // attach replay. Only legacy provider ids need the known-transcript check;
+            // never infer their mapping from message order or a run id.
             let id = event
                 .get("mid")
                 .or_else(|| event.get("message_id"))
                 .or_else(|| event.get("messageId"))
                 .or_else(|| event.get("messageID"))
                 .and_then(Value::as_str);
-            let matches_mid =
-                id.is_some_and(|id| self.mids.lock().expect("Broca mids").contains(id));
+            let matches_mid = event.get("mid").and_then(Value::as_str).is_some()
+                || id.is_some_and(|id| self.mids.lock().expect("Broca mids").contains(id));
             if !matches_mid {
                 return true;
             }
@@ -1395,6 +1397,7 @@ fn expired() -> ReadError {
 #[cfg(test)]
 mod tests {
     mod held;
+    mod live_frames;
 
     use super::super::resolve::{Entorhinal, Network, NetworkChange};
     use super::*;
