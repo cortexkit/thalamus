@@ -100,7 +100,7 @@ impl Transport for ScriptedTransport {
 
 type Fields = BTreeMap<String, String>;
 
-/// Collects `head_backup` warnings with their fields as text.
+/// Collects `head_backup` info and warning events with their fields as text.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<Fields>>>);
 impl crate::test_tracing::Capture for Captured {
@@ -115,12 +115,143 @@ impl crate::test_tracing::Capture for Captured {
             }
         }
         let metadata = event.metadata();
-        if metadata.target() != "head_backup" || *metadata.level() != tracing::Level::WARN {
+        if metadata.target() != "head_backup"
+            || !matches!(
+                *metadata.level(),
+                tracing::Level::INFO | tracing::Level::WARN
+            )
+        {
             return;
         }
         let mut fields = Fields::new();
+        fields.insert("level".into(), metadata.level().to_string());
         event.record(&mut Visit(&mut fields));
         self.0.lock().unwrap().push(fields);
+    }
+}
+
+/// A live-client probe refusal, repeated so hourly checks exercise the same door.
+struct ProbeRefusal {
+    error: Value,
+    module_frame: bool,
+    calls: Arc<Mutex<usize>>,
+}
+impl Transport for ProbeRefusal {
+    fn send(
+        &self,
+        body: Vec<u8>,
+        _: Duration,
+    ) -> std::result::Result<Vec<u8>, crate::engram_door::DoorError> {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request["method"], "session.checkpoint");
+        assert_eq!(request["params"]["start"], 0);
+        assert_eq!(request["params"]["end"], 0);
+        *self.calls.lock().unwrap() += 1;
+        if self.module_frame {
+            Err(crate::engram_door::live_call_failure(
+                &CallError::Module(FrameError {
+                    code: self.error["code"].as_str().unwrap().into(),
+                    message: self.error["message"].as_str().unwrap_or_default().into(),
+                    detail: self.error.get("detail").cloned(),
+                }),
+                None,
+            ))
+        } else {
+            Ok(serde_json::to_vec(&json!({"error": self.error})).unwrap())
+        }
+    }
+}
+
+#[test]
+fn unserved_checkpoint_probe_logs_info_once_and_keeps_checking() {
+    let mut f = Fixture::new("opencode");
+    f.tick(0);
+    for (module_frame, message) in [
+        (
+            false,
+            "service session-door does not serve method session.checkpoint",
+        ),
+        (true, "checkpoint support has not shipped"),
+    ] {
+        let backup = f.reopen();
+        let calls = Arc::new(Mutex::new(0));
+        let door = EngramDoor::new(LiveClient::with_transport(ProbeRefusal {
+            error: json!({
+                "code": "invalid_request",
+                "message": message,
+                "detail": {"method": "session.checkpoint", "service": "session-door"}
+            }),
+            module_frame,
+            calls: calls.clone(),
+        }));
+        let log = Captured::default();
+        log.run(|| {
+            for now in [0, 60, 3600, 7200] {
+                backup.probe_trimming(&door, std::slice::from_ref(&f.head), now);
+                assert_eq!(backup.trimming(), Some(checkpoints::Trimming::Off));
+            }
+        });
+        assert_eq!(*calls.lock().unwrap(), 3, "hourly checks must continue");
+        assert!(log
+            .with_message("engram session door call failed")
+            .is_empty());
+        assert!(log
+            .with_message("engram trimming probe answered")
+            .is_empty());
+        let info = log.with_message("engram trimming not available");
+        assert_eq!(info.len(), 1);
+        assert_eq!(info[0]["level"], "INFO");
+
+        // The once-only notice is runtime state, so a new module reports again.
+        let restarted = f.reopen();
+        log.run(|| restarted.probe_trimming(&door, std::slice::from_ref(&f.head), 0));
+        assert_eq!(log.with_message("engram trimming not available").len(), 2);
+        assert_eq!(*calls.lock().unwrap(), 4);
+    }
+}
+
+#[test]
+fn other_checkpoint_probe_refusals_still_warn() {
+    let mut f = Fixture::new("opencode");
+    f.tick(0);
+    for (code, detail) in [
+        (
+            "invalid_request",
+            json!({"method": "session.trim", "service": "session-door"}),
+        ),
+        (
+            "invalid_request",
+            json!({"method": "session.checkpoint", "service": "another-service"}),
+        ),
+        (
+            "unavailable",
+            json!({"method": "session.checkpoint", "service": "session-door"}),
+        ),
+        ("invalid_request", Value::Null),
+    ] {
+        let backup = f.reopen();
+        let calls = Arc::new(Mutex::new(0));
+        let door = EngramDoor::new(LiveClient::with_transport(ProbeRefusal {
+            error: json!({
+                "code": code,
+                "message": "service session-door does not serve method session.checkpoint",
+                "detail": detail
+            }),
+            module_frame: false,
+            calls: calls.clone(),
+        }));
+        let log = Captured::default();
+        log.run(|| {
+            for now in [0, 3600] {
+                backup.probe_trimming(&door, std::slice::from_ref(&f.head), now);
+                assert_eq!(backup.trimming(), Some(checkpoints::Trimming::Unknown));
+            }
+        });
+        assert_eq!(*calls.lock().unwrap(), 2);
+        let warnings = log.with_message("engram session door call failed");
+        assert_eq!(warnings.len(), 2, "code={code}, detail={detail}");
+        assert!(warnings.iter().all(|line| line["level"] == "WARN"));
+        assert!(log.with_message("engram trimming not available").is_empty());
     }
 }
 impl Captured {

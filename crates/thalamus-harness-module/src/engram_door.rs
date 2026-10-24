@@ -19,6 +19,20 @@ pub use live::{LiveClient, SubcTransport, Transport};
 // daemon's 4 MiB module-to-client frame limit.
 pub const PAYLOAD_CAP: usize = 1_048_576;
 
+/// A zero-length checkpoint probe reached a door that has no checkpoint method.
+pub(crate) const CHECKPOINT_NOT_SERVED: &str = "session_checkpoint_not_served";
+
+fn checkpoint_not_served(error: &DoorError) -> bool {
+    raw_code(error) == "invalid_request"
+        && error
+            .cause
+            .as_deref()
+            .and_then(|cause| cause.detail.as_ref())
+            .is_some_and(|detail| {
+                detail["method"] == "session.checkpoint" && detail["service"] == "session-door"
+            })
+}
+
 #[derive(Debug)]
 pub struct DoorError {
     /// Decides what the caller does next: a stop code pauses the head, anything
@@ -304,7 +318,13 @@ impl<C: Client> EngramDoor<C> {
                 "session.checkpoint",
                 json!({"sessionRef":session_ref,"start":start,"end":end}),
             )
-            .map_err(retention_error)?;
+            .map_err(|error| {
+                if start == 0 && end == 0 && checkpoint_not_served(&error) {
+                    unavailable(CHECKPOINT_NOT_SERVED)
+                } else {
+                    retention_error(error)
+                }
+            })?;
         let reply: CheckpointReply =
             serde_json::from_value(reply).map_err(|_| unavailable("invalid session-door reply"))?;
         if reply.start != start || reply.end < end {

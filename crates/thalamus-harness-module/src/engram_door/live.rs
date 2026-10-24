@@ -190,7 +190,15 @@ impl<T: Transport> Client for LiveClient<T> {
             if let Some(cause) = error.cause.as_mut() {
                 cause.elapsed_ms = elapsed_ms;
             }
-            log_failure(method, &params, elapsed_ms, error);
+            // A door without checkpoint support is an expected probe answer.
+            // Head backup reports it once, rather than warning every hour.
+            let unavailable_probe = method == "session.checkpoint"
+                && params["start"] == 0
+                && params["end"] == 0
+                && super::checkpoint_not_served(error);
+            if !unavailable_probe {
+                log_failure(method, &params, elapsed_ms, error);
+            }
         }
         result
     }
