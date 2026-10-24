@@ -396,13 +396,14 @@ fn full_result(f: &Fixture, run_id: &str) -> Value {
 }
 
 fn page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Result<String, Refusal> {
+    // Compare stored rows here; default marker rendering has separate coverage.
     f.runner.page(
         &key(),
         &current(f),
         mode,
         limit,
         cap,
-        cortexkit_role_llm_runner::read::MediaMode::Inline,
+        cortexkit_role_llm_runner::read::MediaMode::Blocks,
     )
 }
 

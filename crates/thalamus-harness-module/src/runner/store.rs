@@ -29,6 +29,7 @@ pub(crate) mod entries;
 pub(crate) mod media;
 pub(crate) mod projections;
 pub(crate) mod transcript;
+pub(crate) mod uploads;
 
 #[derive(Clone)]
 pub(crate) struct Store {
@@ -518,6 +519,8 @@ impl Store {
         retention::enable(&store)?;
         crate::bridge::shim::Journal::open(store.clone())?;
         user_commands::enable(&store)?;
+        media::enable_index(&store)?;
+        uploads::enable(&store)?;
         Ok(Self {
             db: store,
             high_water: None,

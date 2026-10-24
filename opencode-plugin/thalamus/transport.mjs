@@ -96,7 +96,9 @@ export function encode(value, maxBytes = MAX_BYTES) {
 }
 
 // One absolute deadline covers admission waits and the entire response body.
+// A null deadline is reserved for native calls whose wait the module owns.
 export async function within(promise, deadline, now = () => performance.now()) {
+  if (deadline === null) return await promise;
   const remaining = deadline - now();
   let timer;
   try {
@@ -118,9 +120,9 @@ export async function within(promise, deadline, now = () => performance.now()) {
 export async function exchange(settings, path, request, deadline, now = () => performance.now(), { envelope = true, maxBytes = MAX_BYTES } = {}) {
   const body = encode(request, maxBytes);
   const controller = new AbortController();
-  const remaining = deadline - now();
-  if (remaining <= 0) throw failure("deadline");
-  const timer = setTimeout(() => controller.abort(), remaining);
+  const remaining = deadline === null ? null : deadline - now();
+  if (remaining !== null && remaining <= 0) throw failure("deadline");
+  const timer = remaining === null ? undefined : setTimeout(() => controller.abort(), remaining);
   try {
     return await within((async () => {
       const response = await fetch(settings.origin + path, {
@@ -166,7 +168,7 @@ export async function exchange(settings, path, request, deadline, now = () => pe
       return reply;
     })(), deadline, now);
   } catch (error) {
-    if (now() >= deadline || controller.signal.aborted) throw failure("deadline");
+    if ((deadline !== null && now() >= deadline) || controller.signal.aborted) throw failure("deadline");
     throw failure(error?.code === "http_status" || error?.code === "invalid_reply" ? error.code : "unreachable");
   } finally {
     clearTimeout(timer);

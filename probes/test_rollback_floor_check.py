@@ -136,6 +136,8 @@ class RollbackFloorCheck(unittest.TestCase):
         "harness_open": 1,
         "harness_runner": 2,
         "harness_shim": 1,
+        "runner_uploads": 1,
+        "runner_media": 1,
     }
 
     def test_harness_runner_namespace_places_over_the_deployed_build(self) -> None:
@@ -145,6 +147,8 @@ class RollbackFloorCheck(unittest.TestCase):
         code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
         self.assertEqual(code, 0, out)
         self.assertIn("harness_runner: staged 2, not in store (new chain, rollback ignores it)", out)
+        self.assertIn("runner_uploads: staged 1, not in store (new chain, rollback ignores it)", out)
+        self.assertIn("runner_media: staged 1, not in store (new chain, rollback ignores it)", out)
         self.assertIn("harness_user_bridge: store 1, not applied by staged (leftover, ignored)", out)
 
     def test_deployed_build_still_opens_a_store_the_runner_build_migrated(self) -> None:
@@ -153,6 +157,8 @@ class RollbackFloorCheck(unittest.TestCase):
         code, out = self.run_probe("--staged", deployed, "--store", store)
         self.assertEqual(code, 0, out)
         self.assertIn("harness_runner: store 2, not applied by staged (leftover, ignored)", out)
+        self.assertIn("runner_uploads: store 1, not applied by staged (leftover, ignored)", out)
+        self.assertIn("runner_media: store 1, not applied by staged (leftover, ignored)", out)
         self.assertIn("harness_shim: store 1, not applied by staged (leftover, ignored)", out)
         self.assertIn("harness_user_bridge: staged 1, not in store (new chain, rollback ignores it)", out)
 

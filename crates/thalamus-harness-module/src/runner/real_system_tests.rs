@@ -1186,3 +1186,152 @@ async fn real_opencode1_large_module_tool_result_is_not_truncated() {
     }
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// An image OpenCode re-encodes before saving is still the send's message: the run
+/// ends normally, and the upload's own digest stays readable.
+///
+/// OpenCode 1.18.35 resizes and re-encodes an image whose base64 is over 5 MiB
+/// (packages/opencode/src/image/image.ts), so the image this test sends (a 1x1 PNG
+/// padded past that size) is saved as a small PNG with other bytes. A small image is
+/// saved unchanged and is the control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs pinned OpenCode 1.18.35 in THALAMUS_OPENCODE_BIN; loopback fake model, no quota"]
+async fn real_opencode1_re_encoded_image_attachment_completes_and_stays_readable() {
+    use base64::engine::general_purpose::STANDARD;
+    use cortexkit_role_llm_runner::{attachments::CHUNK_MAX, content_digest::sha256_hex};
+    let executable = std::env::var_os("THALAMUS_OPENCODE_BIN").expect("set THALAMUS_OPENCODE_BIN");
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut child = std::process::Command::new("python3")
+        .arg(checkout.join("probes/opencode/mock_provider.py"))
+        .current_dir(checkout.join("probes/opencode"))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port: u16 = line.trim().parse().unwrap();
+    let _model = Kill(child);
+    let root = crate::tests::scratch::scratch("real-opencode-re-encoded-image");
+    let (store, ledger) = crate::tests::open(&root.join("store.db"));
+    let config = crate::opencode::Config {
+        allowed_roots: vec![root.clone()],
+        session_events: false,
+        executable: executable.into(),
+        plugin: checkout.join("opencode-plugin/thalamus/index.mjs"),
+        providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","attachment":true,"modalities":{"input":["text","image"],"output":["text"]},"limit":{"context":32768,"output":1024}}}}}}),
+        native_tools: Default::default(),
+        mc_ui: Default::default(),
+    };
+    let manager = Arc::new(
+        crate::opencode::Manager::new_with_store(
+            config,
+            root.clone(),
+            ledger.clone(),
+            Arc::new(crate::health::Health::default()),
+            Some(store.clone()),
+        )
+        .unwrap(),
+    );
+    let runner = Runner::new(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger,
+        manager.clone(),
+        None,
+    )
+    .unwrap();
+    let mut binding = owner();
+    binding.identity = BindIdentity::new(&root, "opencode", "re-encoded-image");
+    let (_, status) = run_to_end(
+        &runner,
+        &binding,
+        json!({"prompt":"Say hello.", "send_id":"first"}),
+    )
+    .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let small = STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=")
+        .unwrap();
+    let mut large = small.clone();
+    large.resize(CHUNK_MAX * 2 + 128, 0);
+    for (label, bytes) in [("small", small), ("large", large)] {
+        let hash = sha256_hex(&bytes);
+        let id = call(
+            &runner,
+            &binding,
+            "session.upload_begin",
+            json!({"mime":"image/png","bytes":bytes.len(),"sha256":hash}),
+        )
+        .await["upload_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for (index, chunk) in bytes.chunks(CHUNK_MAX).enumerate() {
+            call(
+                &runner,
+                &binding,
+                "session.upload_append",
+                json!({"upload_id":id,"offset":index * CHUNK_MAX,"data":STANDARD.encode(chunk)}),
+            )
+            .await;
+        }
+        call(
+            &runner,
+            &binding,
+            "session.upload_commit",
+            json!({"upload_id":id}),
+        )
+        .await;
+        let (_, status) = run_to_end(
+            &runner,
+            &binding,
+            json!({"prompt":format!("look at {label}"),"send_id":label,"content":[{"type":"upload","upload_id":id}]}),
+        )
+        .await;
+        assert_eq!(status["state"], "completed", "{label}: {status}");
+        let mut read = Vec::new();
+        while read.len() < bytes.len() {
+            let reply = call(
+                &runner,
+                &binding,
+                "session.media_read",
+                json!({"sha256":hash,"offset":read.len(),"length":CHUNK_MAX}),
+            )
+            .await;
+            assert_eq!(reply["size"], bytes.len(), "{label}");
+            read.extend(STANDARD.decode(reply["data"].as_str().unwrap()).unwrap());
+        }
+        assert!(read == bytes, "{label}: media_read returned other bytes");
+        // The large image is the one OpenCode saved with other bytes.
+        let record = runner
+            .session(&binding.session_ref().unwrap())
+            .unwrap()
+            .unwrap();
+        let rows = manager
+            .raw_history(&record.key, &record.host.clone().unwrap().id)
+            .await
+            .unwrap();
+        let last_user: Value = rows
+            .iter()
+            .map(|row| serde_json::from_str::<Value>(row.get()).unwrap())
+            .rfind(|row| row["info"]["role"] == "user")
+            .unwrap();
+        let sent = format!("data:image/png;base64,{}", STANDARD.encode(&bytes));
+        assert_eq!(
+            last_user["parts"][1]["url"] == sent.as_str(),
+            label == "small",
+            "{label}: OpenCode did not save the image as this test expects"
+        );
+    }
+    manager.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}

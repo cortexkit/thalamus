@@ -2,6 +2,8 @@
 use crate as hm;
 #[path = "tests_admission.rs"]
 mod admission;
+#[path = "tests_attachments.rs"]
+mod attachments;
 #[path = "tests_compaction.rs"]
 mod compaction_tests;
 #[path = "tests_035.rs"]
@@ -57,6 +59,7 @@ pub(super) fn fixture() -> Fixture {
     let host = FakeHost::new(ledger.clone(), Some(provider.clone()));
     let clock = Arc::new(AtomicU64::new(1_000_000));
     let runner = runner_on(&store, &ledger, &host, &provider, &clock);
+    *host.files.lock().unwrap() = Some(Arc::new(super::store::uploads::PromptFiles(store.clone())));
     Fixture {
         _dir: dir,
         runner,

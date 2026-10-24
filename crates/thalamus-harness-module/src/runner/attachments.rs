@@ -1,0 +1,447 @@
+//! Session-bound uploads and digest reads. Upload ownership is independent of
+//! content hashes: bytes become readable only through the bound session's history.
+use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use cortexkit_role_llm_runner::attachments as wire;
+use cortexkit_role_llm_runner::read::HeadInput;
+
+fn refused(code: &str) -> Refusal {
+    Refusal::new(code, code, None)
+}
+
+pub(super) fn upload_ids(object: &Map<String, Value>) -> Result<Vec<String>, Refusal> {
+    let parts: Vec<wire::ContentPart> = match object.get("content") {
+        None => return Ok(Vec::new()),
+        Some(value) => {
+            serde_json::from_value(value.clone()).map_err(|_| Refusal::invalid("content"))?
+        }
+    };
+    Ok(parts
+        .iter()
+        .map(|part| part.upload_id().to_owned())
+        .collect())
+}
+
+impl Runner {
+    fn upload_session(&self, binding: &Binding) -> Result<SessionRecord, Refusal> {
+        let key = binding.session_ref()?;
+        let session = self
+            .session(&key)?
+            .ok_or_else(|| refused(errors::UNKNOWN_SESSION))?;
+        if let Some(at) = session.expired_at.or_else(|| self.expiry(&key, &session)) {
+            return Err(Refusal::expired(at));
+        }
+        let sender = delivery::sender(binding)?;
+        if !session.owner.admits(binding) && !session.senders.iter().any(|s| s.module == sender) {
+            return Err(Refusal::not_owner(Some(&session.owner)));
+        }
+        Ok(session)
+    }
+
+    pub(super) async fn upload(
+        &self,
+        binding: &Binding,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let key = binding.session_ref()?;
+        let _guard = self.lock(&key).await;
+        self.upload_session(binding)?;
+        if method == ops::SESSION_UPLOAD_BEGIN {
+            let request: wire::UploadBeginRequest =
+                decode_strict(params, &["mime", "bytes", "sha256"])?;
+            request.check().map_err(Refusal::invalid)?;
+            let id = uuid::Uuid::new_v4().to_string();
+            self.store
+                .write(&key, |tx| tx.begin_upload(&id, &request))?;
+            return Ok(json!(wire::UploadBeginReply::new(id)));
+        }
+        let id = params
+            .get("upload_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Refusal::invalid("upload_id"))?;
+        let upload = self.store.snapshot(&key, |tx| tx.upload(id))?;
+        if method == ops::SESSION_UPLOAD_STATUS {
+            let _: wire::UploadStatusRequest = decode_strict(params, &["upload_id"])?;
+            return Ok(json!(match upload {
+                Some(u) if u.gone => wire::UploadStatusReply::new("gone", 0),
+                Some(u) => wire::UploadStatusReply::new(
+                    if u.committed_at.is_some() {
+                        "committed"
+                    } else {
+                        "open"
+                    },
+                    u.received
+                ),
+                None => wire::UploadStatusReply::new("gone", 0),
+            }));
+        }
+        let upload = upload.ok_or_else(|| refused(errors::UNKNOWN_UPLOAD))?;
+        if upload.gone {
+            return Err(refused(errors::UPLOAD_GONE));
+        }
+        if method == ops::SESSION_UPLOAD_APPEND {
+            let request: wire::UploadAppendRequest =
+                decode_strict(params, &["upload_id", "offset", "data"])?;
+            if upload.committed_at.is_some() {
+                return Err(Refusal::invalid("upload_id"));
+            }
+            let bytes = STANDARD
+                .decode(request.data)
+                .map_err(|_| Refusal::invalid("data"))?;
+            wire::check_append(upload.received, upload.size, request.offset, bytes.len()).map_err(
+                |code| {
+                    let mut error = refused(code);
+                    if code == errors::UPLOAD_OFFSET_MISMATCH {
+                        error.detail = Some(json!({"received":upload.received}));
+                    }
+                    error
+                },
+            )?;
+            let mut digest = digest_state(&upload)?;
+            digest.update(&bytes);
+            let digest = digest
+                .save()
+                .map_err(|_| Refusal::transient("the upload's digest state is unreadable"))?;
+            self.store.write(&key, |tx| {
+                tx.append_upload_chunk(id, request.offset, &bytes, &digest)
+            })?;
+            return Ok(json!(wire::UploadAppendReply::new(
+                upload.received + bytes.len() as u64
+            )));
+        }
+        let _: wire::UploadCommitRequest = decode_strict(params, &["upload_id"])?;
+        if upload.committed_at.is_none() {
+            // The accepted bytes were hashed as they arrived, so commit checks the
+            // declared size and digest without reading the bytes back.
+            if upload.received != upload.size {
+                return Err(refused(errors::UPLOAD_SIZE_MISMATCH));
+            }
+            if digest_state(&upload)?.hex() != upload.sha256 {
+                return Err(refused(errors::UPLOAD_SHA256_MISMATCH));
+            }
+            self.store
+                .write(&key, |tx| tx.commit_upload(id, self.now()))?;
+        }
+        Ok(json!(wire::UploadCommitReply::new(
+            "committed",
+            &upload.sha256,
+            &upload.mime,
+            upload.size
+        )))
+    }
+
+    /// What a send that names no model can carry: the input facts of the session's
+    /// model in its host.
+    ///
+    /// The facts are fetched from the host once per session, host session and model, then
+    /// kept: they come from the host's model catalog, which is fixed for the host's
+    /// lifetime, and fetching them is a request to the host that the head would otherwise
+    /// make on every call while holding the session lock. A failed fetch is not kept, so
+    /// the facts read as unknown only until the host answers.
+    /// Forget every model's kept input facts, as a module restart does.
+    #[cfg(test)]
+    pub(super) fn forget_model_inputs(&self) {
+        self.model_inputs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    pub(super) async fn attachment_input(
+        &self,
+        session: &SessionRecord,
+    ) -> Result<HeadInput, Refusal> {
+        let (Some(host), Some(model)) = (&session.host, &session.host_model) else {
+            return Ok(HeadInput::new("unknown"));
+        };
+        let key = format!(
+            "{}\n{:?}\n{}\n{}",
+            session.key, host.id, model.provider, model.id
+        );
+        if let Some(input) = self
+            .model_inputs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+        {
+            return Ok(input.clone());
+        }
+        match self.host.model_input(&session.key, &host.id, model).await {
+            Ok(input) => {
+                self.model_inputs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(key, input.clone());
+                Ok(input)
+            }
+            Err(_) => Ok(HeadInput::new("unknown")),
+        }
+    }
+
+    pub(super) async fn check_uploads(
+        &self,
+        key: &str,
+        session: Option<&SessionRecord>,
+        object: &Map<String, Value>,
+    ) -> Result<Vec<String>, Refusal> {
+        let ids = upload_ids(object)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let session = session.ok_or_else(|| refused(errors::UNKNOWN_UPLOAD))?;
+        let input = self.attachment_input(session).await?;
+        for id in &ids {
+            let upload = self
+                .store
+                .snapshot(key, |tx| tx.upload(id))?
+                .ok_or_else(|| refused(errors::UNKNOWN_UPLOAD))?;
+            if upload.gone {
+                return Err(refused(errors::UPLOAD_GONE));
+            }
+            if upload.committed_at.is_none() {
+                return Err(refused(errors::UPLOAD_NOT_COMMITTED));
+            }
+            check_model(&input, &upload.mime)?;
+        }
+        Ok(ids)
+    }
+
+    pub(super) async fn media_read(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let request: wire::MediaReadRequest =
+            decode_strict(params, &["sha256", "offset", "length"])?;
+        request.check(u64::MAX).map_err(Refusal::invalid)?;
+        let key = binding.session_ref()?;
+        let _guard = self.lock(&key).await;
+        self.observe_locked(&key).await;
+        let session = self
+            .readable_snapshot(&key)?
+            .ok_or_else(|| refused(errors::UNKNOWN_MEDIA))?;
+        // Message media digests are in the media index, recorded with each message's
+        // descriptor record (at intake, or for an older entry when a read backfills its
+        // record); upload digests were accumulated as the bytes arrived. A read looks
+        // the digest up, then reads one stored data URL or the upload chunks that
+        // overlap the requested range, and hashes nothing.
+        let found = match self.store.snapshot(&key, |tx| {
+            tx.indexed_media(&session.lineage, &request.sha256)
+        })? {
+            Some((mid, path, mime, size)) => Some((Source::Stored { mid, path }, mime, size)),
+            None => self.sent_upload(&key, &session, &request.sha256)?,
+        };
+        let (source, mime, size) = found.ok_or_else(|| refused(errors::UNKNOWN_MEDIA))?;
+        request.check(size).map_err(Refusal::invalid)?;
+        let mut reply = wire::MediaReadReply::new(size, mime);
+        if request.length > 0 {
+            let start = request.offset;
+            let end = start.saturating_add(request.length).min(size);
+            let bytes = match source {
+                Source::Stored { mid, path } => {
+                    let url = self
+                        .store
+                        .snapshot(&key, |tx| tx.entry_value(&session.lineage, &mid, &path))?
+                        .ok_or_else(|| refused(errors::UNKNOWN_MEDIA))?;
+                    data_url_range(&url, start, end)
+                        .ok_or_else(|| Refusal::transient("stored media is not base64 data"))?
+                }
+                Source::Upload { id } => self
+                    .store
+                    .snapshot(&key, |tx| tx.upload_range(&id, start, end))?,
+            };
+            reply = reply.with_data(STANDARD.encode(bytes));
+        }
+        Ok(json!(reply))
+    }
+
+    /// An upload with digest `sha256` that a send named, while the message that send
+    /// delivered is in the current lineage.
+    ///
+    /// The stored message can hold other bytes than the upload: OpenCode re-encodes an
+    /// image it finds too large before saving it (see
+    /// `thalamus_harness_opencode::runner::file_part_matches`). The message still
+    /// references the upload its send named, so the upload's own digest stays readable
+    /// exactly as long as that message is in this session's history.
+    fn sent_upload(
+        &self,
+        key: &str,
+        session: &SessionRecord,
+        sha256: &str,
+    ) -> Result<Option<(Source, String, u64)>, Refusal> {
+        let candidates = self
+            .store
+            .snapshot(key, |tx| tx.sent_uploads_with_digest(sha256))?;
+        for (id, delivery_id) in candidates {
+            let message = self
+                .ledger
+                .lock()
+                .map_err(|_| Refusal::transient("the delivery ledger is unavailable"))?
+                .record(&DeliveryId(delivery_id))
+                .ok()
+                .flatten()
+                .and_then(|receipt| receipt.host_metadata)
+                .map(|ids| ids.message_id.0);
+            let Some(message) = message else {
+                continue;
+            };
+            let held = self
+                .store
+                .snapshot(key, |tx| tx.entry_ordinal(&session.lineage, &message))?
+                .is_some();
+            if !held {
+                continue;
+            }
+            if let Some(upload) = self.store.snapshot(key, |tx| tx.upload(&id))? {
+                if upload.committed_at.is_some() && !upload.gone {
+                    return Ok(Some((Source::Upload { id }, upload.mime, upload.size)));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Where a media read's bytes are kept.
+enum Source {
+    /// A payload of a stored message, by message id and JSON path.
+    Stored { mid: String, path: String },
+    /// The chunks of a committed upload.
+    Upload { id: String },
+}
+
+/// The decoded bytes `[start, end)` of a `data:<mime>;base64,<data>` URL, decoding only
+/// the base64 groups that hold them: each full four-character group encodes three
+/// bytes, and only a padded final group encodes fewer.
+pub(super) fn data_url_range(url: &str, start: u64, end: u64) -> Option<Vec<u8>> {
+    let (_, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    if end <= start {
+        return Some(Vec::new());
+    }
+    let first = (start / 3 * 4) as usize;
+    let last = (end.div_ceil(3) * 4).min(data.len() as u64) as usize;
+    let decoded = STANDARD.decode(data.get(first..last)?).ok()?;
+    let skip = (start % 3) as usize;
+    let take = (end - start) as usize;
+    decoded.get(skip..skip + take).map(<[u8]>::to_vec)
+}
+
+/// The SHA-256 state over an open upload's accepted bytes. Open uploads do not survive
+/// a restart, so an open upload without a state was never begun by this runner.
+fn digest_state(
+    upload: &super::store::uploads::Upload,
+) -> Result<crate::stream_digest::State, Refusal> {
+    upload
+        .digest_state
+        .as_deref()
+        .ok_or_else(|| refused(errors::UPLOAD_GONE))
+        .and_then(|state| {
+            crate::stream_digest::State::load(state)
+                .map_err(|_| Refusal::transient("the upload's digest state is unreadable"))
+        })
+}
+
+pub(super) fn check_model(input: &HeadInput, mime: &str) -> Result<(), Refusal> {
+    let modality = if mime.starts_with("image/") {
+        "image"
+    } else if mime == "application/pdf" {
+        "pdf"
+    } else {
+        "file"
+    };
+    if input.carries_attachments() == Some(false)
+        || input
+            .modalities
+            .as_ref()
+            .is_some_and(|m| !m.iter().any(|m| m == modality))
+        || input
+            .mime_types
+            .as_ref()
+            .is_some_and(|m| !m.iter().any(|m| m == mime))
+    {
+        return Err(refused(errors::MEDIA_UNSUPPORTED));
+    }
+    Ok(())
+}
+
+fn file(file: &Value) -> Option<(String, Vec<u8>)> {
+    let (mime, bytes) = thalamus_runner_core::media::data_url(file["url"].as_str()?)?;
+    Some((file["mime"].as_str().unwrap_or(mime).to_owned(), bytes))
+}
+pub(super) fn has_media_refs(message: &Value) -> bool {
+    message["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|part| {
+            (part["type"] == "file" && part["url"]["type"] == "media_ref")
+                || (part["type"] == "tool"
+                    && part["state"]["attachments"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|file| file["url"]["type"] == "media_ref"))
+        })
+}
+
+fn marker(attachment: &Value) -> Option<String> {
+    let (mime, bytes) = file(attachment)?;
+    Some(wire::marker(
+        thalamus_runner_core::media::media_kind(&mime),
+        &mime,
+        bytes.len() as u64,
+        &cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes),
+        "not_requested",
+    ))
+}
+
+/// Preserve the host's legacy message shape, replacing byte-backed files with
+/// text rather than adding block kinds to readers that did not request media.
+pub(super) fn inline(message: &Value) -> Option<Value> {
+    let mut result = message.clone();
+    let mut changed = false;
+    for part in result["parts"].as_array_mut().into_iter().flatten() {
+        if part["type"] == "file" {
+            if let Some(text) = marker(part) {
+                let id = part.get("id").cloned();
+                *part = json!({"type":"text","text":text});
+                if let Some(id) = id {
+                    part["id"] = id;
+                }
+                changed = true;
+            }
+        } else if part["type"] == "tool" {
+            let mut texts = Vec::new();
+            if let Some(output) = part["state"]["output"].as_str().filter(|s| !s.is_empty()) {
+                texts.push(output.to_owned());
+            }
+            let markers: Vec<_> = part["state"]["attachments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(marker)
+                .collect();
+            if !markers.is_empty() {
+                if let Some(order) = part["state"]["metadata"]["media_order"].as_array() {
+                    texts = order
+                        .iter()
+                        .filter_map(|value| {
+                            value["text"].as_str().map(str::to_owned).or_else(|| {
+                                value["attachment"]
+                                    .as_u64()
+                                    .and_then(|index| markers.get(index as usize).cloned())
+                            })
+                        })
+                        .collect();
+                } else {
+                    texts.extend(markers);
+                }
+                part["state"]["output"] = json!(wire::join_tool_result(&texts));
+                part["state"].as_object_mut().unwrap().remove("attachments");
+                changed = true;
+            }
+        }
+    }
+    changed.then_some(result)
+}

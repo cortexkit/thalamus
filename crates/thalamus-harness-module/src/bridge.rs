@@ -76,6 +76,15 @@ impl Admission for Launch {
     }
 }
 impl Launch {
+    pub(crate) fn held_calls(&self) -> Vec<cortexkit_role_llm_runner::run::HeldCall> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .native_tools
+            .as_ref()
+            .map(|lane| lane.held_calls())
+            .unwrap_or_default()
+    }
     pub(crate) fn ui_route(&self, route: Arc<crate::mc_ui::route::Session>) {
         let mut state = self.state.lock().expect("bridge state");
         if let Some(old) = state.ui_route.take() {

@@ -1,19 +1,19 @@
 # Harness llm-runner private-daemon conformance
 
 `real_runner_conformance` is an opt-in Unix integration test of the published
-`cortexkit-role-llm-runner-conformance = 0.10.2` kit against the real
+`cortexkit-role-llm-runner-conformance = 0.12.0` kit against the real
 `ck-thalamus-harness` process and stock OpenCode **1.18.35**. It is not a CI job.
 The kit is a dev-dependency of this separate workspace, with its own lockfile;
 the kit, probes and production all resolve one SUBC 0.32 wire crate. The runner
-contract matches the production workspace's 0.5.2 pin. Results recorded below
-under older kits are historical, not results for 0.10.2; rerun the kit before
+contract matches the production workspace's 0.6.2 pin. Results recorded below
+under older kits are historical, not results for 0.12.0; rerun the kit before
 quoting a verdict. The dependency move does not declare the new history, display,
 live-event or client-message-id groups. Their cases remain gated on support.
 The module is consumed by path with its opt-in `test-support` and
 `runner-crash-hooks` features. The binary uses the module's actual `src/main.rs`,
 not a replacement wire server. The kit and runner contract are pinned exactly
-(`=0.10.2`, `=0.5.2`; the kit requires a matching llm-runner 0.5.x).
-The shared compaction-provider contract is pinned to `=0.5.1`. This probe remains
+(`=0.12.0`, `=0.6.2`; the kit requires a matching llm-runner 0.6.x).
+The shared compaction-provider contract is pinned to `=0.6.0`. This probe remains
 outside the root workspace so its fixture dependencies do not enter production.
 
 The `inventory` example prints all published cases with their requirements,

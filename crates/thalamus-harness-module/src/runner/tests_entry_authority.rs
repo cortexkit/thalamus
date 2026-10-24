@@ -205,7 +205,11 @@ async fn image_above_frame_stores_whole_and_paging_continues_after_it() {
         .unwrap();
     assert_eq!(stored.raw, image.to_string());
     let prefix = f
-        .call(&owner(), "session.read", json!({"from_ordinal":0}))
+        .call(
+            &owner(),
+            "session.read",
+            json!({"from_ordinal":0,"media":"blocks"}),
+        )
         .await
         .unwrap();
     assert_eq!(prefix["messages"].as_array().unwrap().len(), 1);
@@ -215,7 +219,7 @@ async fn image_above_frame_stores_whole_and_paging_continues_after_it() {
         .call(
             &owner(),
             "session.read",
-            json!({"from_ordinal":1,"limit":1}),
+            json!({"from_ordinal":1,"limit":1,"media":"blocks"}),
         )
         .await
         .unwrap_err();

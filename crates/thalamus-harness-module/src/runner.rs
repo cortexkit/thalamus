@@ -10,6 +10,7 @@
 //!
 //! What it declares is exactly what [`describe`] lists. A request for anything else is
 //! refused with the contract's own code, and a refusal writes nothing.
+mod attachments;
 pub(crate) mod compaction;
 mod compaction_source;
 mod part_identity;
@@ -132,6 +133,7 @@ pub const GROUPS: &[&str] = &[
     groups::TRANSCRIPT_READS,
     groups::RUN_OPS,
     groups::RUN_STATUS,
+    groups::HELD_CALLS,
     groups::RUN_CANCEL,
     groups::QUEUE,
     groups::STEER,
@@ -140,6 +142,9 @@ pub const GROUPS: &[&str] = &[
     groups::STREAMING,
     groups::PLANS,
     groups::RETENTION,
+    // Each model step waits for the module to say what to render. Acceptance
+    // is therefore staging (llm-runner CONTRACT §9.7): pending sends are
+    // available to later eligible boundaries, never an already-rendered result.
     groups::DELIVERY_ORDER,
     groups::SEND_STATUS,
     groups::RUN_TOOL_CALLS,
@@ -149,6 +154,7 @@ pub const GROUPS: &[&str] = &[
     groups::TAGS,
     groups::COMPACTION,
     groups::USER_COMMANDS,
+    groups::ATTACHMENTS,
 ];
 
 /// The role ops served, which are exactly the ops of [`GROUPS`] plus the required ones.
@@ -168,11 +174,18 @@ pub const OPS: &[&str] = &[
     ops::SESSION_RESOLVE,
     ops::SESSION_USER_COMMAND,
     ops::SESSION_USER_COMMAND_STATUS,
+    ops::SESSION_UPLOAD_BEGIN,
+    ops::SESSION_UPLOAD_APPEND,
+    ops::SESSION_UPLOAD_STATUS,
+    ops::SESSION_UPLOAD_COMMIT,
+    ops::SESSION_MEDIA_READ,
 ];
 
 /// Recognized role methods that must get a role refusal, not another management
 /// dialect's unknown-method reply. None is advertised until its group works.
 const UNSERVED_OPS: &[&str] = &[
+    ops::SESSION_OUTPUT_REFS,
+    ops::SESSION_OUTPUT_REF_READ,
     ops::SESSION_ADOPT,
     ops::SESSION_REFRESH,
     ops::SESSION_REFRESH_POLICY,
@@ -499,6 +512,8 @@ pub(crate) struct SendRecord {
 /// joined by later steers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct RunRecord {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_calls: Vec<cortexkit_role_llm_runner::run::HeldCall>,
     /// The producing run's frozen tag-rendering policy, independent of later plans.
     #[serde(default)]
     pub tag_rendered: bool,
@@ -557,6 +572,9 @@ pub struct Runner {
     recovery_priority: tokio::sync::Notify,
     relaunch_slots: tokio::sync::Semaphore,
     command_tasks: user_commands::Tasks,
+    /// What each running model can take as input, keyed by session, host session and
+    /// model (see [`Runner::attachment_input`]).
+    model_inputs: Mutex<BTreeMap<String, cortexkit_role_llm_runner::read::HeadInput>>,
     /// Test builds can make compaction read every entry and answer from the complete
     /// list, the way it did before it read through a store-backed source, so tests
     /// can compare the two.
@@ -598,6 +616,9 @@ impl Runner {
     ) -> Result<Arc<Self>, Error> {
         let wake = Arc::new(tokio::sync::Notify::new());
         let store = Store::open(store)?.with_high_water(high_water);
+        // Incomplete transfers do not survive a runner lifetime. Keep their ids
+        // as gone so a sender cannot mistake discarded bytes for a resumable upload.
+        store.lose_open_uploads()?;
         ledger
             .lock()
             .map_err(|_| "ledger mutex poisoned")?
@@ -610,6 +631,7 @@ impl Runner {
             plans,
             locks: Mutex::new(BTreeMap::new()),
             observation_errors: Mutex::new(BTreeMap::new()),
+            model_inputs: Mutex::new(BTreeMap::new()),
             wake,
             clock,
             compaction: std::sync::RwLock::new(None),
@@ -688,6 +710,15 @@ impl Runner {
         }
         let text = |value: Value| Ok(value.to_string());
         self.admit_session(binding, method)?;
+        if matches!(
+            method,
+            ops::SESSION_SEND | ops::SESSION_REFRESH | ops::SESSION_ADOPT
+        ) {
+            if let Some(plan) = params.get("plan") {
+                cortexkit_role_llm_runner::output_refs::check_plan(plan, false)
+                    .map_err(Refusal::invalid)?;
+            }
+        }
         if method != ops::ROLE_DESCRIBE {
             self.wait_for_recovery(&binding.session_ref()?, deadline)
                 .await?;
@@ -700,6 +731,11 @@ impl Runner {
                 text(self.user_command_status(binding, &params, deadline).await?)
             }
             ops::SESSION_SEND => text(self.send(binding, params).await?),
+            ops::SESSION_UPLOAD_BEGIN
+            | ops::SESSION_UPLOAD_APPEND
+            | ops::SESSION_UPLOAD_STATUS
+            | ops::SESSION_UPLOAD_COMMIT => text(self.upload(binding, method, &params).await?),
+            ops::SESSION_MEDIA_READ => text(self.media_read(binding, &params).await?),
             ops::SEND_STATUS => text(self.send_status(binding, &params).await?),
             ops::SESSION_ADOPT if GROUPS.contains(&groups::ADOPT) => {
                 text(self.adopt(binding, &params).await?)

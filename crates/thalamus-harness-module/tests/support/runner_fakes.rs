@@ -307,10 +307,21 @@ pub struct FakeSession {
     pub model: Option<OpenModel>,
 }
 
+/// The bytes [`FakeHost::reencode_images`] saves in place of a sent image.
+pub const RESIZED_IMAGE: &[u8] = b"resized image";
+
 /// A private host. A prompt landing at idle starts a turn that stays busy until the
 /// test answers it with [`FakeHost::answer`]; a steer lands at once; a queued prompt
 /// waits in the ledger while a turn runs.
 pub struct FakeHost {
+    pub held: Mutex<Vec<cortexkit_role_llm_runner::run::HeldCall>>,
+    pub files: Mutex<Option<Arc<dyn thalamus_harness_opencode::runner::PromptFiles>>>,
+    /// Save every sent image as `RESIZED_IMAGE` in JPEG, as OpenCode does with an image
+    /// over its size limits.
+    pub reencode_images: Mutex<bool>,
+    pub input: Mutex<cortexkit_role_llm_runner::read::HeadInput>,
+    /// How many times the runner asked this host for a model's input facts.
+    pub input_reads: std::sync::atomic::AtomicUsize,
     pub fail_next_delete: Mutex<bool>,
     pub relaunch_delay: Mutex<std::time::Duration>,
     pub relaunching: std::sync::atomic::AtomicUsize,
@@ -353,6 +364,11 @@ pub struct FakeHost {
 impl FakeHost {
     pub fn new(ledger: SharedLedger, provider: Option<Arc<FakeProvider>>) -> Arc<Self> {
         Arc::new(Self {
+            held: Mutex::new(Vec::new()),
+            files: Mutex::new(None),
+            reencode_images: Mutex::new(false),
+            input: Mutex::new(cortexkit_role_llm_runner::read::HeadInput::new("unknown")),
+            input_reads: std::sync::atomic::AtomicUsize::new(0),
             fail_next_delete: Mutex::new(false),
             relaunch_delay: Mutex::default(),
             relaunching: std::sync::atomic::AtomicUsize::new(0),
@@ -460,6 +476,19 @@ fn last_user(rows: &[String]) -> Value {
 
 #[async_trait]
 impl Host for FakeHost {
+    async fn held_calls(&self, _key: &str) -> Vec<cortexkit_role_llm_runner::run::HeldCall> {
+        self.held.lock().unwrap().clone()
+    }
+    async fn model_input(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _model: &OpenModel,
+    ) -> Result<cortexkit_role_llm_runner::read::HeadInput, super::hm::Error> {
+        self.input_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.input.lock().unwrap().clone())
+    }
     fn run_limit_support(&self) -> RunLimitSupport {
         *self.run_limits.lock().unwrap()
     }
@@ -621,6 +650,34 @@ impl Host for FakeHost {
             ledger.transition(&id, outcome, now).unwrap()
         };
         let mut row = json!({"info": {"id": message.0, "sessionID": s.native, "role": "user", "time": {"created": n}}, "parts": [{"id": format!("prt_{n}"), "messageID":message.0, "sessionID":s.native, "type": "text", "text": request.text}]});
+        let files = self
+            .files
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|files| files.files(&id.0))
+            .transpose()
+            .map_err(|_| DeliverError::TransportUnavailable)?
+            .unwrap_or_default();
+        let reencode = *self.reencode_images.lock().unwrap();
+        for (index, mut file) in files.into_iter().enumerate() {
+            if reencode
+                && file["mime"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("image/"))
+            {
+                use base64::Engine;
+                file["mime"] = json!("image/jpeg");
+                file["url"] = json!(format!(
+                    "data:image/jpeg;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(RESIZED_IMAGE)
+                ));
+            }
+            file["id"] = json!(format!("prt_{n}_file_{index}"));
+            file["messageID"] = json!(message.0);
+            file["sessionID"] = json!(s.native);
+            row["parts"].as_array_mut().unwrap().push(file);
+        }
         if let Some(model) = &s.model {
             row["info"]["agent"] = json!("build");
             row["info"]["model"] = json!({"providerID": model.provider, "modelID": model.id});

@@ -75,6 +75,17 @@ pub enum HostState {
 
 #[async_trait]
 pub trait Host: Send + Sync {
+    async fn model_input(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _model: &OpenModel,
+    ) -> Result<cortexkit_role_llm_runner::read::HeadInput, crate::Error> {
+        Ok(cortexkit_role_llm_runner::read::HeadInput::new("unknown"))
+    }
+    async fn held_calls(&self, _key: &str) -> Vec<cortexkit_role_llm_runner::run::HeldCall> {
+        Vec::new()
+    }
     /// The run limits this host enforces. None by default.
     fn run_limit_support(&self) -> RunLimitSupport {
         RunLimitSupport::default()
@@ -153,6 +164,17 @@ fn open_params(launch: &Launch) -> OpenParams {
 
 #[async_trait]
 impl Host for crate::opencode::Manager {
+    async fn model_input(
+        &self,
+        key: &str,
+        session: &SessionId,
+        model: &OpenModel,
+    ) -> Result<cortexkit_role_llm_runner::read::HeadInput, crate::Error> {
+        crate::opencode::Manager::model_input(self, key, session, model).await
+    }
+    async fn held_calls(&self, key: &str) -> Vec<cortexkit_role_llm_runner::run::HeldCall> {
+        crate::opencode::Manager::held_calls(self, key).await
+    }
     fn run_limit_support(&self) -> RunLimitSupport {
         crate::opencode::Manager::run_limit_support(self)
     }

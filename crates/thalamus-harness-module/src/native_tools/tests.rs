@@ -433,7 +433,7 @@ async fn daemon_route_close_settles_held_call_without_waiting_for_deadline() {
     assert!(opened.route.is_closed());
 }
 
-fn freeze_ledger() -> (tempfile::TempDir, SharedLedger) {
+pub(super) fn freeze_ledger() -> (tempfile::TempDir, SharedLedger) {
     let root = tempfile::tempdir().unwrap();
     let (_, ledger) = crate::tests::open(&root.path().join("ledger.db"));
     (root, ledger)

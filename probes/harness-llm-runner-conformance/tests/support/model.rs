@@ -10,9 +10,12 @@ use std::{
 #[path = "user_commands.rs"]
 mod user_commands;
 pub use user_commands::UserCommandScript;
+#[path = "held.rs"]
+pub mod held;
 
 #[derive(Default)]
 pub struct State {
+    pub held: BTreeMap<String, held::HeldScript>,
     pub sessions: BTreeMap<String, String>,
     pub scripts: BTreeMap<String, Script>,
     pub calls: BTreeMap<String, ScriptedToolCall>,
@@ -125,7 +128,28 @@ pub fn observations(state: &State, session: &str) -> Vec<ModelRequestObservation
                         .map(str::to_owned)
                 })
                 .collect();
-            let observation = ModelRequestObservation::new(tools);
+            fn texts(value: &Value, out: &mut Vec<String>) {
+                match value {
+                    Value::String(text) => out.push(text.clone()),
+                    Value::Array(values) => {
+                        for value in values {
+                            texts(value, out);
+                        }
+                    }
+                    Value::Object(object) => {
+                        for key in ["content", "text", "reasoning_content", "arguments"] {
+                            if let Some(value) = object.get(key) {
+                                texts(value, out);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut rendered = Vec::new();
+            texts(&request["system"], &mut rendered);
+            texts(&request["messages"], &mut rendered);
+            let observation = ModelRequestObservation::new(tools).with_rendered(rendered);
             match output_cap(request) {
                 Some(cap) => observation.with_max_output_tokens(cap),
                 None => observation,
@@ -282,11 +306,31 @@ impl Drop for Model {
         }
     }
 }
+/// The conformance tools provider's `late_results` answer for one pull.
+///
+/// The same provider serves held tool calls and person-only commands, and the
+/// runner pulls both through `late_results` on that provider's route. A session
+/// with an installed command fixture is a command session, so its pull reads the
+/// command fixture's entries; every other session's pull reads held-call answers.
+fn late_results(state: &mut State, body: &Value) -> Result<Value, String> {
+    let commands = body["session"]
+        .as_str()
+        .is_some_and(|session| state.user_commands.contains_key(session));
+    if commands {
+        user_commands::serve("/user-command/late", body, state)
+    } else {
+        Ok(held::late(state, body))
+    }
+}
+
 fn serve(mut request: tiny_http::Request, shared: Shared) {
     let mut bytes = Vec::new();
     request.as_reader().read_to_end(&mut bytes).unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let answer = if request.url().starts_with("/user-command/") {
+    let answer = if request.url() == "/native-late" {
+        late_results(&mut shared.0.lock().unwrap(), &body)
+            .map(|answer| (answer.to_string(), "application/json"))
+    } else if request.url().starts_with("/user-command/") {
         user_commands::serve(request.url(), &body, &mut shared.0.lock().unwrap())
             .map(|answer| (answer.to_string(), "application/json"))
     } else if request.url() == "/compaction/setup" {
@@ -330,28 +374,36 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
             }
         }
     } else if request.url() == "/tool" {
-        let key = body.to_string();
+        let arguments = body
+            .get("native_call")
+            .map(|call| &call["arguments"])
+            .unwrap_or(&body);
+        let key = arguments.to_string();
         let mut state = shared.0.lock().unwrap();
         *state.counts.entry(key.clone()).or_default() += 1;
         shared.1.notify_all();
-        match state.calls.get(&key).cloned() {
-            None => Err(format!("unconfigured conformance tool arguments: {body}")),
-            Some(call) => {
-                let deadline = std::time::Instant::now() + Duration::from_secs(120);
-                while call.hold
-                    && !state.released.contains(&key)
-                    && std::time::Instant::now() < deadline
-                {
-                    state = shared
-                        .1
-                        .wait_timeout(state, Duration::from_millis(100))
-                        .unwrap()
-                        .0;
-                }
-                if call.hold && !state.released.contains(&key) {
-                    Err("held tool timed out without release".into())
-                } else {
-                    Ok((call.result.to_string(), "application/json"))
+        if let Some(answer) = held::first(&mut state, &body) {
+            Ok((answer.to_string(), "application/json"))
+        } else {
+            match state.calls.get(&key).cloned() {
+                None => Err(format!("unconfigured conformance tool arguments: {body}")),
+                Some(call) => {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+                    while call.hold
+                        && !state.released.contains(&key)
+                        && std::time::Instant::now() < deadline
+                    {
+                        state = shared
+                            .1
+                            .wait_timeout(state, Duration::from_millis(100))
+                            .unwrap()
+                            .0;
+                    }
+                    if call.hold && !state.released.contains(&key) {
+                        Err("held tool timed out without release".into())
+                    } else {
+                        Ok((call.result.to_string(), "application/json"))
+                    }
                 }
             }
         }
@@ -416,6 +468,29 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         .with_status_code(status)
         .with_header(tiny_http::Header::from_bytes("Content-Type", content_type).unwrap());
     let _ = request.respond(response);
+}
+
+#[test]
+fn late_results_pulls_reach_the_session_command_fixture_or_the_held_calls() {
+    let mut state = State::default();
+    state.user_commands.insert(
+        "commands".into(),
+        user_commands::UserCommandScript::default(),
+    );
+    let invoke = json!({"session":"commands","module":"conformance-tools","request":{"name":"user_command.invoke","call_key":"k","invocation_id":"i","arguments":{"command":"ctx-wrapup","input":""}}});
+    user_commands::serve("/user-command/invoke", &invoke, &mut state).unwrap();
+    let pull = |session: &str| json!({"session":session,"module":"conformance-tools","request":{"name":"late_results","arguments":{"since":null,"limit":100}}});
+    let commands = late_results(&mut state, &pull("commands")).unwrap();
+    assert_eq!(
+        commands["entries"][2]["result"]["text"],
+        "command-private-result"
+    );
+    let held = late_results(&mut state, &pull("tools")).unwrap();
+    assert_eq!(held["entries"], json!([]));
+    assert!(held["cursor"]["provider_incarnation"]
+        .as_str()
+        .unwrap()
+        .starts_with("held-fixture-"));
 }
 
 #[test]

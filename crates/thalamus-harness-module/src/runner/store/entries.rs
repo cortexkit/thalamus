@@ -309,7 +309,7 @@ impl Tx<'_> {
                 v.written_rows += 1;
                 v.written_bytes += input.raw.len();
             });
-            self.describe_entry(lineage, ordinal, input.raw, input.tag_rendered);
+            self.describe_entry(lineage, ordinal, input.mid, input.raw, input.tag_rendered);
             host_count += u64::from(input.origin == "host");
             if input.role == "assistant" {
                 assistant = Some(ordinal);
@@ -343,8 +343,8 @@ impl Tx<'_> {
         Ok(count)
     }
 
-    /// Compute and store an entry's descriptor record from its full bytes, the one
-    /// time they are decoded and hashed for descriptor reads. A record that cannot be
+    /// Compute and store an entry's descriptor record and media index rows from its
+    /// full bytes, the one time they are decoded and hashed. A record that cannot be
     /// computed is logged and left out rather than refusing the entry: a descriptors
     /// read computes a missing record from the stored body once, the same way.
     /// `tag_rendered` is the entry's producing-run bit, which decides cleaning.
@@ -352,6 +352,7 @@ impl Tx<'_> {
         &self,
         lineage: &str,
         ordinal: u64,
+        mid: &str,
         raw: &str,
         tag_rendered: bool,
     ) {
@@ -359,14 +360,43 @@ impl Tx<'_> {
             .map_err(|e| e.to_string())
             .and_then(|message| crate::runner::media::describe(&message, tag_rendered));
         let outcome = match described {
-            Ok((described, parts)) => self
+            Ok((described, parts, media)) => self
                 .put_entry_media(lineage, ordinal, &described, &parts)
+                .and_then(|()| self.put_media_index(lineage, mid, &media))
                 .map_err(|e| e.to_string()),
             Err(error) => Err(error),
         };
         if let Err(error) = outcome {
             tracing::warn!(target: "runner", reason = "entry_descriptors_unrecorded", ordinal, %error, "descriptor record not stored with the entry");
         }
+    }
+
+    /// The JSON value at `path` (an SQLite JSON path) in the stored message `mid` of
+    /// `lineage`, as text: one payload of one message, with nothing else of the
+    /// message returned. It counts as one body read.
+    pub(crate) fn entry_value(
+        &self,
+        lineage: &str,
+        mid: &str,
+        path: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        let value: Option<Option<String>> = self
+            .tx
+            .query_row(
+                "SELECT json_extract(raw, ?4) FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
+                params![self.session_ref, lineage, mid, path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let value = value.flatten();
+        #[cfg(test)]
+        if let Some(value) = &value {
+            visit(|v| {
+                v.body_rows += 1;
+                v.body_bytes += value.len();
+            });
+        }
+        Ok(value)
     }
 
     pub(crate) fn entry_ordinal(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<u64>> {

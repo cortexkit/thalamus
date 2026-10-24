@@ -337,6 +337,39 @@ async fn a_provider_that_is_also_a_plan_sender_keeps_only_its_delivery_grants() 
 }
 
 #[tokio::test]
+async fn a_plan_named_sender_reads_the_head_and_no_history() {
+    let f = fixture();
+    let mut first = send("owner prompt", "first");
+    first["plan"] = worker_plan();
+    first["plan"]["senders"] = json!([{"module": "magic-context"}]);
+    let reply = f.call(&owner(), "session.send", first).await.unwrap();
+    let sender = binding_as("magic-context");
+    let head = f.call(&sender, "session.head", json!({})).await.unwrap();
+    assert!(head["lineage_id"].is_string(), "{head}");
+    assert_eq!(
+        head,
+        f.call(&owner(), "session.head", json!({})).await.unwrap()
+    );
+    for (method, params) in [
+        ("session.read", json!({})),
+        ("session.resolve", json!({"tag": "§1§"})),
+        ("session.subscribe", json!({"from": "start"})),
+        ("run.status", json!({"run_id": reply["run_id"]})),
+        ("run.result", json!({"run_id": reply["run_id"]})),
+        ("run.tool_calls", json!({"run_id": reply["run_id"]})),
+        (
+            "session.media_read",
+            json!({"sha256": "0".repeat(64), "offset": 0, "length": 0}),
+        ),
+        ("session.baseline", json!({})),
+    ] {
+        refused_without_effects(&f, &sender, method, params).await;
+    }
+    // A module the plan does not name gets no head either.
+    refused_without_effects(&f, &binding_as("aft"), "session.head", json!({})).await;
+}
+
+#[tokio::test]
 async fn admission_projects_only_owner_senders_and_provider_from_stored_records() {
     let h = compaction_tests::hosted();
     let carrier = binding_as("broca");
@@ -491,5 +524,29 @@ async fn role_replies_leave_the_module_wrapped_in_one_result_member() {
             serde_json::from_str::<Value>(&text).unwrap(),
             "{method}"
         );
+    }
+}
+
+#[tokio::test]
+async fn unadvertised_output_refs_refuse_plans_before_writes() {
+    let f = fixture();
+    assert!(!GROUPS.contains(&cortexkit_role_llm_runner::capabilities::OUTPUT_REFS));
+    let before = writes(&f);
+    for method in ["session.send", "session.refresh", "session.adopt"] {
+        for value in [true, false] {
+            let refusal = f.call(&owner(), method, json!({"prompt":"not sent","send_id":"no-output-refs","plan":{"items":[{"output_refs":value}]}})).await.unwrap_err();
+            assert_eq!(refusal.code, errors::INVALID_PARAMS);
+            assert_eq!(refusal.detail.unwrap()["field"], "plan.items[].output_refs");
+            assert_eq!(writes(&f), before);
+            assert_eq!(f.host.history_reads.load(Ordering::SeqCst), 0);
+        }
+    }
+    for method in ["session.output_refs", "session.output_ref_read"] {
+        assert!(!OPS.contains(&method));
+        assert!(serves(method, Some(&json!({}))));
+        let refusal = f.call(&owner(), method, json!({})).await.unwrap_err();
+        assert_eq!(refusal.code, errors::INVALID_PARAMS);
+        assert_eq!(refusal.detail.unwrap()["field"], "method");
+        assert_eq!(writes(&f), before);
     }
 }

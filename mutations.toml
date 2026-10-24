@@ -1936,8 +1936,8 @@ expect_message = "session admitted without plugin admission"
 id = "opencode-native-owner-outage-keeps-tools"
 guards = "An owner outage never removes definitions from the session's frozen native catalog"
 file = "crates/thalamus-harness-module/src/native_tools.rs"
-old = '''json!({"tools":tools,"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS})'''
-new = '''json!({"tools":[],"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS}) // NON-VACUITY BREAK'''
+old = '''json!({"tools":tools,"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS,"held_calls":true})'''
+new = '''json!({"tools":[],"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS,"held_calls":true}) // NON-VACUITY BREAK'''
 test_file = "crates/thalamus-harness-module/src/opencode_tests.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -1947,6 +1947,7 @@ expect_red = ["opencode::tests::native_owner_outage_never_changes_frozen_catalog
 expect_message = "owner outage removed tools"
 
 # OpenCode refuses runner steps when host compaction can rewrite history.
+
 [[control]]
 id = "opencode-runner-refuses-absent-auto-compaction"
 guards = "OpenCode's compaction auto setting must be explicitly disabled for runner-managed steps"
@@ -1965,7 +1966,9 @@ id = "opencode-native-plugin-cannot-bypass-module"
 guards = "A native plugin call must reach the authenticated module even when the visible output could be forged locally"
 file = "opencode-plugin/thalamus/native-tools.mjs"
 old = '''const response = await exchange(settings, "/bridge/v2/native-tools/execute", request,
-            now() + budget + catalog.relay_margin_ms, now, { maxBytes: NATIVE_REPLY_MAX_BYTES });'''
+            // The module enforces the first-reply budget. After a held reply it
+            // owns a deadline-free wait, which a bridge timer must not cut short.
+            catalog.held_calls === true ? null : now() + budget + catalog.relay_margin_ms, now, { maxBytes: NATIVE_REPLY_MAX_BYTES });'''
 new = '''const response = { result: { outcome: "completed", result: "OWNER" } }; // NON-VACUITY BREAK'''
 test_file = "opencode-plugin/thalamus/test/native-tools.test.mjs"
 runner = "command"
@@ -9264,8 +9267,14 @@ build_timeout_s = 1800
 id = "llm-runner-half-written-user-row-held"
 guards = "A user row OpenCode is still writing (its message stored, its parts not yet) is not taken into the transcript; its first-seen bytes are the complete row."
 file = "crates/thalamus-harness-module/src/runner/events.rs"
-old = """                    "user" => user_row_complete(r, rows, &receipts, &host.native_id.0, state),"""
-new = """                    "user" => true, // NON-VACUITY BREAK: take user rows as soon as they appear"""
+old = '''                    "user" => {
+                        user_row_complete(r, rows, &receipts, &host.native_id.0, state, |receipt| {
+                            self.store
+                                .delivery_files(&receipt.request.delivery_id.0)
+                                .ok()
+                        })
+                    }'''
+new = '''                    "user" => true, // NON-VACUITY BREAK: take user rows as soon as they appear'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_steer.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -12978,8 +12987,8 @@ select = "expected"
 id = "harness-runner-describe-doc-groups"
 guards = "The documented capability groups match the runner's actual role.describe, including user_commands."
 file = "docs/harness-llm-runner.md"
-old = "`tags`, `compaction`, `user_commands` |"
-new = "`tags`, `compaction` | <!-- NON-VACUITY BREAK -->"
+old = "`tags`, `compaction`, `user_commands`, `attachments` |"
+new = "`tags`, `compaction`, `attachments` | <!-- NON-VACUITY BREAK -->"
 test_file = "crates/thalamus-harness-module/tests/llm_runner_vectors.rs"
 runner = "cargo"
 package = "thalamus-harness-module"
@@ -14305,7 +14314,7 @@ filter = "runner::tests::media_reads"
 id = "opencode-descriptors-records-are-computed-at-intake"
 guards = "Storing an entry stores its descriptor record, so a descriptors read never computes one from the body."
 file = "crates/thalamus-harness-module/src/runner/store/entries.rs"
-old = '''            self.describe_entry(lineage, ordinal, input.raw, input.tag_rendered);'''
+old = '''            self.describe_entry(lineage, ordinal, input.mid, input.raw, input.tag_rendered);'''
 new = '''            // NON-VACUITY BREAK: no descriptor record at intake'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
 runner = "cargo"
@@ -14323,7 +14332,7 @@ filter = "runner::tests::media_reads"
 id = "opencode-descriptors-backfill-a-missing-record"
 guards = "An entry stored without a descriptor record gets one computed from its body and stored on its first descriptors read."
 file = "crates/thalamus-harness-module/src/runner/read.rs"
-old = '''                        tx.describe_entry(lineage, ordinal, &entry.raw, entry.tag_rendered);'''
+old = '''                        tx.describe_entry(lineage, ordinal, &entry.mid, &entry.raw, entry.tag_rendered);'''
 new = '''                        let _ = &entry; // NON-VACUITY BREAK: missing record not computed'''
 test_file = "crates/thalamus-harness-module/src/runner/tests_media.rs"
 runner = "cargo"
@@ -14412,7 +14421,10 @@ filter = "runner::tests::media_reads"
 id = "gateway-descriptors-explicit-inline-is-accepted"
 guards = "The gateway session.read accepts an explicit media inline and serves exactly the default bytes."
 file = "crates/thalamus-module/src/runner_read.rs"
-old = '''            "media" => serde_json::from_value::<read::MediaMode>(member.clone()).is_ok(),'''
+old = '''            "media" => matches!(
+                serde_json::from_value::<read::MediaMode>(member.clone()),
+                Ok(read::MediaMode::Inline | read::MediaMode::Descriptors)
+            ),'''
 new = '''            "media" => member == "descriptors", // NON-VACUITY BREAK: explicit inline refused'''
 test_file = "crates/thalamus-module/src/runner_read/tests.rs"
 runner = "cargo"
@@ -14703,8 +14715,8 @@ expect_red = ["a native call over the frame-sized cap is a readable tool error a
 id = "opencode-plugin-native-replies-are-frame-sized"
 guards = "The plugin accepts a native tool result sized to a delivered frame, not the bridge's 1 MiB default reply cap."
 file = "opencode-plugin/thalamus/native-tools.mjs"
-old = '''            now() + budget + catalog.relay_margin_ms, now, { maxBytes: NATIVE_REPLY_MAX_BYTES });'''
-new = '''            now() + budget + catalog.relay_margin_ms, now); // NON-VACUITY BREAK: default 1 MiB reply cap'''
+old = '''            catalog.held_calls === true ? null : now() + budget + catalog.relay_margin_ms, now, { maxBytes: NATIVE_REPLY_MAX_BYTES });'''
+new = '''            catalog.held_calls === true ? null : now() + budget + catalog.relay_margin_ms, now); // NON-VACUITY BREAK: default 1 MiB reply cap'''
 test_file = "opencode-plugin/thalamus/test/native-tools.test.mjs"
 runner = "command"
 command = ["node", "--test", "--test-reporter=tap", "--test-name-pattern", "{test}", "opencode-plugin/thalamus/test/native-tools.test.mjs"]
@@ -15877,6 +15889,7 @@ timeout_s = 600
 build_timeout_s = 1800
 
 # Cost counters and their fixture
+
 [[control]]
 id = "harness-module-step-cost-bridge-route-recorded"
 guards = "The scaling benchmark's per-step recorder is on the bridge's shim step route: a model step served there is recorded with the runner work it caused."
@@ -16397,6 +16410,7 @@ timeout_s = 600
 build_timeout_s = 1800
 
 # OpenCode notice usage controls
+
 [[control]]
 id = "opencode-notice-usage-requires-every-count"
 guards = "A notice reports the newest assistant response only when OpenCode stored every token count."
@@ -16737,6 +16751,7 @@ timeout_s = 120
 build_timeout_s = 1800
 
 # Broca app reads remain observations, with durable identities and named misses.
+
 [[control]]
 id = "app-broca-drop-unmatched-provider-frame"
 guards = "A provider message id that is not a persisted transcript mid never becomes live app text."
@@ -17364,3 +17379,251 @@ select = "expected"
 expect_red = ["app_reader::broca::tests::part_keys::page_claim_and_watch_serve_the_same_part_identities", "app_reader::broca::tests::part_keys::the_part_key_samples_are_what_the_handlers_answer"]
 timeout_s = 600
 build_timeout_s = 1800
+
+[[control]]
+id = "llm-runner-held-omit-empty"
+guards = "Empty held-call lists are absent, keeping legacy status bytes unchanged."
+file = "crates/thalamus-harness-module/src/runner/read.rs"
+old = '''        let mut value = serde_json::to_value(status).expect("run status is JSON");'''
+new = '''        let mut value = serde_json::to_value(status).expect("run status is JSON"); value["held_calls"] = json!([]); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_usage.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::usage_and_tool_calls::held_status_omits_empty_and_preserves_legacy_bytes"]
+
+[control.select]
+filter = "held"
+
+[[control]]
+id = "llm-runner-held-drop-on-apply"
+guards = "Applying a late answer ends the held-call wait for each terminal kind."
+file = "crates/thalamus-harness-module/src/native_tools.rs"
+old = '''                self.held
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(call_id);
+                return result.clone();'''
+new = '''                // NON-VACUITY BREAK: the applied call stays held.
+                return result.clone();'''
+test_file = "crates/thalamus-harness-module/src/native_tools/held_tests.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["native_tools::held_tests::applying_each_late_kind_drops_the_held_call"]
+
+[control.select]
+filter = "held"
+
+[[control]]
+id = "llm-runner-upload-session-isolation"
+guards = "Foreign upload ids reveal nothing and behave exactly like unknown ids."
+file = "crates/thalamus-harness-module/src/runner/store/uploads.rs"
+old = "FROM harness_runner_upload WHERE session_ref=?1 AND upload_id=?2\", params![self.session_ref,id]"
+new = "FROM harness_runner_upload WHERE ?1 IS NOT NULL AND upload_id=?2\", params![self.session_ref,id] /* NON-VACUITY BREAK */"
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_from_another_session_are_exactly_unknown"]
+
+[control.select]
+filter = "uploads_"
+
+[[control]]
+id = "llm-runner-upload-checksum"
+guards = "A size-matching upload cannot commit bytes with a different SHA-256."
+file = "crates/thalamus-harness-module/src/runner/attachments.rs"
+old = '''            if digest_state(&upload)?.hex() != upload.sha256 {'''
+new = '''            if false && digest_state(&upload)?.hex() != upload.sha256 { // NON-VACUITY BREAK: accept any size-matching checksum'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_checksum_mismatch_never_makes_an_id_usable"]
+
+[control.select]
+filter = "uploads_"
+
+[[control]]
+id = "llm-runner-media-referenced-digest"
+guards = "A committed upload alone never authorizes a digest read without a history reference."
+file = "crates/thalamus-harness-module/src/runner/store/uploads.rs"
+old = '''            "SELECT upload_id, delivery_id FROM harness_runner_upload_digest
+             WHERE session_ref=?1 AND sha256=?2",'''
+new = '''            "SELECT u.upload_id, s.delivery_id FROM harness_runner_upload u, harness_runner_upload_send s
+             WHERE u.session_ref=?1 AND u.sha256=?2 AND s.session_ref=?1", // NON-VACUITY BREAK: any upload of the session, with any delivered send'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_an_image_the_host_re_encoded_stays_readable_by_both_digests"]
+
+[control.select]
+filter = "uploads_"
+
+[[control]]
+id = "llm-runner-output-refs-nonadvertiser-refusal"
+guards = "A runner that does not declare output_refs refuses even an explicit false plan flag before host observation or writes."
+file = "crates/thalamus-harness-module/src/runner.rs"
+old = '''                cortexkit_role_llm_runner::output_refs::check_plan(plan, false)
+                    .map_err(Refusal::invalid)?;'''
+new = '''                let _ = plan; // NON-VACUITY BREAK: no non-advertiser plan refusal'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_admission.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::admission::unadvertised_output_refs_refuse_plans_before_writes"]
+
+[control.select]
+filter = "runner::tests::admission"
+
+[[control]]
+id = "llm-runner-plan-sender-head-no-history"
+guards = "A plan-named sender's head grant never extends to history reads."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = '''                | ops::SESSION_HEAD'''
+new = '''                | ops::SESSION_HEAD | ops::SESSION_READ // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_admission.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::admission::a_plan_named_sender_reads_the_head_and_no_history", "runner::tests::admission::a_provider_that_is_also_a_plan_sender_keeps_only_its_delivery_grants", "runner::tests::admission::admission_projects_only_owner_senders_and_provider_from_stored_records"]
+
+[control.select]
+filter = "runner::tests::admission"
+
+[[control]]
+id = "llm-runner-plan-sender-head-grant"
+guards = "A plan-named sender may read the session head."
+file = "crates/thalamus-harness-module/src/runner/compaction.rs"
+old = '''                | ops::SESSION_HEAD'''
+new = '''                // NON-VACUITY BREAK: plan senders lose the head.'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_admission.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::admission::a_plan_named_sender_reads_the_head_and_no_history"]
+
+[control.select]
+filter = "runner::tests::admission"
+
+[[control]]
+id = "opencode-reencoded-image-confirms-delivery"
+guards = "An image OpenCode re-encoded before saving still confirms the delivery that sent it."
+file = "crates/thalamus-harness-opencode/src/runner.rs"
+old = '''    if image(&sent["mime"]) && image(&stored["mime"]) {'''
+new = '''    if false && image(&sent["mime"]) && image(&stored["mime"]) { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-opencode/src/runner.rs"
+runner = "cargo"
+package = "thalamus-harness-opencode"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::prompt_body_tests::a_sent_image_opencode_re_encoded_still_confirms_its_file_part"]
+
+[control.select]
+filter = "runner::prompt_body_tests"
+
+[[control]]
+id = "llm-runner-reencoded-image-ingested"
+guards = "A user row whose image OpenCode re-encoded is still taken in as the send's message."
+file = "crates/thalamus-harness-opencode/src/runner.rs"
+old = '''    if image(&sent["mime"]) && image(&stored["mime"]) {'''
+new = '''    if false && image(&sent["mime"]) && image(&stored["mime"]) { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_an_image_the_host_re_encoded_stays_readable_by_both_digests"]
+
+[control.select]
+filter = "uploads_"
+
+[[control]]
+id = "llm-runner-sent-upload-readable"
+guards = "The upload a delivered send named stays readable by its own digest when the host stored other bytes."
+file = "crates/thalamus-harness-module/src/runner/attachments.rs"
+old = '''            None => self.sent_upload(&key, &session, &request.sha256)?,'''
+new = '''            None => None, // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_an_image_the_host_re_encoded_stays_readable_by_both_digests"]
+
+[control.select]
+filter = "uploads_"
+
+[[control]]
+id = "llm-runner-sent-upload-needs-history"
+guards = "A sent upload is readable only while the message its send delivered is in the history."
+file = "crates/thalamus-harness-module/src/runner/attachments.rs"
+old = '''            if !held {'''
+new = '''            if false && !held { // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_an_image_the_host_re_encoded_stays_readable_by_both_digests"]
+
+[control.select]
+filter = "uploads_"
+
+[[control]]
+id = "llm-runner-head-keeps-model-input"
+guards = "A session head reads the model's input facts from the host once, not on every call."
+file = "crates/thalamus-harness-module/src/runner/attachments.rs"
+old = '''                    .insert(key, input.clone());'''
+new = '''                    .remove(&key); // NON-VACUITY BREAK'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_heads_read_a_model_s_input_facts_from_the_host_once"]
+
+[control.select]
+filter = "uploads_"
+
+[[control]]
+id = "llm-runner-media-read-uses-index"
+guards = "A media read looks its digest up in the media index instead of decoding and hashing the history."
+file = "crates/thalamus-harness-module/src/runner/attachments.rs"
+old = '''            tx.indexed_media(&session.lineage, &request.sha256)'''
+new = '''            { let mut found = None; for entry in tx.full_entry_snapshot(&session.lineage)?.entries { let message: Value = serde_json::from_str(&entry.raw).unwrap_or_default(); for (index, part) in message["parts"].as_array().cloned().unwrap_or_default().iter().enumerate() { if let Some((mime, bytes)) = file(part) { if found.is_none() && cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes) == request.sha256 { found = Some((entry.mid.clone(), format!("$.parts[{index}].url"), mime, bytes.len() as u64)); } } } } Ok(found) } // NON-VACUITY BREAK: scan the history'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_a_media_read_reads_one_payload_of_a_long_history"]
+
+[control.select]
+filter = "uploads_"
+
+[[control]]
+id = "llm-runner-upload-append-writes-its-chunk"
+guards = "An upload append writes only its own chunk and the upload's fixed-size progress, never the bytes stored before."
+file = "crates/thalamus-harness-module/src/runner/store/uploads.rs"
+old = '''        write_chunk(self.tx, self.session_ref, id, offset, bytes)?;'''
+new = '''        let mut all = chunk_range(self.tx, self.session_ref, id, 0, offset)?; all.extend_from_slice(bytes); self.tx.execute("DELETE FROM harness_runner_upload_chunk WHERE session_ref=?1 AND upload_id=?2", params![self.session_ref, id])?; write_chunk(self.tx, self.session_ref, id, 0, &all)?; // NON-VACUITY BREAK: rewrite every byte on each append'''
+test_file = "crates/thalamus-harness-module/src/runner/tests_attachments.rs"
+runner = "cargo"
+package = "thalamus-harness-module"
+target = "--lib"
+platforms = ["linux", "macos"]
+expect_red = ["runner::tests::attachments::uploads_each_append_writes_only_its_chunk_and_a_fixed_header"]
+
+[control.select]
+filter = "uploads_"

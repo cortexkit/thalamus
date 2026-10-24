@@ -12,8 +12,65 @@ fn listed_limits(listing: &Value, provider: &str, model: &str) -> Option<(u64, O
     Some((context, limit["output"].as_u64().filter(|o| *o > 0)))
 }
 
+fn listed_input(listing: &Value, provider: &str, model: &str) -> Value {
+    let entry = listing["providers"]
+        .as_array()
+        .and_then(|providers| providers.iter().find(|p| p["id"] == provider))
+        .and_then(|p| p["models"].get(model));
+    let Some(entry) = entry else {
+        return json!({"attachments":"unknown"});
+    };
+    let input = &entry["capabilities"]["input"];
+    let Some(input) = input.as_object() else {
+        return json!({"attachments":"unknown"});
+    };
+    // OpenCode resolves these booleans for the model it actually runs. Missing
+    // flags remain unknown instead of being mistaken for a known refusal.
+    let modalities: Vec<_> = input
+        .iter()
+        .filter(|(_, value)| **value == true)
+        .map(|(key, _)| key.clone())
+        .collect();
+    let complete = ["image", "pdf", "audio", "video"]
+        .iter()
+        .all(|key| input.get(*key).is_some_and(Value::is_boolean));
+    let accepts = modalities.iter().any(|m| m != "text");
+    let mut result =
+        json!({"attachments": if accepts {"yes"} else if complete {"no"} else {"unknown"}});
+    if complete {
+        result["modalities"] = json!(modalities);
+        // The prompt adapter accepts these photo encodings and PDF documents;
+        // other file types are not inferred from a provider's broad image flag.
+        let mut mime_types = Vec::new();
+        if input.get("image") == Some(&json!(true)) {
+            mime_types.extend(["image/png", "image/jpeg", "image/webp"]);
+        }
+        if input.get("pdf") == Some(&json!(true)) {
+            mime_types.push("application/pdf");
+        }
+        result["mime_types"] = json!(mime_types);
+    }
+    result
+}
+
 #[cfg(test)]
 mod limit_tests {
+    #[test]
+    fn model_input_is_selected_by_frozen_model_and_missing_facts_stay_unknown() {
+        let listing = serde_json::json!({"providers":[{"id":"p","models":{"image":{"capabilities":{"input":{"text":true,"image":true,"pdf":false,"audio":false,"video":false}}},"text":{"capabilities":{"input":{"text":true,"image":false,"pdf":false,"audio":false,"video":false}}}}}]});
+        assert_eq!(
+            super::listed_input(&listing, "p", "image"),
+            serde_json::json!({"attachments":"yes","modalities":["image","text"],"mime_types":["image/png","image/jpeg","image/webp"]})
+        );
+        assert_eq!(
+            super::listed_input(&listing, "p", "text"),
+            serde_json::json!({"attachments":"no","modalities":["text"],"mime_types":[]})
+        );
+        assert_eq!(
+            super::listed_input(&listing, "q", "image"),
+            serde_json::json!({"attachments":"unknown"})
+        );
+    }
     #[test]
     fn listed_limits_name_only_the_listed_model_and_a_positive_window() {
         let listing = serde_json::json!({"providers": [
@@ -41,6 +98,20 @@ pub struct EventStamp {
     pub sequence: u64,
 }
 impl Runner {
+    pub async fn model_input(&self, provider: &str, model: &str) -> Result<Value, RunnerError> {
+        let value = self
+            .inner
+            .http
+            .json(
+                "GET",
+                "/config/providers",
+                None,
+                self.inner.options.http_timeout,
+            )
+            .await?
+            .ok_or(RunnerError::InvalidResponse)?;
+        Ok(listed_input(&value, provider, model))
+    }
     /// The context window and output limit OpenCode resolved for `provider`/`model`,
     /// from its own provider listing (`GET /config/providers`, the same model object
     /// whose `limit` OpenCode enforces). `None` when the host lists no such model or no

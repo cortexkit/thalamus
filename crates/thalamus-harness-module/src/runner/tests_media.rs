@@ -173,7 +173,10 @@ async fn descriptors_pages_describe_media_in_place_with_full_inline_digests() {
             .unwrap();
     assert_eq!(described.messages.len(), inline.messages.len());
     assert_eq!(described.lineage_id, inline.lineage_id);
-    for (old, new) in inline.messages.iter().zip(&described.messages) {
+    let blocks: ReadPage =
+        serde_json::from_value(page(&h, json!({"from_ordinal":0,"media":"blocks"})).await).unwrap();
+    for (index, (old, new)) in inline.messages.iter().zip(&described.messages).enumerate() {
+        let stored = &blocks.messages[index];
         assert_eq!((new.ordinal, &new.mid), (old.ordinal, &old.mid));
         assert_eq!(new.tags, old.tags, "tag rows match the inline read");
         assert_eq!(new.tool_calls, old.tool_calls);
@@ -182,9 +185,9 @@ async fn descriptors_pages_describe_media_in_place_with_full_inline_digests() {
         assert!(old.digest.is_none() && old.part_digests.is_none());
         assert_eq!(
             new.digest.as_deref(),
-            Some(content_digest(&old.message).as_str())
+            Some(content_digest(&stored.message).as_str())
         );
-        let expected: Vec<PartDigest> = old.message["parts"]
+        let expected: Vec<PartDigest> = stored.message["parts"]
             .as_array()
             .unwrap()
             .iter()
@@ -192,7 +195,7 @@ async fn descriptors_pages_describe_media_in_place_with_full_inline_digests() {
             .map(|(i, part)| PartDigest::new(i.to_string(), part))
             .collect();
         assert_eq!(new.part_digests.as_ref(), Some(&expected));
-        new.check_descriptors(&keys(&old.message)).unwrap();
+        new.check_descriptors(&keys(&stored.message)).unwrap();
     }
     let tool = &described.messages[2].message["parts"][1];
     assert_eq!(tool["callID"], "call_img");
@@ -267,7 +270,9 @@ async fn descriptors_and_inline_pages_carry_the_same_computed_numbers() {
         described.messages[answer].message["parts"][0]["text"], "general kenobi",
         "a descriptors page serves the model's text uncleaned"
     );
-    for (old, new) in inline.messages.iter().zip(&described.messages) {
+    let blocks: ReadPage =
+        serde_json::from_value(page(&h, json!({"from_ordinal":0,"media":"blocks"})).await).unwrap();
+    for (old, new) in blocks.messages.iter().zip(&described.messages) {
         assert_eq!(
             new.digest.as_deref(),
             Some(content_digest(&old.message).as_str())

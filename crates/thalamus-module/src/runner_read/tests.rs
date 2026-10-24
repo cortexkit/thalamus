@@ -1536,7 +1536,7 @@ fn media_values_are_accepted_or_refused_by_name_on_read_and_resolve() {
         inline, default,
         "explicit inline must be today's default bytes"
     );
-    for media in [json!("bogus"), json!(null), json!(3)] {
+    for media in [json!("bogus"), json!("blocks"), json!(null), json!(3)] {
         for (method, params) in [
             (ops::SESSION_READ, json!({"media": media})),
             (ops::SESSION_RESOLVE, json!({"tag":"§1§","media": media})),

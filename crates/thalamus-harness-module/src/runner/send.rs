@@ -450,6 +450,7 @@ impl Runner {
         let session_ref = binding.session_ref()?;
         let _guard = self.lock(&session_ref).await;
         let object = params.as_object().cloned().unwrap_or_default();
+        super::attachments::upload_ids(&object)?;
         let request = delivery::request(&object)?;
         let wire_send_id = object
             .get("send_id")
@@ -498,6 +499,8 @@ impl Runner {
         if let Some(name) = REFUSED_FIELDS.iter().find(|f| object.contains_key(**f)) {
             return Err(Refusal::invalid(*name));
         }
+        self.check_uploads(&session_ref, record.as_ref(), &object)
+            .await?;
         // A run limit the host cannot enforce is refused by name, whether the send
         // names it or the session froze it: nothing runs without its limits.
         super::run_params::check_support(
@@ -795,6 +798,7 @@ impl Runner {
             ordered,
             super::directives::requested(&object)?,
             Some(interactive),
+            super::attachments::upload_ids(&object)?,
         )
         .await
     }
@@ -869,6 +873,7 @@ impl Runner {
             ordered,
             super::directives::requested(&object)?,
             None,
+            super::attachments::upload_ids(&object)?,
         )
         .await
     }
@@ -889,6 +894,7 @@ impl Runner {
         ordered: Option<delivery::OrderedSend>,
         directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
         interactive: Option<bool>,
+        uploads: Vec<String>,
     ) -> Result<Value, Refusal> {
         if first && interactive.is_none() {
             return Err(super::user_commands::missing_policy());
@@ -1030,6 +1036,7 @@ impl Runner {
                 }
             }
             tx.put_send(&send_id, &send)?;
+            tx.send_uploads(&send.delivery_id, &uploads)?;
             tx.event(json!({"event": "send_accepted", "send_id": send_id, "delivery": delivery, "run_id": run_id}));
             if joins {
                 let mut run: RunRecord = tx.run(&run_id)?.expect("active run exists");
@@ -1054,6 +1061,7 @@ impl Runner {
                 tx.put_run(
                     &run_id,
                     &RunRecord {
+                        held_calls: Vec::new(),
                         tag_rendered: session.render_tags,
                         directives: directives.clone().unwrap_or_default(),
                         run_id: run_id.clone(),
@@ -1078,6 +1086,7 @@ impl Runner {
                 tx.put_run(
                     &run_id,
                     &RunRecord {
+                        held_calls: Vec::new(),
                         tag_rendered: session.render_tags,
                         directives: directives.clone().unwrap_or_default(),
                         run_id: run_id.clone(),

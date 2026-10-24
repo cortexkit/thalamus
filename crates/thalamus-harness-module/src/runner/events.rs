@@ -61,7 +61,7 @@ impl Drop for RecoveryPass<'_> {
     }
 }
 
-fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row]) -> bool {
+fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row], files: &[Value]) -> bool {
     let Some(ids) = &receipt.host_metadata else {
         return false;
     };
@@ -70,9 +70,22 @@ fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row]) -> bool {
             return false;
         }
         let value: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
-        let Some(parts) = value["parts"].as_array().filter(|p| p.len() == 1) else {
+        let Some(parts) = value["parts"]
+            .as_array()
+            .filter(|p| p.len() == 1 + files.len())
+        else {
             return false;
         };
+        if !parts.iter().skip(1).zip(files).all(|(stored, file)| {
+            thalamus_harness_opencode::runner::file_part_matches(
+                stored,
+                file,
+                &ids.message_id.0,
+                native_id,
+            )
+        }) {
+            return false;
+        }
         let part = &parts[0];
         value["info"]["sessionID"] == native_id
             && part["id"] == ids.part_id
@@ -109,6 +122,7 @@ fn user_row_complete(
     receipts: &BTreeMap<String, Receipt>,
     native_id: &str,
     state: host::HostState,
+    files: impl Fn(&Receipt) -> Option<Vec<Value>>,
 ) -> bool {
     if rows
         .iter()
@@ -117,7 +131,9 @@ fn user_row_complete(
         return true;
     }
     if let Some(receipt) = receipts.get(&row.id) {
-        return history_confirms(receipt, native_id, std::slice::from_ref(row));
+        return files(receipt).is_some_and(|files| {
+            history_confirms(receipt, native_id, std::slice::from_ref(row), &files)
+        });
     }
     let value: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
     state == host::HostState::Idle && value["parts"].as_array().is_some_and(|p| !p.is_empty())
@@ -796,6 +812,7 @@ impl Runner {
                     changed_runs.insert(active.run_id.clone());
                 } else {
                     runs.push(RunRecord {
+                        held_calls: Vec::new(),
                         tag_rendered: session.render_tags,
                         directives: send.directives.clone().unwrap_or_default(),
                         run_id: send.run_id.clone(),
@@ -915,9 +932,14 @@ impl Runner {
                         deadline
                     }
                 };
-                let landed = live_rows
-                    .as_ref()
-                    .is_some_and(|rows| history_confirms(&receipt, &host.native_id.0, rows));
+                let landed = live_rows.as_ref().is_some_and(|rows| {
+                    self.store
+                        .delivery_files(&receipt.request.delivery_id.0)
+                        .ok()
+                        .is_some_and(|files| {
+                            history_confirms(&receipt, &host.native_id.0, rows, &files)
+                        })
+                });
                 let absent = live_rows.as_ref().is_some_and(|rows| {
                     receipt
                         .host_metadata
@@ -1073,7 +1095,13 @@ impl Runner {
                 .filter(|r| !r.summary && !r.marker)
                 .take_while(|r| match r.role.as_str() {
                     "assistant" => r.completed,
-                    "user" => user_row_complete(r, rows, &receipts, &host.native_id.0, state),
+                    "user" => {
+                        user_row_complete(r, rows, &receipts, &host.native_id.0, state, |receipt| {
+                            self.store
+                                .delivery_files(&receipt.request.delivery_id.0)
+                                .ok()
+                        })
+                    }
                     _ => true,
                 })
                 .collect();
@@ -1341,6 +1369,24 @@ impl Runner {
                 session.last_activity = now;
                 events
                     .push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
+            }
+        }
+        let held = self.host.held_calls(&session.key).await;
+        for run in runs.iter_mut().filter(|r| r.lineage == session.lineage) {
+            let calls = if run.state == "active" {
+                held.clone()
+            } else {
+                Vec::new()
+            };
+            if run.held_calls != calls {
+                run.held_calls = calls;
+                changed_runs.insert(run.run_id.clone());
+                let mut event =
+                    json!({"event":"run_status", "run_id":run.run_id, "state":run.state});
+                if !run.held_calls.is_empty() {
+                    event["held_calls"] = json!(run.held_calls);
+                }
+                events.push(event);
             }
         }
         if events.is_empty() && changed_sends.is_empty() && changed_runs.is_empty() {

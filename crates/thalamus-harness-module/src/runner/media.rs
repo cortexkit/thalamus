@@ -130,15 +130,49 @@ fn file_url(file: &Value, at: &str, out: &mut Vec<Payload>) {
     }
 }
 
-/// The descriptors of `message`, and its parts' stored facts. `tag_rendered` is
+/// One byte-backed media payload of a message, as the media index records it: where it
+/// sits in the stored message (an SQLite JSON path), its type, decoded size and SHA-256.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MediaPart {
+    pub path: String,
+    pub mime: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// The SQLite JSON path (`$.parts[1].url`) of a JSON pointer (`/parts/1/url`), the form
+/// SQLite's `json_tree` names a node by, so rows recorded here and rows backfilled
+/// from stored descriptor records name a payload the same way.
+pub(crate) fn json_path(pointer: &str) -> String {
+    let mut path = String::from("$");
+    for token in pointer.split('/').skip(1) {
+        let token = token.replace("~1", "/").replace("~0", "~");
+        if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) {
+            path.push_str(&format!("[{token}]"));
+        } else if !token.is_empty()
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            path.push('.');
+            path.push_str(&token);
+        } else {
+            path.push_str(&format!(".\"{}\"", token.replace('"', "\\\"")));
+        }
+    }
+    path
+}
+
+/// The descriptors of `message`, its parts' stored facts and its media payloads. `tag_rendered` is
 /// whether the run that wrote the message rendered tags: the descriptors are of the
 /// message as a read exposes it, with the model's text cleaned where that run rendered
 /// tags, and each part's counted kind is the one an inline read decides from the
-/// stored bytes.
+/// stored bytes. The media payloads are hashed here, once, for the descriptors and the
+/// media index alike.
 pub(crate) fn describe(
     message: &Value,
     tag_rendered: bool,
-) -> Result<(Described, Vec<StoredPart>), String> {
+) -> Result<(Described, Vec<StoredPart>, Vec<MediaPart>), String> {
     let kinds = crate::compaction::service::Compaction::counted_kinds(tag_rendered, message)
         .map_err(|error| error.to_string())?;
     let cleaned = crate::compaction::opencode::exposed(message, tag_rendered);
@@ -150,7 +184,25 @@ pub(crate) fn describe(
         .enumerate()
         .map(|(index, part)| (index.to_string(), part))
         .collect();
-    let described = Described::intake(exposed, &parts, payloads(exposed))?;
+    let payloads = payloads(exposed);
+    let media = payloads
+        .iter()
+        .filter_map(|payload| match &payload.reference {
+            media::Reference::MediaRef {
+                mime,
+                byte_size,
+                sha256,
+                ..
+            } => Some(MediaPart {
+                path: json_path(&payload.pointer),
+                mime: mime.clone(),
+                size: *byte_size,
+                sha256: sha256.clone(),
+            }),
+            _ => None,
+        })
+        .collect();
+    let described = Described::intake(exposed, &parts, payloads)?;
     let stored = described
         .part_digests
         .iter()
@@ -166,7 +218,7 @@ pub(crate) fn describe(
             }),
         })
         .collect();
-    Ok((described, stored))
+    Ok((described, stored, media))
 }
 
 #[cfg(test)]

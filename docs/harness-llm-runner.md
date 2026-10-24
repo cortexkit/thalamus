@@ -1,7 +1,7 @@
 # The harness module as an `llm-runner/v1` runner (OpenCode 1)
 
 `ck-thalamus-harness` serves the CortexKit `llm-runner/v1` role
-(`cortexkit-role-llm-runner` **=0.5.2**, published on crates.io) for sessions it runs in a private OpenCode 1
+(`cortexkit-role-llm-runner` **=0.6.2**, published on crates.io) for sessions it runs in a private OpenCode 1
 host. A consumer drives these sessions exactly as it drives any other runner: every op
 is a `{method, params}` request on a session-bound management route to
 `thalamus-harness`. The session is `(harness, project_root, session)`: the harness and
@@ -25,8 +25,8 @@ management dialect is gone, and any method not listed here or in the
 | Member | Value |
 |---|---|
 | major | `llm-runner/v1`, stability `alpha` |
-| ops | `role.describe`, `session.baseline`, `session.send`, `send.status`, `session.read`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls`, `session.resolve`, `session.user_command`, `session.user_command_status` |
-| base capabilities | `transcript_reads`, `run_ops`, `run_status`, `run_cancel`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `plans`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `tags`, `compaction`, `user_commands` |
+| ops | `role.describe`, `session.baseline`, `session.send`, `send.status`, `session.read`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls`, `session.resolve`, `session.user_command`, `session.user_command_status`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read` |
+| base capabilities | `transcript_reads`, `run_ops`, `run_status`, `held_calls`, `run_cancel`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `plans`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `tags`, `compaction`, `user_commands`, `attachments` |
 | conditional capabilities | `max_steps`, `max_output_tokens`, `no_tools`, each added only when the host reports that it enforces that limit |
 | `session_capabilities_from` | `admission` |
 | `max_bytes` | default 1 MiB, maximum 3 MiB |
@@ -36,13 +36,18 @@ management dialect is gone, and any method not listed here or in the
 | `extensions` | `["harness.delete"]`. This is not part of the role. On a session route, `harness.delete` with no `session` param deletes the bound session and its private host history, and only its owner may call it. |
 
 Not declared, and therefore refused: `session_change`,
-`adopt`, `structured_output`, `input_token_cap`, `model_view` and `dispatch_attribution`.
+`adopt`, `structured_output`, `input_token_cap`, `model_view`, `output_refs` and `dispatch_attribution`.
 `compaction` is declared together with the `tags` group it requires (see
 [Hosting a compaction provider](#hosting-a-compaction-provider)).
 The base groups and ops above match `runner.rs::GROUPS` and `OPS`;
 `describe_with` adds only the three host-enforced run-limit groups listed above.
 Hooks (step transforms) and the `fetch-plan-optional-tools/v1` token are not declared
 either. `run.cancel` lists no `at` points, so every cancellation happens now.
+
+The optional output-reference group remains undeclared. A plan item carrying
+`output_refs`, even false, is refused before writes as
+`invalid_params {field: "plan.items[].output_refs"}` on send, refresh and adopt.
+No output-reference records or snapshots are produced.
 
 The surface is served only when the module hosts OpenCode 1, which means OpenCode 2 is
 not configured and an OpenCode executable is. In any other configuration a runner op
@@ -154,6 +159,9 @@ records, including unknown outcomes, expire after 24 hours or at session end.
   requires their explicit plan grant. A named sender's string `interrupt` requires
   the separate frozen `interrupt: true` grant; without it the request is refused
   `invalid_params` naming `delivery`, before anything is queued or interrupted.
+  A named sender may also read `session.head` (metadata only: llm-runner 0.6.2 gives
+  the head a `sender` member describing the caller's own grant), never history,
+  results or subscriptions.
   An unnamed caller remains `scope_owner_mismatch`. A granted interrupt uses the
   owner's authority, as the owner's interrupt does. Owner and named-sender send IDs have separate
   namespaces. Submission IDs are opaque, not the caller's send ID.
@@ -229,7 +237,10 @@ records, including unknown outcomes, expire after 24 hours or at session end.
   once it is complete: a row the runner delivered when it holds exactly the delivered
   part, byte for byte; any row once an assistant row answers it; another row once it
   has parts and the host is idle. A read never serves a user row's first-seen bytes
-  before its parts are written.
+  before its parts are written. A delivered image is the exception to byte equality:
+  OpenCode 1.18.35 resizes and re-encodes an image over 5 MiB of base64 or 2000
+  pixels a side before saving it, so a sent image matches any image `data:` URL in its
+  position.
 - **Starting sends.** A send that starts its own run answers `active` with its `run_id`
   as soon as the host has the prompt, before the landing is confirmed; `delivered` stays
   absent until the receipt confirms it. Only a send still waiting in the module behind
@@ -360,12 +371,15 @@ A page also carries `lineage_id`, `next_from_ordinal` when more rows follow, and
 
 ### Descriptor reads (`media`)
 
-`session.read` and `session.resolve` accept `media: "inline"` (the default, served
-exactly as above) and `media: "descriptors"`; any other value is refused
+`session.read` and `session.resolve` accept `media: "inline"` (the default),
+`media: "blocks"` (stored media), and `media: "descriptors"`; any other value is refused
 `invalid_params {field: "media"}`, and `view: "model"` with descriptors is refused
-naming `media` before any read work. A descriptors entry adds `digest` and
-`part_digests` (one row per part, keyed by index), the content digests of the inline
-row and parts, and replaces large payloads in place with the contract's references:
+naming `media` before any read work. Default reads replace byte-backed media with
+text markers of the exact form `[media not shown: kind=… mime=… bytes=… sha256=<first 12 hex> reason=not_requested]`.
+Tool-result markers are joined with their text parts in order, using one newline.
+A descriptors entry adds `digest` and
+`part_digests` (one row per part, keyed by index), the content digests of the stored
+row and parts, never of the marker rendering, and replaces large payloads in place with the contract's references:
 
 - a `file` part with a base64 `data:` URL keeps every member but its `url`, whose
   value becomes a nested `media_ref` (no part key; the part stays the unit for tags
@@ -394,6 +408,42 @@ version 7 gets its record computed from its body the first time it is read this 
 The records are erased with the session's other content. `session.resolve` with
 descriptors answers the tagged text, or a `text_ref` carrying the part key when it is
 over 256 KiB, with any `range` applied first.
+
+## Attachments and held tool calls
+
+An upload begins on an existing session with `session.upload_begin {mime, bytes,
+sha256}`. `upload_append {upload_id, offset, data}` accepts contiguous base64 chunks
+of at most 2 MiB decoded bytes; `upload_status` reports the accepted byte count.
+`upload_commit` verifies the complete size and SHA-256 before the id can be sent.
+All four methods admit the owner or a plan-named sender. An id from another
+session is indistinguishable from an unknown id, including `gone` on status.
+
+`session.send` accepts ordered `content: [{type: "upload", upload_id}, …]` after
+its prompt text. Every reference is checked before any send record is written.
+Known unsupported model input is `media_unsupported`; missing model facts remain
+unknown. The host receives the files through OpenCode 1's prompt file parts.
+For `tool_result` delivery, the text remains on the carrier's result and the file
+parts follow it in an inserted user message at that same model step. Both are
+replayed from the durable send entry rather than rebuilt from upload requests.
+Prompt-only sends retain their existing prompt body bytes. Committed uploads are
+retained until session expiry or deletion; unreferenced commits are not otherwise
+collected before one hour.
+
+`session.media_read {sha256, offset, length}` serves at most 2 MiB decoded bytes
+per response. A zero-length probe omits `data`; EOF returns empty data, and past
+EOF is invalid. Only digests referenced by this session's history are readable;
+holding a committed upload alone does not grant a read. A digest is referenced when
+a stored message holds it, or when it is an upload whose send's message is in the
+current history: an image OpenCode re-encoded is readable both as the upload sent
+and as the image OpenCode stored.
+
+While a provider's held call awaits its late answer, `run.status` and durable
+`run_status` events carry `held_calls: [{call_key, tool, provider, reason,
+held_at_ms}]`. Empty lists are omitted. The wait has no deadline; provider
+first-reply deadlines do not time out an already-held call. Applying `result`,
+`not_started`, or `expired` removes the call and continues with the corresponding
+tool result. The gateway does not declare this group because Claude Code, not the
+gateway, owns its runs.
 
 ## Tags
 
@@ -511,7 +561,7 @@ A plan's `compaction_item` (`{provider, preset?, params?}`) names the session's
 
 `session.subscribe` streams durable events from the module store as STREAM_DATA frames:
 `admitted`, `send_accepted`, `delivered`, `run_started`, `run_ended`, `message`,
-`retracted`, `adopted` and `landed_late`. Each event carries `kind: "control"` and a `cursor` of the
+`retracted`, `adopted`, `landed_late` and `run_status`. Each event carries `kind: "control"` and a `cursor` of the
 form `{wal_seq, sub_index, epoch?}`. Until the module first repairs a restored store
 (a scrub, described under "Storage and rollback" below), the epoch is absent and old
 heads remain valid across ordinary restarts. Every scrub creates a fresh OS-random
@@ -528,6 +578,11 @@ subscription does not poll: it reads the log when it starts, then waits on the s
 change signal, which the writer raises after each commit that appends events.
 
 ## Storage and rollback
+
+Uploads and ordered send references use the independent `runner_uploads` namespace
+(v1). Both content tables participate in retention fences and the removals journal,
+so restoring a pre-deletion database does not restore deleted uploads. Native held
+answers, durably taken before acknowledgement, are erased by the same retirement.
 
 User-command policy markers and invocation/job records use the separate
 `runner_user_commands` migration namespace (v1), not transcript storage. A missing
@@ -631,7 +686,7 @@ ended run.
 ## 0.3.0 capability and landing matrix
 
 This matrix and the 0.7.0 kit handoff below are historical. The current describe
-surface is listed above; current 0.10.2 live-kit instructions and user-command
+surface is listed above; current 0.12.0 live-kit instructions and user-command
 fixtures are in [the conformance probe README](../probes/harness-llm-runner-conformance/README.md).
 
 Only the groups marked **served** appear in `role.describe`. A refused op gets

@@ -209,7 +209,7 @@ pub(super) fn open_body(
     Ok(
         json!({"op":"route.open","target":RouteTarget::ToolProvider { module_id: module_id.into() },
         "identity":binding, "consumer_identity":identity,
-        "scope":scope.selector(), "role_versions":{"tool-provider":"v1"}}),
+        "scope":scope.selector(), "role_versions":{"tool-provider":"v1"}, "consumer_capabilities":["content/v1","held-reply/v1"]}),
     )
 }
 pub(super) async fn open(

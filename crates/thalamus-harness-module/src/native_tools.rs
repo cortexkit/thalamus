@@ -399,7 +399,29 @@ struct OwnerContext {
     calls: Arc<Mutex<std::collections::HashMap<String, oneshot::Sender<()>>>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
 }
+#[derive(Default, Serialize, Deserialize)]
+struct HeldInbox {
+    cursor: Option<cortexkit_role_tool_provider::late_results::Cursor>,
+    seen: std::collections::BTreeSet<[String; 4]>,
+    results: std::collections::BTreeMap<String, Value>,
+    mixed: bool,
+}
+
+fn held_result(entry: &cortexkit_role_tool_provider::late_results::LateEntry) -> Option<Value> {
+    let text = match entry.kind.as_str() {
+        "result" => return Some(entry.result.clone().unwrap_or_else(|| json!({"content":[{"type":"text","text":format!("The provider retained only the call outcome: {}.", entry.outcome.as_deref().unwrap_or("unknown"))}]}))),
+        "not_started" => "The call never ran.",
+        "expired" => "The call's answer expired.",
+        _ => return None,
+    };
+    Some(json!({"content":[{"type":"text","text":text}],"isError":true}))
+}
+
 struct OwnerLane {
+    intake: Mutex<()>,
+    held: std::sync::Mutex<
+        std::collections::BTreeMap<String, cortexkit_role_llm_runner::run::HeldCall>,
+    >,
     tools: Vec<CatalogTool>,
     module_id: String,
     preset: Option<String>,
@@ -422,6 +444,8 @@ impl Lane {
                 .iter()
                 .map(|entry| {
                     Arc::new(OwnerLane {
+                        intake: Mutex::new(()),
+                        held: Default::default(),
                         tools: entry.tools.clone(),
                         module_id: entry.module_id.clone(),
                         preset: entry.preset.clone(),
@@ -507,6 +531,20 @@ impl Lane {
     pub fn registrations(&self) -> &[Registration] {
         &self.registrations
     }
+    pub fn held_calls(&self) -> Vec<cortexkit_role_llm_runner::run::HeldCall> {
+        self.entries
+            .iter()
+            .flat_map(|entry| {
+                entry
+                    .held
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
     pub fn is_empty(&self) -> bool {
         self.entries.iter().all(|e| e.tools.is_empty())
     }
@@ -522,7 +560,7 @@ impl Lane {
                 })
             })
             .collect();
-        json!({"tools":tools,"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS})
+        json!({"tools":tools,"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS,"held_calls":true})
     }
     pub fn deadline(&self, tool: &CatalogTool, args: &Value) -> u64 {
         OwnerLane::deadline(tool, args)
@@ -560,6 +598,145 @@ impl Lane {
     }
 }
 impl OwnerLane {
+    async fn held_request(
+        &self,
+        route: &Arc<dyn Route>,
+        session: &SessionHandle,
+        body: Value,
+        budget: Duration,
+    ) -> Result<Value, Outcome> {
+        if !route.is_closed() {
+            return route.request(body, budget).await;
+        }
+        // Provider restarts close their old routes. The late-result log belongs
+        // to this module's authenticated identity and the same session scope,
+        // not to a connection, so reopening never dispatches the tool again.
+        let opened = self
+            .provider
+            .open(
+                &self.module_id,
+                Some(&session.native_id.0),
+                Some(&self.scope),
+            )
+            .await?;
+        let result = opened.route.request(body, budget).await;
+        opened.route.close().await;
+        result
+    }
+    async fn await_held(
+        &self,
+        route: &Arc<dyn Route>,
+        session: &SessionHandle,
+        call_id: &str,
+    ) -> Value {
+        use cortexkit_role_tool_provider::late_results::{
+            AckRequest, LateResultsReply, LateResultsRequest,
+        };
+        let checkpoint = format!(
+            "native-held:{}:{}",
+            self.module_id,
+            self.scope.ledger_id().0
+        );
+        loop {
+            let guard = self.intake.lock().await;
+            let mut inbox = self
+                .ledger
+                .lock()
+                .ok()
+                .and_then(|ledger| {
+                    ledger
+                        .adapter_checkpoint::<HeldInbox>(&checkpoint, &session.id)
+                        .ok()
+                })
+                .flatten()
+                .unwrap_or_default();
+            if let Some(result) = inbox.results.get(call_id) {
+                self.held
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(call_id);
+                return result.clone();
+            }
+            let budget = Duration::from_secs(5);
+            let mut request = LateResultsRequest::new().with_limit(100);
+            request.since = inbox.cursor.clone();
+            let answer = self
+                .held_request(
+                    route,
+                    session,
+                    json!({"name":"late_results","arguments":request}),
+                    budget,
+                )
+                .await;
+            match answer {
+                Ok(wire) => {
+                    let wire = wire.get("result").unwrap_or(&wire);
+                    if let Ok(reply) = serde_json::from_value::<LateResultsReply>(wire.clone()) {
+                        for entry in &reply.entries {
+                            let known = self.calls.lock().await.contains_key(&entry.call_key)
+                                || inbox.results.contains_key(&entry.call_key);
+                            let owner = match &self.scope.owner {
+                                subc_protocol::Principal::Reserved { module_id } => {
+                                    format!("reserved:{module_id}")
+                                }
+                                _ => String::new(),
+                            };
+                            if !known
+                                || entry.custodian != format!("reserved:{}", crate::MODULE_ID)
+                                || entry.owner != owner
+                                || entry.scope_ref != self.scope.scope_ref
+                                || entry.scope_epoch != self.scope.epoch
+                                || entry.invocation_id.is_some()
+                            {
+                                // A page can also contain person-command results. Leave its
+                                // acknowledgement to that consumer rather than erasing it.
+                                inbox.mixed = true;
+                                continue;
+                            }
+                            let key = [
+                                self.module_id.clone(),
+                                entry.custodian.clone(),
+                                entry.call_key.clone(),
+                                entry.event_id.clone(),
+                            ];
+                            if inbox.seen.insert(key) {
+                                if let Some(result) = held_result(entry) {
+                                    inbox
+                                        .results
+                                        .entry(entry.call_key.clone())
+                                        .or_insert(result);
+                                }
+                            }
+                        }
+                        inbox.cursor = Some(reply.cursor.clone());
+                        let saved = self.ledger.lock().ok().is_some_and(|mut ledger| {
+                            ledger
+                                .save_adapter_checkpoint(&checkpoint, &session.id, &inbox)
+                                .is_ok()
+                        });
+                        if saved && !inbox.mixed {
+                            let _ = self.held_request(route, session, json!({"name":"late_results.ack","arguments":AckRequest { through:reply.cursor }}), budget).await;
+                        }
+                        if saved && (reply.more || inbox.results.contains_key(call_id)) {
+                            continue;
+                        }
+                    }
+                }
+                Err(Outcome::ProviderError { code, .. })
+                    if code == "cursor_incarnation_changed" =>
+                {
+                    inbox.cursor = None;
+                    if let Ok(mut ledger) = self.ledger.lock() {
+                        let _ = ledger.save_adapter_checkpoint(&checkpoint, &session.id, &inbox);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
     async fn freeze(
         context: OwnerContext,
         module_id: String,
@@ -599,6 +776,8 @@ impl OwnerLane {
         }
         Ok(Arc::new(Self {
             tools,
+            intake: Mutex::new(()),
+            held: Default::default(),
             module_id,
             preset: selection.preset.clone(),
             provider: context.provider,
@@ -679,7 +858,7 @@ impl OwnerLane {
             Ok(route) => route,
             Err(outcome) => return outcome,
         };
-        let (tx, cancelled) = oneshot::channel();
+        let (tx, mut cancelled) = oneshot::channel();
         {
             let mut calls = self.calls.lock().await;
             if self.closed.load(std::sync::atomic::Ordering::Acquire) {
@@ -715,14 +894,29 @@ impl OwnerLane {
                 body["preset"] = json!(preset);
             }
             tokio::select! {
-                _ = cancelled => Outcome::Cancelled,
+                _ = &mut cancelled => Outcome::Cancelled,
                 result = tokio::time::timeout(budget, route.request(body, budget)) => match result {
-                    Ok(Ok(result)) => Outcome::Completed { result },
+                    Ok(Ok(result)) => {
+                        let value = result.get("result").unwrap_or(&result);
+                        if let Some(reason) = value["held"]["reason"].as_str().filter(|_| tool.result_format.as_ref().is_some_and(|f| f.as_str() == "content/v1")) {
+                            self.held.lock().unwrap_or_else(|p| p.into_inner()).insert(call_id.into(), cortexkit_role_llm_runner::run::HeldCall::new(call_id, name, &self.module_id, reason, crate::now().0));
+                            tokio::select! {
+                                _ = &mut cancelled => Outcome::Cancelled,
+                                result = self.await_held(&route, &session, call_id) => Outcome::Completed { result },
+                            }
+                        } else {
+                            Outcome::Completed { result }
+                        }
+                    },
                     Ok(Err(outcome)) => outcome,
                     Err(_) => Outcome::DeadlineExceeded,
                 },
             }
         };
+        self.held
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(call_id);
         self.calls.lock().await.remove(call_id);
         outcome
     }
@@ -778,5 +972,7 @@ pub fn notice_request(
     })
 }
 
+#[cfg(test)]
+mod held_tests;
 #[cfg(test)]
 pub(crate) mod tests;

@@ -718,3 +718,78 @@ async fn a_revert_while_idle_is_read_at_once_with_new_numbers_on_a_new_lineage()
     );
     assert_eq!(tag_of(&after, "a2", 0).as_deref(), Some("§2§"));
 }
+
+#[tokio::test]
+async fn uploads_tool_result_delivery_keeps_files_in_history_and_replay() {
+    use base64::Engine;
+    use cortexkit_role_llm_runner::content_digest::sha256_hex;
+    let mut h = hosted();
+    h.f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let id =
+        h.f.call(
+            &owner(),
+            "session.upload_begin",
+            json!({"mime":"image/png","bytes":3,"sha256":sha256_hex(b"abc")}),
+        )
+        .await
+        .unwrap()["upload_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    h.f.call(&owner(),"session.upload_append",json!({"upload_id":id,"offset":0,"data":base64::engine::general_purpose::STANDARD.encode(b"abc")})).await.unwrap();
+    h.f.call(&owner(), "session.upload_commit", json!({"upload_id":id}))
+        .await
+        .unwrap();
+    let parent = first_user(&h);
+    h.f.host
+        .push_raw(&tool_step("a1", &parent, "c1", false).to_string());
+    let mut params = ordered("media", json!(["tool_result", "steer", "idle_start"]));
+    params["content"] = json!([{"type":"upload","upload_id":id}]);
+    h.f.call(&owner(), "session.send", params).await.unwrap();
+    set_row(&h, 1, &tool_step("a1", &parent, "c1", true));
+    h.f.host.push_raw(&next_step("a2", &parent).to_string());
+    let inserted = |outcome: StepOutcome| -> Vec<Edit> {
+        let StepOutcome::Send(rendered) = outcome else {
+            panic!("step refused: {outcome:?}")
+        };
+        rendered
+            .edits
+            .into_iter()
+            .filter(|edit| matches!(edit, Edit::Insert { .. }))
+            .collect()
+    };
+    let files = inserted(h.step().await);
+    assert_eq!(files.len(), 1);
+    let Edit::Insert { messages, .. } = &files[0] else {
+        unreachable!()
+    };
+    assert_eq!(messages[0]["parts"].as_array().unwrap().len(), 1);
+    assert_eq!(messages[0]["parts"][0]["url"], "data:image/png;base64,YWJj");
+    let page =
+        h.f.call(
+            &owner(),
+            "session.read",
+            json!({"from_ordinal":0,"media":"blocks"}),
+        )
+        .await
+        .unwrap();
+    let stored = holding(&page, "reminder media");
+    assert_eq!(
+        stored[0]["message"]["parts"][1]["url"],
+        "data:image/png;base64,YWJj"
+    );
+    assert_eq!(
+        h.f.call(
+            &owner(),
+            "session.media_read",
+            json!({"sha256":sha256_hex(b"abc"),"offset":0,"length":3})
+        )
+        .await
+        .unwrap()["data"],
+        "YWJj"
+    );
+    h.restart();
+    assert_eq!(inserted(h.step().await), files);
+}

@@ -16,6 +16,11 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_transition",
     "harness_runner_landing_intent",
     "harness_runner_user_command",
+    "harness_runner_upload",
+    "harness_runner_upload_send",
+    "harness_runner_upload_chunk",
+    "harness_runner_upload_digest",
+    "harness_runner_media",
 ];
 
 pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {
@@ -47,6 +52,10 @@ impl Store {
 }
 
 impl Tx<'_> {
+    pub(crate) fn erase_held_inbox(&self, session_id: &str) -> rusqlite::Result<()> {
+        self.tx.execute("DELETE FROM harness_adapter_checkpoint WHERE session=?1 AND adapter LIKE 'native-held:%'", [session_id])?;
+        Ok(())
+    }
     pub fn cleanup_started(&self, lineage: &str) -> rusqlite::Result<bool> {
         self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_cleanup WHERE session_ref=?1 AND lineage=?2)", params![self.session_ref, lineage], |r| r.get(0))
     }
@@ -95,7 +104,7 @@ impl Tx<'_> {
             let old_lineage = match table {
                 "runner_tag_message" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.lineage)"),
                 "harness_runner_send" | "harness_runner_run" | "harness_runner_landing_intent" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=json_extract(NEW.record,'$.lineage'))"),
-                "harness_runner_entry" | "harness_runner_entry_media" | "harness_runner_entry_part" | "harness_runner_lineage" | "harness_runner_run_summary" | "harness_runner_entry_fact" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.lineage)"),
+                "harness_runner_entry" | "harness_runner_entry_media" | "harness_runner_media" | "harness_runner_entry_part" | "harness_runner_lineage" | "harness_runner_run_summary" | "harness_runner_entry_fact" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.lineage)"),
                 "harness_runner_transition" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.new_lineage)"),
                 "harness_compaction_state" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=json_extract(NEW.state,'$.lineage'))"),
                 _ => String::new(),

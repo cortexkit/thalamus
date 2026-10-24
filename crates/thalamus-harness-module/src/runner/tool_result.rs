@@ -129,14 +129,29 @@ fn entry_mid(send_id: &str) -> String {
     format!("thalamus-send-{hex}")
 }
 
-/// The send's own transcript entry: a user message holding its text, marked as the
-/// runner's (see [`DELIVERED_SEND`]).
-fn entry(send_id: &str, native: &str, mid: &str, call_key: &str, text: &str, at: u64) -> String {
+/// The send's own transcript entry: a user message holding its text and ordered
+/// files, marked as the runner's (see [`DELIVERED_SEND`]).
+fn entry(
+    send_id: &str,
+    native: &str,
+    mid: &str,
+    call_key: &str,
+    text: &str,
+    at: u64,
+    files: Vec<Value>,
+) -> String {
     let delivered = EntryDelivery::new(Mode::ToolResult).with_call_key(call_key);
     let mut info = json!({"id": mid, "sessionID": native, "role": "user", "time": {"created": at}});
     info[DELIVERED_SEND] =
         json!({"send_id": send_id, "mode": delivered.mode, "call_key": delivered.call_key});
-    json!({"info": info, "parts": [{"id": format!("runner:{mid}:text"), "type": "text", "text": text}]}).to_string()
+    let mut parts = vec![json!({"id": format!("runner:{mid}:text"), "type": "text", "text": text})];
+    for (index, mut file) in files.into_iter().enumerate() {
+        file["id"] = json!(format!("runner:{mid}:file:{index}"));
+        file["messageID"] = json!(mid);
+        file["sessionID"] = json!(native);
+        parts.push(file);
+    }
+    json!({"info": info, "parts": parts}).to_string()
 }
 
 /// The landings of a lineage's sends, in the order they were delivered.
@@ -176,20 +191,38 @@ pub(super) fn entries_after<'a>(
         .collect()
 }
 
-/// The `append` edits that replay every delivered send of the lineage.
+/// The edits that replay each delivered send's text and files in the lineage.
 fn appends(sends: &[SendRecord], lineage: &str, tx: &store::Tx<'_>) -> rusqlite::Result<Vec<Edit>> {
-    landings(sends, lineage)
-        .into_iter()
-        .map(|(_, landing)| {
-            let position = tx.native_part_position(lineage, &landing.mid, &landing.call_key)?;
-            Ok(Edit::Append {
-                mid: landing.mid.clone(),
-                part: position.ok_or(rusqlite::Error::InvalidQuery)?,
-                text: landing.rendered.clone(),
-                field: Field::Output,
-            })
-        })
-        .collect()
+    let mut edits = Vec::new();
+    for (_, landing) in landings(sends, lineage) {
+        let position = tx.native_part_position(lineage, &landing.mid, &landing.call_key)?;
+        edits.push(Edit::Append {
+            mid: landing.mid.clone(),
+            part: position.ok_or(rusqlite::Error::InvalidQuery)?,
+            text: landing.rendered.clone(),
+            field: Field::Output,
+        });
+        let mut message: Value =
+            serde_json::from_str(&landing.entry).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let files: Vec<_> = message["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|part| part["type"] == "file")
+            .cloned()
+            .collect();
+        if !files.is_empty() {
+            // The text already rides the tool output. Insert only the files after
+            // that result, using the same durable entry on every later model step.
+            message["parts"] = json!(files);
+            edits.push(Edit::Insert {
+                anchor_mid: landing.mid.clone(),
+                position: InsertPosition::After,
+                messages: vec![message],
+            });
+        }
+    }
+    Ok(edits)
 }
 
 /// Moves edits that address the runner's own entries onto the host messages around
@@ -321,7 +354,7 @@ pub(super) fn version(edits: &[Edit]) -> u64 {
 
 impl Runner {
     /// The model-step boundary for tool results. Lands every held send this step's
-    /// fresh tool result can carry, durably, then adds the appends of every send the
+    /// fresh tool result can carry, durably, then adds the text and files of every send the
     /// lineage delivered that way to the engine's view. An `Err` refuses the step: a
     /// view missing an earlier append would change bytes already sent. `None` means
     /// the landing moved the session to a new lineage (a number already shown
@@ -586,7 +619,15 @@ impl Runner {
                             part,
                             call_key: call_key.clone(),
                             rendered: String::new(),
-                            entry: entry(&send.send_id, &native, &entry_mid, &call_key, &text, now),
+                            entry: entry(
+                                &send.send_id,
+                                &native,
+                                &entry_mid,
+                                &call_key,
+                                &text,
+                                now,
+                                self.store.delivery_files(&send.delivery_id)?,
+                            ),
                             entry_mid,
                             at: now,
                         },
