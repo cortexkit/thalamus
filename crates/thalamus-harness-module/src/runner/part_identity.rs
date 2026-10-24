@@ -25,8 +25,8 @@ pub(super) fn replace(
     if !installed {
         return Ok(());
     }
-    // A replacement carries only the two retained windows, including a returning
-    // window after a revert. The lifetime identity index never supplies bodies.
+    // Compare bodies from snapshot.entries and snapshot.history, including when a
+    // revert restores earlier content; do not use runner_compaction_part_map.
     let before = window(snapshot.entries.iter().map(|entry| entry.raw.as_str()))?;
     let after = window(snapshot.history.iter().map(String::as_str))?;
     let before_by_mid: std::collections::BTreeMap<_, _> = before

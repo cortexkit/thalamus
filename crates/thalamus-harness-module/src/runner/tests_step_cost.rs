@@ -205,6 +205,7 @@ async fn window_cost_case(n: usize) -> crate::step_cost::Totals {
                 &session,
                 &[],
                 Some(&store::window::WindowCut {
+                    marker_written_at: None,
                     fold_seed: None,
                     head: None,
                     first_ordinal: first,

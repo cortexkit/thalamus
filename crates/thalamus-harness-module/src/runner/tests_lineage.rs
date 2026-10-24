@@ -156,6 +156,71 @@ async fn revert_below_cut_starts_at_newest_cut_at_or_below() {
 }
 
 #[tokio::test]
+async fn revert_after_cut_descends_from_surviving_prefix_without_renumbering() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    cut(&h, 1, 0).await;
+    let mut kept = row("kept-after-cut");
+    kept["info"]["model"] = json!({"providerID":"p","modelID":"m"});
+    kept["info"]["agent"] = json!("agent");
+    h.f.host.push_raw(&kept.to_string());
+    h.f.host.push_raw(&row("removed-after-cut").to_string());
+    h.f.observe(&h.session_ref()).await;
+    let before = h.read().await;
+    let old = before["lineage_id"].clone();
+    let surviving: Vec<_> = before["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["mid"] != "removed-after-cut")
+        .cloned()
+        .collect();
+    let through = surviving.last().unwrap()["ordinal"].clone();
+    let values = h.f.host.session(|session| {
+        session
+            .rows
+            .iter()
+            .map(|raw| serde_json::from_str::<Value>(raw).unwrap())
+            .take_while(|message| message["info"]["id"] != "removed-after-cut")
+            .collect()
+    });
+    resync(&h.f, values).await;
+    let head = h.f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_ne!(head["lineage_id"], old);
+    assert_eq!(head["first_ordinal"], 1);
+    let after = h.read().await;
+    assert_eq!(after["messages"].as_array().unwrap(), &surviving);
+    let setups: Vec<_> =
+        h.mc.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call["method"] == "compaction.setup")
+            .cloned()
+            .collect();
+    assert_eq!(setups.len(), 3);
+    assert_eq!(setups[2]["params"]["descends_from"]["lineage_id"], old);
+    assert_eq!(
+        setups[2]["params"]["descends_from"]["through_ordinal"],
+        through
+    );
+    h.read().await;
+    assert!(matches!(
+        h.step().await,
+        crate::compaction::service::StepOutcome::Send(_)
+    ));
+    assert_eq!(
+        h.mc.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call["method"] == "compaction.setup")
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
 async fn pre_adoption_cut_runs_setup_again() {
     let h = compaction_tests::hosted();
     h.admit().await;
@@ -163,9 +228,14 @@ async fn pre_adoption_cut_runs_setup_again() {
     *h.mc.setup.lock().unwrap() = Some(
         json!({"answer":"ready","initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},"replacement":[]},"checkpoint":{"tag_checkpoint":40,"cut":"external-tail"}}),
     );
-    let marker = json!({"info":{"id":"external-cut","role":"user"},"parts":[{"type":"compaction","tail_start_id":"external-tail"}]});
+    let marker = json!({"info":{"id":"external-cut","role":"user","time":{"created":11}},"parts":[{"type":"compaction","tail_start_id":"external-tail"}]});
     let summary = json!({"info":{"id":"external-summary","role":"assistant","summary":true,"parentID":"external-cut","time":{"completed":1}},"parts":[{"type":"text","text":"old summary"}]});
-    resync(&h.f, vec![marker, summary, row("external-tail")]).await;
+    let mut tail = row("external-tail");
+    tail["info"]["time"] = json!({"created":22});
+    resync(&h.f, vec![marker, summary, tail]).await;
+    let head = h.f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_eq!(head["cut"]["mid"], "external-cut");
+    assert_eq!(head["cut"]["written_at"], 11);
     let setups: Vec<Value> =
         h.mc.calls
             .lock()
@@ -313,6 +383,7 @@ async fn revert_read_stays_window_sized() {
                         &session,
                         &inputs,
                         Some(&store::window::WindowCut {
+                            marker_written_at: None,
                             fold_seed: None,
                             first_ordinal: first as u64,
                             mid: "native-cut".into(),

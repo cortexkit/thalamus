@@ -814,17 +814,21 @@ impl Runner {
                     head.written_at,
                 ));
             } else {
-                let written_at = self
-                    .store
-                    .snapshot(&session_ref, |tx| tx.message_assignment(&cut.first_mid))?
-                    .ok_or_else(|| {
-                        Refusal::new(
-                            "cut_unreadable",
-                            "window cut has no durable assignment",
-                            None,
-                        )
-                    })?
-                    .written_at;
+                let written_at = match cut.marker_written_at {
+                    Some(written_at) => written_at,
+                    None => {
+                        self.store
+                            .snapshot(&session_ref, |tx| tx.message_assignment(&cut.first_mid))?
+                            .ok_or_else(|| {
+                                Refusal::new(
+                                    "cut_unreadable",
+                                    "window cut has no durable assignment",
+                                    None,
+                                )
+                            })?
+                            .written_at
+                    }
+                };
                 meta = meta.with_cut(cortexkit_role_llm_runner::read::HeadCut::new(
                     cut.mid, cut.digest, written_at,
                 ));

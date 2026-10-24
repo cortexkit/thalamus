@@ -136,6 +136,7 @@ impl Runner {
             ))
             .map_err(|_| UNREADABLE)?;
         let cut = WindowCut {
+            marker_written_at: Some(super::read::written_at(&marker["info"]["time"], self.now())),
             fold_seed: self
                 .store
                 .snapshot(session_ref, |tx| {
@@ -602,8 +603,15 @@ impl Runner {
                         let mut saved = tx.cut_at_marker(mid)?;
                         if let Some(cut) = saved.as_mut() {
                             cut.first_mid = first_mid.into();
+                            cut.marker_written_at.get_or_insert_with(|| {
+                                super::read::written_at(&value["info"]["time"], self.now())
+                            });
                         }
                         Ok(saved.unwrap_or(WindowCut {
+                            marker_written_at: Some(super::read::written_at(
+                                &value["info"]["time"],
+                                self.now(),
+                            )),
                             fold_seed: None,
                             first_ordinal: tx
                                 .message_assignment(first_mid)?

@@ -34,6 +34,8 @@ pub(crate) struct WindowCut {
     pub first_mid: String,
     pub digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_written_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<CutHead>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fold_seed: Option<Value>,
@@ -570,6 +572,7 @@ mod tests {
 
     fn cut(first_ordinal: u64) -> WindowCut {
         WindowCut {
+            marker_written_at: None,
             fold_seed: None,
             head: None,
             first_ordinal,
