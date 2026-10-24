@@ -76,6 +76,9 @@ async-trait = { workspace = true }
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
+# The contract's published session_ref vectors, which head-backup stream names
+# are checked against.
+cortexkit-role-llm-runner = { workspace = true, features = ["test-vectors"] }
 thalamus-high-water = { path = "../thalamus-high-water", features = ["test-support"] }
 rusqlite = { workspace = true, features = ["backup"] }
 tracing-subscriber = "0.3"

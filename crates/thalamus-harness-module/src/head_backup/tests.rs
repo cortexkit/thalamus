@@ -26,6 +26,8 @@ mod identity_tests;
 mod resource_tests;
 #[path = "scan_cache_tests.rs"]
 mod scan_cache_tests;
+#[path = "stream_ref_tests.rs"]
+mod stream_ref_tests;
 
 struct Heads(Vec<Head>);
 impl HeadSource for Heads {
