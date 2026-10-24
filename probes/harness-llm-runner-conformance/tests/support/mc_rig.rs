@@ -6,10 +6,11 @@
 //! bus, OpenCode server (port 9999), configuration or data.
 //!
 //! Every supervised program is staged through `ckdev_binary`. The daemon runs in its
-//! own process group; module processes are recorded while the daemon lives, and
-//! every recorded group, the daemon's group and the harness's OpenCode servers are
-//! stopped on every exit path (`Drop`), including a failed assertion.
+//! own process group. Teardown asks the daemon to close its modules and each
+//! runner to stop its owned hosts; `Drop` requests this path after failed assertions.
 use super::crash::private_dir;
+#[path = "daemon_shutdown.rs"]
+mod daemon_shutdown;
 use cortexkit_bus_testkit::{trust, BusOptions, BusServer, Module};
 use cortexkit_test_support::ckdev_binary;
 use serde_json::{json, Value};
@@ -144,8 +145,8 @@ pub struct Rig {
     pub bus_identity: thalamus_harness_module::process_identity::ProcessIdentity,
     daemon: Mutex<Option<Child>>,
     signer: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Process ids of modules the daemon spawned, recorded while it lives, so their
-    /// groups are stopped even if they outlive it.
+    /// Module process ids observed while the daemon is alive, including restarts.
+    /// These records are not authority to signal a later process with a reused id.
     modules: Mutex<BTreeSet<i32>>,
     pub events: Arc<Mutex<Vec<BusEvent>>>,
     observer: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -720,11 +721,18 @@ sys.exit(status if status >= 0 else 128 - status)
             .collect()
     }
 
-    /// Stop what this rig can prove it started: the observer, the signer, the daemon it
-    /// spawned, and the harness module whose creation the launch wrapper recorded. Other module
-    /// processes the daemon started are reported, not signalled.
+    /// Let the daemon close module connections before stopping local observers.
+    /// Planned shutdown invokes each runner's owned-host stop path, not a PID scan.
+    /// Only the daemon child and creation-recorded harness may be signalled;
+    /// other module processes are reported, never signalled from their saved PIDs.
     pub fn stop(&self) {
         self.record_modules();
+        let shutdown_error = self
+            .daemon
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .and_then(|mut daemon| daemon_shutdown::stop(&mut daemon, true).err());
         if let Some(observer) = self
             .observer
             .lock()
@@ -735,10 +743,6 @@ sys.exit(status if status >= 0 else 128 - status)
         }
         if let Some(signer) = self.signer.lock().unwrap_or_else(|p| p.into_inner()).take() {
             signer.abort();
-        }
-        if let Some(mut daemon) = self.daemon.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            let _ = daemon.kill();
-            let _ = daemon.wait();
         }
         if let Ok(bytes) = std::fs::read(self.root.join("harness-creation.json")) {
             if let Ok(identity) = serde_json::from_slice(&bytes) {
@@ -751,9 +755,9 @@ sys.exit(status if status >= 0 else 128 - status)
         for pid in std::mem::take(&mut *self.modules.lock().unwrap_or_else(|p| p.into_inner())) {
             eprintln!("module process {pid} started by the daemon may be left running; it is not signalled");
         }
-        // OpenCode servers run in their own process groups and outlive a killed
-        // harness. The harness's own inventory sweep removes records of servers that
-        // are gone and reports live ones whose owner is gone; it signals none.
+        // The inventory sweep removes gone-server records and reports live
+        // dead-owner hosts; it signals none. Normal host cleanup belongs to the
+        // owning runner's planned shutdown, or its host owner-socket supervisor.
         let data = self.root.join("data");
         let _ = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -765,6 +769,12 @@ sys.exit(status if status >= 0 else 128 - status)
             }
         })
         .join();
+        if let Some(error) = shutdown_error {
+            eprintln!("KIT_TEARDOWN_FAILURE {error}");
+            if !std::thread::panicking() {
+                panic!("planned daemon shutdown failed: {error}");
+            }
+        }
     }
 }
 

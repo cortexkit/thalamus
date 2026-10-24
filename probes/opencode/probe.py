@@ -260,6 +260,9 @@ def run(discover=False, v2_plugin=False, process_only=False, auth=False):
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from probes.linux_resource_watchdog import guard_entrypoint
+    guard_entrypoint(__file__, "opencode1-probe")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--discover", action="store_true")
     parser.add_argument("--v2-plugin", action="store_true")

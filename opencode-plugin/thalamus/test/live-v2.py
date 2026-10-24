@@ -202,6 +202,9 @@ class LiveBridgeV2(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+    from probes.linux_resource_watchdog import guard_entrypoint
+    guard_entrypoint(__file__, "opencode-plugin-live-v2")
     reaper = ProcessGroupManager("opencode-plugin-live-v2")
     reaper.cleanup()
     print("Python", sys.version.split()[0], flush=True)

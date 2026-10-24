@@ -160,6 +160,10 @@ not exercised live).
 
 ## Published source requirements
 
+The source-line map below was recorded against older published versions. Treat
+its versioned links as historical; consult the currently pinned kit and runner
+versions for current API signatures and requirements.
+
 Paths below are relative to the downloaded registry package
 `cortexkit-role-llm-runner-conformance-0.7.0/`, unless another package is named:
 
@@ -236,19 +240,118 @@ caches. Set `LINUX_KIT_EVIDENCE` to choose another absolute durable directory. C
 the evidence out before an ephemeral remote checkout is removed; remote writes
 are not copied into the Mac worktree automatically.
 
-The pinned kit 0.12.0 has a per-case progress observer, which this probe doesn't
-use yet. Instead, the wrapper emits
-timestamped suite heartbeats and adapter session/spawn events, snapshots live logs
-under the evidence directory's `inflight/` subdirectory every 15 seconds, and prints
-recent daemon/module logs every three minutes. These are diagnostic snapshots, not
-individual case outcomes or consistent database backups.
+The pinned kit 0.12.0 supplies per-case progress callbacks. The driver uses
+`run_suite_with` to emit `KIT_CASE_START` and `KIT_CASE_END`. At each case end the
+adapter requests planned shutdown of every still-live instance's daemon, allowing
+30 seconds for the daemon's 25-second module-shutdown budget. Closing the module
+connection runs the runner's shutdown hook and each owned host's stop ladder.
+Directly signalling the harness would bypass that hook and is not normal cleanup.
+The kit retains its main handle across cases, so `rig.rs` lazily relaunches its
+stopped daemon on the same durable root when the next case opens a route.
+`mc_rig.rs` likewise requests planned daemon shutdown before dropping its local
+observer and signer. `Drop` remains a fallback for failed assertions.
 
-The evidence directory's `host-samples.jsonl` records live `opencode serve` PIDs every
-30 seconds. A host belongs to this run when its environment contains a path under
-`THALAMUS_CONFORMANCE_SCRATCH`. The harness module's runner retains idle hosts until
-session deletion/expiry or module shutdown; it has no general idle-host unload
-policy. A long kit run can therefore accumulate many servers. Run only one heavy
-suite at a time and retain the samples when interpreting resource failures.
+Crash cuts still deliberately kill the harness rather than run planned shutdown.
+The existing dead-owner inventory sweep remains as an adapter fallback, but it
+is not a production crash-cleanup guarantee: recovery can report orphaned hosts
+without stopping them. Such hosts can remain until the production supervisor
+watching each host's owner socket stops its child when the harness module dies.
+The watchdog below is the backstop in the meantime. Zero survivors across crash
+cases must be proven by a full conformance-kit run after both the adapter and
+production host-exit changes land, not inferred from ordinary-case shutdown tests.
+
+Both Linux wrappers run their whole script under
+`probes/linux_resource_watchdog.py`; this includes builds and every subsequent
+suite, not a separate unchecked phase. `resource.log` contains `KIT_SERVER_COUNT`
+lines every five seconds and at case boundaries, with the current case, server
+count, summed descendant RSS, available machine memory and five largest owned
+processes. `KIT_CASE_SERVER_PEAK` records the sampled peak for each kit case.
+The watchdog walks `/proc/<pid>/stat` parent links from its own PID before reading
+any process names. It is a Linux child subreaper, so a crashed harness's orphaned
+servers stay in the run's tree even if they start their own sessions/groups.
+No global name search or environment-path ownership heuristic is used.
+
+The fixed caps are named once each in `probes/linux_resource_watchdog.py`:
+
+| Constant | Cap decision |
+| --- | --- |
+| `MAX_OPENCODE_SERVERS = 24` | Stop above 24 live owned OpenCode processes; clients count conservatively too. |
+| `MAX_DESCENDANT_RSS_BYTES = 16 * 1024**3` | Stop above 16 GiB summed RSS for **all** live descendants, including daemon/build children. |
+| `MIN_AVAILABLE_MEMORY_BYTES = 16 * 1024**3` | Stop below 16 GiB machine `MemAvailable`. |
+
+Exactly 24 servers or 16 GiB RSS is allowed; exactly 16 GiB available is allowed.
+`POLL_INTERVAL_SECONDS = 5` controls the sampling interval. A breach prints
+`KIT_RESOURCE_CAP` with the offending metric(s), case, counts and largest
+processes, terminates only the unreaped direct child, and exits **86**.
+If that child ignores TERM, only that same child receives KILL after five seconds.
+The watchdog never signals discovered server PIDs or process groups: its child
+must be a kit/probe driver, not a server or a wrapper that execs a server. It stops
+immediately on monitor failure too; a broken monitor cannot authorize an uncapped
+suite. Remaining descendants belong to the runner's job teardown, not a host sweep
+by the watchdog. Job-level PID-namespace teardown is external to the watchdog;
+the Linux kernel kills the namespace's remaining processes when its init exits
+([pid_namespaces(7)](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html)).
+
+Timestamped suite heartbeats and adapter session/spawn events remain. Live logs
+are snapshotted under `inflight/` every 15 seconds and recent daemon/module logs
+are printed every three minutes. These are diagnostic snapshots, not consistent
+database backups. Run only one heavy suite at a time.
+
+**Other live OpenCode launchers.**
+
+The following additional Linux-capable command entrypoints bootstrap the same
+watchdog (it is a no-op on macOS). Some remain local/interactive probes requiring
+`lsof`, PTY access or an explicitly supplied Linux binary; adding the cap does not
+remove those prerequisites:
+
+- `probes/opencode/probe.py`
+- `probes/opencode2/probe.py`
+- `probes/opencode-agent-data/probe.py run`
+- `probes/opencode2/question_surface.py`
+- `probes/opencode/question_surface_probe.mjs`
+- `probes/opencode-scaling/drive.py` (otherwise documented as a Mac benchmark)
+- `probes/opencode-scaling/seed.py` (a one-shot real-OpenCode import)
+- `opencode-plugin/thalamus/test/live.py`
+- `opencode-plugin/thalamus/test/live-v2.py`
+- `opencode-plugin/thalamus/test/mc-ui-live.py`
+
+`probes/real-daemon-linux.sh` is guarded too, although its default real-daemon
+integration selection does not itself require OpenCode. The Python probes'
+`process_guard.py`/`host.py` helpers and the scaling rig's `owner-watch.sh` are
+launch helpers inside these runs, not additional job entrypoints. The Linux fetch
+script only stages the binary; the v2 installer checks its version. Production host code and ignored
+Rust live tests are reached through the guarded suite drivers above. For an
+alternative raw Cargo or `python -m unittest` live invocation, wrap the **driver**
+explicitly, never the OpenCode executable itself:
+
+```sh
+python3 probes/linux_resource_watchdog.py --log /durable/evidence/resource.log \
+  --case selected-live-test -- cargo test <the selected live-test arguments>
+```
+
+The resource regression gate needs no OpenCode, private daemon or full kit. Run
+`python3 -m unittest discover -s probes -p test_linux_resource_watchdog.py -v`
+with `runon: "linux,4c"`. It includes fake-proc boundary/walk tests and one real
+25-server stand-in tree, including orphan adoption and an unaffected sibling.
+Cold test workers can have less than 16 GiB total memory, so that stand-in fixture
+isolates **only** its available-memory input to reach the real server-count cap;
+low-memory decisions are independently covered by fake-proc tests. Its processes
+start no servers or network listeners. Kit 0.12.0 has no case-selection API, so do
+not mistake Cargo's single outer-test filter for a bounded subset of kit cases.
+
+To run a named subset of kit cases on Linux, use `filtered-kit.sh`:
+
+```
+KIT_CASES=attachments_restart_gone,crash_at_Terminal \
+  probes/harness-llm-runner-conformance/filtered-kit.sh
+```
+
+It runs under the same resource watchdog. It extracts the kit crate the lockfile pins,
+checks that crate's checksum, and filters only the loop over the kit's cases, so case
+bodies and assertions stay unchanged. It needs network access to fetch the pinned
+daemon and OpenCode. The kit's whole-suite verdict passes only when a crash case
+killed a real process. So a selection with no crash case is judged by its selected
+cases' own outcomes, and any `FAIL` still fails the run.
 
 For future offline jobs, run `probes/opencode-linux/fetch.sh` once on the Mac. It
 only downloads and verifies, never executes, the Linux binary, staging it at

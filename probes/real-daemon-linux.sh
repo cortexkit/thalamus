@@ -29,6 +29,11 @@ jobs=${LINUX_DAEMON_JOBS:-16}
 evidence="${LINUX_DAEMON_EVIDENCE:-$root/.cortexkit/internal-docs/investigations/real-daemon-linux-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 mkdir -p "$evidence"
 evidence="$(cd "$evidence" && pwd)"
+export LINUX_DAEMON_EVIDENCE="$evidence"
+if [[ ${KIT_RESOURCE_WATCHDOG_PID:-} != "$PPID" ]]; then
+    exec python3 "$root/probes/linux_resource_watchdog.py" --log "$evidence/resource.log" \
+        --case real-daemon -- bash "$root/probes/real-daemon-linux.sh" "$repository" "$@"
+fi
 work="$(mktemp -d "${TMPDIR:?}/real-daemon-linux.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 sub="$work/sub"
@@ -65,7 +70,7 @@ PY
 export THALAMUS_SUBCONSCIOUS_BIN
 set +e
 cargo nextest run --locked "${packages[@]}" -j "$jobs" -E 'kind(test)' \
-    --run-ignored=all --no-fail-fast 2>&1 | tee "$evidence/nextest.log"
+    --run-ignored=all --no-fail-fast --no-capture 2>&1 | tee "$evidence/nextest.log"
 status=${PIPESTATUS[0]}
 set -e
 printf 'nextest exit status: %s\n' "$status" | tee "$evidence/status.txt"

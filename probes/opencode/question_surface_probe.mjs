@@ -10,6 +10,15 @@ import { spawn, spawnSync } from "node:child_process";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const runtime = path.join(here, ".question-surface-runtime");
+if (process.platform === "linux" && process.env.KIT_RESOURCE_WATCHDOG_PID !== String(process.ppid)) {
+  const repository = path.resolve(here, "../..");
+  const log = path.join(repository, ".cortexkit/internal-docs/investigations", `linux-resource-question-surface-${Date.now()}.log`);
+  const result = spawnSync("python3", [path.join(repository, "probes/linux_resource_watchdog.py"),
+    "--log", log, "--case", "opencode1-question-surface", "--",
+    process.execPath, fileURLToPath(import.meta.url), ...process.argv.slice(2)], { stdio: "inherit" });
+  if (result.error) throw result.error;
+  process.exit(result.status ?? 1);
+}
 const [command = "help", label = "case", ...args] = process.argv.slice(2);
 if (!/^[a-z0-9-]+$/.test(label)) throw new Error("Use an alphanumeric case label");
 const root = path.join(runtime, label);

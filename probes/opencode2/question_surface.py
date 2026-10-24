@@ -294,4 +294,7 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from probes.linux_resource_watchdog import guard_entrypoint
+    guard_entrypoint(__file__, "opencode2-question-surface")
     main()
