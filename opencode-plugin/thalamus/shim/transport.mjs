@@ -113,6 +113,9 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
     }
     if (!Number.isSafeInteger(reply.seq) || reply.seq < 0) throw failure("invalid_reply");
     seq = Math.max(seq, reply.seq);
+    // An ACK can fence an in-flight watch without carrying its full view. Push the
+    // ACK's cut_ready bit so the next model hook can request the native cut marker.
+    if (!reply.lineage && typeof reply.cut_ready === "boolean") push({ seq: reply.seq, cut_ready: reply.cut_ready });
   }
   async function post(route, fields, encoded) {
     const request = { ...envelope(), ...fields };

@@ -34,6 +34,7 @@ mod route;
 
 use cortexkit_role_llm_runner_conformance::{Reply, RunnerRoute};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -485,6 +486,45 @@ fn texts(entry: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Capture the identities Magic Context fences at publication, without exporting
+/// transcript text. Blob payloads are represented only by byte count and SHA-256.
+fn mc_firing_snapshot(rig: &mc_rig::Rig, session_ref: &str) -> Value {
+    fn rows(conn: &rusqlite::Connection, sql: &str, key: &str) -> Vec<Value> {
+        let mut statement = conn.prepare(sql).unwrap();
+        let columns = statement.column_count();
+        statement.query_map([key], |row| {
+            Ok(Value::Array((0..columns).map(|i| match row.get_ref(i).unwrap() {
+                rusqlite::types::ValueRef::Null => Value::Null,
+                rusqlite::types::ValueRef::Integer(n) => json!(n),
+                rusqlite::types::ValueRef::Real(n) => json!(n),
+                rusqlite::types::ValueRef::Text(t) => json!(String::from_utf8_lossy(t)),
+                rusqlite::types::ValueRef::Blob(bytes) => json!({"bytes":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}),
+            }).collect()))
+        }).unwrap().map(Result::unwrap).collect()
+    }
+    let mut snapshots = Vec::new();
+    for file in rig.stores_with("mc_async_compaction") {
+        let conn =
+            rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        let mappings = rows(&tx, "SELECT p.conv_key,p.engine_namespace,p.lineage_id,p.project_root,p.session,p.harness FROM mc_provider_conversations_v2 p JOIN mc_async_compaction a ON json_extract(a.conversation_key,'$[0]')=p.project_root AND json_extract(a.conversation_key,'$[1]')=p.session AND json_extract(a.conversation_key,'$[2]')=p.harness WHERE a.session_ref=?1", session_ref);
+        for mapping in mappings {
+            let key = mapping[0].as_str().unwrap();
+            let namespace = mapping[1].as_str().unwrap();
+            snapshots.push(json!({
+                "mapping":mapping,
+                "historian":rows(&tx,"SELECT session_id,json_extract(meta,'$.historian.state'),json_extract(meta,'$.historian.firing_seq'),json_extract(meta,'$.historian.chunk_range'),json_extract(meta,'$.historian.selected_range_identities') FROM mc_cache_state WHERE session_id=?1",namespace),
+                "identities":rows(&tx,"SELECT mid,identities FROM mc_block_identities WHERE session_id=?1 ORDER BY mid",namespace),
+                "messages":rows(&tx,"SELECT lineage_id,ordinal,mid,CAST(message_bytes AS BLOB) FROM mc_provider_messages_v1 WHERE conv_key=?1 ORDER BY lineage_id,ordinal",key),
+                "read_index":rows(&tx,"SELECT ordinal,index_json FROM mc_async_compaction_entries WHERE session_ref=?1 ORDER BY ordinal",session_ref),
+            }));
+        }
+        tx.commit().unwrap();
+    }
+    json!(snapshots)
+}
+
 /// Drive turns until Magic Context's historian fires, then follow its fold through the
 /// runner: the historian request at the scripted model, the view that cuts the
 /// session, its application at a step boundary, the native marker after it, and the
@@ -519,6 +559,7 @@ async fn fold(
         format!("Magic Context session_id (runner session_ref): {session_ref}"),
     );
     let trace = ViewTrace::start(rig.clone(), session_ref.clone());
+    let historian_response = model.hold_historian_response();
     let start = model.seen().len();
     let announcements_before = rig.events_ending(view_ready).len();
     // The session's lineage and window start before any cut, so the cut this fold should
@@ -608,6 +649,10 @@ async fn fold(
         ),
     );
 
+    let firing_before = read_all(route).await.ok();
+    let mc_before = mc_firing_snapshot(rig, &session_ref);
+    drop(historian_response);
+
     // A historian publish adds a summary without rebuilding the history head.
     // A request in the force band asks Magic Context to rebuild the head with
     // that summary included, advancing the covered ordinal and permitting a cut.
@@ -625,6 +670,29 @@ async fn fold(
         rig.events_ending(view_ready).len() > announcements_before && newer().is_some()
     })
     .await;
+    if let (Some(before), Ok(after)) = (firing_before, read_all(route).await) {
+        let rows: Vec<Value> = before["messages"].as_array().into_iter().flatten().map(|entry| {
+            let next = after["messages"].as_array().into_iter().flatten().find(|next|next["mid"]==entry["mid"]);
+            let bytes = serde_json::to_vec(&entry["message"]).unwrap();
+            let after_bytes = next.map(|next|serde_json::to_vec(&next["message"]).unwrap());
+            json!({"mid":entry["mid"],"ordinal":entry["ordinal"],"before_sha256":format!("{:x}",Sha256::digest(&bytes)),"after_sha256":after_bytes.as_ref().map(|bytes|format!("{:x}",Sha256::digest(bytes))),"before_bytes":bytes.len(),"after_bytes":after_bytes.as_ref().map(Vec::len),"same_message":after_bytes.as_ref()==Some(&bytes),"same_tags":next.is_some_and(|next|next["tags"]==entry["tags"]),"before_tags":entry["tags"],"after_tags":next.map(|next|&next["tags"])})
+        }).collect();
+        report.note(7, format!("historian firing read snapshots: {}", json!({"before_lineage":before["lineage_id"],"after_lineage":after["lineage_id"],"all_messages_equal":rows.iter().all(|row|row["same_message"]==true),"all_tags_equal":rows.iter().all(|row|row["same_tags"]==true),"messages":rows})));
+    }
+    report.note(
+        7,
+        format!(
+            "historian identity snapshots: {}",
+            json!({"before":mc_before,"after":mc_firing_snapshot(rig,&session_ref)})
+        ),
+    );
+    for line in rig
+        .mc_log_lines("historian firing failed")
+        .into_iter()
+        .skip(failed_before)
+    {
+        report.note(7, format!("Magic Context's log: `{line}`"));
+    }
     report.check(
         7,
         "historian_view_published",

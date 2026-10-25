@@ -52,6 +52,8 @@ pub struct BatchAck {
     pub acknowledged_withdrawals: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut_ready: Option<bool>,
 }
 #[derive(Debug, Serialize)]
 pub struct ProofAck {

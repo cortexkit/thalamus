@@ -324,7 +324,7 @@ impl Runner {
             .collect();
         let mut landed = false;
         let mut closed_result = false;
-        let (assigned, commit_seq) = self
+        let (assigned, commit_seq, cut_ready) = self
             .store
             .write(session_ref, |tx| {
                 if let Some(base) = &batch.base {
@@ -535,6 +535,7 @@ impl Runner {
                         })
                         .collect::<Vec<_>>(),
                     seq,
+                    state["cut_ready"].as_bool(),
                 ))
             })
             .map_err(|error| {
@@ -629,6 +630,7 @@ impl Runner {
             acknowledged_proofs,
             acknowledged_withdrawals,
             seq: Some(commit_seq),
+            cut_ready,
         })
     }
 }

@@ -173,6 +173,35 @@ async fn ride_applied_cut_reaches_the_window_handshake() {
 }
 
 #[tokio::test]
+async fn cut_ready_is_carried_by_the_ack_that_fences_its_watch() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let key = h.session_ref();
+    h.f.runner.open(&key).await.unwrap();
+    let view = h.summary_view(1, 0, true).await;
+    h.deliver(&view).await;
+    let session = h.f.runner.session(&key).unwrap().unwrap();
+    let ack =
+        h.f.runner
+            .batch(
+                &key,
+                Batch {
+                    lineage: session.lineage,
+                    base: None,
+                    messages: vec![],
+                    steps: vec![],
+                    refusal: None,
+                    resync: None,
+                },
+            )
+            .await
+            .unwrap();
+    let ack = serde_json::to_value(ack).unwrap();
+    assert!(ack["seq"].is_u64());
+    assert_eq!(ack["cut_ready"], true);
+}
+
+#[tokio::test]
 async fn suffix_revert_raises_history_version_expires_removed_cursor_and_ends_history() {
     let h = compaction_tests::hosted();
     h.admit().await;

@@ -52,6 +52,7 @@ pub struct State {
     /// Pause one ordinary response so the probe can read the same finished window
     /// the request saw, before the new assistant response becomes part of it.
     hold_next: Option<(std::sync::mpsc::Receiver<()>, Arc<AtomicBool>)>,
+    hold_historian: Option<(std::sync::mpsc::Receiver<()>, Arc<AtomicBool>)>,
 }
 
 pub type Shared = Arc<Mutex<State>>;
@@ -129,6 +130,18 @@ impl Model {
         state.hold_next = Some((wait, pending.clone()));
         ResponseHold { release, pending }
     }
+
+    pub fn hold_historian_response(&self) -> ResponseHold {
+        let (release, wait) = std::sync::mpsc::channel();
+        let pending = Arc::new(AtomicBool::new(true));
+        let mut state = self.shared.lock().unwrap();
+        assert!(
+            state.hold_historian.is_none(),
+            "a historian response is already held"
+        );
+        state.hold_historian = Some((wait, pending.clone()));
+        ResponseHold { release, pending }
+    }
 }
 
 impl Drop for Model {
@@ -202,10 +215,11 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
             max_tokens: body["max_tokens"].as_u64(),
             historian: historian.filter(|_| refusal.is_none()),
         });
-        let held = historian
-            .is_none()
-            .then(|| state.hold_next.take())
-            .flatten();
+        let held = if historian.is_some() {
+            state.hold_historian.take()
+        } else {
+            state.hold_next.take()
+        };
         let (status, payload, content_type) = match refusal {
             Some(text) => (
                 400,

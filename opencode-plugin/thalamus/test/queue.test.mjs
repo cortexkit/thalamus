@@ -6,6 +6,7 @@ import { once } from "node:events";
 import test from "node:test";
 import { createQueue, QUEUE_BYTES, QUEUE_MESSAGES } from "../shim/queue.mjs";
 import { connect } from "../shim/transport.mjs";
+import { createShim } from "../shim/index.mjs";
 
 const immediate = () => new Promise(setImmediate);
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
@@ -406,6 +407,56 @@ test("a_batch_ack_fences_an_older_in_flight_watch_before_retiring_proofs", async
   }
 });
 
+
+test("a_batch_ack_keeps_cut_readiness_when_it_fences_an_in_flight_watch", async () => {
+  const watching = deferred();
+  const acknowledged = deferred();
+  const fresh = deferred();
+  const states = [];
+  const after = [];
+  let cuts = 0;
+  let held;
+  const server = createServer(async (request, response) => {
+    const url = new URL(request.url, "http://localhost");
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const value = request.method === "GET" ? Object.fromEntries(url.searchParams) : JSON.parse(Buffer.concat(chunks));
+    const reply = { protocol_version: 4, request_id: value.request_id };
+    if (url.pathname.endsWith("open")) Object.assign(reply, { seq: 1, lineage: "l", first_ordinal: 0, cut: null, checkpoint: 0, view: { view_version: 0, edits: [] }, acked: null, render_tags: false });
+    else if (url.pathname.endsWith("watch")) {
+      after.push(+value.after_seq);
+      if (after.length === 1) { held = { response, reply }; watching.resolve(); return; }
+      if (after.length > 2) return;
+      Object.assign(reply, { seq: 4, pending_landings: [] });
+    } else if (url.pathname.endsWith("cut")) { cuts++; Object.assign(reply, { nothing: true }); }
+    else Object.assign(reply, { seq: 3, cut_ready: true, accepted: true, assigned: value.messages.map((m, i) => ({ mid: m.mid, ordinal: i })) });
+    response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(reply));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const settings = { origin: `http://127.0.0.1:${server.address().port}`, token: "secret" };
+  const shim = createShim({ connect: (options, session, callbacks) => connect(options, session, {
+    ...callbacks,
+    push: (state) => { states.push(state); callbacks.push(state); if (state.seq === 4) fresh.resolve(); },
+    acknowledge: (reply) => { callbacks.acknowledge(reply); acknowledged.resolve(); },
+  }) });
+  const raw = () => [{ info: { id: "m", role: "user" }, parts: [{ id: "p", type: "text", text: "hello" }] }];
+  try {
+    await shim.step(settings, "s", raw());
+    await watching.promise;
+    await acknowledged.promise;
+    held.response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ...held.reply, seq: 2, cut_ready: true, pending_landings: [{ id: "stale" }] }));
+    await fresh.promise;
+    await shim.step(settings, "s", raw());
+    assert.equal(cuts, 1, "the next step must attempt the prepared cut handshake");
+    assert.equal(states.find((state) => state.seq === 3)?.cut_ready, true);
+    assert.equal(states.some((state) => state.seq === 2), false);
+    assert.deepEqual(after.slice(0, 2), [1, 3]);
+  } finally {
+    shim.forget("s"); server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
 
 test("a_two_mib_live_argument_uses_chunks_and_preserves_its_live_flag", async () => {
   const chunks = [];
