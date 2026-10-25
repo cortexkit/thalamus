@@ -455,6 +455,18 @@ impl Tx<'_> {
     ) -> rusqlite::Result<Option<(String, Option<String>)>> {
         self.tx.query_row("SELECT run_id,delivered_as FROM harness_runner_mid_owner WHERE session_ref=?1 AND mid=?2",params![self.session_ref,mid],|row| Ok((row.get(0)?,row.get(1)?))).optional()
     }
+    pub(crate) fn has_active_run(&self, lineage: &str) -> rusqlite::Result<bool> {
+        // Keep the live-state predicate so SQLite can use the partial index,
+        // then distinguish an active run from accepted future inputs.
+        self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_run WHERE session_ref=?1
+             AND json_extract(summary,'$.lineage')=?2
+             AND json_extract(summary,'$.state') IN ('active','pending')
+             AND json_extract(summary,'$.state')='active')",
+            params![self.session_ref, lineage],
+            |row| row.get(0),
+        )
+    }
     pub(crate) fn message_sender(&self, mid: &str) -> rusqlite::Result<Option<String>> {
         // A steer may join another principal's run. Join the exact native receipt,
         // not the run owner, and keep this metadata outside the stored message.

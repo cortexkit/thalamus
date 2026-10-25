@@ -1036,6 +1036,23 @@ async fn queued_steer_staging_precedes_the_next_owner_input() {
         .session(|session| serde_json::from_str(session.rows.last().unwrap()).unwrap());
     batch(&f, vec![answer], vec![]).await;
     call(&f, "session.send", json!({"send_id":"waiting","prompt":"queued reminder","delivery":["tool_result","turn_system","steer"]})).await;
+    // The live shim stages watch offers even while the host is idle. Exercise
+    // that event before the owner input, not only after the send returns.
+    let idle = f.runner.open(&key()).await.unwrap();
+    let staged = ["pending_landings", "pending_steers"]
+        .into_iter()
+        .flat_map(|name| idle.fields[name].as_array().into_iter().flatten())
+        .map(|offer| offer["id"].as_str().unwrap().to_owned())
+        .collect();
+    batch(
+        &f,
+        vec![],
+        vec![Step {
+            staged,
+            ..Default::default()
+        }],
+    )
+    .await;
     let next = call(&f, "session.send", send("next owner input", "next")).await;
     assert_eq!(
         next["state"], "pending",

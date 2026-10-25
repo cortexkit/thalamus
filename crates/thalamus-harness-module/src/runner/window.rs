@@ -298,6 +298,7 @@ impl Runner {
             })) };
             let limits = super::run_params::of_session(&session.frozen);
             let mut sends = tx.live_sends::<super::SendRecord>()?;
+            let has_active_run = tx.has_active_run(&session.lineage)?;
             let mut pending = std::collections::BTreeMap::new();
             let mut withdrawals = Vec::new();
             let mut steers = Vec::new();
@@ -314,7 +315,9 @@ impl Runner {
                     }
                 }
                 if !send.delivery.is_empty() || send.prompt.is_none() { continue; }
-                if !order.tool_result_passed && order.modes.first() == Some(&cortexkit_role_llm_runner::delivery_order::Mode::ToolResult) {
+                // An idle tool-result offer would defer fallback until the next
+                // owner's model step, racing that step's final response.
+                if has_active_run && !order.tool_result_passed && order.modes.first() == Some(&cortexkit_role_llm_runner::delivery_order::Mode::ToolResult) {
                     let files = tx.delivery_files(&send.delivery_id)?;
                     let file_message = if files.is_empty() { Value::Null } else {
                         let native = session.host.as_ref().map_or("", |host| host.native_id.0.as_str());
