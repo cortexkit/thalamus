@@ -14,6 +14,7 @@ pub(super) struct Lifecycle {
 struct Activity {
     event_at: u64,
     version: u64,
+    entries: u64,
     idle_since: Option<u64>,
 }
 
@@ -56,14 +57,27 @@ impl Runner {
         state: host::HostState,
     ) -> Option<u64> {
         let now = self.now();
+        // History versions change on rewrites, not appends. The stored entry count
+        // also records progress when the independent display-event queue is late.
+        let entries = match self
+            .store
+            .snapshot(reference, |tx| tx.entry_catalog(&session.lineage))
+        {
+            Ok(catalog) => catalog.entry_count,
+            Err(_) => {
+                self.host_activity(reference);
+                return None;
+            }
+        };
         let mut sessions = self
             .lifecycle
             .sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let activity = sessions.entry(reference.into()).or_default();
-        if activity.version != session.history_version {
+        if activity.version != session.history_version || activity.entries != entries {
             activity.version = session.history_version;
+            activity.entries = entries;
             activity.event_at = now;
             activity.idle_since = None;
         }

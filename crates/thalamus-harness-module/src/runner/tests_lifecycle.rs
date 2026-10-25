@@ -381,3 +381,67 @@ async fn new_events_reset_the_idle_backstop_and_busy_hosts_have_no_deadline() {
         "interrupted"
     );
 }
+
+#[tokio::test]
+async fn a_new_finished_batch_resets_the_backstop_without_display_events() {
+    let f = fixture();
+    let reply = f
+        .call(&owner(), "session.send", send("stuck", "batch-progress"))
+        .await
+        .unwrap();
+    let host = f.host.only();
+    f.host.sessions.lock().unwrap().get_mut(&host).unwrap().busy = false;
+    f.runner.sweep().await;
+    advance(&f, 299_999);
+    let parent = f
+        .host
+        .session(|s| serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"].clone());
+    let message = json!({"info":{"id":"fresh-progress","role":"assistant","parentID":parent,
+        "finish":"unknown","time":{"created":5,"completed":6}},
+        "parts":[{"id":"fresh-text","type":"text","text":"new committed progress"}]});
+    f.host.push_raw(&message.to_string());
+    let lineage = f.runner.session(&key()).unwrap().unwrap().lineage;
+    f.runner
+        .batch(
+            &key(),
+            Batch {
+                lineage,
+                base: None,
+                messages: vec![Message {
+                    mid: "fresh-progress".into(),
+                    live: false,
+                    point_read: false,
+                    digest: store::transcript::digest(&message),
+                    tags: vec![],
+                    tag_rendered: Some(false),
+                    message,
+                }],
+                steps: vec![],
+                refusal: None,
+                resync: None,
+            },
+        )
+        .await
+        .unwrap();
+    advance(&f, 2);
+    f.runner.sweep().await;
+    let run: RunRecord = f
+        .runner
+        .store
+        .snapshot(&key(), |tx| tx.run_state(reply["run_id"].as_str().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        run.state, "active",
+        "a new batch did not reset the idle deadline"
+    );
+    advance(&f, 299_999);
+    f.runner.sweep().await;
+    let run: RunRecord = f
+        .runner
+        .store
+        .snapshot(&key(), |tx| tx.run_state(reply["run_id"].as_str().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.state, "interrupted");
+}

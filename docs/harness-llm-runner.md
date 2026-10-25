@@ -232,6 +232,8 @@ records, including unknown outcomes, expire after 24 hours or at session end.
   the published status/result shapes are unchanged. Both timers run on the module
   watcher and existing events delivered outside a model step, never by waiting
   on the model transform or reading whole histories.
+  The committed entry count also resets the watchdog, so finished batches cannot
+  be mistaken for silence when the independent display-event channel is delayed.
   A batch still in flight when its host parks is refused as `host_parked`, without
   acknowledging its messages; the normal relaunch/open replay retains each native
   message exactly once. A proof retried after its owning run or send became terminal
