@@ -89,14 +89,16 @@ async fn queue_steer(f: &Fixture) -> Value {
 async fn send_status_and_resend_keep_the_joined_run_after_restart() {
     let mut f = fixture();
     let params = queue_steer(&f).await;
-    let joined = f
+    let starting = f
         .call(&owner(), "session.send", send("next run", "next"))
         .await
         .unwrap();
+    assert_eq!(starting["state"], "pending");
     let session_ref = owner().session_ref().unwrap();
     f.runner.observe_locked(&session_ref).await;
     f.confirm_step().await;
     let reply = status(&f, "queued").await;
+    let joined = status(&f, "next").await;
     assert_eq!(reply["delivered"]["as"], "step", "{reply}");
     assert!(reply["delivered"]["ref"].is_string());
     assert_eq!(reply["run_id"], joined["run_id"]);
@@ -185,13 +187,14 @@ async fn send_status_unconfirmed_steer_keeps_unknown_and_the_joined_run() {
     let mut f = fixture();
     let params = queue_steer(&f).await;
     let request = json!({"method":"session.send","params":send("next", "next")});
-    let joined: Value = serde_json::from_str(
+    let starting: Value = serde_json::from_str(
         &f.runner
             .dispatch(&owner(), request.to_string().as_bytes())
             .await
             .unwrap(),
     )
     .unwrap();
+    assert_eq!(starting["state"], "pending");
     *f.host.defer_next_landing.lock().unwrap() = true;
     *f.host.defer_next_user_write.lock().unwrap() = true;
     let session_ref = owner().session_ref().unwrap();
@@ -210,6 +213,16 @@ async fn send_status_unconfirmed_steer_keeps_unknown_and_the_joined_run() {
     f.clock
         .fetch_add(DELIVERY_RECONCILE_WAIT_MS, Ordering::SeqCst);
     f.runner.observe_locked(&session_ref).await;
+    // The first owner reply was pending while the old steer staged. Once that
+    // handoff is settled unknown, replay advances the owner's durable send.
+    assert_eq!(
+        status(&f, "queued").await["delivered"],
+        json!({"as":"unknown"})
+    );
+    let joined = f
+        .call(&owner(), "session.send", send("next", "next"))
+        .await
+        .unwrap();
     let reply = status(&f, "queued").await;
     assert_eq!(reply["delivered"], json!({"as":"unknown"}));
     assert_eq!(reply["run_id"], joined["run_id"]);

@@ -982,20 +982,39 @@ impl Runner {
                 let waiting = pending
                     .iter()
                     .filter(|pending| {
+                        // A final unknown receipt must not hold the owner input
+                        // while the native ledger still checks for late evidence.
+                        let awaiting_step = pending
+                            .delivered
+                            .as_ref()
+                            .is_none_or(|d| d.r#as == "pending");
                         pending.run_id == send.run_id
                             && pending.delivery == "steer"
                             && pending.ordered.is_some()
+                            && awaiting_step
                     })
                     .any(|pending| {
                         !ledger
                             .record(&DeliveryId(pending.delivery_id.clone()))
                             .ok()
                             .flatten()
-                            .is_some_and(|receipt| {
-                                matches!(
-                                    receipt.state,
-                                    ReceiptState::Landed { .. } | ReceiptState::NotSent { .. }
-                                )
+                            .is_some_and(|receipt| match receipt.state {
+                                ReceiptState::NotSent { .. } => true,
+                                // Assign the queued row's ordinal before posting
+                                // the next owner input. Receipt reconciliation
+                                // could otherwise record the later input first.
+                                ReceiptState::Landed { .. } => {
+                                    receipt.host_metadata.is_some_and(|ids| {
+                                        self.store
+                                            .snapshot(session_ref, |tx| {
+                                                tx.message_assignment(&ids.message_id.0)
+                                            })
+                                            .ok()
+                                            .flatten()
+                                            .is_some()
+                                    })
+                                }
+                                _ => false,
                             })
                     });
                 if waiting {

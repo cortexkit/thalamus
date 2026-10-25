@@ -686,6 +686,9 @@ impl Host for FakeHost {
             ledger.transition(&id, outcome, now).unwrap()
         };
         let mut row = json!({"info": {"id": message.0, "sessionID": s.native, "role": "user", "time": {"created": n}}, "parts": [{"id": metadata.part_id, "messageID":message.0, "sessionID":s.native, "type": "text", "text": request.text}]});
+        if request.origin == DeliveryOrigin::SystemNotice {
+            row["parts"][0]["synthetic"] = json!(true);
+        }
         let files = self
             .files
             .lock()

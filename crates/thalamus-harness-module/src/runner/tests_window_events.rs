@@ -987,7 +987,6 @@ async fn an_idle_ordered_send_is_offered_when_the_next_owner_input_lands() {
         }],
     )
     .await;
-    let next = call(&f, "send.status", json!({"send_id":"next"})).await;
     let steer = f.host.session(|session| {
         session
             .rows
@@ -1006,6 +1005,7 @@ async fn an_idle_ordered_send_is_offered_when_the_next_owner_input_lands() {
         }],
     )
     .await;
+    let next = call(&f, "send.status", json!({"send_id":"next"})).await;
     let delivered = call(&f, "send.status", json!({"send_id":"waiting"})).await;
     assert_eq!(delivered["run_id"], next["run_id"]);
     assert_eq!(delivered["delivered"], json!({"as":"step","ref":mid}));
@@ -1055,6 +1055,19 @@ async fn queued_steer_staging_precedes_the_next_owner_input() {
         }],
     )
     .await;
+    assert!(
+        !f.host.session(|session| session.busy),
+        "the owner overtook the queued row's asynchronous ingest"
+    );
+    let queued = f.host.session(|session| {
+        session
+            .rows
+            .iter()
+            .map(|raw| serde_json::from_str::<Value>(raw).unwrap())
+            .find(|row| row["info"]["id"] == mid)
+            .unwrap()
+    });
+    batch(&f, vec![queued], vec![]).await;
     assert!(f.host.session(|session| session.busy));
     let rows: Vec<Value> = f.host.session(|session| {
         session

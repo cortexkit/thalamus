@@ -56,14 +56,22 @@ async fn ordered_delivery_uses_the_first_supported_boundary_and_never_starts_fro
         .await
         .unwrap();
     f.confirm_step().await;
-    assert_eq!(
-        f.call(&owner(), "session.send", held).await.unwrap()["delivered"]["as"],
-        "step"
-    );
+    let delivered = f.call(&owner(), "session.send", held).await.unwrap();
+    assert_eq!(delivered["delivered"]["as"], "step");
     let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
-    assert_eq!(
-        page["messages"].as_array().unwrap().last().unwrap()["delivered_as"]["mode"],
-        "steer"
+    let messages = page["messages"].as_array().unwrap();
+    let reminder = messages
+        .iter()
+        .find(|entry| entry["mid"] == delivered["delivered"]["ref"])
+        .unwrap();
+    let input = messages
+        .iter()
+        .find(|entry| entry["message"]["parts"][0]["text"] == "next turn")
+        .unwrap();
+    assert_eq!(reminder["delivered_as"]["mode"], "steer");
+    assert!(
+        reminder["ordinal"].as_u64().unwrap() < input["ordinal"].as_u64().unwrap(),
+        "the next owner input overtook its queued reminder: {page}"
     );
 }
 
