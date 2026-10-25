@@ -115,3 +115,38 @@ fn the_broca_live_text_samples_are_complete_and_their_checksums_verify() {
 fn the_broca_send_samples_are_complete_and_their_checksums_verify() {
     verify_published_set("test-vectors/phone-reader-broca-sends-v1", 20);
 }
+
+/// Pages recorded from a Broca worker that ran before Broca recorded write times
+/// and from one started after. Its README says what each file shows.
+#[test]
+fn the_broca_completion_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-broca-completion-v1", 10);
+}
+
+/// The property the completion set was recorded to show: every assistant row says
+/// when it finished, and no other row carries completion members.
+#[test]
+fn every_recorded_broca_assistant_row_carries_its_completion_time() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/phone-reader-broca-completion-v1");
+    for name in [
+        "02-old-newest-page.json",
+        "03-old-older-page.json",
+        "04-new-newest-page.json",
+        "05-new-older-page.json",
+    ] {
+        let page: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap();
+        let rows = page["result"]["messages"].as_array().unwrap();
+        assert!(rows.iter().any(|row| row["role"] == "assistant"), "{name}");
+        for row in rows {
+            if row["role"] == "assistant" {
+                assert_eq!(row["completedAtMs"], row["createdAtMs"], "{name}");
+                assert!(row["completedAtMs"].is_i64(), "{name}");
+            } else {
+                assert!(row.get("completedAtMs").is_none(), "{name}");
+            }
+            assert!(row.get("completion").is_none(), "{name}");
+        }
+    }
+}
