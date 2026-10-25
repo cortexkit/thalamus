@@ -440,8 +440,8 @@ async fn fold(
     //
     // A view is applied at a model step, so the probe keeps sending ordinary turns, as a
     // real session would, until the view shows as applied. Polling alone would wait for
-    // a step that never comes: the rebuild renders when a view arrives and the plugin
-    // swaps the render in at the next step.
+    // a step that never comes: the runner renders a window when a view arrives, and the
+    // OpenCode plugin swaps that render in at the session's next step.
     let applied_before = applied_version(rig, &session_ref);
     let newer = |rig: &mc_rig::Rig| {
         stored_views(rig, &session_ref)
