@@ -458,8 +458,8 @@ logs, stores) under `.scratch/run-*` and prints its path.
 
 ## Scripted compaction and model-input capture
 
-The kit adapter starts one private NATS bus with a throwaway signing chain. Each
-daemon root has its own account observer, subscribed before any send. Advance
+The kit adapter starts a private NATS bus and throwaway signing chain for each
+daemon root, with an account observer subscribed before any send. Advance
 observations retain the headers actually received on
 `thalamus-harness.compaction.advanced.v1`, including the runner's `session_ref`.
 They are not rebuilt from the runner's store. The Linux wrappers build and pass

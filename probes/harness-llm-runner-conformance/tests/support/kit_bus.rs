@@ -42,6 +42,41 @@ pub struct Bus {
     signers: Mutex<BTreeMap<PathBuf, tokio::task::JoinHandle<()>>>,
 }
 
+/// Each daemon needs its own bus and signing chain. The fixture's account
+/// signing key must not be reused by independent ck-bus credential stores.
+#[derive(Default)]
+pub struct Buses {
+    roots: Mutex<BTreeMap<PathBuf, BusCell>>,
+}
+
+type BusCell = Arc<tokio::sync::OnceCell<Arc<Bus>>>;
+
+impl Buses {
+    pub async fn for_root(&self, root: &Path) -> Result<Arc<Bus>, HarnessError> {
+        let cell = {
+            self.roots
+                .lock()
+                .unwrap()
+                .entry(root.into())
+                .or_default()
+                .clone()
+        };
+        cell.get_or_try_init(|| async { Bus::start().await.map(Arc::new) })
+            .await
+            .cloned()
+    }
+
+    pub fn known(&self, root: &Path) -> Result<Arc<Bus>, HarnessError> {
+        self.roots
+            .lock()
+            .unwrap()
+            .get(root)
+            .and_then(|cell| cell.get())
+            .cloned()
+            .ok_or_else(|| error("bus not started for this instance"))
+    }
+}
+
 impl Bus {
     pub async fn start() -> Result<Self, HarnessError> {
         Ok(Self {
@@ -81,7 +116,9 @@ impl Bus {
         let connection = root.join("runtime/subc-connection.json");
         let path = connection.clone();
         let task = tokio::spawn(async move {
-            let _ = subc_client_rs::serve_with(&path, signer.manifest(), signer).await;
+            if let Err(error) = subc_client_rs::serve_with(&path, signer.manifest(), signer).await {
+                eprintln!("KIT_SIGNER_FAILED: {error}");
+            }
         });
         if let Some(previous) = self.signers.lock().unwrap().insert(root.into(), task) {
             previous.abort();
@@ -122,14 +159,23 @@ impl Bus {
                     options.clone(),
                 )
                 .await;
-            if let Ok(bytes) = reply {
-                let value: Value = serde_json::from_slice(&bytes).map_err(error)?;
-                if value["result"]["jwt"].is_string() {
-                    break value["result"].clone();
+            let problem = match reply {
+                Ok(bytes) => {
+                    let value: Value = serde_json::from_slice(&bytes).map_err(error)?;
+                    if value["result"]["jwt"].is_string() {
+                        break value["result"].clone();
+                    }
+                    format!(
+                        "credential response has keys {:?}",
+                        value
+                            .as_object()
+                            .map(|object| object.keys().collect::<Vec<_>>())
+                    )
                 }
-            }
+                Err(cause) => cause.to_string(),
+            };
             if tokio::time::Instant::now() >= deadline {
-                return Err(error("kit bus credential never issued"));
+                return Err(error(format!("kit bus credential never issued: {problem}")));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         };

@@ -169,7 +169,7 @@ pub struct Subject {
     captures: Mutex<capture::Captures>,
     instances: Arc<Mutex<Vec<Weak<InstanceState>>>>,
     shutdown_failures: Arc<Mutex<Vec<String>>>,
-    bus: tokio::sync::OnceCell<kit_bus::Bus>,
+    bus: kit_bus::Buses,
 }
 
 /// The scripted compaction provider module the plans of compaction cases name.
@@ -346,7 +346,7 @@ impl Subject {
         json!({"tool_items":[{"provider":"conformance-tools","preset":"conformance","params":{}}],"system_text_items":[],"step_transform_items":[],"composition_digest":cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap(),"composition":composition})
     }
     async fn launch(&self, root: &Path) -> Result<Instance, HarnessError> {
-        let bus = self.bus.get_or_try_init(kit_bus::Bus::start).await?;
+        let bus = self.bus.for_root(root).await?;
         private_dir(root)?;
         for name in [
             "home",
@@ -421,6 +421,7 @@ impl Subject {
             .env("XDG_CACHE_HOME", root.join("cache"))
             .env("XDG_STATE_HOME", root.join("state"))
             .env("SUBC_PORT", "0")
+            .env("SUBC_CGROUP_PLACEMENT", "disabled")
             .current_dir(root)
             .process_group(0)
             .stdout(append(&root.join("daemon.log"))?)
@@ -872,11 +873,7 @@ impl LlmRunnerSubject for Subject {
         )
         .map_err(error)?;
         let root = captures.root_for(session)?;
-        let notices = self
-            .bus
-            .get()
-            .ok_or_else(|| error("bus not started"))?
-            .notices(&root, session)?;
+        let notices = self.bus.known(&root)?.notices(&root, session)?;
         captures.observe(session, calls, notices)
     }
     async fn publish_compaction_view(
@@ -886,11 +883,7 @@ impl LlmRunnerSubject for Subject {
     ) -> Result<u64, HarnessError> {
         let root = self.captures.lock().unwrap().root_for(session)?;
         let path = kit_bus::publish_view(&root, session, view)?;
-        self.bus
-            .get()
-            .ok_or_else(|| error("bus not started"))?
-            .announce(&root, &path)
-            .await
+        self.bus.known(&root)?.announce(&root, &path).await
     }
     async fn revert_session(
         &self,

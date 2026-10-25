@@ -108,6 +108,8 @@ print(kit)
 PY
 )"
 printf 'BOUNDED_KIT_SELECTION '; python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).read_text())' "$evidence/selection.json"
+# A failed build or preflight must not reuse a report from a previous invocation.
+rm -f "$CONFORMANCE_REPORT"
 set +e
 kit_test=(cargo test --offline --manifest-path "$probe/Cargo.toml" \
     --config "patch.crates-io.cortexkit-role-llm-runner-conformance.path=\"$kit\"" \
