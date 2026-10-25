@@ -87,12 +87,32 @@ async fn compaction(body: &Value, route_identity: &Value) -> Option<Value> {
             Ok((true, answer)) => Some(answer),
             _ => None,
         },
-        // No views are announced, so a view request names none, and a ride brings none.
-        "view.get" => {
-            Some(json!({"answer": "refuse", "code": "unknown_version", "reason": "no views"}))
-        }
+        "view.get" => Some(published_view(&body["params"])),
         "compaction.ride" => Some(json!({"answer": "nothing"})),
         _ => None,
+    }
+}
+
+fn published_view(params: &Value) -> Value {
+    let view = (|| {
+        let reference = params["session_ref"].as_str()?;
+        // Session references are hashes, not filesystem paths supplied by a caller.
+        if reference.len() != 32 || !reference.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let version = params["view_version"].as_u64()?;
+        let root = std::env::var_os("CONFORMANCE_VIEWS")?;
+        let bytes = std::fs::read(
+            PathBuf::from(root)
+                .join(reference)
+                .join(format!("{version}.json")),
+        )
+        .ok()?;
+        serde_json::from_slice::<Value>(&bytes).ok()
+    })();
+    match view {
+        Some(view) => json!({"answer":"view","view":view}),
+        None => json!({"answer":"refuse","code":"unknown_version","reason":"view not published"}),
     }
 }
 

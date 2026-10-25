@@ -69,7 +69,7 @@ export THALAMUS_SUBCONSCIOUS_ROOT="$sub"
     uname -sm
 } | tee "$evidence/versions.txt"
 echo "Evidence: $evidence"
-cargo build --locked --manifest-path "$sub/Cargo.toml" --bin ck-subc \
+cargo build --locked --manifest-path "$sub/Cargo.toml" --bin ck-subc --bin ck-bus \
     --target-dir "$CARGO_TARGET_DIR/daemon-$pin" -j "$jobs" \
     --message-format=json-render-diagnostics > "$evidence/daemon-build.jsonl" \
     2> >(tee "$evidence/daemon-build.log" >&2)
@@ -82,6 +82,15 @@ with open(sys.argv[1]) as f:
 PY
 )"
 export CK_SUBC_BIN
+CK_BUS_BIN="$(python3 - "$evidence/daemon-build.jsonl" <<'PY'
+import json, sys
+with open(sys.argv[1]) as source:
+    print(next(m['executable'] for m in map(json.loads, source)
+               if m.get('reason') == 'compiler-artifact'
+               and m.get('target', {}).get('name') == 'ck-bus' and m.get('executable')))
+PY
+)"
+export CK_BUS_BIN
 probe="$root/probes/harness-llm-runner-conformance"
 python3 - "$THALAMUS_CONFORMANCE_SCRATCH" "$work/before.json" <<'PY'
 import json, pathlib, sys

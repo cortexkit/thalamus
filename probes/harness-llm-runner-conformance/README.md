@@ -150,10 +150,11 @@ previous daemon's connection and identity files, then starts a new daemon and mo
 on the same root and store. Each kill is reported as `fault_hook_then_process_kill`,
 a real process kill. It never truncates SQLite or resets state in memory.
 
-The native unknown-origin attribution fixture writes an imported user message
-and text part into the private OpenCode database. Its ordinal comes from the
-native insertion transaction, never from `session.read`; it creates no runner
-receipt or invented run. Retention uses real time; the kit skips waits above 30
+The native unknown-origin attribution fixture posts a user message and one text
+part to the private OpenCode host's prompt API with `noReply: true`. OpenCode
+writes the message and emits its normal events without starting a model step.
+Its ordinal comes from the native history's append position, never from
+`session.read`; it creates no runner receipt or invented run. Retention uses real time; the kit skips waits above 30
 seconds by name rather than asserting deletion from an `expired` read, and the runner
 promises deletion within 5 minutes, so every retention case that waits for expiry
 skips (including `crash_at_RetentionTombstoned`, whose hook is therefore present but
@@ -457,6 +458,42 @@ logs, stores) under `.scratch/run-*` and prints its path.
 
 ## Scripted compaction and model-input capture
 
+The kit adapter starts one private NATS bus with a throwaway signing chain. Each
+daemon root has its own account observer, subscribed before any send. Advance
+observations retain the headers actually received on
+`thalamus-harness.compaction.advanced.v1`, including the runner's `session_ref`.
+They are not rebuilt from the runner's store. The Linux wrappers build and pass
+`CK_BUS_BIN` alongside `CK_SUBC_BIN` from the same pinned subconscious source.
+`filtered-kit.sh` clones the attached read-only sibling into job-private storage;
+`KIT_SUBCONSCIOUS_SOURCE` can select a different attached full Git repository.
+
+`publish_compaction_view` translates the kit's replacement strings into OpenCode
+messages, preserving all ranges, message references and cut ordinals. It computes
+the contract digest, writes and syncs each numbered view in the scripted
+provider's private directory, then publishes `view_ready` on the bus. The real
+runner fetches the exact saved view through the provider's `view.get` route.
+Versions survive runner restarts and increase across lineages of the same session.
+
+`revert_session` uses the private host's authenticated `POST /session/:id/revert`
+API. OpenCode defers deletion of the reverted suffix until another prompt, so the
+adapter completes that deletion through its idle-only `DELETE
+/session/:id/message/:mid` API. It never edits either history database. Both native
+fixtures obtain the private Linux child's credential only after checking its
+recorded process identity; credentials are not persisted in adapter observations.
+
+`seed_session_history` deliberately returns an unsupported error: importing
+150,000 finished messages behind a cut needs a host-level import path this
+adapter does not yet have. Kit 0.14.0 `src/cost.rs:54-61,78-85` turns that error
+into N/A for `per_step_cost_scales_with_new_messages`, not FAIL or PASS. The
+repository's separate scaling gate owns the runner cost proof.
+
+OpenCode 1.18.35's source confirms `noReply` in
+`packages/opencode/src/session/prompt.ts:1494-1520`: the prompt path writes the
+user message and returns at `1069-1070` before the model loop. Its message/part
+updates emit `message.updated`, `message.part.updated` and `session.updated`
+(`session/session.ts:629-643,734-751`). The attribution fixture therefore exercises
+the runner's event-only ingestion path rather than silently modifying SQLite.
+
 For the kit's compaction cases the rig runs a scripted compaction provider: the
 `conformance-compaction` module (`src/provider.rs`) answers `role.describe`, and
 answers `compaction.setup` from the case's `install_compaction_setup` script, held in
@@ -514,9 +551,11 @@ runner process. `ctx-wrapup`
 returns a job immediately, followed by two ordered progress entries and a final
 result through `late_results`.
 
-Model observations include both the existing canonical model-input capture and
-the complete HTTP requests received by the scripted model, including tool
-definitions. Host-menu observations are real, not an assumed empty list:
+User-command model observations use the complete HTTP requests received by the
+scripted model, including tool definitions. They do not require the legacy
+renderer to write a separate canonical-input capture: the rebuilt step path's
+requests reach the same loopback provider directly. Host-menu observations are
+real, not an assumed empty list:
 the test build queries the private OpenCode server's `GET /command` endpoint on
 host status reads. A fresh `session.head` before observation refreshes the
 capture. The endpoint is pinned in OpenCode v1.18.35's

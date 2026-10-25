@@ -2,6 +2,8 @@ pub use super::crash::private_dir;
 use super::{crash, model, native, route};
 #[path = "compaction_capture.rs"]
 mod capture;
+#[path = "kit_bus.rs"]
+mod kit_bus;
 use cortexkit_role_harness::{
     Harness, HarnessError, KillPoint, KillReport, PointDeclaration, RouteStamp, ScopeStamp, Trigger,
 };
@@ -167,6 +169,7 @@ pub struct Subject {
     captures: Mutex<capture::Captures>,
     instances: Arc<Mutex<Vec<Weak<InstanceState>>>>,
     shutdown_failures: Arc<Mutex<Vec<String>>>,
+    bus: tokio::sync::OnceCell<kit_bus::Bus>,
 }
 
 /// The scripted compaction provider module the plans of compaction cases name.
@@ -332,6 +335,7 @@ impl Subject {
             captures: Mutex::new(capture::Captures::default()),
             instances: Default::default(),
             shutdown_failures: Default::default(),
+            bus: Default::default(),
         }
     }
     fn model(&self, session: &str) -> String {
@@ -342,6 +346,7 @@ impl Subject {
         json!({"tool_items":[{"provider":"conformance-tools","preset":"conformance","params":{}}],"system_text_items":[],"step_transform_items":[],"composition_digest":cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap(),"composition":composition})
     }
     async fn launch(&self, root: &Path) -> Result<Instance, HarnessError> {
+        let bus = self.bus.get_or_try_init(kit_bus::Bus::start).await?;
         private_dir(root)?;
         for name in [
             "home",
@@ -388,10 +393,11 @@ impl Subject {
                 "conformance-stranger":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-stranger")},
                 "conformance-sender":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender")},
                 "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
-                "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address}},
+                "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views")}},
                 "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"env":{"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash")}}
             }}),
         )?;
+        bus.configure(root)?;
         // A restart reuses the root: files the previous daemon and its scope owners
         // published must not be mistaken for the new processes' answers.
         for stale in ["runtime/subc-connection.json"]
@@ -437,6 +443,7 @@ impl Subject {
             planned_stop: true,
         };
         wait_file(&root.join("runtime/subc-connection.json")).await?;
+        bus.attach(root).await?;
         for id in SCOPE_OWNERS {
             wait_file(&root.join(format!("{id}.json"))).await?;
         }
@@ -626,13 +633,13 @@ impl LlmRunnerSubject for Subject {
                 .collect();
             (calls, requests)
         };
-        let mut observation = self
-            .captures
+        // The step driver now assembles the request before OpenCode's provider
+        // call. Observe that actual request, including tools, rather than requiring
+        // the legacy renderer's separate canonical-input instrumentation.
+        self.captures
             .lock()
             .unwrap()
-            .user_commands(session, calls)?;
-        observation.model_inputs.extend(requests);
-        Ok(observation)
+            .user_commands(session, calls, requests)
     }
     fn capabilities(&self) -> BTreeSet<Capability> {
         let mut declared = advertised(thalamus_harness_module::runner::GROUPS);
@@ -864,7 +871,43 @@ impl LlmRunnerSubject for Subject {
             json!({"session":session,"actual_model_requests":actual_model_requests})
         )
         .map_err(error)?;
-        captures.observe(session, calls)
+        let root = captures.root_for(session)?;
+        let notices = self
+            .bus
+            .get()
+            .ok_or_else(|| error("bus not started"))?
+            .notices(&root, session)?;
+        captures.observe(session, calls, notices)
+    }
+    async fn publish_compaction_view(
+        &self,
+        session: &str,
+        view: cortexkit_role_llm_runner_conformance::ScriptedView,
+    ) -> Result<u64, HarnessError> {
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        let path = kit_bus::publish_view(&root, session, view)?;
+        self.bus
+            .get()
+            .ok_or_else(|| error("bus not started"))?
+            .announce(&root, &path)
+            .await
+    }
+    async fn revert_session(
+        &self,
+        handle: &Instance,
+        session: &str,
+        mid: &str,
+    ) -> Result<(), HarnessError> {
+        native::revert(&handle.root, session, mid).await
+    }
+    async fn seed_session_history(
+        &self,
+        _handle: &Instance,
+        _session: &str,
+        _messages: u64,
+        _window: u64,
+    ) -> Result<(), HarnessError> {
+        Err(error("seeding 150,000 finished messages behind a cut needs a host-level import path this adapter doesn't have yet; the runner's per-step cost is proven by the repository's own scaling gate"))
     }
     fn tool_provider_module(&self) -> String {
         "conformance-tools".into()
@@ -903,7 +946,7 @@ impl LlmRunnerSubject for Subject {
         handle: &Instance,
         session: &str,
     ) -> Result<cortexkit_role_llm_runner_conformance::AttributionFixture, HarnessError> {
-        native::install_unattributed(&handle.root, session)
+        native::install_unattributed(&handle.root, session).await
     }
     async fn model_requests(
         &self,

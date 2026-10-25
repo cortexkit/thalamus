@@ -31,18 +31,28 @@ export CONFORMANCE_REPORT="$evidence/kit-report.txt"
 python3 --version
 rustc --version
 cargo --version
+if [[ ${KIT_MUTATION_PROOF:-} == 1 ]]; then
+    python3 - "$probe/tests/support" <<'PY'
+import pathlib, sys
+for name in ('kit_bus.rs', 'native.rs', 'rig.rs'):
+    path = pathlib.Path(sys.argv[1]) / name
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        if 'NON-VACUITY BREAK' in line:
+            print(f'MUTATION_APPLIED {path}:{number}: {line.strip()}')
+PY
+fi
 pin="$(python3 - "$root/Cargo.toml" <<'PY'
 import sys, tomllib
 with open(sys.argv[1], 'rb') as source:
     print(tomllib.load(source)['workspace']['metadata']['subc-test-daemon']['rev'])
 PY
 )"
-git clone --quiet --filter=blob:none --no-checkout https://github.com/cortexkit/subconscious.git "$work/sub"
-git -C "$work/sub" checkout --quiet "$pin"
+git clone --quiet --no-checkout "${KIT_SUBCONSCIOUS_SOURCE:-/Users/sampleuser/Work/Projects/CortexKit/subconscious}" "$work/sub"
+git -C "$work/sub" checkout --quiet --detach "$pin"
 export THALAMUS_SUBCONSCIOUS_ROOT="$work/sub"
 "$root/probes/opencode-linux/fetch.sh" "$work/opencode"
 export THALAMUS_OPENCODE_BIN="$work/opencode/opencode"
-cargo build --locked --manifest-path "$work/sub/Cargo.toml" --bin ck-subc -j 8 \
+cargo build --locked --manifest-path "$work/sub/Cargo.toml" --bin ck-subc --bin ck-bus -j 8 \
     --target-dir "$CARGO_TARGET_DIR/daemon-$pin" --message-format=json-render-diagnostics \
     > "$evidence/daemon-build.jsonl"
 CK_SUBC_BIN="$(python3 - "$evidence/daemon-build.jsonl" <<'PY'
@@ -54,6 +64,15 @@ with open(sys.argv[1]) as source:
 PY
 )"
 export CK_SUBC_BIN
+CK_BUS_BIN="$(python3 - "$evidence/daemon-build.jsonl" <<'PY'
+import json, sys
+with open(sys.argv[1]) as source:
+    print(next(message['executable'] for message in map(json.loads, source)
+               if message.get('reason') == 'compiler-artifact'
+               and message.get('target', {}).get('name') == 'ck-bus' and message.get('executable')))
+PY
+)"
+export CK_BUS_BIN
 kit="$(KIT_CASES="${KIT_CASES:?set KIT_CASES to a comma-separated list of case names}" python3 - "$probe/Cargo.lock" "$work" "$evidence" <<'PY'
 import hashlib, io, json, os, pathlib, sys, tarfile, tomllib, urllib.request
 lock, work, evidence = map(pathlib.Path, sys.argv[1:])
@@ -86,17 +105,22 @@ PY
 )"
 printf 'BOUNDED_KIT_SELECTION '; python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).read_text())' "$evidence/selection.json"
 set +e
-cargo test --offline --manifest-path "$probe/Cargo.toml" \
+kit_test=(cargo test --offline --manifest-path "$probe/Cargo.toml" \
     --config "patch.crates-io.cortexkit-role-llm-runner-conformance.path=\"$kit\"" \
-    -j 8 --test live real_runner_conformance -- --ignored --exact --nocapture --test-threads=1 \
-    2>&1 | tee "$evidence/kit.log"
-status=${PIPESTATUS[0]}
+    -j 8 --test live real_runner_conformance -- --ignored --exact --nocapture --test-threads=1)
+if [[ ${KIT_MUTATION_PROOF:-} == 1 ]]; then
+    "${kit_test[@]}" > "$evidence/kit.log" 2>&1
+    status=$?
+else
+    "${kit_test[@]}" 2>&1 | tee "$evidence/kit.log"
+    status=${PIPESTATUS[0]}
+fi
 # The kit's whole-suite verdict passes only when at least one crash case killed a real
 # process, so a selection without a crash case always fails it. In that case alone the
 # run is judged by the selected cases' own outcomes; any FAIL still fails the run.
 set +e
 python3 - "$evidence" "$status" <<'PY'
-import json, pathlib, sys, time
+import json, os, pathlib, sys, time
 root = pathlib.Path(sys.argv[1])
 selected = set(json.loads((root / 'selection.json').read_text()))
 report = (root / 'kit-report.txt').read_text()
@@ -115,6 +139,14 @@ for case, peak in sorted(by_case.items()):
     print('FILTERED_KIT_CASE_PEAK ' + json.dumps({'case': case, 'sampled_peak_servers': peak}))
 print('FILTERED_KIT_CASES_EXECUTED ' + str(len(actual)))
 failed = sorted(parts[1].rstrip(':') for line in report.splitlines() if (parts := line.split()) and parts[0] == 'FAIL')
+if os.environ.get('KIT_MUTATION_PROOF') == '1':
+    # Expose the real case result to the command mutation runner, not the outer
+    # Cargo test's no-real-kill verdict. SKIP/N/A cases provide no mutation proof.
+    outcomes = {parts[1].rstrip(':'): parts[0] for line in report.splitlines()
+                if (parts := line.split()) and parts[0] in ('PASS', 'FAIL', 'SKIP', 'N/A')}
+    assert all(outcome in ('PASS', 'FAIL') for outcome in outcomes.values()), outcomes
+    for case, outcome in sorted(outcomes.items()):
+        print(f'test {case} ... ' + ('ok' if outcome == 'PASS' else 'FAILED'))
 verdict = next((line for line in report.splitlines() if line.startswith('VERDICT')), 'VERDICT missing from the kit report')
 print('FILTERED_KIT_FAILED ' + json.dumps(failed))
 print(verdict)

@@ -1,0 +1,333 @@
+//! Private bus carrying advance notices and announcements of compaction views.
+//! View contents stay in provider-owned files and are fetched through its route.
+use cortexkit_bus_testkit::{trust, BusOptions, BusServer};
+use cortexkit_role_harness::HarnessError;
+use cortexkit_role_llm_runner_conformance::{ScriptedRange, ScriptedView};
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use thalamus_harness_module::compaction::contract::{
+    lineage::MessageRef,
+    notice::ViewReady,
+    view::{CompactionView, ViewCut, ViewRange},
+};
+
+fn error(e: impl std::fmt::Display) -> HarnessError {
+    HarnessError::new(e.to_string())
+}
+
+pub fn reference(session: &str) -> String {
+    cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+        runner: thalamus_harness_module::MODULE_ID,
+        harness: "opencode",
+        session,
+    })
+}
+
+struct Observer {
+    client: async_nats::Client,
+    account: String,
+    notices: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+pub struct Bus {
+    server: BusServer,
+    observers: Mutex<BTreeMap<PathBuf, Observer>>,
+    signers: Mutex<BTreeMap<PathBuf, tokio::task::JoinHandle<()>>>,
+}
+
+impl Bus {
+    pub async fn start() -> Result<Self, HarnessError> {
+        Ok(Self {
+            server: BusServer::start(BusOptions::default())
+                .await
+                .map_err(error)?,
+            observers: Default::default(),
+            signers: Default::default(),
+        })
+    }
+
+    pub fn configure(&self, root: &Path) -> Result<(), HarnessError> {
+        let machine = root.join("data/cortexkit/machine-id");
+        if !machine.exists() {
+            cortexkit_bus_testkit::write_machine_id(
+                &root.join("data"),
+                &cortexkit_bus_testkit::new_machine_id(),
+            )
+            .map_err(error)?;
+        }
+        let path = root.join("config/cortexkit/subc.jsonc");
+        let mut config: Value =
+            serde_json::from_slice(&std::fs::read(&path).map_err(error)?).map_err(error)?;
+        let binary = std::env::var_os("CK_BUS_BIN")
+            .ok_or_else(|| error("set CK_BUS_BIN to the pinned ck-bus build artifact"))?;
+        let bus: Value = serde_json::from_str(
+            &cortexkit_bus_testkit::subc_config(Path::new(&binary), &self.server.ckbus_env(), &[])
+                .map_err(error)?,
+        )
+        .map_err(error)?;
+        config["modules"]["ckbus"] = bus["modules"]["ckbus"].clone();
+        std::fs::write(path, serde_json::to_vec(&config).map_err(error)?).map_err(error)
+    }
+
+    pub async fn attach(&self, root: &Path) -> Result<(), HarnessError> {
+        let signer = self.server.trust.signer.clone();
+        let connection = root.join("runtime/subc-connection.json");
+        let path = connection.clone();
+        let task = tokio::spawn(async move {
+            let _ = subc_client_rs::serve_with(&path, signer.manifest(), signer).await;
+        });
+        if let Some(previous) = self.signers.lock().unwrap().insert(root.into(), task) {
+            previous.abort();
+        }
+        if self.observers.lock().unwrap().contains_key(root) {
+            return Ok(());
+        }
+        super::wait_file(&root.join("conformance-owner.json")).await?;
+        let identity: Value = serde_json::from_slice(
+            &std::fs::read(root.join("conformance-owner.json")).map_err(error)?,
+        )
+        .map_err(error)?;
+        let consumer = subc_client_rs::SubcConsumer::connect(&connection, Default::default())
+            .await
+            .map_err(error)?;
+        let options = subc_client_rs::CallOptions {
+            consumer_identity: Some(subc_client_rs::ConsumerIdentity {
+                module_id: "conformance-owner".into(),
+                launch_nonce: identity["launch_nonce"]
+                    .as_str()
+                    .ok_or_else(|| error("owner nonce missing"))?
+                    .into(),
+            }),
+            timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let credential = loop {
+            let reply = consumer
+                .call(
+                    subc_protocol::RouteTarget::ManagementSurface {
+                        module_id: "ckbus".into(),
+                    },
+                    subc_protocol::BindIdentity::new(root.to_path_buf(), "kit", "observer"),
+                    json!({"method":"ckbus.credential","params":{}})
+                        .to_string()
+                        .into_bytes(),
+                    options.clone(),
+                )
+                .await;
+            if let Ok(bytes) = reply {
+                let value: Value = serde_json::from_slice(&bytes).map_err(error)?;
+                if value["result"]["jwt"].is_string() {
+                    break value["result"].clone();
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(error("kit bus credential never issued"));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        consumer.close().await;
+        let key = nkeys::KeyPair::new_user();
+        let jwt = self.server.trust.user_jwt(
+            &trust::box_root_id(),
+            credential["account_public"]
+                .as_str()
+                .ok_or_else(|| error("bus account missing"))?,
+            &key,
+            trust::unix_now() - 60,
+        );
+        let client = async_nats::ConnectOptions::with_jwt(jwt, move |nonce| {
+            let signature = key.sign(&nonce);
+            async move { signature.map_err(async_nats::AuthError::new) }
+        })
+        .connect(&self.server.url)
+        .await
+        .map_err(error)?;
+        let account = credential["acct"]
+            .as_str()
+            .ok_or_else(|| error("bus account missing"))?
+            .to_owned();
+        let mut subscription = client
+            .subscribe(format!(
+                "ck.{account}.event.thalamus-harness.compaction.advanced.v1"
+            ))
+            .await
+            .map_err(error)?;
+        client.flush().await.map_err(error)?;
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let captured = notices.clone();
+        let task = tokio::spawn(async move {
+            while let Some(message) = subscription.next().await {
+                let headers = message
+                    .headers
+                    .as_ref()
+                    .map(|headers| {
+                        headers
+                            .iter()
+                            .map(|(name, values)| {
+                                (
+                                    name.to_string(),
+                                    values.first().map(|v| v.to_string()).unwrap_or_default(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                captured.lock().unwrap().push(headers);
+            }
+        });
+        self.observers.lock().unwrap().insert(
+            root.into(),
+            Observer {
+                client,
+                account,
+                notices,
+                task,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn notices(
+        &self,
+        root: &Path,
+        session: &str,
+    ) -> Result<Vec<BTreeMap<String, String>>, HarnessError> {
+        let observers = self.observers.lock().unwrap();
+        let observer = observers
+            .get(root)
+            .ok_or_else(|| error("no bus observer for this instance"))?;
+        let reference = reference(session);
+        let notices = observer
+            .notices
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|headers| headers.get("session_ref") == Some(&reference))
+            .cloned()
+            .collect();
+        Ok(notices)
+    }
+
+    pub async fn announce(&self, root: &Path, path: &Path) -> Result<u64, HarnessError> {
+        let view: CompactionView =
+            serde_json::from_slice(&std::fs::read(path).map_err(error)?).map_err(error)?;
+        let ready = ViewReady::for_view(&view);
+        let (client, account) = {
+            let observers = self.observers.lock().unwrap();
+            let observer = observers
+                .get(root)
+                .ok_or_else(|| error("no bus observer for this instance"))?;
+            (observer.client.clone(), observer.account.clone())
+        };
+        let mut headers = async_nats::HeaderMap::new();
+        for (key, value) in ready.to_headers() {
+            headers.insert(key.as_str(), value.as_str());
+        }
+        headers.insert("Nats-Msg-Id", ready.message_id().as_str());
+        let subject = thalamus_harness_module::compaction::contract::notice::event_subject(
+            &account,
+            "conformance-compaction",
+            thalamus_harness_module::compaction::contract::notice::VIEW_READY_EVENT,
+        );
+        async_nats::jetstream::new(client)
+            .publish_with_headers(subject, headers, Vec::new().into())
+            .await
+            .map_err(error)?
+            .await
+            .map_err(error)?;
+        Ok(view.view_version)
+    }
+}
+
+impl Drop for Bus {
+    fn drop(&mut self) {
+        for observer in self.observers.get_mut().unwrap().values() {
+            observer.task.abort();
+        }
+        for signer in self.signers.get_mut().unwrap().values() {
+            signer.abort();
+        }
+    }
+}
+
+pub fn publish_view(
+    root: &Path,
+    session: &str,
+    view: ScriptedView,
+) -> Result<PathBuf, HarnessError> {
+    let directory = root.join("provider-views").join(reference(session));
+    super::private_dir(&directory)?;
+    let version = std::fs::read_dir(&directory)
+        .map_err(error)?
+        .map(|entry| {
+            let entry = entry.map_err(error)?;
+            entry
+                .path()
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.parse::<u64>().ok())
+                .ok_or_else(|| error("invalid published view filename"))
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let ranges = view
+        .ranges
+        .into_iter()
+        .map(|range| match range {
+            ScriptedRange::Keep { from, to } => Ok(ViewRange::keep(from, to)),
+            ScriptedRange::Replace {
+                from,
+                to,
+                replacement,
+            } => Ok(ViewRange::replace(
+                from,
+                to,
+                json!(replacement
+                    .into_iter()
+                    .map(
+                        |text| json!({"info":{"role":"user"},"parts":[{"type":"text","text":text}]})
+                    )
+                    .collect::<Vec<_>>())
+                .to_string(),
+            )),
+            _ => Err(error("unsupported scripted view range")),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut translated = CompactionView::new(
+        reference(session),
+        version,
+        view.lineage_id,
+        MessageRef {
+            ordinal: view.covers_through,
+            mid: view.covers_through_mid,
+        },
+        ranges,
+    );
+    if let Some(through) = view.cut {
+        translated = translated.with_cut(ViewCut::new(format!("kit-{version}"), through));
+    }
+    let path = directory.join(format!("{version}.json"));
+    let file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .map_err(error)?;
+    serde_json::to_writer(&file, &translated).map_err(error)?;
+    file.sync_all().map_err(error)?;
+    std::fs::File::open(directory)
+        .map_err(error)?
+        .sync_all()
+        .map_err(error)?;
+    Ok(path)
+}

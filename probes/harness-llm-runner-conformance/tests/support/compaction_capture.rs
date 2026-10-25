@@ -34,6 +34,7 @@ impl Captures {
         &self,
         session: &str,
         provider_calls: Vec<Value>,
+        model_inputs: Vec<Value>,
     ) -> Result<cortexkit_role_llm_runner_conformance::UserCommandObservation, HarnessError> {
         let root = self.root_for(session)?;
         let record = super::native::session(&root, session)?;
@@ -41,20 +42,15 @@ impl Captures {
             .as_str()
             .ok_or_else(|| error("session has no native host key"))?;
         let host_commands = host_commands(&root.join("crash/runner-host-commands.jsonl"), key)?;
-        let captured = self.observe(session, Vec::new())?;
-        if captured.model_inputs.is_empty() {
+        if model_inputs.is_empty() {
             return Err(error(
-                "user-command observation has no captured canonical model input",
+                "user-command observation has no captured model request",
             ));
         }
         Ok(
             cortexkit_role_llm_runner_conformance::UserCommandObservation {
                 provider_calls,
-                model_inputs: captured
-                    .model_inputs
-                    .into_iter()
-                    .map(|input| json!(input))
-                    .collect(),
+                model_inputs,
                 host_commands,
             },
         )
@@ -78,6 +74,7 @@ impl Captures {
         &self,
         session: &str,
         calls: Vec<CompactionCall>,
+        notices: Vec<BTreeMap<String, String>>,
     ) -> Result<CompactionObservation, HarnessError> {
         let instance = self
             .sessions
@@ -113,9 +110,7 @@ impl Captures {
             standalone_handoffs: 0,
             calls,
             model_inputs,
-            // This fixture has no bus observer or view-publishing hook. Cases
-            // that need cut notices remain inapplicable until those are supplied.
-            notices: Vec::new(),
+            notices,
         };
         // Keep the two counts separately: the kit reports the same failure for an
         // incorrect Setup count and an incorrect model-input count.
@@ -258,7 +253,7 @@ mod tests {
                 },
             })
             .collect();
-        let observation = captures.observe("refusals", calls).unwrap();
+        let observation = captures.observe("refusals", calls, Vec::new()).unwrap();
         assert_eq!(observation.calls.len(), 2);
         assert_eq!(
             observation.model_inputs.len(),
@@ -281,7 +276,7 @@ mod tests {
         );
         assert_eq!(diagnostic["model_inputs"], 1);
         assert!(!restart.join("compaction-observations.jsonl").exists());
-        let other = captures.observe("follow", Vec::new()).unwrap();
+        let other = captures.observe("follow", Vec::new(), Vec::new()).unwrap();
         assert_eq!(other.model_inputs.len(), 1);
         assert_eq!(
             other.model_inputs[0][0].message["parts"][0]["text"],
@@ -292,6 +287,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(diagnostic["session_ref"], restart_ref);
-        assert!(captures.observe("unrouted", Vec::new()).is_err());
+        assert!(captures
+            .observe("unrouted", Vec::new(), Vec::new())
+            .is_err());
     }
 }
