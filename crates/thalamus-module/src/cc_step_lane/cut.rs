@@ -1,6 +1,6 @@
 //! Native compaction aligns Claude Code with an already-checked asynchronous view.
 //! It never calls a synchronous step transform or sends the host's history to MC.
-use super::{turn, LaneInner, RuntimeSession, HARNESS_CLAUDE_CODE};
+use super::{turn, LaneInner, RuntimeSession};
 use crate::async_compaction::{
     self, admission,
     contract::{
@@ -54,12 +54,8 @@ async fn try_cut(
         .head(&key)
         .map_err(|e| e.to_string())?
         .ok_or("no admitted native session")?;
-    let session = admission::session_string(&request.session_id, request.agent_id.as_deref());
-    let reference = cortexkit_role_llm_runner::session_ref::session_ref(
-        HARNESS_CLAUDE_CODE,
-        &head.project,
-        &session,
-    );
+    let reference =
+        crate::runner_read::session_ref(&request.session_id, request.agent_id.as_deref());
     let runtime = lane
         .stored_runtime(&reference)?
         .ok_or("no established async session")?;

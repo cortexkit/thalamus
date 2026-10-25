@@ -70,7 +70,7 @@ impl Fixture {
                 crate::async_compaction::admission::freeze(
                     actor,
                     &self.runner.tags,
-                    &session_ref("/project", "session", None),
+                    &session_ref("session", None),
                     &admitted,
                 )
                 .unwrap();
@@ -102,7 +102,7 @@ fn replay_read_observations_track_only_successful_returned_pages() {
     let fixture = Fixture::new();
     fixture.admit("first");
     fixture.admit("second");
-    let reference = session_ref("/project", "session", None);
+    let reference = session_ref("session", None);
     assert_eq!(
         fixture.runner.replay_read_status(&reference),
         json!({"count":0,"through_ordinal":null})
@@ -294,7 +294,7 @@ fn pages_load_only_an_indexed_bounded_range_not_the_conversation() {
             crate::async_compaction::admission::freeze(
                 actor,
                 &fixture.runner.tags,
-                &session_ref("/project", "session", None),
+                &session_ref("session", None),
                 &first,
             )
             .unwrap();
@@ -601,7 +601,7 @@ fn admitted_by_async_gateway(fixture: &Fixture) -> SourceMessage {
             crate::async_compaction::admission::freeze(
                 actor,
                 &fixture.runner.tags,
-                &session_ref("/project", "session", None),
+                &session_ref("session", None),
                 &admission.source,
             )
             .unwrap();
@@ -647,7 +647,7 @@ fn admission_notice_digest_matches_the_read_entry_message_only() {
     let session = crate::async_compaction::Session::open(
         fixture.runner.store.clone(),
         crate::high_water::test_handle(&fixture.runner.store),
-        &session_ref("/project", "session", None),
+        &session_ref("session", None),
     )
     .unwrap();
     let lineage = fixture.scope.lineage_id();
@@ -733,7 +733,7 @@ fn forks_refuse_old_lineage_and_never_read_unadmitted_parent_messages() {
             crate::async_compaction::admission::freeze(
                 actor,
                 &fixture.runner.tags,
-                &session_ref("/project", "session", None),
+                &session_ref("session", None),
                 &retained,
             )
             .unwrap();
@@ -794,7 +794,7 @@ fn empty_sessions_identity_roots_and_subagents_are_separate() {
             crate::async_compaction::admission::freeze(
                 actor,
                 &fixture.runner.tags,
-                &session_ref("/project", "session", Some("agent")),
+                &session_ref("session", Some("agent")),
                 &source,
             )
             .unwrap();
@@ -811,16 +811,17 @@ fn empty_sessions_identity_roots_and_subagents_are_separate() {
     .unwrap();
     assert_eq!(read["messages"][0]["message"]["content"], "subagent");
     assert_ne!(
-        session_ref("/project", "session", None),
-        session_ref("/project", "session", Some("agent"))
+        session_ref("session", None),
+        session_ref("session", Some("agent"))
     );
+    // The gateway names itself by its module id, written out here, with no folder.
     assert_eq!(
-        session_ref("/project", "session", Some("agent")),
-        cortexkit_role_llm_runner::session_ref("claude-code", "/project", "session/agent")
-    );
-    assert_ne!(
-        session_ref("/project", "session", None),
-        session_ref("/project/", "session", None)
+        session_ref("session", Some("agent")),
+        cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+            runner: "thalamus",
+            harness: "claude-code",
+            session: "session/agent",
+        })
     );
 }
 
@@ -1207,7 +1208,7 @@ fn symlinked_project_root_names_one_session_for_admission_and_provider_reads() {
             crate::async_compaction::admission::freeze(
                 actor,
                 &runner.tags,
-                &session_ref(&admitted_root, "linked-session", None),
+                &session_ref("linked-session", None),
                 &source,
             )
             .unwrap();
@@ -1234,10 +1235,6 @@ fn symlinked_project_root_names_one_session_for_admission_and_provider_reads() {
         page["messages"][0]["message"]["content"], "through the link",
         "the provider's bind did not reach the admitted session: {page}"
     );
-    assert_eq!(
-        session_ref(&admitted_root, "linked-session", None),
-        session_ref(bind_root.to_str().unwrap(), "linked-session", None)
-    );
 }
 
 #[test]
@@ -1261,7 +1258,7 @@ fn gateway_interrupts_are_unsupported_even_with_a_sender_grant_and_write_nothing
         fixture
             .runner
             .reminders
-            .freeze(&session_ref("/project", "session", None), &frozen)
+            .freeze(&session_ref("session", None), &frozen)
             .unwrap();
         let before = fixture.page(json!({}));
         let params = json!({"send_id":"interrupt","prompt":"stop","delivery":"interrupt"});
@@ -1327,7 +1324,7 @@ fn reminder_sends_refuse_non_mc_callers_before_decoding_or_writing() {
 #[test]
 fn plugin_native_reminder_is_read_byte_exact_after_restart_and_fork() {
     let fixture = Fixture::new();
-    let reference = session_ref("/project", "session", None);
+    let reference = session_ref("session", None);
     // Magic Context's served describe at ck-mc 203fea8b; see testdata/README.md.
     let describe: Value = serde_json::from_str(include_str!(
         "../../testdata/role-describe-compaction-provider.ck-mc-203fea8b.json"
@@ -1447,7 +1444,7 @@ fn admit_through_gateway(fixture: &Fixture, raw: &str) -> SourceMessage {
             crate::async_compaction::admission::freeze(
                 actor,
                 &fixture.runner.tags,
-                &session_ref("/project", "session", None),
+                &session_ref("session", None),
                 &admitted,
             )
             .unwrap();

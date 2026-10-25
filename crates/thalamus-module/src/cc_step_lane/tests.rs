@@ -225,11 +225,7 @@ impl Bus for FakeBus {
 }
 impl Rig {
     async fn runtime(&self) -> Arc<RuntimeSession> {
-        let reference = cortexkit_role_llm_runner::session_ref::session_ref(
-            HARNESS_CLAUDE_CODE,
-            project(),
-            "step-session",
-        );
+        let reference = reference_of("step-session");
         self.inner.stored_runtime(&reference).unwrap().unwrap()
     }
     async fn deliver(&self, view: CompactionView) {
@@ -883,11 +879,7 @@ async fn native_compact_lifts_only_signed_loop_deferral_and_keeps_signed_bytes()
 async fn legacy_sync_tags_refuse_by_name_before_any_new_assignment() {
     let rig = rig().await;
     assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
-    let reference = cortexkit_role_llm_runner::session_ref::session_ref(
-        HARNESS_CLAUDE_CODE,
-        project(),
-        "step-session",
-    );
+    let reference = reference_of("step-session");
     let exposed = rig.inner.tags.exposed(&reference).unwrap();
     // A record frozen by the synchronous step lane, carrying tags admission never
     // numbered.
@@ -905,11 +897,7 @@ async fn legacy_sync_tags_refuse_by_name_before_any_new_assignment() {
 async fn legacy_tag_rows_refuse_by_name_before_any_numbering() {
     let rig = rig().await;
     assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
-    let reference = cortexkit_role_llm_runner::session_ref::session_ref(
-        HARNESS_CLAUDE_CODE,
-        project(),
-        "step-session",
-    );
+    let reference = reference_of("step-session");
     rig.mids
         .shared_store()
         .with_conn_fenced(|conn| {
@@ -1414,8 +1402,14 @@ fn setup_calls(rig: &Rig) -> Vec<Value> {
         .collect()
 }
 
+/// The session reference the gateway keys a Claude Code session under: the contract's
+/// function over the gateway's module id, written out here, with no project folder.
 fn reference_of(session: &str) -> String {
-    cortexkit_role_llm_runner::session_ref::session_ref(HARNESS_CLAUDE_CODE, project(), session)
+    cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+        runner: "thalamus",
+        harness: HARNESS_CLAUDE_CODE,
+        session,
+    })
 }
 
 /// The served conversation's reply after `HELLO_NEXT`, as the fake provider answers.

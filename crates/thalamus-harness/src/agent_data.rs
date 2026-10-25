@@ -32,16 +32,16 @@ pub struct SessionRecord {
     pub lane: String,
 }
 impl SessionRecord {
+    /// The agent-data reference of this native session: the frozen v1 reference
+    /// ([`crate::frozen_ref::frozen_ref`]), never the runner's session reference. It is
+    /// sent to Entorhinal in Prepare and Export replies and to Engram as a `sessionRef`,
+    /// and head backup names the same session's Engram stream by it.
     pub fn reference(&self) -> Option<Ref> {
         let kind = ref_kind(self.harness)?;
         let harness = serde_json::to_value(self.harness).ok()?;
         Some(Ref::new(
             kind,
-            cortexkit_role_llm_runner::session_ref(
-                harness.as_str()?,
-                &self.project_root,
-                &self.native_id.0,
-            ),
+            crate::frozen_ref::frozen_ref(harness.as_str()?, &self.project_root, &self.native_id.0),
         ))
     }
     pub fn note(&self) -> String {

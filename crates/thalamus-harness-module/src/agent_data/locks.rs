@@ -97,7 +97,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     fn operation(method: &str, session: &str) -> Request {
-        Request::decode(method, &json!({"cutId":"0123456789abcdef0123456789abcdef", "refs":[{"ref_kind":"pi-session","ref":cortexkit_role_llm_runner::session_ref("pi","/project",session)}]})).unwrap()
+        Request::decode(method, &json!({"cutId":"0123456789abcdef0123456789abcdef", "refs":[{"ref_kind":"pi-session","ref":thalamus_harness::frozen_ref::frozen_ref("pi","/project",session)}]})).unwrap()
     }
     #[test]
     fn dispatcher_serializes_one_session_but_other_sessions_and_status_proceed_without_backup() {

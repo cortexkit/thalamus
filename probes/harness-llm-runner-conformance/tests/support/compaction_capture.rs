@@ -84,19 +84,17 @@ impl Captures {
             .get(session)
             .ok_or_else(|| error("no instance routed for this session"))?;
         // A restart case can launch another instance while the main suite stays live.
-        // Both the capture path and session reference must use the routed instance.
+        // The capture path must use the routed instance.
         let root = self
             .instances
             .get(*instance)
             .ok_or_else(|| error("instance missing"))?;
-        let project = std::fs::canonicalize(root.join("project")).map_err(error)?;
-        let session_ref = cortexkit_role_llm_runner::session_ref(
-            "opencode",
-            project
-                .to_str()
-                .ok_or_else(|| error("project root is not UTF-8"))?,
-            session,
-        );
+        let session_ref =
+            cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+                runner: thalamus_harness_module::MODULE_ID,
+                harness: "opencode",
+                session,
+            });
         let record = match std::fs::read_to_string(root.join("crash/runner-model-inputs.jsonl")) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -205,9 +203,12 @@ mod tests {
     fn instance(root: &Path, session: &str, text: &str) -> String {
         std::fs::create_dir_all(root.join("project")).unwrap();
         std::fs::create_dir_all(root.join("crash")).unwrap();
-        let project = std::fs::canonicalize(root.join("project")).unwrap();
         let session_ref =
-            cortexkit_role_llm_runner::session_ref("opencode", project.to_str().unwrap(), session);
+            cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+                runner: thalamus_harness_module::MODULE_ID,
+                harness: "opencode",
+                session,
+            });
         let entry = ModelEntry::new(
             EntrySource::Message {
                 ordinal: 0,

@@ -7,7 +7,6 @@ pub fn sample() -> (SessionBinding, AdapterEvent, Observation) {
     (
         SessionBinding::new(
             HarnessIdentity::Pi,
-            "/private-session-events-project",
             "pi-session",
             Some(Scope::new("reserved:prefrontal-core", "carrier", 1).unwrap()),
         )

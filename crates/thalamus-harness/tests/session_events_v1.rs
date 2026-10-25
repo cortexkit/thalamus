@@ -91,13 +91,8 @@ fn load() -> File {
 }
 
 fn binding(bind: &Bind) -> SessionBinding {
-    SessionBinding::new(
-        bind.harness,
-        &bind.project_root,
-        &bind.session,
-        bind.scope.clone(),
-    )
-    .expect("v1 fixture identity")
+    SessionBinding::new(bind.harness, &bind.session, bind.scope.clone())
+        .expect("v1 fixture identity")
 }
 
 /// Runs a vector's adapter event through the mapper.
@@ -169,7 +164,7 @@ fn vectors_cover_every_kind_and_the_edge_cases() {
 
 #[test]
 fn mapper_copies_each_host_exit_reason() {
-    let binding = SessionBinding::new(HarnessIdentity::Pi, "/work/project", "pi-session-42", None)
+    let binding = SessionBinding::new(HarnessIdentity::Pi, "pi-session-42", None)
         .expect("v1 fixture identity");
     for reason in [
         ExitReason::Exited,
@@ -313,13 +308,8 @@ fn no_payload_carries_a_planted_secret_text_or_path() {
     // including the turn id. The scope holds sentinel tokens, which are allowed on the wire.
     let leak = format!("{} {} {}", planted.text, planted.path, planted.secret);
     let scope = Scope::new("reserved:sentinel-owner", "sentinel-ref.01", 9).unwrap();
-    let binding = SessionBinding::new(
-        HarnessIdentity::Opencode,
-        &planted.project_root,
-        &planted.secret,
-        Some(scope),
-    )
-    .expect("v1 fixture identity");
+    let binding = SessionBinding::new(HarnessIdentity::Opencode, &planted.secret, Some(scope))
+        .expect("v1 fixture identity");
     let kinds = [
         AdapterEventKind::TurnStarted {
             turn_id: TurnId(leak.clone()),
@@ -422,11 +412,10 @@ fn no_payload_carries_a_planted_secret_text_or_path() {
 /// token, other turns and other sessions get different ones, and the host's id is not in it.
 #[test]
 fn turn_id_pairs_start_and_end_of_one_turn_and_hides_the_host_id() {
-    let session = SessionBinding::new(HarnessIdentity::Pi, "/work/project", "pi-session-42", None)
+    let session = SessionBinding::new(HarnessIdentity::Pi, "pi-session-42", None)
         .expect("v1 fixture identity");
-    let other_session =
-        SessionBinding::new(HarnessIdentity::Pi, "/work/project", "pi-session-43", None)
-            .expect("v1 fixture identity");
+    let other_session = SessionBinding::new(HarnessIdentity::Pi, "pi-session-43", None)
+        .expect("v1 fixture identity");
     let event = |binding: &SessionBinding, turn: &str, end: bool| {
         let kind = if end {
             AdapterEventKind::TurnEnded {
@@ -469,7 +458,7 @@ fn turn_id_pairs_start_and_end_of_one_turn_and_hides_the_host_id() {
 /// failed, a detail only when failed) holds for everything that can be built and encoded.
 #[test]
 fn every_encodable_turn_end_satisfies_the_failure_rule_and_decodes() {
-    let session_ref = SessionRef::of(thalamus_harness::session_events::Harness::Codex, "/w", "n");
+    let session_ref = SessionRef::of(thalamus_harness::session_events::Harness::Codex, "n");
     let endings = [
         Ending::Completed,
         Ending::Stopped,
@@ -515,8 +504,8 @@ fn every_encodable_turn_end_satisfies_the_failure_rule_and_decodes() {
 /// the outcome field the weak event happens to carry.
 #[test]
 fn weak_turn_end_never_invents_an_outcome() {
-    let binding = SessionBinding::new(HarnessIdentity::ClaudeCode, "/work/p", "s", None)
-        .expect("v1 fixture identity");
+    let binding =
+        SessionBinding::new(HarnessIdentity::ClaudeCode, "s", None).expect("v1 fixture identity");
     for quality in [Quality::Weak, Quality::None] {
         for guessed in [
             TurnOutcome::Succeeded,
@@ -589,29 +578,36 @@ fn session_ref_is_the_llm_runner_reference_over_the_exact_inputs() {
         (HarnessIdentity::ClaudeCode, "claude-code"),
         (HarnessIdentity::Codex, "codex"),
     ] {
-        for root in ["/work/project", "/work/project/", "/work/./project"] {
-            let expected = cortexkit_role_llm_runner::session_ref(name, root, "native-1");
-            assert_eq!(
-                SessionBinding::new(identity, root, "native-1", None)
-                    .expect("v1 fixture identity")
-                    .session_ref
-                    .as_str(),
-                expected
-            );
-            assert_eq!(
-                serde_json::to_string(&identity).unwrap(),
-                format!("\"{name}\"")
-            );
-        }
+        let expected =
+            cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+                runner: "thalamus-harness",
+                harness: name,
+                session: "native-1",
+            });
+        assert_eq!(
+            SessionBinding::new(identity, "native-1", None)
+                .expect("v1 fixture identity")
+                .session_ref
+                .as_str(),
+            expected
+        );
+        assert_eq!(
+            serde_json::to_string(&identity).unwrap(),
+            format!("\"{name}\"")
+        );
     }
+    // The publishing module's id is an input: another runner's session with the same
+    // harness and session value has a different reference.
     assert_ne!(
-        SessionBinding::new(HarnessIdentity::Pi, "/work/project/", "n", None)
+        SessionBinding::new(HarnessIdentity::Pi, "n", None)
             .unwrap()
-            .session_ref,
-        SessionBinding::new(HarnessIdentity::Pi, "/work/project", "n", None)
-            .unwrap()
-            .session_ref,
-        "a trailing slash names a different session"
+            .session_ref
+            .as_str(),
+        cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+            runner: "thalamus",
+            harness: "pi",
+            session: "n",
+        }),
     );
     assert!(serde_json::from_str::<SessionRef>("\"0123456789abcdef0123456789abcdef\"").is_ok());
 }
@@ -691,7 +687,7 @@ fn v1_harness_mapping_refuses_omp_and_preserves_published_values() {
     use thalamus_harness::session_events::Harness;
     assert_eq!(Harness::for_identity(HarnessIdentity::Omp), None);
     assert_eq!(
-        SessionBinding::new(HarnessIdentity::Omp, "/work/project", "omp-session", None),
+        SessionBinding::new(HarnessIdentity::Omp, "omp-session", None),
         None
     );
     for (identity, harness, name) in [

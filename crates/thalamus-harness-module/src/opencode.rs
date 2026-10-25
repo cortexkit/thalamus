@@ -936,7 +936,6 @@ impl Manager {
                         publisher.clone(),
                         &runner,
                         &session,
-                        project_root.unwrap_or(&self.root),
                         scope,
                         event_stamp,
                     )

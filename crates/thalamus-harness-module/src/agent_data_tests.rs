@@ -372,7 +372,7 @@ fn exported() -> (Fixture, MemoryDoor) {
     let prepared = source.call(Op::Prepare, &door).unwrap();
     assert_eq!(
         prepared["items"][0]["sessionRef"],
-        cortexkit_role_llm_runner::session_ref(
+        thalamus_harness::frozen_ref::frozen_ref(
             "pi",
             &source.record.project_root,
             &source.record.native_id.0
@@ -380,6 +380,37 @@ fn exported() -> (Fixture, MemoryDoor) {
     );
     source.call(Op::Export, &door).unwrap();
     (source, door)
+}
+
+/// The bytes this module sends Entorhinal for a session in Prepare (`ref`,
+/// `sessionRef`) and Export (`sessionRef`) are the frozen v1 reference, written
+/// out by hand: Entorhinal and Engram key on them, and they must equal the head's
+/// Engram backup stream name, so neither may follow a change to the llm-runner
+/// session reference.
+#[test]
+fn prepare_and_export_send_the_frozen_reference_bytes() {
+    const PINNED: &str = "113c8847561ee3fc76459d5355ec03ce";
+    let source = Fixture::new("agent-data-pinned-ref", true);
+    assert_eq!(
+        (
+            source.record.project_root.as_str(),
+            source.record.native_id.0.as_str()
+        ),
+        ("/work/./project/", "native-session"),
+        "the pinned bytes are for this exact head"
+    );
+    let door = MemoryDoor::default();
+    let prepared = source.call(Op::Prepare, &door).unwrap();
+    assert_eq!(prepared["items"][0]["ref"], PINNED);
+    assert_eq!(prepared["items"][0]["sessionRef"], PINNED);
+    assert_eq!(prepared["external"][0]["ref"], PINNED);
+    let exported = source.call(Op::Export, &door).unwrap();
+    assert_eq!(exported["items"][0]["sessionRef"], PINNED);
+    assert_eq!(
+        crate::head_backup::stream_ref("pi", "/work/./project/", "native-session"),
+        PINNED,
+        "agent data and the head's backup stream must name the session alike"
+    );
 }
 fn error(fixture: &Fixture, op: Op, door: &dyn Door, code: RefusalCode) {
     let refused = fixture.call(op, door).unwrap_err();

@@ -341,8 +341,10 @@ fn schema_field(hash: &mut Sha256, value: &str) {
     hash.update(value.as_bytes());
 }
 
+/// The agent-data reference of an OpenCode root session: the frozen v1 reference
+/// head backup and agent data share, never the runner's session reference.
 pub fn reference_for(root: &Root) -> String {
-    cortexkit_role_llm_runner::session_ref("opencode", &root.directory, &root.id)
+    thalamus_harness::frozen_ref::frozen_ref("opencode", &root.directory, &root.id)
 }
 
 pub(crate) fn key(table: &str, row: &Row) -> Result<String> {

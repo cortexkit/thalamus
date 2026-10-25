@@ -100,7 +100,8 @@ import json, pathlib, sys, time
 root = pathlib.Path(sys.argv[1])
 selected = set(json.loads((root / 'selection.json').read_text()))
 report = (root / 'kit-report.txt').read_text()
-actual = {parts[1] for line in report.splitlines() if (parts := line.split()) and parts[0] in ('PASS', 'FAIL', 'SKIP', 'N/A')}
+# Kit 0.14.0 puts a ':' after the case name on FAIL and N/A lines; older kits don't.
+actual = {parts[1].rstrip(':') for line in report.splitlines() if (parts := line.split()) and parts[0] in ('PASS', 'FAIL', 'SKIP', 'N/A')}
 assert actual == selected, (actual, selected)
 for _ in range(40):
     peaks = [json.loads(line.split(' ', 1)[1]) for line in (root / 'resource.log').read_text().splitlines()
@@ -113,7 +114,7 @@ assert set(by_case) == selected, ('missing peaks', selected - set(by_case))
 for case, peak in sorted(by_case.items()):
     print('FILTERED_KIT_CASE_PEAK ' + json.dumps({'case': case, 'sampled_peak_servers': peak}))
 print('FILTERED_KIT_CASES_EXECUTED ' + str(len(actual)))
-failed = sorted(parts[1] for line in report.splitlines() if (parts := line.split()) and parts[0] == 'FAIL')
+failed = sorted(parts[1].rstrip(':') for line in report.splitlines() if (parts := line.split()) and parts[0] == 'FAIL')
 verdict = next((line for line in report.splitlines() if line.startswith('VERDICT')), 'VERDICT missing from the kit report')
 print('FILTERED_KIT_FAILED ' + json.dumps(failed))
 print(verdict)

@@ -73,11 +73,14 @@ impl Head {
 ///
 /// The name must stay byte-for-byte stable: every existing head stream in
 /// Engram is stored under it, and a different name would start that head's
-/// backup over from nothing. It was first computed by the llm-runner
-/// contract's original `session_ref(harness, project_root, session)`, and this
-/// function keeps that algorithm as its own so a change to the contract cannot
-/// rename the streams. It is not a runner session reference: runner sessions,
-/// agent data and session events use the contract's function.
+/// backup over from nothing. It is the frozen v1 reference
+/// ([`thalamus_harness::frozen_ref::frozen_ref`]) that agent data also names
+/// these sessions by, so a head and its agent-data record match. It was first
+/// computed by the llm-runner contract's original
+/// `session_ref(harness, project_root, session)`, and the shared function keeps
+/// that algorithm as its own so a change to the contract cannot rename the
+/// streams. It is not a runner session reference: runner sessions and session
+/// events use the contract's function.
 ///
 /// The name is the first 16 bytes of SHA-256, as 32 lowercase hex characters,
 /// over the RFC 8785 (JCS) bytes of
@@ -85,45 +88,7 @@ impl Head {
 /// as given: `project_root` is not canonicalised, so a trailing slash or an
 /// unresolved symlink names a different stream.
 pub fn stream_ref(harness: &str, project_root: &str, native_id: &str) -> String {
-    use sha2::{Digest, Sha256};
-    // JCS orders members by key, and these three keys are already in that
-    // order, so the object is written by hand.
-    let mut jcs = String::from("{\"harness\":");
-    push_json_string(&mut jcs, harness);
-    jcs.push_str(",\"project_root\":");
-    push_json_string(&mut jcs, project_root);
-    jcs.push_str(",\"session\":");
-    push_json_string(&mut jcs, native_id);
-    jcs.push('}');
-    let digest = Sha256::digest(jcs.as_bytes());
-    digest[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// Appends `value` as a JSON string the way JCS (and serde_json) writes it: a
-/// quote and a backslash are backslash-escaped; backspace, form feed, newline,
-/// carriage return and tab use their short escapes; every other character
-/// below U+0020 becomes `\u00xx` in lowercase hex; everything else, DEL and
-/// non-ASCII included, is copied unchanged. It is written out here rather than
-/// delegated to serde_json so the stream names cannot follow a change there.
-fn push_json_string(out: &mut String, value: &str) {
-    out.push('"');
-    for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c < '\u{20}' => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    thalamus_harness::frozen_ref::frozen_ref(harness, project_root, native_id)
 }
 
 /// A fresh registry observation for a move. A flip rejects Prepare with Busy

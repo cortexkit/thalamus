@@ -289,11 +289,7 @@ fn replaced_text(outcome: &StepOutcome) -> Option<String> {
 
 async fn assert_session_project(binding: &Binding, expected: &str, expected_id: Option<&str>) {
     let h = hosted();
-    let expected_ref = cortexkit_role_llm_runner::session_ref(
-        "opencode",
-        &canonical_root(std::path::Path::new(expected)).unwrap(),
-        "s1",
-    );
+    let expected_ref = contract_session_ref("s1");
     assert_eq!(binding.session_ref().unwrap(), expected_ref);
     let mut params = send("hello", "first");
     if binding.stamp.is_some() {
@@ -1427,7 +1423,7 @@ async fn symlinked_root_shares_the_daemons_canonical_session_identity() {
         h.f.call(&admitted, "session.read", json!({}))
             .await
             .unwrap();
-    // The host keeps the admitted spelling; shared identity uses the canonical root.
+    // The host keeps the admitted spelling; provider routes use the canonical root.
     assert_eq!(
         h.f.host.launches.lock().unwrap()[0].project_root,
         link.to_string_lossy()
@@ -1436,8 +1432,7 @@ async fn symlinked_root_shares_the_daemons_canonical_session_identity() {
         .unwrap()
         .as_path()
         .to_path_buf();
-    let expected =
-        cortexkit_role_llm_runner::session_ref("opencode", &canonical.to_string_lossy(), "s1");
+    let expected = contract_session_ref("s1");
     let notices = h.bus.notices.lock().unwrap().clone();
     assert!(!notices.is_empty());
     assert!(notices.iter().all(|n| n.session_ref == expected));
@@ -1869,12 +1864,13 @@ async fn a_moved_v1_session_never_renders_destination_tags() {
     );
     let record = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
     let host = record.host.unwrap();
-    let reference = cortexkit_role_llm_runner::session_ref(
+    // An agent-data import marks a moved session by its frozen agent-data reference.
+    let reference = thalamus_harness::frozen_ref::frozen_ref(
         &record.harness,
         &record.project_root,
         &host.native_id.0,
     );
-    let other_root = cortexkit_role_llm_runner::session_ref(
+    let other_root = thalamus_harness::frozen_ref::frozen_ref(
         &record.harness,
         "/other/project",
         &host.native_id.0,
