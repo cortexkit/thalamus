@@ -382,6 +382,14 @@ Verified on `e94350bc5` with kit 0.10.2 and stock OpenCode 1.18.35: Linux report
 **102 PASS, 3 FAIL, 78 SKIP, 42 N/A**, matching all 225 Mac case outcomes and details.
 The three existing failures are `media_descriptors_frame_budget`,
 `media_descriptors_stable_across_pages`, and `delivery_order_template_part_gone_refused`.
+
+Kit 0.14.0 on stock OpenCode 1.18.35 reported **120 PASS, 4 FAIL, 102 SKIP, 57 N/A**:
+the same three failures plus `session_ref_uses_runner_identity`, which is new in 0.14.0.
+That case checks the `session_ref` on each advance notice the subject observed, but this
+adapter's compaction observation reports no notices at all (`notices: Vec::new()` in
+`tests/support/compaction_capture.rs`), so the case fails before it compares anything.
+The runner's own reference is covered by its unit tests and the
+`llm-runner-session-ref-names-the-runner-not-the-folder` deliberate-break row.
 The seven real-OpenCode correctness tests passed. An earlier run exhausted the
 shared inotify limit and differed on 38 cases; all 38 differences disappeared with
 `fs.inotify.max_user_instances=8192`. Idle-host residency still needs a runner fix:
