@@ -129,7 +129,13 @@ fn an_armed_point_stops_the_runner_right_after_its_durable_write() {
         }
         let ack: Value =
             serde_json::from_slice(&std::fs::read(crash.join("reached")).unwrap()).unwrap();
-        assert_eq!(ack, json!({"point": point, "pid": child.id()}));
+        let identity = thalamus_harness::process_identity::read_identity(child.id())
+            .unwrap()
+            .expect("stopped runner child identity");
+        assert_eq!(
+            ack,
+            json!({"point": point, "pid": child.id(), "identity": identity})
+        );
         // Stopped, not exited: the rig, not the runner, ends the process.
         assert!(child.try_wait().unwrap().is_none());
         assert!(!crash.join("arm").exists(), "the arm was not consumed");
@@ -169,6 +175,35 @@ fn an_armed_point_stops_the_runner_right_after_its_durable_write() {
             let runner = runner_on(&store, &ledger, &host, &provider, &clock);
             runner.recover().await.unwrap();
             host.answer(&host.only(), "resumed after SIGKILL", None);
+            // A finished host message arrives through the plugin batch path;
+            // observation no longer polls the host's message list.
+            use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
+            let reference = owner().session_ref().unwrap();
+            let record = runner.session(&reference).unwrap().unwrap();
+            let message: Value =
+                host.session(|session| serde_json::from_str(session.rows.last().unwrap()).unwrap());
+            runner
+                .batch(
+                    &reference,
+                    Batch {
+                        lineage: record.lineage,
+                        base: None,
+                        messages: vec![Message {
+                            mid: message["info"]["id"].as_str().unwrap().to_owned(),
+                            digest: store::transcript::digest(&message),
+                            message,
+                            live: false,
+                            point_read: true,
+                            tags: vec![],
+                            tag_rendered: None,
+                        }],
+                        steps: vec![],
+                        refusal: None,
+                        resync: None,
+                    },
+                )
+                .await
+                .unwrap();
             runner.observe(&owner().session_ref().unwrap()).await;
             let run: RunRecord = runner
                 .store
