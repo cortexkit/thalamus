@@ -129,7 +129,13 @@ fn an_armed_point_stops_the_runner_right_after_its_durable_write() {
         }
         let ack: Value =
             serde_json::from_slice(&std::fs::read(crash.join("reached")).unwrap()).unwrap();
-        assert_eq!(ack, json!({"point": point, "pid": child.id()}));
+        let identity = crate::process_identity::read_identity(child.id())
+            .unwrap()
+            .expect("the stopped child still has a process identity");
+        assert_eq!(
+            ack,
+            json!({"point": point, "pid": child.id(), "identity": identity})
+        );
         // Stopped, not exited: the rig, not the runner, ends the process.
         assert!(child.try_wait().unwrap().is_none());
         assert!(!crash.join("arm").exists(), "the arm was not consumed");
