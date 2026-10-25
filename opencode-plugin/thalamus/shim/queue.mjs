@@ -173,19 +173,23 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
             available();
             if (!reply.staged && reply.assigned?.length) cursor = reply.assigned.at(-1);
             sent += messages.length;
-            if (snapshot && last && report === snapshot) { report = null; latest = null; overflow = false; }
+            // The snapshot predates events enqueued while its reply was in flight.
+            // Retire only the report; the acknowledged cursor now bounds their replay.
+            if (snapshot && last && report === snapshot) { report = null; }
             if (stepRefusal === sentRefusal) stepRefusal = null;
             if (!reply.staged) acknowledge(reply);
-            if (overflow) break;
+            // New events do not invalidate the report's message list.
+            // Finish its pages before replaying the unacknowledged suffix.
+            if (overflow && (!snapshot || report !== snapshot)) break;
             if (!source.length) break;
           }
           queuedBytes = 0;
           queuedMessages = 0;
-          // Drop the tail, then obtain fresh references only after the in-flight
-          // ack. The newest callback owns confirmations arriving during the wait.
-          if (overflow) break;
+          // A new generation or replacement report invalidates this source.
+          // Otherwise finish report pages before replaying concurrent events.
+          if (generation !== startedGeneration || (overflow && (!snapshot || report !== snapshot))) break;
         } while (position < source.length);
-        pending = snapshot ? null : overflow ? replayNow() : latest;
+        pending = overflow ? replayNow() : latest;
         latest = null;
       }
     } catch (error) {

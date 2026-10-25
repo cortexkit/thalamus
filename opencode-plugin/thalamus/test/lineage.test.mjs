@@ -156,6 +156,57 @@ test("resync_keeps_the_model_trace_without_confirming_old_delivery_controls", as
   queue.close();
 });
 
+test("resync_ack_preserves_a_finished_event_queued_after_the_snapshot", async (t) => {
+  const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
+  // Hold a final page and a non-final page so pagination cannot hide or repeat the new event.
+  for (const pageSize of [2, 1]) {
+    const entered = deferred();
+    const release = deferred();
+    const cost = createCost();
+    const batches = [];
+    let nextOrdinal = 0;
+    let queue;
+    const shim = createShim({ cost, connect: (_settings, _sessionID, { acknowledge }) => {
+      queue = createQueue({ cost, acknowledge, client: { async batch(batch) {
+        batches.push(batch);
+        if (batch.resync?.offset === 0) { entered.resolve(); await release.promise; nextOrdinal = 0; }
+        return { accepted: true, staged: batch.resync && !batch.resync.final,
+          assigned: batch.messages.map(({ mid }) => ({ mid, ordinal: nextOrdinal++ })) };
+      } } });
+      queue.configure({ ...initial, bounds: { queue_messages: pageSize } });
+      return { open: async () => initial, enqueue: queue.enqueue, resync: queue.resync, close: queue.close };
+    } });
+    t.after(() => { release.resolve(); shim.forget("resync-event"); });
+    await shim.step({}, "resync-event", [user("u0"), user("u1"), user("u2")]);
+    await queue.idle();
+    batches.length = 0;
+
+    const finished = user("finished-during-report");
+    shim.message({}, { sessionID: "resync-event" }, { message: finished.info, parts: finished.parts });
+    await shim.step({}, "resync-event", [user("u0"), user("u1")]);
+    await entered.promise;
+    assert.equal(batches.length, 1);
+    assert.equal(batches[0].resync.final, pageSize === 2);
+    const reportPages = pageSize === 2 ? [["u0", "u1"]] : [["u0"], ["u1"]];
+    assert.deepEqual(batches[0].messages.map(({ mid }) => mid), reportPages[0]);
+
+    cost.start();
+    shim.event({ type: "message.updated", properties: { info: finished.info } }, "resync-event");
+    shim.event({ type: "message.part.updated", properties: { part: { ...finished.parts[0], messageID: finished.info.id } } }, "resync-event");
+    assert.equal(cost.snapshot().serialized, 0, "finishing an event must not serialize the window or pending backlog");
+    release.resolve();
+    await queue.idle();
+
+    assert.deepEqual(batches.map((batch) => batch.messages.map(({ mid }) => mid)), [...reportPages, [finished.info.id]]);
+    assert.equal(batches.at(-1).resync, undefined);
+    assert.deepEqual(batches.at(-1).base, { mid: "u1", ordinal: 1 });
+    assert.equal(batches.at(-1).messages[0].message.parts[0].text, finished.parts[0].text);
+    assert.deepEqual(queue.cursor, { mid: finished.info.id, ordinal: 2 });
+    assert.equal(cost.stop().serialized, 3 - pageSize, "only the remaining report page and new event may be serialized");
+    shim.forget("resync-event");
+  }
+});
+
 test("steady_steps_never_call_cut_handshake", async () => {
   const cost = createCost();
   let calls = 0;
