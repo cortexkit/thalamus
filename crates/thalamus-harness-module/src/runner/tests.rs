@@ -682,9 +682,9 @@ pub(super) fn owner() -> Binding {
     binding_as("prefrontal-core")
 }
 /// The llm-runner session reference this runner must key `session` under: the
-/// contract's own function over this module's id, written out here so a test
-/// notices when the runner stops naming itself, and the `opencode` harness. The
-/// project folder is not an input.
+/// contract's function over runner `thalamus-harness` (a literal rather than
+/// `crate::MODULE_ID`, so a change to the module id fails the tests), harness
+/// `opencode` and `session`. The project folder is not an input.
 fn contract_session_ref(session: &str) -> String {
     cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
         runner: "thalamus-harness",

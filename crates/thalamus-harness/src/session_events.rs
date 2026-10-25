@@ -195,7 +195,7 @@ token!(
     /// The session's correlation key: 32 lowercase hex characters.
     ///
     /// A publisher builds one only with `SessionRef::of`, which calls
-    /// `cortexkit_role_llm_runner::session_ref` on this module's id, so every module that
+    /// `cortexkit_role_llm_runner::session_ref` with runner [`MODULE_ID`], so every module that
     /// hashes the same session inputs gets the same value. Decoding (`TryFrom<String>`)
     /// accepts any well-shaped value: it cannot tell whether the hash came from real
     /// inputs. A reference is a correlation key, not proof of identity.
@@ -204,7 +204,8 @@ token!(
     "session_ref must be 32 lowercase hex characters"
 );
 impl SessionRef {
-    /// The llm-runner session reference (§14.1) on this module's id ([`MODULE_ID`]),
+    /// The llm-runner session reference (llm-runner contract §14.1) over [`MODULE_ID`]
+    /// (`thalamus-harness`),
     /// `harness`'s wire name and `session`, the host's native session id. The project
     /// folder is not an input, so every spelling of one folder names the same session.
     pub fn of(harness: Harness, session: &str) -> Self {

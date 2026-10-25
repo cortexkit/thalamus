@@ -210,8 +210,9 @@ definite report or a reconciled value, never a guess.
 
 The project root is not an input, so every spelling of one folder names the same session.
 Every module that computes it from the same three inputs gets the same value, without asking
-the harness module. The `bind` entries in the example file show inputs next to the resulting
-`session_ref`; their `project_root` is there to show it does not change the value.
+the harness module. The `bind` entries in the example file show `harness` and `session` next to the resulting
+`session_ref`; the runner input is always `thalamus-harness`. Their `project_root` is not an
+input and is ignored.
 
 `session_ref` is a correlation key, not proof of identity: anyone can compute it, and anyone
 who can guess a session id can compute the value for that session.

@@ -1423,7 +1423,8 @@ async fn symlinked_root_shares_the_daemons_canonical_session_identity() {
         h.f.call(&admitted, "session.read", json!({}))
             .await
             .unwrap();
-    // The host keeps the admitted spelling; provider routes use the canonical root.
+    // The host keeps the admitted spelling; the session reference doesn't depend on the
+    // folder, so any spelling names the same session.
     assert_eq!(
         h.f.host.launches.lock().unwrap()[0].project_root,
         link.to_string_lossy()

@@ -325,10 +325,11 @@ impl Binding {
             .unwrap_or(&self.identity.project_root)
     }
 
-    /// The session reference (llm-runner/v1 §14.1): this runner's module id, the
-    /// harness and the session, never the project folder, so every spelling of one
-    /// folder names the same session. A compaction provider binds `runner` and names
-    /// the session by the same session value; the session itself is keyed under
+    /// The session reference (llm-runner contract §14.1, crate 0.7.0 and later; not
+    /// the folder-based `session_ref_v1`): this runner's module id, the harness and the
+    /// session, never the project folder, so every spelling of one folder names the
+    /// same session. A compaction provider binds with harness `runner` and the same
+    /// session id, so it gets the same reference: that harness is replaced by
     /// `opencode`, the harness Setup reports.
     pub fn session_ref(&self) -> Result<String, Refusal> {
         let harness = if self.identity.harness == crate::compaction::RUNNER_BIND_HARNESS {

@@ -383,7 +383,7 @@ fn exported() -> (Fixture, MemoryDoor) {
 }
 
 /// The bytes this module sends Entorhinal for a session in Prepare (`ref`,
-/// `sessionRef`) and Export (`sessionRef`) are the frozen v1 reference, written
+/// `sessionRef`) and Export (`sessionRef`) are the frozen folder-based reference, written
 /// out by hand: Entorhinal and Engram key on them, and they must equal the head's
 /// Engram backup stream name, so neither may follow a change to the llm-runner
 /// session reference.

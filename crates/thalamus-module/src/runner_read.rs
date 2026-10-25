@@ -57,7 +57,8 @@ pub(crate) fn message_value(
     serde_json::from_str(body.get()).map_err(Refusal::unavailable)
 }
 
-/// The session reference (llm-runner/v1 §14.1) of a Claude Code session this gateway
+/// The session reference (llm-runner contract §14.1, crate 0.7.0 and later; not the
+/// folder-based `session_ref_v1`) of a Claude Code session this gateway
 /// runs: the gateway's module id, the `claude-code` harness and the native session
 /// spelling shared with Setup, notices and tool bindings. The project folder is not an
 /// input, so every spelling of one folder names the same session.

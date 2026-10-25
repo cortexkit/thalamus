@@ -341,7 +341,7 @@ fn schema_field(hash: &mut Sha256, value: &str) {
     hash.update(value.as_bytes());
 }
 
-/// The agent-data reference of an OpenCode root session: the frozen v1 reference
+/// The agent-data reference of an OpenCode root session: the frozen folder-based reference
 /// head backup and agent data share, never the runner's session reference.
 pub fn reference_for(root: &Root) -> String {
     thalamus_harness::frozen_ref::frozen_ref("opencode", &root.directory, &root.id)
