@@ -168,9 +168,23 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
           watchRetryDelay = Math.min(watchRetryDelay * 2, 5000);
           await new Promise((resolve) => { resumeRetry = resolve; retry = setTimeout(resolve, delay); });
           resumeRetry = null;
+          // The next watch cannot restore the gate promptly: with the window unchanged
+          // the module holds it as a long poll until something changes or its 25 s
+          // hold ends. An open answers at once with the current record, so the gate
+          // is back one round trip after the backoff; the watch resumes beside it.
+          void reinstall();
         }
       }
     } finally { watching = false; }
+  }
+  // Restores the tool gate after a lost watch from an open reply, which the module
+  // answers at once. Only the record is taken; the window state is left to the watch.
+  function reinstall() {
+    if (closed) return;
+    const issued = generation;
+    return post("open", { session_id: sessionID }).then((state) => {
+      if (state.accepted !== false && issued === generation) gate.install(state.tool_gate, { open: true });
+    }).catch(() => {});
   }
   function open() {
     if (closed) return Promise.reject(failure("closed"));

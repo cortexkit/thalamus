@@ -96,13 +96,16 @@ async function runnerModule(t, { gate = () => record(), execute, heldCalls = fal
       json(watch.response, { protocol_version: 4, request_id: watch.requestID, ...fields });
       while (!watches.length) await new Promise((resolve) => watchWaiters.push(resolve));
     },
-    async failWatch() {
+    // Fail the oldest pending watch; with `next`, also wait for the plugin's next one.
+    async failWatch({ next = true } = {}) {
       while (!watches.length) await new Promise((resolve) => watchWaiters.push(resolve));
       const watch = watches.shift();
       watch.response.writeHead(500);
       watch.response.end("{}");
-      while (!watches.length) await new Promise((resolve) => watchWaiters.push(resolve));
+      while (next && !watches.length) await new Promise((resolve) => watchWaiters.push(resolve));
     },
+    // Watches the module is holding, as a long poll holds one while nothing changes.
+    pendingWatches: () => watches.length,
   };
 }
 
@@ -218,17 +221,42 @@ test("local_tool_gate_missing_state_is_fail_closed", async (t) => {
   assert.equal(decisionRequests(module), before);
 });
 
-test("a lost watch withdraws the gate at once and the next watch restores it", async (t) => {
+// The window connection waits this long after its first watch failure before it
+// tries again; a local module answers an open well inside the round-trip allowance.
+const WATCH_BACKOFF_MS = 100;
+const ROUND_TRIP_ALLOWANCE_MS = 400;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("local_gate_lost_watch_is_restored_by_an_open_within_the_backoff", async (t) => {
   const module = await runnerModule(t);
   const b = await runnerBridge(t, module);
   assert.equal(decideNow(b).threw, false);
-  // Right after a reconnect there is no usable record: refused, never waited for.
-  await module.failWatch();
+  const opens = module.paths("/bridge/v4/shim/open").length;
+  // One transient watch failure. The module then holds every new watch, as its long
+  // poll does while the window is unchanged, so no watch reply can restore the gate.
+  await module.failWatch({ next: false });
+  const failed = performance.now();
+  while (!decideNow(b).threw) {
+    assert.ok(performance.now() - failed < ROUND_TRIP_ALLOWANCE_MS, "the lost watch never withdrew the gate");
+    await sleep(1);
+  }
+  const fenced = performance.now();
+  // Inside the window a real tool call is refused at once and never runs.
   const refused = await opencodeTool(b, input(), output(), () => "TOOL RAN");
   assertMarker(refused.error, "after a lost watch");
   assert.equal(refused.ran, false);
-  await module.answerWatch({ seq: 1, tool_gate: record() });
-  assert.equal(decideNow(b).threw, false, "a fresh record from the new watch did not restore the gate");
+  while (decideNow(b).threw) {
+    assert.ok(performance.now() - fenced < WATCH_BACKOFF_MS + ROUND_TRIP_ALLOWANCE_MS,
+      "the gate stayed withdrawn past the backoff and one round trip");
+    await sleep(2);
+  }
+  const restored = performance.now() - failed;
+  console.log(`tool_gate_restored_after_lost_watch ms=${restored.toFixed(1)}`);
+  assert.ok(restored >= WATCH_BACKOFF_MS * 0.8, `the gate came back before the backoff (${restored} ms)`);
+  const outcome = await opencodeTool(b, input({ callID: "call_after_restore" }), output(), () => "TOOL RAN");
+  assert.equal(outcome.result, "TOOL RAN");
+  assert.equal(module.paths("/bridge/v4/shim/open").length, opens + 1, "the gate was not restored by one open");
+  assert.equal(module.pendingWatches(), 1, "a watch reply, not the open, restored the gate");
 });
 
 test("local_gate_same_window_seq_still_applies_revocation", async (t) => {
