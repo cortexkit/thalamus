@@ -32,7 +32,7 @@ pub struct SessionRecord {
     pub lane: String,
 }
 impl SessionRecord {
-    /// The agent-data reference of this native session: the frozen v1 reference
+    /// The agent-data reference of this native session: the frozen folder-based reference
     /// ([`crate::frozen_ref::frozen_ref`]), never the runner's session reference. It is
     /// sent to Entorhinal in Prepare and Export replies and to Engram as a `sessionRef`,
     /// and head backup names the same session's Engram stream by it.

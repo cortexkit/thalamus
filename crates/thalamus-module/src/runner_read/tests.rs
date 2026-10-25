@@ -814,7 +814,8 @@ fn empty_sessions_identity_roots_and_subagents_are_separate() {
         session_ref("session", None),
         session_ref("session", Some("agent"))
     );
-    // The gateway names itself by its module id, written out here, with no folder.
+    // The gateway names itself by its module id, given as the literal `thalamus` so a
+    // change to `DEFAULT_MODULE_ID` fails the test; no folder.
     assert_eq!(
         session_ref("session", Some("agent")),
         cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {

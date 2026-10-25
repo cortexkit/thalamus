@@ -674,7 +674,8 @@ fn each_pass_reads_at_most_one_batch_from_engram_and_the_local_file() {
 }
 
 /// Recovery reads and verifies a head's stream by the frozen head-backup
-/// stream name, never by the llm-runner 0.7.0 session reference: every
+/// stream name, never by the current llm-runner session reference (folder-free
+/// since 0.7.0): every
 /// `session.digest`, `session.read` and `session.offsets` call names the stream
 /// by the contract's original folder-based reference (`session_ref_v1`, checked
 /// against its published vectors in `stream_ref_tests`), the name every live

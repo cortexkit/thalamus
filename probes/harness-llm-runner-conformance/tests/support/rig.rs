@@ -582,8 +582,8 @@ impl LlmRunnerSubject for Subject {
         );
         let mut fields = self.send_fields(session, true);
         fields.insert("plan".into(), command_plan(session, fixture));
-        // The session must already be routed to an instance, as before the reference
-        // stopped depending on that instance's project folder.
+        // `root_for` fails for a session not yet routed to an instance; keep that check
+        // even though the reference no longer uses the instance's folder.
         self.captures.lock().unwrap().root_for(session)?;
         let reference =
             cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {

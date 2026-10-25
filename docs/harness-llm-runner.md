@@ -6,7 +6,7 @@ host. A consumer drives these sessions exactly as it drives any other runner: ev
 is a `{method, params}` request on a session-bound management route to
 `thalamus-harness`. The harness and session come from the route bind; the session's
 folder is the scope stamp's `workdir` when present, otherwise the bind's `project_root`.
-It is keyed by its `session_ref` (contract §14.1):
+The session is keyed by its `session_ref` (contract §14.1):
 `session_ref(&SessionIdentity { runner: "thalamus-harness", harness, session })`, with
 the module's own id and no folder, so every spelling of one folder names the same
 session. A provider route binds the generic harness `runner`, which names the session

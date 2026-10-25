@@ -73,7 +73,7 @@ impl Head {
 ///
 /// The name must stay byte-for-byte stable: every existing head stream in
 /// Engram is stored under it, and a different name would start that head's
-/// backup over from nothing. It is the frozen v1 reference
+/// backup over from nothing. It is the frozen folder-based reference
 /// ([`thalamus_harness::frozen_ref::frozen_ref`]) that agent data also names
 /// these sessions by, so a head and its agent-data record match. It was first
 /// computed by the llm-runner contract's original

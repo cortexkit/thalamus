@@ -1,4 +1,5 @@
-//! The frozen v1 reference shared by agent data and head-backup streams.
+//! The frozen folder-based session reference, shared by agent data and head-backup
+//! streams: the algorithm llm-runner exposes as `session_ref_v1` since 0.7.0.
 //!
 //! Agent data names a native session by this value (`SessionRecord::reference`,
 //! sent to Entorhinal in Prepare and Export replies and to Engram as a

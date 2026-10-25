@@ -1403,7 +1403,9 @@ fn setup_calls(rig: &Rig) -> Vec<Value> {
 }
 
 /// The session reference the gateway keys a Claude Code session under: the contract's
-/// function over the gateway's module id, written out here, with no project folder.
+/// function over the gateway's module id, given as the literal `thalamus` so a change to
+/// `DEFAULT_MODULE_ID` fails the test, harness `claude-code` and the session; no project
+/// folder.
 fn reference_of(session: &str) -> String {
     cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
         runner: "thalamus",
