@@ -377,6 +377,20 @@ impl Runner {
                     continue;
                 };
                 let send_id = sends[index].send_id.clone();
+                let carrier = tx.entry_by_mid(&session.lineage, &applied.mid)?;
+                let owner = carrier
+                    .as_ref()
+                    .and_then(|entry| entry.run_id.clone())
+                    .unwrap_or_else(|| sends[index].run_id.clone());
+                if self.late_landing_proof(
+                    tx,
+                    &session.launch.session_ref,
+                    &sends[index],
+                    &owner,
+                    now,
+                )? {
+                    continue;
+                }
                 if sends[index]
                     .ordered
                     .as_ref()
@@ -413,9 +427,7 @@ impl Runner {
                     tracing::warn!(target:"runner",reason="landing_digest_mismatch",send_id=%applied.id,expected_digest=%expected,actual_digest=%applied.rendered_sha256,"landing proof differs from durable rendered bytes");
                     continue;
                 }
-                let carrier = tx
-                    .entry_by_mid(&session.lineage, &applied.mid)?
-                    .ok_or(rusqlite::Error::InvalidQuery)?;
+                let carrier = carrier.ok_or(rusqlite::Error::InvalidQuery)?;
                 if let (Some(number), Some(compaction)) = (applied.tag, self.compaction()) {
                     tx.expose_landing_tag(compaction.tags(), number)?;
                 }
@@ -443,10 +455,6 @@ impl Runner {
                     now,
                     tx.delivery_files(&sends[index].delivery_id)?,
                 );
-                let owner = carrier
-                    .run_id
-                    .clone()
-                    .unwrap_or_else(|| sends[index].run_id.clone());
                 let delivered_as = serde_json::to_string(
                     &EntryDelivery::new(Mode::ToolResult).with_call_key(&applied.call_key),
                 )
@@ -582,14 +590,29 @@ impl Runner {
                 }
             }
             for id in &step.steers {
-                let Some(index) = sends.iter().position(|s| {
-                    has_proof(s, id)
-                        && s.delivery == "steer"
-                        && s.state == SendState::Accepted
-                        && s.delivered.as_ref().is_none_or(|d| d.r#as == "pending")
-                }) else {
+                let Some(index) = sends
+                    .iter()
+                    .position(|s| has_proof(s, id) && s.delivery == "steer")
+                else {
                     continue;
                 };
+                if self.late_landing_proof(
+                    tx,
+                    &session.launch.session_ref,
+                    &sends[index],
+                    &sends[index].run_id,
+                    now,
+                )? {
+                    continue;
+                }
+                if sends[index].state != SendState::Accepted
+                    || sends[index]
+                        .delivered
+                        .as_ref()
+                        .is_some_and(|d| d.r#as != "pending")
+                {
+                    continue;
+                }
                 let Some(mid) = native_steers.get(&sends[index].send_id) else {
                     continue;
                 };

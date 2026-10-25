@@ -10,8 +10,11 @@ fn sql(h: &Hosted, statement: &str) {
         .unwrap();
 }
 fn parent(h: &Hosted) -> Value {
-    h.f.host
-        .session(|s| serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"].clone())
+    h.f.host.session(|s| {
+        let user: Value = serde_json::from_str(s.rows.last().unwrap()).unwrap();
+        assert_eq!(user["info"]["role"], "user");
+        user["info"]["id"].clone()
+    })
 }
 fn sent(outcome: StepOutcome) -> Vec<Edit> {
     let StepOutcome::Send(rendered) = outcome else {
@@ -393,6 +396,8 @@ async fn assert_landing_and_setup_erased(explicit: bool) {
     h.f.call(&owner(), "session.send", send("new turn", "second"))
         .await
         .unwrap();
+    // The admission turn already ended. The tool belongs to the new turn whose
+    // pending result this test needs to erase.
     let mut running = json!({"info":{"id":"landing_carrier","role":"assistant","parentID":parent(&h),"time":{"created":5}},
         "parts":[{"id":"landing_tool","type":"tool","callID":"landing_call","tool":"read","state":{"status":"running","input":{}}}]});
     h.f.host.push_raw(&running.to_string());

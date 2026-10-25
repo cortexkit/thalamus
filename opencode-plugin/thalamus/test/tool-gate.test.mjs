@@ -542,6 +542,18 @@ test("a valid record enables the gate only for its own live, admitted session", 
   assert.equal(gate.allows(SESSION), false, "a withdrawn gate still allowed a call");
 });
 
+test("a parked tool gate refuses locally and a relaunch open restores it", () => {
+  const gate = createToolGate(SESSION);
+  gate.install(record(), { open: true });
+  assert.equal(gate.allows(SESSION), true);
+  const parked = record({ revision: 2, serving: "parked" });
+  assert.equal(validRecord(parked, SESSION)?.serving, "parked");
+  gate.install(parked);
+  assert.equal(gate.allows(SESSION), false);
+  gate.install(record({ launch_epoch: OTHER_EPOCH }), { open: true });
+  assert.equal(gate.allows(SESSION), true);
+});
+
 test("local_gate_revisions_never_go_back", () => {
   const gate = createToolGate(SESSION);
   gate.install(record({ revision: 3 }), { open: true });

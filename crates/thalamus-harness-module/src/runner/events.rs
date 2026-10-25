@@ -243,7 +243,8 @@ impl Runner {
                 "last_error":retry.map(|retry| retry.last_error.as_str()),
                 "retry_in_ms":retry.map_or(0, |retry| retry.next_attempt.saturating_duration_since(now).as_millis() as u64)})
         }).collect();
-        json!({"scanning":state.scan_needed,"running":state.running,"pending":pending})
+        json!({"scanning":state.scan_needed,"running":state.running,"pending":pending,
+            "late_landing_proofs":self.late_landing_proofs.load(std::sync::atomic::Ordering::Relaxed)})
     }
     pub(super) async fn observe(&self, session_ref: &str) {
         let _guard = self.lock(session_ref).await;

@@ -3,6 +3,9 @@ use super::*;
 use crate::bridge::shim_v4::{AppliedLanding, Batch, Message, Step, WindowIngest};
 use sha2::Digest;
 
+#[path = "tests_late_proofs.rs"]
+mod late_proofs;
+
 fn key() -> String {
     owner().session_ref().unwrap()
 }

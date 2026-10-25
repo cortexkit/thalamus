@@ -16,6 +16,8 @@ use tokio::sync::Notify;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Serving {
     Live,
+    /// Its retained native session is live, but its private process is stopped.
+    Parked,
     /// The session ended for good (its host could not be re-admitted, or its history
     /// can no longer be read). Another run of a live session is not an end.
     Ended,
@@ -31,6 +33,7 @@ impl Serving {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Live => "live",
+            Self::Parked => "parked",
             Self::Ended => "ended",
             Self::Retired => "retired",
             Self::Unbound => "unbound",
@@ -46,6 +49,7 @@ impl Serving {
             Some(lifetime) if lifetime.retired => Self::Retired,
             Some(lifetime) if lifetime.ended => Self::Ended,
             Some(lifetime) if lifetime.native.as_deref() != Some(native) => Self::Unbound,
+            Some(lifetime) if lifetime.parked => Self::Parked,
             Some(_) => Self::Live,
         }
     }
@@ -56,6 +60,7 @@ impl Serving {
 pub struct Lifetime {
     pub retired: bool,
     pub ended: bool,
+    pub parked: bool,
     /// The native session the record's host is bound to.
     pub native: Option<String>,
 }

@@ -11,7 +11,7 @@ export const TOOL_REFUSED = "THALAMUS_TOOL_REFUSED";
 // Encoded records above this size are refused; the ordinary one is about 200 bytes.
 export const MAX_RECORD_BYTES = 4096;
 const FIELDS = ["schema", "launch_epoch", "revision", "session_id", "active", "recorded", "serving"];
-const SERVING = new Set(["live", "ended", "retired", "unbound"]);
+const SERVING = new Set(["live", "parked", "ended", "retired", "unbound"]);
 const TERMINAL = new Set(["ended", "retired"]);
 const EPOCH = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // The bridge's execution refusals that mean "this session may not run tools": an

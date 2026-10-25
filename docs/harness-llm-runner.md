@@ -222,16 +222,26 @@ records, including unknown outcomes, expire after 24 hours or at session end.
   new events for five minutes is interrupted. `THALAMUS_OPENCODE_RUN_IDLE_MS` sets
   the positive millisecond interval. Five minutes exceeds the module's 120-second
   uncertain-handoff interval and its 30-second transport/startup budgets, allowing
-  delayed receipts delivered outside a model step to arrive. This is not a deadline for model calls or
-  people: Busy/Unknown host status, open tools (including permission/question
+  delayed receipts delivered outside a model step to arrive. This is not a
+  deadline for model calls or people: Busy/Unknown host status, open tools (including permission/question
   waits), held calls and compaction waits reset the timer. Those waits may be
   indefinite. The abandoned private host is stopped before the terminal record is
   published, making the contract reason `host_exited` truthful rather than claiming
   a runner crash or shutdown. The internal run record and durable `run_ended` event
   retain `{cause: "idle_backstop", stall_ms}`, with one structured module log line;
   the published status/result shapes are unchanged. Both timers run on the module
-  watcher and existing events delivered outside a model step, never by waiting on the model transform or
-  reading whole histories.
+  watcher and existing events delivered outside a model step, never by waiting
+  on the model transform or reading whole histories.
+  A batch still in flight when its host parks is refused as `host_parked`, without
+  acknowledging its messages; the normal relaunch/open replay retains each native
+  message exactly once. A proof retried after its owning run or send became terminal
+  cannot change that terminal answer. Rejected proof attempts emit
+  `late_landing_proof_for_ended_run` with session, run, send and elapsed time, and
+  increment the module status's `metrics.recovery.late_landing_proofs` counter since
+  startup. Where a terminal send has no recorded terminal timestamp, the log marks
+  `late_ms_known: false` and omits `late_ms` instead of inventing its age. Replayed
+  proofs also leave terminal answers unchanged; the counter measures rejected
+  attempts, not unique proof ids.
 - **Never-dispatched crash cuts.** A written but still-pending native tool call is
   sealed using contract 0.3.2 §14's drop-and-new-lineage form (CONTRACT.md lines
   2003–2010). One runner-store commit interrupts the affected run, removes the call

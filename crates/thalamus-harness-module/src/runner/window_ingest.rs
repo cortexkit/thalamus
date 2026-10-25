@@ -21,6 +21,9 @@ impl Runner {
         if session.expired_at.is_some() {
             return Err("session_expired");
         }
+        if session.parked {
+            return Err("host_parked");
+        }
         if batch.resync.is_some() {
             let ack = self.resync_window(session_ref, session, &batch).await?;
             #[cfg(feature = "runner-crash-hooks")]

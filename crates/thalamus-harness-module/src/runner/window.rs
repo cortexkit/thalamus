@@ -549,16 +549,8 @@ impl WindowIngest for Runner {
         &self,
         session: &str,
     ) -> Result<Option<crate::bridge::shim_v4::Lifetime>, &'static str> {
-        let facts = self
-            .store
+        self.store
             .snapshot(session, |tx| tx.lifetime())
-            .map_err(|_| UNREADABLE)?;
-        Ok(facts.map(
-            |(retired, ended, native)| crate::bridge::shim_v4::Lifetime {
-                retired,
-                ended,
-                native,
-            },
-        ))
+            .map_err(|_| UNREADABLE)
     }
 }

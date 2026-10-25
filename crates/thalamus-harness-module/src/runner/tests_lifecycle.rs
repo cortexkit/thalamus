@@ -1,4 +1,5 @@
 use super::*;
+use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
 
 fn key() -> String {
     owner().session_ref().unwrap()
@@ -73,6 +74,85 @@ async fn parked_send_continues_the_same_history_and_tags() {
     assert_eq!(&after["messages"].as_array().unwrap()[..old.len()], old);
     assert_eq!(after["messages"].as_array().unwrap().len(), old.len() + 2);
     assert_eq!(h.f.host.history_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn parked_batch_is_unacknowledged_until_relaunch_and_replayed_once() {
+    let h = finished().await;
+    let reference = key();
+    let parent = h.f.host.session(|host| {
+        serde_json::from_str::<Value>(&host.rows[0]).unwrap()["info"]["id"].clone()
+    });
+    let message = json!({"info":{"id":"delayed-finish","role":"assistant","parentID":parent,
+        "finish":"stop","time":{"created":7,"completed":8}},
+        "parts":[{"id":"delayed-text","type":"text","text":"already in native history"}]});
+    h.f.host.push_raw(&message.to_string());
+    let lineage = h.f.runner.session(&reference).unwrap().unwrap().lineage;
+    let retry = || Batch {
+        lineage: lineage.clone(),
+        base: None,
+        messages: vec![Message {
+            mid: "delayed-finish".into(),
+            live: false,
+            point_read: false,
+            digest: store::transcript::digest(&message),
+            tags: vec![],
+            tag_rendered: Some(false),
+            message: message.clone(),
+        }],
+        steps: vec![],
+        refusal: None,
+        resync: None,
+    };
+    advance(&h.f, 60_001);
+    h.f.runner.sweep().await;
+    assert!(h.f.runner.session(&reference).unwrap().unwrap().parked);
+    assert_eq!(
+        h.f.runner.batch(&reference, retry()).await.unwrap_err(),
+        "host_parked"
+    );
+    assert!(h
+        .f
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.message_assignment("delayed-finish"))
+        .unwrap()
+        .is_none());
+    {
+        let _guard = h.f.runner.lock(&reference).await;
+        h.f.runner.awaken(&reference).await.unwrap();
+    }
+    h.f.runner.open(&reference).await.unwrap();
+    let first = h.f.runner.batch(&reference, retry()).await.unwrap();
+    let count =
+        h.f.runner
+            .store
+            .snapshot(&reference, |tx| tx.entry_catalog(&lineage))
+            .unwrap()
+            .entry_count;
+    let again = h.f.runner.batch(&reference, retry()).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(first.assigned).unwrap(),
+        serde_json::to_value(again.assigned).unwrap()
+    );
+    assert_eq!(
+        h.f.runner
+            .store
+            .snapshot(&reference, |tx| tx.entry_catalog(&lineage))
+            .unwrap()
+            .entry_count,
+        count
+    );
+    let page = h.read().await;
+    assert_eq!(
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["mid"] == "delayed-finish")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

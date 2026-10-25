@@ -171,7 +171,7 @@ impl Tx<'_> {
             thalamus_runner_core::retention::activate(self.tx, self.session_ref)?;
         }
         let old = self.session::<Value>()?.unwrap_or(Value::Null);
-        if ["ended_reason", "expired_at"]
+        if ["ended_reason", "expired_at", "parked"]
             .iter()
             .any(|field| next[*field] != old[*field])
         {
@@ -326,9 +326,9 @@ impl Tx<'_> {
     }
     /// The session record's lifetime facts, read without decoding the record or touching
     /// its transcript: whether it expired or its current lineage has a tombstone (retired),
-    /// whether it ended for good, and the native session its host is bound to. `None`
+    /// whether it ended for good or parked, and its bound native session. `None`
     /// when the runner holds no record of the session.
-    pub(crate) fn lifetime(&self) -> rusqlite::Result<Option<(bool, bool, Option<String>)>> {
+    pub(crate) fn lifetime(&self) -> rusqlite::Result<Option<crate::bridge::shim_v4::Lifetime>> {
         self.tx
             .query_row(
                 "SELECT json_extract(s.record,'$.expired_at') IS NOT NULL
@@ -336,10 +336,18 @@ impl Tx<'_> {
                                   WHERE t.session_ref=s.session_ref
                                     AND t.lineage=json_extract(s.record,'$.lineage')),
                         json_extract(s.record,'$.ended_reason') IS NOT NULL,
+                        COALESCE(json_extract(s.record,'$.parked'),0),
                         json_extract(s.record,'$.host.native_id')
                  FROM harness_runner_session s WHERE s.session_ref=?1",
                 [self.session_ref],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| {
+                    Ok(crate::bridge::shim_v4::Lifetime {
+                        retired: r.get(0)?,
+                        ended: r.get(1)?,
+                        parked: r.get(2)?,
+                        native: r.get(3)?,
+                    })
+                },
             )
             .optional()
     }

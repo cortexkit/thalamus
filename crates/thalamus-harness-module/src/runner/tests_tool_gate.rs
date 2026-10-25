@@ -150,6 +150,39 @@ async fn open_carries_a_live_constant_size_tool_gate_record() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parking_revokes_the_tool_gate_and_relaunch_open_restores_it() {
+    let g = admitted().await;
+    g.f.host.answer(&g.f.host.only(), "done", None);
+    g.f.observe(&g.session_ref).await;
+    let opened = g.open().await;
+    let watching = tokio::spawn(g.watch(opened["seq"].as_u64().unwrap()));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    g.f.clock.fetch_add(60_001, Ordering::SeqCst);
+    g.f.runner.sweep().await;
+    let (status, pushed) = tokio::time::timeout(WATCH_PROMPTLY, watching)
+        .await
+        .expect("parking did not revoke a waiting tool-gate watch")
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_record(&pushed["tool_gate"], &g.native, true, "parked");
+    let parked = g.open().await;
+    assert_record(&parked["tool_gate"], &g.native, true, "parked");
+    assert_eq!(g.f.host.launches.lock().unwrap().len(), 1);
+    g.f.call(&owner(), "session.send", send("resume", "resume"))
+        .await
+        .unwrap();
+    let resumed = g.f.runner.session(&g.session_ref).unwrap().unwrap();
+    assert!(!resumed.parked);
+    assert_eq!(resumed.host.unwrap().native_id.0, g.native);
+    assert_eq!(g.f.host.launches.lock().unwrap().len(), 2);
+    let live = g.open().await;
+    assert_record(&live["tool_gate"], &g.native, true, "live");
+    assert!(live["tool_gate"]["revision"].as_u64() > parked["tool_gate"]["revision"].as_u64());
+    assert!(live["tool_gate"].to_string().len() < 300);
+    assert!(parked["tool_gate"].to_string().len() < 300);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watch_publishes_an_ended_session_at_once() {
     let g = admitted().await;
     let opened = g.open().await;

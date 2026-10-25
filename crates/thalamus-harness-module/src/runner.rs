@@ -606,6 +606,7 @@ pub struct Runner {
     model_inputs: Mutex<BTreeMap<String, cortexkit_role_llm_runner::read::HeadInput>>,
     live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
     lifecycle: lifecycle::Lifecycle,
+    late_landing_proofs: std::sync::atomic::AtomicU64,
     /// Test builds can make compaction read every entry and answer from the complete
     /// list, the way it did before it read through a store-backed source, so tests
     /// can compare the two.
@@ -679,6 +680,7 @@ impl Runner {
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
             live_events: Mutex::new(BTreeMap::new()),
             lifecycle,
+            late_landing_proofs: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             full_slice_compaction: std::sync::atomic::AtomicBool::new(false),
         }))
