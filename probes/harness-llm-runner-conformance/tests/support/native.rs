@@ -73,6 +73,96 @@ struct HostApi {
     authorization: String,
 }
 
+fn inventory_host(
+    module_root: &Path,
+    state_dir: &Path,
+) -> Result<thalamus_harness_opencode::host::HostRecord, HarnessError> {
+    let inventory = module_root.join("hosts");
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(&inventory).map_err(|cause| {
+        error(format!(
+            "private host inventory {}: {cause}",
+            inventory.display()
+        ))
+    })? {
+        let entry = entry.map_err(error)?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !entry.file_type().map_err(error)?.is_file()
+            || !name.starts_with("opencode-host-")
+            || !name.ends_with(".json")
+        {
+            continue;
+        }
+        let path = entry.path();
+        let host: thalamus_harness_opencode::host::HostRecord =
+            serde_json::from_slice(&std::fs::read(&path).map_err(error)?).map_err(error)?;
+        if host.state_dir != state_dir
+            || thalamus_harness_module::process_identity::read_identity(host.process.pid)
+                .map_err(error)?
+                .as_ref()
+                != Some(&host.process)
+        {
+            continue;
+        }
+        let owner_live = thalamus_harness_module::process_identity::read_identity(host.owner.pid)
+            .map_err(error)?
+            .as_ref()
+            == Some(&host.owner);
+        let started = host
+            .process
+            .start
+            .rsplit(':')
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        candidates.push((owner_live, started, host));
+    }
+    // A restart can leave a live dead-owner host behind. Prefer the current
+    // owner's record, then the newest process for this exact private directory.
+    candidates.sort_by_key(|(owner_live, started, _)| (*owner_live, *started));
+    candidates.pop().map(|(_, _, host)| host).ok_or_else(|| {
+        error(format!(
+            "no live private host inventory matched {}",
+            state_dir.display()
+        ))
+    })
+}
+
+#[test]
+fn inventory_lookup_matches_state_directory_not_the_launch_nonce() {
+    let root = tempfile::tempdir().unwrap();
+    let state_dir = root.path().join("launch-short-directory-id");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir(root.path().join("hosts")).unwrap();
+    let identity = thalamus_harness_module::process_identity::read_identity(std::process::id())
+        .unwrap()
+        .unwrap();
+    let host = thalamus_harness_opencode::host::HostRecord {
+        module: "thalamus-harness-opencode".into(),
+        schema: 1,
+        lane: None,
+        launch: "a".repeat(64),
+        process: identity.clone(),
+        owner: identity,
+        executable: std::env::current_exe().unwrap(),
+        arguments: vec![],
+        port: 4321,
+        state_dir: state_dir.canonicalize().unwrap(),
+    };
+    std::fs::write(
+        root.path()
+            .join("hosts")
+            .join(format!("opencode-host-{}.json", host.launch)),
+        serde_json::to_vec(&host).unwrap(),
+    )
+    .unwrap();
+    let found = inventory_host(root.path(), &state_dir.canonicalize().unwrap()).unwrap();
+    assert_eq!(found.launch, "a".repeat(64));
+    assert_eq!(found.state_dir, state_dir.canonicalize().unwrap());
+    assert!(inventory_host(root.path(), &root.path().join("different-directory")).is_err());
+}
+
 impl HostApi {
     fn open(root: &Path, name: &str) -> Result<Self, HarnessError> {
         use base64::Engine;
@@ -90,15 +180,10 @@ impl HostApi {
         {
             return Err(error("invalid private host directory"));
         }
-        // Host refs name the launch directory; inventory filenames use the bare id.
-        let inventory = root
-            .join("data/cortexkit/thalamus-harness/hosts")
-            .join(format!(
-                "opencode-host-{}.json",
-                launch.strip_prefix("launch-").unwrap()
-            ));
-        let host: thalamus_harness_opencode::host::HostRecord =
-            serde_json::from_slice(&std::fs::read(inventory).map_err(error)?).map_err(error)?;
+        // The directory label and inventory launch nonce are independent ids.
+        let module_root = root.join("data/cortexkit/thalamus-harness");
+        let state_dir = module_root.join(launch).canonicalize().map_err(error)?;
+        let host = inventory_host(&module_root, &state_dir)?;
         let process = thalamus_harness_module::process_identity::read_identity(host.process.pid)
             .map_err(error)?;
         if process.as_ref() != Some(&host.process) || host.port == 0 || host.port == 9999 {
@@ -107,7 +192,12 @@ impl HostApi {
         // The test owns this Linux child. Read its launch credential only after
         // verifying the recorded process identity; never persist it or log it.
         let environment =
-            std::fs::read(format!("/proc/{}/environ", host.process.pid)).map_err(error)?;
+            std::fs::read(format!("/proc/{}/environ", host.process.pid)).map_err(|cause| {
+                error(format!(
+                    "private host credential for pid {}: {cause}",
+                    host.process.pid
+                ))
+            })?;
         let password = environment
             .split(|b| *b == 0)
             .find_map(|entry| entry.strip_prefix(b"OPENCODE_SERVER_PASSWORD="))

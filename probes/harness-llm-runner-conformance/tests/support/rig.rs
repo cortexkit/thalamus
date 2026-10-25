@@ -278,6 +278,13 @@ impl Subject {
     }
 
     pub fn new() -> Self {
+        use sha2::Digest;
+        eprintln!(
+            "KIT_ADAPTER_SOURCE native={:x} bus={:x} progress={}",
+            sha2::Sha256::digest(include_bytes!("native.rs")),
+            sha2::Sha256::digest(include_bytes!("kit_bus.rs")),
+            std::env::var_os("THALAMUS_CONFORMANCE_PROGRESS").is_some()
+        );
         let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .canonicalize()
