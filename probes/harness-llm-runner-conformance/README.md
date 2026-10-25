@@ -591,10 +591,12 @@ the historian's answer the run follows the view to its step boundary, the native
 after it, and OpenCode's next provider request (no dropped prompt or tag in it, retained
 tags unchanged on re-read).
 
-The Linux driver builds Magic Context at `203fea8b8c742a824421bcbce885865caf69d7c2`
-in a job-private checkout, stamps `MC_BUILD_SHA` from that checkout, then checks
+The Linux driver builds Magic Context at `d6580c8d46085054069f4fd17d0f3b2678985f1f`
+(`ck-mc 0.49.19`, with llm-runner 0.7.0) in a job-private checkout, stamps
+`MC_BUILD_SHA` from that checkout, then checks
 `ck-mc --version` and `--print-fences` (`context.db=103 store.db=74`) before use.
-The test checks those reports again. This replaces the old platform-specific Mach-O
+The script reads the version, revision, fences and fixture digest from
+`tests/support/mc_rig.rs`; the test checks those reports again. This replaces the old platform-specific Mach-O
 checksum: Linux builds cannot have the same bytes. The context-v103 fixture remains
 pinned by its full SHA-256, `81db0c89e2d689e1a8db68e71ed701293a323d3778b2d6d3e078378f672d860f`.
 It is checked before copying into private scratch on every run, then checked again by
@@ -617,7 +619,7 @@ current HEAD need a source bundle exported locally first. This only reads the si
 all Git writes go into this worktree's private scratch or the untracked bundle:
 
 ```sh
-mc_pin=203fea8b8c742a824421bcbce885865caf69d7c2
+mc_pin=d6580c8d46085054069f4fd17d0f3b2678985f1f
 MC_SOURCE=/absolute/path/to/magic-context
 mkdir -p target/scratch/mc-source probes/live-mc/source
 git -C target/scratch/mc-source init --quiet

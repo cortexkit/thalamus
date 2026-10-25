@@ -34,7 +34,7 @@ export THALAMUS_CONFORMANCE_SCRATCH="$work/scratch"
 readarray -t pins < <(python3 - "$probe/tests/support/mc_rig.rs" "$root/Cargo.toml" <<'PY'
 import pathlib, re, sys, tomllib
 rig = pathlib.Path(sys.argv[1]).read_text()
-for name in ('MC_REVISION', 'MC_FENCES', 'MC_FIXTURE_SHA256'):
+for name in ('MC_REVISION', 'MC_FENCES', 'MC_FIXTURE_SHA256', 'MC_VERSION'):
     print(re.search(r'pub const ' + name + r': &str =\s*"([^"]+)";', rig)[1])
 with open(sys.argv[2], 'rb') as source:
     daemon = tomllib.load(source)['workspace']['metadata']['subc-test-daemon']
@@ -43,9 +43,10 @@ print(daemon['rev'])
 print('https://github.com/' + daemon['repository'] + '.git')
 PY
 )
-[[ ${#pins[@]} == 5 ]]
+[[ ${#pins[@]} == 6 ]]
 mc_pin="${pins[0]}"
-sub_pin="${pins[3]}"
+mc_version="${pins[3]}"
+sub_pin="${pins[4]}"
 printf '%s  %s\n' "${pins[2]}" "$fixture" | sha256sum --check
 cp "$fixture" "$work/context-v103.db"
 export CK_MC_CONTEXT_FIXTURE="$work/context-v103.db"
@@ -55,7 +56,7 @@ printf '%s  %s\n' "${pins[2]}" "$CK_MC_CONTEXT_FIXTURE" | sha256sum --check
 git -c advice.detachedHead=false clone --quiet --no-hardlinks --no-checkout "$source" "$work/mc"
 git -C "$work/mc" checkout --quiet --detach "$mc_pin"
 [[ $(git -C "$work/mc" rev-parse HEAD) == "$mc_pin" ]]
-git clone --quiet --filter=blob:none --no-checkout "${pins[4]}" "$work/sub"
+git clone --quiet --filter=blob:none --no-checkout "${pins[5]}" "$work/sub"
 git -C "$work/sub" checkout --quiet --detach "$sub_pin"
 export THALAMUS_SUBCONSCIOUS_ROOT="$work/sub"
 {
@@ -76,7 +77,7 @@ MC_BUILD_SHA="$mc_pin" cargo build --locked --release --manifest-path "$work/mc/
     --message-format=json-render-diagnostics > "$evidence/mc-build.jsonl" \
     2> >(tee "$evidence/mc-build.log" >&2)
 export CK_MC_BIN="$CARGO_TARGET_DIR/mc-$mc_pin/release/ck-mc"
-[[ $("$CK_MC_BIN" --version) == "ck-mc 0.49.13 ($mc_pin)" ]]
+[[ $("$CK_MC_BIN" --version) == "$mc_version ($mc_pin)" ]]
 [[ $("$CK_MC_BIN" --print-fences) == "${pins[1]}" ]]
 {
     "$CK_MC_BIN" --version
