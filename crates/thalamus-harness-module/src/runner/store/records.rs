@@ -455,6 +455,17 @@ impl Tx<'_> {
     ) -> rusqlite::Result<Option<(String, Option<String>)>> {
         self.tx.query_row("SELECT run_id,delivered_as FROM harness_runner_mid_owner WHERE session_ref=?1 AND mid=?2",params![self.session_ref,mid],|row| Ok((row.get(0)?,row.get(1)?))).optional()
     }
+    pub(crate) fn message_sender(&self, mid: &str) -> rusqlite::Result<Option<String>> {
+        // A steer may join another principal's run. Join the exact native receipt,
+        // not the run owner, and keep this metadata outside the stored message.
+        self.tx.query_row(
+            "SELECT COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender'))
+             FROM harness_delivery d JOIN harness_runner_send s
+             ON s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=d.id
+             WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 LIMIT 1",
+            params![self.session_ref, mid], |row| row.get(0),
+        ).optional().map(Option::flatten)
+    }
     pub(crate) fn newest_host_entry(
         &self,
         lineage: &str,

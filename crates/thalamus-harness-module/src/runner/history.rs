@@ -446,10 +446,26 @@ impl Runner {
         };
         // Measure the requested representation, not the potentially huge raw tool
         // output behind a display row. No caller limits means no private truncation.
+        let senders = if request.form() == HistoryForm::Display {
+            self.store.snapshot(&reference, |tx| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.message["info"]["role"] == "user")
+                    .map(|entry| Ok((entry.mid.clone(), tx.message_sender(&entry.mid)?)))
+                    .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()
+            })?
+        } else {
+            std::collections::BTreeMap::new()
+        };
         let encode = |page: &HistoryPage| -> Result<String, Refusal> {
             if request.form() == HistoryForm::Display {
                 let display = DisplayPage::from_history(page, |entry| {
-                    display::opencode_aisdk(&entry.message, request.limits.as_ref())
+                    display::opencode_aisdk(&entry.message, request.limits.as_ref()).map(
+                        |mut row| {
+                            row.sender = senders.get(&entry.mid).cloned().flatten();
+                            row
+                        },
+                    )
                 })
                 .map_err(|_| Refusal::transient("host display projection unavailable"))?;
                 serde_json::to_string(&display)
@@ -771,6 +787,77 @@ mod tests {
         ledger::{DeliveryRequest, Receipt},
         read_surface::{ReadError, Usage},
     };
+
+    #[tokio::test]
+    async fn display_sender_is_joined_per_send_without_changing_raw_reads() {
+        let f = fixture();
+        let first = f
+            .call(
+                &owner(),
+                "session.send",
+                json!({"prompt":"owner input","send_id":"first"}),
+            )
+            .await
+            .unwrap();
+        let mut sender = super::super::tests::binding_as("aft");
+        sender.stamp = owner().stamp;
+        let reference = owner().session_ref().unwrap();
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                let mut session: SessionRecord = tx.session()?.unwrap();
+                session.senders =
+                    serde_json::from_value(json!([{"module":"aft","idle_start":false}])).unwrap();
+                tx.put_session(&session, f.runner.now())
+            })
+            .unwrap();
+        f.call(
+            &sender,
+            "session.send",
+            json!({"prompt":"sender input","send_id":"steer","delivery":["steer"]}),
+        )
+        .await
+        .unwrap();
+        f.confirm_step().await;
+        let steer = f
+            .call(&sender, "send.status", json!({"send_id":"steer"}))
+            .await
+            .unwrap();
+        assert_eq!(steer["run_id"], first["run_id"]);
+        f.host.answer(&f.host.only(), "answer", None);
+        let display = f
+            .call(
+                &owner(),
+                "session.history",
+                json!({"form":"display","limit":20}),
+            )
+            .await
+            .unwrap();
+        let rows = display["messages"].as_array().unwrap();
+        let input = |text: &str| {
+            rows.iter()
+                .find(|entry| entry["row"]["text"] == text)
+                .unwrap()["row"]
+                .clone()
+        };
+        assert_eq!(input("owner input")["sender"], "prefrontal-core");
+        assert_eq!(input("sender input")["sender"], "aft");
+        assert!(rows
+            .iter()
+            .filter(|entry| entry["row"]["role"] == "assistant")
+            .all(|entry| entry["row"].get("sender").is_none()));
+        for method in ["session.read", "session.history"] {
+            let raw = f.call(&owner(), method, json!({})).await.unwrap();
+            assert!(
+                raw["messages"].as_array().unwrap().iter().all(|entry| entry
+                    .get("sender")
+                    .is_none()
+                    && entry["message"].get("sender").is_none()
+                    && entry["message"]["info"].get("sender").is_none()),
+                "{raw}"
+            );
+        }
+    }
 
     struct PagedHost {
         end: AtomicU64,

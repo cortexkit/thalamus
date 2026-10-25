@@ -51,7 +51,7 @@ pub fn enable(store: &SqliteStore) -> Result<()> {
 }
 
 pub const WINDOW_NAMESPACE: &str = "runner_window";
-pub const WINDOW_VERSION: u32 = 2;
+pub const WINDOW_VERSION: u32 = 3;
 
 pub const WINDOW_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
@@ -63,6 +63,9 @@ UPDATE harness_runner_window SET row_count=(SELECT COUNT(*) FROM harness_runner_
 CREATE TABLE harness_runner_resync (session_ref TEXT PRIMARY KEY, record TEXT NOT NULL);
 CREATE TABLE harness_runner_retired_source (session_ref TEXT NOT NULL, mid TEXT NOT NULL, PRIMARY KEY(session_ref,mid)) WITHOUT ROWID;
 CREATE INDEX harness_runner_cut_marker ON harness_runner_window(session_ref,json_extract(cut,'$.mid'));",
+}, Migration {
+    version: 3,
+    statements: "CREATE INDEX harness_runner_send_delivery ON harness_runner_send(session_ref,json_extract(record,'$.delivery_id'));",
 }];
 
 /// Install window storage without converting older sessions. Their marker digests
