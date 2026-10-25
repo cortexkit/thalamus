@@ -922,7 +922,7 @@ async fn completed_tool_calls_and_page_cursors_survive_a_crash_seal() {
         .host
         .session(|s| serde_json::from_str::<Value>(&s.rows[1]).unwrap()["info"]["id"].clone());
     f.host.push_raw(&json!({"info":{"id":"msg_completed_b", "role":"assistant", "parentID":parent,"finish":"stop","time":{"created":9,"completed":10}},
-        "parts":[{"id":"part_b", "type":"tool", "callID":"completed-b", "tool":"read", "state":{"status":"completed","input":{},"output":"retained result"}}]}).to_string());
+        "parts":[{"id":"part_b", "type":"tool", "callID":"completed-b", "metadata":{"providerExecuted":true}, "tool":"read", "state":{"status":"completed","input":{},"output":"retained result"}}]}).to_string());
     let page = f
         .call(
             &owner(),

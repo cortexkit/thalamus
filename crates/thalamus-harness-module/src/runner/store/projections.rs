@@ -64,6 +64,22 @@ fn parse(raw: &str) -> rusqlite::Result<serde_json::Value> {
 }
 
 impl Tx<'_> {
+    /// The run's newest real OpenCode user, not a synthetic tool-result receipt.
+    /// A later run's input must not veto this run's final answer. The role index
+    /// skips assistant history and returns only the user identity, without bodies.
+    /// Native creation order matters: an older input can be learned after its steer.
+    pub(crate) fn latest_native_user_mid(
+        &self,
+        lineage: &str,
+        run_id: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        self.tx.query_row(
+            "SELECT mid FROM harness_runner_entry INDEXED BY harness_runner_entry_role WHERE session_ref=?1 AND lineage=?2 AND role='user' AND origin='host' AND run_id=?3 ORDER BY written_at DESC, mid DESC LIMIT 1",
+            params![self.session_ref, lineage, run_id],
+            |row| row.get(0),
+        ).optional()
+    }
+
     /// Record a receipt's owner even before its input can acquire an ordinal.
     /// Repair only that input and its direct replies if they were already ingested.
     pub(crate) fn attribute_receipt(

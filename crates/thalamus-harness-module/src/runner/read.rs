@@ -108,7 +108,11 @@ pub(super) fn attribute(rows: &[Row], messages: &BTreeMap<String, String>) -> Ve
 
 /// The terminal outcome of the run whose host rows are `rows`, if its last answer has ended:
 /// `(state, error)`. `cancelled` says whether a caller asked to cancel it.
-pub(super) fn outcome(rows: &[&Row], cancelled: bool) -> Option<(String, Option<RunError>)> {
+pub(super) fn outcome(
+    rows: &[&Row],
+    cancelled: bool,
+    latest_user: Option<&str>,
+) -> Option<(String, Option<RunError>)> {
     let last = rows
         .iter()
         .rev()
@@ -132,9 +136,18 @@ pub(super) fn outcome(rows: &[&Row], cancelled: bool) -> Option<(String, Option<
             Some(RunError::new("provider", message, name)),
         ));
     }
-    // OpenCode ends its loop on `length` as on `stop` (an answer cut at the output
-    // cap is still the run's answer), so both complete the run.
-    matches!(last.finish.as_deref(), Some("stop" | "length")).then(|| ("completed".into(), None))
+    loop_finished(last, latest_user).then(|| ("completed".into(), None))
+}
+
+/// Match OpenCode 1.18.35's packages/opencode/src/session/prompt.ts runLoop:
+/// tool results and a newer user both require another model step, regardless of
+/// a provider's stop reason or a transient idle observation between steps.
+pub(super) fn loop_finished(last: &Row, latest_user: Option<&str>) -> bool {
+    last.finish
+        .as_deref()
+        .is_some_and(|finish| !finish.is_empty() && !matches!(finish, "tool-calls" | "unknown"))
+        && !super::run_params::requested_tool_call(last)
+        && latest_user.is_some_and(|mid| last.parent.as_deref() == Some(mid))
 }
 
 #[derive(Serialize)]
@@ -1102,5 +1115,67 @@ impl Runner {
             });
         }
         Ok(serde_json::to_value(result).expect("run result is JSON"))
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+
+    #[test]
+    fn stop_and_length_finish_only_without_a_local_tool_continuation() {
+        for finish in ["stop", "length"] {
+            for provider_executed in [false, true] {
+                let row = json!({"info":{"id":"finished-tool","role":"assistant","parentID":"latest-user","finish":finish,"time":{"created":1,"completed":2}},"parts":[{"type":"tool","callID":"tool","tool":"read","metadata":{"providerExecuted":provider_executed},"state":{"status":"completed","input":{},"output":"done"}}]});
+                let rows = parse_rows(vec![RawValue::from_string(row.to_string()).unwrap()]);
+                let expected = provider_executed.then(|| "completed".to_owned());
+                assert_eq!(
+                    outcome(&rows.iter().collect::<Vec<_>>(), false, Some("latest-user"))
+                        .map(|(state, _)| state),
+                    expected,
+                    "{finish}, providerExecuted={provider_executed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn loop_finish_matches_the_pinned_opencode_break_conditions() {
+        let mut value = json!({"info":{"id":"answer","role":"assistant","parentID":"user","finish":"stop","time":{"created":1,"completed":2}},"parts":[]});
+        let finishes = |value: &Value, latest| {
+            let rows = parse_rows(vec![RawValue::from_string(value.to_string()).unwrap()]);
+            loop_finished(&rows[0], latest)
+        };
+        for (finish, expected) in [
+            (json!("stop"), true),
+            (json!("length"), true),
+            (json!("other"), true),
+            (json!("tool-calls"), false),
+            (json!("unknown"), false),
+            (Value::Null, false),
+            (json!(""), false),
+        ] {
+            value["info"]["finish"] = finish;
+            assert_eq!(finishes(&value, Some("user")), expected, "{value}");
+        }
+        value["info"]["finish"] = json!("stop");
+        assert!(!finishes(&value, Some("newer-user")));
+        assert!(!finishes(&value, None));
+        value["parts"] =
+            json!([{"type":"tool","state":{"status":"error"},"metadata":{"interrupted":true}}]);
+        assert!(
+            finishes(&value, Some("user")),
+            "an orphaned interrupted tool needs no continuation"
+        );
+        value["parts"][0]["metadata"]["interrupted"] = json!(false);
+        assert!(!finishes(&value, Some("user")));
+        value["parts"][0]["metadata"]["interrupted"] = json!(true);
+        value["parts"][0]["state"]["status"] = json!("completed");
+        assert!(
+            !finishes(&value, Some("user")),
+            "only interrupted error parts are orphaned"
+        );
+        value["parts"][0]["metadata"]["providerExecuted"] = json!(true);
+        assert!(finishes(&value, Some("user")));
     }
 }

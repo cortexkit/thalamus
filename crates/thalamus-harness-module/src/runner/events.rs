@@ -1386,14 +1386,15 @@ impl Runner {
                 }
             }
         }
-        // Run summaries are folded as batches append. Observation needs only each
-        // open run's newest assistant, not the messages that preceded it.
-        let (rows, attribution, completed_steps, starts) =
+        // Run summaries are folded as batches append. Observation reads only each
+        // open run's newest assistant and native user identity, not earlier bodies.
+        let (rows, attribution, completed_steps, starts, latest_users) =
             self.store.snapshot(session_ref, |tx| {
                 let mut rows = Vec::new();
                 let mut attribution = Vec::new();
                 let mut steps = BTreeMap::new();
                 let mut starts = Vec::new();
+                let mut latest_users = BTreeMap::new();
                 for run in runs.iter().filter(|r| r.lineage == session.lineage) {
                     let Some(facts) = tx.run_facts(&session.lineage, &run.run_id)? else {
                         continue;
@@ -1405,6 +1406,9 @@ impl Runner {
                     if run.state != "active" {
                         continue;
                     }
+                    if let Some(mid) = tx.latest_native_user_mid(&session.lineage, &run.run_id)? {
+                        latest_users.insert(run.run_id.clone(), mid);
+                    }
                     if let Some(entry) = tx.last_assistant_of_run(&session.lineage, &run.run_id)? {
                         rows.extend(parse_rows(vec![serde_json::value::RawValue::from_string(
                             entry.raw,
@@ -1413,7 +1417,7 @@ impl Runner {
                         attribution.push(Some(run.run_id.clone()));
                     }
                 }
-                Ok((Some(rows), Some(attribution), steps, starts))
+                Ok((Some(rows), Some(attribution), steps, starts, latest_users))
             })?;
         let max_steps = super::run_params::of_session(&session.frozen).max_steps;
         let held = self.host.held_calls(&session.key).await;
@@ -1473,7 +1477,11 @@ impl Runner {
                         None,
                     ))
                 } else {
-                    match outcome(&mine, run.cancel_requested) {
+                    match outcome(
+                        &mine,
+                        run.cancel_requested,
+                        latest_users.get(&run.run_id).map(String::as_str),
+                    ) {
                         Some(found) if state == host::HostState::Idle || later_started => {
                             Some(found)
                         }

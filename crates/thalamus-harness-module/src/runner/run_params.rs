@@ -163,15 +163,15 @@ fn completed_steps(rows: &[&Row]) -> u64 {
 /// `unknown` for a step with no tool call, or `stop` for one with tool calls. OpenCode
 /// itself keeps looping on a tool part (`prompt.ts:1106-1116`) unless the provider ran
 /// the tool (`metadata.providerExecuted`), which needs no further model step.
-fn requested_tool_call(row: &Row) -> bool {
-    if row.tool_calls.is_empty() {
-        return false;
-    }
+/// Cleanup-marked interrupted error parts are orphaned, not a request to continue.
+pub(super) fn requested_tool_call(row: &Row) -> bool {
     let value: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
     value["parts"].as_array().is_some_and(|parts| {
-        parts
-            .iter()
-            .any(|part| part["type"] == "tool" && part["metadata"]["providerExecuted"] != true)
+        parts.iter().any(|part| {
+            part["type"] == "tool"
+                && part["metadata"]["providerExecuted"] != true
+                && !(part["state"]["status"] == "error" && part["metadata"]["interrupted"] == true)
+        })
     })
 }
 

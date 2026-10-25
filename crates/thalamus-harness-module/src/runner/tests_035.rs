@@ -12,8 +12,17 @@ async fn start(f: &Fixture, directives: Option<Value>) -> String {
 }
 
 fn answer(f: &Fixture, parts: Value, finish: &str) {
+    let parent = f.host.session(|s| {
+        s.rows
+            .iter()
+            .rev()
+            .map(|row| serde_json::from_str::<Value>(row).unwrap())
+            .find(|row| row["info"]["role"] == "user")
+            .unwrap()["info"]["id"]
+            .clone()
+    });
     f.host.push_raw(
-        &json!({"info": {"id":"answer", "role":"assistant", "finish":finish,
+        &json!({"info": {"id":"answer", "role":"assistant", "parentID":parent, "finish":finish,
         "time":{"created":5,"completed":6}}, "parts":parts})
         .to_string(),
     );

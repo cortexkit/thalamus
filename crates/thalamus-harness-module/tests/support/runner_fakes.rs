@@ -477,7 +477,8 @@ impl FakeHost {
             *row = full;
         }
     }
-    /// End the running turn with an assistant answer, optionally with a tool call.
+    /// End the running turn with an assistant answer, optionally with a provider-
+    /// executed tool call so the final fixture does not require another model step.
     pub fn answer(&self, session: &str, text: &str, tool_call: Option<&str>) {
         let n = self.tick();
         let mut sessions = self.sessions.lock().unwrap();
@@ -486,7 +487,7 @@ impl FakeHost {
         let parent = last_user(&s.rows);
         let mut parts = vec![json!({"id": format!("prt_{n}a"), "type": "text", "text": text})];
         if let Some(call) = tool_call {
-            parts.push(json!({"id": format!("prt_{n}b"), "type": "tool", "callID": call, "tool": "read", "state": {"status": "completed", "input": {"filePath": "/x"}, "output": "ok"}}));
+            parts.push(json!({"id": format!("prt_{n}b"), "type": "tool", "callID": call, "tool": "read", "metadata": {"providerExecuted": true}, "state": {"status": "completed", "input": {"filePath": "/x"}, "output": "ok"}}));
         }
         s.rows.push(
             json!({"info": {"id": format!("msg_{n:04}"), "sessionID": s.native, "role": "assistant", "parentID": parent, "finish": "stop", "path": {"cwd": "/project", "root": "/project"}, "time": {"created": n, "completed": n}}, "parts": parts})
