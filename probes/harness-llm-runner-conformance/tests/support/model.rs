@@ -342,6 +342,11 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     } else if request.url().starts_with("/user-command/") {
         user_commands::serve(request.url(), &body, &mut shared.0.lock().unwrap())
             .map(|answer| (answer.to_string(), "application/json"))
+    } else if request.url() == "/compaction/view-get" {
+        // This observation crosses the real provider route; it is not a view
+        // inferred from the adapter's configured files or the runner's store.
+        eprintln!("KIT_PROVIDER_VIEW_GET {body}");
+        Ok(("{}".into(), "application/json"))
     } else if request.url() == "/compaction/setup" {
         // The scripted provider's Setup: record the call, then answer as configured.
         let mut state = shared.0.lock().unwrap();

@@ -87,7 +87,16 @@ async fn compaction(body: &Value, route_identity: &Value) -> Option<Value> {
             Ok((true, answer)) => Some(answer),
             _ => None,
         },
-        "view.get" => Some(published_view(&body["params"])),
+        "view.get" => {
+            let answer = published_view(&body["params"]);
+            post(
+                "/compaction/view-get",
+                &json!({"request":body["params"],"route_identity":route_identity,"answer":answer}),
+            )
+            .await
+            .ok()?;
+            Some(answer)
+        }
         "compaction.ride" => Some(json!({"answer": "nothing"})),
         _ => None,
     }
@@ -131,7 +140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
     authenticate_client(&mut stream, &config, Duration::from_secs(3)).await?;
     let flags = Flags::new(false, Priority::Interactive, false);
-    let provides = if id == "conformance-compaction" {
+    let provides = if matches!(id.as_str(), "conformance-compaction" | "magic-context") {
         json!([{"role":"tool_provider","tools":[],"identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false}])
     } else if id == "conformance-tools" {
         json!([{"role":"tool_provider","tools":[{"name":"conformance_echo","execution_mode":"pure","schema":{"type":"object"}}],"identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false}])
@@ -155,10 +164,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if ack.header.ty != FrameType::HelloAck {
         return Err(format!("HELLO refused: {:?}", ack.header.ty).into());
     }
-    // Every module but the two providers is a scope owner.
-    let owner = !matches!(id.as_str(), "conformance-tools" | "conformance-compaction");
+    // The tool provider, compaction provider and command-collision provider are
+    // supervised peers; the remaining fixture modules own the caller scopes.
+    let owner = !matches!(
+        id.as_str(),
+        "conformance-tools" | "conformance-compaction" | "magic-context"
+    );
     if owner {
-        let sync = json!({"op":"scope.sync","generation":1,"scopes":[{"ref":"conformance","scope_epoch":1,"kind":"head","carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools","conformance-compaction"]}]}]});
+        let sync = json!({"op":"scope.sync","generation":1,"scopes":[{"ref":"conformance","scope_epoch":1,"kind":"head","carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools","conformance-compaction","magic-context"]}]}]});
         write_frame(
             &mut stream,
             &Frame::build(
@@ -236,7 +249,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             };
             let response = if ty == FrameType::Pong {
                 json!(null)
-            } else if body.get("method").is_some() && id == "conformance-compaction" {
+            } else if body.get("method").is_some()
+                && matches!(id.as_str(), "conformance-compaction" | "magic-context")
+            {
                 // A call the script makes unavailable fails without an answer.
                 match compaction(&body, &route_identity).await {
                     Some(answer) => answer,

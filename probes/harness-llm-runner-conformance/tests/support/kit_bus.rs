@@ -297,7 +297,7 @@ impl Bus {
         );
         let subject = thalamus_harness_module::compaction::contract::notice::event_subject(
             &account,
-            "conformance-compaction",
+            super::COMPACTION_PROVIDER,
             thalamus_harness_module::compaction::contract::notice::VIEW_READY_EVENT,
         );
         async_nats::jetstream::new(client)

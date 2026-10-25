@@ -119,8 +119,20 @@ kit_test=(cargo test --offline --manifest-path "$probe/Cargo.toml" \
     --config "patch.crates-io.cortexkit-role-llm-runner-conformance.path=\"$kit\"" \
     -j 8 --test live real_runner_conformance -- --ignored --exact --nocapture --test-threads=1)
 if [[ ${KIT_MUTATION_PROOF:-} == 1 ]]; then
-    "${kit_test[@]}" > "$evidence/kit.log" 2>&1
-    status=$?
+    # Keep case boundaries visible to the watchdog, while the outer Cargo
+    # no-real-kill failure stays out of the mutation runner's test-name parser.
+    "${kit_test[@]}" 2>&1 | python3 -u -c '
+import pathlib, sys
+with pathlib.Path(sys.argv[1]).open("w") as log:
+    for line in sys.stdin:
+        log.write(line)
+        log.flush()
+        for marker in ("KIT_CASE_START ", "KIT_CASE_END "):
+            if marker in line:
+                print(line[line.index(marker):], end="", flush=True)
+                break
+' "$evidence/kit.log"
+    status=${PIPESTATUS[0]}
 else
     "${kit_test[@]}" 2>&1 | tee "$evidence/kit.log"
     status=${PIPESTATUS[0]}

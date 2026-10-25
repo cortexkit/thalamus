@@ -289,6 +289,10 @@ fn native_command_observation_rejects_missing_or_malformed_menus() {
 /// Ask the private native host to undo, without editing either history store.
 pub async fn revert(root: &Path, name: &str, mid: &str) -> Result<(), HarnessError> {
     let api = HostApi::open(root, name)?;
+    revert_native(&api, mid).await
+}
+
+async fn revert_native(api: &HostApi, mid: &str) -> Result<(), HarnessError> {
     let messages = api.request("GET", "message", "").await?;
     let messages = messages
         .as_array()
@@ -306,9 +310,86 @@ pub async fn revert(root: &Path, name: &str, mid: &str) -> Result<(), HarnessErr
         let id = message["info"]["id"]
             .as_str()
             .ok_or_else(|| error("native message id missing"))?;
-        api.request("DELETE", &format!("message/{id}"), "").await?;
+        if api.request("DELETE", &format!("message/{id}"), "").await? != json!(true) {
+            return Err(error("native message deletion was not acknowledged"));
+        }
     }
+    let after = api.request("GET", "message", "").await?;
+    let after = after
+        .as_array()
+        .ok_or_else(|| error("native messages are not an array"))?;
+    let ids = |messages: &[Value]| {
+        messages
+            .iter()
+            .map(|message| message["info"]["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    if ids(after) != ids(&messages[..from]) {
+        return Err(error(
+            "native revert did not preserve exactly the surviving prefix",
+        ));
+    }
+    eprintln!(
+        "KIT_NATIVE_REVERT {}",
+        json!({"native_session":api.native,"target":mid,"removed":messages.len()-from,"surviving":ids(after)})
+    );
     Ok(())
+}
+
+#[tokio::test]
+async fn native_revert_uses_undo_and_idle_deletion_then_verifies_the_prefix() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let provider = std::thread::spawn(move || {
+        let messages =
+            json!([{"info":{"id":"keep"}},{"info":{"id":"target"}},{"info":{"id":"later"}}]);
+        for (method, path, response) in [
+            ("GET", "/session/private-native/message", messages),
+            (
+                "POST",
+                "/session/private-native/revert",
+                json!({"revert":{"messageID":"target"}}),
+            ),
+            (
+                "DELETE",
+                "/session/private-native/message/target",
+                json!(true),
+            ),
+            (
+                "DELETE",
+                "/session/private-native/message/later",
+                json!(true),
+            ),
+            (
+                "GET",
+                "/session/private-native/message",
+                json!([{"info":{"id":"keep"}}]),
+            ),
+        ] {
+            let mut request = server.recv().unwrap();
+            assert_eq!(request.method().as_str(), method);
+            assert_eq!(request.url(), path);
+            if method == "POST" {
+                let mut body = String::new();
+                request.as_reader().read_to_string(&mut body).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&body).unwrap(),
+                    json!({"messageID":"target"})
+                );
+            }
+            request
+                .respond(tiny_http::Response::from_string(response.to_string()))
+                .unwrap();
+        }
+    });
+    let api = HostApi {
+        project: PathBuf::from("/private-test-project"),
+        native: "private-native".into(),
+        port,
+        authorization: "test-only".into(),
+    };
+    revert_native(&api, "target").await.unwrap();
+    provider.join().unwrap();
 }
 
 fn incomplete_response(eof: bool) -> Result<Option<Value>, HarnessError> {

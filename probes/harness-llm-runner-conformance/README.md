@@ -475,12 +475,20 @@ the contract digest, writes and syncs each numbered view in the scripted
 provider's private directory, then publishes `view_ready` on the bus. The real
 runner fetches the exact saved view through the provider's `view.get` route.
 Versions survive runner restarts and increase across lineages of the same session.
+The scripted provider is actually supervised as module `magic-context`, and both
+the session plan and view-ready subject name that identity. The pinned ck-bus
+provisions the runner's durable for `magic-context.compaction.>`; publishing a
+`conformance-compaction` event would store an event the runner never receives.
+The separate `conformance-compaction` process remains only the command-collision
+fixture. Actual `view.get` request/route/answer observations are emitted as
+`KIT_PROVIDER_VIEW_GET`, outside the runner.
 
 `revert_session` uses the private host's authenticated `POST /session/:id/revert`
 API. OpenCode defers deletion of the reverted suffix until another prompt, so the
 adapter completes that deletion through its idle-only `DELETE
-/session/:id/message/:mid` API. It never edits either history database. Both native
-fixtures obtain the private Linux child's credential only after checking its
+/session/:id/message/:mid` API. It never edits either history database. The adapter
+checks each deletion acknowledgement and re-reads the exact surviving prefix.
+Both native fixtures obtain the private Linux child's credential only after checking its
 recorded process identity; credentials are not persisted in adapter observations.
 
 `seed_session_history` deliberately returns an unsupported error: importing
@@ -497,7 +505,7 @@ updates emit `message.updated`, `message.part.updated` and `session.updated`
 the runner's event-only ingestion path rather than silently modifying SQLite.
 
 For the kit's compaction cases the rig runs a scripted compaction provider: the
-`conformance-compaction` module (`src/provider.rs`) answers `role.describe`, and
+`magic-context` module (`src/provider.rs`) answers `role.describe`, and
 answers `compaction.setup` from the case's `install_compaction_setup` script, held in
 the test process (`tests/support/model.rs`); `Unavailable` fails the call without an
 answer. Every Setup call's `request_id` is recorded there, outside the runner. A

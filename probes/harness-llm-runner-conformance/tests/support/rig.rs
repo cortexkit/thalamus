@@ -172,8 +172,10 @@ pub struct Subject {
     bus: kit_bus::Buses,
 }
 
-/// The scripted compaction provider module the plans of compaction cases name.
-const COMPACTION_PROVIDER: &str = "conformance-compaction";
+/// The scripted provider is genuinely supervised as Magic Context, the module
+/// whose compaction events the pinned bus provisions for the runner's durable.
+/// The separate conformance-compaction module remains the command-collision fixture.
+const COMPACTION_PROVIDER: &str = "magic-context";
 /// The OpenCode provider that reaches the loopback model over the Anthropic Messages
 /// protocol, for sessions whose script reports usage (`model::reports_usage`).
 const ANTHROPIC_PROVIDER: &str = "conformance-anthropic";
@@ -401,6 +403,7 @@ impl Subject {
                 "conformance-sender":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender")},
                 "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
                 "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views")}},
+                "magic-context":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views")}},
                 "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"env":{"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash")}}
             }}),
         )?;
