@@ -101,6 +101,84 @@ fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row], files: &[V
 }
 
 impl Runner {
+    /// A send can beat the plugin's final-message batch after OpenCode goes idle.
+    /// Resolve only that bounded tail before classifying a new legacy steer; the
+    /// model hook and ordinary batch observations never perform this fallback.
+    pub(super) async fn refresh_ended_turn(&self, session_ref: &str) -> Result<(), Refusal> {
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(());
+        };
+        let active: bool = self.store.snapshot(session_ref, |tx| {
+            Ok(tx
+                .live_runs::<RunRecord>()?
+                .iter()
+                .any(|run| run.lineage == session.lineage && run.state == "active"))
+        })?;
+        if !active {
+            return Ok(());
+        }
+        let Some(host) = &session.host else {
+            return Ok(());
+        };
+        if !matches!(
+            self.host.state(&session.key, &host.id).await,
+            Ok((host::HostState::Idle, _))
+        ) {
+            return Ok(());
+        }
+        let rows = self
+            .host
+            .newest(&session.key, &host.id)
+            .await
+            .map_err(|_| Refusal::transient("host final message unavailable"))?;
+        let mut messages = Vec::new();
+        for raw in rows {
+            let message: Value = serde_json::from_str(raw.get())
+                .map_err(|_| Refusal::transient("host final message unreadable"))?;
+            let Some(mid) = message["info"]["id"].as_str() else {
+                continue;
+            };
+            if message["info"]["role"] != "assistant"
+                || (!message["info"]["time"]["completed"].is_number()
+                    && !message["info"]["error"].is_object())
+            {
+                continue;
+            }
+            if self
+                .store
+                .snapshot(session_ref, |tx| tx.message_assignment(mid))?
+                .is_some()
+            {
+                continue;
+            }
+            messages.push(crate::bridge::shim_v4::Message {
+                mid: mid.into(),
+                digest: store::transcript::digest(&message),
+                message,
+                live: false,
+                point_read: false,
+                tags: vec![],
+                tag_rendered: None,
+            });
+        }
+        if !messages.is_empty() {
+            self.batch_locked(
+                session_ref,
+                crate::bridge::shim_v4::Batch {
+                    lineage: session.lineage,
+                    base: None,
+                    messages,
+                    steps: vec![],
+                    refusal: None,
+                    resync: None,
+                },
+                false,
+            )
+            .await
+            .map_err(|_| Refusal::transient("host final message pending"))?;
+        }
+        Ok(())
+    }
     /// Seal unfinished runs before the module tears down its hosts. If teardown is
     /// killed before the shutdown write commits, startup recovery records a crash instead.
     pub(crate) async fn shutdown(&self) -> Result<(), Error> {

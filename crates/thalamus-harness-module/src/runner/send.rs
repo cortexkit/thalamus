@@ -856,6 +856,9 @@ impl Runner {
         // rows before a legacy steer chooses whether to join or start another run.
         if !first {
             let retention = session.retention;
+            if delivery == "steer" && ordered.is_none() {
+                Box::pin(self.refresh_ended_turn(session_ref)).await?;
+            }
             self.observe_locked(session_ref).await;
             session = self
                 .session(session_ref)?
