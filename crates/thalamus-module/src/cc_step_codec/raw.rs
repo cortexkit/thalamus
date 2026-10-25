@@ -270,15 +270,32 @@ fn admission_text(raw: &str, part_index: usize) -> Result<&RawValue, CodecError>
                 return Ok(content);
             }
             let children: Vec<&RawValue> = serde_json::from_str(content.get())?;
-            for child in children {
-                if child.get().starts_with('{') {
-                    let fields = object(child.get())?;
-                    if kind(&fields)?.as_deref() == Some("text") {
-                        return field(&fields, "text");
-                    }
-                }
+            let values: Vec<Value> = children
+                .iter()
+                .map(|child| serde_json::from_str(child.get()))
+                .collect::<Result<_, _>>()?;
+            use cortexkit_role_llm_runner::tags::{self, ToolResultBlock};
+            let blocks: Vec<_> = values
+                .iter()
+                .map(|child| {
+                    ToolResultBlock::Text(if child["type"] == "text" {
+                        child["text"].as_str().unwrap_or_default()
+                    } else {
+                        ""
+                    })
+                })
+                .collect();
+            let index = tags::numbered_block_index(&blocks)
+                .ok_or_else(|| CodecError("tool result has no text carrier".into()))?;
+            // A malformed text field is not an empty text block. Preserve the
+            // codec's refusal instead of silently skipping it to a later carrier.
+            if values[..=index]
+                .iter()
+                .any(|child| child["type"] == "text" && !child["text"].is_string())
+            {
+                return Err(CodecError("admission text carrier is not a string".into()));
             }
-            Err(CodecError("tool result has no text carrier".into()))
+            field(&object(children[index].get())?, "text")
         }
         _ => Err(CodecError("admission part has no text carrier".into())),
     }
@@ -303,7 +320,7 @@ pub(super) fn splice_admission_tag(
 }
 
 /// Insert `label` as a text block at the start of the content array of the tool
-/// result at `part_index`, before its images, keeping every other byte. The block is
+/// result at `part_index`, before its media, keeping every other byte. The block is
 /// new bytes; nothing the result already held is re-encoded or moved.
 pub(super) fn splice_image_label(
     raw: &str,

@@ -49,11 +49,32 @@ pub enum Content {
     AssistantText(String),
     /// A tool result's text, error text included.
     ToolResultText(String),
-    /// A tool result that holds images and no text.
+    /// A tool result with images only and no non-empty text.
     ToolResultImageOnly,
+    /// A tool result with non-image media and no non-empty text.
+    ToolResultMediaOnly,
     /// Anything else, under the contract kind it maps to (reasoning, a tool call, a
     /// user attachment, a `turn_system` message, a marker). None of these count.
     Other(PartKind),
+}
+
+/// Classify a whole tool result and select the text block that receives its number
+/// using the contract's rules.
+/// Provider adapters supply blocks in their rendered order; structured values supply
+/// no blocks. Later text blocks remain in the host payload, untouched by numbering.
+pub fn tool_result(blocks: &[tags::ToolResultBlock<'_>]) -> Content {
+    match tags::tool_result_kind(blocks) {
+        PartKind::ToolResultText => {
+            let index = tags::numbered_block_index(blocks).expect("text result has a carrier");
+            let tags::ToolResultBlock::Text(text) = blocks[index] else {
+                unreachable!("numbered block is text")
+            };
+            Content::ToolResultText(text.to_owned())
+        }
+        PartKind::ToolResultImageOnly => Content::ToolResultImageOnly,
+        PartKind::ToolResultMediaOnly => Content::ToolResultMediaOnly,
+        _ => Content::ToolResultText(String::new()),
+    }
 }
 
 /// Who wrote a message's text, from the message's own record of whether its
@@ -90,13 +111,20 @@ pub fn classify(content: Content, writer: TextWriter) -> Classified {
     };
     match content {
         Content::UserText(raw) => text(PartKind::UserText, raw),
-        Content::ToolResultText(raw) => text(PartKind::ToolResultText, raw),
+        Content::ToolResultText(raw) => Classified {
+            kind: tags::tool_result_kind(&[tags::ToolResultBlock::Text(&raw)]),
+            exposed: Some(raw),
+        },
         Content::AssistantText(raw) => {
             let exposed = tags::exposed_model_text(writer, &raw).into_owned();
             text(PartKind::AssistantText, exposed)
         }
         Content::ToolResultImageOnly => Classified {
-            kind: PartKind::ToolResultImageOnly,
+            kind: tags::tool_result_kind(&[tags::ToolResultBlock::Image]),
+            exposed: None,
+        },
+        Content::ToolResultMediaOnly => Classified {
+            kind: tags::tool_result_kind(&[tags::ToolResultBlock::Media]),
             exposed: None,
         },
         Content::Other(kind) => Classified {
@@ -482,3 +510,7 @@ impl Tagger {
 #[cfg(test)]
 #[path = "computed/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "computed/vectors.rs"]
+mod vectors;

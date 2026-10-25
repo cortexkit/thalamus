@@ -44,8 +44,8 @@ pub fn delivered_send(message: &Value) -> bool {
 
 /// What a stored OpenCode part holds in the tag contract's terms, for a message of
 /// `role`. Text is a text part's text (the model's own in an assistant message); a
-/// finished tool call's output is its result text, or an image-only result when the
-/// output is empty and the call returned images; a failed call's result text is its
+/// finished tool call's output and attachments form one result, classified by the
+/// shared tagger; a failed call's result text is its
 /// error ([`failed_result`]), which is what OpenCode sends the model for it. A call
 /// still pending or running has no result yet and does not count; OpenCode sends a
 /// fixed "interrupted" error in its place, which carries no number. Reasoning and
@@ -63,21 +63,21 @@ pub fn content(role: &str, part: &Value) -> Content {
         }
         Some("tool") if part["state"]["status"] == "completed" => {
             let output = part["state"]["output"].as_str().unwrap_or_default();
-            let images = part["state"]["attachments"]
-                .as_array()
-                .is_some_and(|files| {
-                    !files.is_empty()
-                        && files.iter().all(|file| {
-                            file["mime"]
-                                .as_str()
-                                .is_some_and(|m| m.starts_with("image/"))
-                        })
-                });
-            if output.is_empty() && images {
-                Content::ToolResultImageOnly
-            } else {
-                Content::ToolResultText(output.to_owned())
+            use cortexkit_role_llm_runner::tags::ToolResultBlock;
+            let mut blocks = vec![ToolResultBlock::Text(output)];
+            if let Some(files) = part["state"]["attachments"].as_array() {
+                blocks.extend(files.iter().map(|file| {
+                    if file["mime"]
+                        .as_str()
+                        .is_some_and(|mime| mime.starts_with("image/"))
+                    {
+                        ToolResultBlock::Image
+                    } else {
+                        ToolResultBlock::Media
+                    }
+                }));
             }
+            computed::tool_result(&blocks)
         }
         Some("tool") if part["state"]["status"] == "error" => {
             Content::ToolResultText(failed_result(part).unwrap_or_default().to_owned())

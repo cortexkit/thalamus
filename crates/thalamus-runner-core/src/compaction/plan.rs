@@ -413,7 +413,7 @@ fn raw_text(content: &Content) -> Option<&str> {
         Content::UserText(text) | Content::AssistantText(text) | Content::ToolResultText(text) => {
             Some(text)
         }
-        Content::ToolResultImageOnly | Content::Other(_) => None,
+        Content::ToolResultImageOnly | Content::ToolResultMediaOnly | Content::Other(_) => None,
     }
 }
 
@@ -426,8 +426,9 @@ pub(crate) const NUMBERING_NOT_READY: &str = "tag_numbering_not_ready";
 /// and the model's text cleaned when a tag-rendering run wrote it. Parts a view
 /// replaced or edited are left to the view. A counted part renders
 /// `render_counted_text`: a bare prefix edit when the stored text needs no change, so
-/// the host's bytes stay untouched, else the whole cleaned and prefixed text. An
-/// image-only tool result renders its label.
+/// the host's bytes stay untouched, else the whole cleaned and prefixed text. A
+/// counted tool result without non-empty text renders the contract's image label when all
+/// media are images, or its media label when any media are not images.
 pub(crate) fn append_tags(
     plan: &mut Plan,
     index: &Index,
@@ -471,6 +472,14 @@ pub(crate) fn append_tags(
                         reusable
                             .entry(number)
                             .or_insert_with(|| edit(tags::image_label(number)))
+                            .clone(),
+                    );
+                }
+                (Some(number), _) if classified.kind == PartKind::ToolResultMediaOnly => {
+                    edits.push(
+                        reusable
+                            .entry(number)
+                            .or_insert_with(|| edit(tags::media_label(number)))
                             .clone(),
                     );
                 }

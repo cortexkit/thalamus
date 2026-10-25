@@ -39,6 +39,99 @@ fn structured_result(texts: &[String]) -> Value {
     })
 }
 
+/// Build only shapes OpenCode can retain in its output string and attachments.
+/// Empty text before non-empty text cannot survive its newline join as a block.
+fn numbering_result(
+    marker: &str,
+    blocks: &[cortexkit_role_llm_runner::tags::ToolResultBlock<'_>],
+) -> Option<Value> {
+    use cortexkit_role_llm_runner::tags::ToolResultBlock;
+    if blocks
+        .iter()
+        .any(|block| matches!(block, ToolResultBlock::Text(text) if text.is_empty()))
+        && blocks
+            .iter()
+            .any(|block| matches!(block, ToolResultBlock::Text(text) if !text.is_empty()))
+    {
+        return None;
+    }
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    if blocks.contains(&ToolResultBlock::Media) {
+        let pdf = base64::Engine::encode(&base64::engine::general_purpose::STANDARD,
+            b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 0/Kids[]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n");
+        let mut attachments = Vec::new();
+        let mut texts = Vec::new();
+        for block in blocks {
+            let (mime, data) = match block {
+                ToolResultBlock::Text(text) => {
+                    texts.push(*text);
+                    continue;
+                }
+                ToolResultBlock::Image => ("image/png", PNG),
+                ToolResultBlock::Media => ("application/pdf", pdf.as_str()),
+                _ => return None,
+            };
+            attachments.push(
+                json!({"type":"file","mime":mime,"url":format!("data:{mime};base64,{data}")}),
+            );
+        }
+        return Some(json!({(MCP_RESULT):{
+            "output":texts.join("\n"), "attachments":attachments,
+            "metadata":{"aft":{"numbering_marker":marker}}
+        }}));
+    }
+    let mut content = Vec::new();
+    for block in blocks {
+        content.push(match block {
+            ToolResultBlock::Text(text) => json!({"type":"text","text":text}),
+            ToolResultBlock::Image => json!({"type":"image","mimeType":"image/png","data":PNG}),
+            _ => return None,
+        });
+    }
+    Some(json!({(MCP_RESULT):{
+        "content":content,"structuredContent":{"numbering_marker":marker},"isError":false
+    }}))
+}
+
+#[test]
+fn numbering_fixtures_cover_supported_shapes_without_marker_text() {
+    use cortexkit_role_llm_runner::tags::ToolResultBlock::{Image, Media, Text};
+    for blocks in [
+        vec![Text("opening"), Image, Text("closing")],
+        vec![Image, Text("caption")],
+        vec![Image, Text("")],
+        vec![Media],
+        vec![Image, Media],
+        vec![Text("")],
+        vec![],
+        vec![Text("{\"value\":42}")],
+    ] {
+        let result = numbering_result("fixture-marker", &blocks).unwrap();
+        assert!(result.to_string().contains("fixture-marker"));
+        let result = &result[MCP_RESULT];
+        assert!(!result["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("fixture-marker"));
+        for block in result["content"].as_array().into_iter().flatten() {
+            assert!(!block["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("fixture-marker"));
+        }
+    }
+    assert_eq!(
+        numbering_result("fixture-marker", &[Text(""), Text("later")]),
+        None
+    );
+    let structured = numbering_result("fixture-marker", &[]).unwrap();
+    assert_eq!(structured[MCP_RESULT]["content"], json!([]));
+    assert!(structured[MCP_RESULT].get("output").is_none());
+    let pdf = numbering_result("fixture-marker", &[Media]).unwrap();
+    assert_eq!(pdf[MCP_RESULT]["output"], "");
+    assert_eq!(pdf[MCP_RESULT]["attachments"][0]["mime"], "application/pdf");
+}
+
 /// The supervised modules that authenticate management routes: the session owner, a
 /// stranger the runner must refuse, and the module a plan names as a sender.
 const SCOPE_OWNERS: [&str; 3] = [
@@ -864,6 +957,19 @@ impl LlmRunnerSubject for Subject {
     /// `state.metadata`; the runner describes each string there separately.
     fn multipart_tool_result(&self, texts: &[String]) -> Option<Value> {
         Some(structured_result(texts))
+    }
+    fn image_tool_result(&self, marker: &str) -> Option<Value> {
+        numbering_result(
+            marker,
+            &[cortexkit_role_llm_runner::tags::ToolResultBlock::Image],
+        )
+    }
+    fn numbering_tool_result(
+        &self,
+        marker: &str,
+        blocks: &[cortexkit_role_llm_runner::tags::ToolResultBlock<'_>],
+    ) -> Option<Value> {
+        numbering_result(marker, blocks)
     }
     /// The runner keys a message's parts by position in `parts`, as its tags and
     /// digest rows name them, not by OpenCode's part ids.

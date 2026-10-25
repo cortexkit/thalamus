@@ -1,21 +1,68 @@
 # Harness llm-runner private-daemon conformance
 
 `real_runner_conformance` is an opt-in Unix integration test of the published
-`cortexkit-role-llm-runner-conformance = 0.14.0` kit against the real
+`cortexkit-role-llm-runner-conformance = 0.15.5` kit against the real
 `ck-thalamus-harness` process and stock OpenCode **1.18.35**. It is not a CI job.
 The kit is a dev-dependency of this separate workspace, with its own lockfile;
 the kit, probes and production all resolve one SUBC 0.33 wire crate. The runner
-contract matches the production workspace's 0.7.0 pin. Results recorded below
-under older kits are historical, not results for 0.14.0; rerun the kit before
+contract matches the production workspace's 0.7.4 pin. Results recorded below
+under older kits are historical, not results for 0.15.5; rerun the kit before
 quoting a verdict. The dependency move does not declare the new history, display,
 live-event or client-message-id groups. Their cases remain gated on support.
 The module is consumed by path with its opt-in `test-support` and
 `runner-crash-hooks` features. The binary uses the module's actual `src/main.rs`,
 not a replacement wire server. The kit and runner contract are pinned exactly
-(`=0.14.0`, `=0.7.0`; the kit requires a matching llm-runner 0.7.x).
-The shared compaction-provider contract is pinned to `=0.7.0`. The adapter declares
+(`=0.15.5`, `=0.7.4`; the kit requires a matching llm-runner 0.7.x).
+The shared compaction-provider contract is pinned to `=0.7.1`, matching the kit. The adapter declares
 `runner_id` as the module's own id, `thalamus-harness`. This probe remains
 outside the root workspace so its fixture dependencies do not enter production.
+
+## Tool-result numbering shapes (kit 0.15.5)
+
+The new numbering fixture uses stock OpenCode's output string and attachments;
+it does not add a block-list field to the host schema. The live case must be
+reported as **passed for N of 9 shapes**, not as an unqualified PASS. A kit PASS
+with an inapplicable-rule note is not proof of the unchecked shapes.
+
+The adapter offers 8 of the 9 shapes, but **0 of 9 have been checked live** in
+this upgrade: the 16-vCPU Linux kit job was refused before execution. These are
+not passes or observed OpenCode failures. In particular, no PDF result was
+stored by a running OpenCode instance, so PDF pass-through remains unobserved.
+
+Kit 0.15.5's default `tool_result_part` locator applies without an adapter override:
+our existing `read_parts` returns OpenCode's position-keyed parts, whose `callID`
+matches the listed `RunToolCall.tool_call_id`. The default locates a unique matching
+call/result part, including a media-only part with no marker. Fixtures still keep
+markers in metadata or structured content, never in extra text blocks. This upgrade
+does not change transcript readers to omit reasoning content removed by compaction,
+or change the model identifier recorded and returned for each OpenCode row. Those
+reader and row-attribution changes are separate from tool-result numbering.
+
+| Shape | Live coverage |
+|---|---|
+| `text_image_text` | Unchecked: the 16c Linux job was refused before execution. |
+| `image_text` | Unchecked: the 16c Linux job was refused before execution. |
+| `empty_text_then_text` | Unchecked: OpenCode joins text blocks into one output string, so the empty block cannot be preserved. |
+| `image_empty_text` | Unchecked: the 16c Linux job was refused before execution. |
+| `pdf` | Unchecked: PDF attachment pass-through was not run; no stored result was observed. |
+| `image_pdf` | Unchecked: image/PDF attachment pass-through was not run; no stored result was observed. |
+| `empty_text` | Unchecked: the 16c Linux job was refused before execution. |
+| `structured_only` | Unchecked: the 16c Linux job was refused before execution. |
+| `json_text` | Unchecked: the 16c Linux job was refused before execution. |
+
+Every shape is covered by the published `tags.json` vectors in shared-core test
+`computed::vectors::every_tool_result_vector_runs_through_computed_tag_edits`.
+The gateway test `async_compaction::admission::tests::gateway_runs_every_published_tool_result_vector`
+also runs all nine vectors through native Claude Code block lists (mapping the
+contract's PDF file blocks to Claude Code's document blocks). Focused gateway tests
+cover each rule directly:
+`gateway_tool_result_numbers_first_non_empty_text`,
+`gateway_tool_result_ignores_empty_text_blocks` (including the exact
+`empty_text_then_text` shape), `gateway_tool_result_images_only_label`,
+`gateway_tool_result_other_media_label`, and
+`gateway_tool_result_without_text_or_media_is_uncounted`, all under
+`async_compaction::admission::tests`. Those tests receive native Claude Code
+block lists; they do not rely on OpenCode preserving an empty text block.
 
 The `inventory` example prints all published cases with their requirements,
 read from the kit's own `CASES`:
