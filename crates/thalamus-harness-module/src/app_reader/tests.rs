@@ -181,6 +181,12 @@ impl send::SendTarget for FakeSendTarget {
         if method == "session.head" {
             return Ok(json!({"last_run_state": {"run_id": "r1", "state": "active"}}));
         }
+        if method == "role.describe" {
+            return Ok(serde_json::to_value(
+                cortexkit_role_llm_runner::describe::RoleDescribe::default(),
+            )
+            .unwrap());
+        }
         let starts = params["delivery"]
             .as_array()
             .is_some_and(|modes| modes.contains(&json!("idle_start")));
@@ -514,7 +520,7 @@ async fn app_reads_admit_only_unscoped_callosum_routes() {
                 }
                 if method == SEND {
                     assert_eq!(body(&reply)["result"]["ok"], true, "{label}");
-                    assert_eq!(h.sends.calls.load(Ordering::SeqCst), 1, "{label}");
+                    assert_eq!(h.sends.calls.load(Ordering::SeqCst), 3, "{label}");
                 }
             } else {
                 assert_eq!(reply.header.ty, FrameType::Error, "{label} {method}");

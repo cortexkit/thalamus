@@ -73,6 +73,12 @@ impl SendTarget for PlacementSender {
     }
 
     async fn call(&self, method: &'static str, _: Value) -> Result<Value, RunnerError> {
+        if method == "session.head" {
+            return Ok(json!({
+                "sender": {"modes": ["idle_start", "steer"], "interrupt": true},
+                "last_run_state": {"run_id": "r1", "state": "active"},
+            }));
+        }
         assert_eq!(method, "session.send");
         self.1.fetch_add(1, Ordering::Relaxed);
         Ok(json!({"state":"active", "run_id":"r1"}))
