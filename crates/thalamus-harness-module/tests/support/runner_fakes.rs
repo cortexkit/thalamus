@@ -820,15 +820,38 @@ impl Host for FakeHost {
         let sessions = self.sessions.lock().unwrap();
         let host = sessions.get(&session.0).ok_or(ReadError::NotAdmitted)?;
         let stop = match before {
-            Some(mid) => host
-                .rows
-                .iter()
-                .position(|raw| {
-                    serde_json::from_str::<Value>(raw)
-                        .ok()
-                        .is_some_and(|row| row["info"]["id"] == mid)
-                })
-                .ok_or(ReadError::Unsupported)?,
+            Some(cursor) => {
+                use base64::Engine as _;
+                let position = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(cursor)
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
+                if let Some(position) =
+                    position.filter(|value| value["time"].is_u64() && value["id"].is_string())
+                {
+                    let bound = (
+                        position["time"].as_u64().unwrap(),
+                        position["id"].as_str().unwrap(),
+                    );
+                    host.rows
+                        .iter()
+                        .position(|raw| {
+                            let row: Value = serde_json::from_str(raw).unwrap();
+                            (
+                                row["info"]["time"]["created"].as_u64().unwrap(),
+                                row["info"]["id"].as_str().unwrap(),
+                            ) >= bound
+                        })
+                        .unwrap_or(host.rows.len())
+                } else {
+                    host.rows
+                        .iter()
+                        .position(|raw| {
+                            serde_json::from_str::<Value>(raw).unwrap()["info"]["id"] == cursor
+                        })
+                        .ok_or(ReadError::Unsupported)?
+                }
+            }
             None => host.rows.len(),
         };
         let from = stop.saturating_sub(limit);
