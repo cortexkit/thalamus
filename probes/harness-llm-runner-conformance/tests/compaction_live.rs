@@ -561,6 +561,21 @@ async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut 
     let advanced = ".thalamus-harness.compaction.advanced.v1";
     let view_ready = ".magic-context.compaction.view_ready.v1";
 
+    // Magic Context connects its compaction bus in the background after it registers,
+    // and its Setup is refused until that link attaches. The link's state is in its
+    // health answer, so wait for the link rather than retrying Setup.
+    let bus = rig.wait_for_mc_bus(Duration::from_secs(60)).await;
+    report.note(
+        3,
+        format!(
+            "before Setup, Magic Context's health report put its compaction bus link at {bus:?}"
+        ),
+    );
+    assert!(
+        bus.is_ok(),
+        "Magic Context's compaction bus never reported connected: {bus:?}"
+    );
+
     // Setup, then several tagged turns, each followed by an advance notice.
     let (reply, _, status) =
         turn(&route, "Hello from the live compaction probe.", "t1", true).await;

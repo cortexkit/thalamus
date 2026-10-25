@@ -27,7 +27,7 @@ use std::{
 /// Source revision and schema fences replace the staged Mach-O checksum: a Linux
 /// build of the same source has different bytes. The fixture is still checked by
 /// checksum and only ever copied, never opened in place.
-pub const MC_REVISION: &str = "d6580c8d46085054069f4fd17d0f3b2678985f1f";
+pub const MC_REVISION: &str = "25033e7e2602e16f2e3a8032691698de9152ca4f";
 pub const MC_VERSION: &str = "ck-mc 0.49.19";
 pub const MC_FENCES: &str = "context.db=103 store.db=74";
 pub const MC_FIXTURE_SHA256: &str =
@@ -635,6 +635,48 @@ sys.exit(status if status >= 0 else 128 - status)
             .filter(|e| e.subject.ends_with(suffix))
             .cloned()
             .collect()
+    }
+
+    /// Magic Context's own view of its compaction bus link, as its `health` answer
+    /// reports it under `metrics.async_bus`. `None` when the daemon reports no such
+    /// member, which means either the module served no health report or the module is
+    /// not the build that exposes the link state.
+    pub async fn mc_async_bus(&self) -> Option<Value> {
+        let consumer = subc_client_rs::SubcConsumer::connect(
+            &self.connection_file(),
+            subc_client_rs::ConsumerOptions::default(),
+        )
+        .await
+        .ok()?;
+        let probe = consumer.supervisor_health_probe("magic-context").await;
+        consumer.close().await;
+        probe.ok()?.metrics?.get("async_bus").cloned()
+    }
+
+    /// Wait until Magic Context reports its compaction bus link connected, so the
+    /// session's first Setup cannot be refused for a link that is still attaching.
+    ///
+    /// `Ok` carries the link value that was seen. An error is the reason waiting cannot
+    /// succeed: no `async_bus` member at all (a module that never configured a bus, or a
+    /// Magic Context build without the link report), or the deadline passing with the
+    /// link still in whatever state it last reported.
+    pub async fn wait_for_mc_bus(&self, limit: Duration) -> Result<Value, String> {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            match self.mc_async_bus().await {
+                Some(link) if link["state"] == "connected" => return Ok(link),
+                Some(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Some(link) => return Err(format!("still not connected after {limit:?}: {link}")),
+                None => {
+                    return Err(
+                        "Magic Context's health answer has no `async_bus` member: the probe did not configure a compaction bus, or Magic Context is not a build that reports its link"
+                            .into(),
+                    )
+                }
+            }
+        }
     }
 
     /// Lines of Magic Context's own log that contain `needle`, in the order written.

@@ -581,6 +581,14 @@ recorded while the bus was stopped, then reports each point of the live attach c
 as passed, failed or not exercised into `MC_LIVE_EVIDENCE` (subjects, headers, sizes and
 the probe's own text only). Set `MC_LIVE_FOLD_ONLY=1` to stop after the fold.
 
+Before the first Setup the probe waits for Magic Context's compaction bus: Magic Context
+connects that bus in the background after it registers and refuses Setup until it
+attaches. Its `health` answer reports the link under `metrics.async_bus`, so the probe
+polls it through the daemon (`supervisor.health_probe`) every 250 ms and asks for Setup
+only once the state is `connected`, giving up after 60 s with the last value seen. A
+missing `async_bus` member fails at once: it means the rig configured no bus, or the
+pinned Magic Context does not report its link.
+
 The fold: the rig writes Magic Context's user config with the historian model
 `fake/historian` (a second model of the fake provider, served by the same loopback) and
 `execute_threshold_percentage: 20`, then sends turns until the historian fires. The fake
@@ -591,7 +599,7 @@ the historian's answer the run follows the view to its step boundary, the native
 after it, and OpenCode's next provider request (no dropped prompt or tag in it, retained
 tags unchanged on re-read).
 
-The Linux driver builds Magic Context at `d6580c8d46085054069f4fd17d0f3b2678985f1f`
+The Linux driver builds Magic Context at `25033e7e2602e16f2e3a8032691698de9152ca4f`
 (`ck-mc 0.49.19`, with llm-runner 0.7.0) in a job-private checkout, stamps
 `MC_BUILD_SHA` from that checkout, then checks
 `ck-mc --version` and `--print-fences` (`context.db=103 store.db=74`) before use.
@@ -619,7 +627,7 @@ current HEAD need a source bundle exported locally first. This only reads the si
 all Git writes go into this worktree's private scratch or the untracked bundle:
 
 ```sh
-mc_pin=d6580c8d46085054069f4fd17d0f3b2678985f1f
+mc_pin=25033e7e2602e16f2e3a8032691698de9152ca4f
 MC_SOURCE=/absolute/path/to/magic-context
 mkdir -p target/scratch/mc-source probes/live-mc/source
 git -C target/scratch/mc-source init --quiet
