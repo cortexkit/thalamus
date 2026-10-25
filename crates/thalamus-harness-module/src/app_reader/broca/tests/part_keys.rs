@@ -151,17 +151,21 @@ async fn the_part_key_samples_are_what_the_handlers_answer() {
         return;
     }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(KEYS);
+    let mut recorded_samples = Vec::new();
     for (name, bytes) in &samples {
         let recorded = std::fs::read(root.join(name)).unwrap();
+        let mut expected = parse(&recorded);
+        add_recorded_completion(&mut expected);
         assert_eq!(
-            String::from_utf8_lossy(&recorded),
+            expected.to_string(),
             String::from_utf8_lossy(bytes),
             "{name}"
         );
+        recorded_samples.push((name.clone(), recorded));
     }
     assert_eq!(
         std::fs::read_to_string(root.join("SHA256SUMS")).unwrap(),
-        sums(&samples)
+        sums(&recorded_samples)
     );
     let mut present: Vec<_> = std::fs::read_dir(&root)
         .unwrap()
@@ -286,6 +290,12 @@ fn recorded_session() -> Vec<Value> {
         json!({"mid":"m1", "ordinal":1, "message":{"role":"assistant", "content":[
             {"type":"text", "text":"Starting."}]}}),
     ];
+    entries.extend(stored_entries(rows));
+    entries
+}
+
+fn stored_entries(rows: Vec<Value>) -> Vec<Value> {
+    let mut entries = Vec::new();
     let mut results = Vec::new();
     for row in rows {
         let mid = row["messageId"].as_str().unwrap();
@@ -312,8 +322,13 @@ fn recorded_session() -> Vec<Value> {
                 })
                 .collect()
         };
-        entries.push(json!({"mid":mid, "ordinal":row["ordinal"],
-            "message":{"role":row["role"], "content":content}}));
+        let mut entry = json!({"mid":mid, "ordinal":row["ordinal"],
+            "message":{"role":row["role"], "content":content}});
+        // The phone recording preserves Broca's written_at as createdAtMs.
+        if let Some(at) = row.get("createdAtMs") {
+            entry["written_at"] = at.clone();
+        }
+        entries.push(entry);
     }
     assert!(results.is_empty(), "every recorded call has its result");
     entries
@@ -335,9 +350,103 @@ fn recorded_route() -> Arc<FakeRoute> {
     route
 }
 
+#[tokio::test]
+async fn recorded_assistant_write_time_is_its_completion_time_on_the_page() {
+    let recorded = parse(include_bytes!(
+        "../../../../../thalamus-app-reader/test-vectors/phone-reader-broca-sends-v1/11-older-page.json"
+    ));
+    // The last call's result is outside the recorded page. Replay the complete
+    // call/result pairs and the user steer before that call.
+    let rows = recorded["result"]["messages"].as_array().unwrap()[..5].to_vec();
+    let route = FakeRoute::new();
+    *route.entries.lock().unwrap() = stored_entries(rows.clone());
+    route
+        .head_extra
+        .lock()
+        .unwrap()
+        .insert("first_ordinal".into(), json!(8));
+    let reply = parse(
+        &serve(
+            &reader(&route),
+            TRANSCRIPT_PAGE,
+            &json!({"session":"alfonso:s1", "harness":"broca", "limit":5}),
+        )
+        .await,
+    );
+    assert_eq!(reply["result"]["messages"].as_array().unwrap().len(), 5);
+    let assistant = row(&reply, "m10");
+    assert_eq!(assistant["completedAtMs"], 1_792_938_364_557_i64);
+    assert_eq!(assistant["createdAtMs"], 1_792_938_364_557_i64);
+    for recorded in rows {
+        let served = row(&reply, recorded["messageId"].as_str().unwrap());
+        assert_eq!(served["createdAtMs"], recorded["createdAtMs"]);
+        assert!(served.get("completion").is_none());
+        if served["role"] == "assistant" {
+            assert_eq!(served["completedAtMs"], recorded["createdAtMs"]);
+        } else {
+            assert!(served.get("completedAtMs").is_none());
+        }
+    }
+    assert_eq!(row(&reply, "m12")["role"], "user");
+    assert_eq!(row(&reply, "m9")["role"], "tool");
+}
+
+#[tokio::test]
+async fn recorded_assistants_without_write_time_have_unknown_completion_on_the_page() {
+    let route = recorded_route();
+    let reply = parse(
+        &serve(
+            &reader(&route),
+            TRANSCRIPT_PAGE,
+            &json!({"session":"alfonso:s1", "harness":"broca", "limit":12}),
+        )
+        .await,
+    );
+    let rows = reply["result"]["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 10);
+    assert_eq!(row(&reply, "m4")["completion"], "unknown");
+    for row in rows {
+        assert!(row.get("createdAtMs").is_none());
+        assert!(row.get("completedAtMs").is_none());
+        if row["role"] == "assistant" {
+            assert_eq!(row["completion"], "unknown");
+        } else {
+            assert!(row.get("completion").is_none());
+        }
+    }
+    assert_eq!(row(&reply, "m0")["role"], "user");
+    assert_eq!(row(&reply, "m5")["role"], "tool");
+}
+
+// The published snapshots predate completion metadata. Their timed rows were
+// generated from written_at; untimed assistants now carry unknown completion.
+// Enrich only the test expectation, leaving the published bytes and hashes intact.
+pub(super) fn add_recorded_completion(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            if object.get("role").and_then(Value::as_str) == Some("assistant") {
+                if let Some(at) = object.get("createdAtMs").cloned() {
+                    object.insert("completedAtMs".into(), at);
+                } else {
+                    object.insert("completion".into(), json!("unknown"));
+                }
+            }
+            for value in object.values_mut() {
+                add_recorded_completion(value);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                add_recorded_completion(value);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Replaying the v1 recording's requests through today's handlers gives the
-/// recorded bytes once the part identities are removed: the members are additive,
-/// and no existing member changed its value or order. The one exception is
+/// recorded bytes once part identities are removed and completion metadata is
+/// added to the expectation. No existing member changed its value or order, except
 /// `activityToken`, a digest of the live head that the rebuilt head can't
 /// reproduce, so the recorded token is put back before comparing.
 #[tokio::test]
@@ -366,9 +475,11 @@ async fn without_part_identities_the_v1_replies_are_the_recorded_bytes() {
             *token = parse(&recorded)["result"]["activityToken"].clone();
         }
         without_part_identity(&mut reply);
+        let mut expected = parse(&recorded);
+        add_recorded_completion(&mut expected);
         assert_eq!(
             String::from_utf8_lossy(&serde_json::to_vec(&reply).unwrap()),
-            String::from_utf8_lossy(&recorded),
+            expected.to_string(),
             "{name}"
         );
     }

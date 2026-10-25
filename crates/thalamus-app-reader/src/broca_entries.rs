@@ -441,6 +441,13 @@ fn project(
         .or(message.entry.message.completed_at_ms)
     {
         display["completedAtMs"] = json!(at);
+    } else if message.entry.message.role == "assistant" {
+        // Broca writes an assistant message only after its step completes.
+        if let Some(at) = message.entry.written_at {
+            display["completedAtMs"] = json!(at);
+        } else {
+            display["completion"] = json!("unknown");
+        }
     }
     if let Some(id) = message
         .entry
@@ -578,12 +585,18 @@ mod tests {
                 value
             })
             .collect();
-        // The vector predates the part identity members, which are additive: without
-        // them the page is exactly the pinned one.
+        // The vector predates part identities and completion metadata. Keep the
+        // published vector intact and add the new completion expectation here.
         let mut actual = json!(actual);
         assert_eq!(actual[1]["parts"][1][CALL_ID], "call_read_1");
         without_part_identity(&mut actual);
-        assert_eq!(actual, vector["reply"]["messages"]);
+        let mut expected = vector["reply"]["messages"].clone();
+        for row in expected.as_array_mut().unwrap() {
+            if row["role"] == "assistant" {
+                row["completion"] = json!("unknown");
+            }
+        }
+        assert_eq!(actual, expected);
         let serialized = actual.to_string();
         assert!(!serialized.contains("RESULT-BODY"));
         assert!(!serialized.contains("\"content\""));
@@ -681,11 +694,18 @@ mod tests {
         raw["message"]["createdAtMs"] = json!(700);
         raw["created_at_ms"] = json!(710);
         raw["message"]["completed_at"] = json!(720);
+        raw["written_at"] = json!(730);
         raw["client_message_id"] = json!("phone-id");
-        let mapped = rows(&[raw], false).unwrap();
+        let mapped = rows(&[raw.clone()], false).unwrap();
         assert_eq!(mapped[0].written_at, Some(710));
         assert_eq!(mapped[0].display["completedAtMs"], 720);
+        assert!(mapped[0].display.get("completion").is_none());
         assert_eq!(mapped[0].display["clientMessageId"], "phone-id");
+        raw["completed_at_ms"] = json!(740);
+        let mapped = rows(&[raw], false).unwrap();
+        assert_eq!(mapped[0].written_at, Some(710));
+        assert_eq!(mapped[0].display["completedAtMs"], 740);
+        assert!(mapped[0].display.get("completion").is_none());
         let broken = json!({"mid":"broken", "ordinal":13, "message":{"content":false}});
         let mapped = rows(&[entry(json!([])), broken], false).unwrap();
         assert_eq!(mapped.len(), 2);

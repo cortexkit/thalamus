@@ -495,9 +495,9 @@ async fn samples() -> Vec<(&'static str, Value)> {
 /// their `SHA256SUMS` there instead of comparing.
 #[tokio::test]
 async fn the_session_fact_samples_are_what_the_handlers_answer() {
-    // The set was recorded before rows carried part identities. Those members are
-    // additive, so without them the replies must still be the recorded bytes; the
-    // `phone-reader-broca-v2-keys` set pins the members themselves.
+    // The set predates part identities and completion metadata. Remove part
+    // identities and enrich the recorded completion expectation below; the
+    // `phone-reader-broca-v2-keys` set pins part identities themselves.
     let mut samples = samples().await;
     for (_, reply) in &mut samples {
         thalamus_app_reader::broca_entries::without_part_identity(reply);
@@ -522,17 +522,21 @@ async fn the_session_fact_samples_are_what_the_handlers_answer() {
         return;
     }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SAMPLES);
+    let mut recorded_sums = String::new();
     for (name, reply) in &samples {
         let recorded = std::fs::read(root.join(name)).unwrap();
+        recorded_sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(&recorded)));
+        let mut expected: Value = serde_json::from_slice(&recorded).unwrap();
+        super::part_keys::add_recorded_completion(&mut expected);
         assert_eq!(
-            String::from_utf8(recorded).unwrap(),
+            serde_json::to_string(&expected).unwrap(),
             serde_json::to_string(reply).unwrap(),
             "{name}"
         );
     }
     assert_eq!(
         std::fs::read_to_string(root.join("SHA256SUMS")).unwrap(),
-        sums
+        recorded_sums
     );
     let mut listed: Vec<_> = std::fs::read_dir(&root)
         .unwrap()
