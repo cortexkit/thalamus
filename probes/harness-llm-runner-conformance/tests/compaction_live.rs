@@ -204,8 +204,8 @@ async fn head(route: &route::Route) -> Result<Value, Value> {
 /// A cut drops the entries below it and a read from ordinal 0 is then refused
 /// `before_lineage_start`, so the start comes from the head rather than from 0.
 async fn read_all(route: &route::Route) -> Result<Value, Value> {
-    let head = head(route).await?;
-    let from = head["first_ordinal"].as_u64().unwrap_or(0);
+    let meta = head(route).await?;
+    let from = meta["first_ordinal"].as_u64().unwrap_or(0);
     call(
         route,
         "session.read",
@@ -333,6 +333,8 @@ async fn fold(
     route: &route::Route,
     report: &mut Report,
     n: &mut usize,
+    advanced: &str,
+    view_ready: &str,
 ) {
     let Some(session_ref) = runner_sessions(rig)
         .into_iter()
@@ -770,7 +772,7 @@ async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut 
     // Magic Context's historian (its background summarizer, run here through the
     // runner with the scripted model) summarizes the session's oldest messages, and
     // the view carrying that summary replaces them in what the model is sent.
-    fold(rig, model, &route, report, &mut n).await;
+    fold(rig, model, &route, report, &mut n, advanced, view_ready).await;
     if std::env::var_os("MC_LIVE_FOLD_ONLY").is_some() {
         return;
     }
