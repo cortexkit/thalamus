@@ -123,9 +123,6 @@ impl Bus {
         if let Some(previous) = self.signers.lock().unwrap().insert(root.into(), task) {
             previous.abort();
         }
-        if self.observers.lock().unwrap().contains_key(root) {
-            return Ok(());
-        }
         super::wait_file(&root.join("conformance-owner.json")).await?;
         let identity: Value = serde_json::from_slice(
             &std::fs::read(root.join("conformance-owner.json")).map_err(error)?,
@@ -180,6 +177,16 @@ impl Bus {
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
         consumer.close().await;
+        // A same-root restart keeps its subscription, but its new ck-bus process
+        // must finish credential bootstrap before the next session can send.
+        if let Some(observer) = self.observers.lock().unwrap().get(root) {
+            if credential["acct"].as_str() != Some(observer.account.as_str()) {
+                return Err(error(
+                    "private bus account changed across a same-root restart",
+                ));
+            }
+            return Ok(());
+        }
         let key = nkeys::KeyPair::new_user();
         let jwt = self.server.trust.user_jwt(
             &trust::box_root_id(),

@@ -32,13 +32,17 @@ python3 --version
 rustc --version
 cargo --version
 if [[ ${KIT_MUTATION_PROOF:-} == 1 ]]; then
-    python3 - "$probe/tests/support" <<'PY'
+    python3 - "$probe/tests/support" "$evidence" <<'PY'
 import pathlib, sys
+applied = []
 for name in ('kit_bus.rs', 'native.rs', 'rig.rs'):
     path = pathlib.Path(sys.argv[1]) / name
     for number, line in enumerate(path.read_text().splitlines(), 1):
         if 'NON-VACUITY BREAK' in line:
-            print(f'MUTATION_APPLIED {path}:{number}: {line.strip()}')
+            applied.append(f'MUTATION_APPLIED {path}:{number}: {line.strip()}')
+for line in applied:
+    print(line)
+(pathlib.Path(sys.argv[2]) / 'mutation-applied.txt').write_text('\n'.join(applied) + '\n')
 PY
 fi
 pin="$(python3 - "$root/Cargo.toml" <<'PY'
