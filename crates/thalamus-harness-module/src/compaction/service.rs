@@ -805,7 +805,7 @@ impl Compaction {
             .map_err(store_error)?;
         let edits = lin.source.render(&plan, None)??;
         #[cfg(feature = "runner-crash-hooks")]
-        super::model_capture::record_step(lin.session_ref, &lin.source.messages(0)?, &plan, None);
+        super::model_capture::record_step(lin.session_ref, || lin.source.messages(0), &plan, None)?;
         Ok(Rendered {
             version: rendered_version(&edits),
             edits,
@@ -1175,10 +1175,10 @@ impl Compaction {
         if version.is_none() {
             super::model_capture::record_step(
                 lin.session_ref,
-                &lin.source.messages(0)?,
+                || lin.source.messages(0),
                 &plan,
                 Some(&setup.initial),
-            );
+            )?;
         }
         self.put_state(lin.session_ref, &state)?;
         self.publish(&engine).await;

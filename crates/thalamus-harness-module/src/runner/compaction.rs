@@ -779,14 +779,12 @@ impl Runner {
         if session.compaction.is_none() && !session.render_tags {
             // No provider and no rendered tags: the history goes out as written.
             #[cfg(feature = "runner-crash-hooks")]
-            if let Ok(entries) = source.messages(0) {
-                crate::compaction::model_capture::record_step(
-                    session_ref,
-                    &entries,
-                    &thalamus_runner_core::compaction::Plan::default(),
-                    None,
-                );
-            }
+            let _ = crate::compaction::model_capture::record_step(
+                session_ref,
+                || source.messages(0),
+                &thalamus_runner_core::compaction::Plan::default(),
+                None,
+            );
             return StepOutcome::Send(crate::compaction::service::Rendered {
                 version: 0,
                 edits: vec![],

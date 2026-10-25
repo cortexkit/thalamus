@@ -23,15 +23,21 @@ use thalamus_runner_core::compaction::{Edit, Plan};
 pub(crate) const MODEL_INPUTS_FILE: &str = "runner-model-inputs.jsonl";
 
 /// Record a canonical renderer plan, including steps with no head or edits.
-pub(crate) fn record_step(
+/// Load entries lazily so enabling crash hooks alone never reads capture-only bodies.
+pub(crate) fn record_step<E>(
     session_ref: &str,
-    entries: &[(u64, Value)],
+    entries: impl FnOnce() -> Result<Vec<(u64, Value)>, E>,
     plan: &Plan,
     initial: Option<&CompactionMessage>,
-) {
-    if let Some(entries) = model_entries(entries, plan, initial) {
+) -> Result<(), E> {
+    if capture_dir().is_none() {
+        return Ok(());
+    }
+    let entries = entries()?;
+    if let Some(entries) = model_entries(&entries, plan, initial) {
         record(session_ref, &entries);
     }
+    Ok(())
 }
 
 /// The model-view entries of one step: `entries` with `plan`'s part edits applied,
@@ -150,13 +156,9 @@ fn edited(message: &Value, mid: &str, edits: &HashMap<(&str, &str), Vec<&Edit>>)
 /// Append one step's entries for `session_ref` to the crash directory's record.
 /// Does nothing unless the directory is set and owner-only.
 pub(crate) fn record(session_ref: &str, entries: &[ModelEntry]) {
-    let Some(dir) = std::env::var_os(crate::runner::crash_hook::CRASH_DIR_ENV).map(PathBuf::from)
-    else {
+    let Some(dir) = capture_dir() else {
         return;
     };
-    if !crate::runner::crash_hook::owner_only(&dir) {
-        return;
-    }
     let line = json!({"session_ref": session_ref, "entries": entries}).to_string();
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
@@ -166,6 +168,11 @@ pub(crate) fn record(session_ref: &str, entries: &[ModelEntry]) {
     {
         let _ = writeln!(file, "{line}");
     }
+}
+
+fn capture_dir() -> Option<PathBuf> {
+    let dir = std::env::var_os(crate::runner::crash_hook::CRASH_DIR_ENV).map(PathBuf::from)?;
+    crate::runner::crash_hook::owner_only(&dir).then_some(dir)
 }
 
 #[cfg(test)]
