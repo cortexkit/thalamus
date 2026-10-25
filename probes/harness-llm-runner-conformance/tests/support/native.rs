@@ -231,14 +231,24 @@ impl HostApi {
             .map_err(error)?;
         stream.write_all(format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic {authorization}\r\nx-opencode-directory: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", project.display(), body.len()).as_bytes()).await.map_err(error)?;
         let mut response = Vec::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            stream.read_to_end(&mut response),
-        )
-        .await
-        .map_err(error)?
-        .map_err(error)?;
-        http_json(&response)
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let mut buffer = [0; 8192];
+            loop {
+                let received = stream.read(&mut buffer).await.map_err(error)?;
+                response.extend_from_slice(&buffer[..received]);
+                if let Some(value) = framed_json(&response, received == 0)? {
+                    return Ok(value);
+                }
+            }
+        })
+        .await;
+        match result {
+            Ok(reply) => reply,
+            Err(_) => Err(error(format!(
+                "private OpenCode {method} {path} timed out after {} response bytes",
+                response.len()
+            ))),
+        }
     }
 }
 
@@ -301,27 +311,49 @@ pub async fn revert(root: &Path, name: &str, mid: &str) -> Result<(), HarnessErr
     Ok(())
 }
 
-fn http_json(response: &[u8]) -> Result<Value, HarnessError> {
+fn incomplete_response(eof: bool) -> Result<Option<Value>, HarnessError> {
+    if eof {
+        Err(error("incomplete native HTTP response"))
+    } else {
+        Ok(None)
+    }
+}
+
+fn framed_json(response: &[u8], eof: bool) -> Result<Option<Value>, HarnessError> {
+    let Some(boundary) = response.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
+        return incomplete_response(eof);
+    };
     if !response.starts_with(b"HTTP/1.1 200") {
         return Err(error("private OpenCode API did not answer 200"));
     }
-    let boundary = response
-        .windows(4)
-        .position(|bytes| bytes == b"\r\n\r\n")
-        .ok_or_else(|| error("missing native HTTP headers"))?;
+    let headers = String::from_utf8_lossy(&response[..boundary]).to_ascii_lowercase();
     let mut body = &response[boundary + 4..];
-    if !String::from_utf8_lossy(&response[..boundary])
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        return serde_json::from_slice(body).map_err(error);
+    if !headers.lines().any(|line| {
+        line.strip_prefix("transfer-encoding:")
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("chunked"))
+    }) {
+        if let Some(value) = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+        {
+            let length = value.trim().parse::<usize>().map_err(error)?;
+            if body.len() < length {
+                return incomplete_response(eof);
+            }
+            return serde_json::from_slice(&body[..length])
+                .map(Some)
+                .map_err(error);
+        }
+        if !eof {
+            return Ok(None);
+        }
+        return serde_json::from_slice(body).map(Some).map_err(error);
     }
     let mut decoded = Vec::new();
     loop {
-        let end = body
-            .windows(2)
-            .position(|bytes| bytes == b"\r\n")
-            .ok_or_else(|| error("missing native chunk size"))?;
+        let Some(end) = body.windows(2).position(|bytes| bytes == b"\r\n") else {
+            return incomplete_response(eof);
+        };
         let size = usize::from_str_radix(
             std::str::from_utf8(&body[..end])
                 .map_err(error)?
@@ -333,15 +365,26 @@ fn http_json(response: &[u8]) -> Result<Value, HarnessError> {
         .map_err(error)?;
         body = &body[end + 2..];
         if size == 0 {
+            if !body.starts_with(b"\r\n") && !body.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                return incomplete_response(eof);
+            }
             break;
         }
-        if body.len() < size + 2 || &body[size..size + 2] != b"\r\n" {
+        if body.len() < size + 2 {
+            return incomplete_response(eof);
+        }
+        if &body[size..size + 2] != b"\r\n" {
             return Err(error("truncated native chunk"));
         }
         decoded.extend_from_slice(&body[..size]);
         body = &body[size + 2..];
     }
-    serde_json::from_slice(&decoded).map_err(error)
+    serde_json::from_slice(&decoded).map(Some).map_err(error)
+}
+
+#[cfg(test)]
+fn http_json(response: &[u8]) -> Result<Value, HarnessError> {
+    framed_json(response, true)?.ok_or_else(|| error("incomplete native HTTP response"))
 }
 
 #[test]
@@ -359,6 +402,58 @@ fn native_http_observation_decodes_chunks_and_refuses_errors() {
     );
     assert!(http_json(b"HTTP/1.1 401 Unauthorized\r\n\r\n{}").is_err());
     assert!(http_json(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntr").is_err());
+    assert_eq!(
+        framed_json(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue", false).unwrap(),
+        Some(json!(true))
+    );
+    assert!(
+        framed_json(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntr", false)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn native_http_client_finishes_content_length_and_chunked_without_eof() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done, received) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        for response in [
+            "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 4\r\n\r\ntrue",
+            "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n2\r\ntr\r\n2\r\nue\r\n0\r\n\r\n",
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+            // The server does not close until the client has consumed the response.
+            received.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        }
+    });
+    let api = HostApi {
+        project: PathBuf::from("/private-test-project"),
+        native: "unused".into(),
+        port,
+        authorization: "test-only".into(),
+    };
+    for _ in 0..2 {
+        let value = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            api.request_path("GET", "/command", ""),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(value, json!(true));
+        done.send(()).unwrap();
+    }
+    server.join().unwrap();
 }
 
 #[tokio::test]
