@@ -26,3 +26,15 @@ pub fn write_fixture_executable(path: &std::path::Path, script: &str, before_wri
     assert!(status.success(), "fixture writer failed: {status}");
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
+
+/// Pin the adapter's signal result while the group is live and after reap.
+pub fn assert_supervisor_signal_ack<E: std::fmt::Debug>(
+    signal: i32,
+    mut send: impl FnMut(i32) -> Result<bool, E>,
+    reap: impl FnOnce(),
+) {
+    assert!(send(signal).unwrap(), "live group signal ACK changed");
+    let _ = send(crate::process_identity::KILL).unwrap();
+    reap();
+    assert!(!send(signal).unwrap(), "reaped group signal ACK changed");
+}

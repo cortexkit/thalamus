@@ -1,11 +1,12 @@
-use crate::{Environment, ExitNotice, EXITED, KILL_LEADER, PEEK, REAP, START, SUPERVISOR_ARGUMENT};
+use crate::diagnostic::{self, Call};
+use crate::{control, Environment, ExitNotice, START, SUPERVISOR_ARGUMENT};
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsString};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::time::Duration;
@@ -53,6 +54,7 @@ impl ExecImage {
             })?,
             CString::new(owner.to_string()).unwrap(),
             CString::new(exit.to_string()).unwrap(),
+            CString::new(std::process::id().to_string()).unwrap(),
             CString::new(
                 inherited
                     .iter()
@@ -143,7 +145,10 @@ impl PreparedWatch {
             let above = |stream: UnixStream| -> io::Result<UnixStream> {
                 let fd = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
                 if fd < 0 {
-                    return Err(io::Error::last_os_error());
+                    return Err(diagnostic::announce(
+                        Call::Duplicate,
+                        io::Error::last_os_error(),
+                    ));
                 }
                 Ok(UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) }))
             };
@@ -151,6 +156,11 @@ impl PreparedWatch {
             Ok((above(a)?, above(b)?))
         };
         let (owner, watcher) = pair()?;
+        // The peer cannot close yet: both endpoints are still ours. Set the
+        // per-read startup deadline before any supervisor process can run.
+        owner
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .map_err(|error| diagnostic::announce(Call::ReadTimeout, error))?;
         let (exit_reader, exit_writer) = pair()?;
         #[cfg(all(feature = "test-support", target_os = "linux"))]
         crate::test_support::owner_event(&format!(
@@ -195,16 +205,18 @@ impl PreparedWatch {
         drop(self.watcher);
         drop(self.exit_writer);
         let mut watch = OwnerWatch {
-            socket: self.owner,
+            socket: Some(self.owner),
             supervisor: Some(supervisor),
-            status: None,
             exit: ExitNotice::new(self.exit_reader)?,
         };
-        watch
-            .socket
-            .set_read_timeout(Some(Duration::from_secs(30)))?;
         match watch.read() {
             Ok(crate::BUILD_MATCH) => {}
+            Ok(crate::OWNER_WATCH_UNAVAILABLE) => {
+                return Err(watch.startup_error(
+                    io::Error::other("host_supervisor_owner_watch_unavailable"),
+                    "registering module death watch",
+                ));
+            }
             Ok(word) => {
                 watch.close_owner();
                 return Err(watch.startup_error(
@@ -221,8 +233,8 @@ impl PreparedWatch {
             Ok(pid) => pid,
             Err(error) => return Err(watch.startup_error(error, "before host PID")),
         };
-        watch.socket.set_read_timeout(None)?;
         if pid <= 0 {
+            let _ = watch.exit.diagnostic();
             return Err(if pid < 0 {
                 io::Error::from_raw_os_error(-pid)
             } else {
@@ -235,9 +247,8 @@ impl PreparedWatch {
 
 #[derive(Debug)]
 pub struct OwnerWatch {
-    socket: UnixStream,
+    socket: Option<UnixStream>,
     supervisor: Option<Child>,
-    status: Option<ExitStatus>,
     exit: ExitNotice,
 }
 
@@ -248,13 +259,16 @@ impl OwnerWatch {
         } else {
             self.supervisor.as_mut().unwrap().try_wait()
         };
-        let (status, detail) = match waited {
+        let (status, mut detail) = match waited {
             Ok(status) => (status, format!("{phase}: {error}")),
             Err(wait_error) => (
                 None,
                 format!("{phase}: {error}; exit status unavailable: {wait_error}"),
             ),
         };
+        if let Ok(Some(failure)) = self.exit.diagnostic() {
+            detail.push_str(&format!("; failed call: {failure}"));
+        }
         // EOF alone says nothing about compatibility. Only the dedicated exit
         // code proves that this image rejected the caller's build identity.
         if status.is_some_and(|status| status.code() == Some(crate::VERSION_SKEW_EXIT_CODE)) {
@@ -265,44 +279,62 @@ impl OwnerWatch {
     /// Release exec only after the module has recorded the still-waitable child's
     /// kernel identity. Even a fast --version process cannot disappear first.
     pub fn start(&mut self) -> io::Result<()> {
-        self.socket
-            .set_read_timeout(Some(Duration::from_secs(30)))?;
-        let result = self.request(START);
-        self.socket.set_read_timeout(None)?;
-        let reply = result?;
+        let socket = self.socket.as_mut().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "host_supervisor_startup_closed",
+            )
+        })?;
+        socket
+            .write_all(&START.to_ne_bytes())
+            .map_err(|error| diagnostic::announce(Call::ProtocolWrite, error))?;
+        let reply = self
+            .read()
+            .map_err(|error| self.startup_error(error, "before exec acknowledgement"))?;
+        // The peer can already be closed after its ACK. macOS rejects socket
+        // option changes then, and this temporary socket is discarded anyway.
+        crate::close_startup(&mut self.socket);
         if reply < 0 {
+            let _ = self.exit.diagnostic();
             return Err(io::Error::from_raw_os_error(-reply));
         }
         Ok(())
     }
     fn read(&mut self) -> io::Result<i32> {
         let mut bytes = [0; 4];
-        self.socket.read_exact(&mut bytes)?;
+        self.socket
+            .as_mut()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "host_supervisor_startup_closed",
+                )
+            })?
+            .read_exact(&mut bytes)?;
         Ok(i32::from_ne_bytes(bytes))
     }
-    fn request(&mut self, request: i32) -> io::Result<i32> {
-        if self.status.is_none() {
-            let write = self.socket.write_all(&request.to_ne_bytes());
-            let reply = self.read().map_err(|read| write.err().unwrap_or(read))?;
-            if reply != EXITED {
-                return Ok(reply);
-            }
-            self.status = Some(ExitStatus::from_raw(self.read()?));
+    fn command(&mut self, command: i32) -> io::Result<i32> {
+        let child = self.supervisor.as_mut().unwrap();
+        // try_wait and kill are serialized by this unique Child handle. An exited
+        // but unreaped supervisor still reserves its PID until this check reaps it.
+        if child.try_wait()?.is_some() {
+            return self.exit.after_supervisor_exit();
         }
-        Ok(match request {
-            PEEK | REAP => self.status.unwrap().into_raw(),
-            _ => 0,
-        })
+        if unsafe { libc::kill(child.id() as libc::pid_t, command) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(0);
+            }
+            return Err(diagnostic::announce(Call::SupervisorSignal, error));
+        }
+        self.exit.acknowledgement(command)
     }
     pub fn signal(&mut self, signal: i32) -> io::Result<bool> {
-        let reply = self.request(signal)?;
-        if reply < 0 {
-            return Err(io::Error::from_raw_os_error(-reply));
-        }
-        Ok(reply != 0)
+        let command = control::command(signal)?;
+        control::ack(self.command(command)?)
     }
     pub fn kill_leader(&mut self) -> io::Result<()> {
-        let reply = self.request(KILL_LEADER)?;
+        let reply = self.command(control::KILL_LEADER)?;
         if reply < 0 {
             return Err(io::Error::from_raw_os_error(-reply));
         }
@@ -317,19 +349,40 @@ impl OwnerWatch {
     pub fn supervisor_id(&self) -> u32 {
         self.supervisor.as_ref().unwrap().id()
     }
-    pub fn close_owner(&self) {
-        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+    pub fn close_owner(&mut self) {
+        crate::close_startup(&mut self.socket);
+        if let Some(child) = self.supervisor.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, control::STOP);
+                }
+            }
+        }
     }
     pub fn wait_supervisor(&mut self) -> io::Result<ExitStatus> {
         self.supervisor.as_mut().unwrap().wait()
     }
     pub fn try_reap(&mut self) -> io::Result<Option<ExitStatus>> {
-        if self.peek_exit()?.is_none() {
+        let Some(status) = self.peek_exit()? else {
             return Ok(None);
-        }
-        let raw = self.request(REAP)?;
+        };
+        self.close_owner();
         self.wait_supervisor()?;
-        Ok(Some(ExitStatus::from_raw(raw)))
+        self.exit.after_supervisor_exit()?;
+        Ok(Some(status))
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn startup_copy_for_test(&self) -> io::Result<UnixStream> {
+        self.socket
+            .as_ref()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "host_supervisor_startup_closed",
+                )
+            })?
+            .try_clone()
     }
 }
 

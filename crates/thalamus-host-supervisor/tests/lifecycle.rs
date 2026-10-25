@@ -1,7 +1,9 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -14,13 +16,22 @@ const READY: &str = "THALAMUS_TEST_SUPERVISOR_READY";
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "host-supervisor-{}-{}",
-            std::process::id(),
+        Self::at(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+        )
+    }
+
+    fn at(timestamp: u128) -> Self {
+        // Parallel tests can share both a PID and a clock tick. The counter makes
+        // names unique without retrying directory creation or waiting for time.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "host-supervisor-{}-{timestamp}-{serial}",
+            std::process::id()
         ));
         fs::create_dir(&path).unwrap();
         Self(path)
@@ -30,6 +41,17 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn scratch_paths_are_unique_within_one_clock_tick() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let first = Scratch::at(stamp);
+    let second = Scratch::at(stamp);
+    assert_ne!(first.0, second.0);
 }
 
 struct Module(Child);
@@ -78,6 +100,7 @@ fn publish(supervisor: u32, host: u32, extra: u32) {
         std::thread::park();
     }
 }
+#[cfg(target_os = "linux")]
 fn module(name: &str, ready: &Path, startup: bool) -> Module {
     let log = fs::File::create(ready.with_extension("log")).unwrap();
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -119,14 +142,55 @@ fn read_ready(module: &mut Module, path: &Path) -> Vec<u32> {
     }
 }
 fn alive(pid: u32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|line| {
-            line.rsplit_once(") ")
-                .map(|(_, tail)| !tail.starts_with('Z'))
-        })
-        .unwrap_or(false)
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|line| {
+                line.rsplit_once(") ")
+                    .map(|(_, tail)| !tail.starts_with('Z'))
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        bsd_info(pid).is_some_and(|info| info.pbi_status != libc::SZOMB)
+    }
 }
+
+#[cfg(target_os = "macos")]
+fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+    if pid > i32::MAX as u32 {
+        return None;
+    }
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info);
+    let count = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size as i32,
+        )
+    };
+    (count as usize == size && info.pbi_pid == pid).then_some(info)
+}
+
+fn stopped(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .is_some_and(|stat| stat.rsplit_once(") ").unwrap().1.starts_with('T'))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        bsd_info(pid).is_some_and(|info| info.pbi_status == libc::SSTOP)
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn stop_module(module: &mut Module, processes: &[u32]) -> bool {
     module.0.kill().unwrap();
     module.0.wait().unwrap();
@@ -149,6 +213,7 @@ fn stop_module(module: &mut Module, processes: &[u32]) -> bool {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn high_numbered_cloexec_descriptor_does_not_reach_supervisor_or_host() {
     let name = "high_numbered_cloexec_descriptor_does_not_reach_supervisor_or_host";
     if role(name) {
@@ -188,6 +253,7 @@ fn high_numbered_cloexec_descriptor_does_not_reach_supervisor_or_host() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn owner_death_during_pre_session_startup_stops_everything() {
     let name = "owner_death_during_pre_session_startup_stops_everything";
     if role(name) {
@@ -218,6 +284,482 @@ fn owner_death_during_pre_session_startup_stops_everything() {
     );
 }
 
+fn held_foreign_fork(gate: i32) -> u32 {
+    std::thread::spawn(move || {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            // Only signal-safe calls run in the forked copy of the module.
+            unsafe {
+                libc::signal(libc::SIGALRM, libc::SIG_DFL);
+                libc::alarm(8);
+                let mut byte = 0u8;
+                while libc::read(gate, (&mut byte as *mut u8).cast(), 1) < 0 {
+                    #[cfg(target_os = "linux")]
+                    let error = *libc::__errno_location();
+                    #[cfg(target_os = "macos")]
+                    let error = *libc::__error();
+                    if error != libc::EINTR {
+                        break;
+                    }
+                }
+                libc::_exit(0);
+            }
+        }
+        pid as u32
+    })
+    .join()
+    .unwrap()
+}
+
+fn foreign_fork_owner_death(name: &str, during_install: bool, before_registration: bool) {
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    use thalamus_host_supervisor::test_support::{owner_event_at, OWNER_TRACE};
+    const GATE: &str = "THALAMUS_TEST_FOREIGN_FORK_GATE";
+    if role(name) {
+        let gate: i32 = std::env::var(GATE).unwrap().parse().unwrap();
+        assert_eq!(
+            unsafe { libc::fcntl(gate, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+        let mut command = host_command();
+        let registration_gate = std::env::var("THALAMUS_TEST_OWNER_WATCH_GATE")
+            .ok()
+            .map(|fd| fd.parse::<i32>().unwrap());
+        if let Some(fd) = registration_gate {
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let prepared = PreparedWatch::install(
+            &mut command,
+            Path::new(BINARY),
+            &thalamus_host_supervisor::fixture_build_identity(),
+            &registration_gate.into_iter().collect::<Vec<_>>(),
+            Environment::Inherit,
+        )
+        .unwrap();
+        let before = during_install.then(|| held_foreign_fork(gate));
+        let child = command.spawn().unwrap();
+        if before_registration {
+            fs::write(
+                std::env::var_os(READY).unwrap(),
+                format!("{} 0 {}", child.id(), before.unwrap()),
+            )
+            .unwrap();
+        }
+        let (mut watch, host) = prepared.finish(child).unwrap();
+        // Retain a copy to model a previous leak even after the real module and
+        // supervisor have closed their startup descriptors.
+        let retained = watch.startup_copy_for_test().unwrap();
+        watch.start().unwrap();
+        let foreign = before.unwrap_or_else(|| held_foreign_fork(gate));
+        drop(retained);
+        publish(watch.supervisor_id(), host, foreign);
+    }
+    let scratch = Scratch::new();
+    let ready = scratch.0.join("ready");
+    let trace = scratch.0.join("timeline");
+    let (gate_read, gate_write) = UnixStream::pair().unwrap();
+    let gate = gate_read.as_raw_fd();
+    let (registration_read, registration_write) = UnixStream::pair().unwrap();
+    let registration_gate = registration_read.as_raw_fd();
+    let registration_ready = scratch.0.join("before-registration");
+    let startup_record = scratch.0.join("host-created");
+    let log = fs::File::create(ready.with_extension("log")).unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", name, "--nocapture"])
+        .env(ROLE, name)
+        .env(READY, &ready)
+        .env(GATE, gate.to_string())
+        .env(OWNER_TRACE, &trace)
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    if before_registration {
+        command
+            .env("THALAMUS_TEST_BEFORE_OWNER_WATCH", &registration_ready)
+            .env(
+                "THALAMUS_TEST_OWNER_WATCH_GATE",
+                registration_gate.to_string(),
+            )
+            .env("THALAMUS_TEST_STARTUP_RECORD", &startup_record);
+    }
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(gate, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if before_registration && libc::fcntl(registration_gate, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut owner = Module(command.spawn().unwrap());
+    drop(gate_read);
+    drop(registration_read);
+    let ids = read_ready(&mut owner, &ready);
+    if before_registration {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !registration_ready.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "supervisor did not reach registration gate"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(alive(ids[0]), "supervisor exited before owner death");
+    assert!(
+        ids[1] == 0 || alive(ids[1]),
+        "host exited before owner death"
+    );
+    assert!(alive(ids[2]), "foreign child exited before owner death");
+    owner_event_at(&trace, &format!("SIGKILL owner={}", owner.0.id()));
+    owner.0.kill().unwrap();
+    if before_registration {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    owner.0.id(),
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            },
+            0
+        );
+        owner_event_at(&trace, "owner exited but remains unreaped");
+    } else {
+        owner.0.wait().unwrap();
+        owner_event_at(&trace, "owner reaped");
+    }
+    // A dead but unreaped parent still permits pidfd registration. The parent
+    // identity check, rather than an ESRCH error, must prevent a new host fork.
+    drop(registration_write);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ids[..2].iter().any(|pid| alive(*pid)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let survived = ids[..2].iter().any(|pid| alive(*pid));
+    let held = alive(ids[2]);
+    let forked_after_death = before_registration && startup_record.exists();
+    owner_event_at(
+        &trace,
+        &format!("deadline survived={survived} foreign-held={held}"),
+    );
+    // The outer test, not the killed module, controls this child's release.
+    drop(gate_write);
+    owner_event_at(&trace, "foreign fork released");
+    let cleanup = Instant::now() + Duration::from_secs(10);
+    while ids.iter().any(|pid| alive(*pid)) && Instant::now() < cleanup {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    owner.0.wait().unwrap();
+    if survived || !held || forked_after_death {
+        eprintln!(
+            "foreign-fork timeline:\n{}",
+            fs::read_to_string(&trace).unwrap_or_default()
+        );
+    }
+    assert!(
+        ids.iter().all(|pid| !alive(*pid)),
+        "bounded fixture did not clean up"
+    );
+    assert!(held, "foreign child was not held through the death check");
+    assert!(
+        !forked_after_death,
+        "host forked after its module died before registration"
+    );
+    assert!(
+        !survived,
+        "foreign fork retained another host's owner endpoint"
+    );
+}
+
+#[test]
+fn concurrent_fork_during_watch_install_cannot_delay_owner_death() {
+    foreign_fork_owner_death(
+        "concurrent_fork_during_watch_install_cannot_delay_owner_death",
+        true,
+        false,
+    );
+}
+
+#[test]
+fn later_fork_cannot_delay_an_existing_hosts_owner_death() {
+    foreign_fork_owner_death(
+        "later_fork_cannot_delay_an_existing_hosts_owner_death",
+        false,
+        false,
+    );
+}
+
+#[test]
+fn module_death_before_watch_registration_never_forks_a_host() {
+    foreign_fork_owner_death(
+        "module_death_before_watch_registration_never_forks_a_host",
+        true,
+        true,
+    );
+}
+
+#[test]
+fn startup_socket_is_closed_on_both_sides_before_running() {
+    use std::io::Read;
+    let mut command = host_command();
+    let prepared = PreparedWatch::install(
+        &mut command,
+        Path::new(BINARY),
+        &thalamus_host_supervisor::fixture_build_identity(),
+        &[],
+        Environment::Inherit,
+    )
+    .unwrap();
+    let (mut watch, _) = prepared.finish(command.spawn().unwrap()).unwrap();
+    let mut retained = watch.startup_copy_for_test().unwrap();
+    watch.start().unwrap();
+    assert!(
+        watch.startup_copy_for_test().is_err(),
+        "module kept the startup socket open"
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("startup peer did not close within two seconds");
+        let mut ready = libc::pollfd {
+            fd: retained.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut ready, 1, remaining.as_millis().max(1) as i32) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("poll retained startup socket: {error}");
+        }
+        assert!(result > 0, "startup peer did not close within two seconds");
+        break;
+    }
+    assert_eq!(
+        retained.read(&mut [0u8; 1]).unwrap(),
+        0,
+        "supervisor kept the startup socket open"
+    );
+    assert!(
+        watch.peek_exit().unwrap().is_none(),
+        "startup EOF stopped a live owner's host"
+    );
+    watch.close_owner();
+    watch.wait_supervisor().unwrap();
+}
+
+fn signal_ack(signal: i32) {
+    let (mut watch, _) = launch(&mut host_command());
+    assert!(
+        watch.signal(signal).unwrap(),
+        "live group signal ACK changed"
+    );
+    let _ = watch.signal(libc::SIGKILL).unwrap();
+    watch.exit_notice().wait().unwrap();
+    assert!(watch.try_reap().unwrap().is_some());
+    assert!(
+        !watch.signal(signal).unwrap(),
+        "reaped group signal ACK changed"
+    );
+}
+
+#[test]
+fn term_ack_preserves_live_and_reaped_results() {
+    signal_ack(libc::SIGTERM);
+}
+#[test]
+fn kill_ack_preserves_live_and_reaped_results() {
+    signal_ack(libc::SIGKILL);
+}
+#[test]
+fn stop_ack_preserves_live_and_reaped_results() {
+    signal_ack(libc::SIGSTOP);
+}
+
+#[test]
+fn unsupported_signal_is_refused_by_name() {
+    let (mut watch, _) = launch(&mut host_command());
+    for signal in [libc::SIGINT, libc::SIGUSR1, 0, -1, i32::MAX] {
+        let error = watch.signal(signal).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "host_supervisor_unsupported_signal");
+    }
+    watch.close_owner();
+    watch.wait_supervisor().unwrap();
+}
+
+#[test]
+fn reply_socket_bytes_cannot_command_a_running_host() {
+    use std::io::Write;
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
+    let scratch = Scratch::new();
+    let trace = scratch.0.join("socket-command-trace");
+    let mut command = host_command();
+    command.env(thalamus_host_supervisor::test_support::OWNER_TRACE, &trace);
+    let (mut watch, pid) = launch(&mut command);
+    let fd = watch.exit_notice().registration_fd().unwrap();
+    let mut retained = unsafe { UnixStream::from_raw_fd(fd.into_raw_fd()) };
+    retained.write_all(&libc::SIGKILL.to_ne_bytes()).unwrap();
+    // Wait for the supervisor's SIGSTOP reply after the bytes were queued. A
+    // host killed by those bytes cannot reach the stopped state checked below.
+    assert!(watch.signal(libc::SIGSTOP).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let stopped = loop {
+        if stopped(pid) {
+            break true;
+        }
+        if !alive(pid) || Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    if !stopped || std::env::var_os("THALAMUS_TEST_OWNER_TRACE_ALL").is_some() {
+        eprintln!(
+            "host state before cleanup: pid={pid} alive={} stopped={}",
+            alive(pid),
+            self::stopped(pid)
+        );
+        #[cfg(target_os = "macos")]
+        {
+            eprintln!(
+                "proc_bsdinfo: {:?}",
+                bsd_info(pid).map(|info| (
+                    info.pbi_pid,
+                    info.pbi_status,
+                    info.pbi_flags,
+                    info.pbi_pgid,
+                    info.pbi_ppid
+                ))
+            );
+            let mut raw: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of_val(&raw);
+            let count = unsafe {
+                libc::proc_pidinfo(
+                    pid as i32,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    (&mut raw as *mut libc::proc_bsdinfo).cast(),
+                    size as i32,
+                )
+            };
+            eprintln!("raw proc_pidinfo count={count} expected={size} pid={} status={} pgid={} flags={} errno={:?} SSTOP={}", raw.pbi_pid, raw.pbi_status, raw.pbi_pgid, raw.pbi_flags, (count <= 0).then(io::Error::last_os_error), libc::SSTOP);
+            let status = Command::new("/bin/ps")
+                .args([
+                    "-o",
+                    "pid=,ppid=,pgid=,stat=,command=",
+                    "-p",
+                    &pid.to_string(),
+                ])
+                .output();
+            match status {
+                Ok(output) => eprintln!(
+                    "ps status={} stdout={} stderr={}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+                Err(error) => eprintln!("ps diagnostic failed: {error}"),
+            }
+        }
+        eprintln!(
+            "supervisor command trace:\n{}",
+            fs::read_to_string(&trace).unwrap_or_default()
+        );
+    }
+    let _ = watch.signal(libc::SIGKILL);
+    watch.exit_notice().wait().unwrap();
+    watch.try_reap().unwrap();
+    assert!(
+        stopped,
+        "socket bytes commanded the host instead of the authorized STOP signal"
+    );
+}
+
+#[test]
+fn unavailable_kernel_owner_watch_refuses_launch_by_name() {
+    let mut command = host_command();
+    command.env("THALAMUS_TEST_OWNER_WATCH_UNAVAILABLE", "1");
+    let prepared = PreparedWatch::install(
+        &mut command,
+        Path::new(BINARY),
+        &thalamus_host_supervisor::fixture_build_identity(),
+        &[],
+        Environment::Inherit,
+    )
+    .unwrap();
+    let mut supervisor = command.spawn().unwrap();
+    assert!(!supervisor.wait().unwrap().success());
+    let error = prepared.finish(supervisor).unwrap_err();
+    assert!(error.to_string().contains("host_supervisor_startup_failed"));
+    assert!(thalamus_host_supervisor::startup_failure(&error)
+        .unwrap()
+        .detail
+        .contains("host_supervisor_owner_watch_unavailable"));
+}
+
+#[test]
+fn reap_requires_supervisor_cleanup_completion() {
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "exit 23"])
+        .env("THALAMUS_TEST_EXIT_BEFORE_GROUP_CLEANUP", "1");
+    let (mut watch, _) = launch(&mut command);
+    assert_eq!(watch.exit_notice().wait().unwrap().code(), Some(23));
+    let error = watch.try_reap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert_eq!(error.to_string(), "host_supervisor_exited_before_ack");
+    assert_eq!(watch.wait_supervisor().unwrap().code(), Some(73));
+}
+
+#[test]
+fn exit_before_exec_ack_is_classified_from_setup() {
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "exit 23"])
+        .env("THALAMUS_TEST_EXIT_BEFORE_EXEC_ACK", "1");
+    let (mut watch, _) = launch(&mut command);
+    assert_eq!(watch.exit_notice().wait().unwrap().code(), Some(23));
+    assert!(watch.try_reap().unwrap().is_some());
+
+    let mut command = Command::new("/no/such/host");
+    command.env("THALAMUS_TEST_EXIT_BEFORE_EXEC_ACK", "1");
+    let prepared = PreparedWatch::install(
+        &mut command,
+        Path::new(BINARY),
+        &thalamus_host_supervisor::fixture_build_identity(),
+        &[],
+        Environment::Inherit,
+    )
+    .unwrap();
+    let (mut watch, _) = prepared.finish(command.spawn().unwrap()).unwrap();
+    assert_eq!(
+        watch.start().unwrap_err().raw_os_error(),
+        Some(libc::ENOENT)
+    );
+    let failure = watch.exit_notice().diagnostic().unwrap().unwrap();
+    assert_eq!(failure.operation, "Command::exec (host child)");
+    assert_eq!(failure.errno, libc::ENOENT);
+}
+
+#[cfg(target_os = "linux")]
 fn idle_counters(pid: u32) -> (u64, u64) {
     let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     let switches = status
@@ -239,6 +781,7 @@ fn idle_counters(pid: u32) -> (u64, u64) {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn supervisor_has_no_idle_wakeups() {
     let (mut watch, pid) = launch(&mut host_command());
     let supervisor = watch.supervisor_id();
@@ -336,6 +879,7 @@ fn supervisor_early_exit_is_startup_failure_with_status() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn linux_reexec_uses_the_running_image_after_atomic_replacement() {
     let scratch = Scratch::new();
     let installed = scratch.0.join("owner");

@@ -22,6 +22,36 @@ async fn owner_sigkill_stops_the_private_pi_group() {
     owner_death::publish_and_park(&ready, &[host.record().process.clone()]);
 }
 
+async fn signal_ack(signal: i32) {
+    let fixture = Fixture::new(serde_json::json!({"ignore_eof":true,"ignore_term":true}));
+    let (mut host, _stdio) = fixture
+        .start(SessionStart::Open(new_session_id()))
+        .await
+        .unwrap();
+    let group = host.group.clone();
+    thalamus_harness::test_support::assert_supervisor_signal_ack(
+        signal,
+        |signal| signal_group(&group, signal),
+        || {
+            group.reap().unwrap();
+        },
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn term_signal_ack_is_exact() {
+    signal_ack(identity::TERM).await;
+}
+#[tokio::test]
+async fn kill_signal_ack_is_exact() {
+    signal_ack(identity::KILL).await;
+}
+#[tokio::test]
+async fn stop_signal_ack_is_exact() {
+    signal_ack(identity::STOP).await;
+}
+
 /// Shared by every assertion that a stop observed the wrong steps, so a mutation that
 /// reorders the ladder is recognised by the same message in each test it breaks.
 const SKIPPED_STEP: &str = "stop ladder skipped a step";

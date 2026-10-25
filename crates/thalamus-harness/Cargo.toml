@@ -29,6 +29,8 @@ tokio = { workspace = true, features = ["net", "time", "macros", "rt", "process"
 tokio-stream = { workspace = true }
 
 [dev-dependencies]
+# Harness unit-test helpers need supervisor diagnostics even when the harness test-support feature is off.
+thalamus-host-supervisor = { path = "../thalamus-host-supervisor", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
 tempfile = { workspace = true }
