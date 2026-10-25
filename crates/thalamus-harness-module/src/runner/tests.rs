@@ -1769,6 +1769,51 @@ async fn real_opencode1_llm_runner_session() {
             "no {kind} event in {events:?}"
         );
     }
+    // OpenCode 1.18.35 prompt.ts saves all user parts, emits their events, and
+    // returns on noReply without entering its model loop. No receipt names this
+    // externally posted input, so only the plugin's event path can ingest it.
+    let reference = binding.session_ref().unwrap();
+    let session = runner.session(&reference).unwrap().unwrap();
+    let (endpoint, _, _) = manager.runner_test_endpoint(&session.key).await;
+    let mut changes = runner.store.changes(&reference);
+    use base64::Engine as _;
+    let auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("opencode:{}", endpoint.password))
+    );
+    let posted = super::real_system_tests::http(
+        &format!("{}/session/{}/message", endpoint.base_url, session.host.as_ref().unwrap().native_id.0),
+        Some(&auth), "POST",
+        json!({"noReply":true,"parts":[{"type":"text","text":"unattributed native noReply input"}]}),
+    ).await;
+    let mid = posted["info"]["id"].as_str().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if runner
+                .store
+                .snapshot(&reference, |tx| tx.message_assignment(mid))
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("noReply input was not ingested from its events");
+    let page = call("session.read", json!({})).await.unwrap();
+    let input = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == mid)
+        .unwrap();
+    assert!(input.get("run").is_none(), "{input}");
+    assert_eq!(
+        input["message"]["parts"][0]["text"],
+        "unattributed native noReply input"
+    );
     assert_eq!(
         call("harness.delete", json!({})).await.unwrap(),
         json!({"ok": true})

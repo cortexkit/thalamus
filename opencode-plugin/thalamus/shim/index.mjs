@@ -415,7 +415,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         state.persistence = directory ? persistence(directory, sessionID) : null;
         const saved = await state.persistence?.load();
         const controls = [];
-        state.pendingMessages = new Map();
+        state.pendingMessages ??= new Map();
         state.queuedEvents = new Set();
         state.durableReceipts = [];
         state.durableSteers = [];
@@ -553,7 +553,8 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         await state.connection.open().then((reply) => state.window.push(reply));
       }
        if (state.error) throw state.error;
-       if (!state.window) throw failure("invalid_reply");
+        if (!state.window) throw failure("invalid_reply");
+        if (messages === null) { state.enqueue(); return; }
          if (state.refusal) throw failure(state.refusal.reason);
          if (!refusal) await state.window.before(messages, (model) => rides.before({ settings, sessionID, model, push: (change) => state.window.push(change) }));
          if (!refusal && state.cutReady) {
@@ -591,6 +592,26 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
   }
 
   return {
+    message(settings, input, output) {
+      const sessionID = input?.sessionID;
+      const info = output?.message;
+      if (typeof sessionID !== "string" || info?.role !== "user" || !Array.isArray(output?.parts)) return;
+      let state = sessions.get(sessionID);
+      if (!state) {
+        state = { cursor: null, maxBody: 0, view: null, limits: null, tail: Promise.resolve() };
+        sessions.set(sessionID, state);
+      }
+      state.pendingMessages ??= new Map();
+      state.users ??= new Map();
+      // OpenCode announces user info before saving its parts. The chat hook names
+      // the complete part set, so noReply inputs can finish without a model step
+      // and without freezing a partial user message after its first part event.
+      state.users.set(info.id, { info, expected: new Set(output.parts.map((part) => part.id)), parts: new Map(), announced: false });
+      if (connect) {
+        const opened = state.tail.then(() => windowRun(settings, sessionID, null, state, null));
+        state.tail = opened.catch((error) => { state.error = error; });
+      }
+    },
     cacheParams: (input, output) => rides.params(input, output),
     // The system hook can precede /bridge/v2/admit's reply. Retain its system
     // array without changing it until messages.transform confirms runner ownership.
@@ -677,6 +698,17 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         sessions.set(sessionID, state);
       }
       if (!state || state.deleted) return;
+      const user = state.users?.get(info?.id ?? part?.messageID);
+      if (user) {
+        if (type === "message.updated" && info?.role === "user") { user.info = info; user.announced = true; }
+        if (type === "message.part.updated" && user.expected.has(part?.id)) user.parts.set(part.id, part);
+        if (user.announced && user.parts.size === user.expected.size) {
+          state.users.delete(user.info.id);
+          state.pendingMessages.set(user.info.id, { mid: user.info.id,
+            message: { info: user.info, parts: [...user.expected].map((id) => user.parts.get(id)) }, tags: [] });
+          state.enqueue?.();
+        }
+      }
       if (managed && postEvents && ["message.updated", "message.part.updated", "message.part.delta"].includes(type)) {
         state.events ??= createEvents({ cost, post: (body) => postEvents(sessionID, body), recover: () => {
           if (state.observed && typeof state.observed.info.time?.completed !== "number") {

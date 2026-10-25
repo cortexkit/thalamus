@@ -22,6 +22,29 @@ const nativeSteer = (id = "steer") => ({ id, slot: "sender:dedupe", mid: `native
 const nativeRow = (id = "steer") => ({ info: { ...user().info, id: `native-${id}` }, parts: [{ id: `native-${id}-text`, type: "text", text: `reminder ${id}` }] });
 const runId = (number, kind = "s") => `msg_${number.toString(16).padStart(12, "0")}${"A".repeat(14)}_thalamus_v1_${kind}`;
 const runUser = (mid) => ({ ...user(), info: { ...user().info, id: mid } });
+
+test("a_no_reply_user_is_ingested_only_after_all_announced_parts_arrive", async () => {
+  const batches = [];
+  let opened;
+  const opening = new Promise((resolve) => { opened = resolve; });
+  const shim = createShim({ connect: () => ({
+    open: async () => { opened(); return initial(); },
+    enqueue: (batch) => batches.push(batch), resync() {}, close() {},
+  }) });
+  const message = user();
+  message.parts.push({ id: "p2", type: "text", text: "second part" });
+  shim.message({}, { sessionID: "session" }, { message: message.info, parts: message.parts });
+  await opening;
+  await shim.settled("session");
+  const entries = () => batches.flatMap((batch) => batch.messages).filter((entry) => entry.mid === "u1");
+  shim.event({ type: "message.updated", properties: { info: message.info } }, "session");
+  shim.event({ type: "message.part.updated", properties: { part: { ...message.parts[1], messageID: "u1" } } }, "session");
+  assert.equal(entries().length, 0, "the first part froze an incomplete input");
+  shim.event({ type: "message.part.updated", properties: { part: { ...message.parts[0], messageID: "u1" } } }, "session");
+  assert.equal(entries().length, 1, "a noReply message depended on a later model transform");
+  assert.deepEqual(entries()[0].message.parts.map((part) => part.text), ["hello", "second part"]);
+  shim.forget("session");
+});
 function budgetShim(limits) {
   let observer;
   const shim = createShim({ connect: (_settings, _session, hooks) => {

@@ -260,6 +260,7 @@ export function createBridge({ env = process.env, now = () => performance.now(),
     },
     "chat.message"(input, output) {
       startAdmission(input?.sessionID);
+      if (sessions.get(input?.sessionID)?.runnerManaged === true) shim.message(settings, input, output);
       observe("chat.message", input?.sessionID, { input, output });
     },
     async "chat.params"(input, output) {
