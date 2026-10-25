@@ -165,6 +165,13 @@ no_kill_only = ('no kill was made in this run' in verdict
                 and not any(name.startswith('crash_at_') for name in selected))
 passed = not failed and (sys.argv[2] == '0' or no_kill_only)
 print('FILTERED_KIT_RESULT ' + ('passed' if passed else 'failed'))
+for line in report.splitlines():
+    parts = line.split(None, 2)
+    if len(parts) >= 2 and parts[0] in ('PASS', 'FAIL', 'SKIP', 'N/A'):
+        detail = parts[2] if len(parts) > 2 else ''
+        print('FILTERED_KIT_CASE_RESULT ' + json.dumps({
+            'case': parts[1].rstrip(':'), 'outcome': parts[0], 'detail': detail[:2000],
+        }))
 sys.exit(0 if passed else 1)
 PY
 result=$?
