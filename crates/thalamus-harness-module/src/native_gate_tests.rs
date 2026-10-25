@@ -6,7 +6,20 @@
 //! control that shows the same fixture does reach the provider.
 use super::*;
 
-const RUNNER_SESSION: &str = "runner-gate";
+/// The runner session the launch serves, keyed as the runner keys it: through the
+/// binding's own session reference, never a computed or invented one.
+fn runner_session(root: &std::path::Path) -> String {
+    crate::runner::Binding {
+        identity: subc_protocol::BindIdentity::new(root, "opencode", "native-gate"),
+        principal: Some(subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        }),
+        stamp: None,
+        role_versions: None,
+    }
+    .session_ref()
+    .unwrap()
+}
 
 struct Fixture {
     _root: Scratch,
@@ -15,9 +28,10 @@ struct Fixture {
     session: SessionHandle,
     store: Arc<cortexkit_store::SqliteStore>,
     _runner: Arc<crate::runner::Runner>,
+    session_ref: String,
 }
 
-/// A native-tools session whose launch serves runner session `runner-gate`, with the
+/// A native-tools session whose launch serves a runner session, with the
 /// runner's record of that session written as `record` (none when `None`).
 async fn fixture(record: Option<Value>) -> Fixture {
     let root = Scratch(scratch::scratch("native-gate"));
@@ -53,6 +67,7 @@ async fn fixture(record: Option<Value>) -> Fixture {
     )
     .unwrap();
     manager.set_runner(&runner);
+    let session_ref = runner_session(&root.0);
     manager
         .slot("caller")
         .await
@@ -61,7 +76,7 @@ async fn fixture(record: Option<Value>) -> Fixture {
         .as_ref()
         .unwrap()
         .launch
-        .set_runner_session(Some(RUNNER_SESSION));
+        .set_runner_session(Some(&session_ref));
     let f = Fixture {
         _root: root,
         manager,
@@ -69,6 +84,7 @@ async fn fixture(record: Option<Value>) -> Fixture {
         session,
         store,
         _runner: runner,
+        session_ref,
     };
     if let Some(record) = record {
         f.put_record(record);
@@ -87,7 +103,7 @@ impl Fixture {
                 c.execute(
                     "INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES (?1,?2,0)
                      ON CONFLICT(session_ref) DO UPDATE SET record=excluded.record",
-                    [RUNNER_SESSION, &record.to_string()],
+                    [&self.session_ref, &record.to_string()],
                 )
                 .map(|_| ())
             })
@@ -98,7 +114,7 @@ impl Fixture {
             .with_conn(|c| {
                 c.execute(
                     "INSERT INTO harness_runner_tombstone(session_ref,lineage,expired_at) VALUES (?1,?2,1)",
-                    [RUNNER_SESSION, lineage],
+                    [self.session_ref.as_str(), lineage],
                 )
                 .map(|_| ())
             })
@@ -208,7 +224,7 @@ async fn native_execution_unreadable_lifetime_refuses_before_the_provider() {
         .with_conn(|c| {
             c.execute(
                 "INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES (?1,'not json',0)",
-                [RUNNER_SESSION],
+                [&f.session_ref],
             )
             .map(|_| ())
         })
