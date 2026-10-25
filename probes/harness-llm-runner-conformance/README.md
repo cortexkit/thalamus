@@ -477,7 +477,7 @@ runner fetches the exact saved view through the provider's `view.get` route.
 Versions survive runner restarts and increase across lineages of the same session.
 The scripted provider is actually supervised as module `magic-context`, and both
 the session plan and view-ready subject name that identity. The pinned ck-bus
-provisions the runner's durable for `magic-context.compaction.>`; publishing a
+provisions the runner's durable consumer for `magic-context.compaction.>`; publishing a
 `conformance-compaction` event would store an event the runner never receives.
 The separate `conformance-compaction` process remains only the command-collision
 fixture. Actual `view.get` request/route/answer observations are emitted as

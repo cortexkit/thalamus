@@ -173,7 +173,7 @@ pub struct Subject {
 }
 
 /// The scripted provider is genuinely supervised as Magic Context, the module
-/// whose compaction events the pinned bus provisions for the runner's durable.
+/// whose compaction events the pinned bus provisions for the runner's durable consumer.
 /// The separate conformance-compaction module remains the command-collision fixture.
 const COMPACTION_PROVIDER: &str = "magic-context";
 /// The OpenCode provider that reaches the loopback model over the Anthropic Messages
