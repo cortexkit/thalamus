@@ -192,11 +192,24 @@ fn state_of(status: &Option<Value>) -> String {
         .to_owned()
 }
 
+/// The session's head: its lineage, the first ordinal the current lineage still serves
+/// (`first_ordinal`), and the cut that started it (`cut`, absent on an uncut lineage).
+/// After a cut the runner drops the entries below it, so this is the only legal start
+/// for a read and the authority on whether a cut happened.
+async fn head(route: &route::Route) -> Result<Value, Value> {
+    call(route, "session.head", json!({})).await
+}
+
+/// Every entry the session still serves, read from the lineage's first ordinal.
+/// A cut drops the entries below it and a read from ordinal 0 is then refused
+/// `before_lineage_start`, so the start comes from the head rather than from 0.
 async fn read_all(route: &route::Route) -> Result<Value, Value> {
+    let head = head(route).await?;
+    let from = head["first_ordinal"].as_u64().unwrap_or(0);
     call(
         route,
         "session.read",
-        json!({"from_ordinal": 0, "limit": 1000}),
+        json!({"from_ordinal": from, "limit": 1000}),
     )
     .await
 }
@@ -334,6 +347,15 @@ async fn fold(
         return;
     };
     let start = model.seen().len();
+    // The session's lineage and window start before any cut, so the cut this fold should
+    // cause can be told apart from a session that never moved.
+    let before_cut = head(route).await.ok();
+    let lineage_before = before_cut
+        .as_ref()
+        .and_then(|h| h["lineage_id"].as_str().map(str::to_owned));
+    let first_before = before_cut
+        .as_ref()
+        .and_then(|h| h["first_ordinal"].as_u64());
     let historian_at = |seen: &[mc_model::Seen]| {
         seen[start..]
             .iter()
@@ -413,6 +435,11 @@ async fn fold(
     // Magic Context now builds a view that replaces those messages with the summary
     // (its "compartment"). The runner must store that view before applying it, and
     // must not write OpenCode's compaction marker until the view is applied.
+    //
+    // A view is applied at a model step, so the probe keeps sending ordinary turns, as a
+    // real session would, until the view shows as applied. Polling alone would wait for
+    // a step that never comes: the rebuild renders when a view arrives and the plugin
+    // swaps the render in at the next step.
     let applied_before = applied_version(rig, &session_ref);
     let newer = |rig: &mc_rig::Rig| {
         stored_views(rig, &session_ref)
@@ -421,7 +448,42 @@ async fn fold(
             .filter(|v| Some(*v) > applied_before)
             .max()
     };
-    until(Duration::from_secs(120), || newer(rig).is_some()).await;
+
+    /// How many ordinary turns the probe sends while waiting for a view to apply, and how
+    /// long it waits in total before giving up.
+    const APPLY_TURNS: usize = 10;
+    const APPLY_LIMIT: Duration = Duration::from_secs(300);
+
+    let announced_at = std::time::Instant::now();
+    let started = std::time::Instant::now();
+    let mut announced_within = None;
+    let mut applied_within = None;
+    let mut apply_turns = 0;
+    while started.elapsed() < APPLY_LIMIT && newer(rig).is_none() && apply_turns < APPLY_TURNS {
+        apply_turns += 1;
+        let (_, _, status) = turn(route, &filler(*n, 200), &format!("t{n}"), false).await;
+        report.step(format!(
+            "apply turn {n} ({apply_turns} of {APPLY_TURNS}): run={} after {}s; view announced yet: {}",
+            state_of(&status),
+            started.elapsed().as_secs(),
+            announced_within.is_some()
+        ));
+        *n += 1;
+        if announced_within.is_none() && !rig.events_ending(view_ready).is_empty() {
+            announced_within = Some(announced_at.elapsed());
+            report.note(
+                7,
+                format!(
+                    "Magic Context announced the view {}s after the historian's answer, on apply turn {apply_turns}; advance notices seen by then: {}",
+                    announced_at.elapsed().as_secs(),
+                    rig.events_ending(advanced).len()
+                ),
+            );
+        }
+        if newer(rig).is_some() {
+            applied_within = Some(announced_at.elapsed());
+        }
+    }
     let Some(version) = newer(rig) else {
         // What became of the historian child's run, from the runner's own records.
         let runs: Vec<String> = rig
@@ -435,17 +497,29 @@ async fn fold(
             7,
             format!("the historian child's runs, as the runner recorded them: {runs:?}"),
         );
+        report.note(
+            7,
+            format!(
+                "over {apply_turns} ordinary turns the view was announced: {announced_within:?}; view_ready events seen: {}",
+                rig.events_ending(view_ready).len()
+            ),
+        );
         report.mark(
             7,
             Outcome::Failed,
-            format!("no view newer than {applied_before:?} arrived within 120 s of the historian's answer"),
+            format!(
+                "no view newer than {applied_before:?} was stored within {apply_turns} turns or {APPLY_LIMIT:?} of the historian's answer"
+            ),
         );
         return;
     };
+    report.step(format!(
+        "view {version} stored {applied_within:?} after the historian's answer, over {apply_turns} apply turn(s)"
+    ));
     let marker_before = compaction_state(rig, &session_ref)["marker"].clone();
     let page_before = read_all(route).await.ok();
-    // The apply turn: the view applies at its first model step boundary, and the
-    // marker is written once the host is idle again.
+    // A stored view is applied at the next model step boundary; one more turn crosses
+    // it, and the marker is written once the host is idle again.
     let mark = model.seen().len();
     let (_, _, status) = turn(route, &filler(*n, 200), &format!("t{n}"), false).await;
     report.step(format!("apply turn {n}: run={}", state_of(&status)));
@@ -534,6 +608,49 @@ async fn fold(
         .iter()
         .filter(|tag| last.messages.contains(tag.as_str()))
         .count();
+
+    // The cut that follows an applied view: a new lineage, a window that starts above
+    // ordinal 0, a read below that start refused by name, and OpenCode's own native
+    // marker. A cut that exists only in the runner's store would leave OpenCode sending
+    // the messages the view replaced, so the marker is read from OpenCode's database.
+    let head_now = head(route).await;
+    let (lineage_after, first_after) = head_now
+        .as_ref()
+        .ok()
+        .map(|h| {
+            (
+                h["lineage_id"].as_str().map(str::to_owned),
+                h["first_ordinal"].as_u64(),
+            )
+        })
+        .unwrap_or_default();
+    let cut_present = head_now.as_ref().ok().is_some_and(|h| !h["cut"].is_null());
+    let lineage_moved = lineage_after.is_some() && lineage_after != lineage_before;
+    let window_moved = first_after.is_some_and(|first| first > 0);
+    // A read below the window's start must be refused by name, which is how a reader
+    // learns the history it asked for is no longer served.
+    let refused_below = matches!(
+        call(route, "session.read", json!({"from_ordinal": 0, "limit": 10})).await,
+        Err(error) if error["code"] == "before_lineage_start"
+    );
+    let native = rig.native_marker();
+    let native_written = native.is_some();
+    report.mark(
+        7,
+        if cut_present && lineage_moved && window_moved && refused_below && native_written {
+            Outcome::Passed
+        } else {
+            Outcome::Failed
+        },
+        format!(
+            "after the marker the session's head reports cut present: {cut_present}; first_ordinal {first_after:?} (was {first_before:?}); the lineage moved: {lineage_moved}; a read from ordinal 0 was refused `before_lineage_start`: {refused_below}; OpenCode's own database holds a native compaction marker pair: {native_written} ({})",
+            native
+                .as_ref()
+                .map(|n| n["database"].to_string())
+                .unwrap_or_else(|| "no host database or no summary message".into())
+        ),
+    );
+
     report.mark(
         7,
         if leaked == 0 && retained_same && tags_sent == 0 {
@@ -546,6 +663,32 @@ async fn fold(
             last.message_count,
             dropped_text.len(),
             dropped_tags.len()
+        ),
+    );
+
+    // The tags the model saw after the cut must be the tags the session serves for the
+    // same parts at or above the window's start. A mismatch means the plugin numbered
+    // the window differently from what the runner reports.
+    let served_after: Vec<String> = tags_of(&after_page)
+        .into_values()
+        .filter_map(|(_, tag)| tag)
+        .collect();
+    let mismatched: Vec<&String> = served_after
+        .iter()
+        .filter(|tag| !last.messages.contains(tag.as_str()))
+        .collect();
+    report.mark(
+        7,
+        if !served_after.is_empty() && mismatched.is_empty() {
+            Outcome::Passed
+        } else {
+            Outcome::Failed
+        },
+        format!(
+            "after the cut the session serves {} tags at or above ordinal {first_after:?}; {} of them were not in the provider request ({}); mismatched: {mismatched:?}",
+            served_after.len(),
+            mismatched.len(),
+            last.message_count
         ),
     );
 }
@@ -926,18 +1069,33 @@ async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut 
     // Reads never change bytes once served.
     // The module restarted: the first session's route is opened again.
     let route = rig.route(SESSION).await;
-    if let (Some(first), Ok(last)) = (first_page, read_all(&route).await) {
+    if let (Some(first), Ok(last), Ok(head_now)) =
+        (first_page, read_all(&route).await, head(&route).await)
+    {
         let earlier: Vec<_> = first["messages"].as_array().cloned().unwrap_or_default();
         let later: Vec<_> = last["messages"].as_array().cloned().unwrap_or_default();
+        // A cut mints a new lineage and drops the entries below its first ordinal, so a
+        // re-read can only be compared inside the surviving window. The lineage must have
+        // moved if and only if the session reports a cut.
+        let first_ordinal = head_now["first_ordinal"].as_u64().unwrap_or(0);
+        let cut_present = !head_now["cut"].is_null();
         let same_lineage = first["lineage_id"] == last["lineage_id"];
-        let stable = earlier.iter().all(|entry| {
-            later
-                .iter()
-                .find(|l| l["mid"] == entry["mid"])
-                .is_some_and(|l| {
-                    l["message"] == entry["message"] && l["ordinal"] == entry["ordinal"]
-                })
-        });
+        let lineage_matches_cut = same_lineage != cut_present;
+        let stable = earlier
+            .iter()
+            .filter(|entry| {
+                entry["ordinal"]
+                    .as_u64()
+                    .is_some_and(|o| o >= first_ordinal)
+            })
+            .all(|entry| {
+                later
+                    .iter()
+                    .find(|l| l["mid"] == entry["mid"])
+                    .is_some_and(|l| {
+                        l["message"] == entry["message"] && l["ordinal"] == entry["ordinal"]
+                    })
+            });
         let markers = later.iter().any(|entry| {
             entry["message"]["info"]["summary"] == true
                 || entry["message"]["parts"]
@@ -946,9 +1104,9 @@ async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut 
         });
         report.mark(
             4,
-            if stable && !markers { Outcome::Passed } else { Outcome::Failed },
+            if stable && lineage_matches_cut && !markers { Outcome::Passed } else { Outcome::Failed },
             format!(
-                "re-read at the end ({} entries, same lineage: {same_lineage}): every entry first served is byte-identical at its ordinal: {stable}; native compaction markers served: {markers}",
+                "re-read at the end ({} entries, same lineage: {same_lineage}, cut reported: {cut_present}, lineage changed iff cut: {lineage_matches_cut}, first ordinal {first_ordinal}): every entry at or above {first_ordinal} is byte-identical at its ordinal: {stable}; native compaction markers served: {markers}",
                 later.len()
             ),
         );

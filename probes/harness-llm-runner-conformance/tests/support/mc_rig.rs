@@ -773,6 +773,74 @@ sys.exit(status if status >= 0 else 128 - status)
             .collect()
     }
 
+    /// OpenCode's own native compaction marker for the session a run reached, read from
+    /// the host's private database rather than from the runner's store: a cut that the
+    /// runner recorded but never wrote to OpenCode would not change what OpenCode sends
+    /// the model. `None` when no host database exists or holds no marker.
+    ///
+    /// The marker is the pair Magic Context's compaction hook expects: a message whose
+    /// part is `type: "compaction"`, and the assistant message that answers it with
+    /// `summary: true` (`compaction/opencode.rs` `marker_pair_of`).
+    pub fn native_marker(&self) -> Option<Value> {
+        for inventory in host_inventories(&self.root.join("data"), 8) {
+            let Ok(entries) = std::fs::read_dir(&inventory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if !(name.starts_with("opencode-host-") && name.ends_with(".json")) {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(entry.path()) else {
+                    continue;
+                };
+                let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
+                    continue;
+                };
+                let Some(state_dir) = record["state_dir"].as_str() else {
+                    continue;
+                };
+                let Ok(databases) = std::fs::read_dir(Path::new(state_dir).join("data/opencode"))
+                else {
+                    continue;
+                };
+                for database in databases.flatten() {
+                    let path = database.path();
+                    let file = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                    if !file.is_some_and(|n| n.starts_with("opencode") && n.ends_with(".db")) {
+                        continue;
+                    }
+                    let Ok(conn) = rusqlite::Connection::open_with_flags(
+                        &path,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    ) else {
+                        continue;
+                    };
+                    let Ok(mut statement) = conn.prepare(
+                        "SELECT id, data FROM message WHERE data LIKE '%\"summary\":true%'",
+                    ) else {
+                        continue;
+                    };
+                    let rows: Vec<Value> = statement
+                        .query_map([], |row| {
+                            let id: String = row.get(0)?;
+                            let data: String = row.get(1)?;
+                            Ok(json!({"id": id, "data": serde_json::from_str::<Value>(&data).unwrap_or(Value::Null)}))
+                        })
+                        .map(|rows| rows.flatten().collect())
+                        .unwrap_or_default();
+                    if !rows.is_empty() {
+                        return Some(
+                            json!({"database": path.display().to_string(), "markers": rows}),
+                        );
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Let the daemon close module connections before stopping local observers.
     /// Planned shutdown invokes each runner's owned-host stop path, not a PID scan.
     /// Only the daemon child and creation-recorded harness may be signalled;
