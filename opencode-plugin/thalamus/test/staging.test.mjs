@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { createWindow } from "../shim/window.mjs";
 import { createPersistence } from "../shim/persist.mjs";
 import { createShim, nativeRunKind, NOT_EXECUTED } from "../shim/index.mjs";
+import { createCost } from "../shim/cost.mjs";
 
 const initial = () => ({ lineage: "lineage", first_ordinal: 0, checkpoint: 0, render_tags: false, view: { view_version: 0, edits: [] }, acked: null });
 const user = () => ({ info: { id: "u1", role: "user", sessionID: "session", time: { created: 1 } }, parts: [{ id: "p1", type: "text", text: "hello" }] });
@@ -43,6 +44,35 @@ test("a_no_reply_user_is_ingested_only_after_all_announced_parts_arrive", async 
   shim.event({ type: "message.part.updated", properties: { part: { ...message.parts[0], messageID: "u1" } } }, "session");
   assert.equal(entries().length, 1, "a noReply message depended on a later model transform");
   assert.deepEqual(entries()[0].message.parts.map((part) => part.text), ["hello", "second part"]);
+  shim.forget("session");
+});
+
+test("stalled_user_ingest_inspects_only_new_finished_events", async () => {
+  let inspected = 0;
+  let latest;
+  let opened;
+  const opening = new Promise((resolve) => { opened = resolve; });
+  const shim = createShim({ cost: { ...createCost(), eventCandidates: { increment() { inspected++; } } },
+    connect: () => ({ open: async () => { opened(); return initial(); }, enqueue(batch) { latest = batch; }, resync() {}, close() {} }) });
+  const finish = (n) => {
+    const message = user();
+    message.info.id = `native-${n}`;
+    message.parts[0].id = `part-${n}`;
+    shim.message({}, { sessionID: "session" }, { message: message.info, parts: message.parts });
+    shim.event({ type: "message.updated", properties: { info: message.info } }, "session");
+    shim.event({ type: "message.part.updated", properties: { part: { ...message.parts[0], messageID: message.info.id } } }, "session");
+  };
+  finish(0);
+  await opening;
+  await shim.settled("session");
+  // The module never acknowledges any of these messages. Their copies remain
+  // available in retry snapshots, but a new event must not walk that backlog.
+  for (let n = 1; n <= 1000; n++) finish(n);
+  inspected = 0;
+  finish(1001);
+  assert.equal(inspected, 1, "one new event scanned the module's unacknowledged backlog");
+  assert.equal(latest.messages.length, 1);
+  assert.equal(latest.replay().messages.length, 1002, "retry snapshot lost older unacknowledged events");
   shim.forget("session");
 });
 function budgetShim(limits) {

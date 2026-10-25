@@ -416,6 +416,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         const saved = await state.persistence?.load();
         const controls = [];
         state.pendingMessages ??= new Map();
+        state.newEvents ??= new Map();
         state.queuedEvents = new Set();
         state.durableReceipts = [];
         state.durableSteers = [];
@@ -447,7 +448,13 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
               steps: [...evidence(input.steps), ...extra], ...(refusal ? { refusal } : {}) };
           };
           const messages = [...(batch.messages ?? [])];
-          for (const [mid, entry] of state.pendingMessages) if (!state.queuedEvents.has(mid)) { messages.push(entry); state.queuedEvents.add(mid); }
+          // Enqueue only newly finished events. The asynchronous retry drain can
+          // inspect unacknowledged entries without making each event scan them.
+          for (const [mid, entry] of state.newEvents) {
+            cost?.eventCandidates?.increment();
+            if (!state.queuedEvents.has(mid)) { messages.push(entry); state.queuedEvents.add(mid); }
+          }
+          state.newEvents.clear();
           state.connection.enqueue({ lineage: state.window.lineage, messages: messages.filter((message) => !uncommittedNative.has(message.mid)).concat(live()),
             steps: [...evidence(batch.steps ?? []), ...extra], ...(refusal ? { refusal } : {}), replay });
         };
@@ -470,7 +477,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
             if (change.reopen) { state.reopen = true; return; }
             if (state.window) {
               if (change.lineage && change.lineage !== state.window.lineage) {
-                state.pendingMessages.clear(); state.queuedEvents.clear(); state.live = null; state.observed = null;
+                state.pendingMessages.clear(); state.newEvents.clear(); state.queuedEvents.clear(); state.live = null; state.observed = null;
               }
               state.window.push(change, { stage: false });
               const retained = new Set(state.window.receipts.map((receipt) => receipt.id));
@@ -602,6 +609,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         sessions.set(sessionID, state);
       }
       state.pendingMessages ??= new Map();
+      state.newEvents ??= new Map();
       state.users ??= new Map();
       // OpenCode announces user info before saving its parts. The chat hook names
       // the complete part set, so noReply inputs can finish without a model step
@@ -706,6 +714,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
           state.users.delete(user.info.id);
           state.pendingMessages.set(user.info.id, { mid: user.info.id,
             message: { info: user.info, parts: [...user.expected].map((id) => user.parts.get(id)) }, tags: [] });
+          state.newEvents.set(user.info.id, state.pendingMessages.get(user.info.id));
           state.enqueue?.();
         }
       }
@@ -729,6 +738,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
           // The final answer never reaches another transform. Request an exact
           // host read, since event delivery can race the last tool-part update.
           state.pendingMessages.set(info.id, { mid: info.id, point_read: true, message: { info, parts: [] }, tags: [], tag_rendered: state.window.renderTags });
+          state.newEvents.set(info.id, state.pendingMessages.get(info.id));
           state.enqueue();
         }
       } else if (type === "message.part.updated" && state.observed?.info.id === part?.messageID) {
