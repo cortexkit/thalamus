@@ -47,6 +47,7 @@ async function runnerModule(t, { gate = () => record(), execute, heldCalls = fal
   const requests = [];
   const watches = [];
   const watchWaiters = [];
+  let failingOpens = 0;
   const server = await httpServer(async (request, response, body) => {
     const url = new URL(request.url, "http://module");
     const path = url.pathname;
@@ -64,6 +65,11 @@ async function runnerModule(t, { gate = () => record(), execute, heldCalls = fal
     }
     const reply = { protocol_version: 4, request_id: body?.request_id };
     if (path === "/bridge/v4/shim/open") {
+      if (failingOpens > 0) {
+        failingOpens--;
+        response.writeHead(503);
+        return response.end('{"error":"shim_unavailable"}');
+      }
       const current = gate();
       return json(response, { ...reply, seq: 1, lineage: "l1", first_ordinal: 0, cut: null, render_tags: false,
         view: { view_version: 0, edits: [] }, ...(current === undefined ? {} : { tool_gate: current }) });
@@ -106,6 +112,8 @@ async function runnerModule(t, { gate = () => record(), execute, heldCalls = fal
     },
     // Watches the module is holding, as a long poll holds one while nothing changes.
     pendingWatches: () => watches.length,
+    // The next `count` opens fail as an unavailable module would answer them.
+    failNextOpens(count) { failingOpens = count; },
   };
 }
 
@@ -222,9 +230,12 @@ test("local_tool_gate_missing_state_is_fail_closed", async (t) => {
 });
 
 // The window connection waits this long after its first watch failure before it
-// tries again; a local module answers an open well inside the round-trip allowance.
+// tries again, and a failed reinstall waits the same before its first retry. The
+// proof that the gate did not wait for a long poll is structural (one more open per
+// attempt, the new watch still held); the wall-clock bound only has to stay far
+// below the module's 25 s hold while tolerating a loaded host.
 const WATCH_BACKOFF_MS = 100;
-const ROUND_TRIP_ALLOWANCE_MS = 400;
+const WALL_CLOCK_BOUND_MS = 2_000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 test("local_gate_lost_watch_is_restored_by_an_open_within_the_backoff", async (t) => {
@@ -237,7 +248,7 @@ test("local_gate_lost_watch_is_restored_by_an_open_within_the_backoff", async (t
   await module.failWatch({ next: false });
   const failed = performance.now();
   while (!decideNow(b).threw) {
-    assert.ok(performance.now() - failed < ROUND_TRIP_ALLOWANCE_MS, "the lost watch never withdrew the gate");
+    assert.ok(performance.now() - failed < WALL_CLOCK_BOUND_MS, "the lost watch never withdrew the gate");
     await sleep(1);
   }
   const fenced = performance.now();
@@ -246,8 +257,7 @@ test("local_gate_lost_watch_is_restored_by_an_open_within_the_backoff", async (t
   assertMarker(refused.error, "after a lost watch");
   assert.equal(refused.ran, false);
   while (decideNow(b).threw) {
-    assert.ok(performance.now() - fenced < WATCH_BACKOFF_MS + ROUND_TRIP_ALLOWANCE_MS,
-      "the gate stayed withdrawn past the backoff and one round trip");
+    assert.ok(performance.now() - fenced < WALL_CLOCK_BOUND_MS, "the gate stayed withdrawn as if waiting for a long poll");
     await sleep(2);
   }
   const restored = performance.now() - failed;
@@ -257,6 +267,36 @@ test("local_gate_lost_watch_is_restored_by_an_open_within_the_backoff", async (t
   assert.equal(outcome.result, "TOOL RAN");
   assert.equal(module.paths("/bridge/v4/shim/open").length, opens + 1, "the gate was not restored by one open");
   assert.equal(module.pendingWatches(), 1, "a watch reply, not the open, restored the gate");
+});
+
+test("local_gate_failed_reinstall_retries_on_the_backoff", async (t) => {
+  const module = await runnerModule(t);
+  const b = await runnerBridge(t, module);
+  assert.equal(decideNow(b).threw, false);
+  const opens = module.paths("/bridge/v4/shim/open").length;
+  // The watch fails, then the first reinstall open fails too; the module comes back
+  // and holds every watch, so only a retried open can restore the gate.
+  module.failNextOpens(1);
+  await module.failWatch({ next: false });
+  const failed = performance.now();
+  while (!decideNow(b).threw) {
+    assert.ok(performance.now() - failed < WALL_CLOCK_BOUND_MS, "the lost watch never withdrew the gate");
+    await sleep(1);
+  }
+  while (decideNow(b).threw) {
+    assert.ok(performance.now() - failed < WALL_CLOCK_BOUND_MS, "a failed reinstall left the gate behind the held watch");
+    await sleep(2);
+  }
+  const restored = performance.now() - failed;
+  console.log(`tool_gate_restored_after_failed_reinstall ms=${restored.toFixed(1)}`);
+  assert.ok(restored >= 2 * WATCH_BACKOFF_MS * 0.8, `the gate came back before the watch backoff and the retry backoff (${restored} ms)`);
+  const outcome = await opencodeTool(b, input({ callID: "call_after_retry" }), output(), () => "TOOL RAN");
+  assert.equal(outcome.result, "TOOL RAN");
+  assert.equal(module.paths("/bridge/v4/shim/open").length, opens + 2, "the gate was not restored by the second open");
+  assert.equal(module.pendingWatches(), 1, "a watch reply, not the retried open, restored the gate");
+  // Restored: no further opens follow.
+  await sleep(4 * WATCH_BACKOFF_MS);
+  assert.equal(module.paths("/bridge/v4/shim/open").length, opens + 2, "the reinstall kept opening after it installed a record");
 });
 
 test("local_gate_same_window_seq_still_applies_revocation", async (t) => {

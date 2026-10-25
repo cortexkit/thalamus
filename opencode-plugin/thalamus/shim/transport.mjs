@@ -179,12 +179,41 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
   }
   // Restores the tool gate after a lost watch from an open reply, which the module
   // answers at once. Only the record is taken; the window state is left to the watch.
+  // A failed open is retried on the watch's backoff schedule, because the resumed
+  // watch may be held as a long poll and cannot restore the gate itself. It stops
+  // once a reply's record is installed, the connection closes, or the generation it
+  // serves is replaced without a new request (a reopen installs its own record). One
+  // loop runs at a time; a later lost watch hands it the newer generation instead.
+  let reinstallFor = null;
+  let reinstalling = false;
   function reinstall() {
     if (closed) return;
-    const issued = generation;
-    return post("open", { session_id: sessionID }).then((state) => {
-      if (state.accepted !== false && issued === generation) gate.install(state.tool_gate, { open: true });
-    }).catch(() => {});
+    reinstallFor = generation;
+    if (reinstalling) return;
+    reinstalling = true;
+    void (async () => {
+      let delay = 100;
+      try {
+        while (!closed && reinstallFor === generation) {
+          const issued = generation;
+          try {
+            const state = await post("open", { session_id: sessionID });
+            if (state.accepted !== false && issued === generation) {
+              gate.install(state.tool_gate, { open: true });
+              reinstallFor = null;
+              return;
+            }
+          } catch {
+            // Retried below while this generation still needs a record.
+          }
+          if (closed || reinstallFor !== generation || issued !== generation) continue;
+          await new Promise((resolve) => setTimeout(resolve, delay));
+          delay = Math.min(delay * 2, 5000);
+        }
+      } finally {
+        reinstalling = false;
+      }
+    })();
   }
   function open() {
     if (closed) return Promise.reject(failure("closed"));
