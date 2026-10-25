@@ -78,7 +78,9 @@ impl Backup {
                     );
                     continue;
                 }
-                if let Some(code) = Self::stop_code(&error.to_string()) {
+                if let Some(code) = Self::stop_code(&error.to_string())
+                    .or_else(|| recovery::stop_code(&error.to_string()))
+                {
                     if let Err(error) = self.pause(&reference, code, &error.to_string(), now) {
                         first_error.get_or_insert(error);
                     }
@@ -129,6 +131,37 @@ impl Backup {
             return Ok(());
         }
         self.bind(head)?;
+        // A recovery in progress holds the head until Engram's copy is
+        // verified and adopted; nothing else is sent for it meanwhile.
+        if let Some(progress) = self.recovery(&reference)? {
+            return self.recover(head, door, progress, now);
+        }
+        match self.back_up(head, door, now, reconcile) {
+            // These stops also describe a store that lost its state or was
+            // restored from an older copy while Engram kept the whole stream.
+            // When that is what happened, verify and adopt Engram's copy
+            // instead of stopping the head for good.
+            Err(error)
+                if matches!(
+                    Self::stop_code(&error.to_string()),
+                    Some("backup_baseline_missing" | "head_backup_stream_diverged")
+                ) =>
+            {
+                if self.begin_recovery(head, door, now)? {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+            result => result,
+        }
+    }
+
+    /// One ordinary backup pass for a head that is neither paused nor in
+    /// recovery: observe changes, hand pending bytes to Engram, and write the
+    /// next batch once Engram's cloud holds the last one.
+    fn back_up(&self, head: &Head, door: &dyn Door, now: u64, reconcile: bool) -> Result<()> {
+        let reference = head.reference();
         if head.harness == "opencode" {
             // Without hashes that describe the stream's last cut, a pass could
             // neither skip rows the stream holds nor find deleted ones.

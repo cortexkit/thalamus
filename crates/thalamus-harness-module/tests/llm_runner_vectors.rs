@@ -138,6 +138,8 @@ async fn call(runner: &Runner, binding: &Binding, request: &Value) -> Result<Val
         .map_err(|refusal| serde_json::to_value(refusal).unwrap())
 }
 
+// These are recorded plans, checked here without their providers so that only the
+// composition's own shape is verified. Every item in them names its preset.
 #[test]
 fn fetch_plan_vectors_decode_and_their_composition_digests_recompute() {
     for name in ["broca-worker", "broca-head", "broca-reader"] {

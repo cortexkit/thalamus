@@ -301,9 +301,9 @@ pub struct OwnedChild {
 }
 
 impl OwnedChild {
-    /// Launches under a freshly exec'd supervisor. The module owns only a socket;
-    /// signals and reaps execute in the fresh process that actually forked the host.
-    /// Closing the socket also runs the bounded stop ladder after module death.
+    /// Launch under a private supervisor that watches the module process's PID.
+    /// Startup uses a temporary socket; later commands signal our unreaped
+    /// supervisor child, with replies on a separate notification socket.
     pub fn spawn_watched(command: &mut std::process::Command) -> Result<Self, IdentityError> {
         Self::spawn_watched_with(command, &[], super::HostEnvironment::Inherit)
     }
@@ -434,7 +434,7 @@ pub struct OwnedAsyncChild {
 }
 
 impl OwnedAsyncChild {
-    /// Tokio pipes with the same socket-owned supervisor as [`OwnedChild::spawn_watched`].
+    /// Tokio pipes with the same private supervisor as [`OwnedChild::spawn_watched`].
     pub fn spawn_watched(command: &mut tokio::process::Command) -> Result<Self, IdentityError> {
         Self::spawn_watched_with(command, &[], super::HostEnvironment::Inherit)
     }

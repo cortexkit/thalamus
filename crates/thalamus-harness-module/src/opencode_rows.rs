@@ -466,6 +466,38 @@ impl Engine {
         })
     }
 
+    /// Forget everything this store records about a reference's row stream:
+    /// its committed cut, open preparations, and the scan cache's hashes and
+    /// observations, as if the stream had never been written here. Head backup
+    /// calls this when it adopts a stream recovered from Engram, because rows
+    /// this store recorded as sent no longer describe that stream; the next
+    /// frame is then a whole-closure checkpoint that starts the row log again.
+    pub(crate) fn reset_stream(&self, reference: &str) -> Result<()> {
+        self.require_scan()?;
+        self.connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM main.oc_rows_pending WHERE token IN (SELECT token FROM main.oc_rows_prepare WHERE ref=?1)",
+                [reference],
+            )?;
+            tx.execute("DELETE FROM main.oc_rows_prepare WHERE ref=?1", [reference])?;
+            tx.execute("DELETE FROM main.oc_rows_cut WHERE ref=?1", [reference])?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        self.connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM scan.hb_scan_delta WHERE token IN (SELECT token FROM scan.hb_scan_cut WHERE ref=?1)",
+                [reference],
+            )?;
+            tx.execute("DELETE FROM scan.hb_scan_cut WHERE ref=?1", [reference])?;
+            tx.commit()?;
+            scan_file::forget(conn, reference)
+        })?;
+        self.forget_observation(reference)
+    }
+
     pub(crate) fn scan_phase(&self) -> scan_file::Phase {
         self.scan.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }

@@ -60,7 +60,10 @@ in the module store. The per-row hashes of the last committed cut
 cache Engram does not back up. A cut commit writes the store first and
 `scan.db` second, and the hashes are used only while `scan.db` records the
 store's current cut for that reference; otherwise preparation refuses with
-`backup_baseline_missing`. `scan_file.rs` describes the ordering, when the file
+`backup_baseline_missing`. When Engram's copy of the stream reaches past the
+store's end (a store restored from an older copy), head backup verifies and
+adopts Engram's copy instead and forgets the row history (`head_backup/recovery.rs`).
+`scan_file.rs` describes the ordering, when the file
 is discarded, and the one-time move of these tables out of the store, which
 runs after the module starts serving and holds head backup and agent-data
 operations until it finishes.

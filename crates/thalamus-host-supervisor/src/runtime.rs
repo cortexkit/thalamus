@@ -1,51 +1,33 @@
-use crate::{errno, EXITED, KILL_LEADER, PEEK, REAP, RUNNING, START};
+use crate::diagnostic::{self, Call};
+use crate::{
+    control, errno,
+    events::{ModuleDeath, Signals},
+    RUNNING, START,
+};
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn child_signal(signal: i32) {
-    let saved = errno();
-    let byte = if signal == libc::SIGALRM { 2u8 } else { 1u8 };
-    unsafe {
-        libc::write(
-            SIGNAL_PIPE.load(Ordering::Relaxed),
-            (&byte as *const u8).cast(),
-            1,
-        );
-        #[cfg(target_os = "linux")]
-        {
-            *libc::__errno_location() = saved;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            *libc::__error() = saved;
-        }
-    }
-}
-
-fn pipe(nonblocking: bool) -> io::Result<(OwnedFd, OwnedFd)> {
+pub(crate) fn pipe(nonblocking: bool) -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [-1; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(diagnostic::last(Call::Pipe));
     }
     let raw = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     let above = |fd: OwnedFd| -> io::Result<OwnedFd> {
         let duplicate = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
         if duplicate < 0 {
-            return Err(io::Error::last_os_error());
+            return Err(diagnostic::last(Call::Duplicate));
         }
         let fd = unsafe { OwnedFd::from_raw_fd(duplicate) };
         if nonblocking
             && unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0
         {
-            return Err(io::Error::last_os_error());
+            return Err(diagnostic::last(Call::Nonblocking));
         }
         Ok(fd)
     };
@@ -61,11 +43,33 @@ fn word(fd: RawFd, value: i32) -> io::Result<()> {
             continue;
         }
         if n <= 0 {
-            return Err(io::Error::last_os_error());
+            return Err(diagnostic::last(Call::ProtocolWrite));
         }
         used += n as usize;
     }
     Ok(())
+}
+
+fn frame(fd: RawFd, tag: i32, value: i32) -> io::Result<()> {
+    word(fd, tag)?;
+    word(fd, value)
+}
+
+fn report_failure(fd: RawFd, error: &io::Error) {
+    if let Some(failure) = crate::CallFailure::from_error(error) {
+        let _ = frame(fd, control::DIAGNOSTIC, failure.encode());
+    }
+}
+
+fn setup_failure(fd: RawFd, error: &io::Error) {
+    let failure = crate::CallFailure::from_error(error)
+        .unwrap_or_else(|| crate::CallFailure::new(Call::Exec, diagnostic::errno(error)));
+    let _ = frame(fd, -failure.errno, failure.encode());
+}
+
+fn completed(fd: RawFd, status: i32) {
+    let _ = frame(fd, control::EXIT, status);
+    let _ = frame(fd, control::DONE, 0);
 }
 
 /// Only a successful fork constructs this authority. A child not yet in its own
@@ -75,6 +79,16 @@ struct UnreapedChild {
     grouped: bool,
     reaped: bool,
     status: i32,
+}
+
+// SIGCHLD also describes stops and continuations. A nonzero PID alone is not
+// proof that the child exited and cannot authorize terminal group cleanup.
+fn terminal_status(code: i32, status: i32) -> Option<i32> {
+    match code {
+        libc::CLD_EXITED => Some(status << 8),
+        libc::CLD_KILLED | libc::CLD_DUMPED => Some(status),
+        _ => None,
+    }
 }
 
 impl UnreapedChild {
@@ -91,26 +105,44 @@ impl UnreapedChild {
         if self.status != RUNNING {
             return Ok(self.status);
         }
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                self.pid as _,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if unsafe { info.si_pid() } != 0 {
-            self.status = if info.si_code == libc::CLD_EXITED {
-                (unsafe { info.si_status() }) << 8
-            } else {
-                unsafe { info.si_status() }
+        loop {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    self.pid as _,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
             };
+            if result < 0 {
+                let error = diagnostic::last(Call::WaitObserve);
+                #[cfg(feature = "test-support")]
+                crate::test_support::owner_event(&format!(
+                    "waitid failed child={} error={error}",
+                    self.pid
+                ));
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            let observed = unsafe { info.si_pid() };
+            if observed != 0 {
+                let status = unsafe { info.si_status() };
+                #[cfg(feature = "test-support")]
+                crate::test_support::owner_event(&format!(
+                    "waitid child={} observed={observed} code={} status={status}",
+                    self.pid, info.si_code
+                ));
+                if observed == self.pid {
+                    if let Some(status) = terminal_status(info.si_code, status) {
+                        self.status = status;
+                    }
+                }
+            }
+            return Ok(self.status);
         }
-        Ok(self.status)
     }
     fn signal(&self, signal: i32) -> i32 {
         if self.reaped {
@@ -134,14 +166,18 @@ impl UnreapedChild {
                     break;
                 }
                 if errno() != libc::EINTR {
-                    return Err(io::Error::last_os_error());
+                    return Err(diagnostic::last(Call::WaitReap));
                 }
             }
             self.reaped = true;
+            #[cfg(feature = "test-support")]
+            crate::test_support::owner_event(&format!("reaped child={}", self.pid));
         }
         Ok(self.status)
     }
     fn stop(&mut self) -> io::Result<i32> {
+        #[cfg(feature = "test-support")]
+        crate::test_support::owner_event(&format!("SIGTERM child={}", self.pid));
         self.signal(libc::SIGTERM);
         let deadline = Instant::now() + Duration::from_millis(500);
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
@@ -150,6 +186,8 @@ impl UnreapedChild {
                 libc::poll(std::ptr::null_mut(), 0, timeout);
             }
         }
+        #[cfg(feature = "test-support")]
+        crate::test_support::owner_event(&format!("SIGKILL child={}", self.pid));
         self.signal(libc::SIGKILL);
         self.reap()
     }
@@ -158,6 +196,7 @@ impl UnreapedChild {
 struct Config {
     owner: RawFd,
     exit: RawFd,
+    module_pid: libc::pid_t,
     inherited: Vec<RawFd>,
     command: Command,
 }
@@ -176,7 +215,7 @@ impl Config {
                     )
                 })
         };
-        if args.len() < 4 {
+        if args.len() < 5 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "host_supervisor_missing_command",
@@ -184,7 +223,12 @@ impl Config {
         }
         let owner = fd(&args[0])?;
         let exit = fd(&args[1])?;
-        let list = args[2].to_str().ok_or_else(|| {
+        let module_pid = args[2]
+            .to_str()
+            .and_then(|s| s.parse::<libc::pid_t>().ok())
+            .filter(|pid| *pid > 0)
+            .ok_or_else(|| io::Error::other("host_supervisor_invalid_module_pid"))?;
+        let list = args[3].to_str().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "host_supervisor_invalid_descriptor_list",
@@ -203,11 +247,12 @@ impl Config {
                 "host_supervisor_descriptor_collision",
             ));
         }
-        let mut command = Command::new(&args[3]);
-        command.args(&args[4..]);
+        let mut command = Command::new(&args[4]);
+        command.args(&args[5..]);
         Ok(Self {
             owner,
             exit,
+            module_pid,
             inherited,
             command,
         })
@@ -216,11 +261,50 @@ impl Config {
 
 pub(super) fn entry(args: Vec<OsString>) -> i32 {
     match Config::parse(args).and_then(|config| {
+        #[cfg(feature = "test-support")]
+        let mut config = config;
+        #[cfg(feature = "test-support")]
+        if let Some(path) = std::env::var_os("THALAMUS_TEST_BEFORE_OWNER_WATCH") {
+            let gate: RawFd = std::env::var("THALAMUS_TEST_OWNER_WATCH_GATE")
+                .unwrap()
+                .parse()
+                .unwrap();
+            std::fs::write(path, std::process::id().to_string())?;
+            unsafe {
+                libc::alarm(8);
+                let mut byte = 0u8;
+                while libc::read(gate, (&mut byte as *mut u8).cast(), 1) < 0
+                    && errno() == libc::EINTR
+                {}
+                libc::alarm(0);
+                libc::close(gate);
+            }
+            config.inherited.retain(|fd| *fd != gate);
+        }
+        let module_death = match ModuleDeath::register(config.module_pid) {
+            Ok(watch) => watch,
+            Err(error) => {
+                report_failure(config.exit, &error);
+                let _ = word(config.owner, crate::OWNER_WATCH_UNAVAILABLE);
+                return Err(io::Error::other(format!(
+                    "host_supervisor_owner_watch_unavailable: {error}"
+                )));
+            }
+        };
+        #[cfg(feature = "test-support")]
+        crate::test_support::owner_event("kernel module-death watch registered");
+        // A reused PID can be watched successfully. It must still be our parent
+        // after registration, before any host process is created.
+        if unsafe { libc::getppid() } != config.module_pid {
+            #[cfg(feature = "test-support")]
+            crate::test_support::owner_event("module died before death-watch registration");
+            return Ok(());
+        }
         // The caller's compiled identity was checked before reaching this entry.
         // The acknowledgement identifies a compatible peer. Its absence is a
         // startup failure unless the image explicitly exits with version skew.
         word(config.owner, crate::BUILD_MATCH)?;
-        run(config)
+        run(config, module_death)
     }) {
         Ok(()) => 0,
         Err(error) => {
@@ -230,37 +314,36 @@ pub(super) fn entry(args: Vec<OsString>) -> i32 {
     }
 }
 
-fn run(mut config: Config) -> io::Result<()> {
+fn run(config: Config, module_death: ModuleDeath) -> io::Result<()> {
+    let exit = unsafe { OwnedFd::from_raw_fd(config.exit) };
+    let result = run_inner(config, module_death, exit.as_raw_fd());
+    if let Err(error) = &result {
+        report_failure(exit.as_raw_fd(), error);
+    }
+    result
+}
+
+fn run_inner(mut config: Config, module_death: ModuleDeath, exit: RawFd) -> io::Result<()> {
     // Exec has already discarded the module's CLOEXEC listeners, database handles,
     // allocator state and threads. This image has only the intended launch fds.
     for fd in [config.owner, config.exit] {
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(io::Error::last_os_error());
+            return Err(diagnostic::last(Call::CloseOnExec));
         }
     }
-    let mut owner = unsafe { UnixStream::from_raw_fd(config.owner) };
-    owner.set_nonblocking(true)?;
-    let exit = unsafe { OwnedFd::from_raw_fd(config.exit) };
-    let (signal_read, signal_write) = pipe(true)?;
+    let owner = unsafe { UnixStream::from_raw_fd(config.owner) };
+    owner
+        .set_nonblocking(true)
+        .map_err(|error| diagnostic::context(Call::SocketNonblocking, error))?;
+    let signals = Signals::new()?;
+    module_death.attach_signals()?;
     let (setup_read, setup_write) = pipe(false)?;
     let (gate_read, gate_write) = pipe(false)?;
     if unsafe { libc::fcntl(setup_read.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(diagnostic::last(Call::Nonblocking));
     }
-    SIGNAL_PIPE.store(signal_write.as_raw_fd(), Ordering::Relaxed);
     unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = child_signal as *const () as usize;
-        action.sa_flags = libc::SA_RESTART;
-        libc::sigemptyset(&mut action.sa_mask);
-        if libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()) < 0 {
-            return Err(io::Error::last_os_error());
-        }
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        let mut unblocked: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut unblocked);
-        libc::sigaddset(&mut unblocked, libc::SIGCHLD);
-        libc::sigprocmask(libc::SIG_UNBLOCK, &unblocked, std::ptr::null_mut());
     }
     #[cfg(feature = "test-support")]
     let pause_before_session = std::env::var_os("THALAMUS_TEST_STOP_BEFORE_SESSION").is_some();
@@ -269,7 +352,6 @@ fn run(mut config: Config) -> io::Result<()> {
     #[cfg(feature = "test-support")]
     if pause_before_session {
         unsafe {
-            libc::signal(libc::SIGALRM, child_signal as *const () as usize);
             libc::alarm(8);
         }
     }
@@ -277,31 +359,38 @@ fn run(mut config: Config) -> io::Result<()> {
     // mutex or async runtime survives into either branch.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        let error = io::Error::last_os_error();
-        let _ = word(
-            owner.as_raw_fd(),
-            -error.raw_os_error().unwrap_or(libc::EIO),
-        );
+        let error = diagnostic::last(Call::Fork);
+        report_failure(exit, &error);
+        let _ = word(owner.as_raw_fd(), -diagnostic::errno(&error));
         return Err(error);
     }
     if pid == 0 {
         unsafe {
             libc::close(owner.as_raw_fd());
-            libc::close(exit.as_raw_fd());
-            libc::close(signal_read.as_raw_fd());
-            libc::close(signal_write.as_raw_fd());
+            libc::close(exit);
+            if let Err(error) = signals.restore_child() {
+                setup_failure(setup_write.as_raw_fd(), &error);
+                libc::_exit(127);
+            }
+            libc::close(module_death.as_raw_fd());
             libc::close(setup_read.as_raw_fd());
             libc::close(gate_write.as_raw_fd());
-            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+            if libc::signal(libc::SIGCHLD, libc::SIG_DFL) == libc::SIG_ERR {
+                setup_failure(
+                    setup_write.as_raw_fd(),
+                    &diagnostic::last(Call::SignalDefault),
+                );
+                libc::_exit(127);
+            }
             if pause_before_session {
                 libc::raise(libc::SIGSTOP);
             }
             if libc::setsid() < 0 {
-                let _ = word(setup_write.as_raw_fd(), -errno());
+                setup_failure(setup_write.as_raw_fd(), &diagnostic::last(Call::Session));
                 libc::_exit(127);
             }
         }
-        let _ = word(setup_write.as_raw_fd(), 0);
+        let _ = frame(setup_write.as_raw_fd(), 0, 0);
         let mut permit = [0u8; 4];
         let mut used = 0;
         while used < permit.len() {
@@ -316,6 +405,9 @@ fn run(mut config: Config) -> io::Result<()> {
                 continue;
             }
             if n <= 0 {
+                if n < 0 {
+                    setup_failure(setup_write.as_raw_fd(), &diagnostic::last(Call::GateRead));
+                }
                 unsafe {
                     libc::_exit(127);
                 }
@@ -325,11 +417,8 @@ fn run(mut config: Config) -> io::Result<()> {
         unsafe {
             libc::close(gate_read.as_raw_fd());
         }
-        let error = config.command.exec();
-        let _ = word(
-            setup_write.as_raw_fd(),
-            -error.raw_os_error().unwrap_or(libc::EIO),
-        );
+        let error = diagnostic::context(Call::Exec, config.command.exec());
+        setup_failure(setup_write.as_raw_fd(), &error);
         unsafe {
             libc::_exit(127);
         }
@@ -347,28 +436,33 @@ fn run(mut config: Config) -> io::Result<()> {
         std::fs::write(path, format!("{} {}\n", std::process::id(), pid))?;
     }
     let result = supervise(
-        &mut owner,
-        exit.as_raw_fd(),
+        Some(owner),
+        exit,
         &mut child,
-        signal_read.as_raw_fd(),
+        &signals,
         setup_read.as_raw_fd(),
         gate_write,
+        &module_death,
     );
     if !child.reaped {
+        #[cfg(feature = "test-support")]
+        crate::test_support::owner_event(&format!(
+            "stop reason=supervisor return without reap result={result:?}"
+        ));
         let _ = child.stop();
     }
     result
 }
 
 fn supervise(
-    owner: &mut UnixStream,
+    mut owner: Option<UnixStream>,
     exit: RawFd,
     child: &mut UnreapedChild,
-    signals: RawFd,
+    signals: &Signals,
     setup: RawFd,
     gate: OwnedFd,
+    module_death: &ModuleDeath,
 ) -> io::Result<()> {
-    let owner_fd = owner.as_raw_fd();
     let mut gate = Some(gate);
     let mut setup_fd = setup;
     let mut setup_bytes = Vec::new();
@@ -376,6 +470,7 @@ fn supervise(
     let mut published = false;
     let mut start_requested = false;
     loop {
+        let owner_fd = owner.as_ref().map_or(-1, AsRawFd::as_raw_fd);
         let mut ready = [
             libc::pollfd {
                 fd: owner_fd,
@@ -383,7 +478,7 @@ fn supervise(
                 revents: 0,
             },
             libc::pollfd {
-                fd: signals,
+                fd: signals.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -392,29 +487,48 @@ fn supervise(
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: module_death.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
-        let result = unsafe { libc::poll(ready.as_mut_ptr(), ready.len() as _, -1) };
-        if result < 0 {
-            if errno() == libc::EINTR {
+        if let Err(error) = module_death.wait(&mut ready) {
+            if error.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(io::Error::last_os_error());
+            return Err(error);
+        }
+        if ready[3].revents != 0 {
+            #[cfg(feature = "test-support")]
+            crate::test_support::owner_event("kernel module-death event");
+            #[cfg(feature = "test-support")]
+            crate::test_support::owner_event("stop reason=kernel module death");
+            let status = child.stop()?;
+            completed(exit, status);
+            return Ok(());
         }
         // This descriptor is watched even before setsid or exec has completed.
         // The child is already ours, so pre-session cleanup targets only its PID.
         if ready[0].revents != 0 {
+            #[cfg(feature = "test-support")]
+            crate::test_support::owner_event("owner poll woke");
             let mut buffer = [0; 256];
             loop {
-                match owner.read(&mut buffer) {
+                match owner.as_mut().unwrap().read(&mut buffer) {
                     Ok(0) => {
+                        #[cfg(feature = "test-support")]
+                        crate::test_support::owner_event("owner EOF");
+                        #[cfg(feature = "test-support")]
+                        crate::test_support::owner_event("stop reason=startup connection closed");
                         let status = child.stop()?;
-                        let _ = word(exit, status);
+                        completed(exit, status);
                         return Ok(());
                     }
                     Ok(n) => commands.extend_from_slice(&buffer[..n]),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(diagnostic::context(Call::OwnerRead, e)),
                 }
             }
             while commands.len() >= 4 {
@@ -430,51 +544,95 @@ fn supervise(
                     start_requested = true;
                     word(gate.as_ref().unwrap().as_raw_fd(), 1)?;
                     gate.take();
-                    continue;
-                }
-                let reply = match request {
-                    PEEK => child.peek()?,
-                    REAP => {
-                        let status = child.stop()?;
-                        let _ = word(exit, status);
-                        word(owner_fd, status)?;
-                        return Ok(());
-                    }
-                    KILL_LEADER => {
-                        if child.reaped {
-                            0
-                        } else if unsafe { libc::kill(child.pid, libc::SIGKILL) } == 0 {
-                            1
-                        } else {
-                            -errno()
+                    #[cfg(feature = "test-support")]
+                    if std::env::var_os("THALAMUS_TEST_EXIT_BEFORE_EXEC_ACK").is_some() {
+                        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                        loop {
+                            if unsafe {
+                                libc::waitid(
+                                    libc::P_PID,
+                                    child.pid as _,
+                                    &mut info,
+                                    libc::WEXITED | libc::WNOWAIT,
+                                )
+                            } >= 0
+                            {
+                                break;
+                            }
+                            if errno() != libc::EINTR {
+                                return Err(diagnostic::last(Call::WaitObserve));
+                            }
                         }
                     }
-                    signal if signal > 0 => child.signal(signal),
-                    _ => -libc::EINVAL,
-                };
-                word(owner_fd, reply)?;
+                    continue;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "host_supervisor_invalid_startup_command",
+                ));
             }
         }
         if ready[1].revents != 0 {
-            let mut bytes = [0u8; 64];
-            loop {
-                let n = unsafe { libc::read(signals, bytes.as_mut_ptr().cast(), bytes.len()) };
-                if n < 0 && errno() == libc::EINTR {
-                    continue;
-                }
-                if n <= 0 {
-                    break;
-                }
+            for event in signals.read()? {
                 #[cfg(feature = "test-support")]
-                if bytes[..n as usize].contains(&2) {
+                crate::test_support::owner_event(&format!(
+                    "control received signal={} sender={} module={}",
+                    event.signal,
+                    event.sender,
+                    module_death.pid()
+                ));
+                #[cfg(feature = "test-support")]
+                if event.signal == libc::SIGALRM {
+                    crate::test_support::owner_event("stop reason=test startup alarm");
                     // Test builds only: when THALAMUS_TEST_STOP_BEFORE_SESSION holds
                     // the host stopped before setsid, an 8-second alarm stops it here.
-                    // A deliberate-break replay that disables the owner-EOF handling
-                    // therefore still can't leave a stopped host behind.
+                    // The alarm bounds this stopped host even if the kernel
+                    // module-death handling is deliberately disabled.
                     let status = child.stop()?;
-                    let _ = word(exit, status);
+                    completed(exit, status);
                     return Ok(());
                 }
+                if event.sender != module_death.pid() {
+                    continue;
+                }
+                if event.signal == control::STOP {
+                    #[cfg(feature = "test-support")]
+                    crate::test_support::owner_event("stop reason=module STOP command");
+                    let status = child.stop()?;
+                    completed(exit, status);
+                    return Ok(());
+                }
+                let reply = if let Some(signal) = control::host_signal(event.signal) {
+                    let reply = child.signal(signal);
+                    #[cfg(feature = "test-support")]
+                    crate::test_support::owner_event(&format!(
+                        "forward host signal={signal} pid={} grouped={} result={reply}",
+                        child.pid, child.grouped
+                    ));
+                    reply
+                } else if event.signal == control::KILL_LEADER {
+                    if child.reaped {
+                        0
+                    } else if unsafe { libc::kill(child.pid, libc::SIGKILL) } == 0 {
+                        1
+                    } else {
+                        -errno()
+                    }
+                } else {
+                    continue;
+                };
+                if reply < 0 {
+                    let call = if event.signal == control::KILL_LEADER {
+                        Call::LeaderSignal
+                    } else {
+                        Call::GroupSignal
+                    };
+                    report_failure(
+                        exit,
+                        &diagnostic::context(call, io::Error::from_raw_os_error(-reply)),
+                    );
+                }
+                frame(exit, event.signal, reply)?;
             }
         }
         if ready[2].revents != 0 {
@@ -489,7 +647,7 @@ fn supervise(
                     break;
                 }
                 if n < 0 {
-                    return Err(io::Error::last_os_error());
+                    return Err(diagnostic::last(Call::SetupRead));
                 }
                 if n == 0 {
                     closed = true;
@@ -497,9 +655,10 @@ fn supervise(
                 }
                 setup_bytes.extend_from_slice(&bytes[..n as usize]);
             }
-            while setup_bytes.len() >= 4 {
+            while setup_bytes.len() >= 8 {
                 let stage = i32::from_ne_bytes(setup_bytes[..4].try_into().unwrap());
-                setup_bytes.drain(..4);
+                let call = i32::from_ne_bytes(setup_bytes[4..8].try_into().unwrap());
+                setup_bytes.drain(..8);
                 if stage == 0 {
                     child.grouped = true;
                     if !published {
@@ -507,8 +666,17 @@ fn supervise(
                         published = true;
                     }
                 } else {
+                    let failure = crate::CallFailure::decode(call)?;
+                    #[cfg(feature = "test-support")]
+                    crate::test_support::owner_event(&format!(
+                        "stop reason=host setup failure {failure}"
+                    ));
+                    report_failure(
+                        exit,
+                        &io::Error::new(io::Error::from_raw_os_error(-stage).kind(), failure),
+                    );
                     let status = child.stop()?;
-                    let _ = word(exit, status);
+                    completed(exit, status);
                     word(owner_fd, stage)?;
                     return Ok(());
                 }
@@ -522,16 +690,30 @@ fn supervise(
                 }
                 setup_fd = -1;
                 word(owner_fd, 0)?;
+                crate::close_startup(&mut owner);
             }
         }
         let status = child.peek()?;
         if status != RUNNING {
-            let _ = word(exit, status);
+            // Exit can race the exec pipe's readiness snapshot. Drain its success
+            // or errno before reporting an exit, including a fast version probe.
+            if owner.is_some() && setup_fd >= 0 {
+                continue;
+            }
+            #[cfg(feature = "test-support")]
+            crate::test_support::owner_event(&format!(
+                "stop reason=terminal child status={status}"
+            ));
+            let _ = frame(exit, control::EXIT, status);
+            #[cfg(feature = "test-support")]
+            if std::env::var_os("THALAMUS_TEST_EXIT_BEFORE_GROUP_CLEANUP").is_some() {
+                unsafe {
+                    libc::_exit(73);
+                }
+            }
             child.stop()?;
-            if published {
-                let _ = word(owner_fd, EXITED);
-                let _ = word(owner_fd, status);
-            } else {
+            let _ = frame(exit, control::DONE, 0);
+            if owner.is_some() {
                 let _ = word(owner_fd, -libc::ECHILD);
             }
             return Ok(());
@@ -541,3 +723,26 @@ fn supervise(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
+
+#[cfg(test)]
+mod status_tests {
+    #[test]
+    fn nonterminal_child_statuses_do_not_report_exit() {
+        for code in [0, libc::CLD_STOPPED, libc::CLD_CONTINUED, libc::CLD_TRAPPED] {
+            assert_eq!(
+                super::terminal_status(code, libc::SIGSTOP),
+                None,
+                "code={code}"
+            );
+        }
+        assert_eq!(super::terminal_status(libc::CLD_EXITED, 23), Some(23 << 8));
+        assert_eq!(
+            super::terminal_status(libc::CLD_KILLED, libc::SIGKILL),
+            Some(libc::SIGKILL)
+        );
+        assert_eq!(
+            super::terminal_status(libc::CLD_DUMPED, libc::SIGSEGV),
+            Some(libc::SIGSEGV)
+        );
+    }
+}

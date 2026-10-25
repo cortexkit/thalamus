@@ -24,6 +24,8 @@ struct State {
     /// set, `session.offsets` reports at most this many bytes in the cloud.
     cloud_hold: Option<u64>,
     corrupt_digest: bool,
+    /// `session.digest` reports a digest its bytes do not have.
+    misreport_stream_digest: bool,
     lost_admit_reply: bool,
     mismatched_admit_reply: bool,
     /// How `session.checkpoint` and `session.trim` behave.
@@ -133,6 +135,10 @@ impl FakeDoor {
     }
     pub(crate) fn corrupt_digest(&self) {
         self.state.lock().unwrap().corrupt_digest = true;
+    }
+    /// Make `session.digest` report a digest Engram's bytes do not have.
+    pub(crate) fn misreport_stream_digest(&self) {
+        self.state.lock().unwrap().misreport_stream_digest = true;
     }
     pub(crate) fn stream(&self, session: &str, principal: &str) -> Vec<u8> {
         self.state
@@ -395,8 +401,14 @@ impl Client for FakeClient {
                 if limit > 1_048_576 {
                     return Err(refused("record_too_large"));
                 }
-                if from > end || limit == 0 {
+                if limit == 0 {
                     return Err(refused("invalid_request"));
+                }
+                if from > end {
+                    return Err(refused_with(
+                        "offset_out_of_range",
+                        json!({"streamEnd":end}),
+                    ));
                 }
                 let floor = state.committed_floor.get(&key).copied().unwrap_or(0);
                 if from < floor {
@@ -416,6 +428,49 @@ impl Client for FakeClient {
                     reply["midstate"] = json!({"chaining":chaining,"tail":tail});
                 }
                 Ok(reply)
+            }
+            "session.digest" => {
+                // As Engram: the digest comes from the running-hash index, so
+                // it exists only where an admitted record ends, at zero, and
+                // at the committed floor.
+                let bytes = state.streams.get(&key).cloned().unwrap_or_default();
+                let durable = bytes.len() as u64;
+                let floor = state.committed_floor.get(&key).copied().unwrap_or(0);
+                let end = match params.get("end") {
+                    None => durable,
+                    Some(end) => end.as_u64().ok_or_else(|| refused("invalid_request"))?,
+                };
+                if end > durable {
+                    return Err(refused_with(
+                        "offset_out_of_range",
+                        json!({"streamEnd":durable}),
+                    ));
+                }
+                if end < floor {
+                    return Err(refused_with("below_floor", json!({"floor":floor})));
+                }
+                let indexed = end == 0
+                    || end == floor
+                    || state
+                        .records
+                        .get(&key)
+                        .is_some_and(|records| records.contains(&end));
+                if !indexed {
+                    return Err(refused("digest_unindexed"));
+                }
+                let mut prefix = crate::stream_digest::State::default();
+                prefix.update(&bytes[..floor as usize]);
+                let (chaining, tail) = prefix.midstate();
+                Ok(json!({
+                    "end": end,
+                    "digest": if state.misreport_stream_digest {
+                        "0".repeat(64)
+                    } else {
+                        digest(&bytes[..end as usize])
+                    },
+                    "floor": floor,
+                    "midstate": {"chaining": chaining, "tail": tail},
+                }))
             }
             _ => Err(refused("invalid_request")),
         }

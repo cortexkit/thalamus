@@ -2616,4 +2616,5 @@ mod tests {
     mod contract_goldens;
     mod part_keys;
     mod session_facts;
+    mod tag_rows;
 }

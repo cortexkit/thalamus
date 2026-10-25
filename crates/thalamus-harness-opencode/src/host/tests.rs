@@ -18,6 +18,33 @@ async fn owner_sigkill_stops_the_private_opencode_group() {
     owner_death::publish_and_park(&ready, &[host.record().unwrap().process.clone()]);
 }
 
+async fn signal_ack(signal: i32) {
+    let fixture = Fixture::new(serde_json::json!({"ignore_term":true}));
+    let mut host = start(fixture.config.clone()).await.unwrap();
+    let group = host.process.as_ref().unwrap().child.group();
+    thalamus_harness::test_support::assert_supervisor_signal_ack(
+        signal,
+        |signal| signal_group(&group, signal),
+        || {
+            group.reap().unwrap();
+        },
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn term_signal_ack_is_exact() {
+    signal_ack(identity::TERM).await;
+}
+#[tokio::test]
+async fn kill_signal_ack_is_exact() {
+    signal_ack(identity::KILL).await;
+}
+#[tokio::test]
+async fn stop_signal_ack_is_exact() {
+    signal_ack(identity::STOP).await;
+}
+
 fn error_cause(error: &HostError) -> &HostError {
     match error {
         HostError::ReadinessFailed { cause, .. } => error_cause(cause),

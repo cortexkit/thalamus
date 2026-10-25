@@ -22,10 +22,14 @@ mod cloud_tests;
 mod door_failure_tests;
 #[path = "identity_tests.rs"]
 mod identity_tests;
+#[path = "recovery_tests.rs"]
+mod recovery_tests;
 #[path = "resource_tests.rs"]
 mod resource_tests;
 #[path = "scan_cache_tests.rs"]
 mod scan_cache_tests;
+#[path = "stream_ref_tests.rs"]
+mod stream_ref_tests;
 
 struct Heads(Vec<Head>);
 impl HeadSource for Heads {

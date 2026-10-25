@@ -210,6 +210,15 @@ fn setup_answer(setup: &cortexkit_role_llm_runner_conformance::CompactionSetup) 
     }
 }
 
+/// The plan that admits a user-command session.
+///
+/// The collision plan is what the kit's `user_commands_collision` case needs: two
+/// providers declare the same command (`ctx-status`), and the runner must refuse the plan
+/// as `user_command_collision`, naming the command and both providers. It also names the
+/// same model-facing tool twice, which the runner checks first, so the case never saw the
+/// command rule. Two modules cannot serve the same tool here — one refuses the plan with
+/// `tool_name_collision` instead — so the collision plan gives each provider a tool name of
+/// its own and lets the command declaration be the only collision in it.
 fn command_plan(
     session: &str,
     fixture: &cortexkit_role_llm_runner_conformance::UserCommandFixture,
@@ -218,7 +227,7 @@ fn command_plan(
         json!({"provider":"conformance-tools","tools":[{"name":"conformance_echo","capabilities":[]}]}),
     ];
     if fixture.collision {
-        providers.insert(0, json!({"provider":"conformance-compaction","tools":[]}));
+        providers.insert(0, json!({"provider":"conformance-compaction","tools":[{"name":"conformance_compact","capabilities":[]}]}));
     }
     let composition = json!({"providers":providers,"step_transform_items":[]});
     json!({"tool_items":providers.iter().map(|provider|json!({"provider":provider["provider"],"preset":"conformance","params":{"user_command_fixture":session}})).collect::<Vec<_>>(),
@@ -1092,8 +1101,32 @@ fn user_command_fixture_plans_are_admitted_and_collision_has_two_providers() {
         .unwrap();
         assert!(!decoded.interactive);
         assert_eq!(decoded.tool_items.len(), if collision { 2 } else { 1 });
-        for item in decoded.tool_items {
+        for item in &decoded.tool_items {
             assert_eq!(item.params["user_command_fixture"], "fixture-session");
+        }
+        // Every item names its preset, so this plan is admissible under the runner's
+        // refusal of preset-less system text. The collision plan's only collision is the
+        // command both providers declare.
+        assert!(decoded
+            .tool_items
+            .iter()
+            .all(|item| item.preset.as_deref() == Some("conformance")));
+        if collision {
+            let names: Vec<&str> = decoded.composition["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|provider| provider["tools"].as_array().unwrap())
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect();
+            let mut sorted = names.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(
+                names.len(),
+                sorted.len(),
+                "the collision plan repeats a tool name"
+            );
         }
     }
 }

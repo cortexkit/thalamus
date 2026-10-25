@@ -162,6 +162,30 @@ pub struct FloorRange {
     /// reader hashed every byte itself.
     pub hash_state: Option<String>,
 }
+/// The door's `session.digest` reply: the SHA-256 of the stream's original
+/// bytes [0, end), the committed trim floor, and the hash state at that floor
+/// (`chaining`, the eight state words as big-endian hex, and `tail`, the
+/// `floor mod 64` unhashed bytes as hex). An unknown stream answers end and
+/// floor zero, the SHA-256 of no bytes and the fresh state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamDigest {
+    pub end: u64,
+    pub digest: String,
+    pub floor: u64,
+    pub chaining: String,
+    pub tail: String,
+}
+
+/// One unbound `session.read` page: the stream bytes [from_offset,
+/// end_offset) and the stream's end when the page was read.
+#[derive(Clone, Debug)]
+pub struct StreamPage {
+    pub bytes: Vec<u8>,
+    pub from_offset: u64,
+    pub end_offset: u64,
+    pub stream_end: u64,
+}
+
 #[cfg(feature = "test-support")]
 pub mod allocation_probe;
 
@@ -281,6 +305,25 @@ pub trait Door {
     /// checkpoint. Returns the requested and the committed floor.
     fn trim(&self, _session_ref: &str, _floor: u64) -> std::result::Result<(u64, u64), ErrorBody> {
         Err(unavailable("session-door trimming is not wired"))
+    }
+    /// The door's digest of the stream [0, end), where `end` defaults to the
+    /// door's durable end. Head backup uses it to recover a head whose local
+    /// state was lost, without trusting the door's bytes unverified.
+    fn stream_digest(
+        &self,
+        _session_ref: &str,
+        _end: Option<u64>,
+    ) -> std::result::Result<StreamDigest, ErrorBody> {
+        Err(unavailable("session-door digest is not wired"))
+    }
+    /// Read at most `limit` bytes of the stream from `from`, without a cut.
+    fn read_page(
+        &self,
+        _session_ref: &str,
+        _from: u64,
+        _limit: u64,
+    ) -> std::result::Result<StreamPage, ErrorBody> {
+        Err(unavailable("session-door range reading is not wired"))
     }
     fn cover(
         &self,

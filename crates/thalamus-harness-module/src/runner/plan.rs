@@ -8,8 +8,15 @@
 //!
 //! What this runner does not declare is refused here by name: a compaction item (or
 //! `composition.compaction`) while `compaction` is undeclared, step transforms while
-//! hooks are undeclared, and optional tool items, which need the
-//! `fetch-plan-optional-tools/v1` token this runner does not advertise.
+//! hooks are undeclared, optional tool items, which need the
+//! `fetch-plan-optional-tools/v1` token this runner does not advertise, and a
+//! preset-less system-text item, which needs the `system_text_default` group this
+//! runner does not declare.
+//!
+//! An item's `preset` is optional on tool items (`tool-provider/v1` §3: "Absent means the
+//! provider's default variant") and on the compaction item (§10.1 of `llm-runner/v1`). The
+//! runner carries that absence to the provider request, the native-tool selection and the
+//! baseline; the stored plan is the object as received, so its identity never changes.
 use super::Refusal;
 use crate::native_tools::{
     fetch_plan_catalog as fetch_catalog, All, Allow, OpenSessionError, Provider, Selection,
@@ -36,11 +43,17 @@ pub const SYSTEM_JOIN: &str = "\n\n";
 /// Tools as `(name, capability tags)`, in a provider's catalog order.
 pub type Tools = Vec<(String, Vec<String>)>;
 
-/// One plan item: a provider module, its preset and its params, carried verbatim.
+/// One plan item: a provider module, its preset (absent when the item names none)
+/// and its params, carried verbatim.
+///
+/// `tool-provider/v1` §3 takes `preset` as optional on the catalog request: "Absent means
+/// the provider's default variant; an encoder omits the member rather than sending `null`."
+/// The runner carries the plan's absence through to the request, the selection and the
+/// baseline, and never substitutes a default or an empty string for it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlanItem {
     pub provider: String,
-    pub preset: String,
+    pub preset: Option<String>,
     pub params: Map<String, Value>,
     pub optional: bool,
 }
@@ -109,10 +122,12 @@ fn items(
             .and_then(Value::as_str)
             .filter(|p| !p.is_empty())
             .ok_or_else(|| invalid(format!("{at}.provider")))?;
-        let preset = object
-            .get("preset")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid(format!("{at}.preset")))?;
+        // A named preset is a string, never `null`: encoders leave the member out instead.
+        let preset = match object.get("preset") {
+            None => None,
+            Some(Value::String(preset)) => Some(preset.clone()),
+            Some(_) => return Err(invalid(format!("{at}.preset"))),
+        };
         let params = object
             .get("params")
             .and_then(Value::as_object)
@@ -129,7 +144,7 @@ fn items(
         }
         out.push(PlanItem {
             provider: provider.into(),
-            preset: preset.into(),
+            preset,
             params: params.clone(),
             optional,
         });
@@ -256,9 +271,43 @@ fn compaction_item(
     }))
 }
 
+/// Refuses a plan whose `system_text_items` include an item without a `preset`.
+///
+/// llm-runner's contract (`CONTRACT.md` §10.1) lets only a runner declaring the
+/// `system_text_default` group admit a preset-less system-text item, and only for a provider
+/// declaring `system-text-default/v1`. This runner declares no such group and forwards no
+/// such item, so the contract's refusal for it is `system_text_preset_required`, naming the
+/// provider module in `detail.provider`; it is terminal, never timed, and writes and
+/// forwards nothing. The refusal is made here, before any provider is fetched, so no fetch
+/// can forward the item. Tool items have no such rule: `tool-provider/v1` §3 lets a tool
+/// item name no preset, and the provider then answers with its default variant.
+fn preset_less_system_text_refused(plan: &Map<String, Value>) -> Result<(), Refusal> {
+    let Some(array) = plan.get("system_text_items").and_then(Value::as_array) else {
+        // The shape is checked when the items are decoded; there is nothing to judge here.
+        return Ok(());
+    };
+    for item in array {
+        // An item with no readable provider is refused by the shape checks with its own field.
+        if let Some(provider) = item.get("provider").and_then(Value::as_str) {
+            if item.get("preset").and_then(Value::as_str).is_none() {
+                let detail = errors::SystemTextPresetRequiredDetail::new(provider);
+                return Err(Refusal::new(
+                    errors::SYSTEM_TEXT_PRESET_REQUIRED,
+                    &format!(
+                        "system-text provider {provider} requires a preset: this runner does not declare system_text_default"
+                    ),
+                    Some(json!(detail)),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl PlanSpec {
     /// Decode `plan` and make every check that needs no provider. `compaction_declared`
-    /// is whether this runner hosts a compaction provider for the session.
+    /// is whether this runner hosts a compaction provider for the session. A
+    /// preset-less `system_text` item is refused by name as `system_text_preset_required`.
     pub fn decode(plan: &Map<String, Value>, compaction_declared: bool) -> Result<Self, Refusal> {
         const MEMBERS: &[&str] = &[
             "tool_items",
@@ -305,6 +354,11 @@ impl PlanSpec {
             return Err(invalid("plan.step_transform_items"));
         }
         let tool_items = items(plan, "tool_items", false)?;
+        preset_less_system_text_refused(plan)?;
+        // `tool-provider/v1` §3 takes a catalog request's `preset` as optional on tool items,
+        // so they name one or none. A `system_text` item needs one here: this runner declares
+        // no `system_text_default`, and the check above refuses a preset-less one by code
+        // before any item is decoded.
         let system_text_items = items(plan, "system_text_items", true)?;
         let listed = composed(composition)?;
         let named: BTreeSet<&str> = tool_items
@@ -428,9 +482,15 @@ pub async fn fetch(
         if !modules.contains(&item.provider) {
             return Err(fetch_unavailable(&item.provider, "unknown_module", None));
         }
-        let request = CatalogRequest::new(item.params.clone())
-            .with_preset(&item.preset)
-            .with_composition(plan.composition.clone());
+        let request =
+            CatalogRequest::new(item.params.clone()).with_composition(plan.composition.clone());
+        // A preset-less item stays preset-less in the request: the provider then answers
+        // with its default variant (`tool-provider/v1` §3), which is also how a caller
+        // learns the presets a provider serves (§4.3).
+        let request = match &item.preset {
+            Some(preset) => request.with_preset(preset),
+            None => request,
+        };
         let fetched = get(item.provider.clone(), request)
             .await
             .map_err(|(reason, code)| fetch_unavailable(&item.provider, reason, code.as_deref()))?;
@@ -504,7 +564,8 @@ pub async fn fetch(
         let request = CatalogRequest::new(Map::new())
             .with_composition(plan.composition.clone())
             .with_system_text(SystemTextItem {
-                preset: Some(item.preset.clone()),
+                // The plan item's own preset, straight through: absent stays absent.
+                preset: item.preset.clone(),
                 params: item.params.clone(),
             });
         let answer = if modules.contains(&item.provider) {
@@ -583,7 +644,10 @@ pub async fn fetch(
             .tool_items
             .iter()
             .map(|item| Selection {
-                preset: Some(item.preset.clone()),
+                // A preset-less tool item reaches its provider with no preset, and the host
+                // registers the tool that way: an empty or default preset would be a preset
+                // the plan never named.
+                preset: item.preset.clone(),
                 params: Some(item.params.clone()),
                 allow: Allow::All(All::All),
                 module_id: item.provider.clone(),

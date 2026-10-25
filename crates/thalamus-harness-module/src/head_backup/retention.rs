@@ -148,6 +148,7 @@ pub(crate) fn erase_stream(
         "hb_state",
         "hb_head",
         "hb_retention",
+        "hb_recovery",
         "hb_pause",
         "hb_retry",
         "hb_checkpoint",

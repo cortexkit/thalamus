@@ -28,6 +28,7 @@ mod incoming;
 mod notices;
 mod pauses;
 mod pi;
+mod recovery;
 mod resources;
 mod retention;
 pub(crate) use retention::erase_stream;
@@ -58,12 +59,71 @@ pub struct Head {
     pub project_root: String,
 }
 impl Head {
+    /// The name of this head's Engram backup stream; see [`stream_ref`].
     pub fn reference(&self) -> String {
-        cortexkit_role_llm_runner::session_ref(&self.harness, &self.project_root, &self.native_id)
+        stream_ref(&self.harness, &self.project_root, &self.native_id)
     }
     fn role_ref(&self) -> Ref {
         Ref::new(format!("{}-session", self.harness), self.reference())
     }
+}
+
+/// Names a head's Engram backup stream after its harness, project root and
+/// native session id.
+///
+/// The name must stay byte-for-byte stable: every existing head stream in
+/// Engram is stored under it, and a different name would start that head's
+/// backup over from nothing. It was first computed by the llm-runner
+/// contract's original `session_ref(harness, project_root, session)`, and this
+/// function keeps that algorithm as its own so a change to the contract cannot
+/// rename the streams. It is not a runner session reference: runner sessions,
+/// agent data and session events use the contract's function.
+///
+/// The name is the first 16 bytes of SHA-256, as 32 lowercase hex characters,
+/// over the RFC 8785 (JCS) bytes of
+/// `{"harness":…,"project_root":…,"session":…}`. The fields are hashed exactly
+/// as given: `project_root` is not canonicalised, so a trailing slash or an
+/// unresolved symlink names a different stream.
+pub fn stream_ref(harness: &str, project_root: &str, native_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    // JCS orders members by key, and these three keys are already in that
+    // order, so the object is written by hand.
+    let mut jcs = String::from("{\"harness\":");
+    push_json_string(&mut jcs, harness);
+    jcs.push_str(",\"project_root\":");
+    push_json_string(&mut jcs, project_root);
+    jcs.push_str(",\"session\":");
+    push_json_string(&mut jcs, native_id);
+    jcs.push('}');
+    let digest = Sha256::digest(jcs.as_bytes());
+    digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Appends `value` as a JSON string the way JCS (and serde_json) writes it: a
+/// quote and a backslash are backslash-escaped; backspace, form feed, newline,
+/// carriage return and tab use their short escapes; every other character
+/// below U+0020 becomes `\u00xx` in lowercase hex; everything else, DEL and
+/// non-ASCII included, is copied unchanged. It is written out here rather than
+/// delegated to serde_json so the stream names cannot follow a change there.
+fn push_json_string(out: &mut String, value: &str) {
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < '\u{20}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 /// A fresh registry observation for a move. A flip rejects Prepare with Busy
@@ -198,6 +258,7 @@ impl Backup {
         }
         pauses::migrate(&store)?;
         checkpoints::migrate(&store)?;
+        recovery::migrate(&store)?;
         if let Some(p) = &opencode {
             p.engine.enable_incremental()?;
             p.continuous
@@ -637,7 +698,7 @@ impl Backup {
     ) -> std::result::Result<Value, ErrorBody> {
         if request.op() == Op::Status {
             let mut status = run(ledger, door)?;
-            status["head_backup"] = serde_json::json!({"paused":self.pause_status().map_err(unavailable)?,"retrying":self.retry_status().map_err(unavailable)?});
+            status["head_backup"] = serde_json::json!({"paused":self.pause_status().map_err(unavailable)?,"retrying":self.retry_status().map_err(unavailable)?,"recovering":self.recovery_status().map_err(unavailable)?});
             return Ok(status);
         }
         let mut refs: Vec<_> = request
@@ -696,6 +757,11 @@ impl Backup {
                 let head = &admission.head;
                 if let Some(code) = self.paused(&head.reference()).map_err(unavailable)? {
                     return Err(ErrorBody::new(RefusalCode::Busy, code));
+                }
+                // Until Engram's copy is verified and adopted, this store
+                // cannot say what the head's stream holds.
+                if self.recovering(&head.reference()).map_err(unavailable)? {
+                    return Err(ErrorBody::new(RefusalCode::Busy, "head_backup_recovering"));
                 }
                 self.bind(head).map_err(unavailable)?;
                 selected.push(head.clone());
@@ -1098,5 +1164,20 @@ impl Door for PiDoor<'_> {
         sink: &mut dyn std::io::Write,
     ) -> std::result::Result<thalamus_harness::agent_data::FloorRange, ErrorBody> {
         self.door.read_cut_from_floor(reference, cut, sink)
+    }
+    fn stream_digest(
+        &self,
+        reference: &str,
+        end: Option<u64>,
+    ) -> std::result::Result<thalamus_harness::agent_data::StreamDigest, ErrorBody> {
+        self.door.stream_digest(reference, end)
+    }
+    fn read_page(
+        &self,
+        reference: &str,
+        from: u64,
+        limit: u64,
+    ) -> std::result::Result<thalamus_harness::agent_data::StreamPage, ErrorBody> {
+        self.door.read_page(reference, from, limit)
     }
 }

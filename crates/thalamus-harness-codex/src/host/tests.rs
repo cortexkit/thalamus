@@ -545,6 +545,37 @@ fn owner_sigkill_stops_the_private_codex_group() {
     owner_death::publish_and_park(&ready, &[host.identity().clone()]);
 }
 
+#[cfg(target_os = "linux")]
+fn signal_ack(signal: i32) {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut host = scripted_host_mode(scratch.path(), json!({}), json!({}), "", true);
+    let group = host.owner.child.group();
+    thalamus_harness::test_support::assert_supervisor_signal_ack(
+        signal,
+        |signal| group.signal(signal),
+        || {
+            group.reap().unwrap();
+        },
+    );
+    host.stop().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn term_signal_ack_is_exact() {
+    signal_ack(identity::TERM);
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn kill_signal_ack_is_exact() {
+    signal_ack(identity::KILL);
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn stop_signal_ack_is_exact() {
+    signal_ack(identity::STOP);
+}
+
 #[cfg(unix)]
 #[test]
 fn rejected_reply_and_event_deadline_keep_the_host_running() {

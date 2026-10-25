@@ -99,6 +99,15 @@ impl FakeProvider {
     }
 }
 
+/// The `system_text` item a catalog request carries, as JSON, or `None` for a tool request.
+///
+/// A real provider serves a system-text item only to a request that asks for one
+/// (`tool-provider/v1` §3), and a preset-less tool item is exactly such a request, so the
+/// fake must tell the two apart by the member rather than answer both the same way.
+fn system_text_request(arguments: &Value) -> Option<Value> {
+    arguments.get("system_text").cloned()
+}
+
 struct FakeRoute {
     module: String,
     provider: Arc<FakeProvider>,
@@ -191,7 +200,7 @@ impl Route for FakeRoute {
         if let Some(composition) = &composition {
             answer["composition_digest"] = json!(digest(composition));
         }
-        if arguments.get("system_text").is_some() {
+        if let Some(item) = system_text_request(arguments) {
             if self.module == "magic-context"
                 && *self.provider.require_mc_text_tools.lock().unwrap()
             {
@@ -219,7 +228,12 @@ impl Route for FakeRoute {
             answer["tools"] = json!([]);
             answer["system_text"] = json!({
                 "text": text,
-                "item_digest": cortexkit_role_tool_provider::catalog::system_text_digest(&text),
+                // The answer is a pure function of what the request named, as a real
+                // provider's is: a system-text request that named no preset and one that
+                // named a different preset get different digests.
+                "item_digest": cortexkit_role_tool_provider::catalog::system_text_digest(&format!(
+                    "{text}\u{1f}{item}"
+                )),
                 "preflight_digest": format!("preflight-{}", self.module),
                 "composition_digest": answer["composition_digest"],
                 "tool_names": names,

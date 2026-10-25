@@ -54,6 +54,34 @@ async fn owner_sigkill_stops_the_private_claude_group() {
     owner_death::publish_and_park(&ready, std::slice::from_ref(&host.record.process));
 }
 
+async fn signal_ack(signal: i32) {
+    let fixture = Fixture::new();
+    fixture.fake("2.1.291 (Claude Code)", "trap '' TERM; exec sleep 8");
+    let host = start(fixture.plan.clone()).await.unwrap();
+    let group = host.group.clone();
+    thalamus_harness::test_support::assert_supervisor_signal_ack(
+        signal,
+        |signal| signal_group(&group, signal),
+        || {
+            group.reap().unwrap();
+        },
+    );
+    stop(host).await.unwrap();
+}
+
+#[tokio::test]
+async fn term_signal_ack_is_exact() {
+    signal_ack(identity::TERM).await;
+}
+#[tokio::test]
+async fn kill_signal_ack_is_exact() {
+    signal_ack(identity::KILL).await;
+}
+#[tokio::test]
+async fn stop_signal_ack_is_exact() {
+    signal_ack(identity::STOP).await;
+}
+
 struct Fixture {
     _temp: tempfile::TempDir,
     root: PathBuf,

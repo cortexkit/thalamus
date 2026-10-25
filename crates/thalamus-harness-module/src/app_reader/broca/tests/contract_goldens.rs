@@ -350,7 +350,7 @@ async fn never_written_goldens_map_empty_page_details_and_stale_caller_claim_wat
         "heldVersion":newest["version"]});
     let direct = app.read(TRANSCRIPT_PAGE, stale.clone()).await.unwrap();
     let notice: Value = serde_json::from_slice(
-        &super::part_keys::serve(&app, crate::app_reader::TRANSCRIPT_WATCH, &stale).await,
+        &crate::app_reader::tests::serve(&app, crate::app_reader::TRANSCRIPT_WATCH, &stale).await,
     )
     .unwrap();
     assert_eq!(notice["answers"], stale["claim"]);

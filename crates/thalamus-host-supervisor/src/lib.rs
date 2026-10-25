@@ -90,11 +90,25 @@ pub enum Environment {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod control;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod diagnostic;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use diagnostic::CallFailure;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod events;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod launch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod notice;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod runtime;
+
+#[cfg(all(
+    feature = "test-support",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub mod test_support;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use launch::{OwnerWatch, PreparedWatch};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -128,13 +142,19 @@ pub fn supervisor_entry(own_identity: &str) -> Option<i32> {
     }
 }
 
-pub(crate) const PEEK: i32 = -1;
-pub(crate) const REAP: i32 = -2;
-pub(crate) const KILL_LEADER: i32 = -3;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const START: i32 = -4;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const RUNNING: i32 = i32::MIN;
-pub(crate) const EXITED: i32 = i32::MIN + 1;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const BUILD_MATCH: i32 = i32::MIN + 2;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) const OWNER_WATCH_UNAVAILABLE: i32 = i32::MIN + 3;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn close_startup(socket: &mut Option<std::os::unix::net::UnixStream>) {
+    drop(socket.take());
+}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn errno() -> i32 {

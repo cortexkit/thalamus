@@ -19,6 +19,39 @@ async fn owner_sigkill_stops_the_private_omp_group() {
     owner_death::publish_and_park(&ready, &[host.process_identity().clone()]);
 }
 
+#[cfg(target_os = "linux")]
+async fn signal_ack(signal: i32) {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut host = OmpHost::start(fake(scratch.path(), "owner-death"))
+        .await
+        .unwrap();
+    let group = host.group.child.group();
+    thalamus_harness::test_support::assert_supervisor_signal_ack(
+        signal,
+        |signal| group.signal(signal),
+        || {
+            group.reap().unwrap();
+        },
+    );
+    host.stop().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn term_signal_ack_is_exact() {
+    signal_ack(thalamus_harness::process_identity::TERM).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn kill_signal_ack_is_exact() {
+    signal_ack(thalamus_harness::process_identity::KILL).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stop_signal_ack_is_exact() {
+    signal_ack(thalamus_harness::process_identity::STOP).await;
+}
+
 fn configuration(root: &Path) -> HostConfig {
     HostConfig {
         bun: PathBuf::from("/usr/bin/python3"),

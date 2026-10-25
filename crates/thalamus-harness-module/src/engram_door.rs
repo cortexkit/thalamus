@@ -353,6 +353,82 @@ impl<C: Client> EngramDoor<C> {
         }
         Ok((reply.requested_floor, reply.committed_floor))
     }
+    /// Engram's digest of this session's stream [0, end) with
+    /// `session.digest`, read from its local index without any cloud call. A
+    /// refusal keeps Engram's own code (see `recovery_code`), because recovery
+    /// decides per code whether to stop, start over or retry.
+    pub fn stream_digest(
+        &self,
+        session_ref: &str,
+        end: Option<u64>,
+    ) -> Result<thalamus_harness::agent_data::StreamDigest, ErrorBody> {
+        identity(session_ref, STREAM)?;
+        let mut params = json!({"sessionRef":session_ref});
+        if let Some(end) = end {
+            params["end"] = json!(end);
+        }
+        let reply = self
+            .client
+            .call("session.digest", params)
+            .map_err(recovery_error)?;
+        let reply: DigestReply =
+            serde_json::from_value(reply).map_err(|_| unavailable("invalid session-door reply"))?;
+        if !is_digest(&reply.digest)
+            || reply.floor > reply.end
+            || end.is_some_and(|end| end != reply.end)
+        {
+            return Err(unavailable("session door digest reply is inconsistent"));
+        }
+        Ok(thalamus_harness::agent_data::StreamDigest {
+            end: reply.end,
+            digest: reply.digest,
+            floor: reply.floor,
+            chaining: reply.midstate.chaining,
+            tail: reply.midstate.tail,
+        })
+    }
+    /// One unbound `session.read` page of at most `limit` bytes from `from`.
+    /// A refusal keeps Engram's own code, as for `stream_digest`.
+    pub fn read_page(
+        &self,
+        session_ref: &str,
+        from: u64,
+        limit: u64,
+    ) -> Result<thalamus_harness::agent_data::StreamPage, ErrorBody> {
+        identity(session_ref, STREAM)?;
+        if limit == 0 || limit > PAYLOAD_CAP as u64 {
+            return Err(ErrorBody::new(
+                RefusalCode::InvalidRequest,
+                "session-door read limit outside 1..=1 MiB",
+            ));
+        }
+        let reply = self
+            .client
+            .call(
+                "session.read",
+                json!({"sessionRef":session_ref,"fromOffset":from,"limit":limit}),
+            )
+            .map_err(recovery_error)?;
+        let reply: ReadReply =
+            serde_json::from_value(reply).map_err(|_| unavailable("invalid session-door reply"))?;
+        if reply.bytes.len() > 2 * PAYLOAD_CAP {
+            return Err(unavailable("session-door page exceeds payload cap"));
+        }
+        let bytes = unhex(&reply.bytes)?;
+        if reply.from_offset != from
+            || reply.end_offset.checked_sub(from) != Some(bytes.len() as u64)
+            || bytes.len() as u64 > limit
+            || reply.end_offset > reply.stream_end
+        {
+            return Err(unavailable("session-door page does not match its request"));
+        }
+        Ok(thalamus_harness::agent_data::StreamPage {
+            bytes,
+            from_offset: reply.from_offset,
+            end_offset: reply.end_offset,
+            stream_end: reply.stream_end,
+        })
+    }
     /// Read where Engram stands on this session's stream with `session.offsets`.
     /// It answers at once, without uploading anything: `durableOffset` is the
     /// end of the stream Engram holds on this machine, so the next admit must
@@ -788,6 +864,21 @@ impl<C: Client> Door for EngramDoor<C> {
     fn trim(&self, session_ref: &str, floor: u64) -> Result<(u64, u64), ErrorBody> {
         EngramDoor::trim(self, session_ref, floor)
     }
+    fn stream_digest(
+        &self,
+        session_ref: &str,
+        end: Option<u64>,
+    ) -> Result<thalamus_harness::agent_data::StreamDigest, ErrorBody> {
+        EngramDoor::stream_digest(self, session_ref, end)
+    }
+    fn read_page(
+        &self,
+        session_ref: &str,
+        from: u64,
+        limit: u64,
+    ) -> Result<thalamus_harness::agent_data::StreamPage, ErrorBody> {
+        EngramDoor::read_page(self, session_ref, from, limit)
+    }
     fn cover(&self, session_ref: &str, stream: &str, bytes: &[u8]) -> Result<(), ErrorBody> {
         self.cover_source(
             session_ref,
@@ -847,6 +938,13 @@ struct ReadReply {
 struct Midstate {
     chaining: String,
     tail: String,
+}
+#[derive(Deserialize)]
+struct DigestReply {
+    end: u64,
+    digest: String,
+    floor: u64,
+    midstate: Midstate,
 }
 #[derive(Deserialize)]
 struct CheckpointReply {
@@ -972,6 +1070,33 @@ pub(crate) fn retention_code(error: &ErrorBody) -> Option<&str> {
     error
         .message
         .strip_prefix(RETENTION_REFUSED)?
+        .strip_prefix(": code=")?
+        .split(';')
+        .next()
+}
+const RECOVERY_REFUSED: &str = "recovery_refused";
+
+/// A refused `session.digest` or recovery read keeps Engram's own code,
+/// like a refused retention call: the admission path collapses most codes
+/// to `unavailable`, but recovery stops on some and starts over on others.
+fn recovery_error(error: DoorError) -> ErrorBody {
+    ErrorBody::new(
+        RefusalCode::Unavailable,
+        format!(
+            "{RECOVERY_REFUSED}: code={}; cause={:?}",
+            raw_code(&error),
+            error.cause
+        ),
+    )
+}
+
+/// The code a refused `session.digest` or recovery `session.read` carries:
+/// Engram's own code, or the client's `door_*` code when Engram never
+/// answered. `None` for an error that did not come from such a call.
+pub(crate) fn recovery_code(error: &ErrorBody) -> Option<&str> {
+    error
+        .message
+        .strip_prefix(RECOVERY_REFUSED)?
         .strip_prefix(": code=")?
         .split(';')
         .next()

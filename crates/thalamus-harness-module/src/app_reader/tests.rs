@@ -1,14 +1,15 @@
 use super::*;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 use subc_protocol::{
     scope::{ScopeKind, ScopeStamp},
-    BindIdentity, Flags, Priority,
+    BindIdentity, Flags, Frame, FrameType, Principal, Priority,
 };
 use thalamus_app_reader::{
     display::DisplayPartType,
     display_events::DisplayInput,
-    source::{Anchor, Head, HistoryPage, Row},
+    source::{Anchor, Head, HistoryPage, ReadError, Row},
 };
 use tokio::{
     io::{AsyncWriteExt, DuplexStream},
@@ -93,6 +94,69 @@ impl SourceResolver for FakeResolver {
         self.resolutions.fetch_add(1, Ordering::SeqCst);
         Ok((session == "s").then(|| self.source.clone() as Arc<dyn TranscriptSource>))
     }
+}
+
+/// Serve one request on `method` through the module's own handler, as the device
+/// route does, and return the body of the handler's first frame: a read's
+/// `{"result":…}` reply or a watch's first notice.
+pub(crate) async fn serve(app: &Arc<AppReader>, method: &str, params: &Value) -> Vec<u8> {
+    let request = Frame::build(
+        FrameType::Request,
+        Flags::new(false, Priority::Interactive, false),
+        1,
+        1,
+        1,
+        json!({"method":method, "params":params})
+            .to_string()
+            .into_bytes(),
+    )
+    .unwrap();
+    let binding = (
+        Some(Principal::Reserved {
+            module_id: "callosum".into(),
+        }),
+        RouteTarget::ManagementSurface {
+            module_id: crate::MODULE_ID.into(),
+        },
+        None,
+        Some(BindIdentity::new(
+            "/workspace/device",
+            "phone:test",
+            "caller",
+        )),
+    );
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut connection = Connection::new(app.clone());
+    connection
+        .dispatch(
+            request,
+            Some(binding),
+            method.into(),
+            params.clone(),
+            None,
+            &tx,
+        )
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = if method == TRANSCRIPT_WATCH {
+        FrameType::StreamData
+    } else {
+        FrameType::Response
+    };
+    assert_eq!(
+        frame.header.ty,
+        expected,
+        "{method}: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    connection.end_route(1, 1);
+    while connection.jobs.join_next().await.is_some() {}
+    while connection.reads.join_next().await.is_some() {}
+    frame.body
 }
 
 /// A runner session behind the app send: a worker's (when `worker` is set), whose
