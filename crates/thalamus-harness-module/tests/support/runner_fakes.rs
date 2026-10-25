@@ -723,7 +723,7 @@ impl Host for FakeHost {
             visible["parts"] = json!([]);
             s.unfinished_user_rows.push(row.to_string());
             s.rows.push(visible.to_string());
-            s.busy = true;
+            s.busy |= request.origin != DeliveryOrigin::SystemNotice;
             return Ok(landed);
         }
         let row = row.to_string();
@@ -732,7 +732,7 @@ impl Host for FakeHost {
         } else {
             s.rows.push(row);
         }
-        s.busy = true;
+        s.busy |= request.origin != DeliveryOrigin::SystemNotice;
         Ok(landed)
     }
 

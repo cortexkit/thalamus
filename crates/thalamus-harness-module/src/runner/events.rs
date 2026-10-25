@@ -753,6 +753,26 @@ impl Runner {
         // A newly landed owner input can open the run those sends must join.
         sends.sort_by_key(|send| send.delivery.is_empty());
         let mut runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.live_runs())?;
+        // A queued ordered send cannot start a run. Reserve the next owner's
+        // pending run so its steers can be staged before that input starts the
+        // host, rather than racing the first model request's transform.
+        let starting = (state == host::HostState::Idle
+            && !runs.iter().any(|run| run.state == "active"))
+        .then(|| {
+            sends.iter().find_map(|send| {
+                (send.ordered.is_none()
+                    && send.state == SendState::Accepted
+                    && send.delivered.is_none()
+                    && runs
+                        .iter()
+                        .any(|run| run.run_id == send.run_id && run.state == "pending"))
+                .then(|| (send.send_id.clone(), send.run_id.clone()))
+            })
+        })
+        .flatten();
+        if starting.is_some() {
+            sends.sort_by_key(|send| send.ordered.is_none());
+        }
         for send in &sends {
             let ids = self
                 .ledger
@@ -854,7 +874,7 @@ impl Runner {
                 if ceiling.is_some() {
                     continue;
                 }
-                let busy = state != host::HostState::Idle;
+                let busy = state != host::HostState::Idle || starting.is_some();
                 if ordered.staged
                     && !ordered.tool_result_passed
                     && ordered.modes.first()
@@ -874,10 +894,11 @@ impl Runner {
                     // the next boundary falls through to the list's next mode.
                     continue;
                 }
-                let active = runs
-                    .iter_mut()
-                    .rev()
-                    .find(|r| r.lineage == session.lineage && r.state == "active");
+                let active = runs.iter_mut().rev().find(|r| {
+                    r.lineage == session.lineage
+                        && (r.state == "active"
+                            || starting.as_ref().is_some_and(|(_, run)| run == &r.run_id))
+                });
                 if mode == cortexkit_role_llm_runner::delivery_order::Mode::Steer
                     && active.is_none()
                 {
@@ -953,6 +974,33 @@ impl Runner {
                     }
                 }
                 continue;
+            }
+            if starting.as_ref().is_some_and(|(id, _)| id == &send.send_id) {
+                let pending: Vec<SendRecord> =
+                    self.store.read(session_ref, |tx| tx.live_sends())?;
+                let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+                let waiting = pending
+                    .iter()
+                    .filter(|pending| {
+                        pending.run_id == send.run_id
+                            && pending.delivery == "steer"
+                            && pending.ordered.is_some()
+                    })
+                    .any(|pending| {
+                        !ledger
+                            .record(&DeliveryId(pending.delivery_id.clone()))
+                            .ok()
+                            .flatten()
+                            .is_some_and(|receipt| {
+                                matches!(
+                                    receipt.state,
+                                    ReceiptState::Landed { .. } | ReceiptState::NotSent { .. }
+                                )
+                            })
+                    });
+                if waiting {
+                    continue;
+                }
             }
             let receipt = self
                 .ledger

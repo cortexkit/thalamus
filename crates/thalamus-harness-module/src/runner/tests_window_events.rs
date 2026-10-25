@@ -965,6 +965,7 @@ async fn an_idle_ordered_send_is_offered_when_the_next_owner_input_lands() {
     let waiting = call(&f, "session.send", json!({"send_id":"waiting", "prompt":"queued reminder", "delivery":["tool_result","turn_system","steer"]})).await;
     assert_eq!(waiting["state"], "pending", "{waiting}");
     let next = call(&f, "session.send", send("next owner input", "next")).await;
+    assert_eq!(next["state"], "pending", "{next}");
     let state = f.runner.open(&key()).await.unwrap();
     let offers = state.fields["pending_steers"].as_array().unwrap();
     assert_eq!(
@@ -986,6 +987,7 @@ async fn an_idle_ordered_send_is_offered_when_the_next_owner_input_lands() {
         }],
     )
     .await;
+    let next = call(&f, "send.status", json!({"send_id":"next"})).await;
     let steer = f.host.session(|session| {
         session
             .rows
@@ -1022,6 +1024,57 @@ async fn an_idle_ordered_send_is_offered_when_the_next_owner_input_lands() {
         .collect();
     assert_eq!(reminders.len(), 1);
     assert_eq!(reminders[0]["delivered_as"]["mode"], "steer");
+}
+
+#[tokio::test]
+async fn queued_steer_staging_precedes_the_next_owner_input() {
+    let f = fixture();
+    active(&f).await;
+    f.host.answer(&f.host.only(), "first answer", None);
+    let answer = f
+        .host
+        .session(|session| serde_json::from_str(session.rows.last().unwrap()).unwrap());
+    batch(&f, vec![answer], vec![]).await;
+    call(&f, "session.send", json!({"send_id":"waiting","prompt":"queued reminder","delivery":["tool_result","turn_system","steer"]})).await;
+    let next = call(&f, "session.send", send("next owner input", "next")).await;
+    assert_eq!(
+        next["state"], "pending",
+        "the owner started before the queued steer was staged: {next}"
+    );
+    assert!(!f.host.session(|session| session.busy));
+    let state = f.runner.open(&key()).await.unwrap();
+    let offer = &state.fields["pending_steers"][0];
+    let id = offer["id"].as_str().unwrap().to_owned();
+    let mid = offer["mid"].as_str().unwrap().to_owned();
+    batch(
+        &f,
+        vec![],
+        vec![Step {
+            staged: vec![id],
+            ..Default::default()
+        }],
+    )
+    .await;
+    assert!(f.host.session(|session| session.busy));
+    let rows: Vec<Value> = f.host.session(|session| {
+        session
+            .rows
+            .iter()
+            .map(|raw| serde_json::from_str(raw).unwrap())
+            .collect()
+    });
+    let queued = rows
+        .iter()
+        .position(|row| row["info"]["id"] == mid)
+        .unwrap();
+    let owner = rows
+        .iter()
+        .position(|row| row["parts"][0]["text"] == "next owner input")
+        .unwrap();
+    assert!(
+        queued < owner,
+        "the provider could start before the reminder's native row was written: {rows:?}"
+    );
 }
 
 #[tokio::test]

@@ -389,7 +389,13 @@ impl Runner {
             } else {
                 DeliveryClass::Queue
             },
-            origin: DeliveryOrigin::Person,
+            // Ordered steers append without starting a model request, even while
+            // the host is idle waiting for the next owner's input.
+            origin: if send.delivery == "steer" && send.ordered.is_some() {
+                DeliveryOrigin::SystemNotice
+            } else {
+                DeliveryOrigin::Person
+            },
             text: prompt.to_owned(),
             caller: DeliveryCaller::Core,
             hold_limit: Some(HoldLimit(QUEUE_HOLD_MS)),
@@ -1090,7 +1096,23 @@ impl Runner {
             }
             super::crash_hook::reached(cortexkit_role_llm_runner::points::SEND_RECORDED);
         }
-        if let Some(request) = (send.ordered.is_none() && setup_failed.is_none())
+        // An idle owner's input must not outrun older queued steers. Observation
+        // offers those sends first and starts this input after their native rows
+        // are staged and posted; the caller can receive pending in the meantime.
+        let queued_steers = !joins
+            && active.is_none()
+            && self.store.snapshot(session_ref, |tx| {
+                Ok(tx.live_sends::<SendRecord>()?.iter().any(|pending| {
+                    pending.send_id != send_id
+                        && pending.delivery.is_empty()
+                        && pending.ordered.as_ref().is_some_and(|order| {
+                            order
+                                .modes
+                                .contains(&cortexkit_role_llm_runner::delivery_order::Mode::Steer)
+                        })
+                }))
+            })?;
+        if let Some(request) = (send.ordered.is_none() && setup_failed.is_none() && !queued_steers)
             .then(|| Self::delivery_request(&session, &send, &prompt))
             .flatten()
         {
