@@ -640,6 +640,9 @@ impl Runner {
         if record.expired_at.is_some() {
             return Err("expired");
         }
+        if !batch.batch.is_empty() || batch.gap {
+            self.host_activity(session);
+        }
         let valid = self
             .store
             .write(session, |tx| {

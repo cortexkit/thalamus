@@ -424,7 +424,7 @@ impl Runner {
 
     /// Relaunch the private host for a lineage whose host this module no longer holds
     /// (after a module restart, say), resuming the same native session.
-    async fn relaunch(
+    pub(super) async fn relaunch(
         &self,
         session_ref: &str,
         session: &mut SessionRecord,
@@ -661,6 +661,9 @@ impl Runner {
         if session.ended_reason.is_some() {
             return Ok(());
         }
+        if session.parked {
+            return Ok(());
+        }
         self.store.write(session_ref, |tx| {
                 let sends: Vec<SendRecord> = tx.sends()?;
                 let runs: Vec<RunRecord> = tx.runs()?;
@@ -706,6 +709,9 @@ impl Runner {
             return Ok(host::HostState::Unknown);
         };
         if session.expired_at.is_some() {
+            return Ok(host::HostState::Unknown);
+        }
+        if session.parked {
             return Ok(host::HostState::Unknown);
         }
 
@@ -929,6 +935,7 @@ impl Runner {
                         state: "pending".into(),
                         reason: None,
                         error: None,
+                        end_detail: None,
                         context_ceiling: None,
                         calls: vec![],
                         call_cursors: BTreeMap::new(),
@@ -1408,6 +1415,22 @@ impl Runner {
                 Ok((Some(rows), Some(attribution), steps, starts))
             })?;
         let max_steps = super::run_params::of_session(&session.frozen).max_steps;
+        let held = self.host.held_calls(&session.key).await;
+        let waiting = open_tools
+            || !held.is_empty()
+            || self
+                .compaction()
+                .is_some_and(|c| c.waiting(session_ref).is_some());
+        let idle_stall_ms = self.idle_run_due(
+            session_ref,
+            &session,
+            if waiting {
+                host::HostState::Busy
+            } else {
+                state
+            },
+        );
+        let mut idle_abandoned = false;
         for run in runs
             .iter_mut()
             .filter(|r| r.lineage == session.lineage && r.state == "active")
@@ -1484,6 +1507,13 @@ impl Runner {
                         {
                             Some(("interrupted".to_owned(), None))
                         }
+                        None if idle_stall_ms.is_some() => {
+                            idle_abandoned = true;
+                            run.end_detail = Some(
+                                json!({"cause":"idle_backstop", "stall_ms":idle_stall_ms.unwrap()}),
+                            );
+                            Some(("interrupted".to_owned(), None))
+                        }
                         _ => None,
                     }
                 }
@@ -1513,11 +1543,21 @@ impl Runner {
                 run.ended_at = Some(now);
                 changed_runs.insert(run.run_id.clone());
                 session.last_activity = now;
-                events
-                    .push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
+                let mut event =
+                    json!({"event": "run_ended", "run_id": run.run_id, "state": run.state});
+                if let Some(detail) = &run.end_detail {
+                    event["detail"] = detail.clone();
+                }
+                events.push(event);
             }
         }
-        let held = self.host.held_calls(&session.key).await;
+        if idle_abandoned {
+            // An idle host abandoned an active run without recording an outcome.
+            // Retire it before publishing host_exited so it cannot resume that run.
+            self.host.stop(&session.key, &host.id).await?;
+            session.parked = true;
+            self.forget_host_activity(session_ref);
+        }
         for run in runs.iter_mut().filter(|r| r.lineage == session.lineage) {
             let calls = if run.state == "active" {
                 held.clone()
@@ -1572,6 +1612,13 @@ impl Runner {
             }
             Ok(())
         })?;
+        for run in runs
+            .iter()
+            .filter(|r| changed_runs.contains(&r.run_id) && r.end_detail.is_some())
+        {
+            tracing::warn!(target: "runner", session = session_ref, run = %run.run_id,
+                cause = "idle_backstop", stall_ms = idle_stall_ms.unwrap_or(0), "idle host abandoned its run; private server stopped");
+        }
         if refusal_reported {
             // The refusal has ended its run; a later run must not end from it.
             if let Some(compaction) = self.compaction() {
@@ -1630,6 +1677,7 @@ impl Runner {
         mut session: SessionRecord,
     ) -> Result<(), Error> {
         self.forget_display(session_ref);
+        self.forget_host_activity(session_ref);
         let expired_at = session
             .expired_at
             .or_else(|| self.expiry(session_ref, &session))
@@ -1708,7 +1756,13 @@ impl Runner {
                 })
                 .unwrap_or(false);
             if outstanding {
+                if session.parked && self.awaken(&session_ref).await.is_err() {
+                    continue;
+                }
                 self.observe_locked(&session_ref).await;
+            }
+            if let Err(error) = self.park_if_idle(&session_ref).await {
+                tracing::warn!(target: "runner", %error, "idle private host stop will retry");
             }
         }
     }

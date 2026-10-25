@@ -73,6 +73,9 @@ impl Tx<'_> {
     pub(in crate::runner) fn commands_due(&self, now: u64) -> rusqlite::Result<bool> {
         self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_user_command WHERE session_ref=?1 AND invocation_id<>'' AND terminal_ms IS NULL AND json_extract(record,'$.next_pull_ms')<=?2)",params![self.session_ref,now],|row|row.get(0))
     }
+    pub(in crate::runner) fn commands_pending(&self) -> rusqlite::Result<bool> {
+        self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_user_command WHERE session_ref=?1 AND invocation_id<>'' AND terminal_ms IS NULL)", [self.session_ref], |row| row.get(0))
+    }
     pub(in crate::runner) fn due_user_commands<T: DeserializeOwned>(
         &self,
         now: u64,

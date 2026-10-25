@@ -22,6 +22,7 @@ mod directives;
 mod events;
 mod history;
 pub mod host;
+mod lifecycle;
 mod lineage;
 pub(crate) mod media;
 pub mod plan;
@@ -430,6 +431,9 @@ pub(crate) struct SessionRecord {
     pub launch: host::Launch,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<SessionHandle>,
+    /// The private process was stopped without ending its retained native session.
+    #[serde(default)]
+    pub parked: bool,
     #[serde(default)]
     pub registrations: Vec<Registration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -546,6 +550,9 @@ pub(crate) struct RunRecord {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Value>,
+    /// Internal run-ending diagnostics; not part of the published result shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_detail: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_ceiling: Option<cortexkit_role_llm_runner::errors::ContextCeilingDetail>,
     #[serde(default)]
@@ -598,6 +605,7 @@ pub struct Runner {
     /// model (see [`Runner::attachment_input`]).
     model_inputs: Mutex<BTreeMap<String, cortexkit_role_llm_runner::read::HeadInput>>,
     live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
+    lifecycle: lifecycle::Lifecycle,
     /// Test builds can make compaction read every entry and answer from the complete
     /// list, the way it did before it read through a store-backed source, so tests
     /// can compare the two.
@@ -647,6 +655,7 @@ impl Runner {
             .map_err(|_| "ledger mutex poisoned")?
             .on_receipt_change(wake_on_outcome(wake.clone()));
         let commands_started = clock();
+        let lifecycle = lifecycle::Lifecycle::from_env()?;
         Ok(Arc::new_cyclic(|weak| Self {
             self_ref: weak.clone(),
             store,
@@ -669,6 +678,7 @@ impl Runner {
             relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
             live_events: Mutex::new(BTreeMap::new()),
+            lifecycle,
             #[cfg(test)]
             full_slice_compaction: std::sync::atomic::AtomicBool::new(false),
         }))
@@ -761,6 +771,11 @@ impl Runner {
         if method != ops::ROLE_DESCRIBE {
             self.wait_for_recovery(&binding.session_ref()?, deadline)
                 .await?;
+        }
+        if matches!(method, ops::SESSION_SEND | ops::SESSION_USER_COMMAND) {
+            let reference = binding.session_ref()?;
+            let _guard = self.lock(&reference).await;
+            self.awaken(&reference).await?;
         }
         match method {
             ops::ROLE_DESCRIBE => text(describe_with(self.host.run_limit_support())),

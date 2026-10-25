@@ -209,6 +209,29 @@ records, including unknown outcomes, expire after 24 hours or at session end.
   sessions are not reopened. Recorded sends without a host receipt are handed over;
   uncertain handoffs use the same history check and 120-second deadline described above.
   Each resume writes an informational event before host I/O; it is not model input.
+- **Private-server parking.** After 60 seconds without host activity, the watcher
+  stops an idle module-launched OpenCode server through its supervisor. There must
+  be no live run, unresolved delivery, pending native ingestion or user command.
+  `THALAMUS_OPENCODE_IDLE_MS` sets the positive millisecond interval. One minute
+  amortizes startup across nearby turns without retaining an approximately 800 MB
+  private server for every completed worker. Parking is durable and is not a
+  session end: native history, lineage, tags, tool-call records, receipts and run
+  status are retained. A send or a host-backed read reuses restart's native-session
+  relaunch path. Cached reads do not wake the server, even after a module restart.
+- **Idle-run backstop.** An active run whose host stays idle without an outcome or
+  new events for five minutes is interrupted. `THALAMUS_OPENCODE_RUN_IDLE_MS` sets
+  the positive millisecond interval. Five minutes exceeds the module's 120-second
+  uncertain-handoff interval and its 30-second transport/startup budgets, allowing
+  delayed receipts delivered outside a model step to arrive. This is not a deadline for model calls or
+  people: Busy/Unknown host status, open tools (including permission/question
+  waits), held calls and compaction waits reset the timer. Those waits may be
+  indefinite. The abandoned private host is stopped before the terminal record is
+  published, making the contract reason `host_exited` truthful rather than claiming
+  a runner crash or shutdown. The internal run record and durable `run_ended` event
+  retain `{cause: "idle_backstop", stall_ms}`, with one structured module log line;
+  the published status/result shapes are unchanged. Both timers run on the module
+  watcher and existing events delivered outside a model step, never by waiting on the model transform or
+  reading whole histories.
 - **Never-dispatched crash cuts.** A written but still-pending native tool call is
   sealed using contract 0.3.2 §14's drop-and-new-lineage form (CONTRACT.md lines
   2003–2010). One runner-store commit interrupts the affected run, removes the call

@@ -732,6 +732,7 @@ impl Runner {
             frozen,
             retention,
             last_activity: now,
+            parked: false,
             launches: 1,
             expired_at: None,
             compaction: compaction_item.map(|item| crate::compaction::service::SessionCompaction {
@@ -1041,6 +1042,7 @@ impl Runner {
                         state: "error".into(),
                         reason: None,
                         error: Some(serde_json::to_value(error).expect("run error is JSON")),
+                        end_detail: None,
                         context_ceiling: None,
                         calls: vec![],
                         call_cursors: BTreeMap::new(),
@@ -1066,6 +1068,7 @@ impl Runner {
                         state: "pending".into(),
                         reason: None,
                         error: None,
+                        end_detail: None,
                         context_ceiling: None,
                         calls: vec![],
                         call_cursors: BTreeMap::new(),

@@ -111,6 +111,8 @@ fn value(raw: &RawValue) -> Result<Value, Refusal> {
 
 impl Runner {
     async fn history_point(&self, session: &SessionRecord, mid: &str) -> Result<Value, Refusal> {
+        let resumed = self.awaken(&session.launch.session_ref).await?;
+        let session = resumed.as_ref().unwrap_or(session);
         let host = session.host.as_ref().ok_or_else(unknown_mid)?;
         let row = self
             .host
@@ -127,6 +129,8 @@ impl Runner {
         before: Option<&Position>,
         limit: usize,
     ) -> Result<(Vec<Value>, bool), Refusal> {
+        let resumed = self.awaken(&session.launch.session_ref).await?;
+        let session = resumed.as_ref().unwrap_or(session);
         let host = session
             .host
             .as_ref()

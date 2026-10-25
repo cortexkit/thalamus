@@ -938,6 +938,7 @@ impl Runner {
         let Some(run_id) = request.run_id else {
             // The optional session-level form, in this runner's own schema.
             let state = match &session.host {
+                Some(_) if session.parked => "idle",
                 Some(host) => match self.host.state(&session.key, &host.id).await {
                     Ok((host::HostState::Idle, _)) => "idle",
                     Ok((host::HostState::Busy, _)) => "busy",

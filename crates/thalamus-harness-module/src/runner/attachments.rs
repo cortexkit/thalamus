@@ -167,6 +167,9 @@ impl Runner {
         {
             return Ok(input.clone());
         }
+        let resumed = self.awaken(&session.launch.session_ref).await?;
+        let session = resumed.as_ref().unwrap_or(session);
+        let host = session.host.as_ref().unwrap();
         match self.host.model_input(&session.key, &host.id, model).await {
             Ok(input) => {
                 self.model_inputs
