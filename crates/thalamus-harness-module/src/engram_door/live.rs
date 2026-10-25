@@ -190,13 +190,16 @@ impl<T: Transport> Client for LiveClient<T> {
             if let Some(cause) = error.cause.as_mut() {
                 cause.elapsed_ms = elapsed_ms;
             }
-            // A door without checkpoint support is an expected probe answer.
-            // Head backup reports it once, rather than warning every hour.
-            let unavailable_probe = method == "session.checkpoint"
+            // The trimming probe deliberately sends an empty checkpoint. Head
+            // backup reports its expected answers at info, not as call failures.
+            let expected_probe = method == "session.checkpoint"
                 && params["start"] == 0
                 && params["end"] == 0
-                && super::checkpoint_not_served(error);
-            if !unavailable_probe {
+                && (matches!(
+                    super::raw_code(error),
+                    "checkpoint_invalid_offsets" | "plane_version_unsupported"
+                ) || super::checkpoint_not_served(error));
+            if !expected_probe {
                 log_failure(method, &params, elapsed_ms, error);
             }
         }
