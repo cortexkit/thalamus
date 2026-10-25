@@ -361,7 +361,7 @@ mod tests {
             ),
             (
                 REFERENCE,
-                "f8314b13df331e185f2c4960a314a3e8fac97af5d8e9904150ba024973fbb69a",
+                "3e9e99950c167a2b2c5b3315fca35d353f50bc29e8ad93afe616c15e7cb703f6",
                 "agent.session_for_ref",
             ),
         ] {
@@ -384,6 +384,24 @@ mod tests {
                 assert_eq!(decoded, found);
             }
         }
+    }
+
+    /// Entorhinal 0.1.47 adds the binding's recorded `runner` to `agent.session_for_ref`
+    /// replies. The reader takes the harness and session from the reply as before, and a
+    /// member it doesn't use must never make the lookup fail.
+    #[test]
+    fn reference_reply_naming_its_runner_still_decodes() {
+        let records: Vec<Value> = serde_json::from_str(REFERENCE).unwrap();
+        let with_runner = records
+            .iter()
+            .find(|record| record["reply"]["result"].get("runner").is_some())
+            .expect("the published sample carries a reply naming its runner");
+        let binding = decode::<RefBinding>(with_runner["reply"].clone())
+            .unwrap()
+            .expect("a reply naming its runner is still a binding");
+        assert_eq!(binding.harness, "broca");
+        assert_eq!(binding.session_id, "broca-session-001");
+        assert_eq!(binding.reference, "44444444444444444444444444444444");
     }
 
     pub(super) struct FakeEntorhinal(Mutex<VecDeque<(String, Value, Value)>>);
