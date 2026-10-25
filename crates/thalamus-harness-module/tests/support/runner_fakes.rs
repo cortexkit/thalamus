@@ -809,6 +809,24 @@ impl Host for FakeHost {
             .collect())
     }
 
+    async fn history_message(
+        &self,
+        key: &str,
+        session: &SessionId,
+        mid: &str,
+    ) -> Result<Option<Box<RawValue>>, ReadError> {
+        if self.keys.lock().unwrap().get(key) != Some(&session.0) {
+            return Err(ReadError::NotAdmitted);
+        }
+        let sessions = self.sessions.lock().unwrap();
+        let host = sessions.get(&session.0).ok_or(ReadError::NotAdmitted)?;
+        Ok(host
+            .rows
+            .iter()
+            .find(|raw| serde_json::from_str::<Value>(raw).unwrap()["info"]["id"] == mid)
+            .map(|raw| RawValue::from_string(raw.clone()).unwrap()))
+    }
+
     async fn history_page(
         &self,
         key: &str,

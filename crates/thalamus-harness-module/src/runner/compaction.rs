@@ -784,6 +784,9 @@ impl Runner {
                 }
             }
         }
+        if let Err(reason) = self.queue_cut_preparation(session_ref) {
+            return StepOutcome::Unavailable(reason);
+        }
         if matches!(outcome, StepOutcome::Ceiling(_)) {
             // The service recorded the ceiling refusal; observing now ends the run
             // `context_ceiling` without waiting for the next poll.

@@ -95,6 +95,37 @@ impl WindowIngest for std::sync::Weak<Runner> {
 }
 
 impl Runner {
+    /// A hold or ride can apply a cut after the delivery-time render deferred it.
+    /// Wake the window watcher to prepare its lineage off the transform hook;
+    /// applying the view must not wait for the next lineage's provider Setup.
+    pub(super) fn queue_cut_preparation(&self, session_ref: &str) -> Result<(), &'static str> {
+        let Some(compaction) = self.compaction() else {
+            return Ok(());
+        };
+        if compaction
+            .marker_due(session_ref)
+            .map_err(|_| UNREADABLE)?
+            .is_some()
+        {
+            let changed = self
+                .store
+                .write(session_ref, |tx| {
+                    let (_, mut state) = tx.transport()?;
+                    if state["cut_ready"] == true {
+                        return Ok(false);
+                    }
+                    state["view_dirty"] = json!(true);
+                    tx.put_transport(&state)?;
+                    Ok(true)
+                })
+                .map_err(|_| UNREADABLE)?;
+            if changed {
+                self.store.window_changed(session_ref);
+            }
+        }
+        Ok(())
+    }
+
     /// Read the current watch answer separately from waiting for a change: no strong
     /// Runner reference may be retained across the idle wait by the bridge adapter.
     /// `force` answers even when no new state was committed: the session's lifetime
@@ -459,6 +490,7 @@ impl WindowIngest for Runner {
                 tx.put_transport(&state)
             })
             .map_err(|_| UNREADABLE)?;
+        self.queue_cut_preparation(session_ref)?;
         self.store.window_changed(session_ref);
         Ok(answer)
     }

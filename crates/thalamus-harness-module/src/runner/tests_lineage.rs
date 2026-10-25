@@ -101,6 +101,144 @@ async fn cut(h: &compaction_tests::Hosted, version: u64, through: u64) {
 }
 
 #[tokio::test]
+async fn step_applied_cut_reaches_the_window_handshake() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let key = h.session_ref();
+    let before = h.f.runner.head(&owner(), &json!({})).await.unwrap();
+    let mut user = row("msg_signed_user");
+    user["info"]["model"] = json!({"providerID":"p","modelID":"m"});
+    user["info"]["agent"] = json!("agent");
+    user["info"]["time"]["created"] = json!(100);
+    h.f.host.push_raw(&user.to_string());
+    h.f.host.push_raw(&json!({"info":{"id":"msg_signed","role":"assistant","parentID":"msg_signed_user","finish":"tool-calls","time":{"created":101,"completed":102}},"parts":[{"id":"signed","type":"reasoning","text":"thinking","metadata":{"signature":"signed"}}]}).to_string());
+    h.f.observe(&key).await;
+    h.f.runner.open(&key).await.unwrap();
+    let view = h.summary_view(1, 0, true).await;
+    h.deliver(&view).await;
+    assert_eq!(h.compaction().engine(&key).unwrap().applied(), None);
+    h.f.host.answer(&h.f.host.only(), "turn completed", None);
+    h.f.observe(&key).await;
+    h.mc.hold_setup.store(true, Ordering::SeqCst);
+    tokio::select! {
+        answer = h.f.runner.hold(&key, 0) => { answer.unwrap(); }
+        _ = h.mc.setup_started.notified() => panic!("the hold waited for cut preparation"),
+    }
+    assert!(h.mc.hold_setup.swap(false, Ordering::SeqCst));
+    assert_eq!(
+        h.compaction().marker_due(&key).unwrap(),
+        Some((1, "cut1".into(), 0))
+    );
+    let ready = h.f.runner.watch(&key, 0).await.unwrap();
+    assert_eq!(ready.fields.get("cut_ready"), Some(&json!(true)));
+    h.f.runner.hold(&key, 0).await.unwrap();
+    let (_, ready) = h.f.runner.window_state(&key, None).unwrap();
+    assert_ne!(ready.fields.get("view_dirty"), Some(&json!(true)));
+    let activated = h.f.runner.cut(&key).await.unwrap();
+    assert_ne!(activated["lineage"], before["lineage_id"]);
+    assert_eq!(activated["first_ordinal"], 1);
+    assert_eq!(h.f.host.session(|session| session.markers.len()), 1);
+}
+
+#[tokio::test]
+async fn ride_applied_cut_reaches_the_window_handshake() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let key = h.session_ref();
+    h.f.runner.open(&key).await.unwrap();
+    let view = h.summary_view(1, 0, true).await;
+    *h.mc.ride.lock().unwrap() = Some(json!({"answer":"view","view":view}));
+    let answer =
+        h.f.runner
+            .ride(
+                &key,
+                crate::bridge::shim_v4::RewriteRide {
+                    cause: crate::compaction::contract::ride::RideCause::SurfaceChange,
+                    model: "p/m".into(),
+                    surface_digest: None,
+                    sent_ttl_ms: None,
+                    deadline_ms: 10_000,
+                },
+            )
+            .await
+            .unwrap();
+    assert!(answer.get("view").is_some(), "{answer}");
+    assert_eq!(
+        h.compaction().marker_due(&key).unwrap(),
+        Some((1, "cut1".into(), 0))
+    );
+    let ready = h.f.runner.watch(&key, 0).await.unwrap();
+    assert_eq!(ready.fields.get("cut_ready"), Some(&json!(true)));
+    assert_eq!(h.f.runner.cut(&key).await.unwrap()["first_ordinal"], 1);
+}
+
+#[tokio::test]
+async fn suffix_revert_raises_history_version_expires_removed_cursor_and_ends_history() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let kept = h.read().await["messages"].as_array().unwrap().clone();
+    let surviving = h.f.host.session(|session| {
+        session
+            .rows
+            .iter()
+            .map(|raw| serde_json::from_str::<Value>(raw).unwrap())
+            .collect::<Vec<_>>()
+    });
+    h.f.host.push_raw(&row("removed-user").to_string());
+    h.f.host.push_raw(&row("removed-tail").to_string());
+    h.f.observe(&h.session_ref()).await;
+    let before = h.f.runner.head(&owner(), &json!({})).await.unwrap();
+    let page: Value = serde_json::from_str(
+        &h.f.runner
+            .history(&owner(), &json!({"limit":1}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let cursor = page["older"].as_str().unwrap().to_owned();
+    resync(&h.f, surviving).await;
+    let after = h.f.runner.head(&owner(), &json!({})).await.unwrap();
+    assert!(
+        after["history_version"].as_u64().unwrap() > before["history_version"].as_u64().unwrap()
+    );
+    assert_eq!(
+        h.f.runner
+            .history(&owner(), &json!({"cursor":cursor}))
+            .await
+            .unwrap_err()
+            .code,
+        "cursor_expired"
+    );
+    let mut params = json!({"limit":1});
+    let mut mids = Vec::new();
+    for _ in 0..=kept.len() {
+        let page: Value =
+            serde_json::from_str(&h.f.runner.history(&owner(), &params).await.unwrap()).unwrap();
+        mids.extend(
+            page["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["mid"].clone()),
+        );
+        match page["older"].as_str() {
+            Some(cursor) => params = json!({"cursor":cursor,"limit":1}),
+            None => {
+                mids.reverse();
+                assert_eq!(
+                    mids,
+                    kept.iter()
+                        .map(|entry| entry["mid"].clone())
+                        .collect::<Vec<_>>()
+                );
+                return;
+            }
+        }
+    }
+    panic!("history did not end at the surviving prefix: {mids:?}");
+}
+
+#[tokio::test]
 async fn revert_below_cut_starts_at_newest_cut_at_or_below() {
     let h = compaction_tests::hosted();
     h.admit().await;
