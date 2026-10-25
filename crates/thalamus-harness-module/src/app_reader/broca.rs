@@ -13,6 +13,8 @@ use std::{
 use async_trait::async_trait;
 use cortexkit_role_llm_runner::{
     describe::{check_describe, RoleDescribe},
+    display::DisplayPage,
+    history::{HistoryForm, HistoryRequest},
     read::SenderGrant,
 };
 use futures_util::future::{BoxFuture, FutureExt, Shared};
@@ -203,9 +205,10 @@ const MAX_SOURCE_PAGES: usize = 64;
 pub enum ReadOp {
     Head,
     Read,
+    History,
     Status,
-    /// Only to learn whether the runner declares `head_sender`, which decides what
-    /// a head without `sender` means for the app's send.
+    /// Learn the runner's capability groups before interpreting optional metadata
+    /// or asking for display history.
     Describe,
 }
 
@@ -214,6 +217,7 @@ impl ReadOp {
         match self {
             Self::Head => "session.head",
             Self::Read => "session.read",
+            Self::History => "session.history",
             Self::Status => "run.status",
             Self::Describe => "role.describe",
         }
@@ -395,8 +399,21 @@ impl BrocaRoute for DaemonRoute {
                 },
             )
             .await
-            .map_err(call_error)?;
-        result(serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?)
+            .map_err(|error| {
+                if matches!(op, ReadOp::History) {
+                    tracing::debug!(code = error.code().unwrap_or("provider_unavailable"), %error,
+                        "Broca display history call failed");
+                }
+                call_error(error)
+            })?;
+        let value: Value =
+            serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?;
+        if matches!(op, ReadOp::History) {
+            if let Some(code) = value.get("code").and_then(Value::as_str) {
+                tracing::debug!(code, "Broca display history refused");
+            }
+        }
+        result(value)
     }
 
     async fn subscribe(&self) -> Result<Box<dyn EventStream>, ReadError> {
@@ -906,8 +923,8 @@ impl BrocaSource {
                 Sha256::digest(facts.to_string().as_bytes())
             ))
         };
-        // `role.describe` matters only when the head has no `sender` and Thalamus
-        // could send, so only that head asks for it.
+        // For send grants, only a head without `sender` needs the capability
+        // declaration. Display history consults the same cached declaration.
         let describe = if self.sendable && meta.sender.is_none() {
             self.describe().await
         } else {
@@ -962,6 +979,71 @@ impl BrocaSource {
         Some(describe)
     }
 
+    async fn echo_client_message_ids(&self, entries: &mut [Value]) {
+        if !entries.iter().any(|entry| entry["message"]["role"] == "user")
+            // Broca refuses the entire display range if even one write time is missing.
+            || !entries.iter().all(|entry| entry["written_at"].as_u64().is_some())
+        {
+            return;
+        }
+        if !self
+            .describe()
+            .await
+            .is_some_and(|describe| describe.declares("history_display"))
+        {
+            return;
+        }
+        let Some(from) = entries.first().and_then(|entry| entry["ordinal"].as_u64()) else {
+            tracing::debug!("Broca display history range has no first ordinal");
+            return;
+        };
+        let request = HistoryRequest::from_ordinal(from)
+            .with_limit(entries.len() as u64)
+            .with_form(HistoryForm::Display);
+        // Use the same route and call deadline as session.read, with no retry:
+        // reconciliation metadata must never make the raw transcript unavailable.
+        let page = match self
+            .route
+            .read(
+                ReadOp::History,
+                serde_json::to_value(request).expect("history request serializes"),
+            )
+            .await
+            .and_then(|value| {
+                serde_json::from_value::<DisplayPage>(value)
+                    .map_err(|error| invalid(error.to_string()))
+            }) {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::debug!(code = error.code, message = %error.message,
+                    "Broca display history unavailable; keeping raw page");
+                return;
+            }
+        };
+        for history_entry in page.messages {
+            if history_entry.row.role != "user" {
+                continue;
+            }
+            let entry = entries.iter_mut().find(|entry| {
+                history_entry.ordinal.is_some()
+                    && entry["ordinal"].as_u64() == history_entry.ordinal
+                    && entry["mid"].as_str() == Some(history_entry.mid.as_str())
+            });
+            let Some(entry) = entry else {
+                tracing::debug!(ordinal = ?history_entry.ordinal, mid = %history_entry.mid,
+                    "Broca display history row does not match raw page");
+                continue;
+            };
+            if entry["message"]["role"] == "user" {
+                if let Some(id) = history_entry.row.client_message_id {
+                    // Reuse the raw projection's clientMessageId member without
+                    // replacing any content, ordering or timestamps from session.read.
+                    entry["client_message_id"] = json!(id);
+                }
+            }
+        }
+    }
+
     async fn snapshot(&self) -> Result<Snapshot, ReadError> {
         self.refresh_binding().await?;
         let head = self.read_head().await?;
@@ -976,7 +1058,7 @@ impl BrocaSource {
                     json!({"from_ordinal":from, "limit":SOURCE_PAGE_LIMIT, "max_bytes":2_097_152}),
                 )
                 .await?;
-            let page: RawPage =
+            let mut page: RawPage =
                 serde_json::from_value(value).map_err(|error| invalid(error.to_string()))?;
             if page.history_version.is_some() && page.history_version != head.history_version {
                 return Err(unstable());
@@ -989,6 +1071,7 @@ impl BrocaSource {
             } else if page.lineage_id != lineage {
                 return Err(unstable());
             }
+            self.echo_client_message_ids(&mut page.messages).await;
             entries.extend(page.messages);
             if let Some(next) = page.next_from_ordinal {
                 if next <= from {
@@ -1422,6 +1505,7 @@ mod tests {
         head_extra: Mutex<serde_json::Map<String, Value>>,
         /// The `role.describe` answer, or `None` to refuse the call.
         describe: Mutex<Option<Value>>,
+        history_replies: Mutex<HashMap<u64, Result<Value, ReadError>>>,
     }
 
     /// A `role.describe` answer that passes the contract's check, declaring `groups`.
@@ -1429,6 +1513,9 @@ mod tests {
         use cortexkit_role_llm_runner::{describe::Major, ops, PROVIDES, REQUIRED_OPS};
         let mut served: Vec<String> = REQUIRED_OPS.iter().map(|op| op.to_string()).collect();
         served.push(ops::SESSION_HEAD.into());
+        if groups.contains(&"history_display") {
+            served.push(ops::SESSION_HISTORY.into());
+        }
         serde_json::to_value(
             RoleDescribe::new(vec![Major::new(PROVIDES, served, "alpha")], "fake-broca")
                 .with_capabilities(groups.iter().map(|group| group.to_string()).collect())
@@ -1485,6 +1572,7 @@ mod tests {
                 run_state: Mutex::new(json!({"run_id":"r1", "state":"active"})),
                 head_extra: Mutex::new(serde_json::Map::new()),
                 describe: Mutex::new(Some(describe_with(&[]))),
+                history_replies: Mutex::new(HashMap::new()),
             })
         }
         async fn emit(&self, value: Value) {
@@ -1540,6 +1628,25 @@ mod tests {
                         json!({"messages":selected.into_iter().take(2).collect::<Vec<_>>(), "next_from_ordinal":if self.stuck.load(Ordering::Relaxed) { Some(from) } else { next },
                         "history_version":self.history.load(Ordering::Relaxed), "lineage_id":*self.lineage.lock().unwrap()}),
                     )
+                }
+                "session.history" => {
+                    let from = params["from_ordinal"].as_u64().unwrap();
+                    let entries = self.entries.lock().unwrap();
+                    let count = entries
+                        .iter()
+                        .filter(|entry| entry["ordinal"].as_u64().is_some_and(|n| n >= from))
+                        .take(2)
+                        .count();
+                    assert_eq!(
+                        params,
+                        json!({"from_ordinal":from, "limit":count, "form":"display"})
+                    );
+                    self.history_replies
+                        .lock()
+                        .unwrap()
+                        .get(&from)
+                        .cloned()
+                        .expect("unexpected display history call")
                 }
                 method => Err(ReadError::new(
                     "scope_owner_mismatch",
@@ -2613,6 +2720,7 @@ mod tests {
         );
     }
 
+    mod client_message_ids;
     mod contract_goldens;
     mod describe_samples;
     mod part_keys;
