@@ -68,22 +68,10 @@ async fn steer_during_final_step_does_not_interrupt_a_late_confirmed_run() {
     let first_run = first["run_id"].clone();
     assert!(first_run.is_string(), "{first}");
     let steer_params = json!({"prompt":"Also say goodbye.","send_id":"real-2","delivery":"steer"});
-    // Dispatch without the fixture's plugin-batch preflight: the host is idle,
-    // but its asynchronous completion event has not reached the runner yet.
-    let steer: Value = serde_json::from_str(
-        &f.runner
-            .dispatch(
-                &owner(),
-                json!({"method":"session.send","params":steer_params.clone()})
-                    .to_string()
-                    .as_bytes(),
-            )
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_ne!(steer["run_id"], first["run_id"]);
-    assert_eq!(steer["delivered"]["as"], "turn");
+    let steer = f
+        .call(&owner(), "session.send", steer_params.clone())
+        .await
+        .unwrap();
     finish_final_step(&f);
     f.host.answer(&f.host.only(), "Goodbye.", None);
 
@@ -165,10 +153,22 @@ async fn steer_after_final_step_starts_a_new_run_without_reopening_the_completed
     f.host.answer(&f.host.only(), "Hello.", None);
     // No observation or watcher has updated the runner since the host ended.
     let steer_params = json!({"prompt":"Also say goodbye.","send_id":"real-2","delivery":"steer"});
-    let steer = f
-        .call(&owner(), "session.send", steer_params.clone())
-        .await
-        .unwrap();
+    // Dispatch without the fixture's plugin-batch preflight: the host is idle,
+    // but its asynchronous completion event has not reached the runner yet.
+    let steer: Value = serde_json::from_str(
+        &f.runner
+            .dispatch(
+                &owner(),
+                json!({"method":"session.send","params":steer_params.clone()})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_ne!(steer["run_id"], first["run_id"]);
+    assert_eq!(steer["delivered"]["as"], "turn");
     assert!(f.host.session(|s| s.busy));
     let status = f
         .call(&owner(), "run.status", json!({"run_id":first["run_id"]}))
