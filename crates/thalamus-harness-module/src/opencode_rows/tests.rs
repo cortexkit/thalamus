@@ -273,7 +273,8 @@ fn recursive_descendants_and_verbatim_refs() {
         f.engine.lookup(&f.reference).unwrap().directory,
         "/exact/path/../repo & ?雪"
     );
-    let normalized = cortexkit_role_llm_runner::session_ref("opencode", "/exact/repo", "ses_root");
+    let normalized =
+        thalamus_harness::frozen_ref::frozen_ref("opencode", "/exact/repo", "ses_root");
     assert_eq!(
         f.engine.lookup(&normalized).unwrap_err().to_string(),
         "unknown_ref"

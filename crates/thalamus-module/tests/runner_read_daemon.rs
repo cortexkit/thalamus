@@ -226,7 +226,11 @@ async fn gateway_provider_reads_session_over_real_daemon() {
         .unwrap();
         let tags = TagStore::from_shared(shared, high_water).unwrap();
         let session =
-            cortexkit_role_llm_runner::session_ref("claude-code", &seed_root, "daemon-session");
+            cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+                runner: common::MODULE_ID,
+                harness: "claude-code",
+                session: "daemon-session",
+            });
         // Seed what the gateway's admission writes: the exposed bound, then the
         // message frozen with its computed number under the computed rules.
         tags.expose(&session, 1).unwrap();

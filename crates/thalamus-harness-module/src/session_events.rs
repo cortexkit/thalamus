@@ -24,7 +24,6 @@ pub(crate) async fn subscribe(
     publisher: Arc<Publisher>,
     runner: &crate::lanes::Runner,
     session: &thalamus_harness::contract::SessionHandle,
-    root: &std::path::Path,
     scope: Option<&crate::management::SessionScope>,
     stamp: Option<&subc_protocol::scope::ScopeStamp>,
 ) -> Option<tokio::task::JoinHandle<()>> {
@@ -51,12 +50,7 @@ pub(crate) async fn subscribe(
             return None;
         }
     };
-    let binding = SessionBinding::new(
-        session.host.harness,
-        &root.to_string_lossy(),
-        &session.native_id.0,
-        contract_scope,
-    );
+    let binding = SessionBinding::new(session.host.harness, &session.native_id.0, contract_scope);
     let agent = session_agent(scope, stamp);
     let scope = scope.cloned();
     Some(tokio::spawn(async move {

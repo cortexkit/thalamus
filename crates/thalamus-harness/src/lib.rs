@@ -3,6 +3,7 @@
 pub mod background;
 pub mod contract;
 pub mod files;
+pub mod frozen_ref;
 pub mod high_water;
 pub mod ledger;
 pub mod liveness;

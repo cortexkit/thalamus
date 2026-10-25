@@ -317,11 +317,11 @@ impl Binding {
             .unwrap_or(&self.identity.project_root)
     }
 
-    /// A compaction provider binds `runner` and names the session by the same
-    /// `(project_root, session)`; the session itself is keyed under `opencode`.
-    ///
-    /// Refused when the bound project root cannot be resolved: such a session has no
-    /// identity a provider could bind to.
+    /// The session reference (llm-runner/v1 §14.1): this runner's module id, the
+    /// harness and the session, never the project folder, so every spelling of one
+    /// folder names the same session. A compaction provider binds `runner` and names
+    /// the session by the same session value; the session itself is keyed under
+    /// `opencode`, the harness Setup reports.
     pub fn session_ref(&self) -> Result<String, Refusal> {
         let harness = if self.identity.harness == crate::compaction::RUNNER_BIND_HARNESS {
             "opencode"
@@ -329,9 +329,11 @@ impl Binding {
             self.identity.harness.as_str()
         };
         Ok(cortexkit_role_llm_runner::session_ref(
-            harness,
-            &canonical_root(self.project_root())?,
-            &self.identity.session,
+            &cortexkit_role_llm_runner::SessionIdentity {
+                runner: crate::MODULE_ID,
+                harness,
+                session: &self.identity.session,
+            },
         ))
     }
     /// The caller's daemon-attested module identity. A `direct` or unverified caller
@@ -764,7 +766,10 @@ impl Runner {
                 // A version-one move did not carry the source's tag ledger. Tags
                 // assigned on this destination, including older local rows, cannot
                 // establish which addresses the model already saw on the source.
-                let reference = cortexkit_role_llm_runner::session_ref(
+                // An agent-data import marks the moved session by its agent-data
+                // reference, so the lookup uses that frozen reference, not this
+                // runner session's own key.
+                let reference = thalamus_harness::frozen_ref::frozen_ref(
                     &record.harness,
                     &record.project_root,
                     &host.native_id.0,

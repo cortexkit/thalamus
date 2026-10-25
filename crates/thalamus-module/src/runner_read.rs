@@ -57,10 +57,17 @@ pub(crate) fn message_value(
     serde_json::from_str(body.get()).map_err(Refusal::unavailable)
 }
 
-/// Keep the native session spelling shared with Setup, notices and tool bindings.
-pub(crate) fn session_ref(project_root: &str, session_id: &str, agent_id: Option<&str>) -> String {
+/// The session reference (llm-runner/v1 §14.1) of a Claude Code session this gateway
+/// runs: the gateway's module id, the `claude-code` harness and the native session
+/// spelling shared with Setup, notices and tool bindings. The project folder is not an
+/// input, so every spelling of one folder names the same session.
+pub(crate) fn session_ref(session_id: &str, agent_id: Option<&str>) -> String {
     let session = agent_id.map_or_else(|| session_id.to_owned(), |id| format!("{session_id}/{id}"));
-    cortexkit_role_llm_runner::session_ref("claude-code", project_root, &session)
+    cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+        runner: crate::DEFAULT_MODULE_ID,
+        harness: crate::cc_step_lane::HARNESS_CLAUDE_CODE,
+        session: &session,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -286,8 +293,8 @@ impl RunnerRead {
                         "expires_at_ms",
                     ],
                 )?;
-                let (root, session, agent) = binding.coordinates()?;
-                let reference = session_ref(root, session, agent);
+                let (_, session, agent) = binding.coordinates()?;
+                let reference = session_ref(session, agent);
                 let reply = self
                     .reminders
                     .submit(&reference, session, agent, params, |slot| {
@@ -298,9 +305,9 @@ impl RunnerRead {
             ops::SEND_STATUS => {
                 let request: cortexkit_role_llm_runner::send_status::SendStatusRequest =
                     decode(params, &["send_id"])?;
-                let (root, session, agent) = binding.coordinates()?;
+                let (_, session, agent) = binding.coordinates()?;
                 encode(&self.reminders.status(
-                    &session_ref(root, session, agent),
+                    &session_ref(session, agent),
                     session,
                     agent,
                     &request.send_id,
@@ -340,8 +347,8 @@ impl RunnerRead {
         request: tags::ResolveRequest,
     ) -> Result<tags::ResolveReply, Refusal> {
         let number = tags::parse_tag(&request.tag).ok_or_else(|| Refusal::invalid("tag"))?;
-        let (root, session, agent) = binding.coordinates()?;
-        let reference = session_ref(root, session, agent);
+        let (_, session, agent) = binding.coordinates()?;
+        let reference = session_ref(session, agent);
         let (lineage, sources) = self
             .lineage_sources(binding)?
             .ok_or_else(|| Refusal::new(errors::UNKNOWN_TAG))?;

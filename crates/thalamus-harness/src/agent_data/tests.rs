@@ -88,7 +88,7 @@ fn published_request_reply_and_checksum_vectors() {
     }
     for case in vectors("session-refs.json")["cases"].as_array().unwrap() {
         assert_eq!(
-            cortexkit_role_llm_runner::session_ref(
+            crate::frozen_ref::frozen_ref(
                 case["harness"].as_str().unwrap(),
                 case["project_root"].as_str().unwrap(),
                 case["session"].as_str().unwrap()
@@ -269,11 +269,11 @@ fn harness_kinds_and_verbatim_bind_tuple_share_the_contract_hash() {
         assert_eq!(reference.ref_kind, kind);
         assert_eq!(
             reference.r#ref,
-            cortexkit_role_llm_runner::session_ref(name, "/work/./project/", "native")
+            crate::frozen_ref::frozen_ref(name, "/work/./project/", "native")
         );
         assert_ne!(
             reference.r#ref,
-            cortexkit_role_llm_runner::session_ref(name, "/work/project", "native")
+            crate::frozen_ref::frozen_ref(name, "/work/project", "native")
         );
     }
     let (_root, mut ledger) = ledger();

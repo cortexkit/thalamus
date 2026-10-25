@@ -14,8 +14,8 @@
 //! - decoding refuses unknown fields and unknown enum values, so a consumer never acts on a
 //!   value this version does not define.
 //!
-//! The project root and the host's session id reach the wire only inside the `session_ref`
-//! hash, and the host's turn id only inside the `turn_id` hash.
+//! The host's session id reaches the wire only inside the `session_ref` hash, and the
+//! host's turn id only inside the `turn_id` hash; the project root does not reach it at all.
 pub use crate::contract::ExitReason;
 use crate::contract::{
     AdapterEvent, AdapterEventKind, FactSource, HarnessIdentity, Quality as AdapterQuality,
@@ -195,23 +195,25 @@ token!(
     /// The session's correlation key: 32 lowercase hex characters.
     ///
     /// A publisher builds one only with `SessionRef::of`, which calls
-    /// `cortexkit_role_llm_runner::session_ref`, so every module that hashes the same session
-    /// inputs gets the same value. Decoding (`TryFrom<String>`) accepts any well-shaped value:
-    /// it cannot tell whether the hash came from real inputs. A reference is a correlation
-    /// key, not proof of identity.
+    /// `cortexkit_role_llm_runner::session_ref` on this module's id, so every module that
+    /// hashes the same session inputs gets the same value. Decoding (`TryFrom<String>`)
+    /// accepts any well-shaped value: it cannot tell whether the hash came from real
+    /// inputs. A reference is a correlation key, not proof of identity.
     SessionRef,
     |v| is_lower_hex(v, 32),
     "session_ref must be 32 lowercase hex characters"
 );
 impl SessionRef {
-    /// `harness` is the wire name; `project_root` is the project root exactly as the
-    /// session was admitted (not canonicalised: a resolved symlink or a trimmed slash names a
-    /// different session); `session` is the host's native session id.
-    pub fn of(harness: Harness, project_root: &str, session: &str) -> Self {
+    /// The llm-runner session reference (§14.1) on this module's id ([`MODULE_ID`]),
+    /// `harness`'s wire name and `session`, the host's native session id. The project
+    /// folder is not an input, so every spelling of one folder names the same session.
+    pub fn of(harness: Harness, session: &str) -> Self {
         Self(cortexkit_role_llm_runner::session_ref(
-            harness.as_str(),
-            project_root,
-            session,
+            &cortexkit_role_llm_runner::SessionIdentity {
+                runner: MODULE_ID,
+                harness: harness.as_str(),
+                session,
+            },
         ))
     }
 }
@@ -626,18 +628,12 @@ pub struct SessionBinding {
     pub harness: Harness,
 }
 impl SessionBinding {
-    /// `project_root` is the project root exactly as the session was admitted and `session`
-    /// the host's native session id; only their hash leaves this function. Identities
-    /// without a v1 wire value cannot bind and return `None`.
-    pub fn new(
-        harness: HarnessIdentity,
-        project_root: &str,
-        session: &str,
-        scope: Option<Scope>,
-    ) -> Option<Self> {
+    /// `session` is the host's native session id; only its hash leaves this function.
+    /// Identities without a v1 wire value cannot bind and return `None`.
+    pub fn new(harness: HarnessIdentity, session: &str, scope: Option<Scope>) -> Option<Self> {
         let harness = Harness::for_identity(harness)?;
         Some(Self {
-            session_ref: SessionRef::of(harness, project_root, session),
+            session_ref: SessionRef::of(harness, session),
             scope,
             harness,
         })

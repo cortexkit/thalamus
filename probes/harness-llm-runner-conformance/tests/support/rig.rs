@@ -582,16 +582,16 @@ impl LlmRunnerSubject for Subject {
         );
         let mut fields = self.send_fields(session, true);
         fields.insert("plan".into(), command_plan(session, fixture));
-        let root = self.captures.lock().unwrap().root_for(session)?;
-        let project = std::fs::canonicalize(root.join("project")).map_err(error)?;
-        let reference = cortexkit_role_llm_runner::session_ref(
-            "opencode",
-            project
-                .to_str()
-                .ok_or_else(|| error("project root is not UTF-8"))?,
-            session,
-        );
-        Ok((reference.as_str().into(), fields))
+        // The session must already be routed to an instance, as before the reference
+        // stopped depending on that instance's project folder.
+        self.captures.lock().unwrap().root_for(session)?;
+        let reference =
+            cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+                runner: self.runner_id(),
+                harness: "opencode",
+                session,
+            });
+        Ok((reference, fields))
     }
     async fn user_command_observation(
         &self,
@@ -650,6 +650,9 @@ impl LlmRunnerSubject for Subject {
             Capability::NoTools,
         ]);
         declared
+    }
+    fn runner_id(&self) -> &str {
+        thalamus_harness_module::MODULE_ID
     }
     fn owner_stamp(&self) -> RouteStamp {
         stamp("conformance-owner")

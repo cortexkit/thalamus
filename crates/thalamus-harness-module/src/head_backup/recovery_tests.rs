@@ -672,3 +672,58 @@ fn each_pass_reads_at_most_one_batch_from_engram_and_the_local_file() {
     assert!(passes > 3, "the recovery finished in {passes} passes");
     assert_eq!(f.state().stream.length, held.len() as u64);
 }
+
+/// Recovery reads and verifies a head's stream by the frozen head-backup
+/// stream name, never by the llm-runner 0.7.0 session reference: every
+/// `session.digest`, `session.read` and `session.offsets` call names the stream
+/// by the contract's original folder-based reference (`session_ref_v1`, checked
+/// against its published vectors in `stream_ref_tests`), the name every live
+/// Engram stream is stored under.
+#[test]
+#[allow(deprecated)] // `session_ref_v1` is kept by llm-runner only for stored references.
+fn recovery_names_the_stream_by_the_frozen_stream_name() {
+    for harness in ["opencode", "pi"] {
+        let mut f = Fixture::new(harness);
+        if harness == "pi" {
+            append_pi(&f, &vec![b'p'; 5000]);
+        }
+        f.tick(0);
+        f.tick(BACKSTOP_SECONDS);
+        lose_store(&mut f);
+        f.backup.tick(&f.door(), 0).unwrap();
+        assert_eq!(pause(&f), None, "{harness}");
+        let head = &f.head;
+        let frozen = cortexkit_role_llm_runner::session_ref_v1(
+            &head.harness,
+            &head.project_root,
+            &head.native_id,
+        );
+        let runner_ref =
+            cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+                runner: crate::MODULE_ID,
+                harness: &head.harness,
+                session: &head.native_id,
+            });
+        assert_ne!(frozen, runner_ref);
+        let calls: Vec<_> = f
+            .fake
+            .calls()
+            .into_iter()
+            .filter(|(op, _)| {
+                matches!(
+                    op.as_str(),
+                    "session.digest" | "session.read" | "session.offsets"
+                )
+            })
+            .collect();
+        for op in ["session.digest", "session.read"] {
+            assert!(
+                calls.iter().any(|(called, _)| called == op),
+                "{harness}: recovery made no {op} call"
+            );
+        }
+        for (op, params) in &calls {
+            assert_eq!(params["sessionRef"], frozen.as_str(), "{harness} {op}");
+        }
+    }
+}

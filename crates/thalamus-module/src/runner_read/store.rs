@@ -195,8 +195,8 @@ impl RunnerRead {
         }
         let limit = request.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
         let cap = request.max_bytes.unwrap_or(DEFAULT_BYTES).min(MAX_BYTES) as usize;
-        let (root, session, agent) = binding.coordinates()?;
-        let session = session_ref(root, session, agent);
+        let (_, session, agent) = binding.coordinates()?;
+        let session = session_ref(session, agent);
         let (snapshot, sources) = self.store.with_read(|conn| {
             let state = snapshot(conn, binding)?;
             let lineage = state.as_ref().filter(|s| s.last.is_some()).map(|s| s.lineage.as_str());

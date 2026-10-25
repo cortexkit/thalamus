@@ -467,7 +467,7 @@ async fn apply_inner(
     if let Err(Stop(outcome)) = refuse_fork(
         lane,
         input,
-        &crate::runner_read::session_ref(project, &input.session_id, input.agent_id.as_deref()),
+        &crate::runner_read::session_ref(&input.session_id, input.agent_id.as_deref()),
     ) {
         return refusal(outcome, None, None);
     }
@@ -495,8 +495,7 @@ async fn apply_inner(
         }
     };
     let native_session = admission::session_string(&input.session_id, input.agent_id.as_deref());
-    let reference =
-        crate::runner_read::session_ref(project, &input.session_id, input.agent_id.as_deref());
+    let reference = crate::runner_read::session_ref(&input.session_id, input.agent_id.as_deref());
     let runtime = match lane.runtime(
         &reference,
         Binding {

@@ -22,7 +22,9 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-pub(super) const SESSION: &str = "357f07b24fd03982c83220c3c73f52fd";
+/// The session reference of `test-vectors/async.json`'s session: llm-runner 0.7.0's
+/// reference over runner `thalamus-harness`, harness `opencode` and session `ses_1`.
+pub(super) const SESSION: &str = "992d99dfe214d0107bfedf618402a35c";
 pub(crate) fn open(dir: &std::path::Path) -> Arc<SqliteStore> {
     Arc::new(
         cortexkit_store::open_sqlite(&StorageDescriptor {
