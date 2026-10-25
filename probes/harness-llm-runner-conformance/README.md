@@ -464,7 +464,7 @@ observations retain the headers actually received on
 `thalamus-harness.compaction.advanced.v1`, including the runner's `session_ref`.
 They are not rebuilt from the runner's store. The Linux wrappers build and pass
 `CK_BUS_BIN` alongside `CK_SUBC_BIN` from the same pinned subconscious source.
-`filtered-kit.sh` clones the attached read-only sibling into job-private storage;
+`filtered-kit.sh` archives the attached read-only sibling into job-private storage;
 `KIT_SUBCONSCIOUS_SOURCE` can select a different attached full Git repository.
 
 `publish_compaction_view` translates the kit's replacement strings into OpenCode

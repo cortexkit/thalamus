@@ -47,8 +47,12 @@ with open(sys.argv[1], 'rb') as source:
     print(tomllib.load(source)['workspace']['metadata']['subc-test-daemon']['rev'])
 PY
 )"
-git clone --quiet --no-checkout "${KIT_SUBCONSCIOUS_SOURCE:-/Users/sampleuser/Work/Projects/CortexKit/subconscious}" "$work/sub"
-git -C "$work/sub" checkout --quiet --detach "$pin"
+source_repository="${KIT_SUBCONSCIOUS_SOURCE:-/Users/sampleuser/Work/Projects/CortexKit/subconscious}"
+mkdir -p "$work/sub"
+git -C "$source_repository" archive "$pin" | tar -x -C "$work/sub"
+git -C "$work/sub" init --quiet
+git -C "$source_repository" rev-parse --path-format=absolute --git-path objects > "$work/sub/.git/objects/info/alternates"
+git -C "$work/sub" update-ref --no-deref HEAD "$pin"
 export THALAMUS_SUBCONSCIOUS_ROOT="$work/sub"
 "$root/probes/opencode-linux/fetch.sh" "$work/opencode"
 export THALAMUS_OPENCODE_BIN="$work/opencode/opencode"
@@ -145,6 +149,7 @@ if os.environ.get('KIT_MUTATION_PROOF') == '1':
     outcomes = {parts[1].rstrip(':'): parts[0] for line in report.splitlines()
                 if (parts := line.split()) and parts[0] in ('PASS', 'FAIL', 'SKIP', 'N/A')}
     assert all(outcome in ('PASS', 'FAIL') for outcome in outcomes.values()), outcomes
+    print(f'FILTERED_KIT_MUTATION_CASES {len(outcomes)} executed')
     for case, outcome in sorted(outcomes.items()):
         print(f'test {case} ... ' + ('ok' if outcome == 'PASS' else 'FAILED'))
 verdict = next((line for line in report.splitlines() if line.startswith('VERDICT')), 'VERDICT missing from the kit report')

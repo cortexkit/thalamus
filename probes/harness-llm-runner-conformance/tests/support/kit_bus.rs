@@ -232,6 +232,10 @@ impl Bus {
             headers.insert(key.as_str(), value.as_str());
         }
         headers.insert("Nats-Msg-Id", ready.message_id().as_str());
+        headers.insert(
+            thalamus_harness_module::session_events::DIGEST_HEADER,
+            ready.digest.as_str(),
+        );
         let subject = thalamus_harness_module::compaction::contract::notice::event_subject(
             &account,
             "conformance-compaction",
