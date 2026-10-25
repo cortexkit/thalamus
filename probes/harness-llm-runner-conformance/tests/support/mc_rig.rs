@@ -352,6 +352,7 @@ sys.exit(status if status >= 0 else 128 - status)
         );
         let mut mc = Module::new("magic-context", &self.inputs.mc);
         mc.reserved = true;
+        mc.env.insert("CK_LOG".into(), "debug".into());
         mc.env.insert(
             "XDG_CONFIG_HOME".into(),
             root.join("config").display().to_string(),

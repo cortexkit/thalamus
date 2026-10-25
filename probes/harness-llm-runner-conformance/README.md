@@ -594,10 +594,46 @@ The fold: the rig writes Magic Context's user config with the historian model
 `execute_threshold_percentage: 20`, then sends turns until the historian fires. The fake
 model answers ck-mc's historian prompt with the scripted historian
 (`tests/support/mc_historian.rs`, a port of the responder Magic Context supplied with its
-build at revision 67e09b9a, checked against its recorded pairs in `tests/support/historian_pairs/`). After
-the historian's answer the run follows the view to its step boundary, the native marker
-after it, and OpenCode's next provider request (no dropped prompt or tag in it, retained
-tags unchanged on re-read).
+build at revision 67e09b9a, checked against its recorded pairs in `tests/support/historian_pairs/`).
+After a new `view_ready` and stored view follow the historian's answer, the probe applies
+that delta with a small calibration turn, then sizes a filler prompt using the
+calibration request's serialized byte count. It targets 90% of the 12,000-token window
+and requires the fake provider's measured input usage to fall in 86–94%, below Magic
+Context's emergency band at 95%. A calibration turn already in 86–94% serves as the
+forcing step itself. A model-change request cannot be used here: plan-driven sessions
+freeze the model at admission and reject a different model on later `session.send`s.
+
+A historian publish adds a summary without rebuilding Magic Context's history head.
+The high-usage step asks Magic Context to rebuild that head (a hard fold), taking the
+summary into its baseline. Baseline
+coverage is the last message ordinal included in that rebuilt history head; a cut
+can advance only as far as a safe restart point within that coverage. The probe drives up to ten
+ordinary turns (or 300 seconds) until a view with a cut is applied, rather than stopping
+at the first stored, possibly non-cutting, view. Missing cuts are failures, not a reason
+to weaken the assertions or raise usage into the emergency band.
+
+The report names the runner's `session_ref` sent to Magic Context and each observed
+stored view's version, `cut`, and public `covers_through`. The engine retains only its
+applied and pending views, so a background sampler also records views during turns;
+the report includes `view_ready` announcement headers. Baseline coverage has no
+supported external read and is marked unavailable, never inferred from `covers_through`
+or debug logs. The rig enables ck-mc debug logs and prints ride/fold/view lines plus the
+runner's durable compaction state around the forcing step. The runner does not log
+successful ride RPC parameters; the report states that limitation instead of claiming
+the fake provider's measured usage proves an RPC was sent. No model-change ride is
+requested by this scenario.
+
+Named checks cover the cut, the new lineage (the identity of the retained history)
+and window start, `before_lineage_start`
+refusal, native marker in OpenCode's database but not `session.read`, and no dropped
+prompt or tag at the model, with retained tags unchanged. For exact post-cut tag
+comparison (including duplicates), the fake provider holds its response while the probe
+reads the session with the lineage ID from `session.head`, so a concurrent cut refuses
+the read instead of silently mixing histories, and waits for the current user prompt to appear.
+This excludes the new assistant response by timing, not by filtering read entries.
+The probe then releases the response and compares the rendered tag prefixes to the read
+tags. It stops on a failed fold check, preserving evidence rather than proceeding to
+overflow and restart scenarios after a missing cut or other failure.
 
 The Linux driver builds Magic Context at `25033e7e2602e16f2e3a8032691698de9152ca4f`
 (`ck-mc 0.49.19`, with llm-runner 0.7.0) in a job-private checkout, stamps

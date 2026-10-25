@@ -49,9 +49,29 @@ pub struct State {
     pub window: Option<u64>,
     /// A window per model name that replaces `window` for requests naming it.
     pub windows: std::collections::BTreeMap<String, u64>,
+    /// Pause one ordinary response so the probe can read the same finished window
+    /// the request saw, before the new assistant response becomes part of it.
+    hold_next: Option<(std::sync::mpsc::Receiver<()>, Arc<AtomicBool>)>,
 }
 
 pub type Shared = Arc<Mutex<State>>;
+
+pub struct ResponseHold {
+    release: std::sync::mpsc::Sender<()>,
+    pending: Arc<AtomicBool>,
+}
+
+impl ResponseHold {
+    pub fn pending(&self) -> bool {
+        self.pending.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for ResponseHold {
+    fn drop(&mut self) {
+        let _ = self.release.send(());
+    }
+}
 
 /// About four bytes per token, rounded up, as providers' tokenizers average on
 /// English text.
@@ -99,6 +119,15 @@ impl Model {
 
     pub fn seen(&self) -> Vec<Seen> {
         self.shared.lock().unwrap().seen.clone()
+    }
+
+    pub fn hold_next_response(&self) -> ResponseHold {
+        let (release, wait) = std::sync::mpsc::channel();
+        let pending = Arc::new(AtomicBool::new(true));
+        let mut state = self.shared.lock().unwrap();
+        assert!(state.hold_next.is_none(), "a response is already held");
+        state.hold_next = Some((wait, pending.clone()));
+        ResponseHold { release, pending }
     }
 }
 
@@ -148,7 +177,7 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     let input_tokens = tokens(serialized.len());
     let prompt = last_user_text(&messages);
     let historian = super::mc_historian::parse(&prompt);
-    let (status, payload, content_type) = {
+    let (status, payload, content_type, held) = {
         let mut state = shared.lock().unwrap();
         let window = body["model"]
             .as_str()
@@ -173,7 +202,11 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
             max_tokens: body["max_tokens"].as_u64(),
             historian: historian.filter(|_| refusal.is_none()),
         });
-        match refusal {
+        let held = historian
+            .is_none()
+            .then(|| state.hold_next.take())
+            .flatten();
+        let (status, payload, content_type) = match refusal {
             Some(text) => (
                 400,
                 json!({"error":{"message":text,"type":"invalid_request_error","code":"context_length_exceeded"}}).to_string(),
@@ -193,12 +226,51 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                 payload.push_str("data: [DONE]\n\n");
                 (200, payload, "text/event-stream")
             }
-        }
+        };
+        (status, payload, content_type, held)
     };
+    if let Some((held, pending)) = held {
+        let _ = held.recv_timeout(Duration::from_secs(30));
+        pending.store(false, Ordering::SeqCst);
+    }
     let response = tiny_http::Response::from_string(payload)
         .with_status_code(status)
         .with_header(tiny_http::Header::from_bytes("Content-Type", content_type).unwrap());
     let _ = request.respond(response);
+}
+
+#[test]
+fn an_ordinary_response_can_be_held_after_recording_its_request() {
+    use std::io::{Read, Write};
+    let model = Model::start(12_000);
+    let hold = model.hold_next_response();
+    let mut stream = std::net::TcpStream::connect(&model.address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let body = json!({"model": "fake", "messages": [{"role": "user", "content": "§9§ after the cut"}], "stream": true}).to_string();
+    write!(stream, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while model.seen().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let seen = model.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].model, "fake");
+    assert!(!seen[0].overflowed);
+    assert!(hold.pending());
+    let mut byte = [0];
+    assert!(matches!(
+        stream.read(&mut byte).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ));
+    drop(hold);
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.contains("Acknowledged; I read 1 messages."));
 }
 
 #[test]

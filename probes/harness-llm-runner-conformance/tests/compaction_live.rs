@@ -35,7 +35,7 @@ mod route;
 use cortexkit_role_llm_runner_conformance::{Reply, RunnerRoute};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -74,6 +74,17 @@ impl Report {
         if entry.0 != Some(Outcome::Failed) {
             entry.0 = Some(outcome);
         }
+    }
+    fn check(&mut self, point: u8, name: &str, passed: bool, evidence: impl Into<String>) {
+        self.mark(
+            point,
+            if passed {
+                Outcome::Passed
+            } else {
+                Outcome::Failed
+            },
+            format!("{name}={passed}: {}", evidence.into()),
+        );
     }
     fn step(&mut self, text: impl Into<String>) {
         let text = text.into();
@@ -209,7 +220,7 @@ async fn read_all(route: &route::Route) -> Result<Value, Value> {
     call(
         route,
         "session.read",
-        json!({"from_ordinal": from, "limit": 1000}),
+        json!({"from_ordinal": from, "limit": 1000, "lineage_id": meta["lineage_id"]}),
     )
     .await
 }
@@ -240,6 +251,34 @@ fn filler(turn: usize, bytes: usize) -> String {
 /// this much filler.
 const FOLD_TURNS: usize = 24;
 const FOLD_FILLER: usize = 800;
+
+fn in_force_band(tokens: u64) -> bool {
+    (WINDOW * 86..=WINDOW * 94).contains(&(tokens * 100))
+}
+
+fn force_filler(turn: usize, previous_request_bytes: usize) -> String {
+    // Aim at 90%, allowing 128 tokens for the previous assistant reply, the new
+    // message's JSON framing and its tag prefix. The measured request must still
+    // land in 86–94%; at 95% Magic Context's emergency behavior would muddy the cut.
+    let bytes = (WINDOW * 90 / 100 * 4) as usize;
+    filler(turn, bytes.saturating_sub(previous_request_bytes + 512))
+}
+
+#[test]
+fn force_band_excludes_emergency_usage_and_filler_targets_its_middle() {
+    assert!(!in_force_band(10_319));
+    assert!(in_force_band(10_320));
+    assert!(in_force_band(11_280));
+    assert!(!in_force_band(11_281));
+    assert!(!in_force_band(11_400));
+    let previous_bytes = 8_000;
+    let prompt = force_filler(12, previous_bytes);
+    let estimated = mc_model::tokens(previous_bytes + 512 + prompt.len());
+    assert!(
+        in_force_band(estimated),
+        "estimated input tokens: {estimated}"
+    );
+}
 
 /// Every runner session record in the harness store: `(session_ref, record)`.
 fn runner_sessions(rig: &mc_rig::Rig) -> Vec<(String, Value)> {
@@ -285,6 +324,72 @@ fn stored_views(rig: &mc_rig::Rig, session_ref: &str) -> Vec<(u64, Value)> {
         .collect()
 }
 
+struct ViewTrace {
+    views: Arc<std::sync::Mutex<BTreeMap<u64, Value>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ViewTrace {
+    fn start(rig: Arc<mc_rig::Rig>, session_ref: String) -> Self {
+        let views = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let copy = views.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                // The engine keeps only applied and pending views. Sample during
+                // turns too, before a later version can replace the pending view.
+                for (version, view) in stored_views(&rig, &session_ref) {
+                    if copy.lock().unwrap().insert(version, view.clone()).is_none() {
+                        eprintln!("[view] {}", view_evidence(version, &view));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        Self { views, task }
+    }
+
+    fn report(&self, rig: &mc_rig::Rig, session_ref: &str, report: &mut Report) {
+        let mut views = self.views.lock().unwrap();
+        views.extend(stored_views(rig, session_ref));
+        for (version, view) in views.iter() {
+            report.note(7, view_evidence(*version, view));
+        }
+    }
+}
+
+impl Drop for ViewTrace {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn view_evidence(version: u64, view: &Value) -> String {
+    format!("stored view version={version} cut={} covers_through={} baseline_coverage=unavailable (no supported external read)", view["cut"], view["covers_through"])
+}
+
+fn ride_evidence(rig: &mc_rig::Rig, session_ref: &str) -> Value {
+    let state: Vec<_> = rig.query("SELECT session, high_water, seq, provider, applied_version, pending_version, marker_done FROM runner_compaction_state")
+        .into_iter().filter(|r| r[0] == session_ref).collect();
+    let events: Vec<_> = rig
+        .query("SELECT session, tokens FROM runner_compaction_event ORDER BY id")
+        .into_iter()
+        .filter(|r| r[0] == session_ref)
+        .collect();
+    json!({"harness": compaction_state(rig, session_ref), "engine_state": state, "queued_events": events})
+}
+
+fn fold_logs(rig: &mc_rig::Rig, report: &mut Report) {
+    let mut lines = BTreeSet::new();
+    for needle in ["ride", "fold", "view", "coverage", "model_change"] {
+        for line in rig.mc_log_lines(needle) {
+            if lines.insert(line.clone()) {
+                report.note(7, format!("ck-mc debug: `{line}`"));
+            }
+        }
+    }
+    report.note(7, "ride observability: the runner does not log successful compaction.ride RPC parameters; this force-band scenario does not request a model-change ride");
+}
+
 /// Every part's tag in a read page, keyed by message id and part key, with the
 /// entry's ordinal.
 fn tags_of(page: &Value) -> BTreeMap<(String, String), (u64, Option<String>)> {
@@ -306,6 +411,67 @@ fn tags_of(page: &Value) -> BTreeMap<(String, String), (u64, Option<String>)> {
         }
     }
     out
+}
+
+/// Extract rendered prefixes from provider text, retaining duplicates so a repeated
+/// part cannot pass the equality check merely because its tag is in the read page.
+fn rendered_tags(messages: &str) -> Vec<String> {
+    fn prefixes(text: &str, out: &mut Vec<String>) {
+        for line in text.lines() {
+            let Some(rest) = line.strip_prefix('§') else {
+                continue;
+            };
+            let Some((number, _)) = rest.split_once("§ ") else {
+                continue;
+            };
+            if !number.starts_with('0')
+                && !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit())
+            {
+                out.push(format!("§{number}§"));
+            }
+        }
+    }
+    let messages: Value =
+        serde_json::from_str(messages).expect("recorded provider messages are JSON");
+    let mut tags = Vec::new();
+    for message in messages.as_array().into_iter().flatten() {
+        match &message["content"] {
+            Value::String(text) => prefixes(text, &mut tags),
+            Value::Array(parts) => {
+                for text in parts.iter().filter_map(|part| part["text"].as_str()) {
+                    prefixes(text, &mut tags);
+                }
+            }
+            _ => {}
+        }
+    }
+    tags.sort();
+    tags
+}
+
+#[test]
+fn provider_tag_prefixes_preserve_multiplicity_and_ignore_body_mentions() {
+    let messages = json!([
+        {"role": "user", "content": [{"type": "text", "text": "§9§ a user part mentions §77§ inline"}, {"type": "text", "text": "§10§ another part"}]},
+        {"role": "assistant", "content": "§9§ duplicated part\n\n§11§ merged part\n§0§ invalid\n§01§ invalid\n§-1§ invalid\n§12§no space"}
+    ]);
+    assert_eq!(
+        rendered_tags(&messages.to_string()),
+        ["§10§", "§11§", "§9§", "§9§"]
+    );
+}
+
+#[test]
+fn named_check_results_keep_a_failure_when_another_conjunct_passes() {
+    let mut report = Report::default();
+    report.check(7, "head_cut_present", false, "no cut");
+    report.check(7, "lineage_changed", true, "new lineage");
+    assert!(report.failed());
+    let rendered = report.render("test");
+    assert!(rendered.contains("Point 7: failed"));
+    assert!(rendered.contains("head_cut_present=false: no cut"));
+    assert!(rendered.contains("lineage_changed=true: new lineage"));
 }
 
 /// The text of an entry's text parts.
@@ -348,7 +514,13 @@ async fn fold(
         );
         return;
     };
+    report.note(
+        7,
+        format!("Magic Context session_id (runner session_ref): {session_ref}"),
+    );
+    let trace = ViewTrace::start(rig.clone(), session_ref.clone());
     let start = model.seen().len();
+    let announcements_before = rig.events_ending(view_ready).len();
     // The session's lineage and window start before any cut, so the cut this fold should
     // cause can be told apart from a session that never moved.
     let before_cut = head(route).await.ok();
@@ -403,6 +575,8 @@ async fn fold(
                 "the historian child was sent to the owning session's runner, which refused it before any model request; no view, cut or native marker followed",
             );
         }
+        trace.report(rig, &session_ref, report);
+        fold_logs(rig, report);
         return;
     };
     let request = &seen[at];
@@ -434,117 +608,270 @@ async fn fold(
         ),
     );
 
-    // Magic Context now builds a view that replaces those messages with the summary
-    // (its "compartment"). The runner must store that view before applying it, and
-    // must not write OpenCode's compaction marker until the view is applied.
-    //
-    // A view is applied at a model step, so the probe keeps sending ordinary turns, as a
-    // real session would, until the view shows as applied. Polling alone would wait for
-    // a step that never comes: the runner renders a window when a view arrives, and the
-    // OpenCode plugin swaps that render in at the session's next step.
+    // A historian publish adds a summary without rebuilding the history head.
+    // A request in the force band asks Magic Context to rebuild the head with
+    // that summary included, advancing the covered ordinal and permitting a cut.
+    // Plan-driven sessions freeze their model at admission, so changing the model
+    // on a later session.send is not a legal way to request that rebuild.
     let applied_before = applied_version(rig, &session_ref);
-    let newer = |rig: &mc_rig::Rig| {
+    let newer = || {
         stored_views(rig, &session_ref)
             .into_iter()
             .map(|(v, _)| v)
             .filter(|v| Some(*v) > applied_before)
             .max()
     };
-
-    /// How many ordinary turns the probe sends while waiting for a view to apply, and how
-    /// long it waits in total before giving up.
-    const APPLY_TURNS: usize = 10;
-    const APPLY_LIMIT: Duration = Duration::from_secs(300);
-
-    let announced_at = std::time::Instant::now();
-    let started = std::time::Instant::now();
-    let mut announced_within = None;
-    let mut applied_within = None;
-    let mut apply_turns = 0;
-    while started.elapsed() < APPLY_LIMIT && newer(rig).is_none() && apply_turns < APPLY_TURNS {
-        apply_turns += 1;
-        let (_, _, status) = turn(route, &filler(*n, 200), &format!("t{n}"), false).await;
-        report.step(format!(
-            "apply turn {n} ({apply_turns} of {APPLY_TURNS}): run={} after {}s; view announced yet: {}",
-            state_of(&status),
-            started.elapsed().as_secs(),
-            announced_within.is_some()
-        ));
-        *n += 1;
-        if announced_within.is_none() && !rig.events_ending(view_ready).is_empty() {
-            announced_within = Some(announced_at.elapsed());
-            report.note(
-                7,
-                format!(
-                    "Magic Context announced the view {}s after the historian's answer, on apply turn {apply_turns}; advance notices seen by then: {}",
-                    announced_at.elapsed().as_secs(),
-                    rig.events_ending(advanced).len()
-                ),
-            );
-        }
-        if newer(rig).is_some() {
-            applied_within = Some(announced_at.elapsed());
-        }
+    let published = until(Duration::from_secs(90), || {
+        rig.events_ending(view_ready).len() > announcements_before && newer().is_some()
+    })
+    .await;
+    report.check(
+        7,
+        "historian_view_published",
+        published,
+        format!(
+            "view_ready count {} -> {}; stored version {:?}; advance notices {}",
+            announcements_before,
+            rig.events_ending(view_ready).len(),
+            newer(),
+            rig.events_ending(advanced).len()
+        ),
+    );
+    if !published {
+        trace.report(rig, &session_ref, report);
+        fold_logs(rig, report);
+        return;
     }
-    let Some(version) = newer(rig) else {
-        // What became of the historian child's run, from the runner's own records.
-        let runs: Vec<String> = rig
-            .query("SELECT session_ref, record FROM harness_runner_run")
-            .iter()
-            .filter(|row| row[0] != session_ref.as_str())
-            .filter_map(|row| serde_json::from_str::<Value>(row[1].as_str()?).ok())
-            .map(|run| format!("{} {}", run["run_id"], run["state"]))
-            .collect();
-        report.note(
+
+    // First apply the published delta with a small turn. Its provider request is
+    // the size baseline for the filler; using the pre-publish request would count
+    // messages that the summary may have already replaced.
+    let calibration_start = model.seen().len();
+    let (_, _, status) = turn(route, &filler(*n, 200), &format!("t{n}"), false).await;
+    report.step(format!(
+        "post-publish calibration turn {n}: run={}",
+        state_of(&status)
+    ));
+    *n += 1;
+    let calibration = model.seen()[calibration_start..]
+        .iter()
+        .find(|s| s.historian.is_none())
+        .cloned();
+    report.check(
+        7,
+        "calibration_turn_completed",
+        state_of(&status) == "completed",
+        format!("{status:?}"),
+    );
+    let Some(calibration) = calibration else {
+        report.check(
             7,
-            format!("the historian child's runs, as the runner recorded them: {runs:?}"),
+            "calibration_request_observed",
+            false,
+            "no ordinary provider request",
         );
-        report.note(
-            7,
-            format!(
-                "over {apply_turns} ordinary turns the view was announced: {announced_within:?}; view_ready events seen: {}",
-                rig.events_ending(view_ready).len()
-            ),
-        );
-        report.mark(
-            7,
-            Outcome::Failed,
-            format!(
-                "no view newer than {applied_before:?} was stored within {apply_turns} turns or {APPLY_LIMIT:?} of the historian's answer"
-            ),
-        );
+        trace.report(rig, &session_ref, report);
+        fold_logs(rig, report);
         return;
     };
-    report.step(format!(
-        "view {version} stored {applied_within:?} after the historian's answer, over {apply_turns} apply turn(s)"
-    ));
-    let marker_before = compaction_state(rig, &session_ref)["marker"].clone();
-    let page_before = read_all(route).await.ok();
-    // A stored view is applied at the next model step boundary; one more turn crosses
-    // it, and the marker is written once the host is idle again.
-    let mark = model.seen().len();
-    let (_, _, status) = turn(route, &filler(*n, 200), &format!("t{n}"), false).await;
-    report.step(format!("apply turn {n}: run={}", state_of(&status)));
-    *n += 1;
+    report.note(
+        7,
+        format!(
+            "calibration measured input_tokens={} of {WINDOW}; model={}",
+            calibration.input_tokens, calibration.model
+        ),
+    );
+    report.note(
+        7,
+        format!(
+            "durable compaction state before force-band step: {}",
+            ride_evidence(rig, &session_ref)
+        ),
+    );
+    let forcing = if in_force_band(calibration.input_tokens) {
+        calibration
+    } else {
+        if state_of(&status) != "completed"
+            || calibration.overflowed
+            || calibration.input_tokens > WINDOW * 94 / 100
+        {
+            report.check(
+                7,
+                "calibration_below_emergency_band",
+                false,
+                format!(
+                    "input_tokens={}, overflowed={}",
+                    calibration.input_tokens, calibration.overflowed
+                ),
+            );
+            trace.report(rig, &session_ref, report);
+            fold_logs(rig, report);
+            return;
+        }
+        let request_start = model.seen().len();
+        let prompt = force_filler(*n, calibration.messages.len());
+        let (_, _, status) = turn(route, &prompt, &format!("t{n}"), false).await;
+        report.step(format!(
+            "force-band turn {n}: run={}; filler_bytes={}",
+            state_of(&status),
+            prompt.len()
+        ));
+        *n += 1;
+        report.check(
+            7,
+            "force_turn_completed",
+            state_of(&status) == "completed",
+            format!("{status:?}"),
+        );
+        let requests: Vec<_> = model.seen()[request_start..]
+            .iter()
+            .filter(|s| s.historian.is_none())
+            .cloned()
+            .collect();
+        report.check(
+            7,
+            "force_request_count",
+            requests.len() == 1,
+            format!("{} ordinary requests", requests.len()),
+        );
+        let Some(request) = requests.into_iter().next() else {
+            trace.report(rig, &session_ref, report);
+            fold_logs(rig, report);
+            return;
+        };
+        request
+    };
+    report.note(
+        7,
+        format!(
+            "durable compaction state after force-band step: {}",
+            ride_evidence(rig, &session_ref)
+        ),
+    );
+    report.check(
+        7,
+        "force_usage_in_86_94_percent",
+        in_force_band(forcing.input_tokens),
+        format!(
+            "measured input_tokens={} of {WINDOW} ({:.2}%); model={}",
+            forcing.input_tokens,
+            forcing.input_tokens as f64 * 100.0 / WINDOW as f64,
+            forcing.model
+        ),
+    );
+    report.check(
+        7,
+        "force_request_not_overflowed",
+        !forcing.overflowed,
+        format!("measured input_tokens={}", forcing.input_tokens),
+    );
+    if report.failed() {
+        trace.report(rig, &session_ref, report);
+        fold_logs(rig, report);
+        return;
+    }
+
+    // Applying a cutting view needs a model step; waiting for storage alone can
+    // stop at a non-cutting delta. Keep crossing boundaries until a cutting view
+    // is actually applied, without relaxing the cut requirement on timeout.
+    const APPLY_TURNS: usize = 10;
+    const APPLY_LIMIT: Duration = Duration::from_secs(300);
+    let started = std::time::Instant::now();
+    let mut version = None;
+    let mut page_before = None;
+    let mut marker_before = Value::Null;
+    let mut apply_turns = 0;
+    while started.elapsed() < APPLY_LIMIT && apply_turns < APPLY_TURNS {
+        let before_step = read_all(route).await.ok();
+        let before_marker = compaction_state(rig, &session_ref)["marker"].clone();
+        let (_, _, status) = turn(
+            route,
+            &format!("Cut boundary {n}."),
+            &format!("t{n}"),
+            false,
+        )
+        .await;
+        let completed = state_of(&status) == "completed";
+        apply_turns += 1;
+        report.step(format!(
+            "apply turn {n} ({apply_turns} of {APPLY_TURNS}): run={} after {}s; stored {:?}, applied {:?}, head {:?}",
+            state_of(&status),
+            started.elapsed().as_secs(),
+            newer(),
+            applied_version(rig, &session_ref),
+            head(route).await
+        ));
+        *n += 1;
+        if !completed {
+            report.check(7, "cut_driver_turn_completed", false, format!("{status:?}"));
+            trace.report(rig, &session_ref, report);
+            fold_logs(rig, report);
+            return;
+        }
+        let applied = applied_version(rig, &session_ref);
+        if let Some((v, _)) = stored_views(rig, &session_ref)
+            .into_iter()
+            .find(|(v, view)| Some(*v) == applied && !view["cut"].is_null())
+        {
+            version = Some(v);
+            page_before = before_step;
+            marker_before = before_marker;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    trace.report(rig, &session_ref, report);
+    for event in rig.events_ending(view_ready) {
+        report.note(
+            7,
+            format!("view_ready announcement headers: {:?}", event.headers),
+        );
+    }
+    fold_logs(rig, report);
+    report.check(7, "cutting_view_applied", version.is_some(), format!("applied cut version={version:?} after force-band step and {apply_turns} ordinary turns (limit {APPLY_TURNS}, {APPLY_LIMIT:?})"));
+    let Some(version) = version else {
+        return;
+    };
     until(Duration::from_secs(20), || {
-        !compaction_state(rig, &session_ref)["marker"].is_null()
+        compaction_state(rig, &session_ref)["marker"]["version"] == version
     })
     .await;
     let applied = applied_version(rig, &session_ref);
     let marker = compaction_state(rig, &session_ref)["marker"].clone();
     let through = marker["written"]["through_ordinal"].as_u64();
-    report.mark(
+    let view_through = stored_views(rig, &session_ref)
+        .into_iter()
+        .find(|(v, _)| *v == version)
+        .and_then(|(_, view)| view["cut"]["through_ordinal"].as_u64());
+    report.check(
         7,
-        if marker_before.is_null() && applied == Some(version) && marker["version"] == version {
-            Outcome::Passed
-        } else {
-            Outcome::Failed
-        },
-        format!(
-            "view {version} was stored with no native marker written ({}); the apply turn applied version {applied:?} and the marker was then recorded for version {} through ordinal {through:?}",
-            marker_before.is_null(),
-            marker["version"]
-        ),
+        "marker_absent_before_apply",
+        marker_before["version"] != version,
+        format!("before the applying step: {marker_before}"),
+    );
+    report.check(
+        7,
+        "applied_version_matches_cut",
+        applied == Some(version),
+        format!("cut view {version}, applied {applied:?}"),
+    );
+    report.check(
+        7,
+        "marker_version_matches_cut",
+        marker["version"] == version,
+        format!("marker {marker}"),
+    );
+    report.check(
+        7,
+        "marker_has_cut_ordinal",
+        through.is_some(),
+        format!("through_ordinal={through:?}"),
+    );
+    report.check(
+        7,
+        "marker_matches_view_cut",
+        through.is_some() && through == view_through,
+        format!("view {version} cut through={view_through:?}, marker through={through:?}"),
     );
     let Some(through) = through else {
         return;
@@ -553,28 +880,75 @@ async fn fold(
     // leaves out every message through the cut. The shim only inserts the view's
     // replacement in front of the retained tail, so a dropped message's text or tag
     // can only reach the model if OpenCode itself still sends it.
-    let (_, _, status) = turn(
-        route,
-        "The first turn after the cut.",
-        &format!("t{n}"),
-        false,
-    )
-    .await;
+    // Read while the provider holds its response. A read after completion also
+    // contains the new assistant reply, which was never input to this request.
+    let mark = model.seen().len();
+    let release = model.hold_next_response();
+    let send_id = format!("t{n}");
+    let ((_, _, status), (page_after, snapshot_held)) = tokio::join!(
+        turn(route, "The first turn after the cut.", &send_id, false),
+        async {
+            let received = until(Duration::from_secs(20), || {
+                model.seen()[mark..].iter().any(|s| s.historian.is_none())
+            })
+            .await;
+            let mut page = None;
+            if received {
+                // Finished-message ingestion is asynchronous. The held response
+                // leaves time for the current user prompt to reach session.read.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while tokio::time::Instant::now() < deadline {
+                    let candidate = read_all(route).await.ok();
+                    if candidate.as_ref().is_some_and(|page| {
+                        page["messages"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|entry| {
+                                texts(entry)
+                                    .iter()
+                                    .any(|t| t == "The first turn after the cut.")
+                            })
+                    }) {
+                        page = candidate;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            let snapshot_held = page.is_some() && release.pending();
+            drop(release);
+            (page, snapshot_held)
+        }
+    );
     report.step(format!(
         "turn {n} after the marker: run={}",
         state_of(&status)
     ));
+    report.check(
+        7,
+        "post_cut_turn_completed",
+        state_of(&status) == "completed",
+        format!("{status:?}"),
+    );
+    report.check(
+        7,
+        "post_cut_snapshot_while_held",
+        snapshot_held,
+        "session.read returned before the provider released its new assistant response",
+    );
     *n += 1;
     let after: Vec<_> = model.seen()[mark..]
         .iter()
         .filter(|s| s.historian.is_none())
         .cloned()
         .collect();
-    let page_after = read_all(route).await.ok();
     let (Some(before), Some(after_page), Some(last)) = (page_before, page_after, after.last())
     else {
-        report.note(
+        report.check(
             7,
+            "post_cut_snapshot_available",
+            false,
             "the reads or the request after the marker were not available",
         );
         return;
@@ -597,6 +971,10 @@ async fn fold(
         })
         .count();
     let (tags_before, tags_after) = (tags_of(&before), tags_of(&after_page));
+    let retained_parts = tags_before
+        .values()
+        .filter(|(ordinal, _)| *ordinal > through)
+        .count();
     let retained_same = tags_before
         .iter()
         .filter(|(_, (ordinal, _))| *ordinal > through)
@@ -637,33 +1015,86 @@ async fn fold(
     );
     let native = rig.native_marker();
     let native_written = native.is_some();
-    report.mark(
+    report.check(7, "head_cut_present", cut_present, format!("{head_now:?}"));
+    report.check(
         7,
-        if cut_present && lineage_moved && window_moved && refused_below && native_written {
-            Outcome::Passed
-        } else {
-            Outcome::Failed
-        },
+        "lineage_changed",
+        lineage_moved,
+        format!("{lineage_before:?} -> {lineage_after:?}"),
+    );
+    report.check(
+        7,
+        "window_start_advanced",
+        window_moved && first_after == Some(through + 1),
+        format!("first_ordinal {first_before:?} -> {first_after:?}, marker through={through}"),
+    );
+    report.check(
+        7,
+        "read_below_start_refused",
+        refused_below,
+        "read from 0 refused before_lineage_start",
+    );
+    report.check(
+        7,
+        "native_marker_in_opencode",
+        native_written,
+        format!("{native:?}"),
+    );
+    let no_native_in_read = after_page["messages"].as_array().is_some_and(|messages| {
+        messages.iter().all(|e| {
+            e["message"]["info"]["summary"] != true
+                && !e["message"]["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|p| p["type"] == "compaction")
+        })
+    });
+    report.check(
+        7,
+        "no_native_marker_in_read",
+        no_native_in_read,
+        "session.read exposes no summary or compaction part",
+    );
+    report.check(
+        7,
+        "dropped_prompts_observed",
+        !dropped_text.is_empty(),
+        format!("{} prompts through {through}", dropped_text.len()),
+    );
+    report.check(
+        7,
+        "no_dropped_prompt_at_model",
+        leaked == 0,
         format!(
-            "after the marker the session's head reports cut present: {cut_present}; first_ordinal {first_after:?} (was {first_before:?}); the lineage moved: {lineage_moved}; a read from ordinal 0 was refused `before_lineage_start`: {refused_below}; OpenCode's own database holds a native compaction marker pair: {native_written} ({})",
-            native
-                .as_ref()
-                .map(|n| n["database"].to_string())
-                .unwrap_or_else(|| "no host database or no summary message".into())
+            "{leaked} of {} dropped prompts reached the model",
+            dropped_text.len()
         ),
     );
-
-    report.mark(
+    report.check(
         7,
-        if leaked == 0 && retained_same && tags_sent == 0 {
-            Outcome::Passed
-        } else {
-            Outcome::Failed
-        },
+        "retained_parts_observed",
+        retained_parts > 0,
+        format!("{retained_parts} parts above {through}"),
+    );
+    report.check(
+        7,
+        "retained_tags_unchanged",
+        retained_same,
+        "retained parts kept their original ordinal and tag",
+    );
+    report.check(
+        7,
+        "dropped_tags_observed",
+        !dropped_tags.is_empty(),
+        format!("{} tags through {through}", dropped_tags.len()),
+    );
+    report.check(
+        7,
+        "no_dropped_tag_at_model",
+        tags_sent == 0,
         format!(
-            "after the marker OpenCode's provider request held {} messages; of the probe's {} prompts through ordinal {through}, {leaked} reached the model; retained parts kept their tags on re-read: {retained_same}; of the {} dropped parts' tags, {tags_sent} reached the model",
-            last.message_count,
-            dropped_text.len(),
+            "{tags_sent} of {} dropped tags reached the model",
             dropped_tags.len()
         ),
     );
@@ -671,25 +1102,24 @@ async fn fold(
     // The tags the model saw after the cut must be the tags the session serves for the
     // same parts at or above the window's start. A mismatch means the plugin numbered
     // the window differently from what the runner reports.
-    let served_after: Vec<String> = tags_of(&after_page)
+    let mut served_after: Vec<String> = tags_of(&after_page)
         .into_values()
         .filter_map(|(_, tag)| tag)
         .collect();
-    let mismatched: Vec<&String> = served_after
-        .iter()
-        .filter(|tag| !last.messages.contains(tag.as_str()))
-        .collect();
-    report.mark(
+    served_after.sort();
+    let model_tags = rendered_tags(&last.messages);
+    report.check(
         7,
-        if !served_after.is_empty() && mismatched.is_empty() {
-            Outcome::Passed
-        } else {
-            Outcome::Failed
-        },
+        "post_cut_tags_nonempty",
+        !served_after.is_empty(),
+        format!("tags at or above {first_after:?}: {served_after:?}"),
+    );
+    report.check(
+        7,
+        "post_cut_tags_equal",
+        model_tags == served_after,
         format!(
-            "after the cut the session serves {} tags at or above ordinal {first_after:?}; {} of them were not in the provider request ({}); mismatched: {mismatched:?}",
-            served_after.len(),
-            mismatched.len(),
+            "session.read={served_after:?}; model={model_tags:?}; {} provider messages",
             last.message_count
         ),
     );
@@ -773,7 +1203,7 @@ async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut 
     // runner with the scripted model) summarizes the session's oldest messages, and
     // the view carrying that summary replaces them in what the model is sent.
     fold(rig, model, &route, report, &mut n, advanced, view_ready).await;
-    if std::env::var_os("MC_LIVE_FOLD_ONLY").is_some() {
+    if report.failed() || std::env::var_os("MC_LIVE_FOLD_ONLY").is_some() {
         return;
     }
 
@@ -1148,7 +1578,8 @@ fn check_reads_and_notices(
         return;
     };
     let messages = page["messages"].as_array().cloned().unwrap_or_default();
-    let mut problems = Vec::new();
+    let mut key_problems = Vec::new();
+    let mut unfinished = Vec::new();
     for entry in &messages {
         let parts = entry["message"]["parts"].as_array().map_or(0, Vec::len);
         let tags = entry["tags"].as_array().cloned().unwrap_or_default();
@@ -1158,13 +1589,13 @@ fn check_reads_and_notices(
             .collect();
         let expected: Vec<String> = (0..parts).map(|i| i.to_string()).collect();
         if keys != expected {
-            problems.push(format!("ordinal {}: part keys {keys:?}", entry["ordinal"]));
+            key_problems.push(format!("ordinal {}: part keys {keys:?}", entry["ordinal"]));
         }
         let role = entry["message"]["info"]["role"]
             .as_str()
             .unwrap_or_default();
         if role == "assistant" && !entry["message"]["info"]["time"]["completed"].is_number() {
-            problems.push(format!("ordinal {} is unfinished", entry["ordinal"]));
+            unfinished.push(entry["ordinal"].clone());
         }
     }
     let tagged = messages
@@ -1172,17 +1603,29 @@ fn check_reads_and_notices(
         .flat_map(|e| e["tags"].as_array().cloned().unwrap_or_default())
         .filter(|t| t.get("tag").is_some())
         .count();
-    report.mark(
+    report.check(
         4,
-        if problems.is_empty() && !messages.is_empty() {
-            Outcome::Passed
-        } else {
-            Outcome::Failed
-        },
-        format!(
-            "first read: {} finished entries, {tagged} tagged parts, one tag row per part with decimal keys; problems: {problems:?}",
-            messages.len()
-        ),
+        "read_nonempty",
+        !messages.is_empty(),
+        format!("{} entries", messages.len()),
+    );
+    report.check(
+        4,
+        "read_finished",
+        unfinished.is_empty(),
+        format!("unfinished ordinals: {unfinished:?}"),
+    );
+    report.check(
+        4,
+        "read_part_keys",
+        key_problems.is_empty(),
+        format!("one tag row per part with decimal keys; problems: {key_problems:?}"),
+    );
+    report.check(
+        4,
+        "read_tagged",
+        tagged > 0,
+        format!("{tagged} tagged parts"),
     );
     let subject = format!("ck.{account}.event.thalamus-harness.compaction.advanced.v1");
     let well_formed = !notices.is_empty()

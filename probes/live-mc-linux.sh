@@ -156,6 +156,34 @@ teardown_status=$?
 set -e
 printf 'live test exit status: %s; teardown exit status: %s\n' "$status" "$teardown_status" \
     | tee "$evidence/status.txt"
+
+# The private runtime tree is removed by the EXIT trap. Print diagnostic lines
+# before cleanup; the build server returns output, not the files it produced.
+python3 - "$evidence" "$status" "$teardown_status" <<'PY'
+import pathlib, re, sys
+evidence = pathlib.Path(sys.argv[1])
+live = (evidence / 'live.log').read_text(errors='replace')
+roots = [pathlib.Path(p) for p in re.findall(r'private run folder (.+)', live)]
+failed = sys.argv[2:] != ['0', '0']
+out = []
+for root in roots:
+    logs = sorted(p for p in root.rglob('*') if p.is_file()
+                  and ('.log' in p.name or 'logs' in p.relative_to(root).parts))
+    for path in logs:
+        lines = path.read_text(errors='replace').splitlines()
+        out.append(f'KEPT_LOG {path.relative_to(root)}: {len(lines)} lines')
+        out.extend(line for line in lines if re.search(r'\b(?:WARN|ERROR)\b', line, re.I))
+        if failed:
+            out.append(f'LAST_80 {path.relative_to(root)}')
+            out.extend(lines[-80:])
+if not roots:
+    out.append('No kept runtime folder was reported by the live test.')
+text = '\n'.join(out) + '\n'
+for root in roots:
+    text = text.replace(str(root), '<run>')
+(evidence / 'runtime-log-evidence.txt').write_text(text)
+print(text, end='')
+PY
 if [[ $status != 0 ]]; then
     exit "$status"
 fi
