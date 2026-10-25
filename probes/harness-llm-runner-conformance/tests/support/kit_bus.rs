@@ -216,9 +216,10 @@ impl Bus {
         client.flush().await.map_err(error)?;
         let notices = Arc::new(Mutex::new(Vec::new()));
         let captured = notices.clone();
+        let observed_root = root.to_path_buf();
         let task = tokio::spawn(async move {
             while let Some(message) = subscription.next().await {
-                let headers = message
+                let headers: BTreeMap<String, String> = message
                     .headers
                     .as_ref()
                     .map(|headers| {
@@ -233,7 +234,12 @@ impl Bus {
                             .collect()
                     })
                     .unwrap_or_default();
+                let diagnostic = std::env::var_os("THALAMUS_CONFORMANCE_PROGRESS")
+                    .map(|_| json!({"root":&observed_root,"headers":&headers}).to_string());
                 captured.lock().unwrap().push(headers);
+                if let Some(diagnostic) = diagnostic {
+                    eprintln!("KIT_ADVANCE_CAPTURE {diagnostic}");
+                }
             }
         });
         self.observers.lock().unwrap().insert(

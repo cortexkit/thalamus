@@ -50,7 +50,9 @@ A loopback OpenAI-compatible SSE provider translates the kit's `Script` without
 inventing answers. A bounded catalog of 1,024 distinct model IDs associates each
 kit session with its script, including across restarts. It selects the turn by
 the count of assistant messages in the actual incoming history, not by request
-count. Text, reasoning and tool-call parts retain their content and order.
+count. Compaction scripts instead advance by emitted answers, retaining that
+cursor across held calls and restarts, because a view can hide assistant messages.
+Text, reasoning and tool-call parts retain their content and order.
 A session whose script reports usage (`run_usage_counts_reported_steps`) runs on a
 second OpenCode provider, `conformance-anthropic` (`@ai-sdk/anthropic`), served by the
 same loopback over the Anthropic Messages protocol (`anthropic_events` in
@@ -555,14 +557,14 @@ User-command model observations use the complete HTTP requests received by the
 scripted model, including tool definitions. They do not require the legacy
 renderer to write a separate canonical-input capture: the rebuilt step path's
 requests reach the same loopback provider directly. Host-menu observations are
-real, not an assumed empty list:
-the test build queries the private OpenCode server's `GET /command` endpoint on
-host status reads. A fresh `session.head` before observation refreshes the
-capture. The endpoint is pinned in OpenCode v1.18.35's
+real, not an assumed empty list: after a fresh `session.head`, the adapter queries
+the private OpenCode server's authenticated `GET /command` endpoint directly.
+It preserves every returned command name, without filtering out unfamiliar
+provider-qualified aliases. The endpoint is pinned in OpenCode v1.18.35's
 `packages/opencode/src/server/routes/instance/httpapi/groups/instance.ts`;
-its response is an array of `Command.Info` objects. The capture records names
-only in `crash/runner-host-commands.jsonl`, never server credentials. Missing,
-malformed, or failed observations fail explicitly.
+its response is an array of `Command.Info` objects. Observations contain names
+only, never server credentials. Missing, malformed, or failed API observations
+fail explicitly rather than reusing the legacy runner trace file.
 
 The runner registers **no host menus**. The unsafe-menu case nevertheless runs
 against the actual command list and would see a bare `ctx-*` name or a

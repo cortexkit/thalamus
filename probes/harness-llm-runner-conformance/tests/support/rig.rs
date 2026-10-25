@@ -607,13 +607,14 @@ impl LlmRunnerSubject for Subject {
     ) -> Result<cortexkit_role_llm_runner_conformance::UserCommandObservation, HarnessError> {
         use cortexkit_role_llm_runner_conformance::RunnerRoute;
         let root = self.captures.lock().unwrap().root_for(session)?;
-        // A fresh owner read makes the test build query the private host's real
-        // /command endpoint. Missing or failed observations never mean no menus.
+        // Confirm recovery through the owner route, then query the same private
+        // host directly. Missing or failed menu observations never mean no menus.
         let route = self.bound_root(&root, session, &self.owner_stamp()).await?;
         match route.request("session.head", json!({})).await {
             Ok(cortexkit_role_llm_runner_conformance::Reply::Response(_)) => {}
             other => return Err(error(format!("host observation read failed: {other:?}"))),
         }
+        let host_commands = native::commands(&root, session).await?;
         let (calls, requests) = {
             let state = self.model.shared.0.lock().unwrap();
             let calls = state
@@ -640,7 +641,7 @@ impl LlmRunnerSubject for Subject {
         self.captures
             .lock()
             .unwrap()
-            .user_commands(session, calls, requests)
+            .user_commands(session, calls, requests, host_commands)
     }
     fn capabilities(&self) -> BTreeSet<Capability> {
         let mut declared = advertised(thalamus_harness_module::runner::GROUPS);

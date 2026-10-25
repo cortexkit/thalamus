@@ -35,7 +35,10 @@ pub struct CompactionScript {
     pub answer: Option<Value>,
     pub calls: Vec<cortexkit_role_llm_runner_conformance::CompactionCall>,
     pub released: usize,
+    /// Successfully emitted model answers, independent of the shortened history.
     pub answered: usize,
+    /// Serialize one session's emissions without holding the state lock over HTTP.
+    pub emitting: bool,
 }
 pub type Shared = Arc<(Mutex<State>, Condvar)>;
 
@@ -332,6 +335,7 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     let mut bytes = Vec::new();
     request.as_reader().read_to_end(&mut bytes).unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let mut compaction_answer = None;
     let answer = if request.url() == "/native-late" {
         late_results(&mut shared.0.lock().unwrap(), &body)
             .map(|answer| (answer.to_string(), "application/json"))
@@ -423,15 +427,21 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
             .map(|(session, _)| session.clone());
         // A session with a scripted compaction provider holds every model answer
         // until the case releases it.
-        if let Some(session) = session.filter(|s| state.compaction.contains_key(s)) {
+        let compaction_session = session.filter(|s| state.compaction.contains_key(s));
+        let mut compaction_turn = None;
+        let mut model_released = true;
+        if let Some(session) = &compaction_session {
             let deadline = std::time::Instant::now() + Duration::from_secs(120);
             loop {
-                let script = state.compaction.get_mut(&session).unwrap();
-                if script.released > script.answered {
-                    script.answered += 1;
+                let script = state.compaction.get_mut(session).unwrap();
+                if script.released > script.answered && !script.emitting {
+                    script.emitting = true;
+                    compaction_answer = Some(session.to_string());
+                    compaction_turn = Some(script.answered);
                     break;
                 }
                 if std::time::Instant::now() >= deadline {
+                    model_released = false;
                     break;
                 }
                 state = shared
@@ -441,25 +451,42 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                     .0;
             }
         }
-        match state.scripts.get(&model) {
-            None => Err(format!("unknown scripted model: {}", body["model"])),
-            Some(script) => select(script, &body).map(|turn| {
-                let (turn, cut) = capped(turn, output_cap(&body));
-                let turn = &turn;
-                let mut payload = String::new();
-                if request.url().ends_with("/messages") {
-                    for (event, data) in anthropic_events(turn, cut) {
-                        payload.push_str(&format!("event: {event}\ndata: {data}\n\n"));
-                    }
-                    return (payload, "text/event-stream");
+        let turn = if !model_released {
+            Err("held model request timed out without release".into())
+        } else {
+            match state.scripts.get(&model) {
+                None => Err(format!("unknown scripted model: {}", body["model"])),
+                Some(_) if !body["messages"].is_array() => {
+                    Err("model request lacks messages".into())
                 }
-                for chunk in chunks(turn, cut) {
-                    payload.push_str(&format!("data: {chunk}\n\n"));
+                Some(script) => {
+                    // A view can hide assistant messages. Compaction scripts advance
+                    // by answers emitted by this provider, not by the shortened view.
+                    let selected = match compaction_turn {
+                        Some(index) => script.turns.get(index).ok_or_else(|| {
+                            format!("script exhausted at emitted answer index {index}")
+                        }),
+                        None => select(script, &body),
+                    };
+                    selected.map(|turn| capped(turn, output_cap(&body)))
                 }
-                payload.push_str("data: [DONE]\n\n");
-                (payload, "text/event-stream")
-            }),
-        }
+            }
+        };
+        turn.map(|(turn, cut)| {
+            let turn = &turn;
+            let mut payload = String::new();
+            if request.url().ends_with("/messages") {
+                for (event, data) in anthropic_events(turn, cut) {
+                    payload.push_str(&format!("event: {event}\ndata: {data}\n\n"));
+                }
+                return (payload, "text/event-stream");
+            }
+            for chunk in chunks(turn, cut) {
+                payload.push_str(&format!("data: {chunk}\n\n"));
+            }
+            payload.push_str("data: [DONE]\n\n");
+            (payload, "text/event-stream")
+        })
     };
     let (status, payload, content_type) = match answer {
         Ok((payload, content_type)) => (200, payload, content_type),
@@ -472,7 +499,16 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     let response = tiny_http::Response::from_string(payload)
         .with_status_code(status)
         .with_header(tiny_http::Header::from_bytes("Content-Type", content_type).unwrap());
-    let _ = request.respond(response);
+    let emitted = request.respond(response).is_ok() && status == 200;
+    if let Some(session) = compaction_answer {
+        let mut state = shared.0.lock().unwrap();
+        let script = state.compaction.get_mut(&session).unwrap();
+        if emitted {
+            script.answered += 1;
+        }
+        script.emitting = false;
+        shared.1.notify_all();
+    }
 }
 
 #[test]
@@ -515,6 +551,58 @@ fn script_selection_uses_assistant_history_not_request_count() {
     )
     .is_err());
 }
+#[test]
+fn compaction_model_cursor_advances_when_a_view_hides_assistants() {
+    use std::io::{Read, Write};
+    let model = Model::start();
+    install(
+        &model.shared,
+        "cut-script",
+        Script {
+            turns: ["first-answer", "second-answer"]
+                .into_iter()
+                .map(|text| ScriptedTurn::new(vec![ScriptedPart::Text(text.into())]))
+                .collect(),
+        },
+    );
+    let id = model.shared.0.lock().unwrap().sessions["cut-script"].clone();
+    model.shared.0.lock().unwrap().compaction.insert(
+        "cut-script".into(),
+        CompactionScript {
+            released: 2,
+            ..Default::default()
+        },
+    );
+    // Both requests carry the shortened view, with no assistant left in it.
+    let body =
+        json!({"model":id,"messages":[{"role":"user","content":"folded history"}]}).to_string();
+    for expected in ["first-answer", "second-answer"] {
+        let mut stream = std::net::TcpStream::connect(&model.address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write!(stream, "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", model.address, body.len()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            response.contains(&format!("\"content\":\"{expected}\"")),
+            "{response}"
+        );
+    }
+    let (state, _) = model
+        .shared
+        .1
+        .wait_timeout_while(
+            model.shared.0.lock().unwrap(),
+            Duration::from_secs(2),
+            |state| state.compaction["cut-script"].answered != 2,
+        )
+        .unwrap();
+    assert_eq!(state.compaction["cut-script"].answered, 2);
+    assert_eq!(state.requests.len(), 2);
+}
+
 #[test]
 fn codec_preserves_text_reasoning_tool_ids_arguments_and_missing_usage() {
     let turn = ScriptedTurn::new(vec![

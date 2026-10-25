@@ -35,13 +35,9 @@ impl Captures {
         session: &str,
         provider_calls: Vec<Value>,
         model_inputs: Vec<Value>,
+        host_commands: Vec<String>,
     ) -> Result<cortexkit_role_llm_runner_conformance::UserCommandObservation, HarnessError> {
-        let root = self.root_for(session)?;
-        let record = super::native::session(&root, session)?;
-        let key = record["key"]
-            .as_str()
-            .ok_or_else(|| error("session has no native host key"))?;
-        let host_commands = host_commands(&root.join("crash/runner-host-commands.jsonl"), key)?;
+        self.root_for(session)?;
         if model_inputs.is_empty() {
             return Err(error(
                 "user-command observation has no captured model request",
@@ -134,66 +130,10 @@ impl Captures {
     }
 }
 
-fn host_commands(path: &Path, key: &str) -> Result<Vec<String>, HarnessError> {
-    let record = std::fs::read_to_string(path).map_err(error)?;
-    let mut latest = None;
-    for line in record.lines() {
-        let entry: Value = serde_json::from_str(line).map_err(error)?;
-        if entry["key"] == key {
-            latest = Some(entry);
-        }
-    }
-    let latest =
-        latest.ok_or_else(|| error("host command-list observation missing for this session"))?;
-    if let Some(reason) = latest["error"].as_str() {
-        return Err(error(format!(
-            "host command-list observation failed: {reason}"
-        )));
-    }
-    let names: Vec<String> = serde_json::from_value(latest["commands"].clone()).map_err(error)?;
-    Ok(names
-        .into_iter()
-        .filter(|name| {
-            matches!(name.as_str(), "ctx-status" | "ctx-wrapup")
-                || ["conformance-tools-", "conformance-compaction-"]
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix))
-        })
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use cortexkit_role_llm_runner::read::{EntrySource, ModelEntry};
-
-    #[test]
-    fn host_command_observation_never_substitutes_an_empty_menu() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("menus.jsonl");
-        assert!(host_commands(&path, "session-key").is_err());
-        std::fs::write(&path,format!("{}\n{}\n",json!({"key":"other","commands":[]}),json!({"key":"session-key","commands":["init","ctx-status","conformance-tools-ctx-wrapup"]}))).unwrap();
-        assert_eq!(
-            host_commands(&path, "session-key").unwrap(),
-            ["ctx-status", "conformance-tools-ctx-wrapup"]
-        );
-        assert!(host_commands(&path, "missing").is_err());
-        std::fs::write(
-            &path,
-            json!({"key":"session-key","error":"endpoint failed"}).to_string(),
-        )
-        .unwrap();
-        assert!(host_commands(&path, "session-key")
-            .unwrap_err()
-            .to_string()
-            .contains("endpoint failed"));
-        std::fs::write(
-            &path,
-            json!({"key":"session-key","commands":[]}).to_string(),
-        )
-        .unwrap();
-        assert!(host_commands(&path, "session-key").unwrap().is_empty());
-    }
 
     fn instance(root: &Path, session: &str, text: &str) -> String {
         std::fs::create_dir_all(root.join("project")).unwrap();

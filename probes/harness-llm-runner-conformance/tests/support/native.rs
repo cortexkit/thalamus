@@ -90,9 +90,13 @@ impl HostApi {
         {
             return Err(error("invalid private host directory"));
         }
+        // Host refs name the launch directory; inventory filenames use the bare id.
         let inventory = root
             .join("data/cortexkit/thalamus-harness/hosts")
-            .join(format!("opencode-host-{launch}.json"));
+            .join(format!(
+                "opencode-host-{}.json",
+                launch.strip_prefix("launch-").unwrap()
+            ));
         let host: thalamus_harness_opencode::host::HostRecord =
             serde_json::from_slice(&std::fs::read(inventory).map_err(error)?).map_err(error)?;
         let process = thalamus_harness_module::process_identity::read_identity(host.process.pid)
@@ -119,8 +123,17 @@ impl HostApi {
     }
 
     async fn request(&self, method: &str, suffix: &str, body: &str) -> Result<Value, HarnessError> {
+        self.request_path(method, &format!("/session/{}/{suffix}", self.native), body)
+            .await
+    }
+
+    async fn request_path(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> Result<Value, HarnessError> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let path = format!("/session/{}/{suffix}", self.native);
         let authorization = &self.authorization;
         let project = &self.project;
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", self.port))
@@ -137,6 +150,40 @@ impl HostApi {
         .map_err(error)?;
         http_json(&response)
     }
+}
+
+pub async fn commands(root: &Path, name: &str) -> Result<Vec<String>, HarnessError> {
+    let api = HostApi::open(root, name)?;
+    command_names(&api.request_path("GET", "/command", "").await?)
+}
+
+fn command_names(value: &Value) -> Result<Vec<String>, HarnessError> {
+    value
+        .as_array()
+        .ok_or_else(|| error("native command list is not an array"))?
+        .iter()
+        .map(|command| {
+            command["name"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| error("native command has no name"))
+        })
+        .collect()
+}
+
+#[test]
+fn native_command_observation_rejects_missing_or_malformed_menus() {
+    assert!(command_names(&Value::Null).is_err());
+    assert!(command_names(&json!({"error":"endpoint failed"})).is_err());
+    assert!(command_names(&json!([{}])).is_err());
+    assert_eq!(
+        command_names(
+            &json!([{"name":"init"},{"name":"ctx-status"},{"name":"conformance-tools-ctx-wrapup"}])
+        )
+        .unwrap(),
+        ["init", "ctx-status", "conformance-tools-ctx-wrapup"]
+    );
+    assert!(command_names(&json!([])).unwrap().is_empty());
 }
 
 /// Ask the private native host to undo, without editing either history store.
