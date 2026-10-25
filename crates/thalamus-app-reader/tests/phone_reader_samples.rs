@@ -108,3 +108,10 @@ fn contract_valid_head_samples_change_only_the_opaque_activity_token() {
 fn the_broca_live_text_samples_are_complete_and_their_checksums_verify() {
     verify_published_set("test-vectors/phone-reader-broca-live-v1", 91);
 }
+
+/// Sends, session details and message times recorded from real Broca workers
+/// through the production module. Its README says what each file shows.
+#[test]
+fn the_broca_send_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-broca-sends-v1", 20);
+}
