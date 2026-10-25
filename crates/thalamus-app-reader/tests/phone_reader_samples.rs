@@ -123,6 +123,52 @@ fn the_broca_completion_samples_are_complete_and_their_checksums_verify() {
     verify_published_set("test-vectors/phone-reader-broca-completion-v1", 10);
 }
 
+/// A send into a running Broca worker and the pages around it, recorded through the
+/// production module. Its README says what each file shows.
+#[test]
+fn the_broca_echo_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-broca-echo-v1", 16);
+}
+
+/// The property the echo set was recorded to show: the stored row of the phone's send
+/// carries the receipt's `clientMessageId`, and no other row carries one.
+#[test]
+fn the_recorded_send_is_echoed_on_its_stored_row_only() {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/phone-reader-broca-echo-v1");
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap()
+    };
+    let receipt = read("06-new-send-receipt.json");
+    let sent = receipt["result"]["clientMessageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut echoed = Vec::new();
+    for name in [
+        "02-old-newest-page.json",
+        "03-old-older-page.json",
+        "04-new-newest-page.json",
+        "05-new-older-page.json",
+        "07-new-newest-page-after-send.json",
+    ] {
+        for row in read(name)["result"]["messages"].as_array().unwrap() {
+            if let Some(id) = row.get("clientMessageId") {
+                assert_eq!(row["role"], "user", "{name}");
+                echoed.push((name, row["messageId"].clone(), id.clone()));
+            }
+        }
+    }
+    assert_eq!(
+        echoed,
+        vec![(
+            "07-new-newest-page-after-send.json",
+            serde_json::json!("m8"),
+            serde_json::json!(sent)
+        )]
+    );
+}
+
 /// The property the completion set was recorded to show: every assistant row says
 /// when it finished, and no other row carries completion members.
 #[test]
