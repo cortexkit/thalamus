@@ -9,7 +9,7 @@ use std::path::Path;
 
 async fn call(runner: &Runner, binding: &Binding, method: &str, params: Value) -> Value {
     let request = json!({"method":method,"params":params}).to_string();
-    serde_json::from_str(&runner.dispatch(binding, request.as_bytes()).await.unwrap()).unwrap()
+    serde_json::from_str(&Box::pin(runner.dispatch(binding, request.as_bytes())).await.unwrap()).unwrap()
 }
 
 async fn turn(runner: &Runner, binding: &Binding, params: Value) {
@@ -151,6 +151,18 @@ pub(super) async fn prove_window_and_paging(
     assert_eq!(older["history_version"], history_version);
     assert_eq!(mids(&older), old_mids[..3]);
     assert!(older["messages"].as_array().unwrap().iter().all(|entry| !pair_mids.contains(&entry["mid"])));
+    let expected_history: Vec<_> = old_mids[..2].iter().chain(mids(&after).iter()).cloned().collect();
+    let mut page = call(runner, &binding, "session.history", json!({"limit":1})).await;
+    let mut paged = Vec::new();
+    loop {
+        assert!(!page["messages"].as_array().unwrap().is_empty(), "history returned a control-only page: {page}");
+        paged.extend(mids(&page));
+        assert!(paged.len() <= expected_history.len(), "history cursor did not advance");
+        let Some(cursor) = page["older"].as_str() else { break; };
+        page = call(runner, &binding, "session.history", json!({"cursor":cursor,"limit":1})).await;
+    }
+    paged.reverse();
+    assert_eq!(paged, expected_history);
     for mid in &pair_mids {
         assert!(runner.store.snapshot(&reference, |tx| tx.message_assignment(mid.as_str().unwrap())).unwrap().is_none());
     }

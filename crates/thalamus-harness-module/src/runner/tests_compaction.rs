@@ -1168,11 +1168,21 @@ async fn native_marker_is_written_only_after_its_covering_view_applies() {
     assert_eq!(markers.len(), 1);
     let pair = &markers[0];
     assert_eq!(pair[0]["parts"][0]["type"], "compaction");
-    assert_eq!(pair[0]["parts"][0]["tail_start_id"], retained_mid);
+    // A logical pair precedes the retained tail; a forward tail_start_id would
+    // make stock reverse filtering scan past the cut instead of stopping there.
+    assert!(pair[0]["parts"][0].get("tail_start_id").is_none());
+    let position = |message: &Value| (
+        message["info"]["time"]["created"].as_u64().unwrap(),
+        message["info"]["id"].as_str().unwrap().to_owned(),
+    );
+    assert!(position(&removed["message"]) < position(&pair[0]));
+    assert!(position(&pair[0]) < position(&pair[1]));
+    assert!(position(&pair[1]) < position(&original["messages"][1]["message"]));
     assert_eq!(pair[1]["info"]["summary"], true);
     assert_eq!(pair[1]["info"]["parentID"], pair[0]["info"]["id"]);
     // The marker rows never become transcript entries, and the outcome is announced.
     let head = h.f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_eq!(h.f.runner.store.snapshot(&h.session_ref(), |tx| tx.window_cut(head["lineage_id"].as_str().unwrap())).unwrap().unwrap().first_mid, retained_mid.as_str().unwrap());
     assert_eq!(head["first_ordinal"], 1);
     assert_eq!(head["cut"]["mid"], removed["mid"]);
     assert_eq!(head["cut"]["written_at"], removed["written_at"]);

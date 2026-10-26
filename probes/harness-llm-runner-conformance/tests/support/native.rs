@@ -424,15 +424,20 @@ async fn revert_native(api: &HostApi, mid: &str) -> Result<(), HarnessError> {
     let messages = messages
         .as_array()
         .ok_or_else(|| error("native messages are not an array"))?;
-    let from = messages
+    let requested = messages
         .iter()
         .position(|message| message["info"]["id"] == mid)
         .ok_or_else(|| error("native revert target missing"))?;
-    api.request("POST", "revert", &json!({"messageID":mid}).to_string())
-        .await?;
+    let reverted = api.request("POST", "revert", &json!({"messageID":mid}).to_string()).await?;
+    let effective = reverted["revert"]["messageID"].as_str()
+        .ok_or_else(|| error("native undo did not name its cleanup boundary"))?;
+    let from = messages.iter().position(|message| message["info"]["id"] == effective)
+        .filter(|from| *from <= requested)
+        .ok_or_else(|| error("native undo boundary does not cover its requested target"))?;
     // Native undo delays its history cleanup until the next prompt. Complete the
-    // same suffix removal through the idle-only native DELETE API so observation
-    // does not need to add a model turn or write either database directly.
+    // same suffix removal through the idle-only native DELETE API. An assistant
+    // target rounds back to its user; using the requested MID would leave that
+    // user for a second cleanup during the next prompt.
     for message in &messages[from..] {
         let id = message["info"]["id"]
             .as_str()
@@ -458,7 +463,7 @@ async fn revert_native(api: &HostApi, mid: &str) -> Result<(), HarnessError> {
     }
     eprintln!(
         "KIT_NATIVE_REVERT {}",
-        json!({"native_session":api.native,"target":mid,"removed":messages.len()-from,"surviving":ids(after)})
+        json!({"native_session":api.native,"target":mid,"effective_target":effective,"removed":messages.len()-from,"surviving":ids(after)})
     );
     Ok(())
 }
@@ -525,6 +530,41 @@ fn incomplete_response(eof: bool) -> Result<Option<Value>, HarnessError> {
     } else {
         Ok(None)
     }
+}
+
+#[tokio::test]
+async fn native_revert_uses_the_effective_user_boundary_for_an_assistant_target() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let provider = std::thread::spawn(move || {
+        let messages = json!([
+            {"info":{"id":"older","role":"assistant"}},
+            {"info":{"id":"user","role":"user"}},
+            {"info":{"id":"assistant","role":"assistant"}},
+            {"info":{"id":"later","role":"user"}}
+        ]);
+        for (method, path, response) in [
+            ("GET", "/session/private-native/message", messages),
+            ("POST", "/session/private-native/revert", json!({"revert":{"messageID":"user"}})),
+            ("DELETE", "/session/private-native/message/user", json!(true)),
+            ("DELETE", "/session/private-native/message/assistant", json!(true)),
+            ("DELETE", "/session/private-native/message/later", json!(true)),
+            ("GET", "/session/private-native/message", json!([{"info":{"id":"older","role":"assistant"}}])),
+        ] {
+            let mut request = server.recv().unwrap();
+            assert_eq!(request.method().as_str(), method);
+            assert_eq!(request.url(), path);
+            if method == "POST" {
+                let mut body = String::new();
+                request.as_reader().read_to_string(&mut body).unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"messageID":"assistant"}));
+            }
+            request.respond(tiny_http::Response::from_string(response.to_string())).unwrap();
+        }
+    });
+    let api = HostApi { project: PathBuf::from("/private-test-project"), native: "private-native".into(), port, authorization: "test-only".into() };
+    revert_native(&api, "assistant").await.unwrap();
+    provider.join().unwrap();
 }
 
 fn framed_json(response: &[u8], eof: bool) -> Result<Option<Value>, HarnessError> {
