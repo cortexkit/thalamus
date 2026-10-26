@@ -169,6 +169,10 @@ impl BrocaRoute for TagRoute {
                 "messages":self.entries,
                 "history_version":0,
                 "lineage_id":LINEAGE}}),
+            "session.history" => raw_history(
+                &json!({"messages":self.entries, "history_version":0, "lineage_id":LINEAGE}),
+                &request["params"],
+            )?,
             "role.describe" => self.describe.clone(),
             _ => panic!("a tag-row read unexpectedly called {method}"),
         };

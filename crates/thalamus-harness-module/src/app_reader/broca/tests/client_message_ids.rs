@@ -50,7 +50,7 @@ fn requests(route: &FakeRoute) -> Vec<Value> {
         .lock()
         .unwrap()
         .iter()
-        .filter(|call| call["method"] == "session.history")
+        .filter(|call| call["method"] == "session.history" && call["params"]["form"] == "display")
         .map(|call| call["params"].clone())
         .collect()
 }

@@ -94,6 +94,7 @@ impl BrocaRoute for GoldenRoute {
         let reply = match method {
             "session.head" => self.head.lock().unwrap().clone(),
             "session.read" => self.read.clone(),
+            "session.history" => raw_history(&result(self.read.clone())?, &request["params"])?,
             "role.describe" => self.describe.clone(),
             _ => panic!("golden read unexpectedly called {method}"),
         };

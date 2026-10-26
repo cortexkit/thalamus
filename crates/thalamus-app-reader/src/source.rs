@@ -100,6 +100,8 @@ impl SendGrant {
 pub struct Head {
     /// The oldest assigned ordinal, if numbered history exists.
     pub first_ordinal: Option<u64>,
+    /// The newest assigned ordinal, for bounded source reads; not a phone field.
+    pub last_ordinal: Option<u64>,
     /// Rises when already-served history is rewritten (an edit or a revert), never on
     /// an append, and never when compaction starts a new lineage at a summary cut,
     /// since a cut leaves every stored message in place. Without an `incarnation`,

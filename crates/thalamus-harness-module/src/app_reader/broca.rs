@@ -15,7 +15,7 @@ use cortexkit_role_llm_runner::{
     describe::{check_describe, RoleDescribe},
     display::DisplayPage,
     history::{HistoryForm, HistoryRequest},
-    read::SenderGrant,
+    read::{ReadRequest, SenderGrant},
 };
 use futures_util::future::{BoxFuture, FutureExt, Shared};
 use serde::{Deserialize, Serialize};
@@ -197,7 +197,6 @@ impl SendTargets for LazyBrocaSources {
 
 pub const SUBSCRIPTION_LINGER: Duration = Duration::from_secs(60);
 const SOURCE_PAGE_LIMIT: u32 = 100;
-const MAX_SOURCE_PAGES: usize = 64;
 
 /// Only observation operations can cross this adapter's route boundary. In
 /// particular, attaching a reader never opens a session or acquires its owner.
@@ -786,7 +785,7 @@ impl BrocaSource {
         let stream = self.route.subscribe().await?;
         // Attach before reading so control events committed during the cold read
         // stay queued, rather than disappearing between the snapshot and attach.
-        self.snapshot().await?;
+        self.newest(SOURCE_PAGE_LIMIT).await?;
         if let Some((session, hub)) = display {
             self.attach_display(session, hub);
         }
@@ -939,6 +938,7 @@ impl BrocaSource {
             .filter(|_| meta.incarnation_valid());
         Ok(Head {
             first_ordinal: value["first_ordinal"].as_u64(),
+            last_ordinal: meta.last_ordinal,
             history_version,
             lineage_id,
             incarnation,
@@ -1044,80 +1044,198 @@ impl BrocaSource {
         }
     }
 
-    async fn snapshot(&self) -> Result<Snapshot, ReadError> {
-        self.refresh_binding().await?;
-        let head = self.read_head().await?;
+    async fn history_window(
+        &self,
+        head: Head,
+        request: HistoryRequest,
+    ) -> Result<Snapshot, ReadError> {
+        let value = self
+            .route
+            .read(
+                ReadOp::History,
+                serde_json::to_value(request.with_max_bytes(2_097_152))
+                    .expect("history request serializes"),
+            )
+            .await?;
+        let page: RawPage =
+            serde_json::from_value(value).map_err(|error| invalid(error.to_string()))?;
+        let older = page.older.is_some();
+        let newer = page.newer.is_some();
+        self.project_window(head, page, older, newer).await
+    }
+
+    async fn project_window(
+        &self,
+        head: Head,
+        page: RawPage,
+        older: bool,
+        newer: bool,
+    ) -> Result<Snapshot, ReadError> {
+        if (page.history_version.is_some() && page.history_version != head.history_version)
+            || page.lineage_id != head.lineage_id
+        {
+            return Err(unstable());
+        }
+        let after = self.read_head().await?;
+        if after.history_version != head.history_version || after.lineage_id != head.lineage_id {
+            return Err(unstable());
+        }
+        let mut rows = broca_entries::rows(&page.messages, false)?;
+        let mut seen = HashSet::new();
+        let mut last = None;
+        let mut numbered = false;
+        for row in &rows {
+            if !seen.insert(row.mid.clone())
+                || (row.ordinal.is_none() && numbered)
+                || row
+                    .ordinal
+                    .is_some_and(|ordinal| last.is_some_and(|previous| ordinal <= previous))
+            {
+                return Err(invalid(
+                    "Broca session.read returned overlapping or unordered identities",
+                ));
+            }
+            if let Some(ordinal) = row.ordinal {
+                last = Some(ordinal);
+                numbered = true;
+            }
+        }
+        self.mids.lock().expect("Broca mids").extend(seen);
+        let resolved = self.resolved.lock().expect("Broca binding");
+        for row in &mut rows {
+            row.display["network"] = json!(resolved.network_at(row.written_at));
+        }
+        Ok(Snapshot {
+            rows,
+            head,
+            entries: page.messages,
+            older,
+            newer,
+        })
+    }
+
+    async fn numbered_window(
+        &self,
+        head: Head,
+        from: u64,
+        end: u64,
+    ) -> Result<Snapshot, ReadError> {
+        let mut next = from;
         let mut entries = Vec::new();
-        let mut from = 0;
-        let mut lineage = None;
-        for page_index in 0..MAX_SOURCE_PAGES {
+        let mut older = from > head.first_ordinal.unwrap_or(0);
+        while next < end {
+            let request = ReadRequest::range(next)
+                .with_limit((end - next).min(u64::from(SOURCE_PAGE_LIMIT)))
+                .with_max_bytes(2_097_152);
             let value = self
                 .route
                 .read(
                     ReadOp::Read,
-                    json!({"from_ordinal":from, "limit":SOURCE_PAGE_LIMIT, "max_bytes":2_097_152}),
+                    serde_json::to_value(request).expect("read request serializes"),
                 )
                 .await?;
             let mut page: RawPage =
                 serde_json::from_value(value).map_err(|error| invalid(error.to_string()))?;
-            if page.history_version.is_some() && page.history_version != head.history_version {
-                return Err(unstable());
-            }
-            if page_index == 0 {
-                lineage = page.lineage_id.clone();
-                if lineage != head.lineage_id {
-                    return Err(unstable());
-                }
-            } else if page.lineage_id != lineage {
-                return Err(unstable());
-            }
-            self.echo_client_message_ids(&mut page.messages).await;
-            entries.extend(page.messages);
-            if let Some(next) = page.next_from_ordinal {
-                if next <= from {
-                    return Err(invalid("Broca session.read repeated its cursor"));
-                }
-                from = next;
-                continue;
-            }
-            let after = self.read_head().await?;
-            if after.history_version != head.history_version || after.lineage_id != head.lineage_id
+            if (page.history_version.is_some() && page.history_version != head.history_version)
+                || page.lineage_id != head.lineage_id
             {
                 return Err(unstable());
             }
-            let mut rows = broca_entries::rows(&entries, false)?;
-            // `session.read` runs forward, but guard malformed feeds before exposing anchors.
-            let mut seen = HashSet::new();
-            let mut last = None;
-            let mut numbered = false;
-            for row in &rows {
-                if !seen.insert(row.mid.clone())
-                    || (row.ordinal.is_none() && numbered)
-                    || row
-                        .ordinal
-                        .is_some_and(|ordinal| last.is_some_and(|previous| ordinal <= previous))
-                {
-                    return Err(invalid(
-                        "Broca session.read returned overlapping or unordered identities",
-                    ));
-                }
-                if let Some(ordinal) = row.ordinal {
-                    last = Some(ordinal);
-                    numbered = true;
-                }
+            // The requested ordinal window, not total transcript length, bounds the work.
+            if page.next_from_ordinal.is_some_and(|cursor| cursor <= next) {
+                return Err(invalid("Broca session.read repeated its cursor"));
             }
-            *self.mids.lock().expect("Broca mids") = seen;
-            let resolved = self.resolved.lock().expect("Broca binding");
-            for row in &mut rows {
-                row.display["network"] = json!(resolved.network_at(row.written_at));
-            }
-            return Ok(Snapshot {
-                rows,
-                head,
-                entries,
+            page.messages.retain(|entry| {
+                entry["ordinal"]
+                    .as_u64()
+                    .is_some_and(|ordinal| ordinal >= next && ordinal >= from && ordinal < end)
             });
+            self.echo_client_message_ids(&mut page.messages).await;
+            entries.extend(page.messages);
+            let Some(cursor) = page.next_from_ordinal else {
+                break;
+            };
+            next = cursor;
         }
-        Err(invalid("Broca transcript exceeds 64 source pages"))
+        if !older {
+            if let Some(mid) = entries.first().and_then(|entry| entry["mid"].as_str()) {
+                // Ordinal zero can still have unnumbered host history before it.
+                older = !self
+                    .history_window(head.clone(), HistoryRequest::before_mid(mid).with_limit(1))
+                    .await?
+                    .rows
+                    .is_empty();
+            }
+        }
+        let newer = head.last_ordinal.is_some_and(|last| end <= last);
+        self.project_window(
+            head.clone(),
+            RawPage {
+                messages: entries,
+                next_from_ordinal: None,
+                older: None,
+                newer: None,
+                history_version: head.history_version,
+                lineage_id: head.lineage_id.clone(),
+            },
+            older,
+            newer,
+        )
+        .await
+    }
+
+    async fn window_head(&self) -> Result<Head, ReadError> {
+        self.refresh_binding().await?;
+        let mut head = self.read_head().await?;
+        if head.last_ordinal.is_none() {
+            // Older heads may omit the newest ordinal; the native tail is still bounded.
+            let request = ReadRequest::tail().with_limit(1).with_max_bytes(2_097_152);
+            let value = self
+                .route
+                .read(
+                    ReadOp::Read,
+                    serde_json::to_value(request).expect("read request serializes"),
+                )
+                .await?;
+            let page: RawPage =
+                serde_json::from_value(value).map_err(|error| invalid(error.to_string()))?;
+            if page.lineage_id != head.lineage_id
+                || (page.history_version.is_some() && page.history_version != head.history_version)
+            {
+                return Err(unstable());
+            }
+            head.last_ordinal = page
+                .messages
+                .last()
+                .and_then(|entry| entry["ordinal"].as_u64());
+        }
+        Ok(head)
+    }
+
+    async fn anchor_entry(&self, head: &Head, anchor: &Anchor) -> Result<Option<Value>, ReadError> {
+        let mid = match anchor {
+            Anchor::Mid(mid) => mid.clone(),
+            Anchor::Cursor(cursor) => {
+                let cursor: Cursor = serde_json::from_str(cursor).map_err(|_| expired())?;
+                if cursor.history_version != head.history_version
+                    || (cursor.incarnation, cursor.lineage_id) != log_identity(head)
+                {
+                    return Err(expired());
+                }
+                cursor.mid
+            }
+            _ => return Ok(None),
+        };
+        let snapshot = self
+            .history_window(head.clone(), HistoryRequest::from_mid(&mid).with_limit(1))
+            .await?;
+        snapshot
+            .entries
+            .into_iter()
+            .next()
+            .filter(|entry| entry["mid"] == mid)
+            .map(Some)
+            .ok_or_else(expired)
     }
 
     fn observe(&self, envelope: Value) -> bool {
@@ -1228,6 +1346,10 @@ struct RawPage {
     messages: Vec<Value>,
     #[serde(default, alias = "nextFromOrdinal")]
     next_from_ordinal: Option<u64>,
+    #[serde(default)]
+    older: Option<String>,
+    #[serde(default)]
+    newer: Option<String>,
     lineage_id: Option<String>,
     history_version: Option<u64>,
 }
@@ -1236,6 +1358,8 @@ struct Snapshot {
     rows: Vec<Row>,
     head: Head,
     entries: Vec<Value>,
+    older: bool,
+    newer: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1260,34 +1384,6 @@ fn log_identity(head: &Head) -> (Option<String>, Option<String>) {
 }
 
 impl Snapshot {
-    fn position(&self, anchor: &Anchor) -> Result<usize, ReadError> {
-        match anchor {
-            Anchor::Newest => Ok(self.rows.len()),
-            Anchor::Mid(mid) => self
-                .rows
-                .iter()
-                .position(|row| &row.mid == mid)
-                .ok_or_else(expired),
-            Anchor::Ordinal(ordinal) => self
-                .rows
-                .iter()
-                .position(|row| row.ordinal == Some(*ordinal))
-                .ok_or_else(expired),
-            Anchor::Cursor(cursor) => {
-                let cursor: Cursor = serde_json::from_str(cursor).map_err(|_| expired())?;
-                if cursor.history_version != self.head.history_version
-                    || (cursor.incarnation, cursor.lineage_id) != log_identity(&self.head)
-                {
-                    return Err(expired());
-                }
-                self.rows
-                    .iter()
-                    .position(|row| row.mid == cursor.mid)
-                    .ok_or_else(expired)
-            }
-        }
-    }
-
     fn page(&self, mut start: usize, end: usize) -> HistoryPage {
         if self.rows[start..end]
             .iter()
@@ -1301,8 +1397,9 @@ impl Snapshot {
         }
         HistoryPage {
             rows: self.rows[start..end].to_vec(),
-            older: (start > 0 && start < end).then(|| self.cursor(start, false)),
-            newer: (end < self.rows.len() && end > start).then(|| self.cursor(end - 1, true)),
+            older: ((start > 0 || self.older) && start < end).then(|| self.cursor(start, false)),
+            newer: ((end < self.rows.len() || self.newer) && end > start)
+                .then(|| self.cursor(end - 1, true)),
             history_version: self.head.history_version,
             lineage_id: self.head.lineage_id.clone(),
         }
@@ -1331,42 +1428,127 @@ impl TranscriptSource for BrocaSource {
         self.read_head().await
     }
     async fn newest(&self, limit: u32) -> Result<HistoryPage, ReadError> {
-        let snapshot = self.snapshot().await?;
-        Ok(snapshot.page(
-            snapshot.rows.len().saturating_sub(page_limit(limit)),
-            snapshot.rows.len(),
-        ))
+        let head = self.window_head().await?;
+        let snapshot = if let Some(last) = head.last_ordinal {
+            let end = last.saturating_add(1);
+            let from = end
+                .saturating_sub(u64::from(limit))
+                .max(head.first_ordinal.unwrap_or(0));
+            self.numbered_window(head, from, end).await?
+        } else {
+            self.history_window(head, HistoryRequest::newest().with_limit(u64::from(limit)))
+                .await?
+        };
+        Ok(snapshot.page(0, snapshot.rows.len()))
     }
     async fn older(&self, anchor: &Anchor, limit: u32) -> Result<HistoryPage, ReadError> {
-        let snapshot = self.snapshot().await?;
-        let end = snapshot.position(anchor)?;
-        if let Anchor::Cursor(cursor) = anchor {
-            if serde_json::from_str::<Cursor>(cursor)
-                .map_err(|_| expired())?
-                .after
-            {
-                let start = end + 1;
-                return Ok(
-                    snapshot.page(start, (start + page_limit(limit)).min(snapshot.rows.len()))
-                );
+        let head = self.window_head().await?;
+        let after = match anchor {
+            Anchor::Cursor(cursor) => {
+                serde_json::from_str::<Cursor>(cursor)
+                    .map_err(|_| expired())?
+                    .after
             }
-        }
-        Ok(snapshot.page(end.saturating_sub(page_limit(limit)), end))
+            _ => false,
+        };
+        let entry = self.anchor_entry(&head, anchor).await?;
+        let ordinal = match anchor {
+            Anchor::Ordinal(ordinal) => Some(*ordinal),
+            _ => entry.as_ref().and_then(|entry| entry["ordinal"].as_u64()),
+        };
+        let snapshot = if let Some(ordinal) =
+            ordinal.filter(|ordinal| after || Some(*ordinal) != head.first_ordinal)
+        {
+            if head.last_ordinal.is_none_or(|last| ordinal > last) {
+                return Err(expired());
+            }
+            let (from, end) = if after {
+                let from = ordinal.saturating_add(1);
+                (
+                    from,
+                    from.saturating_add(u64::from(limit))
+                        .min(head.last_ordinal.unwrap().saturating_add(1)),
+                )
+            } else {
+                (
+                    ordinal
+                        .saturating_sub(u64::from(limit))
+                        .max(head.first_ordinal.unwrap_or(0)),
+                    ordinal,
+                )
+            };
+            self.numbered_window(head, from, end).await?
+        } else {
+            let request = match anchor {
+                Anchor::Ordinal(ordinal) => HistoryRequest::before_ordinal(*ordinal),
+                Anchor::Newest => HistoryRequest::newest(),
+                _ => {
+                    let mid = entry
+                        .as_ref()
+                        .and_then(|entry| entry["mid"].as_str())
+                        .ok_or_else(expired)?;
+                    if after {
+                        HistoryRequest::from_mid(mid)
+                    } else {
+                        HistoryRequest::before_mid(mid)
+                    }
+                }
+            };
+            self.history_window(
+                head,
+                request.with_limit(u64::from(limit) + u64::from(after)),
+            )
+            .await?
+        };
+        let start = usize::from(
+            after
+                && entry
+                    .as_ref()
+                    .is_some_and(|entry| snapshot.entries.first() == Some(entry)),
+        );
+        Ok(snapshot.page(start, snapshot.rows.len()))
     }
     async fn newer(&self, from_mid: &str, limit: u32) -> Result<HistoryPage, ReadError> {
-        let snapshot = self.snapshot().await?;
-        let start = snapshot.position(&Anchor::Mid(from_mid.into()))? + 1;
-        Ok(snapshot.page(start, (start + page_limit(limit)).min(snapshot.rows.len())))
+        let head = self.window_head().await?;
+        let (incarnation, lineage_id) = log_identity(&head);
+        let cursor = serde_json::to_string(&Cursor {
+            mid: from_mid.into(),
+            after: true,
+            history_version: head.history_version,
+            lineage_id,
+            incarnation,
+        })
+        .expect("Broca cursor serializes");
+        self.older(&Anchor::Cursor(cursor), limit).await
     }
     async fn exact(&self, anchor: &Anchor) -> Result<Option<Row>, ReadError> {
-        let snapshot = self.snapshot().await?;
-        let index = snapshot.position(anchor)?;
-        if index == snapshot.entries.len() {
+        let head = self.window_head().await?;
+        let entry = self.anchor_entry(&head, anchor).await?;
+        let ordinal = match anchor {
+            Anchor::Ordinal(ordinal) => Some(*ordinal),
+            _ => entry.as_ref().and_then(|entry| entry["ordinal"].as_u64()),
+        };
+        let snapshot = if let Some(ordinal) = ordinal {
+            let end = ordinal
+                .saturating_add(u64::from(SOURCE_PAGE_LIMIT))
+                .min(head.last_ordinal.unwrap_or(ordinal).saturating_add(1));
+            self.numbered_window(head, ordinal, end).await?
+        } else if let Some(entry) = entry {
+            self.history_window(
+                head,
+                HistoryRequest::from_mid(entry["mid"].as_str().ok_or_else(expired)?)
+                    .with_limit(u64::from(SOURCE_PAGE_LIMIT)),
+            )
+            .await?
+        } else {
+            return Ok(None);
+        };
+        if snapshot.entries.is_empty() {
             return Ok(None);
         }
         // Start result pairing at the selected message, as the full-message read
         // does, so an older unanswered call cannot consume an id-less result.
-        let mut rows = broca_entries::rows(&snapshot.entries[index..], true)?;
+        let mut rows = broca_entries::rows(&snapshot.entries, true)?;
         let mut row = rows.remove(0);
         if let Some(reason) = row
             .display
@@ -1462,9 +1644,6 @@ fn activity_for(state: Option<&str>) -> Option<&'static str> {
         _ => None,
     }
 }
-fn page_limit(limit: u32) -> usize {
-    limit.clamp(1, 100) as usize
-}
 fn invalid(message: impl Into<String>) -> ReadError {
     ReadError::new("invalid_provider_reply", message)
 }
@@ -1506,6 +1685,7 @@ mod tests {
         /// The `role.describe` answer, or `None` to refuse the call.
         describe: Mutex<Option<Value>>,
         history_replies: Mutex<HashMap<u64, Result<Value, ReadError>>>,
+        read_entries: AtomicUsize,
     }
 
     /// A `role.describe` answer that passes the contract's check, declaring `groups`.
@@ -1522,6 +1702,38 @@ mod tests {
                 .with_session_capabilities_from("baseline"),
         )
         .unwrap()
+    }
+
+    fn raw_history(page: &Value, params: &Value) -> Result<Value, ReadError> {
+        let entries = page["messages"].as_array().expect("raw fixture messages");
+        let limit = params["limit"].as_u64().unwrap_or(100) as usize;
+        let locate = |mid: &str| {
+            entries
+                .iter()
+                .position(|entry| entry["mid"] == mid)
+                .ok_or_else(expired)
+        };
+        let (start, end) = if let Some(mid) = params["from_mid"].as_str() {
+            let start = locate(mid)?;
+            (start, (start + limit).min(entries.len()))
+        } else {
+            let end = if let Some(mid) = params["before_mid"].as_str() {
+                locate(mid)?
+            } else if let Some(ordinal) = params["before_ordinal"].as_u64() {
+                entries
+                    .iter()
+                    .position(|entry| entry["ordinal"] == ordinal)
+                    .ok_or_else(expired)?
+            } else {
+                entries.len()
+            };
+            (end.saturating_sub(limit), end)
+        };
+        Ok(
+            json!({"messages":entries[start..end], "older":(start > 0).then_some("older"),
+            "newer":(end < entries.len()).then_some("newer"),
+            "history_version":page["history_version"], "lineage_id":page["lineage_id"]}),
+        )
     }
 
     fn entry(mid: &str, ordinal: Option<u64>, at: i64) -> Value {
@@ -1573,6 +1785,7 @@ mod tests {
                 head_extra: Mutex::new(serde_json::Map::new()),
                 describe: Mutex::new(Some(describe_with(&[]))),
                 history_replies: Mutex::new(HashMap::new()),
+                read_entries: AtomicUsize::new(0),
             })
         }
         async fn emit(&self, value: Value) {
@@ -1591,7 +1804,14 @@ mod tests {
             }
             match request["method"].as_str().unwrap() {
                 "session.head" => {
-                    let mut head = json!({"first_ordinal":20, "history_version":self.history.load(Ordering::Relaxed), "lineage_id":*self.lineage.lock().unwrap(),
+                    let first = self
+                        .entries
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find_map(|entry| entry["ordinal"].as_u64())
+                        .unwrap_or(20);
+                    let mut head = json!({"first_ordinal":first, "history_version":self.history.load(Ordering::Relaxed), "lineage_id":*self.lineage.lock().unwrap(),
                     "cut":{"mid":"m19", "digest":"0000000000000000000000000000000000000000000000000000000000000000", "written_at":699},
                     "updated_at":self.updated_at.load(Ordering::Relaxed), "last_run_state":*self.run_state.lock().unwrap(),
                     "input":{"attachments":"yes", "modalities":["image", "pdf"]}});
@@ -1613,8 +1833,15 @@ mod tests {
                 "session.read" => {
                     assert_eq!(params["max_bytes"], 2_097_152);
                     assert!(params.get("session").is_none());
-                    let from = params["from_ordinal"].as_u64().unwrap();
                     let entries = self.entries.lock().unwrap();
+                    let from = params["from_ordinal"].as_u64().unwrap_or_else(|| {
+                        entries
+                            .iter()
+                            .rev()
+                            .find_map(|entry| entry["ordinal"].as_u64())
+                            .unwrap_or(0)
+                    });
+                    let limit = params["limit"].as_u64().unwrap_or(100).min(2) as usize;
                     let selected: Vec<_> = entries
                         .iter()
                         .filter(|entry| {
@@ -1623,9 +1850,44 @@ mod tests {
                                 .map_or(from == 0, |ordinal| ordinal >= from)
                         })
                         .collect();
-                    let next = selected.get(2).and_then(|entry| entry["ordinal"].as_u64());
+                    let next = selected
+                        .get(limit)
+                        .and_then(|entry| entry["ordinal"].as_u64());
+                    self.read_entries
+                        .fetch_add(selected.len().min(limit), Ordering::Relaxed);
                     Ok(
-                        json!({"messages":selected.into_iter().take(2).collect::<Vec<_>>(), "next_from_ordinal":if self.stuck.load(Ordering::Relaxed) { Some(from) } else { next },
+                        json!({"messages":selected.into_iter().take(limit).collect::<Vec<_>>(), "next_from_ordinal":if self.stuck.load(Ordering::Relaxed) { Some(from) } else { next },
+                        "history_version":self.history.load(Ordering::Relaxed), "lineage_id":*self.lineage.lock().unwrap()}),
+                    )
+                }
+                "session.history" if params["form"] != "display" => {
+                    let entries = self.entries.lock().unwrap();
+                    let limit = params["limit"].as_u64().unwrap_or(100) as usize;
+                    let find_mid = |mid: &str| {
+                        entries
+                            .iter()
+                            .position(|entry| entry["mid"] == mid)
+                            .ok_or_else(expired)
+                    };
+                    let (start, end) = if let Some(mid) = params["from_mid"].as_str() {
+                        let start = find_mid(mid)?;
+                        (start, (start + limit).min(entries.len()))
+                    } else {
+                        let end = if let Some(mid) = params["before_mid"].as_str() {
+                            find_mid(mid)?
+                        } else if let Some(ordinal) = params["before_ordinal"].as_u64() {
+                            entries
+                                .iter()
+                                .position(|entry| entry["ordinal"] == ordinal)
+                                .ok_or_else(expired)?
+                        } else {
+                            entries.len()
+                        };
+                        (end.saturating_sub(limit), end)
+                    };
+                    Ok(
+                        json!({"messages":entries[start..end], "older":(start > 0).then_some("older"),
+                        "newer":(end < entries.len()).then_some("newer"),
                         "history_version":self.history.load(Ordering::Relaxed), "lineage_id":*self.lineage.lock().unwrap()}),
                     )
                 }
@@ -1635,18 +1897,34 @@ mod tests {
                     let count = entries
                         .iter()
                         .filter(|entry| entry["ordinal"].as_u64().is_some_and(|n| n >= from))
-                        .take(2)
+                        .take(params["limit"].as_u64().unwrap() as usize)
                         .count();
                     assert_eq!(
                         params,
                         json!({"from_ordinal":from, "limit":count, "form":"display"})
                     );
-                    self.history_replies
-                        .lock()
-                        .unwrap()
-                        .get(&from)
-                        .cloned()
-                        .expect("unexpected display history call")
+                    let replies = self.history_replies.lock().unwrap();
+                    if let Some(reply) = replies.get(&from) {
+                        reply.clone()
+                    } else {
+                        let mut messages: Vec<_> = replies
+                            .values()
+                            .filter_map(|reply| reply.as_ref().ok())
+                            .filter_map(|page| page["messages"].as_array())
+                            .flatten()
+                            .filter(|entry| {
+                                entry["ordinal"]
+                                    .as_u64()
+                                    .is_some_and(|ordinal| ordinal >= from)
+                            })
+                            .cloned()
+                            .collect();
+                        messages.sort_by_key(|entry| entry["ordinal"].as_u64());
+                        messages.truncate(count);
+                        Ok(
+                            json!({"messages":messages, "history_version":self.history.load(Ordering::Relaxed), "lineage_id":*self.lineage.lock().unwrap()}),
+                        )
+                    }
                 }
                 method => Err(ReadError::new(
                     "scope_owner_mismatch",
@@ -1948,7 +2226,13 @@ mod tests {
             // head without `sender` means.
             assert!(matches!(
                 request["method"].as_str(),
-                Some("session.head" | "session.read" | "run.status" | "role.describe")
+                Some(
+                    "session.head"
+                        | "session.read"
+                        | "session.history"
+                        | "run.status"
+                        | "role.describe"
+                )
             ));
             for forbidden in ["owner", "grant", "scope", "session", "run_id"] {
                 assert!(
@@ -2720,6 +3004,7 @@ mod tests {
         );
     }
 
+    mod bounded_reads;
     mod client_message_ids;
     mod contract_goldens;
     mod describe_samples;
