@@ -213,6 +213,10 @@ async fn oversize_transcript<H: TranscriptWatchHost>(
     claim: &Map<String, Value>,
     outside_window: bool,
 ) -> TranscriptStep<H::Refusal> {
+    let accepts_outside_window = match crate::claim::accepts_outside_window(params) {
+        Ok(accepts) => accepts,
+        Err(error) => return error_end(error.code, error.message),
+    };
     let mut newest_params = params.clone();
     if let Some(object) = newest_params.as_object_mut() {
         object.remove("claim");
@@ -231,6 +235,7 @@ async fn oversize_transcript<H: TranscriptWatchHost>(
     };
     let reply_with = |resync: Option<&Value>| {
         let verdict = if outside_window
+            && accepts_outside_window
             && resync.is_some()
             && claim.get("heldVersion").and_then(Value::as_str) == Some(version.as_str())
         {
@@ -322,21 +327,23 @@ async fn evaluate_transcript<H: TranscriptWatchHost>(
     if params.get("session").is_none() {
         params["session"] = json!(session);
     }
+    let accepts_outside_window = match crate::claim::accepts_outside_window(&params) {
+        Ok(accepts) => accepts,
+        Err(error) => return error_end(error.code, error.message),
+    };
     params["claim"] = Value::Object(claim.clone());
     let mut reply = match transcript_outcome(transcript_read(host, params.clone()).await) {
         Ok(reply) => reply,
         Err(step) => return step,
     };
     reply["answers"] = Value::Object(claim.clone());
+    let outside_window = reply["claim"] == "outside_window";
+    // Ordinary notices and oversize_transcript resyncs use cursor_expired unless outside_window was accepted.
+    if outside_window && !accepts_outside_window {
+        reply["claim"] = json!("cursor_expired");
+    }
     if encode(&reply).len() > NOTICE_BOUND {
-        return oversize_transcript(
-            host,
-            session,
-            &params,
-            claim,
-            reply["claim"] == "outside_window",
-        )
-        .await;
+        return oversize_transcript(host, session, &params, claim, outside_window).await;
     }
     TranscriptStep::Reply {
         reply,

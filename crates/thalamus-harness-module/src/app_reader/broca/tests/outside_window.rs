@@ -9,7 +9,81 @@ fn held(page: &Value, since: &str) -> Value {
     let mut request = request();
     request["claim"] = json!({"heldFloorMessageId":"m0", "sinceMessageId":since,
         "heldVersion":page["version"]});
+    request["acceptClaims"] = json!(["future_verdict", "outside_window"]);
     request
+}
+
+#[tokio::test]
+async fn legacy_claim_clients_resync_gaps_without_outside_window() {
+    let route = super::bounded_reads::populated(200);
+    let (_, app) = serving(route);
+    let newest = app.read(TRANSCRIPT_PAGE, request()).await.unwrap();
+    let opted_in = app
+        .read(TRANSCRIPT_PAGE, held(&newest, "m1"))
+        .await
+        .unwrap();
+    assert_eq!(opted_in["claim"], "outside_window");
+    for accepted in [
+        None,
+        Some(json!([])),
+        Some(json!(["future_verdict"])),
+        Some(json!(["matched", "diverged", "cursor_expired"])),
+    ] {
+        let mut gap = held(&newest, "m1");
+        let mut in_window = held(&newest, "m198");
+        for params in [&mut gap, &mut in_window] {
+            if let Some(accepted) = &accepted {
+                params["acceptClaims"] = accepted.clone();
+            } else {
+                params.as_object_mut().unwrap().remove("acceptClaims");
+            }
+        }
+        let reply = app.read(TRANSCRIPT_PAGE, gap).await.unwrap();
+        assert_eq!(reply["claim"], "cursor_expired", "{accepted:?}: {reply}");
+        assert_eq!(reply["resync"], opted_in["resync"]);
+        assert_eq!(reply["resync"]["messages"], newest["messages"]);
+        assert_eq!(
+            reply["resync"]["nextBeforeOrdinal"],
+            newest["nextBeforeOrdinal"]
+        );
+        let matched = app.read(TRANSCRIPT_PAGE, in_window).await.unwrap();
+        assert_eq!(matched["claim"], "matched");
+        assert_eq!(matched["newTurns"].as_array().unwrap().len(), 1);
+        assert_eq!(matched["newTurns"][0]["messageId"], "m199");
+    }
+}
+
+#[tokio::test]
+async fn malformed_accept_claims_uses_the_invalid_claim_reply() {
+    let (_, app) = serving(FakeRoute::new());
+    for accepted in [
+        Value::Null,
+        json!(true),
+        json!(3),
+        json!("outside_window"),
+        json!({}),
+        json!(["outside_window", 7]),
+        json!([false]),
+    ] {
+        let mut params = request();
+        params["acceptClaims"] = accepted;
+        for claim in [
+            None,
+            Some(
+                json!({"heldFloorMessageId":"m20", "sinceMessageId":"m21", "heldVersion":"history:7:lineage:cut-a"}),
+            ),
+        ] {
+            if let Some(claim) = claim {
+                params["claim"] = claim;
+            }
+            let reply = app.read(TRANSCRIPT_PAGE, params.clone()).await.unwrap();
+            assert_eq!(
+                reply,
+                json!({"error":{"code":"invalid_claim",
+                "message":"acceptClaims must be an array of strings", "terminal":true}})
+            );
+        }
+    }
 }
 
 #[tokio::test]

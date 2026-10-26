@@ -243,15 +243,23 @@ struct Host {
     stop: watch::Receiver<bool>,
     evaluations: AtomicUsize,
     refuse: std::sync::atomic::AtomicBool,
+    force_outside_window: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
 impl TranscriptWatchHost for Host {
     type Refusal = ();
     async fn read(&self, params: Value) -> Result<Value, ReadError> {
-        self.reader
+        let force =
+            params.get("claim").is_some() && self.force_outside_window.load(Ordering::SeqCst);
+        let mut reply = self
+            .reader
             .read_for_watch(Some(&*self.source), params)
-            .await
+            .await?;
+        if force && reply["claim"] == "cursor_expired" {
+            reply["claim"] = json!("outside_window");
+        }
+        Ok(reply)
     }
     fn trimmed_newest(
         &self,
@@ -296,6 +304,17 @@ struct Running {
 impl Running {
     fn start(source: Arc<FakeSource>, reader: Arc<TranscriptReader>, claim: Value) -> Self {
         let params = json!({"session": "s", "claim": claim});
+        Self::with_params(source, reader, params)
+    }
+    fn start_accepting(
+        source: Arc<FakeSource>,
+        reader: Arc<TranscriptReader>,
+        claim: Value,
+    ) -> Self {
+        let params = json!({"session":"s", "claim":claim, "acceptClaims":["outside_window"]});
+        Self::with_params(source, reader, params)
+    }
+    fn with_params(source: Arc<FakeSource>, reader: Arc<TranscriptReader>, params: Value) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let (stop, stopped) = watch::channel(false);
         let host = Arc::new(Host {
@@ -306,6 +325,7 @@ impl Running {
             stop: stopped,
             evaluations: AtomicUsize::new(0),
             refuse: std::sync::atomic::AtomicBool::new(false),
+            force_outside_window: std::sync::atomic::AtomicBool::new(false),
         });
         let run_host = host.clone();
         let task = tokio::spawn(async move { transcript_watch::run(&*run_host, &params).await });
@@ -336,6 +356,93 @@ impl Running {
             self.task.await.unwrap(),
             TranscriptWatchEnd::Streamed
         ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn transcript_watch_gaps_respect_accept_claims_including_oversize_fallback() {
+    for bytes in [8, 60_000] {
+        for force_outside_window in [false, true] {
+            for (accepted, expected) in [
+                (None, "cursor_expired"),
+                (Some(json!([])), "cursor_expired"),
+                (Some(json!(["future_verdict"])), "cursor_expired"),
+                (
+                    Some(json!(["future_verdict", "outside_window"])),
+                    "outside_window",
+                ),
+            ] {
+                let source = FakeSource::new("broca", 2, 4, true);
+                let reader = Arc::new(TranscriptReader::default());
+                let baseline = read(&reader, &source, json!({"session":"s"})).await;
+                source.append(205, bytes);
+                let mut params = json!({"session":"s", "claim":claim_for(&baseline), "limit":4});
+                if let Some(accepted) = accepted {
+                    params["acceptClaims"] = accepted;
+                }
+                let mut running = Running::with_params(source.clone(), reader, params);
+                running
+                    .host
+                    .force_outside_window
+                    .store(force_outside_window, Ordering::SeqCst);
+                let reply = running.next().await;
+                assert_eq!(
+                    reply["claim"], expected,
+                    "bytes={bytes}, forced host={force_outside_window}: {reply}"
+                );
+                assert!(serde_json::to_vec(&reply).unwrap().len() <= NOTICE_BOUND);
+                let kept = message_ids(&reply["resync"]);
+                assert!(!kept.is_empty());
+                if bytes == 8 {
+                    assert_eq!(kept.len(), 4);
+                } else {
+                    assert!(kept.len() < 4, "the oversize resync must have been fitted");
+                }
+                running
+                    .host
+                    .force_outside_window
+                    .store(false, Ordering::SeqCst);
+                source.append(1, 4);
+                let matched = running.next().await;
+                assert_eq!(matched["claim"], "matched");
+                assert_eq!(matched["answers"]["heldFloorMessageId"], kept[0]);
+                assert_eq!(matched["answers"]["sinceMessageId"], "m206");
+                assert_eq!(matched["newTurns"][0]["messageId"], "m207");
+                source.append(5, 4);
+                assert_eq!(
+                    running.next().await["claim"],
+                    expected,
+                    "acceptance must survive claim advancement"
+                );
+                running.end().await;
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_accept_claims_ends_a_watch_as_invalid_claim() {
+    for accepted in [
+        Value::Null,
+        json!(true),
+        json!(7),
+        json!("outside_window"),
+        json!({}),
+        json!(["outside_window", false]),
+    ] {
+        let source = FakeSource::new("broca", 2, 4, true);
+        let reader = Arc::new(TranscriptReader::default());
+        let page = read(&reader, &source, json!({"session":"s"})).await;
+        let reads = source.newest_reads.load(Ordering::SeqCst);
+        let running = Running::with_params(
+            source.clone(),
+            reader,
+            json!({"session":"s", "claim":claim_for(&page), "acceptClaims":accepted}),
+        );
+        let end = running.task.await.unwrap();
+        assert!(matches!(end, TranscriptWatchEnd::Error {code, message}
+            if code == "invalid_claim" && message == "acceptClaims must be an array of strings"));
+        assert_eq!(source.newest_reads.load(Ordering::SeqCst), reads);
     }
 }
 
@@ -474,7 +581,7 @@ async fn a_native_gap_resync_pages_back_without_losing_turns() {
         let reply = read(
             &reader,
             &source,
-            json!({"session":"s", "claim":claim_for(&page), "limit":3}),
+            json!({"session":"s", "claim":claim_for(&page), "limit":3, "acceptClaims":["outside_window"]}),
         )
         .await;
         assert_eq!(reply["claim"], "outside_window");
@@ -781,7 +888,7 @@ async fn transcript_watch_broca_large_delta_sends_one_trimmed_page_that_reads_ba
     let source = FakeSource::new("broca", 2, 4, true);
     let reader = Arc::new(TranscriptReader::default());
     let page = read(&reader, &source, json!({"session":"s"})).await;
-    let mut running = Running::start(source.clone(), reader.clone(), claim_for(&page));
+    let mut running = Running::start_accepting(source.clone(), reader.clone(), claim_for(&page));
     assert_eq!(running.next().await["claim"], "matched");
     source.append(100, 3 * 1024);
     let trimmed = running.next().await;
@@ -1063,7 +1170,7 @@ async fn a_delta_above_the_transport_limit_still_resyncs_within_the_notice_bound
     let source = FakeSource::new("broca", 2, 4, true);
     let reader = Arc::new(TranscriptReader::default());
     let page = read(&reader, &source, json!({"session":"s"})).await;
-    let mut running = Running::start(source.clone(), reader.clone(), claim_for(&page));
+    let mut running = Running::start_accepting(source.clone(), reader.clone(), claim_for(&page));
     assert_eq!(running.next().await["claim"], "matched");
     source.append(100, 64 * 1024);
     let polling = reader

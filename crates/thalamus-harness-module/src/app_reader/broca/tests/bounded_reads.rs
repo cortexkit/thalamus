@@ -153,6 +153,7 @@ async fn reader_window_cost_does_not_grow_with_the_transcript() {
         let mut gap = request.clone();
         gap["claim"] = json!({"heldFloorMessageId":format!("m{}", count - 21),
             "sinceMessageId":format!("m{}", count - 20), "heldVersion":newest["version"]});
+        gap["acceptClaims"] = json!(["outside_window"]);
         let gap = app
             .read(crate::app_reader::TRANSCRIPT_PAGE, gap)
             .await

@@ -30,6 +30,23 @@ impl ClaimRefusal {
     }
 }
 
+/// Older clients reject unfamiliar verdicts, so a new verdict requires explicit acceptance.
+pub fn accepts_outside_window(params: &Value) -> Result<bool, ClaimRefusal> {
+    let outside_window = if let Some(raw) = params.get("acceptClaims") {
+        let verdicts = raw
+            .as_array()
+            .filter(|values| values.iter().all(Value::is_string))
+            .ok_or_else(|| ClaimRefusal {
+                code: "invalid_claim",
+                message: "acceptClaims must be an array of strings".into(),
+            })?;
+        verdicts.iter().any(|verdict| verdict == "outside_window")
+    } else {
+        false
+    };
+    Ok(outside_window)
+}
+
 pub fn parse_claim(params: &Value) -> Result<Option<TranscriptClaim>, ClaimRefusal> {
     let Some(raw_claim) = params.get("claim") else {
         return Ok(None);
@@ -711,6 +728,35 @@ pub fn chronological_page_values(snapshot: &TranscriptPageSnapshot) -> Vec<Value
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn accept_claims_requires_strings_and_ignores_unknown_verdicts() {
+        assert!(!accepts_outside_window(&json!({})).unwrap());
+        for (accepted, expected) in [
+            (json!([]), false),
+            (json!(["future_verdict"]), false),
+            (json!(["outside_window"]), true),
+            (json!(["future_verdict", "outside_window"]), true),
+        ] {
+            assert_eq!(
+                accepts_outside_window(&json!({"acceptClaims":accepted})).unwrap(),
+                expected
+            );
+        }
+        for accepted in [
+            Value::Null,
+            json!(false),
+            json!(1),
+            json!("outside_window"),
+            json!({}),
+            json!(["outside_window", 1]),
+            json!([null]),
+        ] {
+            let error = accepts_outside_window(&json!({"acceptClaims":accepted})).unwrap_err();
+            assert_eq!(error.code, "invalid_claim");
+            assert_eq!(error.message, "acceptClaims must be an array of strings");
+        }
+    }
 
     fn message(ordinal: i64, message_id: &str, text: &str) -> Value {
         json!({

@@ -17,11 +17,13 @@ pub struct PageRequest {
     pub before_cursor: Option<String>,
     pub limit: i64,
     pub claim: Option<TranscriptClaim>,
+    pub accepts_outside_window: bool,
 }
 
 impl PageRequest {
     pub fn parse(params: &Value) -> Result<Self, PageRefusal> {
         let claim = crate::claim::parse_claim(params)?;
+        let accepts_outside_window = crate::claim::accepts_outside_window(params)?;
         let requested_harness = optional_transcript_harness(params)?;
         let session_id = required_session(params)?;
         if session_id.trim().is_empty() {
@@ -113,6 +115,7 @@ impl PageRequest {
             before_cursor: before_cursor.map(str::to_string),
             limit,
             claim,
+            accepts_outside_window,
         })
     }
 }

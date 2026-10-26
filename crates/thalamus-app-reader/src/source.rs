@@ -504,7 +504,7 @@ impl TranscriptReader {
                             new_turns: messages[index + 1..].to_vec(),
                             vouched_from_message_id: held.held_floor_message_id.clone(),
                         }
-                    } else if numbered_anchor {
+                    } else if numbered_anchor && request.accepts_outside_window {
                         // Equal versions preserve held ordinals; only the delivery window was missed.
                         claim::RunnerClaimEvaluation::OutsideWindow {
                             resync: current.resync_page(),
