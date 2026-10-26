@@ -495,6 +495,25 @@ fn texts(entry: &Value) -> Vec<String> {
 /// Capture the identities Magic Context fences at publication, without exporting
 /// transcript text. Blob payloads are represented only by byte count and SHA-256.
 fn mc_firing_snapshot(rig: &mc_rig::Rig, session_ref: &str) -> Value {
+    let files = rig.stores_with("mc_async_compaction");
+    let snapshots: Vec<_> = files
+        .iter()
+        .map(|file| {
+            let conn = rusqlite::Connection::open_with_flags(
+                file,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            let snapshot = mc_async_firing_snapshot(&tx, session_ref);
+            tx.commit().unwrap();
+            snapshot
+        })
+        .collect();
+    json!({"candidate_stores":files.len(),"stores":snapshots})
+}
+
+fn mc_async_firing_snapshot(conn: &rusqlite::Connection, session_ref: &str) -> Value {
     fn rows(conn: &rusqlite::Connection, sql: &str, key: &str) -> Vec<Value> {
         let mut statement = conn.prepare(sql).unwrap();
         let columns = statement.column_count();
@@ -509,26 +528,84 @@ fn mc_firing_snapshot(rig: &mc_rig::Rig, session_ref: &str) -> Value {
         }).unwrap().map(Result::unwrap).collect()
     }
     let mut snapshots = Vec::new();
-    for file in rig.stores_with("mc_async_compaction") {
-        let conn =
-            rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .unwrap();
-        let tx = conn.unchecked_transaction().unwrap();
-        let mappings = rows(&tx, "SELECT p.conv_key,p.engine_namespace,p.lineage_id,p.project_root,p.session,p.harness FROM mc_provider_conversations_v2 p JOIN mc_async_compaction a ON json_extract(a.conversation_key,'$[0]')=p.project_root AND json_extract(a.conversation_key,'$[1]')=p.session AND json_extract(a.conversation_key,'$[2]')=p.harness WHERE a.session_ref=?1", session_ref);
-        for mapping in mappings {
-            let key = mapping[0].as_str().unwrap();
-            let namespace = mapping[1].as_str().unwrap();
-            snapshots.push(json!({
-                "mapping":mapping,
-                "historian":rows(&tx,"SELECT session_id,json_extract(meta,'$.historian.state'),json_extract(meta,'$.historian.firing_seq'),json_extract(meta,'$.historian.chunk_range'),json_extract(meta,'$.historian.selected_range_identities') FROM mc_cache_state WHERE session_id=?1",namespace),
-                "identities":rows(&tx,"SELECT mid,identities FROM mc_block_identities WHERE session_id=?1 ORDER BY mid",namespace),
-                "messages":rows(&tx,"SELECT lineage_id,ordinal,mid,CAST(message_bytes AS BLOB) FROM mc_provider_messages_v1 WHERE conv_key=?1 ORDER BY lineage_id,ordinal",key),
-                "read_index":rows(&tx,"SELECT ordinal,index_json FROM mc_async_compaction_entries WHERE session_ref=?1 ORDER BY ordinal",session_ref),
+    let records = rows(conn, "SELECT json_extract(state_json,'$.key.runner'),json_extract(state_json,'$.key.session'),json_extract(state_json,'$.key.harness'),json_extract(state_json,'$.generation'),json_extract(state_json,'$.lineage') FROM mc_async_compaction WHERE session_ref=?1 LIMIT 2", session_ref);
+    for record in &records {
+        let runner = record[0].as_str().unwrap();
+        let session = record[1].as_str().unwrap();
+        let harness = record[2].as_str().unwrap();
+        let key = json!({"runner":runner,"session":session,"harness":harness});
+        // Hash the runner/session/harness fields in struct order, then append
+        // the async generation, matching the pinned provider's namespace rule.
+        let key_json = format!(
+            "{{\"runner\":{},\"session\":{},\"harness\":{}}}",
+            serde_json::to_string(runner).unwrap(),
+            serde_json::to_string(session).unwrap(),
+            serde_json::to_string(harness).unwrap()
+        );
+        let namespace = format!(
+            "mc-provider:{:x}:async:{}",
+            Sha256::digest(key_json.as_bytes()),
+            record[3].as_u64().unwrap()
+        );
+        snapshots.push(json!({
+                "key":key,"namespace":namespace,"lineage":record[4],
+                "historian":rows(conn,"SELECT session_id,json_extract(meta,'$.historian.state'),json_extract(meta,'$.historian.firing_seq'),json_extract(meta,'$.historian.chunk_range'),json_extract(meta,'$.historian.selected_range_identities') FROM mc_cache_state WHERE session_id=?1",&namespace),
+                "identities":rows(conn,"SELECT mid,identities FROM mc_block_identities WHERE session_id=?1 ORDER BY mid LIMIT 512",&namespace),
+                "messages":rows(conn,"SELECT ordinal,CAST(entry_json AS BLOB) FROM mc_async_compaction_entries WHERE session_ref=?1 ORDER BY ordinal LIMIT 512",session_ref),
+                "read_index":rows(conn,"SELECT ordinal,index_json FROM mc_async_compaction_entries WHERE session_ref=?1 ORDER BY ordinal LIMIT 512",session_ref),
             }));
-        }
-        tx.commit().unwrap();
     }
-    json!(snapshots)
+    json!({"async_records":records.len(),"snapshots":snapshots})
+}
+
+#[test]
+fn historian_diagnostics_read_the_async_namespace_without_a_legacy_mapping() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE mc_async_compaction(session_ref TEXT,state_json TEXT);
+        CREATE TABLE mc_cache_state(session_id TEXT,meta TEXT);
+        CREATE TABLE mc_block_identities(session_id TEXT,mid TEXT,identities TEXT);
+        CREATE TABLE mc_async_compaction_entries(session_ref TEXT,ordinal INTEGER,entry_json TEXT,index_json TEXT);").unwrap();
+    let namespace =
+        "mc-provider:7cd1eda379a2dc18eb4ced687d15ae575a13d020f07c4d5dbab2be92b9b9dbc2:async:7";
+    let state = json!({"key":{"runner":"thalamus-harness","session":"probe","harness":"opencode"},"generation":7,"lineage":"lin1"});
+    conn.execute(
+        "INSERT INTO mc_async_compaction VALUES('ref',?1)",
+        [state.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO mc_cache_state VALUES(?1,?2)",
+        rusqlite::params![
+            namespace,
+            json!({"historian":{"state":"Firing","selected_range_identities":[{"mid":"mid1"}]}})
+                .to_string()
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO mc_block_identities VALUES(?1,'mid1','identity-vector')",
+        [namespace],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO mc_async_compaction_entries VALUES('ref',0,'PRIVATE_ENTRY_TEXT','{}')",
+        [],
+    )
+    .unwrap();
+    let snapshot = mc_async_firing_snapshot(&conn, "ref");
+    assert_eq!(snapshot["async_records"], 1);
+    assert_eq!(snapshot["snapshots"][0]["namespace"], namespace);
+    assert_eq!(snapshot["snapshots"][0]["historian"][0][1], "Firing");
+    assert_eq!(
+        snapshot["snapshots"][0]["identities"][0][1],
+        "identity-vector"
+    );
+    assert_eq!(snapshot["snapshots"][0]["messages"][0][1]["bytes"], 18);
+    assert!(!snapshot.to_string().contains("PRIVATE_ENTRY_TEXT"));
+    assert_eq!(
+        mc_async_firing_snapshot(&conn, "unknown")["async_records"],
+        0
+    );
 }
 
 /// Drive turns until Magic Context's historian fires, then follow its fold through the
