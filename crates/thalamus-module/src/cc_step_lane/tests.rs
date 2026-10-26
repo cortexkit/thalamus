@@ -197,24 +197,33 @@ impl Transport for FakeMc {
         Ok(serde_json::to_vec(&value).unwrap())
     }
 }
+struct IntakeGate {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
 #[derive(Default)]
 pub(crate) struct FakeBus {
     notices: Mutex<Vec<AdvanceNotice>>,
     incoming: Mutex<VecDeque<Delivery>>,
     acks: Mutex<Vec<String>>,
-    receive_delay: Mutex<Option<Duration>>,
+    receive_gate: Mutex<Option<IntakeGate>>,
+    published: Mutex<Option<tokio::sync::mpsc::UnboundedSender<AdvanceNotice>>>,
 }
 #[async_trait]
 impl Bus for FakeBus {
     async fn publish(&self, notice: &AdvanceNotice) -> Result<(), String> {
         self.notices.lock().unwrap().push(notice.clone());
+        if let Some(published) = self.published.lock().unwrap().as_ref() {
+            let _ = published.send(notice.clone());
+        }
         Ok(())
     }
     async fn receive(&self) -> Result<Option<Delivery>, String> {
-        // A real fetch waits for a message before returning empty.
-        let delay = *self.receive_delay.lock().unwrap();
-        if let Some(delay) = delay {
-            tokio::time::sleep(delay).await;
+        let gate = self.receive_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
         }
         Ok(self.incoming.lock().unwrap().pop_front())
     }
@@ -1165,25 +1174,49 @@ async fn setup_other_refusals_remain_http_unavailable() {
 #[tokio::test]
 async fn advance_notice_is_published_while_view_intake_waits() {
     let rig = rig().await;
-    *rig.bus.receive_delay.lock().unwrap() = Some(Duration::from_secs(3));
+    let (entered, intake_entered) = tokio::sync::oneshot::channel();
+    let (release, intake_release) = tokio::sync::oneshot::channel();
+    *rig.bus.receive_gate.lock().unwrap() = Some(IntakeGate {
+        entered,
+        release: intake_release,
+    });
+    let (published, mut notices) = tokio::sync::mpsc::unbounded_channel();
+    *rig.bus.published.lock().unwrap() = Some(published);
+
     assert!(rig.turn(HELLO).await.starts_with("HTTP/1.1 200"));
-    let published = || rig.bus.notices.lock().unwrap().len();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while published() == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the first notice is published");
-    let before = published();
+    intake_entered.await.expect("view intake reached its fetch");
+    let first = notices.recv().await.expect("the first notice is published");
+    let reference = reference_of("step-session");
+    assert_eq!(first.message_id(), format!("{reference}:advanced:1"));
+    assert_eq!(first.through_ordinal, 0);
+
     assert!(rig.turn(HELLO_NEXT).await.starts_with("HTTP/1.1 200"));
-    tokio::time::timeout(Duration::from_millis(200), async {
-        while published() == before {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    // A turn can publish initial and final advances for the same transcript tip.
+    // Wait past any remaining first-turn notices, not just the next publication.
+    let second = loop {
+        let notice = notices
+            .recv()
+            .await
+            .expect("the next turn's notice is published");
+        if notice.through_ordinal > first.through_ordinal {
+            break notice;
         }
-    })
-    .await
-    .expect("the turn's notice is published without waiting for the intake fetch");
+    };
+    let seq = second.to_headers()["seq"].parse::<u64>().unwrap();
+    assert!(seq > 1);
+    assert_eq!(second.message_id(), format!("{reference}:advanced:{seq}"));
+    assert_eq!(second.through_ordinal, 2);
+    assert_ne!(second.through_digest, first.through_digest);
+    let runtime = rig.runtime().await;
+    assert_eq!(
+        second.to_headers()["lineage_id"],
+        runtime.binding.lock().unwrap().scope.lineage_id()
+    );
+    assert!(
+        !release.is_closed(),
+        "view intake is still waiting for release"
+    );
+    release.send(()).expect("release the pending view intake");
 }
 
 #[tokio::test]

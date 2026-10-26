@@ -1071,9 +1071,13 @@ impl StatusView {
     }
 
     fn set_attach_check(&self, check: AttachCheck) {
+        self.set_attach_check_with_clock(check, || now_ms_i64().max(0) as u64);
+    }
+
+    fn set_attach_check_with_clock(&self, check: AttachCheck, now_ms: impl FnOnce() -> u64) {
         if let Ok(mut slot) = self.attach_check.lock() {
             let rechecks = slot.as_ref().map_or(0, |(_, _, rechecks)| *rechecks);
-            *slot = Some((check, now_ms_i64().max(0) as u64, rechecks));
+            *slot = Some((check, now_ms(), rechecks));
         }
     }
 
@@ -3403,8 +3407,19 @@ mod tests {
     /// inside a temp directory, which is exactly the shape a test harness produces.
     #[test]
     fn the_unconfigured_state_directory_avoids_the_self_cleaning_temp_path() {
+        struct RestoreXdg(Option<std::ffi::OsString>);
+
+        impl Drop for RestoreXdg {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("XDG_DATA_HOME", value),
+                    None => std::env::remove_var("XDG_DATA_HOME"),
+                }
+            }
+        }
+
         let home = thalamus_core::test_scratch_dir("home");
-        let previous_xdg = std::env::var_os("XDG_DATA_HOME");
+        let _restore = RestoreXdg(std::env::var_os("XDG_DATA_HOME"));
         std::env::set_var("XDG_DATA_HOME", &home);
 
         let chosen = super::default_state_dir("thalamus");
@@ -3417,11 +3432,6 @@ mod tests {
             std::env::temp_dir().join("thalamus-state-thalamus"),
             "the old self-cleaning default must not be reachable while a home exists"
         );
-
-        match previous_xdg {
-            Some(value) => std::env::set_var("XDG_DATA_HOME", value),
-            None => std::env::remove_var("XDG_DATA_HOME"),
-        }
     }
 
     #[test]
@@ -4009,9 +4019,14 @@ mod tests {
     /// observing.
     #[test]
     fn attach_result_reports_when_it_was_observed() {
-        let before = now_ms_i64().max(0) as u64;
+        let before = 100_000;
+        let clock = std::cell::Cell::new(before);
+        let read_clock = || clock.get();
         let s = status_with_storage(Some(boot(true, None)));
-        s.set_attach_check(AttachCheck::Structural("profile mismatch".into()));
+        s.set_attach_check_with_clock(
+            AttachCheck::Structural("profile mismatch".into()),
+            read_clock,
+        );
         let observed = s.snapshot()["attach_check"]["observed_at_ms"]
             .as_u64()
             .expect("the verdict must carry the moment it was taken");
@@ -4020,10 +4035,12 @@ mod tests {
             "observed_at_ms {observed} predates the observation itself ({before})"
         );
 
+        assert_eq!(observed, before);
+
         // A later verdict must carry its own moment rather than the first one's, or the
         // field would describe the wrong observation entirely.
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        s.set_attach_check(AttachCheck::Ok);
+        clock.set(before + 1);
+        s.set_attach_check_with_clock(AttachCheck::Ok, read_clock);
         let second = s.snapshot()["attach_check"]["observed_at_ms"]
             .as_u64()
             .expect("every verdict carries its own moment");
@@ -4031,6 +4048,7 @@ mod tests {
             second > observed,
             "re-observation kept the earlier timestamp ({second} <= {observed})"
         );
+        assert_eq!(second, clock.get());
     }
 
     fn recheck_fixture() -> (Arc<StatusView>, PipelineSlot) {
