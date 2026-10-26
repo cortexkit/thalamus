@@ -902,7 +902,35 @@ impl LlmRunnerSubject for Subject {
         session: &str,
         mid: &str,
     ) -> Result<(), HarnessError> {
-        native::revert(&handle.root, session, mid).await
+        // bound() may launch a stopped instance; an observer must not restart
+        // the runner, so open only the public reader's binding here.
+        let route = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.bound_root(&handle.root, session, &self.owner_stamp()),
+        )
+        .await
+        {
+            Ok(Ok(route)) => Some(route),
+            Ok(Err(failure)) => {
+                eprintln!("KIT_REVERT_OBSERVER_UNAVAILABLE {}", failure.message);
+                None
+            }
+            Err(_) => {
+                eprintln!("KIT_REVERT_OBSERVER_UNAVAILABLE route deadline");
+                None
+            }
+        };
+        let observation = match &route {
+            Some(route) => native::revert_observation(route, mid).await,
+            None => None,
+        };
+        let result: Result<(), HarnessError> = native::revert(&handle.root, session, mid).await;
+        if result.is_ok() {
+            if let Some(route) = &route {
+                native::observe_revert(route, observation).await;
+            }
+        }
+        result
     }
     async fn seed_session_history(
         &self,

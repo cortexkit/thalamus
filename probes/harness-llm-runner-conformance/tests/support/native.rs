@@ -1,5 +1,5 @@
 use cortexkit_role_harness::HarnessError;
-use cortexkit_role_llm_runner_conformance::AttributionFixture;
+use cortexkit_role_llm_runner_conformance::{AttributionFixture, Reply, RunnerRoute};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -290,6 +290,133 @@ fn native_command_observation_rejects_missing_or_malformed_menus() {
 pub async fn revert(root: &Path, name: &str, mid: &str) -> Result<(), HarnessError> {
     let api = HostApi::open(root, name)?;
     revert_native(&api, mid).await
+}
+
+async fn public_value<R: RunnerRoute + ?Sized>(
+    route: &R,
+    method: &str,
+    params: Value,
+) -> Option<Value> {
+    match route.request(method, params).await {
+        Ok(Reply::Response(value)) => Some(value),
+        _ => None,
+    }
+}
+
+async fn public_history_mids<R: RunnerRoute + ?Sized>(
+    route: &R,
+    version: u64,
+) -> Option<Vec<String>> {
+    let mut cursor = None;
+    let mut cursors = std::collections::BTreeSet::new();
+    let mut mids = std::collections::BTreeSet::new();
+    let mut pages = Vec::new();
+    for _ in 0..1000 {
+        let params = match &cursor {
+            Some(cursor) => json!({"cursor":cursor,"limit":2}),
+            None => json!({"limit":2}),
+        };
+        let page = public_value(route, "session.history", params).await?;
+        if page["history_version"].as_u64()? != version {
+            return None;
+        }
+        let entries = page["messages"].as_array()?;
+        let mut ids = Vec::new();
+        for entry in entries {
+            let mid = entry["mid"].as_str()?.to_owned();
+            if !mids.insert(mid.clone()) {
+                return None;
+            }
+            ids.push(mid);
+        }
+        cursor = page["older"].as_str().map(str::to_owned);
+        if cursor.is_some() && ids.is_empty() {
+            return None;
+        }
+        pages.push(ids);
+        let Some(next) = &cursor else {
+            return Some(pages.into_iter().rev().flatten().collect());
+        };
+        if !cursors.insert(next.clone()) {
+            return None;
+        }
+    }
+    None
+}
+
+pub struct RevertObservation {
+    before: u64,
+    surviving: Vec<String>,
+    removed: usize,
+}
+
+pub async fn revert_observation<R: RunnerRoute + ?Sized>(
+    route: &R,
+    mid: &str,
+) -> Option<RevertObservation> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let before =
+            public_value(route, "session.head", json!({})).await?["history_version"].as_u64()?;
+        let mids = public_history_mids(route, before).await?;
+        let from = mids.iter().position(|candidate| candidate == mid)?;
+        Some(RevertObservation {
+            before,
+            surviving: mids[..from].to_vec(),
+            removed: mids.len() - from,
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Observe the runner's removal-triggered repair through session.head and
+/// newest/older session.history pages. The five-second observation timeout
+/// returns unit, leaving the native revert result alone to decide hook success.
+pub async fn observe_revert<R: RunnerRoute + ?Sized>(
+    route: &R,
+    baseline: Option<RevertObservation>,
+) {
+    observe_revert_with_budget(route, baseline, std::time::Duration::from_secs(5)).await;
+}
+
+async fn observe_revert_with_budget<R: RunnerRoute + ?Sized>(
+    route: &R,
+    baseline: Option<RevertObservation>,
+    budget: std::time::Duration,
+) {
+    let mut last_version = None;
+    let observed = if let Some(RevertObservation {
+        before, surviving, ..
+    }) = &baseline
+    {
+        tokio::time::timeout(budget, async {
+            loop {
+                if let Some(version) = public_value(route, "session.head", json!({}))
+                    .await
+                    .and_then(|head| head["history_version"].as_u64())
+                {
+                    last_version = Some(version);
+                    if version > *before {
+                        if let Some(mids) = public_history_mids(route, version).await {
+                            if mids == *surviving {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    eprintln!(
+        "KIT_REVERT_OBSERVED {}",
+        json!({"observed":observed,"before_version":baseline.as_ref().map(|state|state.before),"after_version":last_version,"removed_mids":baseline.as_ref().map(|state|state.removed)})
+    );
 }
 
 async fn revert_native(api: &HostApi, mid: &str) -> Result<(), HarnessError> {
@@ -583,4 +710,110 @@ async fn attribution_fixture_uses_native_no_reply_and_observes_append() {
     assert_eq!(ordinal, 1);
     assert_eq!(messages[1]["parts"][0]["text"], marker);
     assert!(marker.starts_with("UNATTRIBUTED_NATIVE_IMPORT_"));
+}
+
+#[cfg(test)]
+mod revert_observer_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    struct Reads {
+        replies: Mutex<VecDeque<(&'static str, Value)>>,
+        calls: Mutex<Vec<String>>,
+    }
+    impl Reads {
+        fn new(replies: Vec<(&'static str, Value)>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into()),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+    #[async_trait::async_trait]
+    impl RunnerRoute for Reads {
+        async fn request(
+            &self,
+            method: &str,
+            params: Value,
+        ) -> Result<Reply, cortexkit_role_llm_runner_conformance::RouteFailure> {
+            assert!(
+                matches!(method, "session.head" | "session.history"),
+                "observer attempted {method}"
+            );
+            if method == "session.history" {
+                assert_eq!(params["limit"], 2);
+            }
+            self.calls.lock().unwrap().push(method.to_owned());
+            let reply = self.replies.lock().unwrap().pop_front();
+            if let Some((expected, value)) = reply {
+                assert_eq!(method, expected);
+                return Ok(Reply::Response(value));
+            }
+            std::future::pending().await
+        }
+        async fn subscribe(
+            &self,
+            _: Value,
+        ) -> Result<
+            cortexkit_role_llm_runner_conformance::SubscribeOutcome,
+            cortexkit_role_llm_runner_conformance::RouteFailure,
+        > {
+            panic!("the observer must only read session.head and session.history");
+        }
+    }
+    fn history(version: u64, mids: &[&str], older: Option<&str>) -> Value {
+        json!({"history_version":version,"messages":mids.iter().map(|mid|json!({"mid":mid})).collect::<Vec<_>>(),"older":older})
+    }
+
+    #[tokio::test]
+    async fn waits_for_version_and_every_older_page() {
+        let route = Reads::new(vec![
+            ("session.head", json!({"history_version":3})),
+            ("session.history", history(3, &["c", "d"], Some("before"))),
+            ("session.history", history(3, &["a", "b"], None)),
+            ("session.head", json!({"history_version":3})),
+            ("session.head", json!({"history_version":4})),
+            ("session.history", history(4, &["e", "f"], Some("stale"))),
+            ("session.history", history(4, &["a", "c"], None)),
+            ("session.head", json!({"history_version":4})),
+            ("session.history", history(4, &["a", "b"], None)),
+        ]);
+        let baseline = revert_observation(&route, "c").await;
+        assert_eq!(route.calls.lock().unwrap().len(), 3);
+        observe_revert(&route, baseline).await;
+        assert_eq!(
+            *route.calls.lock().unwrap(),
+            [
+                "session.head",
+                "session.history",
+                "session.history",
+                "session.head",
+                "session.head",
+                "session.history",
+                "session.history",
+                "session.head",
+                "session.history"
+            ]
+        );
+        assert!(route.replies.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn observation_expiry_returns_normally() {
+        let route = Reads::new(vec![
+            ("session.head", json!({"history_version":0})),
+            ("session.history", history(0, &["a", "b"], None)),
+        ]);
+        let baseline = revert_observation(&route, "b").await;
+        observe_revert_with_budget(&route, baseline, std::time::Duration::ZERO).await;
+        assert!((2..=3).contains(&route.calls.lock().unwrap().len()));
+    }
+
+    #[tokio::test]
+    async fn a_missing_baseline_cannot_trigger_a_repair_or_refuse_the_revert() {
+        let route = Reads::new(vec![]);
+        observe_revert(&route, None).await;
+        assert!(route.calls.lock().unwrap().is_empty());
+    }
 }
