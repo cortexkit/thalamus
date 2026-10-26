@@ -110,6 +110,16 @@ async fn replay(sample: &str, expected_text: &[(&str, &str)], durable_lines: &[u
             .join(sample),
     )
     .unwrap();
+    replay_bytes(sample, &bytes, expected_text, durable_lines, 1).await;
+}
+
+async fn replay_bytes(
+    sample: &str,
+    bytes: &[u8],
+    expected_text: &[(&str, &str)],
+    durable_lines: &[usize],
+    first_seq: usize,
+) {
     let durable = FakeRoute::new();
     let route = Arc::new(WireRoute {
         durable: durable.clone(),
@@ -140,7 +150,11 @@ async fn replay(sample: &str, expected_text: &[(&str, &str)], durable_lines: &[u
     {
         let line_number = index + 1;
         let frame = decode_subscription_frame(line).unwrap();
-        assert_eq!(frame["seq"], json!(line_number), "{sample}:{line_number}");
+        assert_eq!(
+            frame["seq"],
+            json!(first_seq + index),
+            "{sample}:{line_number}"
+        );
         let before = *changes.borrow_and_update();
         let reads = head_reads(&durable);
         let previous = ring(&app);
@@ -270,4 +284,64 @@ async fn live_attach() {
         &[],
     )
     .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn broca_0_7_tool_frames_preserve_live_text_and_wake_transcript_watch() {
+    for prefix in ["", "approved."] {
+        let starts = samples_0_7::samples(&format!("{prefix}tool_started.frame.json"));
+        let finishes = samples_0_7::samples(&format!("{prefix}tool_finished.frame.json"));
+        let bare_starts = samples_0_7::samples(&format!("{prefix}tool_started.json"));
+        let bare_finishes = samples_0_7::samples(&format!("{prefix}tool_finished.json"));
+        for (((name, start), (_, finish)), ((_, bare_start), (_, bare_finish))) in starts
+            .into_iter()
+            .zip(finishes)
+            .zip(bare_starts.into_iter().zip(bare_finishes))
+        {
+            for (frame, bare) in [(&start, &bare_start), (&finish, &bare_finish)] {
+                let wire = serde_json::to_vec(frame).unwrap();
+                let decoded = decode_subscription_frame(&wire).unwrap();
+                assert_eq!(&decoded["event"], bare, "{name}: exact nested event");
+                assert_eq!(
+                    normalize(decoded).unwrap()["event"],
+                    *bare,
+                    "{name}: metadata must not be rewritten"
+                );
+                assert!(bare["call_key"].as_str().unwrap().ends_with(":5"), "{name}");
+            }
+            if prefix == "approved." {
+                assert!(
+                    start["event"].get("schema_pin").is_none(),
+                    "{name}: preparation precedes dispatch"
+                );
+            } else {
+                assert!(
+                    start["event"]["schema_pin"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("tp1:work:"),
+                    "{name}"
+                );
+            }
+            assert!(
+                finish["event"]["schema_pin"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("tp1:work:"),
+                "{name}"
+            );
+            let frames = [
+                json!({"kind":"control", "seq":7, "cursor":{"wal_seq":2,"sub_index":0}, "unit":{"type":"message_boundary","mid":"m1"}, "event":{"type":"message_started","mid":"m1"}}),
+                json!({"kind":"display", "seq":8, "event":{"type":"text_delta","mid":"m1","part":"0","delta":"answer"}}),
+                start,
+                finish,
+            ];
+            let bytes = frames
+                .iter()
+                .map(|frame| serde_json::to_string(frame).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            replay_bytes(&name, bytes.as_bytes(), &[("text", "answer")], &[3, 4], 7).await;
+        }
+    }
 }

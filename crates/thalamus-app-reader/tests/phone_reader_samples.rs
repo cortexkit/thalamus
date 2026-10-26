@@ -346,3 +346,87 @@ fn the_recorded_uploads_place_clean_names_and_repeat_finishes_unchanged() {
     assert_eq!(echoed[0]["role"], "user");
     assert_eq!(&echoed[0]["clientMessageId"], receipt);
 }
+
+#[path = "fixtures/broca_0_7.rs"]
+mod broca_0_7;
+
+#[test]
+fn broca_0_7_approved_read_keeps_tool_pairing_and_ignores_dispatch_metadata() {
+    for (name, reply) in broca_0_7::samples("approved.session.read.json") {
+        let entries = reply["result"]["messages"].as_array().unwrap();
+        assert_eq!(
+            entries[1]["tool_calls"][0]["call_key"],
+            format!("{}:5", reply["result"]["lineage_id"].as_str().unwrap()),
+            "{name}"
+        );
+        for full in [false, true] {
+            let rows = thalamus_app_reader::broca_entries::rows(entries, full).unwrap();
+            assert_eq!(rows.len(), 4, "{name}");
+            assert_eq!(rows[1].display["parts"][0]["tool"], "work", "{name}");
+            assert_eq!(
+                rows[1].display["parts"][0]["callId"], "approved-call",
+                "{name}"
+            );
+            assert!(
+                rows[1].display["parts"][0]["outputBytes"].as_u64().unwrap() > 0,
+                "{name}"
+            );
+            if full {
+                assert_eq!(rows[1].display["parts"][0]["isError"], false, "{name}");
+                assert!(
+                    rows[1].display.get("fullContentUnavailable").is_none(),
+                    "{name}"
+                );
+            }
+            for row in &rows {
+                assert!(row.display.get("unreadable").is_none(), "{name}");
+                assert!(!row.display.to_string().contains("call_key"), "{name}");
+                assert!(!row.display.to_string().contains("schema_pin"), "{name}");
+            }
+            let mut legacy = entries.clone();
+            legacy[1].as_object_mut().unwrap().remove("tool_calls");
+            let old_rows = thalamus_app_reader::broca_entries::rows(&legacy, full).unwrap();
+            assert_eq!(
+                serde_json::to_value(rows.iter().map(|r| &r.display).collect::<Vec<_>>()).unwrap(),
+                serde_json::to_value(old_rows.iter().map(|r| &r.display).collect::<Vec<_>>())
+                    .unwrap(),
+                "{name}: attribution is intentionally not projected"
+            );
+        }
+    }
+}
+
+#[test]
+fn broca_0_7_tool_events_are_ignored_by_live_display_mapping() {
+    use serde_json::json;
+    for file in [
+        "tool_started.json",
+        "tool_finished.json",
+        "approved.tool_started.json",
+        "approved.tool_finished.json",
+        "tool_started.frame.json",
+        "tool_finished.frame.json",
+        "approved.tool_started.frame.json",
+        "approved.tool_finished.frame.json",
+    ] {
+        for (name, value) in broca_0_7::samples(file) {
+            let envelope = if file.ends_with(".frame.json") {
+                value
+            } else {
+                json!({"kind":"control", "event":value})
+            };
+            assert!(
+                thalamus_app_reader::display_events::map(&envelope).is_none(),
+                "{name}"
+            );
+            let mut legacy = envelope;
+            for field in ["call_key", "schema_pin"] {
+                legacy["event"].as_object_mut().unwrap().remove(field);
+            }
+            assert!(
+                thalamus_app_reader::display_events::map(&legacy).is_none(),
+                "{name}: legacy tools have no pin"
+            );
+        }
+    }
+}

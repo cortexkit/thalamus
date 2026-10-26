@@ -3096,6 +3096,8 @@ mod tests {
     mod describe_samples;
     mod outside_window;
     mod part_keys;
+    #[path = "../../../../../thalamus-app-reader/tests/fixtures/broca_0_7.rs"]
+    pub(crate) mod samples_0_7;
     mod session_facts;
     mod tag_rows;
 }

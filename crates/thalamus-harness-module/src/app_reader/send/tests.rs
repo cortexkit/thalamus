@@ -31,6 +31,7 @@ struct FakeRunner {
     calls: Mutex<Vec<(String, Value)>>,
     sends: Mutex<HashMap<String, (Value, String)>>,
     scripted: Mutex<VecDeque<Result<Value, RunnerError>>>,
+    captured: Mutex<HashMap<&'static str, Value>>,
 }
 
 impl FakeRunner {
@@ -47,6 +48,7 @@ impl FakeRunner {
             calls: Mutex::default(),
             sends: Mutex::default(),
             scripted: Mutex::default(),
+            captured: Mutex::default(),
         })
     }
 
@@ -177,6 +179,9 @@ impl SendTarget for Target {
         }
         if self.0.unreachable.load(Ordering::SeqCst) {
             return Err(RunnerError::Unreachable("route lost".into()));
+        }
+        if let Some(reply) = self.0.captured.lock().unwrap().get(method) {
+            return crate::app_reader::broca::runner_result(reply.clone());
         }
         match method {
             "session.head" => {
@@ -1012,4 +1017,53 @@ async fn a_restart_after_the_deadline_settles_each_held_steer_from_send_status()
         (json!("steer_expired"), json!(true))
     );
     assert_eq!(f.runner.calls().len(), calls);
+}
+
+mod samples_0_7 {
+    include!("../../../../thalamus-app-reader/tests/fixtures/broca_0_7.rs");
+}
+
+#[tokio::test]
+async fn broca_0_7_heads_and_describes_keep_enqueue_permissions() {
+    use crate::app_reader::{AppReader, UnwiredResolver, SEND};
+    for head_file in [
+        "session.head.completed.json",
+        "session.head.error.fractional.json",
+        "session.head.error.missing-delay.json",
+    ] {
+        for (name, head) in samples_0_7::samples(head_file) {
+            let f = fixture(Kind::Head);
+            f.runner
+                .captured
+                .lock()
+                .unwrap()
+                .insert("session.head", head);
+            let app = AppReader::with_sender(Arc::new(UnwiredResolver), f.sender.clone());
+            let reply = app
+                .read(SEND, message("phone-granted", "hello"))
+                .await
+                .unwrap();
+            assert_eq!(reply["ok"], true, "{name}: {reply}");
+            assert_eq!(f.runner.written().len(), 1, "{name}");
+            assert_eq!(call_counts(&f.runner), (1, 1, 0), "{name}");
+        }
+    }
+    for file in ["role.describe.before.json", "role.describe.after.json"] {
+        for (name, describe) in samples_0_7::samples(file) {
+            let f = fixture(Kind::Head);
+            f.runner
+                .captured
+                .lock()
+                .unwrap()
+                .insert("role.describe", describe);
+            let app = AppReader::with_sender(Arc::new(UnwiredResolver), f.sender.clone());
+            let error = app
+                .read(SEND, message("phone-refused", "hello"))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "enqueue_not_authorized", "{name}");
+            assert_eq!(call_counts(&f.runner), (1, 0, 1), "{name}");
+            assert!(f.runner.written().is_empty(), "{name}");
+        }
+    }
 }

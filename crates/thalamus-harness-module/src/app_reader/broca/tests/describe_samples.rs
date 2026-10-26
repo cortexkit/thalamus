@@ -62,3 +62,45 @@ fn every_broca_describe_decodes_on_both_paths_and_still_declares_head_sender() {
         }
     }
 }
+
+#[test]
+fn broca_0_7_describes_preserve_sender_grants_on_both_decoders() {
+    for file in ["role.describe.before.json", "role.describe.after.json"] {
+        for (name, reply) in samples_0_7::samples(file) {
+            let value = result(reply).unwrap();
+            let checked = check_describe(&value).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let plain: RoleDescribe = serde_json::from_value(value).unwrap();
+            for describe in [&checked, &plain] {
+                assert!(describe.declares("head_sender"), "{name}");
+                assert_eq!(describe.declares("call_identity"), file.contains("after"));
+                assert_eq!(
+                    describe.declares("system_text_default"),
+                    file.contains("after")
+                );
+                for head_file in [
+                    "session.head.completed.json",
+                    "session.head.error.fractional.json",
+                    "session.head.error.missing-delay.json",
+                ] {
+                    for (head_name, reply) in samples_0_7::samples(head_file) {
+                        let mut head = result(reply).unwrap();
+                        let meta = serde_json::from_value(head.clone()).unwrap();
+                        assert_eq!(
+                            send_grant(&meta, Some(describe), false),
+                            SendGrant::Granted(head["sender"].as_object().unwrap().clone()),
+                            "{name}, {head_name}"
+                        );
+                        // A declaration makes an absent sender a known refusal.
+                        head.as_object_mut().unwrap().remove("sender");
+                        let meta = serde_json::from_value(head).unwrap();
+                        assert_eq!(
+                            send_grant(&meta, Some(describe), false),
+                            SendGrant::MayNotSend,
+                            "{name}, {head_name}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

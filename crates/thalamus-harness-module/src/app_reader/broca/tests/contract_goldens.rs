@@ -73,6 +73,7 @@ struct GoldenRoute {
     head: Mutex<Value>,
     read: Value,
     describe: Value,
+    display_history: Option<Value>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -94,7 +95,10 @@ impl BrocaRoute for GoldenRoute {
         let reply = match method {
             "session.head" => self.head.lock().unwrap().clone(),
             "session.read" => self.read.clone(),
-            "session.history" => raw_history(&result(self.read.clone())?, &request["params"])?,
+            "session.history" => match &self.display_history {
+                Some(history) if request["params"]["form"] == "display" => history.clone(),
+                _ => raw_history(&result(self.read.clone())?, &request["params"])?,
+            },
             "role.describe" => self.describe.clone(),
             _ => panic!("golden read unexpectedly called {method}"),
         };
@@ -153,10 +157,20 @@ fn app(head: &str, read: &str) -> (Arc<GoldenRoute>, AppReader) {
 }
 
 fn app_with_values(head: Value, read: Value, describe: Value) -> (Arc<GoldenRoute>, AppReader) {
+    app_with_history(head, read, describe, None)
+}
+
+fn app_with_history(
+    head: Value,
+    read: Value,
+    describe: Value,
+    display_history: Option<Value>,
+) -> (Arc<GoldenRoute>, AppReader) {
     let route = Arc::new(GoldenRoute {
         head: Mutex::new(head),
         read,
         describe,
+        display_history,
         calls: Mutex::new(Vec::new()),
     });
     let app = AppReader::new(Arc::new(BrocaSources::new(
@@ -518,5 +532,205 @@ async fn populated_head_from_before_the_head_additions_reads_with_every_new_fact
         assert!(reply.get("model").is_none(), "{reply}");
         assert_eq!(reply["senderUnknown"], true, "{reply}");
         assert!(reply.get("sender").is_none(), "{reply}");
+    }
+}
+
+// Head-only captures have no matching raw-read capture. Supply a small raw page
+// with the same lineage and counters rather than joining independent sessions.
+fn read_for_head(head: &Value) -> Value {
+    let meta = &head["result"];
+    let messages: Vec<_> = (0..=meta["last_ordinal"].as_u64().unwrap())
+        .map(|ordinal| {
+            json!({
+                "mid":format!("m{ordinal}"), "ordinal":ordinal, "written_at":500 + ordinal,
+                "message":{"role":"user", "content":[{"type":"text","text":"raw prompt"}]}
+            })
+        })
+        .collect();
+    json!({"result":{"lineage_id":meta["lineage_id"], "messages":messages, "head":{"wal_seq":2,"sub_index":0}}})
+}
+
+#[tokio::test]
+async fn broca_0_7_heads_reach_last_run_on_pages_claims_and_details() {
+    for file in [
+        "session.head.completed.json",
+        "session.head.error.fractional.json",
+        "session.head.error.missing-delay.json",
+    ] {
+        for (name, head) in samples_0_7::samples(file) {
+            let read = read_for_head(&head);
+            let (_, app) =
+                app_with_values(head.clone(), read, json!({"result":describe_with(&[])}));
+            let newest = page(&app).await;
+            let mut request = params();
+            request["claim"] = json!({"heldFloorMessageId":newest["messages"][0]["messageId"], "sinceMessageId":format!("m{}", head["result"]["last_ordinal"]), "heldVersion":newest["version"]});
+            let matched = app.read(TRANSCRIPT_PAGE, request).await.unwrap();
+            assert_eq!(matched["claim"], "matched", "{name}: {matched}");
+            for reply in [newest, matched, details(&app).await] {
+                let last = &reply["lastRun"];
+                assert_eq!(
+                    last["runId"], head["result"]["last_run_state"]["run_id"],
+                    "{name}: {reply}"
+                );
+                assert_eq!(
+                    last["state"],
+                    if file.contains("completed") {
+                        "completed"
+                    } else {
+                        "error"
+                    },
+                    "{name}"
+                );
+                assert_eq!(last["reason"], last["state"], "{name}");
+                if file.contains("completed") {
+                    assert!(last.get("error").is_none(), "{name}");
+                } else {
+                    assert_eq!(last["error"]["class"], "transient", "{name}");
+                    assert_eq!(last["error"]["resetsAtMs"], 1790000003000_u64, "{name}");
+                    if file.contains("fractional") {
+                        assert_eq!(last["error"]["retryAfterSecs"], 1.5, "{name}");
+                    } else {
+                        assert!(
+                            last["error"].get("retryAfterSecs").is_none(),
+                            "{name}: absent must not become zero or null"
+                        );
+                    }
+                }
+                assert_sender(&reply, true, &["tool_result", "steer", "idle_start"], true);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn broca_0_7_display_history_decodes_on_the_client_message_id_echo_path() {
+    for file in ["session.history.json", "approved.session.history.json"] {
+        for (name, history) in samples_0_7::samples(file) {
+            let decoded: DisplayPage = serde_json::from_value(result(history.clone()).unwrap())
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let projected = serde_json::to_value(decoded).unwrap();
+            let part = &projected["messages"][1]["row"]["parts"][0];
+            for field in ["call_key", "schema_pin"] {
+                if let Some(value) = part.get(field) {
+                    assert_eq!(
+                        value, &history["result"]["messages"][1]["row"]["parts"][0][field],
+                        "{name}: {field}"
+                    );
+                }
+            }
+            let head = json!({"result":{"lineage_id":history["result"]["lineage_id"], "first_ordinal":0,
+                "last_ordinal":1, "history_version":0, "updated_at":506, "last_run_state":{"run_id":"run","state":"completed"}}});
+            let mut raw = read_for_head(&head);
+            raw["result"]["messages"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(2);
+            let (route, app) = app_with_history(
+                head.clone(),
+                raw.clone(),
+                json!({"result":describe_with(&["history_display"])}),
+                Some(history.clone()),
+            );
+            let reply = page(&app).await;
+            assert!(
+                route
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|op| op == "session.history"),
+                "{name}: echo path was not reached"
+            );
+            assert_eq!(reply["messages"][0]["text"], "raw prompt", "{name}");
+            assert!(
+                reply["messages"][0].get("clientMessageId").is_none(),
+                "{name}"
+            );
+            // Captures have no phone receipt. Adding one to the user row proves
+            // that decode failures cannot pass by silently skipping the echo.
+            let mut with_echo = history;
+            with_echo["result"]["messages"][0]["row"]["client_message_id"] = json!("phone-fixture");
+            let (_, app) = app_with_history(
+                head,
+                raw,
+                json!({"result":describe_with(&["history_display"])}),
+                Some(with_echo),
+            );
+            let reply = page(&app).await;
+            assert_eq!(
+                reply["messages"][0]["clientMessageId"], "phone-fixture",
+                "{name}"
+            );
+            assert!(
+                reply["messages"][1].get("clientMessageId").is_none(),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn broca_0_7_approved_read_reaches_source_windows_and_run_state() {
+    for (name, read) in samples_0_7::samples("approved.session.read.json") {
+        let head = json!({"result":{"lineage_id":read["result"]["lineage_id"], "first_ordinal":0,
+            "last_ordinal":3, "history_version":0, "updated_at":506,
+            "last_run_state":{"run_id":read["result"]["lineage_state"]["last_run_id"],"state":"completed","reason":"completed"}}});
+        let (route, app) = app_with_values(
+            head.clone(),
+            read.clone(),
+            json!({"result":describe_with(&[])}),
+        );
+        let mut request = params();
+        request["limit"] = json!(4);
+        let reply = app.read(TRANSCRIPT_PAGE, request).await.unwrap();
+        assert_eq!(reply["messages"].as_array().unwrap().len(), 4, "{name}");
+        assert_eq!(reply["lastRun"]["state"], "completed", "{name}");
+        assert!(reply["lastRun"].get("error").is_none(), "{name}");
+        assert!(
+            reply["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r.get("unreadable").is_none()),
+            "{name}"
+        );
+        assert!(
+            route
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|op| op == "session.read"),
+            "{name}"
+        );
+        let source = BrocaSource::new(resolved(), route);
+        let full = source.exact(&Anchor::Ordinal(1)).await.unwrap().unwrap();
+        assert_eq!(full.mid, "m1", "{name}");
+        assert_eq!(
+            full.display["parts"][0]["callId"], "approved-call",
+            "{name}"
+        );
+        assert_eq!(full.display["parts"][0]["isError"], false, "{name}");
+        // Older heads omit the tail ordinal; that path discovers it by decoding
+        // a session.read reply before issuing the bounded transcript read.
+        let mut old_head = head;
+        old_head["result"]
+            .as_object_mut()
+            .unwrap()
+            .remove("last_ordinal");
+        let (route, app) = app_with_values(old_head, read, json!({"result":describe_with(&[])}));
+        let reply = page(&app).await;
+        assert_eq!(reply["messages"].as_array().unwrap().len(), 3, "{name}");
+        assert!(
+            route
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|op| *op == "session.read")
+                .count()
+                >= 2,
+            "{name}: legacy tail discovery was not reached"
+        );
     }
 }
