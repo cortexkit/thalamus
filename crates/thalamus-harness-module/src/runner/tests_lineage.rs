@@ -101,6 +101,38 @@ async fn cut(h: &compaction_tests::Hosted, version: u64, through: u64) {
 }
 
 #[tokio::test]
+async fn an_old_line_step_does_not_acknowledge_an_unactivated_cut() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let key = h.session_ref();
+    h.f.runner.open(&key).await.unwrap();
+    let before = h.f.runner.head(&owner(), &json!({})).await.unwrap();
+    let view = h.summary_view(1, 0, true).await;
+    h.deliver(&view).await;
+    let previous_notices = h.bus.notices.lock().unwrap().len();
+    h.f.call(&owner(), "session.send", send("next input", "next"))
+        .await
+        .unwrap();
+
+    // A hook with an unacknowledged older render proceeds on the old line,
+    // without installing the native marker. Report that ordinary model step.
+    h.f.confirm_step().await;
+    h.read().await;
+    let head = h.f.runner.head(&owner(), &json!({})).await.unwrap();
+    assert_eq!(head["lineage_id"], before["lineage_id"]);
+    assert_eq!(h.f.host.session(|session| session.markers.len()), 0);
+    let notices = h.bus.notices.lock().unwrap();
+    assert!(notices.len() > previous_notices, "the step must publish a notice");
+    assert!(
+        notices.iter().all(|notice| {
+            notice.applied_view_version != Some(1)
+                || Some(notice.lineage_id.as_str()) != before["lineage_id"].as_str()
+        }),
+        "a cut was acknowledged as applied before its native marker and new lineage: {notices:?}"
+    );
+}
+
+#[tokio::test]
 async fn step_applied_cut_reaches_the_window_handshake() {
     let h = compaction_tests::hosted();
     h.admit().await;
