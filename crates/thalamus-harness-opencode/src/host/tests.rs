@@ -2229,6 +2229,50 @@ async fn private_hosts_of_both_lanes_never_load_project_config_or_external_skill
     }
 }
 
+/// A V1 host is launched with OpenCode's output-token cap at 128,000 instead of OpenCode's
+/// default 32,000, and the module's own environment cannot change it: a value inherited from
+/// the operator's shell is replaced, not passed on.
+#[tokio::test]
+async fn v1_launch_sets_output_token_cap_over_any_inherited_value() {
+    const CHILD: &str = "THALAMUS_OPENCODE_HOST_OUTPUT_CAP_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Run the scenario in a copy of this test binary whose own environment already
+        // carries a different cap, as an operator's shell might.
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "host::tests::v1_launch_sets_output_token_cap_over_any_inherited_value",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX", "4096")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    assert_eq!(
+        std::env::var("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX").as_deref(),
+        Ok("4096"),
+        "the scenario needs an inherited cap to replace"
+    );
+    let fixture = Fixture::new(serde_json::json!({}));
+    let mut host = start_managed(fixture.config.clone(), fixture.bridge(HostLane::V1))
+        .await
+        .unwrap();
+    assert_eq!(host.lane(), HostLane::V1);
+    let state_dir = host.record().unwrap().state_dir.clone();
+    let env: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir.join("captured.json")).unwrap()).unwrap();
+    assert_eq!(env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"], "128000");
+    host.shutdown().await.unwrap();
+}
+
 /// The launch's own list of OpenCode configuration directories honours the project-config
 /// switch the way OpenCode does: `true` or `1` in any case drops every project `.opencode`,
 /// and any other value keeps the upward walk.

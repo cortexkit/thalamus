@@ -1125,9 +1125,21 @@ fn prepare_spawn_mode(
         }
         match lane {
             HostLane::V1 => {
+                // OpenCode 1.18.35 limits each model reply to min(the model's catalog output
+                // limit, this variable), and without the variable to 32,000 tokens
+                // (packages/opencode/src/provider/transform.ts:18 and :1481-1482, reading
+                // runtime-flags.ts:52). At 128,000 it uses the model's own catalog limit up to
+                // 128,000, which covers today's first-party models. The value from the
+                // operator's shell is removed above along with every other inherited OpenCode
+                // setting, so this one always applies. A session plan's own output limit still
+                // lowers it through the plugin's chat.params hook.
+                // OpenCode 2.0.26 needs no such override: it never reads the variable and asks
+                // for min(the catalog output limit, 256,000) fitted to the context window
+                // (packages/core/src/session/model-request.ts:48-53 and :88-98).
                 command
                     .env("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true")
-                    .env("OPENCODE_SERVER_PASSWORD", &password);
+                    .env("OPENCODE_SERVER_PASSWORD", &password)
+                    .env("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX", "128000");
             }
             HostLane::V2 => {
                 // OpenCode 2 roots its temp directory at TMPDIR/opencode, shared machine-wide

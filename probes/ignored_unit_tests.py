@@ -67,6 +67,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests::real_opencode1_llm_runner_session",
     "thalamus-harness-module runner::real_system_tests::real_opencode1_frozen_system_and_fail_closed",
     "thalamus-harness-module runner::real_system_tests::real_opencode1_run_limits_reach_the_provider_request",
+    "thalamus-harness-module runner::real_system_tests::real_opencode1_asks_for_the_catalog_output_limit_up_to_128000",
     # THALAMUS_OPENCODE_BIN (must be OpenCode 1.18.35), git and python3 (loopback model):
     # a runner session whose plan root is a scratch git repository loads none of its
     # .opencode plugin, agents, commands, opencode.json, AGENTS.md or skills, offers only the
