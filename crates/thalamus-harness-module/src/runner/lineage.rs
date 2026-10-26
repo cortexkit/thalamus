@@ -41,6 +41,8 @@ pub(super) struct PreparedCut {
     abandoned: bool,
     #[serde(default)]
     render_seq: Option<u64>,
+    #[serde(default)]
+    marker_at_cut: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     empty_notice: Option<crate::compaction::service::CutNotice>,
     #[serde(default)]
@@ -137,7 +139,9 @@ impl Runner {
                 .map_err(|_| UNREADABLE)?
                 .ok_or("cut_tail_missing")?;
             pending.cut.first_mid = tail.clone();
-            pending.pair[0]["parts"][0]["tail_start_id"] = json!(tail);
+            if !pending.marker_at_cut {
+                pending.pair[0]["parts"][0]["tail_start_id"] = json!(tail);
+            }
             pending.cut.digest = store::transcript::digest(&pending.pair[0]);
         }
         let compaction = self.compaction().ok_or("compaction_missing")?;
@@ -270,7 +274,7 @@ impl Runner {
             return Ok(());
         };
         let tail = source.host_after(through).map_err(|_| UNREADABLE)?;
-        let Some((mut marker, summary)) = source
+        let Some((mut marker, mut summary)) = source
             .marker_pair(&host.native_id.0, tail.as_deref(), self.now())
             .map_err(|_| UNREADABLE)?
         else {
@@ -298,7 +302,7 @@ impl Runner {
             )
             .map_err(|_| UNREADABLE)?;
         marker["parts"][0]["checkpoint"] = json!(checkpoint);
-        let cut = WindowCut {
+        let mut cut = WindowCut {
             marker_written_at: Some(super::read::written_at(&marker["info"]["time"], self.now())),
             fold_seed: self
                 .store
@@ -346,6 +350,19 @@ impl Runner {
             &session.lineage,
             through,
         ));
+        let cut_message: Value = serde_json::from_str(&entry.raw).map_err(|_| UNREADABLE)?;
+        let tail_message = if cut.first_mid.is_empty() {
+            None
+        } else {
+            Some(source.message(first).map_err(|_| UNREADABLE)?.ok_or(UNREADABLE)?)
+        };
+        crate::compaction::opencode::place_marker_pair_at_cut(
+            &mut marker, &mut summary, &cut_message, &next.lineage, tail_message.as_ref(),
+        )?;
+        cut.marker_written_at = marker["info"]["time"]["created"].as_u64();
+        cut.mid = marker["info"]["id"].as_str().ok_or("marker_id_missing")?.into();
+        cut.summary_mid = summary["info"]["id"].as_str().ok_or("marker_id_missing")?.into();
+        cut.digest = store::transcript::digest(&marker);
         self.store
             .write(session_ref, |tx| {
                 tx.copy_lineage(&session.lineage, &next.lineage)?;
@@ -381,6 +398,7 @@ impl Runner {
                     .snapshot(session_ref, |tx| tx.render_seq())
                     .map_err(|_| UNREADABLE)?,
             ),
+            marker_at_cut: true,
             empty_notice: None,
             acked: Value::Null,
         };
@@ -534,7 +552,9 @@ impl Runner {
                     .ok_or("cut_head_missing")?
                     .checkpoint;
                 pending.cut.first_mid = tail.clone().unwrap_or_default();
-                if let Some(tail) = tail {
+                if pending.marker_at_cut {
+                    pending.pair[0]["parts"][0].as_object_mut().ok_or("marker_part_missing")?.remove("tail_start_id");
+                } else if let Some(tail) = tail {
                     pending.pair[0]["parts"][0]["tail_start_id"] = json!(tail);
                 } else if let Some(part) = pending.pair[0]["parts"][0].as_object_mut() {
                     part.remove("tail_start_id");

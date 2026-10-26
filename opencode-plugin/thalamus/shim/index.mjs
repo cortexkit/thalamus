@@ -580,6 +580,9 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         if (!state.window) throw failure("invalid_reply");
         if (messages === null) { state.enqueue(); return; }
          if (state.refusal) throw failure(state.refusal.reason);
+         // Diagnostic builds distinguish the host's actual hook input from the
+         // window after a ride or native-cut installation changes this array.
+         const nativeMids = state.window.captureSteps ? messages.map((message) => message?.info?.id ?? null) : null;
          if (!refusal) await state.window.before(messages, (model) => rides.before({ settings, sessionID, model, push: (change) => state.window.push(change) }));
           let cutDeclined = false;
           if (!refusal && state.cutReady && state.connection.pendingRenders) {
@@ -595,6 +598,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
            if (cut.lineage) state.window.installCut(messages, cut);
          }
          const batch = refusal ? { lineage: state.window.lineage, messages: [], steps: [], refusal } : state.window.step(messages, (frame) => stepBudget(state, frame));
+          if (nativeMids) for (const step of batch.steps ?? []) if (step.model_input) step.model_input.native_mids = nativeMids;
          if (cutDeclined) for (const step of batch.steps ?? []) step.cut_declined = true;
         if (batch.landing_changed) {
           // A landing changes replayed history. Persist that view before returning

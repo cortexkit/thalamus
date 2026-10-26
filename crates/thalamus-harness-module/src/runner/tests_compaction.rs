@@ -151,15 +151,25 @@ pub(super) struct Hosted {
 
 fn attach(f: &Fixture, mc: &Arc<Mc>, bus: &Arc<Bus>) {
     let tick = f.clock.clone();
+    attach_to_runner(&f.runner, &f.store, Arc::new(move || tick.load(Ordering::SeqCst)), mc, bus);
+}
+
+pub(super) fn attach_to_runner(
+    runner: &Arc<Runner>,
+    store: &Arc<cortexkit_store::SqliteStore>,
+    clock: crate::runner::Clock,
+    mc: &Arc<Mc>,
+    bus: &Arc<Bus>,
+) {
     let compaction = Compaction::open(
-        f.store.clone().clone(),
-        crate::high_water::test_handle(&f.store.clone()),
+        store.clone(),
+        crate::high_water::test_handle(store),
         Arc::new(McRoutes(mc.clone())),
         bus.clone(),
-        Arc::new(move || tick.load(Ordering::SeqCst)),
+        clock,
     )
     .unwrap();
-    f.runner.set_compaction(compaction);
+    runner.set_compaction(compaction);
 }
 
 pub(super) fn hosted() -> Hosted {
@@ -198,7 +208,12 @@ impl Hosted {
             .unwrap()
     }
     pub async fn deliver(&self, view: &CompactionView) -> usize {
-        self.mc
+        deliver_to(&self.f.runner, &self.mc, view).await
+    }
+}
+
+pub(super) async fn deliver_to(runner: &Runner, mc: &Mc, view: &CompactionView) -> usize {
+        mc
             .views
             .lock()
             .unwrap()
@@ -208,9 +223,11 @@ impl Hosted {
             provider: "magic-context".into(),
             acks: AtomicUsize::new(0),
         };
-        self.f.runner.compaction_deliver(&ready).await;
+        runner.compaction_deliver(&ready).await;
         ready.acks.load(Ordering::SeqCst)
-    }
+}
+
+impl Hosted {
     /// A view replacing ordinals `[0, through]` with one short summary message.
     pub async fn summary_view(&self, version: u64, through: u64, cut: bool) -> CompactionView {
         let page = self.read().await;

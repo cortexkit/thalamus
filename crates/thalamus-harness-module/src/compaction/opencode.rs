@@ -1076,8 +1076,8 @@ mod turn_tests;
 mod tag_vectors;
 
 /// An id in OpenCode's ascending format, `msg_`/`prt_` plus twelve hex digits of the
-/// creation time and a counter, then random letters: written now, it sorts after every
-/// message already stored, which is where OpenCode looks for its newest compaction.
+/// creation time and a counter, then random letters. New runner cut pairs replace
+/// their provisional message IDs with logical cut-point IDs before staging.
 fn ascending(prefix: &str, now_ms: u64, counter: u64) -> String {
     const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let stamp = (now_ms.wrapping_mul(0x1000).wrapping_add(counter)) & 0xffff_ffff_ffff;
@@ -1116,7 +1116,8 @@ pub fn marker_pair(
 
 /// [`marker_pair`] from the two messages it is attributed to: `user`, the newest user
 /// message with a `model` object, and `pathed`, the newest message recording a
-/// working path.
+/// working path. The runner places this template with [`place_marker_pair_at_cut`]
+/// once the new prepared lineage has its durable identity.
 pub fn marker_pair_of(
     user: &Value,
     pathed: &Value,
@@ -1158,6 +1159,66 @@ pub fn marker_pair_of(
         }],
     });
     Some((compaction, summary))
+}
+
+/// A new marker records "history compacted up to here", not its later write time.
+/// Stock OpenCode 1.18.35 loads by (time_created, id) (message-v2.ts:452), and
+/// revert removes that loaded suffix (revert.ts:40,104-110). Keep the pair beside
+/// its inclusive cut so reverting a retained tail cannot erase an earlier cut.
+pub fn place_marker_pair_at_cut(
+    marker: &mut Value,
+    summary: &mut Value,
+    cut: &Value,
+    lineage: &str,
+    tail: Option<&Value>,
+) -> Result<(), &'static str> {
+    let mid = cut["info"]["id"].as_str().filter(|mid| !mid.is_empty()).ok_or("cut_id_missing")?;
+    let created = cut["info"]["time"]["created"].as_u64().ok_or("cut_time_missing")?;
+    if lineage.is_empty() || marker["info"]["role"] != "user"
+        || summary["info"]["role"] != "assistant"
+        || summary["info"]["parentID"] != marker["info"]["id"]
+        || marker["info"]["sessionID"] != summary["info"]["sessionID"]
+        || marker["parts"][0]["type"] != "compaction"
+        || !marker["parts"].is_array() || !summary["parts"].is_array()
+    {
+        return Err("marker_pair_identity");
+    }
+    if marker["info"]["id"] == summary["info"]["id"]
+        || [(&*marker, &marker["info"]["id"]), (&*summary, &summary["info"]["id"])].iter().any(|(message, id)| {
+            message["parts"].as_array().is_none_or(|parts| parts.iter().any(|part| {
+                !part.is_object() || part["messageID"] != **id
+                    || part["sessionID"] != message["info"]["sessionID"]
+            }))
+        })
+    {
+        return Err("marker_pair_identity");
+    }
+    // Stock IDs have a fixed 26-character payload and never contain '!'. Extending
+    // the complete cut MID therefore sorts before the next generated MID, even in
+    // the same millisecond. The durable lineage identity separates distinct cuts;
+    // re-preparing one candidate deliberately reuses its already stored pair.
+    let marker_id = format!("{mid}!thalamus-cut-{lineage}-0");
+    let summary_id = format!("{mid}!thalamus-cut-{lineage}-1");
+    if let Some(tail) = tail {
+        let tail_id = tail["info"]["id"].as_str().ok_or("cut_tail_id_missing")?;
+        let tail_time = tail["info"]["time"]["created"].as_u64().ok_or("cut_tail_time_missing")?;
+        if (created, summary_id.as_str()) >= (tail_time, tail_id) {
+            return Err("cut_marker_order");
+        }
+    }
+    for (message, id) in [(&mut *marker, &marker_id), (&mut *summary, &summary_id)] {
+        message["info"]["id"] = json!(id);
+        message["info"]["time"]["created"] = json!(created);
+        for part in message["parts"].as_array_mut().ok_or("marker_pair_identity")? {
+            part["messageID"] = json!(id);
+        }
+    }
+    summary["info"]["parentID"] = json!(marker_id);
+    // The retained tail is now after the pair. filterCompacted has already visited
+    // it in reverse order; a tail_start_id would make it scan past the cut instead
+    // of stopping here (message-v2.ts:538-550).
+    marker["parts"][0].as_object_mut().ok_or("marker_pair_identity")?.remove("tail_start_id");
+    Ok(())
 }
 
 /// Store messages in OpenCode 1.x's own tables the way its projector does: each

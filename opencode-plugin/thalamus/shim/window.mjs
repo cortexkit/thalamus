@@ -515,6 +515,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     // model hook swaps in the corresponding cached render.
     get lineage() { return (pending ?? current).lineage; },
     get renderTags() { return current.render_tags; },
+    get captureSteps() { return captureSteps; },
     get prefix() { return current.prefix ?? null; },
     get acked() { return current.acked ?? null; },
     get staged() { return [...staged.map((landing) => landing.id), ...stagedSteers.map((steer) => steer.id)]; },

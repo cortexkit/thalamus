@@ -6,6 +6,9 @@ mod admission;
 mod attachments;
 #[path = "tests_compaction.rs"]
 mod compaction_tests;
+#[cfg(all(feature = "runner-crash-hooks", unix))]
+#[path = "tests_marker_live.rs"]
+mod marker_live;
 #[path = "tests_035.rs"]
 mod contract_035;
 #[path = "tests_036.rs"]
@@ -1654,6 +1657,8 @@ async fn real_opencode1_llm_runner_session() {
         native_tools: Default::default(),
         mc_ui: Default::default(),
     };
+    #[cfg(all(feature = "runner-crash-hooks", unix))]
+    let proof_config = config.clone();
     let health = Arc::new(crate::health::Health::default());
     let manager = Arc::new(
         crate::opencode::Manager::new_with_store(
@@ -1821,6 +1826,8 @@ async fn real_opencode1_llm_runner_session() {
         input["message"]["parts"][0]["text"],
         "unattributed native noReply input"
     );
+    #[cfg(all(feature = "runner-crash-hooks", unix))]
+    marker_live::prove_window_and_paging(proof_config, &root, &binding, &model).await;
     assert_eq!(
         call("harness.delete", json!({})).await.unwrap(),
         json!({"ok": true})

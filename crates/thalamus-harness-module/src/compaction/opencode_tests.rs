@@ -94,6 +94,69 @@ fn markers_are_not_transcript_messages() {
 }
 
 #[test]
+fn logical_marker_pair_is_unique_and_between_same_millisecond_messages() {
+    let created = 123;
+    let stock_id = |counter| format!("msg_{:012x}{}", created * 0x1000 + counter, "A".repeat(14));
+    let cut_id = stock_id(2);
+    let user = json!({"info":{"id":cut_id,"agent":"build","model":{"providerID":"p","modelID":"m"},"time":{"created":created}}});
+    let pathed = json!({"info":{"path":{"cwd":"/private-test","root":"/private-test"}}});
+    let tail = json!({"info":{"id":stock_id(3),"time":{"created":created}}});
+    let (mut marker, mut summary) = marker_pair_of(&user, &pathed, "session", Some(tail["info"]["id"].as_str().unwrap()), 9999).unwrap();
+    let original = (marker.clone(), summary.clone());
+    place_marker_pair_at_cut(&mut marker, &mut summary, &user, "lineage-1", Some(&tail)).unwrap();
+    let marker_id = marker["info"]["id"].as_str().unwrap();
+    let summary_id = summary["info"]["id"].as_str().unwrap();
+    assert!(cut_id.as_str() < marker_id && marker_id < summary_id);
+    for counter in 3..0x1000 {
+        assert!(summary_id < stock_id(counter).as_str());
+    }
+    assert!(marker_id.contains('!') && summary_id.contains('!'));
+    assert_eq!(marker["info"]["time"]["created"], created);
+    assert_eq!(summary["info"]["time"]["created"], created);
+    assert_eq!(summary["info"]["parentID"], marker["info"]["id"]);
+    assert_eq!(marker["parts"][0]["messageID"], marker["info"]["id"]);
+    assert_eq!(summary["parts"][0]["messageID"], summary["info"]["id"]);
+    assert!(marker["parts"][0].get("tail_start_id").is_none());
+    let (mut other, mut other_summary) = original;
+    place_marker_pair_at_cut(&mut other, &mut other_summary, &user, "lineage-2", Some(&tail)).unwrap();
+    assert_ne!(marker["info"]["id"], other["info"]["id"]);
+    assert_ne!(summary["info"]["id"], other_summary["info"]["id"]);
+    assert!(super::marker(&marker) && super::marker(&summary));
+}
+
+#[test]
+fn logical_marker_rejects_an_out_of_order_imported_tail_and_bad_pair_references() {
+    let user = json!({"info":{"id":"msg_00000007b002AAAAAAAAAAAAAA","agent":"build","model":{"providerID":"p","modelID":"m"},"time":{"created":123}}});
+    let pathed = json!({"info":{"path":{"cwd":"/private-test","root":"/private-test"}}});
+    let (mut marker, mut summary) = marker_pair_of(&user, &pathed, "session", None, 9999).unwrap();
+    let original = (marker.clone(), summary.clone());
+    let earlier = json!({"info":{"id":"msg_imported","time":{"created":122}}});
+    assert_eq!(place_marker_pair_at_cut(&mut marker, &mut summary, &user, "lineage", Some(&earlier)), Err("cut_marker_order"));
+    assert_eq!((marker.clone(), summary.clone()), original);
+    summary["parts"][0]["messageID"] = json!("another-message");
+    assert_eq!(place_marker_pair_at_cut(&mut marker, &mut summary, &user, "lineage", None), Err("marker_pair_identity"));
+}
+
+#[test]
+fn logical_marker_storage_keeps_cut_time_in_column_and_json() {
+    let root = crate::tests::scratch::scratch("logical-marker-time");
+    let database = root.join("native-fixture.db");
+    let conn = rusqlite::Connection::open(&database).unwrap();
+    conn.execute_batch("CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
+        CREATE TABLE part(id TEXT PRIMARY KEY,message_id TEXT,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);").unwrap();
+    let user = json!({"info":{"id":"msg_00000007b002AAAAAAAAAAAAAA","agent":"build","model":{"providerID":"p","modelID":"m"},"time":{"created":123}}});
+    let pathed = json!({"info":{"path":{"cwd":"/private-test","root":"/private-test"}}});
+    let (mut marker, mut summary) = marker_pair_of(&user, &pathed, "session", None, 9999).unwrap();
+    place_marker_pair_at_cut(&mut marker, &mut summary, &user, "lineage", None).unwrap();
+    store_messages(&database, &[marker.clone(), summary.clone()]).unwrap();
+    for message in [&marker, &summary] {
+        let (created, data): (u64, String) = conn.query_row("SELECT time_created,data FROM message WHERE id=?1", [message["info"]["id"].as_str().unwrap()], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(created, 123);
+        assert_eq!(serde_json::from_str::<Value>(&data).unwrap()["time"]["created"], 123);
+    }
+}
+
+#[test]
 fn overflow_limit_is_taken_only_from_the_providers_own_text() {
     let error = |message: &str, body: &str| json!({"info":{"role":"assistant","error":{"name":"ContextOverflowError","data":{"message":message,"responseBody":body}}}});
     assert_eq!(

@@ -382,6 +382,7 @@ test("a_pending_old_render_declines_once_then_the_next_preparation_cuts", async 
   let declines = 0;
   let seq = 0;
   let queue;
+  const captured = [];
   const marker = { info: { id: "marker", role: "user" }, parts: [{ type: "compaction", tail_start_id: "v" }] };
   const summary = { info: { id: "summary", role: "assistant", summary: true, time: { completed: 1 } }, parts: [] };
   const cut = { ...initial, lineage: "after", first_ordinal: 1, checkpoint: 1, cut_ready: false,
@@ -389,6 +390,7 @@ test("a_pending_old_render_declines_once_then_the_next_preparation_cuts", async 
   const cost = createCost();
   const shim = createShim({ cost, connect: (_settings, _session, { push, acknowledge }) => {
     queue = createQueue({ acknowledge, client: { async batch(batch) {
+      captured.push(...batch.steps.filter((step) => step.model_input).map((step) => step.model_input));
       if (first) { first = false; await release.promise; }
       declines += batch.steps.filter((step) => step.cut_declined).length;
       push({ seq: ++seq, cut_ready: true });
@@ -397,7 +399,7 @@ test("a_pending_old_render_declines_once_then_the_next_preparation_cuts", async 
     queue.configure(initial);
     queue.enqueue({ messages: [], steps: [{ included_through_mid: "u" }], replay: () => ({ messages: [], steps: [] }) });
     return {
-      open: async () => ({ ...initial, cut_ready: true }),
+      open: async () => ({ ...initial, cut_ready: true, capture_steps: true }),
       get pendingRenders() { return queue.pendingRenders; },
       enqueue: (batch) => queue.enqueue(batch),
       async cut() { cuts++; queue.configure(cut); push({ ...cut, seq: ++seq }); return cut; },
@@ -418,5 +420,6 @@ test("a_pending_old_render_declines_once_then_the_next_preparation_cuts", async 
   assert.equal(cuts, 1);
   assert.equal(next.at(-1).parts[0].text, "§2§ v");
   await queue.idle();
+  assert.deepEqual(captured.at(-1).native_mids, ["u", "v"]);
   shim.forget("render-fence");
 });

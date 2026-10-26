@@ -5,8 +5,9 @@ use crate::compaction::contract::{
     view::{CompactionView, ViewCut, ViewRange},
 };
 
+// Added rows use a fixed timestamp later than the SDK fixture's setup turns.
 fn row(id: &str) -> Value {
-    json!({"info":{"id":id,"role":"user","time":{"created":1}},"parts":[{"id":format!("{id}-text"),"type":"text","text":id}]})
+    json!({"info":{"id":id,"role":"user","time":{"created":1_000_000}},"parts":[{"id":format!("{id}-text"),"type":"text","text":id}]})
 }
 
 async fn resync(f: &Fixture, values: Vec<Value>) {
@@ -492,7 +493,9 @@ async fn revert_below_cut_starts_at_newest_cut_at_or_below() {
     later["info"]["model"] = json!({"providerID":"p","modelID":"m"});
     later["info"]["agent"] = json!("agent");
     h.f.host.push_raw(&later.to_string());
-    h.f.host.push_raw(&row("later-tail").to_string());
+    let mut tail = row("later-tail");
+    tail["info"]["time"]["created"] = json!(1_000_001);
+    h.f.host.push_raw(&tail.to_string());
     h.f.observe(&h.session_ref()).await;
     cut(&h, 2, 2).await;
     let old = h.read().await["lineage_id"].clone();
@@ -1208,6 +1211,9 @@ async fn render_races_reprepare_one_cut_without_repeating_setup() {
             .clone()
     });
     message["info"]["id"] = json!("msg_after_first_cut");
+    message["info"]["time"]["created"] = json!(h.f.host.session(|host| host.rows.iter()
+        .map(|raw| serde_json::from_str::<Value>(raw).unwrap()["info"]["time"]["created"].as_u64().unwrap())
+        .max().unwrap() + 1));
     h.f.host.push_raw(&message.to_string());
     h.f.runner
         .batch(
