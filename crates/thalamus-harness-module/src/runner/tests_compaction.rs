@@ -36,6 +36,9 @@ pub(super) struct Mc {
     pub hold_setup: AtomicBool,
     pub setup_started: tokio::sync::Notify,
     pub setup_release: tokio::sync::Notify,
+    pub hold_view: AtomicBool,
+    pub view_started: tokio::sync::Notify,
+    pub view_release: tokio::sync::Notify,
 }
 struct McTransport(Arc<Mc>);
 #[async_trait::async_trait]
@@ -62,16 +65,22 @@ impl Transport for McTransport {
                 answer["request_id"] = params["request_id"].clone();
                 answer
             }
-            "view.get" => match self
-                .0
-                .views
-                .lock()
-                .unwrap()
-                .get(&params["view_version"].as_u64().unwrap())
-            {
-                Some(view) => json!({"answer":"view","view":view}),
-                None => json!({"answer":"refuse","code":"unknown_version","reason":"none"}),
-            },
+            "view.get" => {
+                if self.0.hold_view.swap(false, Ordering::SeqCst) {
+                    self.0.view_started.notify_one();
+                    self.0.view_release.notified().await;
+                }
+                match self
+                    .0
+                    .views
+                    .lock()
+                    .unwrap()
+                    .get(&params["view_version"].as_u64().unwrap())
+                {
+                    Some(view) => json!({"answer":"view","view":view}),
+                    None => json!({"answer":"refuse","code":"unknown_version","reason":"none"}),
+                }
+            }
             "compaction.ride" => self
                 .0
                 .ride

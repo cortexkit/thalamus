@@ -214,6 +214,60 @@ struct Cache {
     /// whether the runner rendered the numbers or only the drop placeholders.
     tags: TagsKey,
     deferred: Vec<u64>,
+    staged_cut: Option<StagedCut>,
+}
+
+#[derive(Clone)]
+struct StagedCut {
+    view: Arc<CompactionView>,
+    provider: String,
+    strips: Vec<(String, String)>,
+    events: Vec<Event>,
+}
+
+/// The durable half of a native cut. Write it in the transaction that installs
+/// the runner's new lineage, then refresh the engine after that transaction commits.
+pub struct CutCommit {
+    session: String,
+    staged: StagedCut,
+}
+
+impl CutCommit {
+    /// The caller supplies its already-fenced lineage transaction. This method
+    /// changes no cache, so a rollback cannot expose a partially activated cut.
+    pub fn write(&self, conn: &Connection) -> rusqlite::Result<()> {
+        let version = self.staged.view.view_version;
+        let mut scalar = read_scalar(conn, &self.session)?.ok_or(rusqlite::Error::InvalidQuery)?;
+        if scalar.pending != Some(version) || marker_pending(conn, &self.session)? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        conn.execute("INSERT INTO runner_compaction_applied SELECT session,version FROM runner_compaction_pending WHERE session=?1 ON CONFLICT(session) DO UPDATE SET version=excluded.version", [&self.session])?;
+        conn.execute("DELETE FROM runner_compaction_pending WHERE session=?1", [&self.session])?;
+        for (mid, part) in &self.staged.strips {
+            conn.execute("INSERT OR IGNORE INTO runner_compaction_strip VALUES (?1,?2,?3)", params![self.session,mid,part])?;
+        }
+        for item in &self.staged.events {
+            event(conn, &self.session, vec![item.clone()])?;
+        }
+        let cut = self.staged.view.cut.as_ref().ok_or(rusqlite::Error::InvalidQuery)?;
+        event(conn, &self.session, vec![Event::MarkerOutcome {
+            cut_id: cut.cut_id.clone(),
+            outcome: MarkerOutcome::Applied,
+        }])?;
+        scalar.high_water = scalar.high_water.max(version);
+        scalar.applied = Some(version);
+        scalar.pending = None;
+        scalar.marker_done = true;
+        scalar.provider = Some(self.staged.provider.clone());
+        write_scalar(conn, &self.session, &scalar)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CutMode {
+    Apply,
+    Stage,
+    KeepCurrent,
 }
 /// What a cached plan's tag rendering depended on. A different key rebuilds the plan,
 /// since an earlier part's number may differ.
@@ -422,6 +476,45 @@ impl Engine {
     pub fn pending_version(&self) -> Option<u64> {
         self.cache.lock().unwrap().scalar.pending
     }
+
+    pub fn staged_cut(&self) -> Option<(u64, ViewCut)> {
+        let cache = self.cache.lock().unwrap();
+        let staged = cache.staged_cut.as_ref()?;
+        (cache.scalar.pending == Some(staged.view.view_version))
+            .then(|| (staged.view.view_version, staged.view.cut.clone().expect("staged cut")))
+    }
+
+    pub fn cut_commit(&self, version: u64, cut_id: &str) -> Result<CutCommit, Error> {
+        let cache = self.cache.lock().unwrap();
+        let staged = cache.staged_cut.as_ref().filter(|staged| {
+            cache.scalar.pending == Some(version)
+                && staged.view.view_version == version
+                && staged.view.cut.as_ref().is_some_and(|cut| cut.cut_id == cut_id)
+        }).ok_or_else(|| Error::Invalid("cut is not staged".into()))?;
+        Ok(CutCommit { session: self.session.clone(), staged: staged.clone() })
+    }
+
+    /// Publish the committed candidate to the cache while the caller still owns
+    /// its lineage mutation guard. No fallible read separates the commit from
+    /// this swap; the next boundary rebuilds the plan for the retained window.
+    pub fn cut_committed(&self) -> Result<(), Error> {
+        let mut cache = self.cache.lock().unwrap();
+        let staged = cache.staged_cut.take().ok_or_else(|| Error::Invalid("committed cut is not staged".into()))?;
+        cache.scalar.high_water = cache.scalar.high_water.max(staged.view.view_version);
+        cache.scalar.applied = Some(staged.view.view_version);
+        cache.scalar.pending = None;
+        cache.scalar.marker_done = true;
+        cache.scalar.provider = Some(staged.provider);
+        cache.applied = Some(staged.view);
+        cache.pending = None;
+        cache.strips.extend(staged.strips);
+        cache.deferred.clear();
+        cache.plan = None;
+        cache.lineage = None;
+        cache.seen = 0;
+        cache.tag_edits.clear();
+        Ok(())
+    }
     pub fn marker_due(&self) -> Option<(u64, ViewCut)> {
         let cache = self.cache.lock().unwrap();
         if cache.scalar.marker_done {
@@ -478,6 +571,7 @@ impl Engine {
         cache.scalar = scalar;
         cache.applied = None;
         cache.pending = None;
+        cache.staged_cut = None;
         cache.plan = None;
         cache.strips.clear();
         cache.deferred.clear();
@@ -543,6 +637,7 @@ impl Engine {
                 last_mid: None,
                 tags: None,
                 deferred: Vec::new(),
+                staged_cut: None,
             })
         })?;
         Ok(Self {
@@ -613,6 +708,7 @@ impl Engine {
         cache.scalar = scalar;
         if stage {
             cache.pending = Some(Arc::new(view.clone()));
+            cache.staged_cut = None;
             cache.deferred.clear();
         }
         Ok(outcome)
@@ -717,6 +813,30 @@ impl Engine {
         &self,
         input: SourceStep<'_, impl Harness, S>,
     ) -> Result<Boundary, Error> {
+        self.step_mode(input, CutMode::Apply)
+    }
+
+    /// Build a cut's candidate render without applying or acknowledging it.
+    pub fn prepare_cuts_from<S: Source + ?Sized>(
+        &self,
+        input: SourceStep<'_, impl Harness, S>,
+    ) -> Result<Boundary, Error> {
+        self.step_mode(input, CutMode::Stage)
+    }
+
+    /// Ordinary steps keep the active view until the native cut commits.
+    pub fn step_holding_cuts_from<S: Source + ?Sized>(
+        &self,
+        input: SourceStep<'_, impl Harness, S>,
+    ) -> Result<Boundary, Error> {
+        self.step_mode(input, CutMode::KeepCurrent)
+    }
+
+    fn step_mode<S: Source + ?Sized>(
+        &self,
+        input: SourceStep<'_, impl Harness, S>,
+        cut_mode: CutMode,
+    ) -> Result<Boundary, Error> {
         let mut cache = self.cache.lock().unwrap();
         self.refresh_part_state(&mut cache, input.lineage)?;
         let mut scalar = cache.scalar.clone();
@@ -760,7 +880,7 @@ impl Engine {
         let mut companion = false;
         let mut events = Vec::new();
         let mut pending_discard = None;
-        if retry {
+        if retry && !(cut_mode == CutMode::KeepCurrent && pending.as_ref().is_some_and(|v| v.cut.is_some())) {
             if let Some(view) = &pending {
                 // Intake already checked the immutable payload with dispose_fetched.
                 // At a boundary only the acknowledgement and transcript prefix can
@@ -903,6 +1023,8 @@ impl Engine {
         } else {
             &[]
         };
+        let staging = applying && cut_mode == CutMode::Stage && applied.as_ref().is_some_and(|v| v.cut.is_some());
+        let mut staged_tags = Default::default();
         let Cache {
             index: cached_index,
             tag_edits: reusable,
@@ -915,7 +1037,7 @@ impl Engine {
                 entries,
                 input.tags.numbering(),
                 input.harness,
-                reusable,
+                if staging { &mut staged_tags } else { reusable },
             )
             .map_err(|reason| Error::Invalid(reason.into()))?;
         }
@@ -942,6 +1064,23 @@ impl Engine {
             .as_ref()
             .map(|s| s.difference(&cache.strips).cloned().collect())
             .unwrap_or_default();
+        if staging {
+            if self.store.with_read(|conn| marker_pending(conn, &self.session))? {
+                return Err(Error::Invalid("publish pending marker notice before preparing another cut".into()));
+            }
+            let view = applied.expect("a staged cut has a view");
+            cache.staged_cut = Some(StagedCut {
+                view: view.clone(),
+                provider: input.provider.into(),
+                strips: new_strips,
+                events,
+            });
+            return Ok(Boundary::View {
+                version: view.view_version,
+                plan,
+                marker_due: view.cut.clone(),
+            });
+        }
         #[cfg(test)]
         let render_ms = start.elapsed().as_secs_f64() * 1000.;
         self.store.with_conn_fenced(|conn| {
@@ -1167,12 +1306,23 @@ impl Engine {
         first: u64,
         digest: &str,
     ) -> Result<AdvanceNotice, Error> {
+        self.record_cut_window_notice(batch, input, first, digest, None)
+    }
+
+    pub fn record_cut_window_notice(
+        &self,
+        batch: &str,
+        input: NoticeInput<'_>,
+        first: u64,
+        digest: &str,
+        descent: Option<NoticeDescent>,
+    ) -> Result<AdvanceNotice, Error> {
         if input.descent.is_some() {
             return Err(Error::Invalid(
                 "a prepared notice already fixes its digest".into(),
             ));
         }
-        self.record_notice_inner(input, Some(batch), None, Some(first), Some(digest))
+        self.record_notice_inner(input, Some(batch), descent, Some(first), Some(digest))
     }
 
     /// Pending events can require an announcement without any new transcript entry.

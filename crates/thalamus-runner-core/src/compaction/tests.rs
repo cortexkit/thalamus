@@ -205,6 +205,41 @@ pub(super) fn notice(engine: &Engine) -> contract::notice::AdvanceNotice {
 }
 
 #[test]
+fn a_staged_native_cut_is_unacknowledged_until_its_transaction_commits() {
+    let dir = scratch();
+    let db = open(dir.path());
+    let engine = crate::test_support::engine(db.clone(), SESSION).unwrap();
+    let transcript = transcript();
+    let host = Host::default();
+    let view = view(1, vec![ViewRange::replace(0, 1, "[]"), ViewRange::keep(1, 3)])
+        .with_cut(ViewCut::new("native-cut", 0));
+    engine.intake(&ViewReady::for_view(&view), &view, "lineage", &transcript, 0).unwrap();
+    let input = || SourceStep {
+        lineage: "lineage", source: transcript.as_slice(), tags: TagRender::Off,
+        provider: "test", harness: &host,
+        signed_policy: SignedPolicy::StripCompletedOrDefer, revert_below: 0,
+    };
+    assert!(matches!(engine.prepare_cuts_from(input()).unwrap(), Boundary::View { version: 1, .. }));
+    assert_eq!(engine.applied(), None);
+    assert_eq!(engine.high_water(), 0);
+    assert_eq!(notice(&engine).applied_view_version, None);
+    assert_eq!(engine.step_holding_cuts_from(input()).unwrap(), Boundary::Initial);
+    let commit = engine.cut_commit(1, "native-cut").unwrap();
+    assert!(db.with_conn_fenced::<()>(|conn| {
+        commit.write(conn)?;
+        Err(rusqlite::Error::InvalidQuery)
+    }).is_err());
+    assert_eq!(engine.applied(), None);
+    assert_eq!(notice(&engine).applied_view_version, None);
+    db.with_conn_fenced(|conn| commit.write(conn)).unwrap();
+    engine.cut_committed().unwrap();
+    assert_eq!(engine.applied().unwrap().0, 1);
+    let applied = notice(&engine);
+    assert_eq!(applied.applied_view_version, Some(1));
+    assert!(applied.events.iter().any(|event| matches!(event, Event::MarkerOutcome { cut_id, outcome: MarkerOutcome::Applied } if cut_id == "native-cut")));
+}
+
+#[test]
 fn notice_floor_survives_reopen_and_never_reuses_pre_restore_message_ids() {
     let dir = scratch();
     let db = open(dir.path());

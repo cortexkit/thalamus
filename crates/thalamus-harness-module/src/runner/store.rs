@@ -96,6 +96,13 @@ impl<'a> Tx<'a> {
 }
 
 impl Tx<'_> {
+    pub(crate) fn activate_compaction_cut(
+        &self,
+        cut: &crate::compaction::service::NativeCutCommit,
+    ) -> rusqlite::Result<()> {
+        cut.write(self.tx)
+    }
+
     /// Read only the stored owner, senders, and provider for admission, without
     /// deserializing transcript history.
     pub fn admission(&self) -> rusqlite::Result<Option<Admission>> {

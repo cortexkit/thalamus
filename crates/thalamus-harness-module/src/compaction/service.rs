@@ -167,6 +167,8 @@ struct State {
     ceiling: Option<ContextCeilingDetail>,
     #[serde(default)]
     marker: Option<MarkerRecord>,
+    #[serde(default)]
+    pending_cut_notice: Option<PendingCutNotice>,
     /// Why the last model step was refused, until a step goes out again. OpenCode
     /// records nothing for a refused step, so the runner ends the run from this.
     #[serde(default)]
@@ -250,7 +252,7 @@ pub struct MarkerRecord {
     pub written: WrittenMarker,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct CutNotice {
     batch: String,
     lineage: String,
@@ -261,6 +263,31 @@ pub(crate) struct CutNotice {
     estimate: u64,
     window: Option<u64>,
     usage: Option<(u64, u64, u64, u64)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingCutNotice {
+    lineage: String,
+    notice: CutNotice,
+}
+
+pub(crate) struct NativeCutCommit {
+    engine: Arc<Engine>,
+    view: thalamus_runner_core::compaction::store::CutCommit,
+    session: String,
+    state: String,
+}
+
+impl NativeCutCommit {
+    pub(crate) fn write(&self, conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+        self.view.write(conn)?;
+        conn.execute("INSERT INTO harness_compaction_state(session_ref,state) VALUES(?1,?2) ON CONFLICT(session_ref) DO UPDATE SET state=excluded.state", params![self.session,self.state])?;
+        Ok(())
+    }
+
+    pub(crate) fn committed(&self) -> Result<(), crate::Error> {
+        self.engine.cut_committed().map_err(store_error)
+    }
 }
 
 /// Session project attribution travels with its folder on every provider bind.
@@ -490,9 +517,10 @@ fn rendered_version(edits: &[ShimEdit]) -> u64 {
     (u64::from_be_bytes(bytes) & ((1 << 53) - 1)).max(1)
 }
 
-fn render_marker(engine: &Engine, prior: Option<&MarkerRecord>) -> Option<opencode::WrittenMarker> {
+fn render_marker(engine: &Engine, prior: Option<&MarkerRecord>, preparing: bool) -> Option<opencode::WrittenMarker> {
     let mut marker = prior.map(|record| record.written.clone());
-    if let Some((_, Some(cut))) = engine.applied() {
+    if let Some((_, cut)) = preparing.then(|| engine.staged_cut()).flatten()
+        .or_else(|| engine.applied().and_then(|(version, cut)| cut.map(|cut| (version, cut)))) {
         if marker
             .as_ref()
             .is_none_or(|marker| marker.through_ordinal < cut.through_ordinal)
@@ -511,18 +539,34 @@ fn render_marker(engine: &Engine, prior: Option<&MarkerRecord>) -> Option<openco
 }
 
 impl Compaction {
-    /// Apply an accepted view without a provider call or a ceiling wait. The
-    /// transport prepares this render outside the model's transform hook.
+    /// Render the active view without exposing a cut that has only been prepared.
     pub(crate) fn window_view(
         &self,
         lin: Lineage<'_>,
         record: &mut SessionCompaction,
     ) -> Result<Rendered, crate::Error> {
+        self.render_window(lin, record, false)
+    }
+
+    pub(crate) fn prepare_window_view(
+        &self,
+        lin: Lineage<'_>,
+        record: &mut SessionCompaction,
+    ) -> Result<Rendered, crate::Error> {
+        self.render_window(lin, record, true)
+    }
+
+    fn render_window(
+        &self,
+        lin: Lineage<'_>,
+        record: &mut SessionCompaction,
+        preparing: bool,
+    ) -> Result<Rendered, crate::Error> {
         let setup = record.setup.as_ref().ok_or("compaction_setup_missing")?;
         let engine = self.engine(lin.session_ref)?;
         let facts = lin.source.facts(lin.count())?;
         let (provider, _) = lin.step_model(&facts)?;
-        let (plan, version) = self.boundary(&engine, &lin, setup, &provider)?;
+        let (plan, version) = self.boundary(&engine, &lin, setup, &provider, preparing)?;
         let mut state = self.state(lin.session_ref)?;
         if let Some(view) = engine.applied_view() {
             if state.ttl_view_version.is_none_or(|v| v < view.view_version) {
@@ -533,7 +577,7 @@ impl Compaction {
                 self.put_state(lin.session_ref, &state)?;
             }
         }
-        let marker = render_marker(&engine, state.marker.as_ref());
+        let marker = render_marker(&engine, state.marker.as_ref(), preparing);
         let edits = lin.source.render(&plan, marker.as_ref())??;
         #[cfg(feature = "runner-crash-hooks")]
         super::model_capture::remember_sources(
@@ -543,7 +587,7 @@ impl Compaction {
             &edits,
             version.is_none().then_some(&setup.initial),
         );
-        if let Some(version) = version {
+        if let Some(version) = version.filter(|version| engine.applied().is_some_and(|(applied, _)| applied == *version)) {
             record.applied_floor = record.applied_floor.max(version);
         }
         Ok(Rendered {
@@ -841,14 +885,15 @@ impl Compaction {
     pub(crate) fn record_cut_notice(
         &self,
         session: &str,
+        lineage: &str,
         prepared: &CutNotice,
     ) -> Result<u64, crate::Error> {
         let engine = self.engine(session)?;
         let notice = engine
-            .record_window_notice_digest(
+            .record_cut_window_notice(
                 &prepared.batch,
                 NoticeInput {
-                    lineage: &prepared.lineage,
+                    lineage,
                     descent: None,
                     through_ordinal: prepared.through,
                     message: &Value::Null,
@@ -859,8 +904,9 @@ impl Compaction {
                         .usage
                         .map(|(a, b, c, d)| LastUsage::new(a, b, c, d)),
                 },
-                prepared.first,
+                prepared.through + 1,
                 &prepared.digest,
+                Some(NoticeDescent::new(&prepared.lineage, prepared.through, &prepared.digest)),
             )
             .map_err(store_error)?;
         Ok(notice.seq)
@@ -1837,7 +1883,7 @@ impl Compaction {
             .await?;
             state = self.state(lin.session_ref)?;
         }
-        let (mut plan, mut version) = self.boundary(&engine, &lin, &setup, &provider)?;
+        let (mut plan, mut version) = self.boundary(&engine, &lin, &setup, &provider, false)?;
         let window = state
             .window
             .or_else(|| state.overflow.as_ref().and_then(|o| o.overflow.limit));
@@ -1864,7 +1910,7 @@ impl Compaction {
                     self.intake_ride(&engine, &view, &lin)?;
                 }
                 loop {
-                    (plan, version) = self.boundary(&engine, &lin, &setup, &provider)?;
+                    (plan, version) = self.boundary(&engine, &lin, &setup, &provider, false)?;
                     let size = state.request_size(lin.source.estimate(&plan)?);
                     action = machine.poll(&clock, size, window, version);
                     match &action {
@@ -1904,7 +1950,7 @@ impl Compaction {
         if let Some(version) = version {
             record.applied_floor = record.applied_floor.max(version);
         }
-        let marker = render_marker(&engine, state.marker.as_ref());
+        let marker = render_marker(&engine, state.marker.as_ref(), false);
         let edits = lin.source.render(&plan, marker.as_ref())??;
         // Test builds record the model input this step renders, for the conformance
         // kit; a step under a view has no nameable replacement source and is skipped.
@@ -1946,6 +1992,7 @@ impl Compaction {
         lin: &Lineage<'_>,
         setup: &Setup,
         provider: &str,
+        preparing: bool,
     ) -> Result<(Plan, Option<u64>), crate::Error> {
         let numbering = self.numbering(lin, true)?;
         self.ready(lin)?;
@@ -1960,7 +2007,15 @@ impl Compaction {
             signed_policy: SignedPolicy::StripCompletedOrDefer,
             revert_below: 0,
         };
-        Ok(match engine.step_from(step()).map_err(store_error)? {
+        let boundary = if preparing {
+            engine.prepare_cuts_from(step())
+        } else {
+            if engine.pending().is_some_and(|(_, cut)| cut.is_some()) {
+                engine.prepare_cuts_from(step()).map_err(store_error)?;
+            }
+            engine.step_holding_cuts_from(step())
+        }.map_err(store_error)?;
+        Ok(match boundary {
             Boundary::View { version, plan, .. } => (plan, Some(version)),
             Boundary::Initial => (
                 engine
@@ -1992,7 +2047,7 @@ impl Compaction {
                 lin.source.first_ordinal(),
             )
             .map_err(store_error)?;
-        if outcome == ViewDisposition::Apply {
+        if outcome == ViewDisposition::Apply && view.cut.is_none() {
             self.remember_view_ttl(lin.session_ref, view)?;
         }
         Ok(())
@@ -2014,65 +2069,49 @@ impl Compaction {
         Ok(())
     }
 
-    /// Fetch and store the view a `view_ready` event announced, then acknowledge it.
-    /// `lin` is absent for a session this runner does not hold, or whose provider is not
-    /// the event's publisher: such an event is acknowledged without a fetch.
-    pub async fn receive(
+    /// Fetch outside the runner's mutation guard. Installation uses a fresh source
+    /// under that guard, so intake cannot race a native-cut transaction/cache swap.
+    pub(crate) async fn fetch_ready(
         &self,
         delivery: &dyn super::consumer::Delivery,
-        lin: Option<(Lineage<'_>, &str, Project<'_>)>,
-    ) -> Result<(), crate::Error> {
-        match lin {
-            Some((lin, provider, project)) if provider == delivery.provider() => {
-                let engine = self.engine(lin.session_ref)?;
-                let client = self.routes.client(provider, project);
-                match client
-                    .view(
-                        &ViewGetRequest::for_ready(delivery.ready()),
-                        Duration::from_secs(5),
-                    )
-                    .await
-                {
-                    Ok(ViewGetAnswer::View { view, .. }) => {
-                        let outcome = engine
-                            .intake_window_from(
-                                delivery.ready(),
-                                &view,
-                                lin.lineage,
-                                lin.source,
-                                0,
-                                lin.source.first_ordinal(),
-                            )
-                            .map_err(store_error)?;
-                        if outcome == ViewDisposition::Apply {
-                            self.remember_view_ttl(lin.session_ref, &view)?;
-                        }
-                    }
-                    Err(ClientError::Unavailable) => return Err("view_get_unavailable".into()),
-                    _ => {}
-                }
-                delivery.ack().await?;
-                let mut state = self.state(lin.session_ref)?;
-                if state.ceiling.take().is_some() {
-                    self.put_state(lin.session_ref, &state)?;
-                }
-                Ok(())
-            }
-            _ => {
-                delivery.ack().await?;
-                Ok(())
-            }
+        provider: &str,
+        project: Project<'_>,
+    ) -> Result<Option<CompactionView>, crate::Error> {
+        let client = self.routes.client(provider, project);
+        match client.view(&ViewGetRequest::for_ready(delivery.ready()), Duration::from_secs(5)).await {
+            Ok(ViewGetAnswer::View { view, .. }) => Ok(Some(view)),
+            Err(ClientError::Unavailable) => Err("view_get_unavailable".into()),
+            _ => Ok(None),
         }
     }
 
-    /// The applied view's cut, when OpenCode's native marker for it is still unwritten:
-    /// `(version, cut_id, through_ordinal)`. Nothing before the view applied.
+    pub(crate) fn install_ready(
+        &self,
+        ready: &ViewReady,
+        view: &CompactionView,
+        lin: Lineage<'_>,
+    ) -> Result<(), crate::Error> {
+        let engine = self.engine(lin.session_ref)?;
+        let outcome = engine.intake_window_from(ready, view, lin.lineage, lin.source, 0, lin.source.first_ordinal()).map_err(store_error)?;
+        if outcome == ViewDisposition::Apply && view.cut.is_none() {
+            self.remember_view_ttl(lin.session_ref, view)?;
+        }
+        let mut state = self.state(lin.session_ref)?;
+        if state.ceiling.take().is_some() {
+            self.put_state(lin.session_ref, &state)?;
+        }
+        Ok(())
+    }
+
+    /// A renderable cut awaiting the native handshake: `(version, cut_id, through)`.
+    /// Preparation is not application; the handshake commits the new lineage and
+    /// the view acknowledgement together after the native marker is verified.
     pub fn marker_due(
         &self,
         session_ref: &str,
     ) -> Result<Option<(u64, String, u64)>, crate::Error> {
         let engine = self.engine(session_ref)?;
-        let Some((version, Some(cut))) = engine.applied() else {
+        let Some((version, cut)) = engine.staged_cut().or_else(|| engine.applied().and_then(|(version, cut)|cut.map(|cut|(version,cut)))) else {
             return Ok(None);
         };
         let state = self.state(session_ref)?;
@@ -2131,6 +2170,41 @@ impl Compaction {
         // instead of waiting for the transcript to grow.
         state.noticed = state.noticed.saturating_sub(1);
         self.put_state(session_ref, &state)
+    }
+
+    pub(crate) fn native_cut_commit(
+        &self,
+        session: &str,
+        version: u64,
+        cut_id: &str,
+        written: WrittenMarker,
+        lineage: &str,
+        empty_notice: Option<&CutNotice>,
+    ) -> Result<NativeCutCommit, crate::Error> {
+        let engine = self.engine(session)?;
+        let view = engine.cut_commit(version, cut_id).map_err(store_error)?;
+        let mut state = self.state(session)?;
+        state.marker = Some(MarkerRecord { cut_id: cut_id.into(), version, written });
+        state.noticed = state.noticed.saturating_sub(1);
+        state.pending_cut_notice = empty_notice.map(|notice| PendingCutNotice {
+            lineage: lineage.into(), notice: notice.clone(),
+        });
+        Ok(NativeCutCommit {
+            engine,
+            view,
+            session: session.into(),
+            state: serde_json::to_string(&state)?,
+        })
+    }
+
+    pub(crate) fn finish_cut_notice(&self, session: &str) -> Result<(), crate::Error> {
+        let mut state = self.state(session)?;
+        if let Some(pending) = &state.pending_cut_notice {
+            self.record_cut_notice(session, &pending.lineage, &pending.notice)?;
+            state.pending_cut_notice = None;
+            self.put_state(session, &state)?;
+        }
+        Ok(())
     }
 }
 

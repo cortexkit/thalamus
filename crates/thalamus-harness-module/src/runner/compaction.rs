@@ -1026,8 +1026,8 @@ impl Runner {
     }
 
     /// Take one `view_ready` event: fetch and store its view for the session the event
-    /// names, against the transcript the runner holds. The session lock is not needed:
-    /// the engine re-checks the prefix at the boundary that applies the view.
+    /// names. Fetch and broker acknowledgement run outside the mutation guard;
+    /// only installation is serialized with native-cut activation.
     pub async fn compaction_deliver(&self, delivery: &dyn crate::compaction::consumer::Delivery) {
         let Some(compaction) = self.compaction() else {
             return;
@@ -1042,42 +1042,34 @@ impl Runner {
                 return;
             }
         };
-        let result = match &held {
-            Some(session) => {
+        let result: Result<(), crate::Error> = async {
+            if let Some(session) = &held {
                 let provider = &session
                     .compaction
                     .as_ref()
                     .expect("filtered on a compaction record")
                     .item
                     .provider;
-                let source = match self.compaction_source(&session_ref, session) {
-                    Ok(source) => source,
-                    Err(error) => {
-                        tracing::warn!(target: "compaction", reason = "view_ready_transcript_unreadable", error = %error, "view_ready left for redelivery");
-                        return;
+                if provider == delivery.provider() {
+                    let project_root = canonical_root(std::path::Path::new(&session.project_root))
+                        .map_err(|error| error.message)?;
+                    let fetched = compaction.fetch_ready(delivery, provider, Project {
+                        root: &project_root, id: session.project_id(),
+                    }).await?;
+                    if let Some(view) = fetched {
+                        let _guard = self.lock(&session_ref).await;
+                        if let Some(current) = self.session(&session_ref).map_err(|error| error.message)? {
+                            if current.compaction.as_ref().is_some_and(|record| record.item.provider == *provider) {
+                                let source = self.compaction_source(&session_ref, &current)?;
+                                compaction.install_ready(delivery.ready(), &view, lineage_of(&session_ref, &current, source.as_ref()))?;
+                            }
+                        }
                     }
-                };
-                let project_root = match canonical_root(std::path::Path::new(&session.project_root))
-                {
-                    Ok(root) => root,
-                    Err(_) => return,
-                };
-                compaction
-                    .receive(
-                        delivery,
-                        Some((
-                            lineage_of(&session_ref, session, source.as_ref()),
-                            provider.as_str(),
-                            Project {
-                                root: &project_root,
-                                id: session.project_id(),
-                            },
-                        )),
-                    )
-                    .await
+                }
             }
-            None => compaction.receive(delivery, None).await,
-        };
+            delivery.ack().await?;
+            Ok(())
+        }.await;
         if let Err(error) = result {
             tracing::warn!(target: "compaction", reason = "view_ready_failed", error = %error, "view_ready left for redelivery");
         } else if held.is_some()
@@ -1122,6 +1114,13 @@ impl Runner {
             }
         };
         for session_ref in session_refs {
+            {
+                let _guard = self.lock(&session_ref).await;
+                if let Err(error) = compaction.finish_cut_notice(&session_ref) {
+                    tracing::warn!(target: "compaction", %error, "empty cut notice remains pending");
+                    continue;
+                }
+            }
             compaction.republish(&session_ref).await;
         }
     }

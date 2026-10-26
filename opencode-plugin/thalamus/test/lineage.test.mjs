@@ -357,6 +357,24 @@ test("resync_snapshot_uses_bounded_batches_and_not_an_unbounded_report", async (
 });
 
 
+test("a_steady_step_never_enters_the_cut_lock_handshake", async () => {
+  let cuts = 0;
+  const cost = createCost();
+  const shim = createShim({ cost, connect: () => ({
+    open: async () => ({ ...initial, cut_ready: false }),
+    enqueue() {},
+    cut() { cuts++; return new Promise(() => {}); },
+    close() {},
+  }) });
+  cost.start();
+  const messages = [user("steady")];
+  await shim.step({}, "steady-no-cut-wait", messages);
+  assert.equal(cuts, 0);
+  assert.equal(cost.stop().awaitedInHook, 0);
+  assert.equal(messages[0].parts[0].text, "§1§ steady");
+  shim.forget("steady-no-cut-wait");
+});
+
 test("a_pending_old_render_declines_once_then_the_next_preparation_cuts", async () => {
   const release = Promise.withResolvers();
   let first = true;

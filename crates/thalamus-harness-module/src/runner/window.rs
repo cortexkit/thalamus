@@ -188,7 +188,7 @@ impl Runner {
                 .compaction_source(session_ref, &session)
                 .map_err(|_| UNREADABLE)?;
             rendered = compaction
-                .window_view(
+                .prepare_window_view(
                     super::compaction::lineage_of(session_ref, &session, source.as_ref()),
                     &mut record,
                 )

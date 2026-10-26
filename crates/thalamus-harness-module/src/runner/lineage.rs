@@ -626,9 +626,16 @@ impl Runner {
     /// The caller is paused in the transform hook. Failure leaves the current
     /// lineage and its rendered view intact so the request can proceed uncut.
     pub(super) async fn activate_cut(&self, session_ref: &str) -> Result<Value, &'static str> {
-        let Some(_guard) = self.try_lock(session_ref) else {
-            self.note_cut_decline(session_ref, None, "session_busy");
-            return Ok(json!({"nothing":true,"reason":"session_busy"}));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let _guard = match self.try_lock(session_ref) {
+            Some(guard) => guard,
+            None => match tokio::time::timeout_at(deadline, self.lock(session_ref)).await {
+                Ok(guard) => guard,
+                Err(_) => {
+                    self.note_cut_decline(session_ref, None, "cut_deadline");
+                    return Ok(json!({"nothing":true,"reason":"cut_deadline"}));
+                }
+            },
         };
         let current = self
             .session(session_ref)
@@ -716,16 +723,21 @@ impl Runner {
             return Ok(json!({"nothing":true,"reason":"stale_cut_preparation"}));
         }
         let host = current.host.as_ref().ok_or("host_missing")?;
-        let written = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+        if tokio::time::Instant::now() >= deadline {
+            self.note_cut_decline(session_ref, Some(&pending.log_id()), "cut_deadline");
+            return Ok(json!({"nothing":true,"reason":"cut_deadline"}));
+        }
+        let written = tokio::time::timeout_at(
+            deadline,
             self.host
                 .write_marker(&current.key, &host.id, &pending.pair),
         )
         .await;
         if !matches!(written, Ok(Ok(()))) {
-            self.note_cut_decline(session_ref, Some(&pending.log_id()), "marker_write_failed");
+            let reason = if written.is_err() { "cut_deadline" } else { "marker_write_failed" };
+            self.note_cut_decline(session_ref, Some(&pending.log_id()), reason);
             tracing::warn!(target: "thalamus-harness.compaction", outcome = ?written, "native cut marker write failed");
-            return Ok(json!({"nothing":true,"reason":"marker_write_failed"}));
+            return Ok(json!({"nothing":true,"reason":reason}));
         }
         let marker = crate::compaction::opencode::WrittenMarker {
             through_ordinal: pending
@@ -754,21 +766,10 @@ impl Runner {
             record.applied_floor = record.applied_floor.max(setup.applied_floor);
         }
         pending.session = next;
-        if let Some(notice) = &pending.empty_notice {
-            compaction
-                .marker_written(
-                    session_ref,
-                    pending.version,
-                    &pending.cut_id,
-                    Some(marker.clone()),
-                )
-                .map_err(|_| UNREADABLE)?;
-            let seq = compaction
-                .record_cut_notice(session_ref, notice)
-                .map_err(|_| UNREADABLE)?;
-            if let Some(record) = pending.session.compaction.as_mut() {
-                record.notice_floor = record.notice_floor.max(seq);
-            }
+        let committed = compaction.native_cut_commit(session_ref, pending.version, &pending.cut_id, marker, &pending.session.lineage, pending.empty_notice.as_ref())
+            .map_err(|_| UNREADABLE)?;
+        if let Some(record) = pending.session.compaction.as_mut() {
+            record.applied_floor = record.applied_floor.max(pending.version);
         }
         let retired = self
             .store
@@ -794,11 +795,13 @@ impl Runner {
                 tx.put_cut_session(&pending.session, self.now())?;
                 tx.put_transport(&json!({"lineage":pending.session.lineage,"cut_ready":false}))?;
                 tx.put_view(&pending.session.lineage, &pending.view)?;
+                tx.activate_compaction_cut(&committed)?;
                 tx.clear_prepared_cut()?;
                 tx.event(json!({"event":"lineage_changed","lineage_id":pending.session.lineage}));
                 Ok(retired)
             })
             .map_err(|_| UNREADABLE)?;
+        committed.committed().map_err(|_| UNREADABLE)?;
         for mid in retired {
             self.finish_display(session_ref, &mid, &Value::Null);
         }
@@ -809,11 +812,7 @@ impl Runner {
             .lock()
             .map_err(|_| UNREADABLE)?
             .remove(session_ref);
-        if pending.empty_notice.is_none() {
-            compaction
-                .marker_written(session_ref, pending.version, &pending.cut_id, Some(marker))
-                .map_err(|_| UNREADABLE)?;
-        }
+        compaction.finish_cut_notice(session_ref).map_err(|_| UNREADABLE)?;
         drop(_guard);
         let runner = self.self_ref.clone();
         let changed = session_ref.to_owned();

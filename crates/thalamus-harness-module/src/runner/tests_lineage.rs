@@ -117,6 +117,8 @@ async fn an_old_line_step_does_not_acknowledge_an_unactivated_cut() {
     // A hook with an unacknowledged older render proceeds on the old line,
     // without installing the native marker. Report that ordinary model step.
     h.f.confirm_step().await;
+    let fallback = h.f.runner.hold(&key, 0).await.unwrap();
+    assert!(!fallback.to_string().contains("summary v1"), "{fallback}");
     h.read().await;
     let head = h.f.runner.head(&owner(), &json!({})).await.unwrap();
     assert_eq!(head["lineage_id"], before["lineage_id"]);
@@ -130,6 +132,79 @@ async fn an_old_line_step_does_not_acknowledge_an_unactivated_cut() {
         }),
         "a cut was acknowledged as applied before its native marker and new lineage: {notices:?}"
     );
+}
+
+#[tokio::test]
+async fn a_view_fetch_does_not_hold_the_cut_lock_or_install_on_its_old_lineage() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let key = h.session_ref();
+    h.f.runner.open(&key).await.unwrap();
+    h.deliver(&h.summary_view(1, 0, true).await).await;
+    let second = h.summary_view(2, 0, true).await;
+    h.mc.hold_view.store(true, Ordering::SeqCst);
+    let delivery = h.deliver(&second);
+    tokio::pin!(delivery);
+    tokio::select! {
+        _ = h.mc.view_started.notified() => {},
+        _ = &mut delivery => panic!("view fetch was not held"),
+    }
+    let activated = tokio::time::timeout(std::time::Duration::from_millis(200), h.f.runner.cut(&key))
+        .await.expect("view fetch held the mutation guard").unwrap();
+    assert!(activated["lineage"].is_string(), "{activated}");
+    h.mc.view_release.notify_one();
+    assert_eq!(delivery.await, 1);
+    let engine = h.compaction().engine(&key).unwrap();
+    assert_eq!(engine.applied().unwrap().0, 1);
+    assert_eq!(engine.pending(), None);
+    assert_eq!(h.f.runner.head(&owner(), &json!({})).await.unwrap()["lineage_id"], activated["lineage"]);
+}
+
+#[tokio::test]
+async fn a_cut_waits_for_a_short_preparation_lock_holder() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let key = h.session_ref();
+    h.f.runner.open(&key).await.unwrap();
+    h.deliver(&h.summary_view(1, 0, true).await).await;
+    let guard = h.f.runner.lock(&key).await;
+    let cut = h.f.runner.cut(&key);
+    tokio::pin!(cut);
+    tokio::select! {
+        biased;
+        answer = &mut cut => panic!("a short lock holder must not decline the cut: {answer:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    drop(guard);
+    let activated = cut.await.unwrap();
+    assert!(activated["lineage"].is_string(), "{activated}");
+    assert_eq!(activated["first_ordinal"], 1);
+    assert_eq!(h.f.host.session(|session| session.markers.len()), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_cut_lock_budget_keeps_the_old_line_and_retries() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let key = h.session_ref();
+    h.f.runner.open(&key).await.unwrap();
+    let before = h.f.runner.head(&owner(), &json!({})).await.unwrap();
+    h.deliver(&h.summary_view(1, 0, true).await).await;
+    let guard = h.f.runner.lock(&key).await;
+    let cut = h.f.runner.cut(&key);
+    tokio::pin!(cut);
+    tokio::select! {
+        biased;
+        answer = &mut cut => panic!("cut did not wait for its budget: {answer:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    assert_eq!(cut.await.unwrap()["reason"], "cut_deadline");
+    drop(guard);
+    assert_eq!(h.f.runner.head(&owner(), &json!({})).await.unwrap()["lineage_id"], before["lineage_id"]);
+    assert_eq!(h.compaction().engine(&key).unwrap().applied(), None);
+    assert_eq!(h.f.host.session(|session| session.markers.len()), 0);
+    assert!(h.f.runner.cut(&key).await.unwrap()["lineage"].is_string());
 }
 
 #[tokio::test]
@@ -1549,15 +1624,21 @@ async fn cut_never_waits_for_setup_or_view_preparation() {
     h.admit().await;
     h.read().await;
     let view = h.summary_view(1, 0, true).await;
-    h.deliver(&view).await;
-    h.f.runner.prepare_window(&h.session_ref()).await.unwrap();
-    let _guard = h.f.runner.lock(&h.session_ref()).await;
+    h.mc.hold_setup.store(true, Ordering::SeqCst);
+    let delivery = h.deliver(&view);
+    tokio::pin!(delivery);
+    tokio::select! {
+        _ = h.mc.setup_started.notified() => {},
+        _ = &mut delivery => panic!("cut Setup was not held"),
+    }
     let started = std::time::Instant::now();
     assert_eq!(
         h.f.runner.cut(&h.session_ref()).await.unwrap()["nothing"],
         true
     );
     assert!(started.elapsed() < std::time::Duration::from_millis(50));
+    h.mc.setup_release.notify_one();
+    assert_eq!(delivery.await, 1);
 }
 
 #[tokio::test]
