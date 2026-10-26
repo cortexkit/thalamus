@@ -254,3 +254,95 @@ fn the_recorded_gap_claim_resyncs_to_the_newest_page_and_pages_back_to_the_held_
     assert_eq!(ordinals(&back[0]), (139..=144).collect::<Vec<_>>());
     assert_eq!(ordinals(&back[1]), held);
 }
+
+/// The phone's project uploads, recorded through the production module. Its README
+/// lists what each case shows.
+#[test]
+fn the_upload_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-uploads-v1", 84);
+}
+
+/// The properties the upload set was recorded to show: a repeated finish gives the same
+/// answer, a piece already held is accepted without moving `committed`, a name is cleaned
+/// rather than refused, refusals carry their code and detail, and the steer naming the
+/// placed path is stored with the receipt's `clientMessageId`.
+#[test]
+fn the_recorded_uploads_place_clean_names_and_repeat_finishes_unchanged() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/phone-uploads-v1");
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap()
+    };
+
+    assert_eq!(
+        read("01-small-begin.json")["result"]["chunk_bytes"],
+        1 << 20
+    );
+    let finished = read("03-small-finish.json");
+    assert_eq!(finished, read("04-small-finish-again.json"));
+    assert_eq!(
+        read("05-small-abort-after-finish.json")["result"]["aborted"],
+        false
+    );
+
+    assert_eq!(
+        read("09-chunked-status-partway.json")["result"]["committed"],
+        1 << 20
+    );
+    assert_eq!(
+        read("10-chunked-chunk-0-repeat.json")["result"]["committed"],
+        1 << 20
+    );
+    assert_eq!(read("14-chunked-finish.json")["result"]["size"], 3_145_851);
+
+    assert_eq!(
+        read("15-cleaned-name-begin.request.json")["name"],
+        "../CON.txt"
+    );
+    let placed = read("17-cleaned-name-finish.json")["result"]["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        placed.ends_with("/.cortexkit/uploads/2026-10-26/_CON.txt"),
+        "{placed}"
+    );
+
+    for (name, code, detail) in [
+        (
+            "19-aborted-chunk-offset-gap.json",
+            "offset_gap",
+            "committed",
+        ),
+        (
+            "20-aborted-finish-incomplete.json",
+            "checksum_mismatch",
+            "committed",
+        ),
+        ("23-begin-too-large.json", "upload_too_large", "max_bytes"),
+    ] {
+        let refusal = read(name);
+        assert_eq!(refusal["code"], code, "{name}");
+        assert!(refusal["detail"].get(detail).is_some(), "{name}");
+        assert!(refusal.get("result").is_none(), "{name}");
+    }
+    assert_eq!(read("21-aborted-abort.json")["result"]["aborted"], true);
+    assert_eq!(
+        read("22-aborted-status-after-abort.refusal.json")["code"],
+        "upload_unknown"
+    );
+
+    let path = finished["result"]["path"].as_str().unwrap().to_string();
+    let sent = read("06-send-linking-path.request.json");
+    assert!(sent["text"].as_str().unwrap().contains(&path));
+    let receipt = &read("06-send-linking-path.json")["result"]["clientMessageId"];
+    let page = read("24-newest-page-after-send.json");
+    let echoed: Vec<_> = page["result"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row.get("clientMessageId").is_some())
+        .collect();
+    assert_eq!(echoed.len(), 1);
+    assert_eq!(echoed[0]["role"], "user");
+    assert_eq!(&echoed[0]["clientMessageId"], receipt);
+}
