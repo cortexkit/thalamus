@@ -1128,7 +1128,9 @@ async fn provider_overflow_error_fills_the_ceiling_ride_with_its_stated_limit() 
 async fn native_marker_is_written_only_after_its_covering_view_applies() {
     let h = hosted();
     h.admit().await;
-    let retained_mid = h.read().await["messages"][1]["mid"].clone();
+    let original = h.read().await;
+    let removed = &original["messages"][0];
+    let retained_mid = original["messages"][1]["mid"].clone();
     let view = h.summary_view(1, 0, true).await;
     h.deliver(&view).await;
     // Stored but not applied: no marker yet.
@@ -1146,12 +1148,27 @@ async fn native_marker_is_written_only_after_its_covering_view_applies() {
     // The marker rows never become transcript entries, and the outcome is announced.
     let head = h.f.call(&owner(), "session.head", json!({})).await.unwrap();
     assert_eq!(head["first_ordinal"], 1);
+    assert_eq!(head["cut"]["mid"], removed["mid"]);
+    assert_eq!(head["cut"]["written_at"], removed["written_at"]);
+    assert!(head["cut"]["digest"]
+        .as_str()
+        .is_some_and(|digest| !digest.is_empty()));
     let below =
         h.f.call(&owner(), "session.read", json!({"from_ordinal":0}))
             .await
             .unwrap_err();
     assert_eq!(below.code, "before_lineage_start");
     assert_eq!(below.detail.unwrap()["first_ordinal"], 1);
+    let below_mid =
+        h.f.call(
+            &owner(),
+            "session.read",
+            json!({"after_mid":removed["mid"],"lineage_id":head["lineage_id"]}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(below_mid.code, "before_lineage_start");
+    assert_eq!(below_mid.detail.unwrap()["first_ordinal"], 1);
     let surviving =
         h.f.call(&owner(), "session.read", json!({"from_ordinal":1}))
             .await

@@ -1120,6 +1120,26 @@ async fn render_races_reprepare_one_cut_without_repeating_setup() {
         "each further cut needs exactly one additional Setup"
     );
     assert_eq!(setups[2], further["lineage"]);
+    let head = h.f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_eq!(
+        head["first_ordinal"], 2,
+        "the second cut covers absolute ordinal 1"
+    );
+    assert_eq!(head["cut"]["mid"], page["messages"][0]["mid"]);
+    let below =
+        h.f.call(&owner(), "session.read", json!({"from_ordinal":1}))
+            .await
+            .unwrap_err();
+    assert_eq!(below.code, "before_lineage_start");
+    assert_eq!(below.detail.unwrap()["first_ordinal"], 2);
+    let kept =
+        h.f.call(&owner(), "session.read", json!({"from_ordinal":2}))
+            .await
+            .unwrap();
+    assert_eq!(kept["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(kept["messages"][0]["ordinal"], last["ordinal"]);
+    assert_eq!(kept["messages"][0]["mid"], last["mid"]);
+    assert_eq!(kept["messages"][0]["tags"], last["tags"]);
 }
 
 #[tokio::test]
