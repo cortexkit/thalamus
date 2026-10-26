@@ -59,6 +59,74 @@ async fn last_run_facts_are_codes_only_on_pages_claims_details_and_watches() {
     }
 }
 
+async fn assert_last_run_phone_bytes(state: Value, error: Option<Value>, expected: &str) {
+    let route = FakeRoute::new();
+    *route.run_state.lock().unwrap() = state;
+    if let Some(error) = error {
+        set_head(&route, "last_run_error", error);
+    }
+    let app = sending(&route);
+    let newest = page(&app, params()).await;
+    let request = claim(&newest, "m20", "m21");
+    for (method, params) in [
+        (TRANSCRIPT_PAGE, params()),
+        (TRANSCRIPT_PAGE, request.clone()),
+        (DETAILS, json!({"session":"alfonso:s1", "harness":"broca"})),
+        (crate::app_reader::TRANSCRIPT_WATCH, request),
+    ] {
+        let bytes = crate::app_reader::tests::serve(&app, method, &params).await;
+        let body = std::str::from_utf8(&bytes).unwrap();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        let reply = reply.get("result").unwrap_or(&reply);
+        assert_eq!(
+            reply["lastRun"],
+            serde_json::from_str::<Value>(expected).unwrap(),
+            "{method}: {body}"
+        );
+        assert!(
+            body.contains(&format!("\"lastRun\":{expected}")),
+            "{method}: {body}"
+        );
+        assert!(!body.contains("PRIVATE"), "{method}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn reported_last_run_error_reaches_the_phone_bytes_without_diagnostics() {
+    assert_last_run_phone_bytes(
+        json!({"run_id":"r-error", "state":"error", "reason":"provider_error"}),
+        Some(json!({"class":"transient", "retry_after_secs":0.125,
+            "resets_at_ms":18446744073709551615_u64,
+            "message":"PRIVATE MESSAGE", "provider_code":"PRIVATE CODE", "account":"PRIVATE ACCOUNT"})),
+        r#"{"error":{"class":"transient","resetsAtMs":18446744073709551615,"retryAfterSecs":0.125},"reason":"provider_error","runId":"r-error","state":"error"}"#,
+    ).await;
+    assert_last_run_phone_bytes(
+        json!({"run_id":"r-error", "state":"error", "reason":"provider_error"}),
+        Some(json!({"class":"future_provider_class"})),
+        r#"{"error":{"class":"future_provider_class"},"reason":"provider_error","runId":"r-error","state":"error"}"#,
+    ).await;
+}
+
+#[tokio::test]
+async fn unreported_last_run_error_stays_absent_from_the_phone_bytes() {
+    assert_last_run_phone_bytes(
+        json!({"run_id":"r-error", "state":"error", "reason":"provider_error"}),
+        None,
+        r#"{"reason":"provider_error","runId":"r-error","state":"error"}"#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn completed_last_run_has_no_error_in_the_phone_bytes() {
+    assert_last_run_phone_bytes(
+        json!({"run_id":"r-completed", "state":"completed"}),
+        None,
+        r#"{"runId":"r-completed","state":"completed"}"#,
+    )
+    .await;
+}
+
 fn model() -> Value {
     json!({"provider":"anthropic", "model":"claude-opus-4-1", "variant":"thinking"})
 }

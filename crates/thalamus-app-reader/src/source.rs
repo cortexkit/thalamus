@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use cortexkit_role_llm_runner::read::LastRunState;
+use cortexkit_role_llm_runner::read::{LastRunError, LastRunState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::watch;
@@ -127,15 +127,30 @@ pub struct Head {
     pub usage: Option<Value>,
     pub sender: SendGrant,
     pub last_run: Option<LastRunState>,
+    /// Absent means the runner did not report an error classification.
+    pub last_run_error: Option<LastRunError>,
 }
 
 /// Only runner codes reach the phone, never provider messages or diagnostic bodies.
 pub fn last_run_value(run: &LastRunState) -> Value {
+    last_run_with_error_value(run, None)
+}
+
+fn last_run_with_error_value(run: &LastRunState, error: Option<&LastRunError>) -> Value {
     let mut value = json!({"runId": run.run_id, "state": run.state});
     if let Some(reason) = &run.reason {
         value["reason"] = json!(reason);
     }
-    // The head does not carry an error classification, so no error is inferred.
+    if let Some(error) = error {
+        let mut error_value = json!({"class": error.class});
+        if let Some(retry) = error.retry_after_secs {
+            error_value["retryAfterSecs"] = json!(retry);
+        }
+        if let Some(resets) = error.resets_at_ms {
+            error_value["resetsAtMs"] = json!(resets);
+        }
+        value["error"] = error_value;
+    }
     value
 }
 
@@ -159,7 +174,7 @@ impl Head {
         }
         self.sender.write(reply);
         if let Some(run) = &self.last_run {
-            reply["lastRun"] = last_run_value(run);
+            reply["lastRun"] = last_run_with_error_value(run, self.last_run_error.as_ref());
         }
     }
 }
