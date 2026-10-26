@@ -99,7 +99,7 @@ Codex puts the git checkout around its working directory (remote URL, commit, di
 # Shipping gateway conformance (local macOS only)
 
 This is a separate test from the direct fake-provider probe. It runs Codex through
-the harness's sealed `HostLauncher` and `Runner`, a wire observer, the **shipping**
+the harness's sealed `HostLauncher` and host transport, a wire observer, the **shipping**
 `ck-thalamus` executable, and a fake ChatGPT Responses endpoint. A private daemon
 supervises the gateway and fake Claustrum/routing modules. The gateway and daemon
 are published with `ckdev_binary` before launch, never executed under a `ck-` name
@@ -118,12 +118,14 @@ The script resolves Codex at `$(command -v codex)`, verifies **exactly**
 `codex-cli 0.144.0` and refuses other versions before starting the rig. It builds
 the harness test driver and passes its artifact path as
 `THALAMUS_CODEX_DRIVER_BIN`; the integration test stages that executable too.
+The script verifies that the binary lists the exact ignored driver test
+`gateway::conformance::real_codex_gateway_conformance_driver` before launching the rig.
 `python3` must be on PATH. The exact ignored integration test is:
 
 ```sh
 THALAMUS_CODEX_BIN="$(command -v codex)" \
 THALAMUS_CODEX_DRIVER_BIN=/absolute/path/to/built/thalamus_harness_codex-libtest \
-cargo test --locked -p thalamus-module --test credential_wire_vectors \
+cargo test --locked -p thalamus-module --features codex-conformance --test credential_wire_vectors \
   real_daemon_tests::codex_conformance::real_codex_gateway_conformance \
   -- --ignored --exact --nocapture
 ```

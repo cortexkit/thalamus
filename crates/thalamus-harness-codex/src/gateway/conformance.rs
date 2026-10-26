@@ -1,12 +1,23 @@
 //! Local driver for the daemon-backed shipping-gateway test. The parent integration
 //! test supplies only private loopback ports, and the sealed launcher owns Codex.
-use super::tests::{facts, host, open_ledger, Recheck, TestClock};
-use super::*;
 use crate::gateway::{self, GatewayError, GatewayRegistry, InstanceToken};
+use crate::host_connection::HostLauncher;
+use crate::protocol::{Event, Id, Method};
+use crate::transport::{CallError, Connection, EventError, LaunchError, LaunchMode, Launcher};
+use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use thalamus_harness::contract::{HarnessIdentity, HostHandle, HostId};
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn http(port: u16, path: &str, request: Value) -> Value {
     assert_ne!(port, 9999);
@@ -154,7 +165,7 @@ impl Drop for ObservedConnection {
 }
 
 struct Rig {
-    runner: Runner,
+    launcher: ObservedLauncher,
     registry: Arc<Registry>,
     observer: u16,
     turns: Arc<Mutex<Vec<Value>>>,
@@ -178,7 +189,6 @@ impl Rig {
         )
         .unwrap()
         .keep();
-        let (_store, ledger) = open_ledger(&root.join("ledger.sqlite"));
         let registry = Arc::new(Registry {
             port: port("THALAMUS_CODEX_BRIDGE_PORT"),
             token: Mutex::new(String::new()),
@@ -186,7 +196,7 @@ impl Rig {
         });
         let turns = Arc::new(Mutex::new(Vec::new()));
         let stopped = Arc::new(AtomicU64::new(0));
-        let launcher = Arc::new(ObservedLauncher {
+        let launcher = ObservedLauncher {
             inner: HostLauncher::new(
                 PathBuf::from(
                     std::env::var_os("THALAMUS_CODEX_BIN").expect("set THALAMUS_CODEX_BIN"),
@@ -199,20 +209,9 @@ impl Rig {
             ),
             turns: turns.clone(),
             stopped: stopped.clone(),
-        });
-        let runner = Runner::new(
-            ledger,
-            Arc::new(Recheck::default()),
-            Arc::new(TestClock(AtomicU64::new(100))),
-            launcher,
-            facts(),
-            RunnerOptions {
-                rpc_timeout: Duration::from_secs(40),
-                turn_event_timeout: Duration::from_secs(45),
-            },
-        );
+        };
         Self {
-            runner,
+            launcher,
             registry,
             observer: port("THALAMUS_CODEX_OBSERVER_PORT"),
             turns,
@@ -237,23 +236,37 @@ impl Rig {
         );
         state
     }
-    fn turn(&self, handle: &SessionHandle, text: &str, error: Option<(&str, &str)>) {
-        let before = lock(&self.turns).len();
-        self.runner
-            .submit(
-                handle,
-                DeliveryRequest {
-                    delivery_id: DeliveryId(format!("{text}-{before}")),
-                    session: handle.id.clone(),
-                    class: DeliveryClass::Steer,
-                    origin: DeliveryOrigin::Person,
-                    text: text.into(),
-                    caller: DeliveryCaller::Core,
-                    hold_limit: None,
+    fn start(&self) -> Session {
+        let mut conn = self
+            .launcher
+            .launch(
+                &HostHandle {
+                    id: HostId("private".into()),
+                    harness: HarnessIdentity::Codex,
                 },
+                &LaunchMode::Start,
             )
             .unwrap();
-        self.runner.pump(handle).unwrap();
+        let params = conn.thread_start_params();
+        let reply = conn
+            .call(Method::ThreadStart, params, Duration::from_secs(40))
+            .unwrap();
+        Session {
+            conn,
+            thread: reply["thread"]["id"].as_str().unwrap().to_owned(),
+        }
+    }
+    fn turn(&self, session: &mut Session, text: &str, error: Option<(&str, &str)>) {
+        let before = lock(&self.turns).len();
+        session
+            .conn
+            .call(
+                Method::TurnStart,
+                json!({"threadId":session.thread,"clientUserMessageId":format!("{:08x}-0000-4000-8000-000000000000", before),"input":[{"type":"text","text":text}]}),
+                Duration::from_secs(40),
+            )
+            .unwrap();
+        session.finish_turn();
         let turns = lock(&self.turns);
         assert_eq!(turns.len(), before + 1, "one terminal turn per delivery");
         let turn = &turns[before];
@@ -293,6 +306,37 @@ impl Rig {
     }
 }
 
+struct Session {
+    conn: Box<dyn Connection>,
+    thread: String,
+}
+
+impl Session {
+    fn finish_turn(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "Codex turn did not complete");
+            match self.conn.next_event(remaining).unwrap() {
+                Event::Notification { method, params }
+                    if method == "turn/completed" && params["threadId"] == self.thread =>
+                {
+                    return;
+                }
+                Event::ServerRequest { id, kind, params } => self
+                    .conn
+                    .answer(
+                        &id,
+                        crate::approvals::refusal(&kind, &params),
+                        Duration::from_secs(40),
+                    )
+                    .unwrap(),
+                _ => {}
+            }
+        }
+    }
+}
+
 fn vault(port: u16, params: Value) -> Value {
     http(
         port,
@@ -314,12 +358,12 @@ fn stats(port: u16) -> Value {
 fn real_codex_gateway_conformance_driver() {
     let rig = Rig::new();
     rig.control(json!({"gateway":port("THALAMUS_CODEX_GATEWAY_PORT"),"reset":true}));
-    let handle = rig.runner.attach(&host(), LaunchMode::Start).unwrap();
+    let mut session = rig.start();
     let warm = stats(rig.registry.port);
     rig.control(json!({"plans":[{"text":"ordinary"}]}));
-    rig.turn(&handle, "ordinary", None);
+    rig.turn(&mut session, "ordinary", None);
     rig.control(json!({"plans":[{"tool":["update_plan",{"plan":[{"step":"offline step","status":"completed"}]}]},{"text":"after-tool"}]}));
-    rig.turn(&handle, "tool-followup", None);
+    rig.turn(&mut session, "tool-followup", None);
     let state = rig.check();
     assert_eq!(state["inputs"].as_array().unwrap().len(), 3);
     let followup: Value =
@@ -339,31 +383,16 @@ fn real_codex_gateway_conformance_driver() {
     );
 
     rig.control(json!({"reset":true,"plans":[{"text":"SYNTHETIC_MANUAL_SUMMARY"}]}));
-    // Compact is intentionally not a public Runner capability. Use its sealed
-    // connection's supported RPC, while all ordinary turns go through submit/pump.
-    rig.runner
-        .with_session(&handle, |session| {
-            session
-                .conn
-                .call(
-                    Method::Compact,
-                    json!({"threadId":handle.native_id.0}),
-                    Duration::from_secs(40),
-                )
-                .unwrap();
-            loop {
-                if let Event::Notification { method, params } =
-                    session.conn.next_event(Duration::from_secs(40)).unwrap()
-                {
-                    if method == "turn/completed" {
-                        assert_eq!(params["turn"]["status"], "completed");
-                        break;
-                    }
-                }
-            }
-            Ok(())
-        })
+    session
+        .conn
+        .call(
+            Method::Compact,
+            json!({"threadId":session.thread}),
+            Duration::from_secs(40),
+        )
         .unwrap();
+    session.finish_turn();
+    assert_eq!(lock(&rig.turns).last().unwrap()["status"], "completed");
     let compact = rig.check();
     let body: Value = serde_json::from_str(compact["inputs"][0]["raw"].as_str().unwrap()).unwrap();
     assert_eq!(body["tools"], json!([]));
@@ -380,7 +409,7 @@ fn real_codex_gateway_conformance_driver() {
     assert_eq!(metadata["request_kind"], "compaction");
     assert_eq!(metadata["compaction"]["implementation"], "responses");
     rig.control(json!({"plans":[{"text":"after-compact"}]}));
-    rig.turn(&handle, "after-compact", None);
+    rig.turn(&mut session, "after-compact", None);
     let state = rig.check();
     let next: Value = serde_json::from_str(state["inputs"][1]["raw"].as_str().unwrap()).unwrap();
     assert!(next["input"]
@@ -424,7 +453,7 @@ fn real_codex_gateway_conformance_driver() {
             | "metadata" | "chaining" | "model" => "codex_request_refused",
             _ => "upstream_credential_unavailable",
         };
-        rig.turn(&handle, fault, Some(("other", reason)));
+        rig.turn(&mut session, fault, Some(("other", reason)));
         assert_eq!(
             rig.check()["upstream"],
             json!([]),
@@ -436,7 +465,7 @@ fn real_codex_gateway_conformance_driver() {
         json!({"status":401,"error_body":{"error":{"message":"expired fixture token"}}});
     rig.control(json!({"reset":true,"plans":[unauthorized,{"text":"fresh-token"}]}));
     let before = stats(rig.registry.port);
-    rig.turn(&handle, "401-refresh", None);
+    rig.turn(&mut session, "401-refresh", None);
     let state = rig.check();
     let attempts = state["upstream"].as_array().unwrap();
     assert_eq!(attempts.len(), 2);
@@ -489,7 +518,7 @@ fn real_codex_gateway_conformance_driver() {
         ),
     ] {
         rig.control(json!({"reset":true,"plans":plans}));
-        rig.turn(&handle, label, Some((info, reason)));
+        rig.turn(&mut session, label, Some((info, reason)));
         rig.check();
         if label == "401-twice" {
             // Two 401s mark this credential version dead, and the gateway refuses it
@@ -502,24 +531,24 @@ fn real_codex_gateway_conformance_driver() {
         vault(rig.registry.port, json!({(flag):true}));
         rig.control(json!({"reset":true,"plans":[unauthorized]}));
         rig.turn(
-            &handle,
+            &mut session,
             flag,
             Some(("other", "upstream_credential_unavailable")),
         );
         rig.check();
         vault(rig.registry.port, json!({(flag):false}));
         rig.control(json!({"reset":true,"plans":[{"text":"vault-recovered"}]}));
-        rig.turn(&handle, &format!("recovered-{flag}"), None);
+        rig.turn(&mut session, &format!("recovered-{flag}"), None);
         rig.check();
     }
     rig.control(
         json!({"reset":true,"plans":[{"text":"ciphertext-before-plan-refusal","reasoning":true}]}),
     );
-    rig.turn(&handle, "before-plan-refusal", None);
+    rig.turn(&mut session, "before-plan-refusal", None);
     rig.check();
     let plan_error = json!({"error":{"type":"usage_not_included","message":"synthetic plan does not include this usage"}});
     rig.control(json!({"reset":true,"plans":[{"status":429,"error_body":plan_error}]}));
-    rig.turn(&handle, "usage-not-included", Some(("native", "")));
+    rig.turn(&mut session, "usage-not-included", Some(("native", "")));
     let state = rig.check();
     assert_eq!(
         state["upstream"].as_array().unwrap().len(),
@@ -536,14 +565,14 @@ fn real_codex_gateway_conformance_driver() {
         plan_error,
         "Codex receives the backend's own plan error"
     );
-    rig.runner.close(&handle).unwrap();
+    session.conn.stop();
 
     for state in ["expired", "unregistered", "admission-refused", "pending"] {
         rig.control(json!({"reset":true}));
         rig.registry
             .pending
             .store(state == "pending", Ordering::SeqCst);
-        let handle = rig.runner.attach(&host(), LaunchMode::Start).unwrap();
+        let mut session = rig.start();
         let mut identity = rig.registry.identity();
         match state {
             "expired" => {
@@ -559,18 +588,18 @@ fn real_codex_gateway_conformance_driver() {
             _ => {}
         }
         rig.turn(
-            &handle,
+            &mut session,
             state,
             Some(("other", "upstream_credential_unavailable")),
         );
         assert_eq!(rig.check()["upstream"], json!([]));
-        rig.runner.close(&handle).unwrap();
+        session.conn.stop();
     }
     rig.registry.pending.store(false, Ordering::SeqCst);
-    let handle = rig.runner.attach(&host(), LaunchMode::Start).unwrap();
+    let mut session = rig.start();
     let limit = json!({"status":429,"error_body":{"error":{"type":"usage_limit_reached","resets_at":4102444800_i64,"plan_type":"pro"}}});
     rig.control(json!({"reset":true,"plans":[limit,{"text":"switched","reasoning":true}]}));
-    rig.turn(&handle, "limit-before-ciphertext", None);
+    rig.turn(&mut session, "limit-before-ciphertext", None);
     let state = rig.check();
     let attempts = state["upstream"].as_array().unwrap();
     assert_eq!(attempts.len(), 2);
@@ -578,7 +607,7 @@ fn real_codex_gateway_conformance_driver() {
     assert_ne!(attempts[0]["account"], attempts[1]["account"]);
     rig.control(json!({"reset":true,"plans":[limit]}));
     rig.turn(
-        &handle,
+        &mut session,
         "limit-after-ciphertext",
         Some(("usageLimitExceeded", "usage limit")),
     );
@@ -593,12 +622,12 @@ fn real_codex_gateway_conformance_driver() {
     );
     rig.control(json!({"reset":true}));
     rig.turn(
-        &handle,
+        &mut session,
         "accounts-walled",
         Some(("other", "chatgpt_accounts_exhausted")),
     );
     assert_eq!(rig.check()["upstream"], json!([]));
-    rig.runner.close(&handle).unwrap();
+    session.conn.stop();
     assert_eq!(
         rig.stopped.load(Ordering::SeqCst),
         6,

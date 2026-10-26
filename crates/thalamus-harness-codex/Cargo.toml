@@ -3,7 +3,7 @@ name = "thalamus-harness-codex"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Opt-in Codex 0.144.0 app-server protocol, sealed process owner, lifecycle runner and module-tool MCP front"
+description = "Opt-in Codex 0.144.0 app-server protocol, sealed host transport and module-tool MCP front"
 
 [dependencies]
 thalamus-harness = { path = "../thalamus-harness" }

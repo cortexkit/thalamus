@@ -226,7 +226,7 @@ fn real_codex_module_tool_and_apply_patch() {
     assert_eq!(started["sandbox"]["type"], "workspaceWrite");
     assert_eq!(started["sandbox"]["networkAccess"], false);
     let thread = started["thread"]["id"].as_str().unwrap().to_owned();
-    // The runner registers the session's own thread with the module as soon as it exists.
+    // Register the session's own thread with the module as soon as it exists.
     front.owners.insert(&thread, "session-head");
     host.call(
         Method::TurnStart,

@@ -510,7 +510,7 @@ async fn invalid_catalogs_and_deadlines_are_rejected_before_listening() {
 }
 
 /// A real front on its own Tokio runtime, for the live tests that drive the synchronous
-/// `Host` and runner against a real Codex: the runtime's worker threads serve the front
+/// `Host` and its transport against a real Codex: the runtime's worker threads serve the front
 /// while the test thread blocks on Codex.
 pub(crate) struct LiveFront {
     pub(crate) server: McpServer,
@@ -552,12 +552,12 @@ impl LiveFront {
 }
 
 /// The same front for every launch, as a module would hand back the session's front.
-impl crate::runner::ToolFronts for LiveFront {
+impl crate::host_connection::ToolFronts for LiveFront {
     fn front(
         &self,
         _: &thalamus_harness::contract::HostHandle,
-        _: &crate::runner::LaunchMode,
-    ) -> Result<crate::config::ToolFrontBinding, crate::runner::LaunchError> {
+        _: &crate::transport::LaunchMode,
+    ) -> Result<crate::config::ToolFrontBinding, crate::transport::LaunchError> {
         Ok(self.server.binding())
     }
 }

@@ -178,7 +178,7 @@ fn gateway_relay(
 }
 
 /// Send one turn and read events until it completes.
-fn run_turn(conn: &mut dyn crate::runner::Connection, thread: &str, text: &str, n: u8) {
+fn run_turn(conn: &mut dyn crate::transport::Connection, thread: &str, text: &str, n: u8) {
     conn.call(
         Method::TurnStart,
         json!({"threadId":thread,"clientUserMessageId":format!("00000000-0000-4000-8000-{n:012}"),"input":[{"type":"text","text":text}]}),

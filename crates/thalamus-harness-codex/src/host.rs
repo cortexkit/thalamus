@@ -197,8 +197,8 @@ impl Host {
         }
     }
     /// Resolve a host failure from the child wait status or the shared process identity.
-    /// This is called before the runner's cleanup stop ladder, so a later signal from our
-    /// cleanup cannot be mistaken for the cause of the original failure.
+    /// Call this before cleanup stops the process, so a cleanup signal cannot be mistaken
+    /// for the cause of the original failure.
     pub fn exit_reason(&mut self) -> thalamus_harness::contract::ExitReason {
         self.owner.exit_reason()
     }

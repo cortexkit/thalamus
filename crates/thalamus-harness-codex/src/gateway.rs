@@ -18,7 +18,7 @@
 //! each call. Registrations are short-lived and the implementation renews them
 //! while the launch lives, as the Claude Code launch client does.
 use crate::protocol::{Event, Id, Method};
-use crate::runner::{CallError, Connection, EventError};
+use crate::transport::{CallError, Connection, EventError};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,8 +74,8 @@ impl std::fmt::Display for GatewayError {
 
 impl std::error::Error for GatewayError {}
 
-/// The gateway's registry, as the harness uses it. Calls are synchronous because the
-/// runner is; each must return within the launch's RPC deadline.
+/// The gateway's registry, as the harness uses it. Calls are synchronous like the host
+/// transport; each must return within the launch's RPC deadline.
 pub trait GatewayRegistry: Send + Sync {
     /// `instance.register` with [`register_params`]: before spawn, with no thread.
     fn register(&self, token: &InstanceToken, model: &str) -> Result<(), GatewayError>;
@@ -248,5 +248,7 @@ impl Connection for GatewayConnection {
     }
 }
 
+#[cfg(test)]
+mod conformance;
 #[cfg(test)]
 pub(crate) mod tests;

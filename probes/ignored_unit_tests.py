@@ -96,9 +96,6 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_CODEX_BIN: pinned codex-cli 0.144.0 with fresh HOME/CODEX_HOME/XDG;
     # loopback fake Responses provider, no operator auth or provider quota.
     "thalamus-harness-codex host::tests::real_codex_private_host",
-    # THALAMUS_CODEX_BIN: the runner on the same sealed host and loopback fake provider;
-    # send, held steer, module-held queue and a winning interrupt. No operator auth or quota.
-    "thalamus-harness-codex runner::live_tests::real_codex_runner_send_steer_queue_and_interrupt",
     # THALAMUS_CODEX_BIN: the same sealed host and loopback fake Responses provider; the model
     # calls a fake module tool once through the authenticated MCP front, then apply_patch adds
     # one file inside the private workspace under Codex's network-off workspace-write sandbox.
@@ -119,7 +116,7 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_CODEX_BRIDGE_PORT (attested management), THALAMUS_CODEX_GATEWAY_PORT
     # (actual proxy), and THALAMUS_CODEX_EVIDENCE (private evidence directory).
     # python3 must be on PATH. Upstreams are loopback fakes; no account is used.
-    "thalamus-harness-codex runner::conformance::real_codex_gateway_conformance_driver",
+    "thalamus-harness-codex gateway::conformance::real_codex_gateway_conformance_driver",
     # Claude Code at /opt/homebrew/bin/claude (2.1.291) and Node: record dummy-key
     # requests with new empty HOME/config directories and a private Thalamus plugin
     # copy against fake_provider.mjs. THALAMUS_NODE_BIN optionally names Node.
@@ -201,7 +198,6 @@ LINUX_ONLY_MODULES = (
     "thalamus-harness-claude mcp::tests::live::",
     "thalamus-harness-codex host::tests::",
     "thalamus-harness-codex mcp::tests::live_tests::",
-    "thalamus-harness-codex runner::live_tests::",
     "thalamus-harness-module runner::scaling_tests::",
     "thalamus-harness-opencode host::tests::",
     "thalamus-harness-pi host::tests::",

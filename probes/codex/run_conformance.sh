@@ -24,6 +24,10 @@ assert len(paths) == 1, paths
 print(paths[0])
 PY
 )"
+driver_test='gateway::conformance::real_codex_gateway_conformance_driver'
+driver_listing="$("$THALAMUS_CODEX_DRIVER_BIN" "$driver_test" --list --ignored --exact)"
+printf '%s\n' "$driver_listing" | tee "$out/driver-tests.txt"
+[[ "$driver_listing" == "$driver_test: test"* ]] || { echo 'Codex driver test not found' >&2; exit 2; }
 test_name='real_daemon_tests::codex_conformance::real_codex_gateway_conformance'
 run_test() {
   cargo test --locked -p thalamus-module --features codex-conformance --test credential_wire_vectors "$test_name" -- --ignored --exact --nocapture

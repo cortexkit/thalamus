@@ -1,10 +1,15 @@
-//! The runner's connection to a real app-server: the sealed `crate::host::Host`, whose
+//! The connection to a real app-server: the sealed `crate::host::Host`, whose
 //! typed errors say whether a request was written and whether the process survived.
-use super::*;
 use crate::config::{SealedConfig, ToolFrontBinding};
 use crate::gateway::{GatewayConnection, GatewayLaunch, GatewayRegistry};
 use crate::host::{Host, HostError};
+use crate::protocol::{Event, Id, Method};
+use crate::transport::{CallError, Connection, EventError, LaunchError, LaunchMode, Launcher};
+use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use thalamus_harness::contract::{HarnessIdentity, HostHandle};
 
 /// Map a `Host` error to what it means for a delivery.
 pub(super) fn call_error(error: HostError) -> CallError {
@@ -130,6 +135,13 @@ fn root_name(locator: &str) -> bool {
         hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     })
 }
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl Launcher for HostLauncher {
     fn launch(
         &self,
@@ -174,5 +186,82 @@ impl Launcher for HostLauncher {
             Box::new(HostConnection::new(host, Some(name))),
             launch,
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thalamus_harness::contract::{HostId, NativeSessionId};
+
+    /// Hands every launch the fixture front from `crate::config::test_front`.
+    struct FixedFront;
+    impl ToolFronts for FixedFront {
+        fn front(&self, _: &HostHandle, _: &LaunchMode) -> Result<ToolFrontBinding, LaunchError> {
+            Ok(crate::config::test_front())
+        }
+    }
+
+    #[test]
+    fn host_errors_map_to_whether_the_request_was_written() {
+        let rejected = HostError::Rejected {
+            code: -32600,
+            message: "expected active turn id U but found V".into(),
+        };
+        assert_eq!(
+            call_error(rejected),
+            CallError::Rejected {
+                code: -32600,
+                message: "expected active turn id U but found V".into()
+            }
+        );
+        assert!(matches!(
+            call_error(HostError::Refused(
+                "steer does not match the active turn".into()
+            )),
+            CallError::Refused(_)
+        ));
+        for unavailable in [HostError::Audit("drift".into()), HostError::Stopped] {
+            assert!(matches!(call_error(unavailable), CallError::Unavailable(_)));
+        }
+        for uncertain in [
+            HostError::Timeout,
+            HostError::Transport("EOF".into()),
+            HostError::Protocol("bad frame".into()),
+            HostError::Policy("resumed elsewhere".into()),
+        ] {
+            assert!(matches!(call_error(uncertain), CallError::Uncertain(_)));
+        }
+        // A resume locator is a root name under the launcher's directory, never a path.
+        let scratch = tempfile::tempdir().unwrap();
+        let launcher = HostLauncher::new(
+            "/nonexistent/codex".into(),
+            "/nonexistent".into(),
+            1,
+            Duration::from_secs(1),
+            Arc::new(FixedFront),
+            crate::gateway::tests::RecordingRegistry::new(scratch.path().join("events.log")),
+        );
+        for locator in [
+            None,
+            Some("../codex-0".to_string()),
+            Some("codex-xyz".into()),
+        ] {
+            assert_eq!(
+                launcher
+                    .launch(
+                        &HostHandle {
+                            id: HostId("private".into()),
+                            harness: HarnessIdentity::Codex,
+                        },
+                        &LaunchMode::Resume {
+                            thread: NativeSessionId("T".into()),
+                            locator
+                        }
+                    )
+                    .err(),
+                Some(LaunchError::SessionGone)
+            );
+        }
     }
 }
