@@ -1,7 +1,7 @@
 // The bridge supplies the window transport for every runner-managed session.
 // The legacy protocol remains available for its compatibility tests; both paths
 // pair a system prompt with its model request using the same tracker.
-import { failure } from "../transport.mjs";
+import { failure, within } from "../transport.mjs";
 import { digest, wireMessage } from "./digest.mjs";
 import { shimEnvelope, shimExchange } from "./transport.mjs";
 import { apply, compile } from "./view.mjs";
@@ -258,6 +258,19 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
   const material = systemTracker();
   const composed = new WeakMap();
   const rides = createRides({ now, cost });
+
+  function synchronizeRemoval(state) {
+    if (state.removalSync || state.deleted) return;
+    const epoch = state.removalEpoch;
+    state.removalSync = state.connection.synchronize().then(() => {
+      if (!state.deleted && epoch === state.removalEpoch) state.window.resynced();
+    }).catch((error) => {
+      report({ code: "THALAMUS_REMOVAL_SYNC_FAILED", reason: error.code ?? "unreachable" });
+    }).finally(() => {
+      state.removalSync = null;
+      if (epoch !== state.removalEpoch) synchronizeRemoval(state);
+    });
+  }
 
   function systemRefusal() {
     report({ code: "THALAMUS_SHIM_REFUSED", reason: "runner_system_unavailable" });
@@ -537,7 +550,10 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
               // Control changes are saved asynchronously; a save failure refuses
               // the next send rather than silently losing the restart view.
               void state.persistence?.save(value).catch((error) => { state.error = error; });
-            }, resync: (value) => state.connection.resync(value), synchronize: typeof state.connection.synchronize === "function" ? () => state.connection.synchronize() : undefined,
+             }, resync: (value) => state.connection.resync(value), synchronize: typeof state.connection.synchronize === "function" ? () => {
+               cost?.awaitedInHook?.increment();
+               return within(state.connection.synchronize(), now() + budgetMs, now);
+             } : undefined,
           });
         };
         if (saved) initialize(saved);
@@ -568,7 +584,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
            cost?.awaitedInHook?.increment();
            const begun = performance.now();
            const cut = await state.connection.cut();
-           report({ code: "THALAMUS_CUT_WAIT", ms: performance.now() - begun, activated: !!cut.lineage });
+            report({ code: "THALAMUS_CUT_WAIT", ms: performance.now() - begun, activated: !!cut.lineage, ...(cut.reason ? { reason: cut.reason } : {}) });
            if (cut.lineage) state.window.installCut(messages, cut);
          }
         const batch = refusal ? { lineage: state.window.lineage, messages: [], steps: [], refusal } : state.window.step(messages, (frame) => stepBudget(state, frame));
@@ -695,7 +711,19 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
     event(event, sessionID, managed = true) {
       const type = event?.type;
       if (type === "session.deleted") this.forget(sessionID);
-      if (type === "message.removed" || type === "message.part.removed") sessions.get(sessionID)?.window?.remove(event?.properties?.messageID);
+      if (type === "message.removed" || type === "message.part.removed") {
+        // OpenCode v1.18.35 dispatches event hooks with void, not await:
+        // https://github.com/anomalyco/opencode/blob/v1.18.35/packages/opencode/src/plugin/index.ts
+        // Keep repair on the ordered window queue, outside this event callback.
+        const state = sessions.get(sessionID);
+        const mid = event?.properties?.messageID;
+        const relevant = typeof mid === "string" && (state?.window?.remove(mid) || state?.pendingMessages?.has(mid) || state?.observed?.info?.id === mid || state?.users?.has(mid));
+        if (managed && state?.window && relevant && state.connection?.synchronize) {
+          state.removalEpoch = (state.removalEpoch ?? 0) + 1;
+          state.connection.resync({ lineage: state.window.lineage, reason: "native_removed", native: true, messages: [] });
+          synchronizeRemoval(state);
+        }
+      }
       const info = event?.properties?.info;
       const part = event?.properties?.part;
       let state = sessions.get(sessionID);

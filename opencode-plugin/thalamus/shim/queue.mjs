@@ -154,7 +154,8 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
             // are in flight. Its old cursor must not overwrite the new lineage.
             if (generation !== startedGeneration) { overflow = true; break; }
             const last = !bounded.length && position === source.length;
-            const resync = snapshot ? { id: snapshot.id, reason: snapshot.reason, offset: sent, final: last } : null;
+            const resync = snapshot ? { id: snapshot.id, reason: snapshot.reason, offset: sent, final: last,
+              ...(snapshot.native ? { native: true } : {}) } : null;
             const sentRefusal = last ? stepRefusal ?? pending.refusal : null;
             const reply = await client.batch({ lineage: pending.lineage ?? lineage, base: cursor,
               messages, steps: last ? pending.steps ?? [] : [],
@@ -178,6 +179,13 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
             if (snapshot && last && report === snapshot) { report = null; }
             if (stepRefusal === sentRefusal) stepRefusal = null;
             if (!reply.staged) acknowledge(reply);
+            if (snapshot?.native && reply.reopen) {
+              // A native resync replaced the stored window and lineage.
+              // client.probe() installs a fresh open reply before old-branch events replay.
+              const opened = await client.probe();
+              if (opened.accepted === false) throw new Error(opened.reason ?? "resync_failed");
+              available();
+            }
             // New events do not invalidate the report's message list.
             // Finish its pages before replaying the unacknowledged suffix.
             if (overflow && (!snapshot || report !== snapshot)) break;
@@ -231,7 +239,7 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
       kick();
     },
     resync(value) {
-      report = { ...value, id: randomUUID() };
+      report = { ...value, ...(value.native && lineage ? { lineage } : {}), id: randomUUID() };
       overflow = !!replay;
       latest ??= { messages: [], steps: [] };
       kick();

@@ -492,6 +492,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
   }
 
   return {
+    resynced() { started = false; prepared = null; },
     installCut(messages, state) {
       const first = state.cut.first_mid ? messages.findIndex((message) => midOf(message) === state.cut.first_mid) : messages.findIndex((message) => midOf(message) === state.cut.head?.mid) + 1;
       if (first < 0 || !Array.isArray(state.native_pair) || state.native_pair.length !== 2) throw invalid();
@@ -509,7 +510,9 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     replay,
     snapshot: () => snapshot(pending ?? current, pending?.frame.ordinals ?? ordinals, pending?.frame.tagRendered ?? tagRendered),
     get view() { return current.view; },
-    get lineage() { return current.lineage; },
+    // Queued message batches use the module's new lineage before the next
+    // model hook swaps in the corresponding cached render.
+    get lineage() { return (pending ?? current).lineage; },
     get renderTags() { return current.render_tags; },
     get prefix() { return current.prefix ?? null; },
     get acked() { return current.acked ?? null; },
@@ -541,6 +544,10 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
         removed.add(mid);
         removalBelowCursor = true;
       }
+      const cut = (pending ?? current).cut;
+      // before() remains the safety net for unknown removed IDs. shim.event uses
+      // this result to fetch the host window only for a cached MID or marker.
+      return position !== undefined || mid === cut?.mid || mid === cut?.summary_mid || mid === current.cut?.mid || mid === current.cut?.summary_mid;
     },
     dispose() { deleted = true; raw = []; entries.clear(); tagRendered.clear(); unacknowledged = []; steps = []; current.prefix = []; pending = null; removed.clear(); },
     async before(messages, hook) {

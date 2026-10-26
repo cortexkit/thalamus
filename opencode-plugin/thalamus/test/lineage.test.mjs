@@ -5,6 +5,7 @@ import { createWindow } from "../shim/window.mjs";
 import { createShim } from "../shim/index.mjs";
 import { createCost } from "../shim/cost.mjs";
 import { createQueue } from "../shim/queue.mjs";
+import { digest } from "../shim/digest.mjs";
 
 const initial = { lineage: "root", first_ordinal: 0, cut: null, render_tags: true, checkpoint: 0,
   view: { view_version: 0, edits: [] } };
@@ -214,6 +215,7 @@ test("steady_steps_never_call_cut_handshake", async () => {
     open: async () => initial,
     enqueue() {}, close() {},
     cut: async () => { calls++; return { nothing: true }; },
+    synchronize: async () => { throw new Error("a steady transform must not synchronize a window"); },
   }) });
   await shim.step({}, "steady", [user("u")]);
   cost.start();
@@ -221,6 +223,71 @@ test("steady_steps_never_call_cut_handshake", async () => {
   assert.equal(calls, 0);
   assert.equal(cost.stop().awaitedInHook, 0);
   shim.forget("steady");
+});
+
+test("unreported_pre_cut_removals_do_not_read_or_serialize_the_native_window", async () => {
+  for (const n of [1000, 20000]) {
+    const marker = { info: { id: "marker", role: "user" }, parts: [{ type: "compaction", tail_start_id: "u0" }] };
+    const summary = { info: { id: "summary", role: "assistant", summary: true, time: { completed: 1 } }, parts: [] };
+    const cut = { mid: "marker", summary_mid: "summary", first_mid: "u0", digest: digest(marker) };
+    const state = { ...initial, first_ordinal: n - 32, checkpoint: n - 32, cut };
+    const reports = [];
+    let synchronizations = 0;
+    const cost = createCost();
+    const shim = createShim({ cost, connect: (_settings, _session, { acknowledge }) => ({
+      open: async () => state,
+      enqueue(batch) { acknowledge({ accepted: true, assigned: batch.messages.map((message, i) => ({ mid: message.mid, ordinal: n - 32 + i })) }); },
+      resync(report) { reports.push(report); },
+      synchronize: async () => { synchronizations++; return state; },
+      close() {},
+    }) });
+    try {
+      await shim.step({}, "bounded-removal", [marker, summary, ...Array.from({ length: 32 }, (_, i) => user(`u${i}`))]);
+      cost.start();
+      for (let i = 0; i < n - 32; i++) shim.event({ type: "message.removed", properties: { messageID: `old-${i}` } }, "bounded-removal");
+      await new Promise(setImmediate);
+      assert.equal(reports.length, 0, `N=${n}: an unreported old message scheduled a native-window read`);
+      assert.equal(synchronizations, 0);
+      const work = cost.stop();
+      assert.equal(work.serialized, 0);
+      assert.equal(work.awaitedInHook, 0);
+    } finally { shim.forget("bounded-removal"); }
+  }
+});
+
+test("a_pending_removal_rewrite_uses_the_existing_thirty_second_refusal_budget", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  let release;
+  const blocked = new Promise((_, reject) => { release = reject; });
+  const cost = createCost();
+  let enqueues = 0;
+  const shim = createShim({ now: () => Date.now(), cost, connect: (_settings, _session, { acknowledge }) => ({
+    open: async () => initial,
+    enqueue(batch) { enqueues++; acknowledge({ accepted: true, assigned: batch.messages.map((message, ordinal) => ({ mid: message.mid, ordinal })) }); },
+    resync() {},
+    synchronize: () => blocked,
+    close() {},
+  }) });
+  let outcome;
+  try {
+    await shim.step({}, "removal-budget", [user("u0"), user("u1")]);
+    const before = enqueues;
+    cost.start();
+    void shim.step({}, "removal-budget", [user("u0")]).then(() => { outcome = "sent"; }, (error) => { outcome = error; });
+    await new Promise(setImmediate);
+    t.mock.timers.tick(29_999);
+    await new Promise(setImmediate);
+    assert.equal(outcome, undefined);
+    t.mock.timers.tick(1);
+    await new Promise(setImmediate);
+    assert.equal(outcome?.reason, "runner_view_unavailable");
+    assert.equal(outcome?.detail, "deadline");
+    assert.equal(enqueues, before, "a refused rewrite must not confirm a model send against the old history");
+    assert.equal(cost.stop().awaitedInHook, 1);
+  } finally {
+    release(new Error("test cleanup"));
+    shim.forget("removal-budget");
+  }
 });
 
 test("a_cut_of_the_whole_window_numbers_the_next_user_after_the_checkpoint", () => {

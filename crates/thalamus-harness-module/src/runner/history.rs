@@ -156,6 +156,117 @@ impl Runner {
         Ok((rows, more))
     }
 
+    /// Read the same retained window OpenCode gives its transform hook. Page
+    /// backward only to the newest completed compaction and its retained tail.
+    pub(super) async fn native_window(
+        &self,
+        session: &SessionRecord,
+    ) -> Result<Vec<Value>, Refusal> {
+        let mut reverse = Vec::new();
+        let mut completed = std::collections::BTreeSet::new();
+        let mut retain: Option<String> = None;
+        let mut before: Option<Position> = None;
+        'pages: loop {
+            let (page, more) = self.host_page(session, before.as_ref(), 200).await?;
+            let oldest = page.first().map(Position::of).transpose()?;
+            if before
+                .as_ref()
+                .zip(oldest.as_ref())
+                .is_some_and(|(before, oldest)| oldest >= before)
+            {
+                return Err(Refusal::transient("native window page did not advance"));
+            }
+            for row in page.into_iter().rev() {
+                let id = Position::of(&row)?.id;
+                reverse.push(row.clone());
+                if let Some(retain) = &retain {
+                    if *retain == id {
+                        break 'pages;
+                    }
+                    continue;
+                }
+                if row["info"]["role"] == "user" && completed.contains(&id) {
+                    if let Some(part) = row["parts"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|part| part["type"] == "compaction")
+                    {
+                        let Some(tail) =
+                            part["tail_start_id"].as_str().filter(|mid| !mid.is_empty())
+                        else {
+                            break 'pages;
+                        };
+                        // A deleted tail_start_id must not make this read scan history
+                        // before the cut marker. Refuse the incomplete snapshot instead.
+                        self.history_point(session, tail).await?;
+                        retain = Some(tail.into());
+                        if id == tail {
+                            break 'pages;
+                        }
+                    }
+                }
+                if row["info"]["role"] == "assistant"
+                    && row["info"]["summary"] == true
+                    && row["info"]["finish"]
+                        .as_str()
+                        .is_some_and(|finish| !finish.is_empty())
+                    && row["info"]["error"].is_null()
+                {
+                    if let Some(parent) = row["info"]["parentID"].as_str() {
+                        completed.insert(parent.to_owned());
+                    }
+                }
+            }
+            if !more {
+                break;
+            }
+            before =
+                Some(oldest.ok_or_else(|| {
+                    Refusal::transient("empty native window page has more history")
+                })?);
+        }
+        reverse.reverse();
+        if let Some(compaction) =
+            reverse.iter().rposition(|row| {
+                row["info"]["role"] == "user"
+                    && row["parts"].as_array().into_iter().flatten().any(|part| {
+                        part["type"] == "compaction" && !part["tail_start_id"].is_null()
+                    })
+            })
+        {
+            let marker = &reverse[compaction];
+            let tail = marker["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|part| part["type"] == "compaction" && !part["tail_start_id"].is_null())
+                .and_then(|part| part["tail_start_id"].as_str());
+            let summary = reverse
+                .iter()
+                .enumerate()
+                .find(|(at, row)| {
+                    *at > compaction
+                        && row["info"]["role"] == "assistant"
+                        && row["info"]["summary"] == true
+                        && row["info"]["parentID"] == marker["info"]["id"]
+                })
+                .map(|(at, _)| at);
+            let tail = tail.and_then(|mid| reverse.iter().position(|row| row["info"]["id"] == mid));
+            if let (Some(tail), Some(summary)) = (tail, summary) {
+                if tail < compaction {
+                    return Ok(reverse[compaction..=summary]
+                        .iter()
+                        .chain(&reverse[tail..compaction])
+                        .chain(&reverse[summary + 1..])
+                        .cloned()
+                        .collect());
+                }
+            }
+        }
+        Ok(reverse)
+    }
+
     fn history_window_entry(
         &self,
         reference: &str,
@@ -1091,6 +1202,31 @@ mod tests {
             host,
             session,
             assigned_start: assigned[0].ordinal,
+        }
+    }
+
+    #[tokio::test]
+    async fn native_revert_window_paging_stops_at_its_retained_tail() {
+        const W: u64 = 32;
+        for n in [1_000, 20_000] {
+            let h = setup(n, n - W - 2, 1).await;
+            let marker = mid(n - 2);
+            let summary = mid(n - 1);
+            h.host.overrides.lock().unwrap().insert(n-2, json!({"info":{"id":marker,"role":"user","time":{"created":1000+n-2}},"parts":[{"type":"compaction","tail_start_id":mid(n-W-2)}]}));
+            h.host.overrides.lock().unwrap().insert(n-1, json!({"info":{"id":summary,"role":"assistant","summary":true,"finish":"stop","parentID":marker,"time":{"created":1000+n-1,"completed":1000+n}},"parts":[]}));
+            h.host.reset();
+            let values = h.runner.native_window(&h.session).await.unwrap();
+            assert_eq!(values.len() as u64, W + 2);
+            assert_eq!(values[0]["info"]["id"], marker);
+            assert_eq!(values[1]["info"]["id"], summary);
+            assert_eq!(values[2]["info"]["id"], mid(n - W - 2));
+            assert_eq!(h.host.pages.load(Ordering::SeqCst), 1);
+            assert_eq!(h.host.points.load(Ordering::SeqCst), 1);
+            assert_eq!(h.host.unbounded.load(Ordering::SeqCst), 0);
+            eprintln!(
+                "REVERT_NATIVE_WINDOW N={n} W={W} retained={} pages=1 points=1",
+                values.len()
+            );
         }
     }
 

@@ -365,7 +365,13 @@ impl Drop for ViewTrace {
 }
 
 fn view_evidence(version: u64, view: &Value) -> String {
-    format!("stored view version={version} cut={} covers_through={} baseline_coverage=unavailable (no supported external read)", view["cut"], view["covers_through"])
+    let ranges: Vec<_> = view["ranges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|range| json!({"from":range["from"],"to":range["to"],"kind":range["kind"]}))
+        .collect();
+    format!("stored view version={version} cut={} covers_through={} ranges={} baseline_coverage=unavailable (no supported external read)", view["cut"], view["covers_through"],json!(ranges))
 }
 
 fn ride_evidence(rig: &mc_rig::Rig, session_ref: &str) -> Value {

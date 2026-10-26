@@ -202,6 +202,53 @@ async fn cut_ready_is_carried_by_the_ack_that_fences_its_watch() {
 }
 
 #[tokio::test]
+async fn cutting_view_can_replace_the_first_retained_entry() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let key = h.session_ref();
+    h.f.host.push_raw(&row("retained-extra-1").to_string());
+    h.f.host.push_raw(&row("retained-extra-2").to_string());
+    h.f.observe(&key).await;
+    h.f.runner.open(&key).await.unwrap();
+    let page = h.read().await;
+    let view = CompactionView::new(
+        &key, 1, page["lineage_id"].as_str().unwrap(),
+        MessageRef { ordinal: 3, mid: page["messages"][3]["mid"].as_str().unwrap().into() },
+        vec![
+            ViewRange::replace(0,1,json!([{"info":{"role":"user"},"parts":[{"type":"text","text":"history head"}]}]).to_string()),
+            ViewRange::replace(1,4,json!([{"info":{"role":"user"},"parts":[{"type":"text","text":"folded retained tail"}]}]).to_string()),
+        ],
+    ).with_cut(ViewCut::new("crossing-cut",0));
+    h.deliver(&view).await;
+    assert_eq!(
+        h.compaction().marker_due(&key).unwrap(),
+        Some((1, "crossing-cut".into(), 0))
+    );
+    let ready = h.f.runner.watch(&key, 0).await.unwrap();
+    assert_eq!(ready.fields.get("cut_ready"), Some(&json!(true)));
+    assert_eq!(h.f.runner.cut(&key).await.unwrap()["first_ordinal"], 1);
+}
+
+#[tokio::test]
+async fn a_revert_clears_a_cut_that_was_ready_but_not_written() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let key = h.session_ref();
+    h.f.runner.open(&key).await.unwrap();
+    let view = h.summary_view(1, 0, true).await;
+    h.deliver(&view).await;
+    let (_, staged) = h.f.runner.window_state(&key, None).unwrap();
+    assert_eq!(staged.fields.get("cut_ready"), Some(&json!(true)));
+    let values =
+        h.f.host
+            .session(|session| vec![serde_json::from_str::<Value>(&session.rows[0]).unwrap()]);
+    resync(&h.f, values).await;
+    let opened = h.f.runner.open(&key).await.unwrap();
+    assert_eq!(opened.fields.get("cut_ready"), Some(&json!(false)));
+    assert!(h.f.host.session(|session| session.markers.is_empty()));
+}
+
+#[tokio::test]
 async fn suffix_revert_raises_history_version_expires_removed_cursor_and_ends_history() {
     let h = compaction_tests::hosted();
     h.admit().await;

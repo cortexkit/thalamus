@@ -231,6 +231,9 @@ impl Runner {
             .ensure_setup(session_ref, &mut pending.session)
             .await
             .is_ok();
+        if let Some(failure) = &pending.session.setup_failure {
+            tracing::warn!(target: "thalamus-harness.compaction", code = %failure.code, reason = %failure.reason, "cut Setup not ready");
+        }
         let _guard = self.lock(session_ref).await;
         let Some(current) = self.session(session_ref).map_err(|_| UNREADABLE)? else {
             return Ok(());
@@ -365,7 +368,7 @@ impl Runner {
     /// lineage and its rendered view intact so the request can proceed uncut.
     pub(super) async fn activate_cut(&self, session_ref: &str) -> Result<Value, &'static str> {
         let Some(_guard) = self.try_lock(session_ref) else {
-            return Ok(json!({"nothing":true}));
+            return Ok(json!({"nothing":true,"reason":"session_busy"}));
         };
         let current = self
             .session(session_ref)
@@ -376,10 +379,10 @@ impl Runner {
             .snapshot(session_ref, |tx| tx.prepared_cut::<PreparedCut>())
             .map_err(|_| UNREADABLE)?
         else {
-            return Ok(json!({"nothing":true}));
+            return Ok(json!({"nothing":true,"reason":"cut_not_prepared"}));
         };
         if !pending.ready || pending.parent != current.lineage {
-            return Ok(json!({"nothing":true}));
+            return Ok(json!({"nothing":true,"reason":"cut_not_ready"}));
         }
         let compaction = self.compaction().ok_or("compaction_missing")?;
         let checkpoint = pending
@@ -413,7 +416,7 @@ impl Runner {
                 })
                 .map_err(|_| UNREADABLE)?;
             self.store.window_changed(session_ref);
-            return Ok(json!({"nothing":true}));
+            return Ok(json!({"nothing":true,"reason":"stale_cut_preparation"}));
         }
         let host = current.host.as_ref().ok_or("host_missing")?;
         let written = tokio::time::timeout(
@@ -423,7 +426,8 @@ impl Runner {
         )
         .await;
         if !matches!(written, Ok(Ok(()))) {
-            return Ok(json!({"nothing":true}));
+            tracing::warn!(target: "thalamus-harness.compaction", outcome = ?written, "native cut marker write failed");
+            return Ok(json!({"nothing":true,"reason":"marker_write_failed"}));
         }
         let marker = crate::compaction::opencode::WrittenMarker {
             through_ordinal: pending
@@ -522,7 +526,14 @@ impl Runner {
         let report = batch.resync.as_ref().ok_or("resync_missing")?;
         let staged = report.get("messages").is_none();
         let incoming;
-        let values = if let Some(values) = report["messages"].as_array() {
+        let native;
+        let values = if report["native"] == true {
+            native = self.native_window(&session).await.map_err(|error| {
+                tracing::warn!(target: "thalamus-harness.compaction", error = %error.message, "native removal window unavailable");
+                "native_window_unreadable"
+            })?;
+            &native
+        } else if let Some(values) = report["messages"].as_array() {
             values
         } else {
             let id = report["id"]
@@ -637,7 +648,7 @@ impl Runner {
             .store
             .snapshot(session_ref, |tx| tx.crash_edits())
             .map_err(|_| UNREADABLE)?;
-        let raws: Vec<String> = super::recovery::visible_rows(&crash_edits, native.clone())
+        let mut raws: Vec<String> = super::recovery::visible_rows(&crash_edits, native.clone())
             .into_iter()
             .take_while(|raw| {
                 let value: Value = serde_json::from_str(raw.get()).expect("batch JSON");
@@ -663,6 +674,26 @@ impl Runner {
                 ))
             })
             .map_err(|_| UNREADABLE)?;
+        // OpenCode may add summaries or usage metadata after an entry finished.
+        // Surviving messages keep their first-seen info across a removal; changed
+        // parts still participate in prefix comparison and rewriting.
+        let first_seen: std::collections::BTreeMap<_, _> = entries
+            .iter()
+            .map(|entry| {
+                let row: Value = serde_json::from_str(&entry.raw).map_err(|_| UNREADABLE)?;
+                Ok((entry.mid.as_str(), row["info"].clone()))
+            })
+            .collect::<Result<_, &'static str>>()?;
+        for raw in &mut raws {
+            let mut row: Value = serde_json::from_str(raw).expect("batch JSON");
+            if let Some(info) = row["info"]["id"]
+                .as_str()
+                .and_then(|mid| first_seen.get(mid))
+            {
+                row["info"] = info.clone();
+                *raw = row.to_string();
+            }
+        }
         let prefix = entries
             .iter()
             .zip(&raws)

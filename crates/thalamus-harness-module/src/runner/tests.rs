@@ -26,6 +26,8 @@ mod native_hold;
 mod plugin_contract;
 #[path = "tests_recovery.rs"]
 mod recovery;
+#[path = "tests_removal_sync.rs"]
+mod removal_sync;
 #[path = "tests_retention.rs"]
 mod retention_tests;
 #[path = "tests_run_limits.rs"]

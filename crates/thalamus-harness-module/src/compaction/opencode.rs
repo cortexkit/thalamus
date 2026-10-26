@@ -1000,12 +1000,17 @@ pub fn render_with<L: RenderLookup>(
                 {
                     return Ok(Err("insert_anchor"));
                 }
-                if let Some((ordinal, mid)) = &first {
-                    if *from <= *ordinal
-                        && *ordinal < *to
-                        && !messages.iter().any(|message| message["info"]["id"] == *mid)
-                    {
-                        return Ok(Err("first_mid_removed_requires_cut"));
+                // An unwritten cut already authorizes replacing its retained prefix.
+                // The native marker will still anchor the raw message, not the summary
+                // the view renders in its place. Without a new cut, keep that anchor.
+                if marker.is_none_or(|marker| !marker.compaction_mid.is_empty()) {
+                    if let Some((ordinal, mid)) = &first {
+                        if *from <= *ordinal
+                            && *ordinal < *to
+                            && !messages.iter().any(|message| message["info"]["id"] == *mid)
+                        {
+                            return Ok(Err("first_mid_removed_requires_cut"));
+                        }
                     }
                 }
                 if from < to || !messages.is_empty() {

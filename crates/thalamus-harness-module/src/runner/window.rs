@@ -184,7 +184,10 @@ impl Runner {
                     super::compaction::lineage_of(session_ref, &session, source.as_ref()),
                     &mut record,
                 )
-                .map_err(|_| "window_render_failed")?;
+                .map_err(|error| {
+                    tracing::warn!(target: "thalamus-harness.compaction", error = %error, "window view rendering failed");
+                    "window_render_failed"
+                })?;
             session.compaction = Some(record);
         }
         #[cfg(feature = "runner-crash-hooks")]
@@ -390,6 +393,7 @@ impl Runner {
             let setup = session.compaction.as_ref().and_then(|c| c.setup.as_ref());
             let wait = setup.and_then(|s| s.ceiling.as_ref()).map_or(0, |c| c.wait_ms);
             state["first_ordinal"] = json!(head.first_ordinal);
+            state["cut_ready"] = json!(state["cut_ready"] == true);
             state["cut"] = json!(head.cut);
             state["render_tags"] = json!(head.render_tags);
             state["checkpoint"] = json!(checkpoint);
