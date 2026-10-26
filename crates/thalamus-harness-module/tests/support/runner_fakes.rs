@@ -361,6 +361,12 @@ pub struct FakeHost {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    pub pause_next_stop: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     pub fail_marker: std::sync::atomic::AtomicBool,
     pub next: Mutex<u64>,
     pub defer_next_landing: Mutex<bool>,
@@ -409,6 +415,7 @@ impl FakeHost {
             history_reads: std::sync::atomic::AtomicUsize::new(0),
             point_reads: std::sync::atomic::AtomicUsize::new(0),
             pause_next_message: Mutex::new(None),
+            pause_next_stop: Mutex::new(None),
             fail_marker: std::sync::atomic::AtomicBool::new(false),
             next: Mutex::new(0),
             defer_next_landing: Mutex::new(false),
@@ -949,6 +956,11 @@ impl Host for FakeHost {
         true
     }
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), super::hm::Error> {
+        let pause = self.pause_next_stop.lock().unwrap().take();
+        if let Some((entered, released)) = pause {
+            let _ = entered.send(());
+            let _ = released.await;
+        }
         if let Some(host) = self.sessions.lock().unwrap().get_mut(&session.0) {
             host.ended = true;
         }

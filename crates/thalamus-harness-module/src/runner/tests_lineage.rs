@@ -965,6 +965,95 @@ async fn cut_retires_sources_below_its_first_ordinal() {
 }
 
 #[tokio::test]
+async fn a_cut_succeeds_while_a_background_finished_read_is_in_flight() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let key = h.session_ref();
+    h.read().await;
+    h.f.runner.open(&key).await.unwrap();
+    let view = h.summary_view(1, 0, true).await;
+    h.deliver(&view).await;
+    let lineage = h.f.runner.session(&key).unwrap().unwrap().lineage;
+    let mut late = row("msg_late_finished");
+    late["info"]["role"] = json!("assistant");
+    late["info"]["finish"] = json!("stop");
+    late["info"]["time"]["completed"] = json!(2);
+    h.f.host.push_raw(&late.to_string());
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (resume, released) = tokio::sync::oneshot::channel();
+    *h.f.host.pause_next_message.lock().unwrap() = Some((entered, released));
+    let runner = h.f.runner.clone();
+    let reference = key.clone();
+    let work = tokio::spawn(async move {
+        runner
+            .batch(
+                &reference,
+                Batch {
+                    lineage,
+                    base: None,
+                    steps: vec![],
+                    refusal: None,
+                    resync: None,
+                    messages: vec![crate::bridge::shim_v4::Message {
+                        mid: "msg_late_finished".into(),
+                        live: false,
+                        point_read: true,
+                        tag_rendered: None,
+                        tags: vec![],
+                        digest: "placeholder".into(),
+                        message: json!({"info":{"id":"msg_late_finished"},"parts":[]}),
+                    }],
+                },
+            )
+            .await
+    });
+    waiting.await.unwrap();
+    let started = std::time::Instant::now();
+    let cut = h.f.runner.cut(&key).await.unwrap();
+    let elapsed = started.elapsed();
+    let floor = if cut.get("lineage").is_some() {
+        h.f.runner.observe(&key).await;
+        Some(
+            h.f.runner
+                .session(&key)
+                .unwrap()
+                .unwrap()
+                .compaction
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    resume.send(()).unwrap();
+    let result = work.await.unwrap();
+    assert!(
+        cut.get("lineage").is_some(),
+        "background native read blocked the cut: {cut}"
+    );
+    assert!(elapsed < std::time::Duration::from_secs(2));
+    assert_eq!(result.unwrap_err(), "reopen");
+    let current = h.f.runner.session(&key).unwrap().unwrap();
+    assert_eq!(current.lineage, cut["lineage"]);
+    assert!(h
+        .f
+        .runner
+        .store
+        .snapshot(&key, |tx| tx.message_assignment("msg_late_finished"))
+        .unwrap()
+        .is_none());
+    let current = current.compaction.unwrap();
+    let floor = floor.unwrap();
+    assert_eq!(
+        (
+            current.tag_floor,
+            current.notice_floor,
+            current.applied_floor
+        ),
+        (floor.tag_floor, floor.notice_floor, floor.applied_floor)
+    );
+}
+
+#[tokio::test]
 async fn cut_never_waits_for_setup_or_view_preparation() {
     let h = compaction_tests::hosted();
     h.admit().await;
@@ -1077,11 +1166,13 @@ async fn checkpoint_on_descent_and_unknown_cut_do_not_retry_the_lineage() {
         let mut failed = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
         let reason = failed.setup_failure.as_ref().unwrap().reason.clone();
         assert!(reason == "unknown_cut" || reason == "checkpoint_on_descent");
+        let mut setup_guard = Some(h.f.runner.lock(&h.session_ref()).await);
         assert!(h
             .f
             .runner
-            .ensure_setup(&h.session_ref(), &mut failed)
+            .ensure_setup_guarded(&h.session_ref(), &mut failed, &mut setup_guard)
             .await
+            .unwrap()
             .is_err());
         assert_eq!(
             h.mc.calls

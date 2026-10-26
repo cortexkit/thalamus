@@ -196,16 +196,24 @@ async fn idle_backstop_rejects_a_valid_late_landing_proof() {
     p.f.runner.sweep().await;
     p.f.clock.fetch_add(300_001, Ordering::SeqCst);
     let reference = key();
-    let guard = p.f.runner.lock(&reference).await;
-    let mut queued = Box::pin(p.f.runner.batch(&reference, proof_batch(&p)));
-    std::future::poll_fn(|cx| {
-        assert!(std::future::Future::poll(queued.as_mut(), cx).is_pending());
-        std::task::Poll::Ready(())
-    })
-    .await;
-    p.f.runner.observe_locked(&reference).await;
-    drop(guard);
-    assert_eq!(queued.await.unwrap_err(), "host_parked");
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (resume, released) = tokio::sync::oneshot::channel();
+    *p.f.host.pause_next_stop.lock().unwrap() = Some((entered, released));
+    let runner = p.f.runner.clone();
+    let observation_ref = reference.clone();
+    let observation = tokio::spawn(async move { runner.observe(&observation_ref).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+        .await
+        .expect("idle backstop did not reach host shutdown")
+        .unwrap();
+    let before = frozen(&p);
+    let runner = p.f.runner.clone();
+    let batch = proof_batch(&p);
+    let queued = tokio::spawn(async move { runner.batch(&reference, batch).await });
+    assert_eq!(queued.await.unwrap().unwrap_err(), "host_parked");
+    assert_eq!(frozen(&p), before);
+    resume.send(()).unwrap();
+    observation.await.unwrap();
     let ended: RunRecord =
         p.f.runner
             .store
@@ -222,8 +230,8 @@ async fn idle_backstop_rejects_a_valid_late_landing_proof() {
     assert_eq!(frozen(&p), before);
     assert_eq!(p.f.runner.recovery_status()["late_landing_proofs"], 0);
     {
-        let _guard = p.f.runner.lock(&key()).await;
-        p.f.runner.awaken(&key()).await.unwrap();
+        let mut guard = Some(p.f.runner.lock(&key()).await);
+        p.f.runner.awaken_guarded(&key(), &mut guard).await.unwrap();
     }
     p.f.clock.fetch_add(17, Ordering::SeqCst);
     assert_ignored(&p, true).await;

@@ -45,7 +45,7 @@ impl Runner {
         params: &Value,
     ) -> Result<Value, Refusal> {
         let key = binding.session_ref()?;
-        let _guard = self.lock(&key).await;
+        let mut _guard = Some(self.lock(&key).await);
         self.upload_session(binding)?;
         if method == ops::SESSION_UPLOAD_BEGIN {
             let request: wire::UploadBeginRequest =
@@ -219,8 +219,8 @@ impl Runner {
             decode_strict(params, &["sha256", "offset", "length"])?;
         request.check(u64::MAX).map_err(Refusal::invalid)?;
         let key = binding.session_ref()?;
-        let _guard = self.lock(&key).await;
-        self.observe_locked(&key).await;
+        let mut _guard = Some(self.lock(&key).await);
+        self.observe_locked(&key, &mut _guard).await;
         let session = self
             .readable_snapshot(&key)?
             .ok_or_else(|| refused(errors::UNKNOWN_MEDIA))?;

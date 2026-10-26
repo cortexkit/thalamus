@@ -66,6 +66,7 @@ async fn record_steer_step(f: &Fixture, replay: &Value) {
     f.batch(vec![]).await;
     let session_ref = owner().session_ref().unwrap();
     let session = f.runner.session(&session_ref).unwrap().unwrap();
+    let mut guard = Some(f.runner.lock(&session_ref).await);
     f.runner
         .batch_locked(
             &session_ref,
@@ -82,6 +83,7 @@ async fn record_steer_step(f: &Fixture, replay: &Value) {
                 resync: None,
             },
             false,
+            &mut guard,
         )
         .await
         .unwrap();
@@ -151,7 +153,7 @@ async fn prepare_steer_gap(f: &Fixture, local_tool: bool) -> Value {
     // Ingest finished messages and observe Idle before record_steer_step sends
     // Step.steers. Sealing unknown here would make that later proof too late.
     f.batch(vec![]).await;
-    f.runner.observe_locked(&session_ref).await;
+    f.runner.observe(&session_ref).await;
     let rows: Vec<Value> = f.host.session(|s| {
         s.rows
             .iter()

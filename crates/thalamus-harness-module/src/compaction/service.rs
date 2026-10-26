@@ -25,7 +25,7 @@ use cortexkit_role_llm_runner::errors::ContextCeilingDetail;
 use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -335,6 +335,7 @@ pub struct Compaction {
     taggers: Mutex<HashMap<String, SessionTags>>,
     cut_taggers: Mutex<HashMap<String, (String, SessionTags)>>,
     engines: Mutex<HashMap<String, Arc<Engine>>>,
+    publishers: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     routes: Arc<dyn Routes>,
     bus: Arc<dyn publisher::Bus>,
     holds: Mutex<HashMap<String, Waiting>>,
@@ -370,6 +371,19 @@ pub struct SetupInput<'a> {
     pub variant: Option<&'a str>,
     pub lineage: Option<&'a str>,
     pub newest: Option<MessageRef>,
+}
+
+pub(crate) struct PreparedSetup {
+    answer: super::contract::setup::SetupAnswer,
+    session_ref: String,
+    model: String,
+    had_setup: bool,
+    ttl_view_version: Option<u64>,
+}
+
+pub(crate) struct FetchedRewrite {
+    view: Option<CompactionView>,
+    ttl: Option<super::contract::cache_ttl::CacheTtl>,
 }
 
 /// The ride machine's clock: milliseconds on the runtime's monotonic clock, so a
@@ -516,18 +530,30 @@ impl Compaction {
         Ok(state.cache_ttl_initialized.then_some(state.cache_ttl))
     }
 
-    /// Execute the shim's single selected rebuild cause, without entering a
-    /// context-ceiling hold. A missed opportunity keeps the current render usable.
     pub(crate) async fn rewrite_ride(
         &self,
         input: StepInput<'_>,
         record: &mut SessionCompaction,
         request: &crate::bridge::shim_v4::RewriteRide,
     ) -> Result<Value, crate::Error> {
-        let StepInput { lin, project } = input;
-        let session_ref = lin.session_ref;
+        let reference = input.lin.session_ref;
+        self.begin_rewrite(reference, record, request)?;
+        let fetched = self
+            .fetch_rewrite(reference, record, input.project, request)
+            .await?;
+        let answer = self.finish_rewrite(input.lin, record, fetched)?;
+        self.republish(reference).await;
+        Ok(answer)
+    }
+
+    pub(crate) fn begin_rewrite(
+        &self,
+        reference: &str,
+        record: &SessionCompaction,
+        request: &crate::bridge::shim_v4::RewriteRide,
+    ) -> Result<(), crate::Error> {
         let setup = record.setup.as_ref().ok_or("compaction_setup_missing")?;
-        let mut state = self.state(lin.session_ref)?;
+        let mut state = self.state(reference)?;
         if !state.cache_ttl_initialized {
             state.cache_ttl = setup.cache_ttl.clone();
         }
@@ -540,20 +566,32 @@ impl Compaction {
         }
         state.step_model = Some(request.model.clone());
         state.cache_ttl_initialized = true;
-        // Persist the model switch before awaiting: cancellation must not leave
-        // the previous model's lifetime available to a later watch or restart.
-        self.put_state(lin.session_ref, &state)?;
-        let engine = self.engine(lin.session_ref)?;
+        self.put_state(reference, &state)?;
         if request.cause == RideCause::ModelChange {
-            let _ = engine.queue_event(super::contract::notice::Event::ModelChange, false);
+            let _ = self
+                .engine(reference)?
+                .queue_event(super::contract::notice::Event::ModelChange, false);
         }
-        let mut machine =
-            Machine::new(lin.session_ref, setup.ceiling.clone(), request.sent_ttl_ms)?;
+        Ok(())
+    }
+
+    pub(crate) async fn fetch_rewrite(
+        &self,
+        reference: &str,
+        record: &SessionCompaction,
+        project: Project<'_>,
+        request: &crate::bridge::shim_v4::RewriteRide,
+    ) -> Result<FetchedRewrite, crate::Error> {
+        let setup = record.setup.as_ref().ok_or("compaction_setup_missing")?;
+        let mut machine = Machine::new(reference, setup.ceiling.clone(), request.sent_ttl_ms)?;
         let clock = Monotonic(tokio::time::Instant::now());
         let Ok(Action::Ride(ride)) =
             machine.rewrite_with_budget(&clock, request.cause.clone(), request.deadline_ms)
         else {
-            return Ok(serde_json::json!({"nothing":true}));
+            return Ok(FetchedRewrite {
+                view: None,
+                ttl: None,
+            });
         };
         let client = self.routes.client(&record.item.provider, project);
         let call = RewriteCall {
@@ -561,30 +599,39 @@ impl Compaction {
             ttl: Mutex::new(None),
         };
         let view = machine.ride(&clock, &call, ride).await;
-        if let Some(view) = &view {
-            self.intake_ride(&engine, view, &lin)?;
-        }
-        let mut answer = serde_json::json!({"nothing":true});
-        if view.is_some() {
-            let rendered = self.window_view(lin, record)?;
-            answer = serde_json::json!({"view":{"view_version":rendered.version,"edits":rendered.edits}});
-        }
-        // The machine returns only the candidate view. Keep TTL from a timely
-        // `nothing` answer too, without accepting a late transport completion.
-        if clock.now_ms() < request.deadline_ms {
-            if let Some(ttl) = call
-                .ttl
+        let ttl = if clock.now_ms() < request.deadline_ms {
+            call.ttl
                 .into_inner()
                 .map_err(|_| "ride ttl poisoned")?
                 .filter(|ttl| ttl.model == request.model)
-            {
-                let mut state = self.state(session_ref)?;
-                state.cache_ttl = Some(ttl);
-                self.put_state(session_ref, &state)?;
-            }
+        } else {
+            None
+        };
+        Ok(FetchedRewrite { view, ttl })
+    }
+
+    pub(crate) fn finish_rewrite(
+        &self,
+        lin: Lineage<'_>,
+        record: &mut SessionCompaction,
+        fetched: FetchedRewrite,
+    ) -> Result<Value, crate::Error> {
+        let reference = lin.session_ref;
+        let engine = self.engine(reference)?;
+        if let Some(view) = &fetched.view {
+            self.intake_ride(&engine, view, &lin)?;
         }
-        answer["cache_ttl"] = serde_json::to_value(self.cache_ttl(session_ref)?)?;
-        self.publish(&engine).await;
+        let mut answer = json!({"nothing":true});
+        if fetched.view.is_some() {
+            let rendered = self.window_view(lin, record)?;
+            answer = json!({"view":{"view_version":rendered.version,"edits":rendered.edits}});
+        }
+        if let Some(ttl) = fetched.ttl {
+            let mut state = self.state(reference)?;
+            state.cache_ttl = Some(ttl);
+            self.put_state(reference, &state)?;
+        }
+        answer["cache_ttl"] = serde_json::to_value(self.cache_ttl(reference)?)?;
         Ok(answer)
     }
 
@@ -614,6 +661,7 @@ impl Compaction {
             high_water,
             store,
             engines: Mutex::new(HashMap::new()),
+            publishers: Mutex::new(HashMap::new()),
             routes,
             bus,
             holds: Mutex::new(HashMap::new()),
@@ -910,6 +958,10 @@ impl Compaction {
         state
     }
 
+    pub(crate) fn version_state(&self, session_ref: &str) -> Result<Value, crate::Error> {
+        Ok(serde_json::to_value(self.state(session_ref)?)?)
+    }
+
     /// The reason the last model step was refused, while it stands.
     pub fn step_refusal(&self, session_ref: &str) -> Option<StepRefusal> {
         self.state(session_ref).ok()?.refused_step
@@ -920,15 +972,24 @@ impl Compaction {
         self.state(session_ref).ok()?.ceiling
     }
 
-    /// Call Setup. Every answer is named: `ready` records the initial message and the
-    /// ceiling; `refuse` ends the run with the provider's role code; no answer ends it
-    /// with `compaction_unavailable`. A provider whose `role.describe` lacks a required
-    /// op is never sent Setup.
     pub async fn setup(
         &self,
         record: &SessionCompaction,
         input: SetupInput<'_>,
     ) -> Result<Setup, SetupFailure> {
+        let prepared = self.fetch_setup(record, input, None).await?;
+        self.apply_setup(prepared)
+    }
+
+    /// Fetch a Setup answer without changing this session's tags or cache state.
+    /// Before installing the answer, the runner checks that the session identity
+    /// captured before the fetch still matches the stored session.
+    pub(crate) async fn fetch_setup(
+        &self,
+        record: &SessionCompaction,
+        input: SetupInput<'_>,
+        limits: Option<(u64, Option<u64>)>,
+    ) -> Result<PreparedSetup, SetupFailure> {
         let unavailable = |reason: String| SetupFailure {
             code: cortexkit_role_llm_runner::errors::provider_codes::COMPACTION_UNAVAILABLE.into(),
             reason,
@@ -956,14 +1017,11 @@ impl Compaction {
                 Err(_) => return Err(unavailable("role.describe failed".into())),
             }
         }
-        // The window and output limits Setup reports come from this record; a record
-        // that cannot be read must not turn into a request claiming no limits.
         let state = self.state(input.session_ref).map_err(|error| {
-            tracing::warn!(target: "compaction", reason = "setup_state_unreadable", error = %error, "Setup not sent");
-            unavailable("the session's compaction state is unreadable".into())
+            unavailable(format!(
+                "the session's compaction state is unreadable: {error}"
+            ))
         })?;
-        // The runner declares how its entries are serialized; a plan naming another
-        // profile asks for entries this runner does not serve.
         let mut params = record.item.params.clone();
         match params.get(super::SERIALIZER_PROFILE_PARAM) {
             None => {
@@ -980,6 +1038,9 @@ impl Compaction {
                 )))
             }
         }
+        let (window, output) = limits
+            .map(|(window, output)| (Some(window), output))
+            .unwrap_or((state.window, state.output));
         let mut request = SetupRequest::new(
             input.session,
             "opencode",
@@ -989,7 +1050,7 @@ impl Compaction {
             (self.clock)(),
         )
         .with_item(record.item.preset.clone(), params)
-        .with_model_details(input.variant.map(str::to_owned), state.window, state.output);
+        .with_model_details(input.variant.map(str::to_owned), window, output);
         if let Some(lineage) = input.lineage {
             request = request.with_lineage(lineage);
         }
@@ -999,57 +1060,84 @@ impl Compaction {
         if let Some(descent) = input.descends_from {
             request = request.with_descends_from(descent.clone());
         }
-        match client.setup(&request, SETUP_BUDGET).await {
-            Ok(answer) => {
-                if input.descends_from.is_some() && answer.checkpoint().is_some() {
-                    return Err(unavailable("checkpoint_on_descent".into()));
-                }
-                if let Some(checkpoint) = answer.checkpoint() {
-                    if record.setup.is_some() {
-                        self.tags
-                            .lineage_checkpoint(input.session_ref, checkpoint.tag_checkpoint)
-                            .map_err(|error| unavailable(error.to_string()))?;
-                    } else {
-                        self.tags
-                            .setup_checkpoint(
-                                input.session_ref,
-                                checkpoint.tag_checkpoint,
-                                Some(&checkpoint.cut),
-                            )
-                            .map_err(|error| unavailable(error.to_string()))?;
-                    }
-                    self.forget_numbering(input.session_ref)
-                        .map_err(|error| unavailable(error.to_string()))?;
-                }
-                if let Some(initial) = answer.initial() {
-                    let mut state = state;
-                    state.cache_ttl = answer
-                        .cache_ttl()
-                        .filter(|ttl| ttl.model == input.model)
-                        .cloned();
-                    state.cache_ttl_initialized = true;
-                    state.ttl_view_version = None;
-                    self.put_state(input.session_ref, &state)
-                        .map_err(|error| unavailable(error.to_string()))?;
-                    Ok(Setup {
-                        initial: initial.clone(),
-                        cache_ttl: answer.cache_ttl().cloned(),
-                        ceiling: answer.ceiling().cloned(),
-                    })
-                } else if let Some(code) = answer.refuse_code() {
-                    Err(SetupFailure {
-                        code: code.as_str().to_owned(),
-                        reason: answer.refuse_reason().unwrap_or_default().to_owned(),
-                        provider_code: answer.provider_code().map(str::to_owned),
-                    })
-                } else {
-                    Err(unavailable(
-                        "compaction.setup returned an unknown answer".into(),
-                    ))
-                }
-            }
-            Err(error) => Err(unavailable(format!("compaction.setup failed: {error:?}"))),
+        let answer = client
+            .setup(&request, SETUP_BUDGET)
+            .await
+            .map_err(|error| unavailable(format!("compaction.setup failed: {error:?}")))?;
+        if input.descends_from.is_some() && answer.checkpoint().is_some() {
+            return Err(unavailable("checkpoint_on_descent".into()));
         }
+        if answer.initial().is_none() {
+            if let Some(code) = answer.refuse_code() {
+                return Err(SetupFailure {
+                    code: code.as_str().to_owned(),
+                    reason: answer.refuse_reason().unwrap_or_default().to_owned(),
+                    provider_code: answer.provider_code().map(str::to_owned),
+                });
+            }
+            return Err(unavailable(
+                "compaction.setup returned an unknown answer".into(),
+            ));
+        }
+        Ok(PreparedSetup {
+            answer,
+            session_ref: input.session_ref.to_owned(),
+            model: input.model.to_owned(),
+            had_setup: record.setup.is_some(),
+            ttl_view_version: state.ttl_view_version,
+        })
+    }
+
+    pub(crate) fn apply_setup(&self, prepared: PreparedSetup) -> Result<Setup, SetupFailure> {
+        let unavailable = |reason: String| SetupFailure {
+            code: cortexkit_role_llm_runner::errors::provider_codes::COMPACTION_UNAVAILABLE.into(),
+            reason,
+            provider_code: None,
+        };
+        let PreparedSetup {
+            answer,
+            session_ref,
+            model,
+            had_setup,
+            ttl_view_version,
+        } = prepared;
+        if let Some(checkpoint) = answer.checkpoint() {
+            if had_setup {
+                self.tags
+                    .lineage_checkpoint(&session_ref, checkpoint.tag_checkpoint)
+                    .map_err(|error| unavailable(error.to_string()))?;
+            } else {
+                self.tags
+                    .setup_checkpoint(
+                        &session_ref,
+                        checkpoint.tag_checkpoint,
+                        Some(&checkpoint.cut),
+                    )
+                    .map_err(|error| unavailable(error.to_string()))?;
+            }
+            self.forget_numbering(&session_ref)
+                .map_err(|error| unavailable(error.to_string()))?;
+        }
+        let mut state = self
+            .state(&session_ref)
+            .map_err(|error| unavailable(error.to_string()))?;
+        if state.ttl_view_version == ttl_view_version
+            && state
+                .step_model
+                .as_ref()
+                .is_none_or(|current| *current == model)
+        {
+            state.cache_ttl = answer.cache_ttl().filter(|ttl| ttl.model == model).cloned();
+            state.cache_ttl_initialized = true;
+            state.ttl_view_version = None;
+        }
+        self.put_state(&session_ref, &state)
+            .map_err(|error| unavailable(error.to_string()))?;
+        Ok(Setup {
+            initial: answer.initial().expect("validated Setup answer").clone(),
+            cache_ttl: answer.cache_ttl().cloned(),
+            ceiling: answer.ceiling().cloned(),
+        })
     }
 }
 
@@ -1060,7 +1148,7 @@ impl Compaction {
     /// names the lineage this one replaced, when the runner moved lineage because the
     /// host's history changed. `at_step_boundary` is false while a model step may still
     /// be running its tool calls: a renumbering then waits for that step's boundary.
-    pub async fn ingest(
+    pub(crate) fn ingest_record(
         &self,
         lin: Lineage<'_>,
         record: &mut SessionCompaction,
@@ -1114,7 +1202,19 @@ impl Compaction {
             state.notice_batch = None;
             self.put_state(lin.session_ref, &state)?;
         }
-        self.publish(&engine).await;
+        Ok(())
+    }
+
+    pub async fn ingest(
+        &self,
+        lin: Lineage<'_>,
+        record: &mut SessionCompaction,
+        transition: Option<&Transition<'_>>,
+        at_step_boundary: bool,
+    ) -> Result<(), crate::Error> {
+        let reference = lin.session_ref;
+        self.ingest_record(lin, record, transition, at_step_boundary)?;
+        self.republish(reference).await;
         Ok(())
     }
 
@@ -1352,7 +1452,15 @@ impl Compaction {
 
     /// Publish every recorded notice in order. A bus outage leaves them recorded; the
     /// next write or step publishes them with the same sequence numbers.
-    async fn publish(&self, engine: &Engine) {
+    async fn publish(&self, session_ref: &str, engine: &Engine) {
+        let gate = self
+            .publishers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(session_ref.to_owned())
+            .or_default()
+            .clone();
+        let _publish = gate.lock().await;
         if let Err(error) = publisher::replay(engine, self.bus.as_ref()).await {
             tracing::warn!(target: "compaction", reason = "notice_publish_failed", error = %error, "advance notice stays recorded for the next publish");
         }
@@ -1361,7 +1469,7 @@ impl Compaction {
     /// Republish any recorded notice of every session, after a restart or reconnect.
     pub async fn republish(&self, session_ref: &str) {
         if let Ok(engine) = self.engine(session_ref) {
-            self.publish(&engine).await;
+            self.publish(session_ref, &engine).await;
         }
     }
 
@@ -1578,7 +1686,7 @@ impl Compaction {
             );
         }
         self.put_state(lin.session_ref, &state)?;
-        self.publish(&engine).await;
+        self.publish(lin.session_ref, &engine).await;
         Ok(StepOutcome::Send(Rendered {
             version: rendered_version(&edits),
             edits,

@@ -35,6 +35,8 @@ pub(super) struct PreparedCut {
     pair: [Value; 2],
     view: Value,
     ready: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    abandoned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     empty_notice: Option<crate::compaction::service::CutNotice>,
     #[serde(default)]
@@ -82,10 +84,9 @@ impl Runner {
             .store
             .snapshot(session_ref, |tx| tx.prepared_cut::<PreparedCut>())
             .map_err(|_| UNREADABLE)?;
-        if prior
-            .as_ref()
-            .is_some_and(|pending| pending.parent == session.lineage && pending.version == version)
-        {
+        if prior.as_ref().is_some_and(|pending| {
+            pending.parent == session.lineage && pending.version == version && !pending.abandoned
+        }) {
             let mut pending = prior.expect("matching prepared cut");
             if pending.ready
                 && compaction.cut_numbering_ready(session_ref, &pending.session.lineage)
@@ -212,6 +213,7 @@ impl Runner {
             pair: [marker, summary],
             view: json!({"view_version":super::tool_result::version(&edits),"edits":edits}),
             ready: false,
+            abandoned: false,
             empty_notice: None,
             acked: Value::Null,
         };
@@ -227,20 +229,64 @@ impl Runner {
         session_ref: &str,
         pending: &mut PreparedCut,
     ) -> Result<(), &'static str> {
-        pending.ready = self
-            .ensure_setup(session_ref, &mut pending.session)
+        let mut guard = Some(self.lock(session_ref).await);
+        if self
+            .session(session_ref)
+            .map_err(|_| UNREADABLE)?
+            .is_none_or(|current| current.lineage != pending.parent)
+        {
+            return Ok(());
+        }
+        pending.ready = match self
+            .ensure_setup_guarded(session_ref, &mut pending.session, &mut guard)
             .await
-            .is_ok();
+        {
+            Ok(result) => result.is_ok(),
+            Err(_) => {
+                pending.ready = false;
+                pending.abandoned = true;
+                self.store
+                    .write(session_ref, |tx| {
+                        let current: Option<SessionRecord> = tx.session()?;
+                        let stored = tx.prepared_cut::<PreparedCut>()?;
+                        if current.is_some_and(|session| session.lineage == pending.parent)
+                            && stored.is_some_and(|slot| {
+                                slot.parent == pending.parent && slot.version == pending.version
+                            })
+                        {
+                            tx.put_prepared_cut(pending)?;
+                            let (_, mut state) = tx.transport()?;
+                            state["cut_ready"] = json!(false);
+                            state["view_dirty"] = json!(true);
+                            tx.put_transport(&state)?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|_| UNREADABLE)?;
+                self.store.window_changed(session_ref);
+                return Ok(());
+            }
+        };
         if let Some(failure) = &pending.session.setup_failure {
             tracing::warn!(target: "thalamus-harness.compaction", code = %failure.code, reason = %failure.reason, "cut Setup not ready");
         }
-        let _guard = self.lock(session_ref).await;
         let Some(current) = self.session(session_ref).map_err(|_| UNREADABLE)? else {
             return Ok(());
         };
         if current.lineage != pending.parent {
             return Ok(());
         }
+        let prepared = &pending.session;
+        let mut next = current.clone();
+        next.lineage = prepared.lineage.clone();
+        next.lineage_generation = prepared.lineage_generation;
+        next.descends_from = prepared.descends_from.clone();
+        next.setup_lineage = prepared.setup_lineage.clone();
+        next.setup_failure = prepared.setup_failure.clone();
+        if let (Some(record), Some(setup)) = (&mut next.compaction, &prepared.compaction) {
+            record.setup = setup.setup.clone();
+        }
+        pending.session = next;
         if pending.ready {
             let compaction = self.compaction().ok_or("compaction_missing")?;
             let old_source = self
@@ -399,6 +445,10 @@ impl Runner {
             })
             .map_err(|_| UNREADABLE)?;
         if !fresh
+            || compaction
+                .marker_due(session_ref)
+                .map_err(|_| UNREADABLE)?
+                .is_none_or(|(version, id, _)| version != pending.version || id != pending.cut_id)
             || !compaction.cut_numbering_ready(session_ref, &pending.session.lineage)
             || (current.render_tags
                 && compaction
@@ -522,13 +572,14 @@ impl Runner {
         session_ref: &str,
         mut session: SessionRecord,
         batch: &Batch,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<BatchAck, &'static str> {
         let report = batch.resync.as_ref().ok_or("resync_missing")?;
         let staged = report.get("messages").is_none();
         let incoming;
         let native;
         let values = if report["native"] == true {
-            native = self.native_window(&session).await.map_err(|error| {
+            native = self.session_io(session_ref, guard, self.native_window(&session)).await.map_err(|_|"reopen")?.map_err(|error| {
                 tracing::warn!(target: "thalamus-harness.compaction", error = %error.message, "native removal window unavailable");
                 "native_window_unreadable"
             })?;
@@ -664,7 +715,14 @@ impl Runner {
             .map(|raw| raw.get().to_owned())
             .collect();
         let old_lineage = session.lineage.clone();
-        let (retired, surviving_live) = self.revert_sources(session_ref, &session, &raws).await?;
+        let (retired, surviving_live) = self
+            .session_io(
+                session_ref,
+                guard,
+                self.revert_sources(session_ref, &session, &raws),
+            )
+            .await
+            .map_err(|_| "reopen")??;
         let (entries, previous_cut) = self
             .store
             .snapshot(session_ref, |tx| {
@@ -902,7 +960,11 @@ impl Runner {
                 .map_err(|_| UNREADABLE)?;
         }
         self.remember_window_input(session_ref, &session, &snapshot.history)?;
-        if let Err(failure) = self.ensure_setup(session_ref, &mut session).await {
+        if let Err(failure) = self
+            .ensure_setup_guarded(session_ref, &mut session, guard)
+            .await
+            .map_err(|_| "reopen")?
+        {
             self.store
                 .write(session_ref, |tx| {
                     tx.put_session(&session, now)?;
@@ -930,7 +992,7 @@ impl Runner {
                 )
                 .map_err(|_| UNREADABLE)?;
         }
-        self.observe_locked(session_ref).await;
+        self.observe_locked(session_ref, guard).await;
         self.store.window_changed(session_ref);
         Ok(BatchAck {
             staged,

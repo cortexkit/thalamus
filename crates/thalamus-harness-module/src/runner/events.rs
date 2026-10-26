@@ -104,7 +104,11 @@ impl Runner {
     /// A send can beat the plugin's final-message batch after OpenCode goes idle.
     /// Resolve only that bounded tail before classifying a new legacy steer; the
     /// model hook and ordinary batch observations never perform this fallback.
-    pub(super) async fn refresh_ended_turn(&self, session_ref: &str) -> Result<(), Refusal> {
+    pub(super) async fn refresh_ended_turn(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<(), Refusal> {
         let Some(session) = self.session(session_ref)? else {
             return Ok(());
         };
@@ -121,15 +125,15 @@ impl Runner {
             return Ok(());
         };
         if !matches!(
-            self.host.state(&session.key, &host.id).await,
+            self.session_io(session_ref, guard, self.host.state(&session.key, &host.id))
+                .await?,
             Ok((host::HostState::Idle, _))
         ) {
             return Ok(());
         }
         let rows = self
-            .host
-            .newest(&session.key, &host.id)
-            .await
+            .session_io(session_ref, guard, self.host.newest(&session.key, &host.id))
+            .await?
             .map_err(|_| Refusal::transient("host final message unavailable"))?;
         let mut messages = Vec::new();
         for raw in rows {
@@ -173,6 +177,7 @@ impl Runner {
                     resync: None,
                 },
                 false,
+                guard,
             )
             .await
             .map_err(|_| Refusal::transient("host final message pending"))?;
@@ -188,8 +193,8 @@ impl Runner {
 
     async fn seal_shutdown_runs(&self) -> Result<(), Error> {
         for session_ref in self.store.session_refs()? {
-            let _guard = self.lock(&session_ref).await;
-            self.observe_locked(&session_ref).await;
+            let mut _guard = Some(self.lock(&session_ref).await);
+            self.observe_locked(&session_ref, &mut _guard).await;
             let now = self.now();
             self.store.write(&session_ref, |tx| {
                 let Some(session) = tx.session::<SessionRecord>()? else { return Ok(()); };
@@ -247,13 +252,17 @@ impl Runner {
             "late_landing_proofs":self.late_landing_proofs.load(std::sync::atomic::Ordering::Relaxed)})
     }
     pub(super) async fn observe(&self, session_ref: &str) {
-        let _guard = self.lock(session_ref).await;
-        self.observe_locked(session_ref).await;
+        let mut guard = Some(self.lock(session_ref).await);
+        self.observe_locked(session_ref, &mut guard).await;
     }
 
     /// Read only the named pending window, never a host history list. Native
     /// creation times order these rows; the next model array remains untouched.
-    async fn drain_native_prefix(&self, session_ref: &str) -> Result<(), Error> {
+    async fn drain_native_prefix(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<(), Error> {
         use crate::bridge::shim_v4::{Batch, Message, Step};
         let Some(session) = self
             .store
@@ -281,9 +290,8 @@ impl Runner {
             return Ok(());
         }
         let host_state = self
-            .host
-            .state(&session.key, &host.id)
-            .await
+            .session_io(session_ref, guard, self.host.state(&session.key, &host.id))
+            .await?
             .map(|(state, _)| state)
             .unwrap_or(host::HostState::Unknown);
         if !has_input && matches!(host_state, host::HostState::Busy | host::HostState::Unknown) {
@@ -293,9 +301,12 @@ impl Runner {
         let mut live = Vec::new();
         for mid in pending {
             let raw = self
-                .host
-                .message(&session.key, &host.id, &mid)
-                .await
+                .session_io(
+                    session_ref,
+                    guard,
+                    self.host.message(&session.key, &host.id, &mid),
+                )
+                .await?
                 .map_err(|_| crate::Error::from("pending_native_read_unavailable"))?;
             let Some(raw) = raw else {
                 // A live event may arrive before the host exposes the message.
@@ -358,6 +369,7 @@ impl Runner {
                 resync: None,
             },
             false,
+            guard,
         ))
         .await
         .map_err(crate::Error::from)?;
@@ -365,11 +377,18 @@ impl Runner {
     }
 
     /// Bring `session_ref`'s records up to date. Callers hold its lock.
-    pub(super) async fn observe_locked(&self, session_ref: &str) {
-        if let Err(error) = self.drain_native_prefix(session_ref).await {
+    pub(super) async fn observe_locked(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) {
+        if let Err(error) = self.drain_native_prefix(session_ref, guard).await {
+            if super::io_phase::stale(&error) {
+                return;
+            }
             tracing::warn!(target:"runner", error=%error, "pending native prefix could not be drained");
         }
-        match self.observe_inner(session_ref, false).await {
+        match self.observe_inner(session_ref, false, guard).await {
             Ok(host_state) => {
                 if let Ok(Some(error)) = self.store.read(session_ref, |tx| {
                     Ok(tx.transport()?.1["ingest_error"]
@@ -389,14 +408,26 @@ impl Runner {
                 // Tags and notices follow every durable transcript write, and also catch
                 // up after a crash between the write and them.
                 let step = super::compaction::StepState::of_host(host_state);
-                if let Err(error) = self.compaction_observed(session_ref, step).await {
+                if let Err(error) = self
+                    .compaction_observed_guarded(session_ref, step, guard)
+                    .await
+                {
+                    if super::io_phase::stale(&error) {
+                        return;
+                    }
                     tracing::warn!(target: "runner", reason = "compaction_observe_failed", error = %error, "tags or notices were not brought up to date");
                 }
-                if let Err(error) = self.drain_native_prefix(session_ref).await {
+                if let Err(error) = self.drain_native_prefix(session_ref, guard).await {
+                    if super::io_phase::stale(&error) {
+                        return;
+                    }
                     tracing::warn!(target:"runner", error=%error, "new native receipt could not be drained");
                 }
             }
             Err(error) => {
+                if super::io_phase::stale(&error) {
+                    return;
+                }
                 self.observation_errors
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -648,7 +679,7 @@ impl Runner {
     /// One failed session never prevents another session's recovery. Its lock spans
     /// replay and sealing; its informational record commits before the first host I/O.
     async fn recover_session(&self, session_ref: &str) -> Result<(), Error> {
-        let _guard = self.lock(session_ref).await;
+        let mut _guard = Some(self.lock(session_ref).await);
         let Some(mut session) = self
             .store
             .read(session_ref, |tx| tx.session::<SessionRecord>())?
@@ -677,7 +708,14 @@ impl Runner {
                     "redoes":{"host_admission":session.launch.native_id, "unhanded_sends":unhanded}, "indeterminate":indeterminate}));
                 Ok(())
             })?;
-        if let Err(failure) = self.relaunch(session_ref, &mut session).await {
+        if let Err(failure) = self
+            .session_io(
+                session_ref,
+                &mut _guard,
+                self.relaunch(session_ref, &mut session),
+            )
+            .await?
+        {
             if !failure.permanent {
                 return Err(failure.into());
             }
@@ -685,8 +723,9 @@ impl Runner {
         }
         self.store
             .write(session_ref, |tx| tx.put_session(&session, self.now()))?;
-        self.seal_cut(session_ref, &mut session).await?;
-        let host_state = self.observe_inner(session_ref, true).await?;
+        self.seal_cut(session_ref, &mut session, &mut _guard)
+            .await?;
+        let host_state = self.observe_inner(session_ref, true, &mut _guard).await?;
         self.compaction_observed(
             session_ref,
             super::compaction::StepState::of_host(host_state),
@@ -702,6 +741,7 @@ impl Runner {
         &self,
         session_ref: &str,
         recovering: bool,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<host::HostState, Error> {
         let Some(mut session) = self
             .store
@@ -719,16 +759,23 @@ impl Runner {
         let Some(host) = session.host.clone() else {
             return Ok(host::HostState::Unknown);
         };
-        let mut state = self.host.state(&session.key, &host.id).await;
+        let mut state = self
+            .session_io(session_ref, guard, self.host.state(&session.key, &host.id))
+            .await?;
         if matches!(
             state,
             Err(thalamus_harness::read_surface::ReadError::NotAdmitted)
         ) && session.ended_reason.is_none()
         {
-            match self.relaunch(session_ref, &mut session).await {
+            match self
+                .session_io(session_ref, guard, self.relaunch(session_ref, &mut session))
+                .await?
+            {
                 Ok(()) => {
                     let host = session.host.clone().expect("relaunch sets the host");
-                    state = self.host.state(&session.key, &host.id).await;
+                    state = self
+                        .session_io(session_ref, guard, self.host.state(&session.key, &host.id))
+                        .await?;
                 }
                 Err(failure) => {
                     if !failure.permanent {
@@ -810,7 +857,14 @@ impl Runner {
         let mut changed_sends = Vec::new();
         let mut changed_runs = BTreeSet::new();
         let now = self.now();
-        let ceiling = match self.host.context_ceiling(&session.key, &host.id).await {
+        let ceiling = match self
+            .session_io(
+                session_ref,
+                guard,
+                self.host.context_ceiling(&session.key, &host.id),
+            )
+            .await?
+        {
             Some(ceiling) => Some(ceiling),
             None => self.compaction_ceiling(session_ref),
         };
@@ -967,7 +1021,14 @@ impl Runner {
                     .as_deref()
                     .and_then(|prompt| Self::delivery_request(&session, send, prompt))
                 {
-                    if let Ok(receipt) = self.host.prepare_ids(&session.key, request).await {
+                    if let Ok(receipt) = self
+                        .session_io(
+                            session_ref,
+                            guard,
+                            self.host.prepare_ids(&session.key, request),
+                        )
+                        .await?
+                    {
                         if let Some(ids) = receipt.host_metadata {
                             let delivery=send.ordered.as_ref().and_then(|order| order.landed_as).map(|mode| serde_json::to_string(&cortexkit_role_llm_runner::delivery_order::EntryDelivery::new(mode)).expect("delivery JSON"));
                             self.store.write(session_ref, |tx| {
@@ -1045,7 +1106,13 @@ impl Runner {
                         .filter(|_| session.ended_reason.is_none())
                         .and_then(|p| Self::delivery_request(&session, send, p))
                     {
-                        let _ = self.host.deliver(&session.key, request).await;
+                        let _ = self
+                            .session_io(
+                                session_ref,
+                                guard,
+                                self.host.deliver(&session.key, request),
+                            )
+                            .await?;
                     }
                     match self
                         .ledger
@@ -1087,9 +1154,12 @@ impl Runner {
                         && send.ordered.as_ref().is_some_and(|order| order.staged)))
             {
                 let _ = self
-                    .host
-                    .deliver(&session.key, receipt.request.clone())
-                    .await;
+                    .session_io(
+                        session_ref,
+                        guard,
+                        self.host.deliver(&session.key, receipt.request.clone()),
+                    )
+                    .await?;
             }
             let mut receipt = self
                 .ledger
@@ -1153,9 +1223,12 @@ impl Runner {
                     if evidence.is_none() && !point_read {
                         point_read = true;
                         if let Ok(row) = self
-                            .host
-                            .message(&session.key, &host.id, &ids.message_id.0)
-                            .await
+                            .session_io(
+                                session_ref,
+                                guard,
+                                self.host.message(&session.key, &host.id, &ids.message_id.0),
+                            )
+                            .await?
                         {
                             absent = row.is_none();
                             evidence = row;
@@ -1263,9 +1336,12 @@ impl Runner {
                     {
                         point_read = true;
                         if let Ok(Some(raw)) = self
-                            .host
-                            .message(&session.key, &host.id, &ids.message_id.0)
-                            .await
+                            .session_io(
+                                session_ref,
+                                guard,
+                                self.host.message(&session.key, &host.id, &ids.message_id.0),
+                            )
+                            .await?
                         {
                             if history_confirms(
                                 &receipt,
@@ -1420,7 +1496,9 @@ impl Runner {
                 Ok((Some(rows), Some(attribution), steps, starts, latest_users))
             })?;
         let max_steps = super::run_params::of_session(&session.frozen).max_steps;
-        let held = self.host.held_calls(&session.key).await;
+        let held = self
+            .session_io(session_ref, guard, self.host.held_calls(&session.key))
+            .await?;
         let waiting = open_tools
             || !held.is_empty()
             || self
@@ -1561,9 +1639,8 @@ impl Runner {
             }
         }
         if idle_abandoned {
-            // An idle host abandoned an active run without recording an outcome.
-            // Retire it before publishing host_exited so it cannot resume that run.
-            self.host.stop(&session.key, &host.id).await?;
+            // Commit the ended run and parked session together before host shutdown
+            // releases the mutation lock, so queued proofs cannot change the answer.
             session.parked = true;
             self.forget_host_activity(session_ref);
         }
@@ -1621,6 +1698,10 @@ impl Runner {
             }
             Ok(())
         })?;
+        if idle_abandoned {
+            self.session_io(session_ref, guard, self.host.stop(&session.key, &host.id))
+                .await??;
+        }
         for run in runs
             .iter()
             .filter(|r| changed_runs.contains(&r.run_id) && r.end_detail.is_some())
@@ -1729,11 +1810,12 @@ impl Runner {
             return;
         };
         for session_ref in refs {
-            let _guard = self.lock(&session_ref).await;
+            let mut _guard = Some(self.lock(&session_ref).await);
             let Ok(Some(session)) = self.session(&session_ref) else {
                 continue;
             };
             if session.expired_at.is_some() || self.expiry(&session_ref, &session).is_some() {
+                drop(_guard.take());
                 if self.expire(&session_ref, session).await.is_ok() {
                     let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
                     state.pending.remove(&session_ref);
@@ -1765,12 +1847,17 @@ impl Runner {
                 })
                 .unwrap_or(false);
             if outstanding {
-                if session.parked && self.awaken(&session_ref).await.is_err() {
+                if session.parked
+                    && self
+                        .awaken_guarded(&session_ref, &mut _guard)
+                        .await
+                        .is_err()
+                {
                     continue;
                 }
-                self.observe_locked(&session_ref).await;
+                self.observe_locked(&session_ref, &mut _guard).await;
             }
-            if let Err(error) = self.park_if_idle(&session_ref).await {
+            if let Err(error) = self.park_if_idle(&session_ref, &mut _guard).await {
                 tracing::warn!(target: "runner", %error, "idle private host stop will retry");
             }
         }

@@ -128,8 +128,8 @@ impl Runner {
         let request: ToolCallsRequest = decode_strict(params, &["run_id", "after", "limit"])?;
         request.check().map_err(Refusal::invalid)?;
         let session_ref = binding.session_ref()?;
-        let _guard = self.lock(&session_ref).await;
-        self.observe_locked(&session_ref).await;
+        let mut _guard = Some(self.lock(&session_ref).await);
+        self.observe_locked(&session_ref, &mut _guard).await;
         self.observed(&session_ref)?;
         let session = self.session(&session_ref)?.ok_or_else(|| {
             Refusal::new(errors::UNKNOWN_RUN, "the session has no such run", None)

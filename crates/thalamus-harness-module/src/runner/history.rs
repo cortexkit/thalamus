@@ -110,14 +110,20 @@ fn value(raw: &RawValue) -> Result<Value, Refusal> {
 }
 
 impl Runner {
-    async fn history_point(&self, session: &SessionRecord, mid: &str) -> Result<Value, Refusal> {
-        let resumed = self.awaken(&session.launch.session_ref).await?;
-        let session = resumed.as_ref().unwrap_or(session);
+    async fn history_point(
+        &self,
+        session: &SessionRecord,
+        mid: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<Value, Refusal> {
         let host = session.host.as_ref().ok_or_else(unknown_mid)?;
         let row = self
-            .host
-            .history_message(&session.key, &host.id, mid)
-            .await
+            .session_io(
+                &session.launch.session_ref,
+                guard,
+                self.host.history_message(&session.key, &host.id, mid),
+            )
+            .await?
             .map_err(|_| Refusal::transient("host history anchor unavailable"))?
             .ok_or_else(unknown_mid)?;
         value(&row)
@@ -128,9 +134,8 @@ impl Runner {
         session: &SessionRecord,
         before: Option<&Position>,
         limit: usize,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<(Vec<Value>, bool), Refusal> {
-        let resumed = self.awaken(&session.launch.session_ref).await?;
-        let session = resumed.as_ref().unwrap_or(session);
         let host = session
             .host
             .as_ref()
@@ -138,9 +143,13 @@ impl Runner {
         let cursor = before.map(Position::host_cursor);
         let page_limit = limit;
         let (rows, more) = self
-            .host
-            .history_page(&session.key, &host.id, cursor.as_deref(), page_limit)
-            .await
+            .session_io(
+                &session.launch.session_ref,
+                guard,
+                self.host
+                    .history_page(&session.key, &host.id, cursor.as_deref(), page_limit),
+            )
+            .await?
             .map_err(|_| Refusal::transient("host history page unavailable"))?;
         let rows = rows
             .iter()
@@ -167,7 +176,27 @@ impl Runner {
         let mut retain: Option<String> = None;
         let mut before: Option<Position> = None;
         'pages: loop {
-            let (page, more) = self.host_page(session, before.as_ref(), 200).await?;
+            let host = session
+                .host
+                .as_ref()
+                .ok_or_else(|| Refusal::transient("native host unavailable"))?;
+            let cursor = before.as_ref().map(Position::host_cursor);
+            let (raw, more) = self
+                .host
+                .history_page(&session.key, &host.id, cursor.as_deref(), 200)
+                .await
+                .map_err(|_| Refusal::transient("native window page unavailable"))?;
+            let page = raw
+                .iter()
+                .map(|row| value(row))
+                .collect::<Result<Vec<_>, _>>()?;
+            if page.len() > 200
+                || page
+                    .windows(2)
+                    .any(|rows| Position::of(&rows[0]).ok() >= Position::of(&rows[1]).ok())
+            {
+                return Err(Refusal::transient("native window page invalid"));
+            }
             let oldest = page.first().map(Position::of).transpose()?;
             if before
                 .as_ref()
@@ -199,7 +228,11 @@ impl Runner {
                         };
                         // A deleted tail_start_id must not make this read scan history
                         // before the cut marker. Refuse the incomplete snapshot instead.
-                        self.history_point(session, tail).await?;
+                        self.host
+                            .history_message(&session.key, &host.id, tail)
+                            .await
+                            .map_err(|_| Refusal::transient("native tail unavailable"))?
+                            .ok_or_else(|| Refusal::transient("native tail removed"))?;
                         retain = Some(tail.into());
                         if id == tail {
                             break 'pages;
@@ -373,10 +406,15 @@ impl Runner {
         )?;
         let mode = request.mode().map_err(Refusal::invalid)?;
         let reference = binding.session_ref()?;
-        let _guard = self.lock(&reference).await;
+        let mut _guard = Some(self.lock(&reference).await);
+        let guard = &mut _guard;
         let Some(session) = self.owned(binding)? else {
             return Ok(serde_json::to_string(&HistoryPage::no_lineage()).expect("page is JSON"));
         };
+        let session = self
+            .awaken_guarded(&reference, guard)
+            .await?
+            .unwrap_or(session);
         if let Some(at) = session
             .expired_at
             .or_else(|| self.expiry(&reference, &session))
@@ -404,7 +442,7 @@ impl Runner {
                 // every cursor merely because the lineage changed.
                 if cursor.history_version != session.history_version {
                     let row = self
-                        .history_point(&session, &cursor.anchor.id)
+                        .history_point(&session, &cursor.anchor.id, guard)
                         .await
                         .map_err(|e| {
                             if e.code == errors::UNKNOWN_MID {
@@ -426,7 +464,7 @@ impl Runner {
                 (Some(cursor.anchor), cursor.forward, cursor.inclusive, false)
             }
             HistoryMode::FromMid(mid) | HistoryMode::BeforeMid(mid) => {
-                let row = self.history_point(&session, mid).await?;
+                let row = self.history_point(&session, mid, guard).await?;
                 (
                     Some(Position::of(&row)?),
                     matches!(mode, HistoryMode::FromMid(_)),
@@ -448,13 +486,16 @@ impl Runner {
                     .ok_or_else(|| {
                         Refusal::new(errors::UNKNOWN_ORDINAL, "no such surviving ordinal", None)
                     })?;
-                let row = self.history_point(&session, &mid).await.map_err(|e| {
-                    if e.code == errors::UNKNOWN_MID {
-                        Refusal::new(errors::UNKNOWN_ORDINAL, "no such surviving ordinal", None)
-                    } else {
-                        e
-                    }
-                })?;
+                let row = self
+                    .history_point(&session, &mid, guard)
+                    .await
+                    .map_err(|e| {
+                        if e.code == errors::UNKNOWN_MID {
+                            Refusal::new(errors::UNKNOWN_ORDINAL, "no such surviving ordinal", None)
+                        } else {
+                            e
+                        }
+                    })?;
                 (
                     Some(Position::of(&row)?),
                     matches!(mode, HistoryMode::FromOrdinal(_)),
@@ -467,12 +508,12 @@ impl Runner {
             let anchor = anchor.as_ref().expect("forward anchor");
             if let Some(replay) = &replay {
                 self.history_backward(
-                    &reference,
                     &session,
                     first,
                     replay.before.as_ref(),
                     replay.count,
                     replay.before.is_none(),
+                    guard,
                 )
                 .await?
             } else if let Some(ordinal) = self.store.snapshot(&reference, |tx| {
@@ -498,7 +539,7 @@ impl Runner {
                 let mut more = start > first;
                 if !more {
                     more = !self
-                        .host_page(&session, Some(anchor), 1)
+                        .host_page(&session, Some(anchor), 1, guard)
                         .await?
                         .0
                         .is_empty();
@@ -510,12 +551,12 @@ impl Runner {
                 (rows, more, upper, limit)
             } else {
                 let (rows, more, upper) = self
-                    .seek_forward(&session, anchor, limit, inclusive)
+                    .seek_forward(&session, anchor, limit, inclusive, guard)
                     .await?;
                 (rows, more, Some(upper), limit.max(2))
             }
         } else {
-            self.history_backward(&reference, &session, first, anchor.as_ref(), limit, newest)
+            self.history_backward(&session, first, anchor.as_ref(), limit, newest, guard)
                 .await?
         };
         let raw_positions = rows
@@ -687,13 +728,14 @@ impl Runner {
 
     async fn history_backward(
         &self,
-        reference: &str,
         session: &SessionRecord,
         first: u64,
         before: Option<&Position>,
         limit: usize,
         newest: bool,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<(Vec<Value>, bool, Option<Position>, usize), Refusal> {
+        let reference = &session.launch.session_ref;
         let stored_anchor = match before {
             Some(p) => {
                 let exact = self
@@ -711,7 +753,7 @@ impl Runner {
             None => None,
         };
         if before.is_some() && stored_anchor.is_none() {
-            let (rows, more) = self.host_page(session, before, limit).await?;
+            let (rows, more) = self.host_page(session, before, limit, guard).await?;
             return Ok((rows, more, before.cloned(), limit));
         }
         let catalog = self
@@ -748,8 +790,9 @@ impl Runner {
                 } else {
                     limit.saturating_sub(rows.len()).max(1)
                 };
-                let (mut older, host_more) =
-                    self.host_page(session, Some(&boundary), remaining).await?;
+                let (mut older, host_more) = self
+                    .host_page(session, Some(&boundary), remaining, guard)
+                    .await?;
                 if newest || rows.len() == limit {
                     more = !older.is_empty() || host_more;
                 } else {
@@ -768,6 +811,7 @@ impl Runner {
         anchor: &Position,
         limit: usize,
         inclusive: bool,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<(Vec<Value>, bool, Position), Refusal> {
         // OpenCode accepts constructed cursors: ids need only start with `msg`.
         // Search the time interval first. When a millisecond contains an entire
@@ -784,7 +828,7 @@ impl Runner {
         let mut id_high: Option<String> = None;
         let mut id_low = anchor.id.clone();
         for _ in 0..SEEK_PAGES {
-            let (rows, more) = self.host_page(session, Some(&bound), count).await?;
+            let (rows, more) = self.host_page(session, Some(&bound), count, guard).await?;
             let oldest = rows.first().map(Position::of).transpose()?;
             let after = rows
                 .iter()

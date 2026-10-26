@@ -71,9 +71,7 @@ async fn queue_steer(f: &Fixture) -> Value {
         .await
         .unwrap();
     f.host.answer(&f.host.only(), "done", None);
-    f.runner
-        .observe_locked(&owner().session_ref().unwrap())
-        .await;
+    f.runner.observe(&owner().session_ref().unwrap()).await;
     let params = json!({"send_id":"queued", "prompt":"follow up", "delivery":["steer"]});
     let reply = f
         .call(&owner(), "session.send", params.clone())
@@ -95,7 +93,7 @@ async fn send_status_and_resend_keep_the_joined_run_after_restart() {
         .unwrap();
     assert_eq!(starting["state"], "pending");
     let session_ref = owner().session_ref().unwrap();
-    f.runner.observe_locked(&session_ref).await;
+    f.runner.observe(&session_ref).await;
     f.confirm_step().await;
     let reply = status(&f, "queued").await;
     let joined = status(&f, "next").await;
@@ -198,7 +196,7 @@ async fn send_status_unconfirmed_steer_keeps_unknown_and_the_joined_run() {
     *f.host.defer_next_landing.lock().unwrap() = true;
     *f.host.defer_next_user_write.lock().unwrap() = true;
     let session_ref = owner().session_ref().unwrap();
-    f.runner.observe_locked(&session_ref).await;
+    f.runner.observe(&session_ref).await;
     let (_, offered) = f.runner.window_state(&session_ref, None).unwrap();
     f.batch(vec![crate::bridge::shim_v4::Step {
         staged: offered.fields["pending_steers"]
@@ -212,7 +210,7 @@ async fn send_status_unconfirmed_steer_keeps_unknown_and_the_joined_run() {
     .await;
     f.clock
         .fetch_add(DELIVERY_RECONCILE_WAIT_MS, Ordering::SeqCst);
-    f.runner.observe_locked(&session_ref).await;
+    f.runner.observe(&session_ref).await;
     // The first owner reply was pending while the old steer staged. Once that
     // handoff is settled unknown, replay advances the owner's durable send.
     assert_eq!(
@@ -248,9 +246,7 @@ async fn send_status_queued_turn_names_its_run_and_retraction_matches_retry() {
     assert_eq!(queued["state"], "pending");
     assert_eq!(status(&f, "queued").await, queued);
     f.host.answer(&f.host.only(), "done", None);
-    f.runner
-        .observe_locked(&owner().session_ref().unwrap())
-        .await;
+    f.runner.observe(&owner().session_ref().unwrap()).await;
     let reply = status(&f, "queued").await;
     assert_eq!(reply["delivered"]["as"], "turn");
     assert_eq!(reply["run_id"], reply["delivered"]["ref"]);
@@ -423,9 +419,7 @@ async fn ordered_steer_waiting_on_a_tool_is_pending_until_the_next_step_and_surv
         host.rows.append(&mut host.pending_user_rows);
         host.model_requests += 1;
     }
-    f.runner
-        .observe_locked(&owner().session_ref().unwrap())
-        .await;
+    f.runner.observe(&owner().session_ref().unwrap()).await;
     f.confirm_step().await;
     let delivered = status(&f, "held-steer").await;
     assert_eq!(delivered["delivered"]["as"], "step", "{delivered}");
@@ -454,9 +448,7 @@ async fn ordered_steer_host_row_while_a_tool_is_held_is_not_a_model_step_receipt
         .await
         .unwrap();
     h.f.host.answer(&h.f.host.only(), "opening answer", None);
-    h.f.runner
-        .observe_locked(&owner().session_ref().unwrap())
-        .await;
+    h.f.runner.observe(&owner().session_ref().unwrap()).await;
     let joined =
         h.f.call(&owner(), "session.send", send("held turn", "held-turn"))
             .await

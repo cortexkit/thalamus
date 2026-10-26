@@ -950,7 +950,12 @@ async fn completed_tool_calls_and_page_cursors_survive_a_crash_seal() {
         conn.execute("UPDATE harness_runner_entry SET written_at=424242 WHERE session_ref=?1 AND lineage=?2 AND ordinal=2", rusqlite::params![key,record.lineage])?;
         Ok(())
     }).unwrap();
-    f.runner.seal_cut(&key, &mut record).await.unwrap();
+    let mut guard = Some(f.runner.lock(&key).await);
+    f.runner
+        .seal_cut(&key, &mut record, &mut guard)
+        .await
+        .unwrap();
+    drop(guard);
     let durable: RunRecord = f
         .runner
         .store

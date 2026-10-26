@@ -227,8 +227,8 @@ impl Runner {
         session_ref: &str,
     ) -> Result<crate::bridge::shim::StepLimits, &'static str> {
         let (session, run, steps) = {
-            let _guard = self.lock(session_ref).await;
-            self.observe_locked(session_ref).await;
+            let mut _guard = Some(self.lock(session_ref).await);
+            self.observe_locked(session_ref, &mut _guard).await;
             self.observed(session_ref)
                 .map_err(|_| "transcript_unreadable")?;
             let session = match self.session(session_ref) {

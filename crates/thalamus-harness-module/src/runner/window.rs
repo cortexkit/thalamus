@@ -158,12 +158,20 @@ impl Runner {
     /// Prepare a replacement render when a view is committed or a lineage moves.
     /// Batches do not call this: ordinary appends reuse the shim's rendered prefix.
     pub(super) async fn prepare_window(&self, session_ref: &str) -> Result<(), &'static str> {
-        let _guard = self.lock(session_ref).await;
+        let mut _guard = Some(self.lock(session_ref).await);
         let mut session = self
             .session(session_ref)
             .map_err(|_| UNREADABLE)?
             .ok_or("session_missing")?;
-        if self.ensure_setup(session_ref, &mut session).await.is_err() {
+        let setup = self
+            .ensure_setup_guarded(session_ref, &mut session, &mut _guard)
+            .await
+            .map_err(|_| "reopen")?;
+        session = self
+            .session(session_ref)
+            .map_err(|_| UNREADABLE)?
+            .ok_or("session_missing")?;
+        if setup.is_err() {
             self.store
                 .write(session_ref, |tx| tx.put_session(&session, self.now()))
                 .map_err(|_| UNREADABLE)?;
@@ -447,7 +455,7 @@ impl WindowIngest for Runner {
         session_ref: &str,
         request: crate::bridge::shim_v4::RewriteRide,
     ) -> Result<Value, &'static str> {
-        let _guard = self.lock(session_ref).await;
+        let mut guard = Some(self.lock(session_ref).await);
         let mut session = self
             .session(session_ref)
             .map_err(|_| UNREADABLE)?
@@ -456,22 +464,42 @@ impl WindowIngest for Runner {
         else {
             return Ok(json!({"nothing":true}));
         };
+        compaction
+            .begin_rewrite(session_ref, &record, &request)
+            .map_err(|_| "ride_unavailable")?;
+        let fetched = match self
+            .session_io(
+                session_ref,
+                &mut guard,
+                compaction.fetch_rewrite(
+                    session_ref,
+                    &record,
+                    crate::compaction::service::Project {
+                        root: &session.project_root,
+                        id: session.project_id(),
+                    },
+                    &request,
+                ),
+            )
+            .await
+        {
+            Ok(result) => result.map_err(|_| "ride_unavailable")?,
+            Err(_) => return Ok(json!({"nothing":true,"reason":"stale_ride"})),
+        };
+        session = self
+            .session(session_ref)
+            .map_err(|_| UNREADABLE)?
+            .ok_or("session_missing")?;
+        record = session.compaction.clone().ok_or("compaction_missing")?;
         let source = self
             .compaction_source(session_ref, &session)
             .map_err(|_| UNREADABLE)?;
         let mut answer = compaction
-            .rewrite_ride(
-                crate::compaction::service::StepInput {
-                    lin: super::compaction::lineage_of(session_ref, &session, source.as_ref()),
-                    project: crate::compaction::service::Project {
-                        root: &session.project_root,
-                        id: session.project_id(),
-                    },
-                },
+            .finish_rewrite(
+                super::compaction::lineage_of(session_ref, &session, source.as_ref()),
                 &mut record,
-                &request,
+                fetched,
             )
-            .await
             .map_err(|_| "ride_unavailable")?;
         session.compaction = Some(record);
         self.store
@@ -496,6 +524,13 @@ impl WindowIngest for Runner {
             .map_err(|_| UNREADABLE)?;
         self.queue_cut_preparation(session_ref)?;
         self.store.window_changed(session_ref);
+        if self
+            .session_io(session_ref, &mut guard, compaction.republish(session_ref))
+            .await
+            .is_err()
+        {
+            return Ok(json!({"nothing":true,"reason":"stale_ride"}));
+        }
         Ok(answer)
     }
 
@@ -544,8 +579,9 @@ impl WindowIngest for Runner {
     }
 
     async fn batch(&self, session_ref: &str, batch: Batch) -> Result<BatchAck, &'static str> {
-        let _guard = self.lock(session_ref).await;
-        self.batch_locked(session_ref, batch, true).await
+        let mut guard = Some(self.lock(session_ref).await);
+        self.batch_locked(session_ref, batch, true, &mut guard)
+            .await
     }
 
     async fn refuse_message(

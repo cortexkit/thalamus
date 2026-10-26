@@ -1126,7 +1126,7 @@ async fn a_partial_user_point_read_never_freezes_the_input_before_its_parts_arri
         0
     );
     f.host.finish_user_rows();
-    f.runner.observe_locked(&key()).await;
+    f.runner.observe(&key()).await;
     let entry = f
         .runner
         .store

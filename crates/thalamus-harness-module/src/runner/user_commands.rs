@@ -649,7 +649,7 @@ impl Runner {
         &self,
         session_ref: &str,
         deadline: tokio::time::Instant,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>, Refusal> {
+    ) -> Result<super::session_lock::SessionGuard, Refusal> {
         tokio::time::timeout_at(deadline, self.lock(session_ref))
             .await
             .map_err(|_| Refusal::transient("command request deadline elapsed"))

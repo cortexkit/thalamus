@@ -226,11 +226,15 @@ impl Runner {
         &self,
         session_ref: &str,
         session: &mut SessionRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<(), Error> {
         let Some(host) = &session.host else {
             return Ok(());
         };
-        let mut rows = match self.host.newest(&session.key, &host.id).await {
+        let mut rows = match self
+            .session_io(session_ref, guard, self.host.newest(&session.key, &host.id))
+            .await?
+        {
             Ok(rows) => rows,
             Err(_) if session.ended_reason.is_some() => return Ok(()),
             Err(
@@ -239,9 +243,8 @@ impl Runner {
                 | thalamus_harness::read_surface::ReadError::InvalidLimit
                 | thalamus_harness::read_surface::ReadError::EntryTooLarge),
             ) => {
-                self.host
-                    .stop(&session.key, &host.id)
-                    .await
+                self.session_io(session_ref, guard, self.host.stop(&session.key, &host.id))
+                    .await?
                     .map_err(|_| Failure::transient("host_cleanup_unavailable"))?;
                 let reason = match error {
                     thalamus_harness::read_surface::ReadError::SessionGone => "session_gone",
@@ -270,9 +273,12 @@ impl Runner {
                 continue;
             }
             if let Some(raw) = self
-                .host
-                .message(&session.key, &host.id, &mid)
-                .await
+                .session_io(
+                    session_ref,
+                    guard,
+                    self.host.message(&session.key, &host.id, &mid),
+                )
+                .await?
                 .map_err(|_| Failure::transient("recovery_message_unavailable"))?
             {
                 rows.push(raw);

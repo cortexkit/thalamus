@@ -22,6 +22,7 @@ mod directives;
 mod events;
 mod history;
 pub mod host;
+mod io_phase;
 mod lifecycle;
 mod lineage;
 pub(crate) mod media;
@@ -35,6 +36,7 @@ mod run_params;
 #[cfg(test)]
 mod scaling_tests;
 mod send;
+mod session_lock;
 pub(crate) mod store;
 mod subscribe;
 #[cfg(test)]
@@ -587,7 +589,9 @@ pub struct Runner {
     ledger: crate::management::SharedLedger,
     host: Arc<dyn host::Host>,
     plans: Option<Arc<dyn Provider>>,
-    locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    locks: Mutex<BTreeMap<String, Arc<session_lock::SessionMutex>>>,
+    send_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    setup_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     observation_errors: Mutex<BTreeMap<String, String>>,
     resync_windows: Mutex<BTreeMap<String, lineage::ResyncWindow>>,
     window_inputs: Mutex<BTreeMap<String, Arc<compaction_source::WindowInput>>>,
@@ -664,6 +668,8 @@ impl Runner {
             host,
             plans,
             locks: Mutex::new(BTreeMap::new()),
+            send_gates: Mutex::new(BTreeMap::new()),
+            setup_gates: Mutex::new(BTreeMap::new()),
             observation_errors: Mutex::new(BTreeMap::new()),
             model_inputs: Mutex::new(BTreeMap::new()),
             resync_windows: Mutex::new(BTreeMap::new()),
@@ -698,27 +704,55 @@ impl Runner {
     fn now(&self) -> u64 {
         (self.clock)()
     }
+
+    /// Serialize session admission and sends, including duplicate send-id checks,
+    /// while external I/O releases the mutation lock used by model steps.
+    async fn send_gate(&self, reference: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = self
+            .send_gates
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(reference.to_owned())
+            .or_default()
+            .clone();
+        gate.lock_owned().await
+    }
+
+    async fn setup_gate(&self, reference: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = self
+            .setup_gates
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(reference.to_owned())
+            .or_default()
+            .clone();
+        gate.lock_owned().await
+    }
     /// One session's mutations run one at a time.
-    async fn lock(&self, session_ref: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    #[track_caller]
+    fn lock(
+        &self,
+        session_ref: &str,
+    ) -> impl std::future::Future<Output = session_lock::SessionGuard> + Send + 'static {
         let lock = self
             .locks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .entry(session_ref.to_owned())
-            .or_default()
+            .or_insert_with(|| Arc::new(session_lock::SessionMutex::new(session_ref)))
             .clone();
-        lock.lock_owned().await
+        lock.lock(std::panic::Location::caller())
     }
 
-    fn try_lock(&self, session_ref: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    #[track_caller]
+    fn try_lock(&self, session_ref: &str) -> Option<session_lock::SessionGuard> {
         self.locks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .entry(session_ref.to_owned())
-            .or_default()
+            .or_insert_with(|| Arc::new(session_lock::SessionMutex::new(session_ref)))
             .clone()
-            .try_lock_owned()
-            .ok()
+            .try_lock(std::panic::Location::caller())
     }
 
     /// Serve one request. The reply is JSON text, so host message bodies pass through

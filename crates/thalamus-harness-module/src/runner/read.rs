@@ -293,8 +293,8 @@ impl Runner {
             return Err(Refusal::invalid("view"));
         }
         let session_ref = binding.session_ref()?;
-        let _guard = self.lock(&session_ref).await;
-        self.observe_locked(&session_ref).await;
+        let mut _guard = Some(self.lock(&session_ref).await);
+        self.observe_locked(&session_ref, &mut _guard).await;
         let Some(session) = self.readable_snapshot(&session_ref)? else {
             return Ok(json!({"messages": []}).to_string());
         };
@@ -826,12 +826,12 @@ impl Runner {
     pub(super) async fn head(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
         strict_empty(params)?;
         let session_ref = binding.session_ref()?;
-        let _guard = self.lock(&session_ref).await;
+        let mut _guard = Some(self.lock(&session_ref).await);
         if !self
             .store
             .snapshot(&session_ref, |tx| tx.window_is_open())?
         {
-            self.observe_locked(&session_ref).await;
+            self.observe_locked(&session_ref, &mut _guard).await;
         }
         let Some(session) = self.readable_snapshot(&session_ref)? else {
             return Ok(serde_json::to_value(HeadMeta::no_lineage()).expect("head is JSON"));

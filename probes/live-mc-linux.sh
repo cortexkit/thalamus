@@ -172,7 +172,7 @@ for root in roots:
     for path in logs:
         lines = path.read_text(errors='replace').splitlines()
         out.append(f'KEPT_LOG {path.relative_to(root)}: {len(lines)} lines')
-        out.extend(line for line in lines if re.search(r'\b(?:WARN|ERROR)\b', line, re.I))
+        out.extend(line for line in lines if re.search(r'\b(?:WARN|ERROR|SESSION_LOCK_HOLD|SESSION_LOCK_BUSY)\b', line, re.I))
         if failed:
             out.append(f'LAST_80 {path.relative_to(root)}')
             out.extend(lines[-80:])

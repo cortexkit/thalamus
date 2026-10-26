@@ -11,6 +11,11 @@ use crate::compaction::{
     source::EntrySource,
 };
 
+type FetchedSetup = (
+    Option<(u64, Option<u64>)>,
+    Result<crate::compaction::service::PreparedSetup, SetupFailure>,
+);
+
 /// A lineage id that names its generation, so a session continued above a proven
 /// generation floor can never repeat an id announced before.
 pub(super) fn lineage_id(session_ref: &str, generation: u64) -> String {
@@ -248,123 +253,164 @@ impl Runner {
         window()
     }
 
-    /// Run Setup when the session has a compaction provider and no recorded answer.
-    /// The answer is written with the session in the caller's transaction.
-    pub(super) async fn ensure_setup(
+    /// Fetch Setup outside the mutation lock, then install it only for the same
+    /// session identity. New messages appended to that lineage do not invalidate
+    /// the immutable history prefix supplied to Setup.
+    pub(super) async fn ensure_setup_guarded(
         &self,
-        session_ref: &str,
+        reference: &str,
         session: &mut SessionRecord,
-    ) -> Result<(), SetupFailure> {
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<Result<(), SetupFailure>, Error> {
         if session.setup_lineage.as_deref() == Some(&session.lineage) {
-            return session.setup_failure.clone().map_or(Ok(()), Err);
+            return Ok(session.setup_failure.clone().map_or(Ok(()), Err));
         }
-        let Some(record) = session.compaction.as_ref() else {
-            return Ok(());
-        };
-        let Some(compaction) = self.compaction() else {
-            return Err(SetupFailure {
-                code: errors::provider_codes::COMPACTION_UNAVAILABLE.into(),
-                reason: "the compaction service is not running".into(),
-                provider_code: None,
-            });
-        };
-        let refused = |reason: &str, detail: &str| {
-            tracing::warn!(target: "compaction", reason = detail, "Setup not sent: {reason}");
-            SetupFailure {
-                code: errors::provider_codes::COMPACTION_UNAVAILABLE.into(),
-                reason: reason.into(),
-                provider_code: None,
+        if session.compaction.is_none() {
+            return Ok(Ok(()));
+        }
+        let _setup = self
+            .session_io_identity(reference, guard, self.setup_gate(reference))
+            .await?;
+        if let Some(current) = self.session(reference).map_err(|error| error.message)? {
+            if current.lineage == session.lineage {
+                session.compaction = current.compaction;
+                session.setup_lineage = current.setup_lineage;
+                session.setup_failure = current.setup_failure;
+                if session.setup_lineage.as_deref() == Some(&session.lineage) {
+                    return Ok(session.setup_failure.clone().map_or(Ok(()), Err));
+                }
             }
+        }
+        let fetched = self
+            .session_io_identity(reference, guard, self.fetch_setup_data(reference, session))
+            .await?;
+        let result = self.install_setup_data(reference, session, fetched);
+        if let Some(mut current) = self.session(reference).map_err(|error| error.message)? {
+            if current.lineage == session.lineage {
+                current.setup_lineage = session.setup_lineage.clone();
+                current.setup_failure = session.setup_failure.clone();
+                if let (Some(current), Some(local)) = (&mut current.compaction, &session.compaction)
+                {
+                    current.setup = local.setup.clone();
+                }
+                self.store
+                    .write(reference, |tx| tx.put_session(&current, self.now()))?;
+                session.compaction = current.compaction;
+            }
+        }
+        Ok(result)
+    }
+
+    async fn fetch_setup_data(&self, reference: &str, session: &SessionRecord) -> FetchedSetup {
+        let fail = |reason: String| SetupFailure {
+            code: errors::provider_codes::COMPACTION_UNAVAILABLE.into(),
+            reason,
+            provider_code: None,
         };
-        // The model Setup names is the one OpenCode runs: the send's own model, else
-        // the host's configured default (`Manager::effective_model`, which the host's
-        // private config names and the OpenCode 1 runner puts on every prompt).
+        let Some(service) = self.compaction() else {
+            return (
+                None,
+                Err(fail("the compaction service is not running".into())),
+            );
+        };
+        let Some(record) = session.compaction.as_ref() else {
+            return (None, Err(fail("compaction setup missing".into())));
+        };
         let Some(running) = running_model(session).cloned() else {
-            return Err(refused(
-                "the session's model is unknown: the send named none and the host has no configured default",
-                "setup_model_unknown",
-            ));
+            return (None,Err(fail("the session's model is unknown: the send named none and the host has no configured default".into())));
         };
         let model = format!("{}/{}", running.provider, running.id);
-        // The window and output limit Setup reports are OpenCode's own for that model,
-        // the same `limit` the shim later reports at each step. A host that knows no
-        // window leaves Setup without one; the provider decides what that means.
-        if let Some(host) = &session.host {
+        let limits = if let Some(host) = &session.host {
             match self
                 .host
                 .model_limits(&session.key, &host.id, &running)
                 .await
             {
-                Ok(Some((window, output))) => compaction.limits(session_ref, Some(window), output),
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(target: "compaction", reason = "setup_limits_unreadable", error = %error, "model limits not read");
-                    return Err(refused(
-                        "the host's model limits cannot be read",
-                        "setup_limits_unreadable",
-                    ));
+                Ok(limits) => limits,
+                Err(_) => {
+                    return (
+                        None,
+                        Err(fail("the host's model limits cannot be read".into())),
+                    )
                 }
             }
-        }
-        let newest = self
-            .store
-            .read(session_ref, |tx| {
-                if tx.session::<Value>()?.is_none() {
-                    return Ok(None);
-                }
-                let catalog = tx.entry_catalog(&session.lineage)?;
-                if catalog.entry_count == catalog.first_ordinal {
-                    return Ok(None);
-                }
-                Ok(catalog
-                    .last_mid
-                    .map(|mid| crate::compaction::contract::lineage::MessageRef {
-                        ordinal: catalog.entry_count - 1,
-                        mid,
-                    }))
-            })
-            .map_err(|error| refused(&error.to_string(), "setup_newest_unreadable"))?;
-        let project_root = canonical_root(std::path::Path::new(&session.project_root))
-            .map_err(|refusal| refused(&refusal.message, "setup_project_root_unresolved"))?;
-        let setup = compaction
-            .setup(
+        } else {
+            None
+        };
+        let newest = match self.store.read(reference, |tx| {
+            if tx.session::<Value>()?.is_none() {
+                return Ok(None);
+            }
+            let catalog = tx.entry_catalog(&session.lineage)?;
+            Ok((catalog.entry_count > catalog.first_ordinal)
+                .then(|| {
+                    catalog
+                        .last_mid
+                        .map(|mid| crate::compaction::contract::lineage::MessageRef {
+                            ordinal: catalog.entry_count - 1,
+                            mid,
+                        })
+                })
+                .flatten())
+        }) {
+            Ok(newest) => newest,
+            Err(error) => return (limits, Err(fail(error.to_string()))),
+        };
+        let root = match canonical_root(std::path::Path::new(&session.project_root)) {
+            Ok(root) => root,
+            Err(error) => return (limits, Err(fail(error.message))),
+        };
+        let answer = service
+            .fetch_setup(
                 record,
                 SetupInput {
-                    session_ref,
+                    session_ref: reference,
                     session: &session.session,
                     project: Project {
-                        root: &project_root,
+                        root: &root,
                         id: session.project_id(),
                     },
                     model: &model,
                     variant: session.launch.variant.as_deref(),
-                    // The runner mints the lineage at admission and its reads report it
-                    // from then on, so it exists before anything is written: Setup names
-                    // the lineage every notice will carry.
-                    lineage: Some(session.lineage.as_str()),
+                    lineage: Some(&session.lineage),
                     descends_from: session.descends_from.as_ref(),
                     newest,
                 },
+                limits,
             )
             .await;
-        let setup = match setup {
+        (limits, answer)
+    }
+
+    fn install_setup_data(
+        &self,
+        reference: &str,
+        session: &mut SessionRecord,
+        fetched: FetchedSetup,
+    ) -> Result<(), SetupFailure> {
+        let service = self
+            .compaction()
+            .expect("Setup service checked before fetch");
+        if let Some((window, output)) = fetched.0 {
+            service.limits(reference, Some(window), output);
+        }
+        match fetched.1.and_then(|answer| service.apply_setup(answer)) {
             Ok(setup) => {
                 session.setup_lineage = Some(session.lineage.clone());
-                setup
+                session.setup_failure = None;
+                if let Some(record) = session.compaction.as_mut() {
+                    record.setup = Some(setup);
+                }
+                Ok(())
             }
             Err(failure) => {
                 if failure.code == "unknown_cut" || failure.reason == "checkpoint_on_descent" {
                     session.setup_lineage = Some(session.lineage.clone());
                 }
                 session.setup_failure = Some(failure.clone());
-                return Err(failure);
+                Err(failure)
             }
-        };
-        session.setup_failure = None;
-        if let Some(record) = session.compaction.as_mut() {
-            record.setup = Some(setup);
         }
-        Ok(())
     }
 
     /// After the transcript moved: detect lost runner state, bring the numbering up to
@@ -372,11 +418,7 @@ impl Runner {
     /// whether a model step may be running, which decides whether a renumbering
     /// applies now or waits for that step's boundary.
     /// Callers hold the session's lock.
-    pub(super) async fn compaction_observed(
-        &self,
-        session_ref: &str,
-        step: StepState,
-    ) -> Result<(), Error> {
+    fn record_compaction(&self, session_ref: &str, step: StepState) -> Result<(), Error> {
         let Some(compaction) = self.compaction() else {
             return Ok(());
         };
@@ -446,14 +488,12 @@ impl Runner {
             // The same entries, under the new lineage id.
             source = self.compaction_source(session_ref, &session)?;
         }
-        compaction
-            .ingest(
-                lineage_of(session_ref, &session, source.as_ref()),
-                &mut record,
-                transition.as_ref(),
-                step.at_step_boundary(),
-            )
-            .await?;
+        compaction.ingest_record(
+            lineage_of(session_ref, &session, source.as_ref()),
+            &mut record,
+            transition.as_ref(),
+            step.at_step_boundary(),
+        )?;
         if lineage_moved || session.compaction.as_ref() != Some(&record) {
             session.compaction = Some(record);
             let now = self.now();
@@ -462,6 +502,35 @@ impl Runner {
         }
         self.store
             .write(session_ref, |tx| tx.complete_transition(&session.lineage))?;
+        Ok(())
+    }
+
+    pub(super) async fn compaction_observed_guarded(
+        &self,
+        reference: &str,
+        step: StepState,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<(), Error> {
+        self.record_compaction(reference, step)?;
+        if let Some(service) = self.compaction() {
+            self.session_io(reference, guard, service.republish(reference))
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn compaction_observed(
+        &self,
+        reference: &str,
+        step: StepState,
+    ) -> Result<(), Error> {
+        self.record_compaction(reference, step)?;
+        if let Some(service) = self.compaction() {
+            let reference = reference.to_owned();
+            tokio::spawn(async move {
+                service.republish(&reference).await;
+            });
+        }
         Ok(())
     }
 
@@ -475,7 +544,7 @@ impl Runner {
         session_ref: &str,
         floors: LostFloors,
     ) -> Result<(), Error> {
-        let _guard = self.lock(session_ref).await;
+        let mut _guard = Some(self.lock(session_ref).await);
         let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(());
         };
@@ -678,8 +747,8 @@ impl Runner {
         };
         self.drain_views().await;
         let session = {
-            let _guard = self.lock(session_ref).await;
-            self.observe_locked(session_ref).await;
+            let mut _guard = Some(self.lock(session_ref).await);
+            self.observe_locked(session_ref, &mut _guard).await;
             if self.observed(session_ref).is_err() {
                 if let Ok(Some(session)) = self.session(session_ref) {
                     *run_id = self.stepping_run(session_ref, &session);
@@ -768,7 +837,7 @@ impl Runner {
             )
             .await;
         if session.compaction.as_ref() != Some(&record) {
-            let _guard = self.lock(session_ref).await;
+            let mut _guard = Some(self.lock(session_ref).await);
             if let Ok(Some(mut latest)) = self.session(session_ref) {
                 if let Some(stored) = latest.compaction.as_mut() {
                     stored.applied_floor = stored.applied_floor.max(record.applied_floor);

@@ -1,0 +1,108 @@
+use std::panic::Location;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+struct Held {
+    started: Instant,
+    caller: &'static Location<'static>,
+}
+
+#[derive(Default)]
+struct Measurements {
+    current: Option<Held>,
+    longest: Duration,
+}
+
+pub(super) struct SessionMutex {
+    session: String,
+    inner: Arc<tokio::sync::Mutex<()>>,
+    measurements: Mutex<Measurements>,
+}
+
+impl SessionMutex {
+    pub(super) fn new(session: &str) -> Self {
+        Self {
+            session: session.into(),
+            inner: Arc::new(tokio::sync::Mutex::new(())),
+            measurements: Mutex::new(Measurements::default()),
+        }
+    }
+
+    pub(super) async fn lock(self: Arc<Self>, caller: &'static Location<'static>) -> SessionGuard {
+        let guard = self.inner.clone().lock_owned().await;
+        self.acquired(guard, caller)
+    }
+
+    pub(super) fn try_lock(
+        self: Arc<Self>,
+        caller: &'static Location<'static>,
+    ) -> Option<SessionGuard> {
+        match self.inner.clone().try_lock_owned() {
+            Ok(guard) => Some(self.acquired(guard, caller)),
+            Err(_) => {
+                let current = self
+                    .measurements
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .current;
+                if let Some(held) = current {
+                    tracing::info!(target:"thalamus-harness.session-lock", session=%self.session,
+                        held_from=held.caller.file(), held_line=held.caller.line(),
+                        elapsed_us=held.started.elapsed().as_micros() as u64, "SESSION_LOCK_BUSY");
+                }
+                None
+            }
+        }
+    }
+
+    fn acquired(
+        self: Arc<Self>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        caller: &'static Location<'static>,
+    ) -> SessionGuard {
+        let held = Held {
+            started: Instant::now(),
+            caller,
+        };
+        self.measurements
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .current = Some(held);
+        SessionGuard {
+            guard: Some(guard),
+            mutex: self,
+            held,
+        }
+    }
+}
+
+pub(super) struct SessionGuard {
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    mutex: Arc<SessionMutex>,
+    held: Held,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        let elapsed = self.held.started.elapsed();
+        let longest = {
+            let mut measurements = self
+                .mutex
+                .measurements
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            measurements.current = None;
+            let longest = elapsed > measurements.longest;
+            measurements.longest = measurements.longest.max(elapsed);
+            longest
+        };
+        // Logging must not extend the measured critical section or retain its lock.
+        drop(self.guard.take());
+        if longest {
+            tracing::info!(target:"thalamus-harness.session-lock", session=%self.mutex.session,
+                held_from=self.held.caller.file(), held_line=self.held.caller.line(),
+                hold_us=elapsed.as_micros() as u64, "SESSION_LOCK_HOLD");
+        }
+    }
+}

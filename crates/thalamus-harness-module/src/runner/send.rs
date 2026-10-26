@@ -271,7 +271,7 @@ impl Runner {
             return Err(Refusal::invalid("send_id"));
         }
         let session_ref = binding.session_ref()?;
-        let _guard = self.lock(&session_ref).await;
+        let mut _guard = Some(self.lock(&session_ref).await);
         let session = self.store.snapshot(&session_ref, |tx| tx.session())?;
         let send = self
             .existing_send(binding, session.as_ref(), &request.send_id)?
@@ -404,7 +404,8 @@ impl Runner {
 
     pub(super) async fn send(&self, binding: &Binding, params: Value) -> Result<Value, Refusal> {
         let session_ref = binding.session_ref()?;
-        let _guard = self.lock(&session_ref).await;
+        let _send = self.send_gate(&session_ref).await;
+        let mut _guard = Some(self.lock(&session_ref).await);
         let object = params.as_object().cloned().unwrap_or_default();
         super::attachments::upload_ids(&object)?;
         let request = delivery::request(&object)?;
@@ -449,14 +450,18 @@ impl Runner {
             if record.is_none() {
                 return Err(Refusal::transient("session record missing"));
             }
-            self.observe_locked(&session_ref).await;
+            self.observe_locked(&session_ref, &mut _guard).await;
             return self.recorded_reply(&session_ref, &existing.send_id);
         }
         if let Some(name) = REFUSED_FIELDS.iter().find(|f| object.contains_key(**f)) {
             return Err(Refusal::invalid(*name));
         }
-        self.check_uploads(&session_ref, record.as_ref(), &object)
-            .await?;
+        self.session_io(
+            &session_ref,
+            &mut _guard,
+            self.check_uploads(&session_ref, record.as_ref(), &object),
+        )
+        .await??;
         // A run limit the host cannot enforce is refused by name, whether the send
         // names it or the session froze it: nothing runs without its limits.
         super::run_params::check_support(
@@ -466,7 +471,14 @@ impl Runner {
         )?;
         if let Some(session) = record.as_ref().filter(|s| s.expired_at.is_none()) {
             if let Some(host) = &session.host {
-                let ceiling = match self.host.context_ceiling(&session.key, &host.id).await {
+                let ceiling = match self
+                    .session_io(
+                        &session_ref,
+                        &mut _guard,
+                        self.host.context_ceiling(&session.key, &host.id),
+                    )
+                    .await?
+                {
                     Some(detail) => Some(detail),
                     // A compaction ceiling refusal stands until a newer view arrives.
                     None => self.compaction_ceiling(&session_ref),
@@ -484,7 +496,9 @@ impl Runner {
         // to it starts a fresh lineage and never replays the expired content.
         if let Some(session) = &record {
             if self.expiry(&session_ref, session).is_some() || session.expired_at.is_some() {
+                drop(_guard.take());
                 self.expire(&session_ref, session.clone()).await?;
+                _guard = Some(self.lock(&session_ref).await);
                 if !self.cleanup_complete(&session_ref, &session.lineage)? {
                     return Err(Refusal::transient("session deletion is still pending"));
                 }
@@ -503,6 +517,7 @@ impl Runner {
                     retention,
                     fields,
                     ordered,
+                    &mut _guard,
                 )
                 .await
             }
@@ -518,6 +533,7 @@ impl Runner {
                     retention,
                     fields,
                     ordered,
+                    &mut _guard,
                 )
                 .await
             }
@@ -536,6 +552,7 @@ impl Runner {
         retention: Option<u64>,
         fields: BTreeMap<String, String>,
         ordered: Option<delivery::OrderedSend>,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Value, Refusal> {
         if binding.identity.harness != "opencode" {
             return Err(Refusal::new(
@@ -617,7 +634,9 @@ impl Runner {
                 let provider = provider
                     .for_root(std::path::Path::new(&project_root))
                     .unwrap_or(provider);
-                let admitted = plan::fetch(&spec, &provider, scope).await?;
+                let admitted = self
+                    .session_io(session_ref, guard, plan::fetch(&spec, &provider, scope))
+                    .await??;
                 bootstrap.system = admitted.system.clone();
                 (Some(admitted), Some(spec.identity))
             }
@@ -643,9 +662,12 @@ impl Runner {
             .map(|a| a.tools.clone())
             .unwrap_or_default();
         let launched = self
-            .host
-            .launch(&key, &launch, binding.stamp.as_ref())
-            .await
+            .session_io(
+                session_ref,
+                guard,
+                self.host.launch(&key, &launch, binding.stamp.as_ref()),
+            )
+            .await?
             .map_err(|reply| launch_refusal(reply, &offered))?;
         // The host registers the plan's tools from its own fetch. If it registered other
         // names than admission froze, the plan changed in between: refuse, and leave no
@@ -663,7 +685,13 @@ impl Runner {
                 .collect::<std::collections::BTreeSet<_>>()
                 != names.iter().map(String::as_str).collect()
             {
-                self.host.delete(&key, &launched.session.id).await;
+                let _ = self
+                    .session_io(
+                        session_ref,
+                        guard,
+                        self.host.delete(&key, &launched.session.id),
+                    )
+                    .await;
                 return Err(Refusal::new(
                     errors::PLAN_STALE,
                     "the host registered different tools than admission fetched",
@@ -759,6 +787,7 @@ impl Runner {
             super::directives::requested(&object)?,
             Some(interactive),
             super::attachments::upload_ids(&object)?,
+            guard,
         )
         .await
     }
@@ -776,6 +805,7 @@ impl Runner {
         retention: Option<u64>,
         fields: BTreeMap<String, String>,
         ordered: Option<delivery::OrderedSend>,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Value, Refusal> {
         if let Some(reason) = &session.ended_reason {
             return Err(Refusal::new("session_ended", reason, None));
@@ -834,6 +864,7 @@ impl Runner {
             super::directives::requested(&object)?,
             None,
             super::attachments::upload_ids(&object)?,
+            guard,
         )
         .await
     }
@@ -855,6 +886,7 @@ impl Runner {
         directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
         interactive: Option<bool>,
         uploads: Vec<String>,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Value, Refusal> {
         if first && interactive.is_none() {
             return Err(super::user_commands::missing_policy());
@@ -864,15 +896,19 @@ impl Runner {
         if !first {
             let retention = session.retention;
             if delivery == "steer" && ordered.is_none() {
-                Box::pin(self.refresh_ended_turn(session_ref)).await?;
+                Box::pin(self.refresh_ended_turn(session_ref, guard)).await?;
             }
-            self.observe_locked(session_ref).await;
+            self.observe_locked(session_ref, guard).await;
             session = self
                 .session(session_ref)?
                 .ok_or_else(|| Refusal::transient("session record missing"))?;
             session.retention = retention;
             session.last_activity = self.now();
         }
+        let setup_failed = self
+            .ensure_setup_guarded(session_ref, &mut session, guard)
+            .await?
+            .err();
         let runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.runs())?;
         // A native POST may be in flight before its user row or first model request
         // is visible. Steers belong to that starting run too. An accepted queue entry
@@ -971,7 +1007,6 @@ impl Runner {
         // Setup runs before the session's first model call, and again on every send
         // until an answer is recorded. Without one no prompt reaches the host: the run
         // ends `error` with the provider's code.
-        let setup_failed = self.ensure_setup(session_ref, &mut session).await.err();
         let mut send = send;
         if setup_failed.is_some() {
             send.prompt = None;
@@ -1121,14 +1156,22 @@ impl Runner {
         {
             // A delivery refusal is not a send refusal: the send is durable and its
             // receipt says what happened.
-            let _ = self.host.deliver(&session.key, request).await;
+            let _ = self
+                .session_io(session_ref, guard, self.host.deliver(&session.key, request))
+                .await;
         }
         if interrupting {
             if let Some(host) = &session.host {
-                let _ = self.host.interrupt(&session.key, &host.id).await;
+                let _ = self
+                    .session_io(
+                        session_ref,
+                        guard,
+                        self.host.interrupt(&session.key, &host.id),
+                    )
+                    .await;
             }
         }
-        self.observe_locked(session_ref).await;
+        self.observe_locked(session_ref, guard).await;
         let (session, send, run) = self.store.read(session_ref, |tx| {
             let send: SendRecord = tx.send(&send_id)?.expect("send was written");
             let run = tx.run(&send.run_id)?;
@@ -1145,7 +1188,7 @@ impl Runner {
     pub(super) async fn adopt(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
         let request: AdoptRequest = decode_strict(params, &["send_id", "plan"])?;
         let session_ref = binding.session_ref()?;
-        let _guard = self.lock(&session_ref).await;
+        let mut _guard = Some(self.lock(&session_ref).await);
         let record = self.session(&session_ref)?;
         if binding.attested().is_none() {
             return Err(Refusal::not_owner(record.as_ref().map(|r| &r.owner)));
@@ -1207,7 +1250,7 @@ impl Runner {
     ) -> Result<Value, Refusal> {
         let request: RetractRequest = decode_strict(params, &["submission_id"])?;
         let session_ref = binding.session_ref()?;
-        let _guard = self.lock(&session_ref).await;
+        let mut _guard = Some(self.lock(&session_ref).await);
         let Some(session) = self.owned(binding)? else {
             return Ok(json!("not_pending"));
         };
@@ -1329,7 +1372,7 @@ impl Runner {
         let request: RunCancelRequest =
             serde_json::from_value(params.clone()).map_err(|_| Refusal::invalid("run_id"))?;
         let session_ref = binding.session_ref()?;
-        let _guard = self.lock(&session_ref).await;
+        let mut _guard = Some(self.lock(&session_ref).await);
         let Some(session) = self.owned(binding)? else {
             return Ok(json!("not_active"));
         };
@@ -1352,7 +1395,7 @@ impl Runner {
         if let Some(host) = &session.host {
             let _ = self.host.interrupt(&session.key, &host.id).await;
         }
-        self.observe_locked(&session_ref).await;
+        self.observe_locked(&session_ref, &mut _guard).await;
         Ok(json!("ack"))
     }
 }

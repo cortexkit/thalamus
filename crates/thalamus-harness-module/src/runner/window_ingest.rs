@@ -10,6 +10,7 @@ impl Runner {
         session_ref: &str,
         mut batch: Batch,
         observe: bool,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<BatchAck, &'static str> {
         let session = self
             .session(session_ref)
@@ -25,7 +26,9 @@ impl Runner {
             return Err("host_parked");
         }
         if batch.resync.is_some() {
-            let ack = self.resync_window(session_ref, session, &batch).await?;
+            let ack = self
+                .resync_window(session_ref, session, &batch, guard)
+                .await?;
             #[cfg(feature = "runner-crash-hooks")]
             if !ack.staged {
                 self.capture_window_steps(session_ref, &batch.steps);
@@ -68,9 +71,13 @@ impl Runner {
             }
             let host = session.host.as_ref().ok_or("host_missing")?;
             let raw = self
-                .host
-                .message(&session.key, &host.id, &message.mid)
+                .session_io(
+                    session_ref,
+                    guard,
+                    self.host.message(&session.key, &host.id, &message.mid),
+                )
                 .await
+                .map_err(|_| "reopen")?
                 .map_err(|_| "final_message_unavailable")?
                 .ok_or("final_message_missing")?;
             let value: Value = serde_json::from_str(raw.get()).map_err(|_| "invalid_message")?;
@@ -109,9 +116,13 @@ impl Runner {
         {
             let host = session.host.as_ref().ok_or("host_missing")?;
             let raw = self
-                .host
-                .message(&session.key, &host.id, &mid)
+                .session_io(
+                    session_ref,
+                    guard,
+                    self.host.message(&session.key, &host.id, &mid),
+                )
                 .await
+                .map_err(|_| "reopen")?
                 .map_err(|_| "carrier_unavailable")?
                 .ok_or("carrier_missing")?;
             let message: Value = serde_json::from_str(raw.get()).map_err(|_| "invalid_message")?;
@@ -570,7 +581,7 @@ impl Runner {
             super::crash_hook::reached(cortexkit_role_llm_runner::points::TOOL_RESULT_RECORDED);
         }
         if observe {
-            Box::pin(self.observe_locked(session_ref)).await;
+            Box::pin(self.observe_locked(session_ref, guard)).await;
         }
         #[cfg(feature = "runner-crash-hooks")]
         self.capture_window_steps(session_ref, &batch.steps);

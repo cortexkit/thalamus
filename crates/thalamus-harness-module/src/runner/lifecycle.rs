@@ -182,17 +182,53 @@ impl Runner {
         Ok(Some(session))
     }
 
+    pub(super) async fn awaken_guarded(
+        &self,
+        reference: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<Option<SessionRecord>, Refusal> {
+        let Some(mut session) = self.session(reference)? else {
+            return Ok(None);
+        };
+        if session.parked
+            && session.ended_reason.is_none()
+            && session.expired_at.is_none()
+            && self.expiry(reference, &session).is_none()
+        {
+            if let Err(failure) = self
+                .session_io_identity(reference, guard, self.relaunch(reference, &mut session))
+                .await?
+            {
+                if failure.permanent {
+                    session.ended_reason = Some(failure.reason.clone());
+                    self.store
+                        .write(reference, |tx| tx.put_session(&session, self.now()))?;
+                    return Err(Refusal::new("session_ended", &failure.reason, None));
+                }
+                return Err(Refusal::transient("parked host could not be resumed"));
+            }
+            session.parked = false;
+            session.last_activity = self.now();
+            self.store
+                .write(reference, |tx| tx.put_session(&session, self.now()))?;
+        }
+        self.host_activity(reference);
+        Ok(Some(session))
+    }
+
     /// Only the manager's owned launch is stopped; native data and runner records
     /// stay intact. A failed supervisor stop leaves the session eligible for retry.
     pub(super) async fn park(
         &self,
         reference: &str,
         session: &mut SessionRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<(), Error> {
         let Some(host) = session.host.as_ref() else {
             return Ok(());
         };
-        self.host.stop(&session.key, &host.id).await?;
+        self.session_io(reference, guard, self.host.stop(&session.key, &host.id))
+            .await??;
         session.parked = true;
         self.store
             .write(reference, |tx| tx.put_session(session, self.now()))?;
@@ -202,7 +238,11 @@ impl Runner {
 
     /// A watcher-only check over indexed live records and the bounded transport
     /// state, never the transcript or the list of historical runs and deliveries.
-    pub(super) async fn park_if_idle(&self, reference: &str) -> Result<(), Error> {
+    pub(super) async fn park_if_idle(
+        &self,
+        reference: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<(), Error> {
         let Some(mut session) = self
             .store
             .snapshot(reference, |tx| tx.session::<SessionRecord>())?
@@ -246,13 +286,17 @@ impl Runner {
         })?;
         if !pending
             && matches!(
-                self.host
-                    .state(&session.key, &session.host.as_ref().unwrap().id)
-                    .await,
+                self.session_io(
+                    reference,
+                    guard,
+                    self.host
+                        .state(&session.key, &session.host.as_ref().unwrap().id)
+                )
+                .await?,
                 Ok((host::HostState::Idle, _))
             )
         {
-            self.park(reference, &mut session).await?;
+            self.park(reference, &mut session, guard).await?;
         }
         Ok(())
     }
