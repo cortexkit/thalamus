@@ -965,6 +965,31 @@ async fn cut_retires_sources_below_its_first_ordinal() {
 }
 
 #[tokio::test]
+async fn a_ready_cut_preserves_session_changes_after_preparation() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    h.read().await;
+    let key = h.session_ref();
+    h.deliver(&h.summary_view(1, 0, true).await).await;
+    let mut latest = h.f.runner.session(&key).unwrap().unwrap();
+    latest.retention = Some(7);
+    latest.last_activity += 7;
+    h.f.runner
+        .store
+        .write(&key, |tx| tx.put_session(&latest, 1_000_000))
+        .unwrap();
+    let cut = h.f.runner.cut(&key).await.unwrap();
+    assert!(cut["lineage"].is_string(), "{cut}");
+    let active = h.f.runner.session(&key).unwrap().unwrap();
+    assert_eq!(
+        active.retention,
+        Some(7),
+        "a cut cannot restore the prepared session's older policy"
+    );
+    assert_eq!(active.last_activity, latest.last_activity);
+}
+
+#[tokio::test]
 async fn render_sequence_survives_typed_writes_restart_and_backup_restore() {
     let h = compaction_tests::hosted();
     h.admit().await;

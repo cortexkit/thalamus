@@ -723,6 +723,22 @@ impl Runner {
             summary_mid: pending.cut.summary_mid.clone(),
             tail_mid: (!pending.cut.first_mid.is_empty()).then(|| pending.cut.first_mid.clone()),
         };
+        // Only lineage and Setup were staged. A send may have changed retention,
+        // activity or the resumed host after preparation; do not roll those back.
+        let prepared = &pending.session;
+        let mut next = current.clone();
+        next.lineage = prepared.lineage.clone();
+        next.lineage_generation = prepared.lineage_generation;
+        next.descends_from = prepared.descends_from.clone();
+        next.setup_lineage = prepared.setup_lineage.clone();
+        next.setup_failure = prepared.setup_failure.clone();
+        if let (Some(record), Some(setup)) = (&mut next.compaction, &prepared.compaction) {
+            record.setup = setup.setup.clone();
+            record.tag_floor = record.tag_floor.max(setup.tag_floor);
+            record.notice_floor = record.notice_floor.max(setup.notice_floor);
+            record.applied_floor = record.applied_floor.max(setup.applied_floor);
+        }
+        pending.session = next;
         if let Some(notice) = &pending.empty_notice {
             compaction
                 .marker_written(
