@@ -153,7 +153,9 @@ test("resync_keeps_the_model_trace_without_confirming_old_delivery_controls", as
   const frame={lineage:"root",messages:[],steps:[{included_through_mid:"old",steers:["old-send"],model_input}]};
   queue.enqueue({...frame,replay:()=>frame});
   await queue.idle();
-  assert.deepEqual(batches.at(-1).steps,[{model_input}]);
+  assert.deepEqual(batches[0].steps,[{model_input}]);
+  assert.deepEqual(batches.at(-1).steps,[{included_through_mid:"old"}]);
+  assert.ok(batches.every((batch)=>batch.steps.every((step)=>!(step.steers?.length||step.landings?.length||step.staged?.length||step.withdrawn?.length))));
   queue.close();
 });
 

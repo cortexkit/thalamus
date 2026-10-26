@@ -531,3 +531,22 @@ test("render_reports_remain_pending_through_ack_and_survive_replaced_batches", a
   assert.equal(queue.pendingRenders, false);
   queue.close();
 });
+
+
+test("a_resync_ack_does_not_strand_its_unconfirmed_render_report", async () => {
+  const calls = [];
+  const queue = createQueue({ client: { async batch(batch) {
+    calls.push(batch);
+    return { accepted: true, assigned: batch.messages.map(({ mid }, ordinal) => ({ mid, ordinal })) };
+  } } });
+  queue.configure({ lineage: "root" });
+  const step = { included_through_mid: "u", steers: ["old-control"] };
+  queue.resync({ lineage: "root", reason: "plugin_restart", messages: [{ info: { id: "u", role: "user" }, parts: [{ type: "text", text: "u" }] }] });
+  queue.enqueue({ messages: [], steps: [step], replay: () => ({ messages: [], steps: [] }) });
+  await queue.idle();
+  assert.equal(queue.pendingRenders, false, "a completed resync must flush the remaining render fence");
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].steps, []);
+  assert.deepEqual(calls[1].steps, [{ included_through_mid: "u" }]);
+  queue.close();
+});

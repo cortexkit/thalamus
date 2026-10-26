@@ -46,13 +46,15 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
   let renderGeneration = 0;
   const renderReports = new Map();
   const acknowledgedRenders = new WeakSet();
+  const renderOnly = (step) => stampRender(step, { included_through_mid: step.included_through_mid,
+    ...(step.cut_declined ? { cut_declined: true } : {}) });
   const withRenders = (batch) => {
     for (const step of batch.steps ?? []) {
       const id = renderIdentities.get(stampRender(step));
       if (!id || acknowledgedRenders.has(id)) continue;
       const existing = renderReports.get(id);
-      if (existing) existing.step = step;
-      else renderReports.set(id, { step, generation: ++renderGeneration });
+      if (existing) existing.step = existing.resynced ? renderOnly(step) : step;
+      else renderReports.set(id, { step: report ? renderOnly(step) : step, resynced: !!report, generation: ++renderGeneration });
     }
     return { ...batch, renderThrough: renderGeneration };
   };
@@ -105,6 +107,7 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
       let pending = overflow ? replayNow() : latest;
       latest = null;
       while (!closed && pending) {
+        if (report) for (const entry of renderReports.values()) { entry.resynced = true; entry.step = renderOnly(entry.step); }
         if (report) pending = { lineage: report.lineage, snapshot: report, messages: report.messages.map((message) => ({ mid: message.info.id, message, tags: [] })),
           // Resync must not confirm old delivery controls, but its diagnostic
           // window still describes a real request and must survive this replay.
@@ -229,6 +232,9 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
         } while (position < source.length);
         pending = overflow ? replayNow() : latest;
         latest = null;
+        // A resync acknowledges data, not render reports. Send any remaining
+        // render-only reports once, even if replay has no messages or steps.
+        if (!pending && snapshot && !report && renderReports.size) pending = withRenders({ messages: [], steps: [] });
       }
     } catch (error) {
       if (!closed) {
