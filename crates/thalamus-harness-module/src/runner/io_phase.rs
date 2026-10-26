@@ -11,6 +11,12 @@ struct Version {
     applied: Option<Value>,
 }
 
+enum Scope {
+    Window,
+    Setup,
+    Host,
+}
+
 #[derive(Debug)]
 pub(super) struct Stale;
 impl std::fmt::Display for Stale {
@@ -70,7 +76,8 @@ impl Runner {
         guard: &mut Option<SessionGuard>,
         work: impl std::future::Future<Output = T>,
     ) -> Result<T, crate::Error> {
-        self.session_io_check(reference, guard, work, false).await
+        self.session_io_check(reference, guard, work, Scope::Window)
+            .await
     }
 
     pub(super) async fn session_io_identity<T>(
@@ -79,7 +86,20 @@ impl Runner {
         guard: &mut Option<SessionGuard>,
         work: impl std::future::Future<Output = T>,
     ) -> Result<T, crate::Error> {
-        self.session_io_check(reference, guard, work, true).await
+        self.session_io_check(reference, guard, work, Scope::Setup)
+            .await
+    }
+
+    /// Host policy reads do not depend on a rendered view or its publication
+    /// progress. Their target must still be the same live session when they finish.
+    pub(super) async fn session_io_host<T>(
+        &self,
+        reference: &str,
+        guard: &mut Option<SessionGuard>,
+        work: impl std::future::Future<Output = T>,
+    ) -> Result<T, crate::Error> {
+        self.session_io_check(reference, guard, work, Scope::Host)
+            .await
     }
 
     async fn session_io_check<T>(
@@ -87,7 +107,7 @@ impl Runner {
         reference: &str,
         guard: &mut Option<SessionGuard>,
         work: impl std::future::Future<Output = T>,
-        identity_only: bool,
+        scope: Scope,
     ) -> Result<T, crate::Error> {
         assert!(
             guard.is_some(),
@@ -98,11 +118,12 @@ impl Runner {
         let value = work.await;
         *guard = Some(self.lock(reference).await);
         let after = self.io_version(reference)?;
-        if if identity_only {
-            after.session != before.session || after.applied != before.applied
-        } else {
-            after != before
-        } {
+        let changed = match scope {
+            Scope::Window => after != before,
+            Scope::Setup => after.session != before.session || after.applied != before.applied,
+            Scope::Host => after.session != before.session,
+        };
+        if changed {
             return Err(Box::new(Stale));
         }
         Ok(value)

@@ -965,6 +965,86 @@ async fn cut_retires_sources_below_its_first_ordinal() {
 }
 
 #[tokio::test]
+async fn a_send_survives_cut_preparation_during_its_host_limit_read() {
+    let h = compaction_tests::hosted();
+    let (reply, original, cut) = send_during_cut_preparation(&h, false).await;
+    assert!(cut.is_none());
+    let reply = reply.expect("preparing a view does not invalidate the host's limits");
+    assert!(reply["run_id"].is_string(), "{reply}");
+    assert_eq!(
+        h.f.runner
+            .session(&h.session_ref())
+            .unwrap()
+            .unwrap()
+            .lineage,
+        original
+    );
+}
+
+#[tokio::test]
+async fn a_send_refuses_a_new_lineage_during_its_host_limit_read() {
+    let h = compaction_tests::hosted();
+    let (reply, original, cut) = send_during_cut_preparation(&h, true).await;
+    let cut = cut.unwrap();
+    assert_ne!(cut["lineage"], original);
+    let error = reply.unwrap_err();
+    assert_eq!(error.code, "transient");
+    assert_eq!(
+        h.f.runner
+            .session(&h.session_ref())
+            .unwrap()
+            .unwrap()
+            .lineage,
+        cut["lineage"]
+    );
+    let sends: Vec<SendRecord> =
+        h.f.runner
+            .store
+            .snapshot(&h.session_ref(), |tx| tx.sends())
+            .unwrap();
+    assert_eq!(
+        sends.len(),
+        1,
+        "a stale host lookup cannot admit another send"
+    );
+}
+
+async fn send_during_cut_preparation(
+    h: &compaction_tests::Hosted,
+    activate: bool,
+) -> (Result<Value, Refusal>, String, Option<Value>) {
+    h.admit().await;
+    h.read().await;
+    let key = h.session_ref();
+    let original = h.f.runner.session(&key).unwrap().unwrap().lineage;
+    let view = h.summary_view(1, 0, true).await;
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (resume, released) = tokio::sync::oneshot::channel();
+    *h.f.host.pause_next_ceiling.lock().unwrap() = Some((entered, released));
+    let runner = h.f.runner.clone();
+    let send = tokio::spawn(async move {
+        runner
+            .send(
+                &owner(),
+                json!({"prompt":"next turn", "send_id":"after-preparation"}),
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+        .await
+        .expect("send did not reach its host limit lookup")
+        .unwrap();
+    h.deliver(&view).await;
+    let cut = if activate {
+        Some(h.f.runner.cut(&key).await.unwrap())
+    } else {
+        None
+    };
+    resume.send(()).unwrap();
+    (send.await.unwrap(), original, cut)
+}
+
+#[tokio::test]
 async fn a_cut_succeeds_while_a_background_finished_read_is_in_flight() {
     let h = compaction_tests::hosted();
     h.admit().await;

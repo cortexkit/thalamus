@@ -456,7 +456,7 @@ impl Runner {
         if let Some(name) = REFUSED_FIELDS.iter().find(|f| object.contains_key(**f)) {
             return Err(Refusal::invalid(*name));
         }
-        self.session_io(
+        self.session_io_host(
             &session_ref,
             &mut _guard,
             self.check_uploads(&session_ref, record.as_ref(), &object),
@@ -472,7 +472,7 @@ impl Runner {
         if let Some(session) = record.as_ref().filter(|s| s.expired_at.is_none()) {
             if let Some(host) = &session.host {
                 let ceiling = match self
-                    .session_io(
+                    .session_io_host(
                         &session_ref,
                         &mut _guard,
                         self.host.context_ceiling(&session.key, &host.id),
