@@ -10,6 +10,55 @@ use thalamus_app_reader::source::SENDER_UNKNOWN;
 
 const SAMPLES: &str = "../thalamus-app-reader/test-vectors/phone-session-facts-v2";
 
+fn last_run() -> Value {
+    json!({"runId":"r1", "state":"active"})
+}
+
+#[tokio::test]
+async fn last_run_facts_are_codes_only_on_pages_claims_details_and_watches() {
+    let route = FakeRoute::new();
+    *route.run_state.lock().unwrap() = Value::Null;
+    let app = sending(&route);
+    let without = page(&app, params()).await;
+    for reply in [
+        without.clone(),
+        details(&app).await,
+        page(&app, claim(&without, "m20", "m21")).await,
+    ] {
+        assert!(reply.get("lastRun").is_none(), "{reply}");
+    }
+    for (state, reason) in [
+        ("error", Some("provider_error")),
+        ("future_state", Some("future_reason")),
+        ("completed", None),
+    ] {
+        *route.run_state.lock().unwrap() = json!({"run_id":"failed-run", "state":state, "reason":reason,
+            "message":"PRIVATE MESSAGE", "provider_body":"PRIVATE BODY",
+            "error":{"class":"permanent", "retry_after_secs":10, "message":"PRIVATE ERROR"}});
+        let mut expected = json!({"runId":"failed-run", "state":state});
+        if let Some(reason) = reason {
+            expected["reason"] = json!(reason);
+        }
+        let newest = page(&app, params()).await;
+        let request = claim(&newest, "m20", "m21");
+        let watch: Value = serde_json::from_slice(
+            &crate::app_reader::tests::serve(&app, crate::app_reader::TRANSCRIPT_WATCH, &request)
+                .await,
+        )
+        .unwrap();
+        for reply in [
+            newest,
+            page(&app, request).await,
+            details(&app).await,
+            watch,
+        ] {
+            let reply = reply.get("result").unwrap_or(&reply);
+            assert_eq!(reply["lastRun"], expected, "{reply}");
+            assert!(!reply.to_string().contains("PRIVATE"), "{reply}");
+        }
+    }
+}
+
 fn model() -> Value {
     json!({"provider":"anthropic", "model":"claude-opus-4-1", "variant":"thinking"})
 }
@@ -188,7 +237,7 @@ async fn session_details_reads_one_head_and_no_messages() {
     let reply = details(&app).await;
     assert_eq!(
         reply,
-        json!({"model":model(), "usage":usage(), "sender":grant(), "incarnation":"log-7f3a"})
+        json!({"model":model(), "usage":usage(), "sender":grant(), "incarnation":"log-7f3a", "lastRun":last_run()})
     );
     let methods: Vec<_> = route
         .calls
@@ -204,7 +253,10 @@ async fn session_details_reads_one_head_and_no_messages() {
         clear_head(&route, key);
     }
     let heads = calls(&route, "session.head");
-    assert_eq!(details(&app).await, json!({SENDER_UNKNOWN: true}));
+    assert_eq!(
+        details(&app).await,
+        json!({SENDER_UNKNOWN: true, "lastRun":last_run()})
+    );
     assert_eq!(calls(&route, "session.head"), heads + 1);
     assert_eq!(calls(&route, "session.read"), 0);
 
@@ -214,7 +266,10 @@ async fn session_details_reads_one_head_and_no_messages() {
     huge["steps"] = json!(1_u64 << 53);
     set_head(&route, "usage", huge);
     set_head(&route, "incarnation", json!("x".repeat(129)));
-    assert_eq!(details(&app).await, json!({SENDER_UNKNOWN: true}));
+    assert_eq!(
+        details(&app).await,
+        json!({SENDER_UNKNOWN: true, "lastRun":last_run()})
+    );
 
     let refused = |params: Value| {
         let app = app.clone();
@@ -528,6 +583,22 @@ async fn the_session_fact_samples_are_what_the_handlers_answer() {
         recorded_sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(&recorded)));
         let mut expected: Value = serde_json::from_slice(&recorded).unwrap();
         super::part_keys::add_recorded_completion(&mut expected);
+        // May-not-send replies carry neither sender member, so handler paths name these samples.
+        let session_fact_replies = [
+            "newest-page-model.json",
+            "matched-claim-model.json",
+            "details-usage.json",
+            "details-no-usage.json",
+            "details-no-grant.json",
+            "details-sender-refused.json",
+            "newest-page-network.json",
+        ];
+        if session_fact_replies.contains(name) {
+            super::part_keys::add_recorded_last_run(
+                &mut expected,
+                &json!({"run_id":"r1", "state":"active"}),
+            );
+        }
         assert_eq!(
             serde_json::to_string(&expected).unwrap(),
             serde_json::to_string(reply).unwrap(),

@@ -964,6 +964,7 @@ impl BrocaSource {
                 .filter(|usage| usage.consistent())
                 .map(|usage| serde_json::to_value(usage).expect("session usage serializes")),
             sender,
+            last_run: meta.last_run_state,
         })
     }
 

@@ -63,6 +63,10 @@ const RESYNC_DECORATIONS: &[&str] = &[
     "timing",
     "version",
     "historyVersion",
+    "model",
+    "sender",
+    crate::source::SENDER_UNKNOWN,
+    "lastRun",
 ];
 
 /// What the transport supplies to [`run`].
@@ -251,6 +255,10 @@ async fn oversize_transcript<H: TranscriptWatchHost>(
             "activity",
             "activityAtMs",
             "historyVersion",
+            "model",
+            "sender",
+            crate::source::SENDER_UNKNOWN,
+            "lastRun",
         ] {
             if let Some(value) = newest.get(field) {
                 reply[field] = value.clone();
@@ -374,6 +382,7 @@ pub struct TranscriptEmitted {
     turns_since_page: bool,
     activity: Option<Value>,
     history_version: Option<Value>,
+    last_run: Option<Value>,
 }
 
 impl TranscriptEmitted {
@@ -389,6 +398,10 @@ impl TranscriptEmitted {
         // An unchanged page under a new history counter still invalidates the
         // client's old claim; content-only suppression must not hide that reset.
         if reply.get("historyVersion") != self.history_version.as_ref() {
+            return true;
+        }
+        // A failed run can leave both the transcript and idle activity unchanged.
+        if reply.get("lastRun") != self.last_run.as_ref() {
             return true;
         }
         match reply.get("claim").and_then(Value::as_str) {
@@ -416,6 +429,7 @@ impl TranscriptEmitted {
         self.any = true;
         self.activity = reply.get("activity").cloned();
         self.history_version = reply.get("historyVersion").cloned();
+        self.last_run = reply.get("lastRun").cloned();
         match reply.get("claim").and_then(Value::as_str) {
             Some("matched") => {
                 if reply

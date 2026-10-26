@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use cortexkit_role_llm_runner::read::LastRunState;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::watch;
@@ -125,6 +126,17 @@ pub struct Head {
     /// The session's durable spend in the runner's own shape. `None` means unknown.
     pub usage: Option<Value>,
     pub sender: SendGrant,
+    pub last_run: Option<LastRunState>,
+}
+
+/// Only runner codes reach the phone, never provider messages or diagnostic bodies.
+pub fn last_run_value(run: &LastRunState) -> Value {
+    let mut value = json!({"runId": run.run_id, "state": run.state});
+    if let Some(reason) = &run.reason {
+        value["reason"] = json!(reason);
+    }
+    // The head does not carry an error classification, so no error is inferred.
+    value
 }
 
 impl Head {
@@ -140,12 +152,15 @@ impl Head {
 
     /// The session facts every newest page and every turn-carrying claim reply
     /// repeats from the head read in the same request: the next send's model and
-    /// whether the app may send.
+    /// whether the app may send, and the most recent run's outcome.
     pub(crate) fn describe_session(&self, reply: &mut Value) {
         if let Some(model) = &self.model {
             reply["model"] = model.clone();
         }
         self.sender.write(reply);
+        if let Some(run) = &self.last_run {
+            reply["lastRun"] = last_run_value(run);
+        }
     }
 }
 

@@ -156,6 +156,16 @@ async fn the_part_key_samples_are_what_the_handlers_answer() {
         let recorded = std::fs::read(root.join(name)).unwrap();
         let mut expected = parse(&recorded);
         add_recorded_completion(&mut expected);
+        // May-not-send replies carry neither sender member, so handler paths name these samples.
+        if [
+            "01-page-newest.reply.json",
+            "02-claim-behind.reply.json",
+            "03-watch-behind.notice-1.json",
+        ]
+        .contains(&name.as_str())
+        {
+            add_recorded_last_run(&mut expected, &json!({"run_id":"r1", "state":"active"}));
+        }
         assert_eq!(
             expected.to_string(),
             String::from_utf8_lossy(bytes),
@@ -444,6 +454,17 @@ pub(super) fn add_recorded_completion(value: &mut Value) {
     }
 }
 
+/// The recordings predate this optional session fact; only the expectation is enriched.
+pub(super) fn add_recorded_last_run(value: &mut Value, run: &Value) {
+    let run = serde_json::from_value(run.clone()).unwrap();
+    let body = if value.get("result").is_some() {
+        &mut value["result"]
+    } else {
+        value
+    };
+    body["lastRun"] = thalamus_app_reader::source::last_run_value(&run);
+}
+
 /// Replaying the v1 recording's requests through today's handlers gives the
 /// recorded bytes once part identities are removed and completion metadata is
 /// added to the expectation. No existing member changed its value or order, except
@@ -477,6 +498,18 @@ async fn without_part_identities_the_v1_replies_are_the_recorded_bytes() {
         without_part_identity(&mut reply);
         let mut expected = parse(&recorded);
         add_recorded_completion(&mut expected);
+        // May-not-send replies carry neither sender member; the older-page path is excluded.
+        if [
+            "01-page-newest",
+            "03-claim-current",
+            "04-claim-behind",
+            "05-watch-current",
+            "06-watch-behind",
+        ]
+        .contains(&name)
+        {
+            add_recorded_last_run(&mut expected, &json!({"run_id":"r1", "state":"completed"}));
+        }
         assert_eq!(
             String::from_utf8_lossy(&serde_json::to_vec(&reply).unwrap()),
             expected.to_string(),

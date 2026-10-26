@@ -27,6 +27,7 @@ struct State {
     rewrite_at: Option<usize>,
     wrong_delta_version: bool,
     exact_unavailable: bool,
+    last_run: Option<cortexkit_role_llm_runner::read::LastRunState>,
 }
 
 struct FakeSource {
@@ -52,6 +53,7 @@ impl FakeSource {
                 rewrite_at: None,
                 wrong_delta_version: false,
                 exact_unavailable: false,
+                last_run: None,
             }),
             changes,
             newest_reads: AtomicUsize::new(0),
@@ -110,6 +112,7 @@ impl TranscriptSource for FakeSource {
             activity_token: None,
             history_version: state.history_version,
             lineage_id: state.lineage.clone(),
+            last_run: state.last_run.clone(),
             input: InputCapability {
                 attachments: Attachments::Yes,
                 mime_types: Some(vec!["image/png".into()]),
@@ -588,6 +591,31 @@ async fn source_errors_and_request_refusals_keep_their_codes() {
     )
     .await;
     assert_eq!(zero["error"]["code"], "claim_limit_zero");
+}
+
+#[tokio::test(start_paused = true)]
+async fn last_run_changes_emit_even_when_idle_and_survive_oversize_resync() {
+    let source = FakeSource::new("broca", 3, 10, true);
+    let reader = Arc::new(TranscriptReader::default());
+    let baseline = read(&reader, &source, json!({"session":"s"})).await;
+    let mut running = Running::start(source.clone(), reader.clone(), claim_for(&baseline));
+    let notice = running.next().await;
+    assert!(notice.get("lastRun").is_none());
+    let run = json!({"run_id":"r2", "state":"error", "reason":"provider_error"});
+    source.state.lock().unwrap().last_run = Some(serde_json::from_value(run).unwrap());
+    source.notify();
+    let expected = json!({"runId":"r2", "state":"error", "reason":"provider_error"});
+    let notice = running.next().await;
+    assert_eq!(notice["lastRun"], expected);
+    assert_eq!(notice["activity"], "idle");
+    assert!(notice["newTurns"].as_array().unwrap().is_empty());
+    source.append(3, 90_000);
+    let oversized = running.next().await;
+    assert_eq!(oversized["lastRun"], expected);
+    assert!(oversized["resync"].is_object(), "{oversized}");
+    assert!(oversized["resync"].get("lastRun").is_none());
+    assert!(serde_json::to_vec(&oversized).unwrap().len() <= NOTICE_BOUND);
+    running.end().await;
 }
 
 #[tokio::test(start_paused = true)]
