@@ -20,6 +20,24 @@ probe="$root/probes/harness-llm-runner-conformance"
 cp "$probe/Cargo.lock" "$work/original.lock"
 cleanup() {
     cp "$work/original.lock" "$probe/Cargo.lock"
+    python3 - "$work/scratch" "$evidence" <<'PY'
+import pathlib, sys
+root, evidence = map(pathlib.Path, sys.argv[1:])
+selected = []
+for path in root.rglob('*'):
+    if path.is_symlink() or not path.is_file() or not ('.log' in path.name or 'stderr' in path.name or 'logs' in path.parts):
+        continue
+    try:
+        with path.open(errors='replace') as stream:
+            for line in stream:
+                if 'native cut declined' in line or 'THALAMUS_CUT_WAIT' in line or 'native cut marker write failed' in line:
+                    selected.append(f'{path.relative_to(root)}: {line.rstrip()}')
+    except OSError as error:
+        selected.append(f'cut trace unavailable for {path.relative_to(root)}: {error}')
+text = '\n'.join(selected).replace(str(root), '<scratch>') + '\n'
+(evidence / 'cut-trace.log').write_text(text)
+print('FILTERED_KIT_CUT_TRACE ' + text, flush=True)
+PY
     rm -rf "$work"
 }
 trap cleanup EXIT

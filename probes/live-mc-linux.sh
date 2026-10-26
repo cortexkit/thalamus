@@ -52,9 +52,11 @@ cp "$fixture" "$work/context-v103.db"
 export CK_MC_CONTEXT_FIXTURE="$work/context-v103.db"
 printf '%s  %s\n' "${pins[2]}" "$CK_MC_CONTEXT_FIXTURE" | sha256sum --check
 
-# Both checkouts are job-private; neither clone nor build writes into the source attachment.
-git -c advice.detachedHead=false clone --quiet --no-hardlinks --no-checkout "$source" "$work/mc"
-git -C "$work/mc" checkout --quiet --detach "$mc_pin"
+# Both checkouts are job-private; fetches and builds never write into the supplied repository or bundle.
+# Fetch the pin explicitly: a valid bundle may advertise only remote-tracking refs.
+git init --quiet "$work/mc"
+git -C "$work/mc" fetch --quiet --no-tags "$source" "$mc_pin"
+git -C "$work/mc" checkout --quiet --detach FETCH_HEAD
 [[ $(git -C "$work/mc" rev-parse HEAD) == "$mc_pin" ]]
 git clone --quiet --filter=blob:none --no-checkout "${pins[5]}" "$work/sub"
 git -C "$work/sub" checkout --quiet --detach "$sub_pin"
@@ -172,7 +174,7 @@ for root in roots:
     for path in logs:
         lines = path.read_text(errors='replace').splitlines()
         out.append(f'KEPT_LOG {path.relative_to(root)}: {len(lines)} lines')
-        out.extend(line for line in lines if re.search(r'\b(?:WARN|ERROR|SESSION_LOCK_HOLD|SESSION_LOCK_BUSY)\b', line, re.I))
+        out.extend(line for line in lines if re.search(r'\b(?:WARN|ERROR|SESSION_LOCK_HOLD|SESSION_LOCK_BUSY|THALAMUS_CUT_WAIT|native cut declined)\b', line, re.I))
         if failed:
             out.append(f'LAST_80 {path.relative_to(root)}')
             out.extend(lines[-80:])

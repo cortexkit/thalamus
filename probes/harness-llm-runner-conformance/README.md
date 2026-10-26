@@ -684,7 +684,7 @@ The probe then releases the response and compares the rendered tag prefixes to t
 tags. It stops on a failed fold check, preserving evidence rather than proceeding to
 overflow and restart scenarios after a missing cut or other failure.
 
-The Linux driver builds Magic Context at `25033e7e2602e16f2e3a8032691698de9152ca4f`
+The Linux driver builds Magic Context at `7d33f2de9277ca60be9bd93856a276e8a986a55d`
 (`ck-mc 0.49.19`, with llm-runner 0.7.0) in a job-private checkout, stamps
 `MC_BUILD_SHA` from that checkout, then checks
 `ck-mc --version` and `--print-fences` (`context.db=103 store.db=74`) before use.
@@ -712,7 +712,7 @@ current HEAD need a source bundle exported locally first. This only reads the si
 all Git writes go into this worktree's private scratch or the untracked bundle:
 
 ```sh
-mc_pin=25033e7e2602e16f2e3a8032691698de9152ca4f
+mc_pin=7d33f2de9277ca60be9bd93856a276e8a986a55d
 MC_SOURCE=/absolute/path/to/magic-context
 mkdir -p target/scratch/mc-source probes/live-mc/source
 git -C target/scratch/mc-source init --quiet

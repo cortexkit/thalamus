@@ -27,7 +27,7 @@ use std::{
 /// Source revision and schema fences replace the staged Mach-O checksum: a Linux
 /// build of the same source has different bytes. The fixture is still checked by
 /// checksum and only ever copied, never opened in place.
-pub const MC_REVISION: &str = "25033e7e2602e16f2e3a8032691698de9152ca4f";
+pub const MC_REVISION: &str = "7d33f2de9277ca60be9bd93856a276e8a986a55d";
 pub const MC_VERSION: &str = "ck-mc 0.49.19";
 pub const MC_FENCES: &str = "context.db=103 store.db=74";
 pub const MC_FIXTURE_SHA256: &str =
