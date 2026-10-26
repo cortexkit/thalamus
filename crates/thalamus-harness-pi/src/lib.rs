@@ -6,13 +6,11 @@
 //! and re-measured for the pinned Pi 1.3.0 in
 //! `.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`.
 //!
-//! Three parts, kept in separate modules so they can be built and reviewed independently:
+//! Host-facing parts are kept in separate modules:
 //! `host` owns one private Pi RPC child per session (agent directory, environment,
 //! version check, process identity and the stop ladder), `rpc` is the JSONL client over
-//! that child's stdio, and `runner` drives sessions through it and records every
-//! delivery in the receipt ledger.
+//! that child's stdio, and `supervised` supplies host lifecycle control for the generic runner.
 
 pub mod host;
 pub mod rpc;
-pub mod runner;
 pub mod supervised;

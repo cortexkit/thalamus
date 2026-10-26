@@ -148,14 +148,9 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_OPENCODE_BIN (1.18.35): native tools off and on through the private host's
     # bridge, with a loopback fake model and a fake tool provider.
     "thalamus-harness-module opencode::tests::real_opencode_native_tools_off_and_on_provider_envelope",
-    # THALAMUS_OPENCODE2_BIN: a private OpenCode 2.0.26 (probes/opencode2/install.sh), driven
-    # with probes/opencode2/host.py's scripted model on a private port and scratch root.
-    "thalamus-harness-opencode runner_v2::live_tests::real_opencode2_runner_private_host",
     # THALAMUS_PI_BIN: the pinned Pi 1.3.0 release, on a private agent dir against the probes'
     # loopback fake provider (probes/pi/mock_provider.py); never the operator's ~/.pi.
     "thalamus-harness-pi host::tests::real_pi_private_host",
-    # THALAMUS_PI_BIN: Pi 1.3.0 with a private agent dir; probes/pi/mock_provider.py is the model.
-    "thalamus-harness-pi runner::live_tests::real_pi_runner_delivery_turns_and_interrupt",
     # THALAMUS_CLAUDE_BIN: Claude Code 2.1.291 with private HOME/config and the loopback
     # fake_provider.mjs as the model; init, idle EOF, and cleanup of a busy Claude process
     # left orphaned after its owner died. No real provider usage or billing is consumed.

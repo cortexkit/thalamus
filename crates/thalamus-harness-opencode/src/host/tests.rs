@@ -1781,6 +1781,35 @@ async fn real_opencode2_private_host() {
     let (status, body) = http(record.port, None, "GET", "/global/health", None).await;
     assert_eq!(status, 200);
     assert!(serde_json::from_slice::<serde_json::Value>(&body).is_err());
+    // A ready server is not session admission: the shipped bridge must authenticate
+    // the session's creation with the module before the session can be used.
+    let (status, body) = http(
+        record.port,
+        Some(&password),
+        "POST",
+        "/api/session",
+        Some(serde_json::json!({"title":"host qualification"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let session: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let session_id = session["data"]["id"].as_str().unwrap();
+    assert!(!session_id.is_empty());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if rig
+                .bridge_calls()
+                .await
+                .iter()
+                .any(|call| call["path"] == "/bridge/v2/admit" && call["authorized"] == true)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the bridge never admitted the created session");
     host.shutdown().await.unwrap();
     assert!(read_identity(record.process.pid).unwrap().is_none());
     assert!(fixture.records().is_empty());

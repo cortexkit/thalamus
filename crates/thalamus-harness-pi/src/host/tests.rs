@@ -1339,6 +1339,10 @@ async fn real_pi_private_host() {
     // Ready, then stdin close: Pi exits 0 and kills its tool child itself.
     let id = new_session_id();
     let (mut host, stdio) = fixture.start(SessionStart::Open(id.clone())).await.unwrap();
+    assert_eq!(
+        identity::read_identity(host.record().process.pid).unwrap(),
+        Some(host.record().process.clone())
+    );
     let PiStdio {
         mut stdin,
         stdout,
@@ -1355,6 +1359,13 @@ async fn real_pi_private_host() {
     );
     assert_eq!(exit.await.code, Some(0));
     gone(tool).await;
+    assert_eq!(
+        fs::read_dir(fixture.config.launch_dir.join("home"))
+            .unwrap()
+            .count(),
+        0,
+        "Pi wrote into HOME"
+    );
     drop(lines);
     drop(stdin);
 

@@ -1,10 +1,8 @@
-# OMP launch, RPC edge and reconciliation runner
+# OMP launch and RPC transport
 
-This crate is **default-off and not registered in the harness module**. It supplies the first
-three OMP adapter slices, not Magic Context support, a tool bridge, or release qualification.
-The runner uses `thalamus-harness`'s Adapter contract, ledger, receipts and module-held queue
-states; currentness/admission/clock interfaces follow the Pi runner. The shared identity is
-`omp`, never a Pi alias.
+This crate is **default-off and not registered in the harness module**. It supplies private
+OMP launch and RPC transport, not a conversation runner, Magic Context support, a tool bridge,
+or release qualification. The shared identity is `omp`, never a Pi alias.
 
 The exact accepted pair is **`omp/18.11.1` and Bun `1.4.2`**. The retained probes measured
 launch, hook refusal and RPC behavior on that pair, not a semver range; see
@@ -34,8 +32,6 @@ global `omp` launcher. Both version probes use the private environment and owned
   value. OMP caches shell environments, so deleting an environment secret would be too late.
 - Readiness additionally requires the exact v1 advertisement and a safe `get_state`.
   Native generated id/file mapping is persisted without choosing/replacing an OMP id.
-   The runner persists the pair beside its independent ledger session id and resumes only
-   the recorded file. Its Launcher interface is deliberately not wired to module management.
 - A private shell supervisor preserves a live kernel group identity even after Bun exits.
   Stop closes stdin, waits 50 ms, attempts group TERM, waits 50 ms, and always attempts
   identity-checked group KILL, including startup error, timeout, EOF and Drop paths. It then
@@ -50,46 +46,6 @@ UI/events never imply admission or settlement. Queue images and truncation flags
 an ack is not durable delivery, and a settlement event is not an outcome or a strong turn end.
 Fixture provenance is in `fixtures/README.md`; it distinguishes recorded wire bytes from
 synthetic projections built using the pinned source schema.
-
-## Delivery and turns
-
-The runner serializes operations per session. It saves a native-entry anchor and one prompt
-correlation id before transitioning the shared receipt to `handed_to_host` and writing stdin.
-A repeated delivery id never resends an uncertain prompt. Acceptance and streaming messages
-are not landing receipts: the runner reopens the recorded native JSONL and matches exact person
-text after the anchor, or notice type + delivery detail + exact bytes. Duplicate rows or
-outstanding equal person texts stay `outcome_unknown`, including across host loss/resume.
-Incomplete files and wrong session headers cannot supply landing evidence.
-
-RPC admission acknowledges accepted input, `prompt_result` reports completion of that specific
-input by correlation id, and whole-session settlement reports that all work is idle. These are
-independent: completing one prompt can leave other prompts or background work running.
-`sessionSettled:false` cannot release a held delivery. `agent_end` never ends a turn.
-`session_settled` must be confirmed by `get_state` (settled, no streaming/compaction/queued
-messages/pending async work), then each queued item is rechecked for currentness before handoff.
-The first handoff reserves activity even before `agent_start`, so only one queued item wakes
-an idle session. Busy steers use native prompt+behavior; bare idle input also wakes OMP,
-unlike Pi. Turn-end quality grades confidence in whole-session quiescence, not answer quality.
-It remains **weak**: fake races do not qualify real extension/background/model paths.
-
-For the design §11 no-run question: local completion and early hook abort reconcile the delivery
-to landed only with exact persisted evidence, otherwise `outcome_unknown` (a terminal callback,
-not a not-sent claim). They emit no invented agent turn. A true no-run `sessionSettled` result
-plus state confirmation can release held work without waiting for an absent settlement event.
-Explicit RPC refusal is `not_sent/adapter_refused`. Actual agent turns derive outcome from
-local interrupt intent, prompt status and the last assistant stop reason.
-
-Interrupt uses the combined `abort_and_restore_queue`, preserving typed records/images and
-truncation flags. Only never-handed module queue items become `withdrawn_by_interrupt`;
-handed native inputs lacking unique identity remain unknown unless native history proves landing.
-Host exit uses the shared `ExitReason`; it is not a synthetic successful turn end.
-
-The public Adapter reports system notices unsupported until full bridge/accounting qualification
-(§3). The lower-level `submit` notice path is available for bridge qualification: it transmits only
-`/thalamus-notice <delivery-id>`, not notice bytes in command arguments. These tests use fake
-authenticated admission, not a production bridge. Launch integration, MC history, native tools,
-optimized transports and owner-death cleanup remain later slices. The existing live test below
-covers the host/RPC boundary, **not this runner**, and has not been run for this implementation.
 
 ## Discovery sources to separate before project execution
 
