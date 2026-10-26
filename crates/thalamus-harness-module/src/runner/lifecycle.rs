@@ -182,6 +182,55 @@ impl Runner {
         Ok(Some(session))
     }
 
+    /// Resume the host without discarding its result for unrelated window or transport updates.
+    /// Merge only the resumed host fields into the current session after I/O.
+    pub(super) async fn awaken_for_read(
+        &self,
+        reference: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<Option<SessionRecord>, Refusal> {
+        let Some(mut session) = self.readable_snapshot(reference)? else {
+            return Ok(None);
+        };
+        if session.parked && session.ended_reason.is_none() {
+            let previous = session.clone();
+            drop(guard.take());
+            let resumed = self.relaunch(reference, &mut session).await;
+            *guard = Some(self.lock(reference).await);
+            let Some(mut current) = self.readable_snapshot(reference)? else {
+                return Ok(None);
+            };
+            if !current.parked || current.ended_reason.is_some() {
+                return Ok(Some(current));
+            }
+            if current.lineage_no != previous.lineage_no
+                || current.launches != previous.launches
+                || current.host.as_ref().map(|h| &h.id) != previous.host.as_ref().map(|h| &h.id)
+            {
+                return Err(Refusal::transient("session host changed; retry"));
+            }
+            if let Err(failure) = resumed {
+                if failure.permanent {
+                    current.ended_reason = Some(failure.reason.clone());
+                    self.store
+                        .write(reference, |tx| tx.put_session(&current, self.now()))?;
+                    return Err(Refusal::new("session_ended", &failure.reason, None));
+                }
+                return Err(Refusal::transient("parked host could not be resumed"));
+            }
+            current.host = session.host;
+            current.host_model = session.host_model;
+            current.launches = session.launches;
+            current.parked = false;
+            current.last_activity = self.now();
+            self.store
+                .write(reference, |tx| tx.put_session(&current, self.now()))?;
+            session = current;
+        }
+        self.host_activity(reference);
+        Ok(Some(session))
+    }
+
     pub(super) async fn awaken_guarded(
         &self,
         reference: &str,

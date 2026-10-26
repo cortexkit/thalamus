@@ -152,6 +152,15 @@ impl Runner {
         &self,
         session: &SessionRecord,
     ) -> Result<HeadInput, Refusal> {
+        let resumed = self.awaken(&session.launch.session_ref).await?;
+        self.model_input_cached(resumed.as_ref().unwrap_or(session))
+            .await
+    }
+
+    pub(super) async fn model_input_cached(
+        &self,
+        session: &SessionRecord,
+    ) -> Result<HeadInput, Refusal> {
         let (Some(host), Some(model)) = (&session.host, &session.host_model) else {
             return Ok(HeadInput::new("unknown"));
         };
@@ -167,9 +176,6 @@ impl Runner {
         {
             return Ok(input.clone());
         }
-        let resumed = self.awaken(&session.launch.session_ref).await?;
-        let session = resumed.as_ref().unwrap_or(session);
-        let host = session.host.as_ref().unwrap();
         match self.host.model_input(&session.key, &host.id, model).await {
             Ok(input) => {
                 self.model_inputs

@@ -495,7 +495,8 @@ recorded process identity; credentials are not persisted in adapter observations
 150,000 finished messages behind a cut needs a host-level import path this
 adapter does not yet have. Kit 0.14.0 `src/cost.rs:54-61,78-85` turns that error
 into N/A for `per_step_cost_scales_with_new_messages`, not FAIL or PASS. The
-repository's separate scaling gate owns the runner cost proof.
+[separate scaling benchmark](../opencode-scaling/README.md#run-it) records the
+runner cost evidence; it does not enforce numeric pass/fail thresholds.
 
 OpenCode 1.18.35's source confirms `noReply` in
 `packages/opencode/src/session/prompt.ts:1494-1520`: the prompt path writes the

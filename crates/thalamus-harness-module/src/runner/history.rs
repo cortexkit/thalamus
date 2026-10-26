@@ -16,6 +16,13 @@ use store::entries::PageFrom;
 
 const PAGE_LIMIT: usize = 200;
 const SEEK_PAGES: usize = 64;
+const HISTORY_RETRIES: usize = 3;
+
+fn history_changing() -> Refusal {
+    // llm-runner's TRANSIENT is retryable: the runner could not answer now for a
+    // reason that may clear by itself, including a briefly unavailable store.
+    Refusal::transient("session history is changing; retry")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +117,28 @@ fn value(raw: &RawValue) -> Result<Value, Refusal> {
 }
 
 impl Runner {
+    async fn history_io<T>(
+        &self,
+        session: &SessionRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        work: impl std::future::Future<Output = T>,
+    ) -> Result<T, Refusal> {
+        assert!(
+            guard.is_some(),
+            "history I/O must start with a guarded snapshot"
+        );
+        drop(guard.take());
+        let result = work.await;
+        *guard = Some(self.lock(&session.launch.session_ref).await);
+        if self
+            .session(&session.launch.session_ref)?
+            .is_none_or(|current| current.history_version != session.history_version)
+        {
+            return Err(history_changing());
+        }
+        Ok(result)
+    }
+
     async fn history_point(
         &self,
         session: &SessionRecord,
@@ -118,8 +147,8 @@ impl Runner {
     ) -> Result<Value, Refusal> {
         let host = session.host.as_ref().ok_or_else(unknown_mid)?;
         let row = self
-            .session_io(
-                &session.launch.session_ref,
+            .history_io(
+                session,
                 guard,
                 self.host.history_message(&session.key, &host.id, mid),
             )
@@ -143,8 +172,8 @@ impl Runner {
         let cursor = before.map(Position::host_cursor);
         let page_limit = limit;
         let (rows, more) = self
-            .session_io(
-                &session.launch.session_ref,
+            .history_io(
+                session,
                 guard,
                 self.host
                     .history_page(&session.key, &host.id, cursor.as_deref(), page_limit),
@@ -404,15 +433,40 @@ impl Runner {
                 "limits",
             ],
         )?;
+        request.mode().map_err(Refusal::invalid)?;
+        let reference = binding.session_ref()?;
+        let mut guard = Some(self.lock(&reference).await);
+        for attempt in 0..=HISTORY_RETRIES {
+            let version = self.session(&reference)?.map(|s| s.history_version);
+            let result = self.history_attempt(binding, &request, &mut guard).await;
+            if self.session(&reference)?.map(|s| s.history_version) == version {
+                return result;
+            }
+            // Only a rewrite invalidates native history. Appends, notices and cuts
+            // can progress while a page is read without restarting the request.
+            if attempt < HISTORY_RETRIES {
+                self.history_read_retries
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.history_changing_refusals
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(history_changing())
+    }
+
+    async fn history_attempt(
+        &self,
+        binding: &Binding,
+        request: &HistoryRequest,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<String, Refusal> {
         let mode = request.mode().map_err(Refusal::invalid)?;
         let reference = binding.session_ref()?;
-        let mut _guard = Some(self.lock(&reference).await);
-        let guard = &mut _guard;
         let Some(session) = self.owned(binding)? else {
             return Ok(serde_json::to_string(&HistoryPage::no_lineage()).expect("page is JSON"));
         };
         let session = self
-            .awaken_guarded(&reference, guard)
+            .awaken_for_read(&reference, guard)
             .await?
             .unwrap_or(session);
         if let Some(at) = session
@@ -421,9 +475,6 @@ impl Runner {
         {
             return Err(Refusal::expired(at));
         }
-        let first = self
-            .store
-            .snapshot(&reference, |tx| tx.window_first(&session.lineage))?;
         let limit = request.limit.unwrap_or(50).clamp(1, PAGE_LIMIT as u64) as usize;
         let cap = request
             .max_bytes
@@ -504,6 +555,14 @@ impl Runner {
                 )
             }
         };
+        // A cut can retire the lineage while native I/O is in flight without
+        // changing history. Use its current window for projection, not another fetch.
+        let session = self
+            .readable_snapshot(&reference)?
+            .ok_or_else(unknown_mid)?;
+        let first = self
+            .store
+            .snapshot(&reference, |tx| tx.window_first(&session.lineage))?;
         let (rows, more, _upper, fetch_count) = if forward {
             let anchor = anchor.as_ref().expect("forward anchor");
             if let Some(replay) = &replay {
@@ -559,6 +618,12 @@ impl Runner {
             self.history_backward(&session, first, anchor.as_ref(), limit, newest, guard)
                 .await?
         };
+        let session = self
+            .readable_snapshot(&reference)?
+            .ok_or_else(unknown_mid)?;
+        let first = self
+            .store
+            .snapshot(&reference, |tx| tx.window_first(&session.lineage))?;
         let raw_positions = rows
             .iter()
             .map(Position::of)
@@ -577,7 +642,7 @@ impl Runner {
             {
                 continue;
             }
-            if let Some(entry) = self.history_entry(&reference, &session, first, row, &request)? {
+            if let Some(entry) = self.history_entry(&reference, &session, first, row, request)? {
                 if newest && entry.ordinal.is_none() {
                     continue;
                 }
@@ -882,9 +947,10 @@ impl Runner {
                 // A bound above the newest retained message is the end of the
                 // surviving transcript; no full-history read is needed to find it.
                 let reference = &session.launch.session_ref;
+                let current = self.readable_snapshot(reference)?.ok_or_else(unknown_mid)?;
                 let newest = self
                     .store
-                    .snapshot(reference, |tx| tx.newest_entry(&session.lineage))?;
+                    .snapshot(reference, |tx| tx.newest_entry(&current.lineage))?;
                 if newest.as_ref().is_none_or(|n| bound.time > n.written_at) {
                     if let Some(best) = best {
                         return Ok(best);
@@ -1025,11 +1091,19 @@ mod tests {
         points: AtomicU64,
         unbounded: AtomicU64,
         overrides: std::sync::Mutex<std::collections::BTreeMap<u64, Value>>,
+        on_read: std::sync::Mutex<Option<ReadHook>>,
     }
+    type ReadHook = Arc<dyn Fn(&str) + Send + Sync>;
     fn mid(n: u64) -> String {
         format!("msg_{n:012}")
     }
     impl PagedHost {
+        fn reading(&self, kind: &str) {
+            let hook = self.on_read.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(kind);
+            }
+        }
         fn row(&self, n: u64) -> Value {
             if let Some(row) = self.overrides.lock().unwrap().get(&n) {
                 return row.clone();
@@ -1045,6 +1119,15 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl Host for PagedHost {
+        async fn model_input(
+            &self,
+            _: &str,
+            _: &SessionId,
+            _: &crate::management::OpenModel,
+        ) -> Result<cortexkit_role_llm_runner::read::HeadInput, Error> {
+            self.reading("model");
+            Ok(cortexkit_role_llm_runner::read::HeadInput::new("yes"))
+        }
         async fn launch(
             &self,
             _: &str,
@@ -1092,6 +1175,7 @@ mod tests {
             _: &SessionId,
             id: &str,
         ) -> Result<Option<Box<RawValue>>, ReadError> {
+            self.reading("point");
             self.points.fetch_add(1, Ordering::SeqCst);
             let n = id.strip_prefix("msg_").and_then(|s| s.parse::<u64>().ok());
             Ok(n.filter(|n| *n < self.end.load(Ordering::SeqCst))
@@ -1104,6 +1188,7 @@ mod tests {
             before: Option<&str>,
             limit: usize,
         ) -> Result<(Vec<Box<RawValue>>, bool), ReadError> {
+            self.reading("page");
             self.pages.fetch_add(1, Ordering::SeqCst);
             if limit == 0 {
                 self.unbounded.fetch_add(1, Ordering::SeqCst);
@@ -1203,6 +1288,7 @@ mod tests {
             points: AtomicU64::new(0),
             unbounded: AtomicU64::new(0),
             overrides: Default::default(),
+            on_read: Default::default(),
         });
         f.runner
             .store
@@ -1240,6 +1326,7 @@ mod tests {
             Arc::new(|| 1_000_000),
         )
         .unwrap();
+        let session = runner.session(&key).unwrap().unwrap();
         HistoryFixture {
             f,
             runner,
@@ -1247,6 +1334,145 @@ mod tests {
             session,
             assigned_start: assigned[0].ordinal,
         }
+    }
+
+    #[tokio::test]
+    async fn history_rewrites_retry_the_whole_read_then_return_a_named_bounded_refusal() {
+        let h = setup(100, 90, 1).await;
+        let runner = h.runner.clone();
+        let reference = h.session.key.clone();
+        let unlocked = Arc::new(AtomicU64::new(0));
+        let observed = unlocked.clone();
+        *h.host.on_read.lock().unwrap() = Some(Arc::new(move |kind| {
+            let _guard = runner
+                .try_lock(&reference)
+                .expect("native read held the mutation guard");
+            observed.fetch_add(1, Ordering::SeqCst);
+            if kind == "page" {
+                runner
+                    .store
+                    .write(&reference, |tx| {
+                        let mut session: SessionRecord = tx.session()?.unwrap();
+                        let old = session.lineage.clone();
+                        session.lineage = format!("history-rewrite-{}", session.history_version);
+                        tx.create_lineage(&session.lineage)?;
+                        tx.copy_lineage_tail(&old, &session.lineage)?;
+                        tx.put_session(&session, runner.now())
+                    })
+                    .unwrap();
+            }
+        }));
+        let refusal = h
+            .runner
+            .history(&owner(), &json!({"before_mid":mid(85),"limit":2}))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, errors::TRANSIENT);
+        assert_eq!(refusal.message, "session history is changing; retry");
+        assert_eq!(
+            h.host.points.load(Ordering::SeqCst),
+            4,
+            "each retry must resolve the anchor again"
+        );
+        assert_eq!(h.host.pages.load(Ordering::SeqCst), 4);
+        assert_eq!(unlocked.load(Ordering::SeqCst), 8);
+        let status = h.runner.recovery_status();
+        assert_eq!(status["history_read_retries"], 3);
+        assert_eq!(status["history_changing_refusals"], 1);
+    }
+
+    #[tokio::test]
+    async fn history_cut_and_transport_progress_refresh_projection_without_refetching() {
+        let h = setup(100, 90, 1).await;
+        let runner = h.runner.clone();
+        let reference = h.session.key.clone();
+        *h.host.on_read.lock().unwrap() = Some(Arc::new(move |kind| {
+            let _guard = runner
+                .try_lock(&reference)
+                .expect("native read held the mutation guard");
+            runner
+                .store
+                .write(&reference, |tx| {
+                    let (_, mut transport) = tx.transport()?;
+                    transport["progress"] = json!(kind);
+                    tx.put_transport(&transport)?;
+                    tx.record_renders(1)?;
+                    if kind == "page" {
+                        let mut current: SessionRecord = tx.session()?.unwrap();
+                        let old = current.lineage.clone();
+                        current.lineage = "history-cut-during-read".into();
+                        current.lineage_generation += 1;
+                        tx.create_lineage(&current.lineage)?;
+                        tx.copy_lineage_tail(&old, &current.lineage)?;
+                        let first = tx.message_assignment(&mid(95))?.unwrap().ordinal;
+                        tx.ingest_window(
+                            &current,
+                            &[],
+                            Some(&WindowCut {
+                                marker_written_at: None,
+                                fold_seed: None,
+                                head: None,
+                                first_ordinal: first,
+                                mid: "msg_marker".into(),
+                                summary_mid: "msg_summary".into(),
+                                first_mid: mid(95),
+                                digest: "digest".into(),
+                            }),
+                        )?;
+                        tx.put_cut_session(&current, runner.now())?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }));
+        let page: Value = serde_json::from_str(
+            &h.runner
+                .history(&owner(), &json!({"limit":10}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page["lineage_id"], "history-cut-during-read");
+        assert_eq!(page["history_version"], h.session.history_version);
+        let messages = page["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 10);
+        assert_eq!(messages[0]["mid"], mid(90));
+        assert!(messages[..5].iter().all(|m| m.get("tags").is_none()));
+        assert_eq!(messages[9]["mid"], mid(99));
+        assert_eq!(h.host.pages.load(Ordering::SeqCst), 1);
+        assert_eq!(h.runner.recovery_status()["history_read_retries"], 0);
+        assert_eq!(h.runner.recovery_status()["history_changing_refusals"], 0);
+    }
+
+    #[tokio::test]
+    async fn head_reads_model_input_without_the_mutation_guard_and_refreshes_its_snapshot() {
+        let h = setup(100, 90, 1).await;
+        let runner = h.runner.clone();
+        let reference = h.session.key.clone();
+        let reads = Arc::new(AtomicU64::new(0));
+        let observed = reads.clone();
+        *h.host.on_read.lock().unwrap() = Some(Arc::new(move |kind| {
+            assert_eq!(kind, "model");
+            let _guard = runner
+                .try_lock(&reference)
+                .expect("model input held the mutation guard");
+            observed.fetch_add(1, Ordering::SeqCst);
+            runner
+                .store
+                .write(&reference, |tx| {
+                    let mut current: SessionRecord = tx.session()?.unwrap();
+                    let old = current.lineage.clone();
+                    current.lineage = "head-cut-during-input".into();
+                    tx.create_lineage(&current.lineage)?;
+                    tx.copy_lineage_tail(&old, &current.lineage)?;
+                    tx.put_cut_session(&current, runner.now())
+                })
+                .unwrap();
+        }));
+        let page = h.runner.head(&owner(), &json!({})).await.unwrap();
+        assert_eq!(page["lineage_id"], "head-cut-during-input");
+        assert_eq!(page["input"]["attachments"], "yes");
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

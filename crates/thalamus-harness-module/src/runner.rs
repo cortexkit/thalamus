@@ -612,6 +612,8 @@ pub struct Runner {
     lifecycle: lifecycle::Lifecycle,
     late_landing_proofs: std::sync::atomic::AtomicU64,
     cut_declines: std::sync::atomic::AtomicU64,
+    history_read_retries: std::sync::atomic::AtomicU64,
+    history_changing_refusals: std::sync::atomic::AtomicU64,
     cut_decline_logs: Mutex<BTreeMap<String, (String, bool)>>,
     /// Test builds can make compaction read every entry and answer from the complete
     /// list, the way it did before it read through a store-backed source, so tests
@@ -690,6 +692,8 @@ impl Runner {
             lifecycle,
             late_landing_proofs: std::sync::atomic::AtomicU64::new(0),
             cut_declines: std::sync::atomic::AtomicU64::new(0),
+            history_read_retries: std::sync::atomic::AtomicU64::new(0),
+            history_changing_refusals: std::sync::atomic::AtomicU64::new(0),
             cut_decline_logs: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             full_slice_compaction: std::sync::atomic::AtomicBool::new(false),

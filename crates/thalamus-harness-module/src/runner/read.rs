@@ -836,6 +836,26 @@ impl Runner {
         let Some(session) = self.readable_snapshot(&session_ref)? else {
             return Ok(serde_json::to_value(HeadMeta::no_lineage()).expect("head is JSON"));
         };
+        let session = self
+            .awaken_for_read(&session_ref, &mut _guard)
+            .await?
+            .unwrap_or(session);
+        drop(_guard.take());
+        let input = self.model_input_cached(&session).await?;
+        _guard = Some(self.lock(&session_ref).await);
+        let Some(current) = self.readable_snapshot(&session_ref)? else {
+            return Ok(serde_json::to_value(HeadMeta::no_lineage()).expect("head is JSON"));
+        };
+        // Model metadata is host-specific, not lineage-specific. A cut does not
+        // invalidate it, but a replaced host or model must not inherit it.
+        let input = if current.host.as_ref().map(|h| &h.id) == session.host.as_ref().map(|h| &h.id)
+            && current.host_model == session.host_model
+        {
+            input
+        } else {
+            cortexkit_role_llm_runner::read::HeadInput::new("unknown")
+        };
+        let session = current;
         let catalog = self
             .store
             .read(&session_ref, |tx| tx.entry_catalog(&session.lineage))?;
@@ -845,7 +865,7 @@ impl Runner {
             session.last_activity,
         )
         .with_history_version(session.history_version);
-        meta = meta.with_input(self.attachment_input(&session).await?);
+        meta = meta.with_input(input);
         if let Some(cut) = self
             .store
             .snapshot(&session_ref, |tx| tx.window_cut(&session.lineage))?

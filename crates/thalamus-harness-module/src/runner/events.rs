@@ -250,7 +250,9 @@ impl Runner {
         }).collect();
         json!({"scanning":state.scan_needed,"running":state.running,"pending":pending,
             "late_landing_proofs":self.late_landing_proofs.load(std::sync::atomic::Ordering::Relaxed),
-            "native_cuts_declined":self.cut_declines.load(std::sync::atomic::Ordering::Relaxed)})
+            "native_cuts_declined":self.cut_declines.load(std::sync::atomic::Ordering::Relaxed),
+            "history_read_retries":self.history_read_retries.load(std::sync::atomic::Ordering::Relaxed),
+            "history_changing_refusals":self.history_changing_refusals.load(std::sync::atomic::Ordering::Relaxed)})
     }
     pub(super) async fn observe(&self, session_ref: &str) {
         let mut guard = Some(self.lock(session_ref).await);
