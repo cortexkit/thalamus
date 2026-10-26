@@ -272,7 +272,7 @@ impl Runner {
             return Ok(());
         };
         let tail = source.host_after(through).map_err(|_| UNREADABLE)?;
-        let Some((marker, summary)) = source
+        let Some((mut marker, summary)) = source
             .marker_pair(&host.native_id.0, tail.as_deref(), self.now())
             .map_err(|_| UNREADABLE)?
         else {
@@ -294,12 +294,12 @@ impl Runner {
             return Ok(());
         }
         let checkpoint = compaction
-            .numbering_checkpoint(&super::compaction::lineage_of(
-                session_ref,
-                session,
-                source.as_ref(),
-            ))
+            .cut_numbering_checkpoint(
+                &super::compaction::lineage_of(session_ref, session, source.as_ref()),
+                (!first_mid.is_empty()).then_some(first_mid.as_str()),
+            )
             .map_err(|_| UNREADABLE)?;
+        marker["parts"][0]["checkpoint"] = json!(checkpoint);
         let cut = WindowCut {
             marker_written_at: Some(super::read::written_at(&marker["info"]["time"], self.now())),
             fold_seed: self

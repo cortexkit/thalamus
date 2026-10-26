@@ -741,8 +741,15 @@ async fn cut_activates_only_after_a_verified_marker() {
     let current: Value =
         serde_json::from_str(&h.f.runner.read(&owner(), &json!({})).await.unwrap()).unwrap();
     assert_eq!(
-        current["messages"][0]["tags"][0]["tag"],
-        format!("§{}§", highest + 1)
+        current["messages"][0]["tags"],
+        before["messages"][1]["tags"]
+    );
+    assert_eq!(
+        h.compaction()
+            .current_numbering(&h.session_ref(), activated["lineage"].as_str().unwrap())
+            .unwrap()
+            .highest(),
+        highest
     );
     assert_eq!(
         h.f.runner.head(&owner(), &json!({})).await.unwrap()["history_version"],
@@ -1121,7 +1128,7 @@ async fn an_old_line_render_stales_a_prepared_cut_even_without_an_append() {
         before + 2
     );
     let page = h.read().await;
-    assert_eq!(page["messages"][0]["tags"][0]["tag"], "§4§");
+    assert_eq!(page["messages"][0]["tags"][0]["tag"], "§2§");
 }
 
 #[tokio::test]

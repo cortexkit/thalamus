@@ -754,6 +754,27 @@ impl Compaction {
         Ok(checkpoint)
     }
 
+    /// The new window starts after the dropped prefix, not after the old highest.
+    /// Counting retained parts from the highest would assign them different tags.
+    pub(crate) fn cut_numbering_checkpoint(
+        &self,
+        lin: &Lineage<'_>,
+        first: Option<&str>,
+    ) -> Result<u64, crate::Error> {
+        let Some(head) = self.numbering(lin, true)? else {
+            return self.numbering_checkpoint(lin);
+        };
+        let Some(first) = first else {
+            return Ok(head.highest());
+        };
+        let taggers = self.taggers.lock().map_err(|_| "taggers poisoned")?;
+        let tags = taggers
+            .get(lin.session_ref)
+            .ok_or("cut numbering missing")?;
+        let head = tags.tagger.head().ok_or("cut numbering missing")?;
+        Ok(head.checkpoint_at(&tags.stream.parts, first)?)
+    }
+
     pub(crate) fn prepare_cut_notice(
         &self,
         lin: Lineage<'_>,
