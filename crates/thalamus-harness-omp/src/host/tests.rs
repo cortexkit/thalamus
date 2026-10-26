@@ -287,7 +287,11 @@ async fn wrong_version_and_failed_bridge_never_admit_prompts() {
         if mode == "wrong-version" {
             assert!(!config.root.join("fake-launched").exists());
         }
-        if let Ok(bytes) = fs::read(config.root.join("process.json")) {
+        let record = fs::read(config.root.join("process.json"));
+        if matches!(mode, "bad-auth" | "load-failure") {
+            assert!(record.is_ok(), "{mode} did not record its spawned process");
+        }
+        if let Ok(bytes) = record {
             let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             let process: ProcessIdentity =
                 serde_json::from_value(value["process"].clone()).unwrap();

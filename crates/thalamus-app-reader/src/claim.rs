@@ -946,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_proof_runner_lineage_discrimination_equal_absent_unequal_never_diverges() {
+    fn runner_lineage_matches_equal_ids_and_otherwise_expires_the_cursor() {
         assert_eq!(
             discriminate_runner_lineage("lineage-a", Some("lineage-a")),
             RunnerLineageDisposition::Matched
@@ -962,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_proof_claim_activity_token_exclusivity_refusal() {
+    fn claim_and_activity_token_are_mutually_exclusive() {
         let params = json!({
             "activityToken": "activity-current",
             "claim": {
@@ -986,7 +986,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_proof_claim_before_ordinal_refusal() {
+    fn claim_with_before_ordinal_is_refused() {
         let params = json!({
             "beforeOrdinal": 40,
             "claim": {
@@ -1001,7 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_proof_harness_mismatch_message_names_both_values() {
+    fn harness_mismatch_message_names_both_harnesses() {
         let reply = harness_mismatch_reply("broca", "ses_a1", "opencode");
         assert_eq!(reply["error"]["code"], json!("harness_mismatch"));
         assert_eq!(
@@ -1012,7 +1012,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_proof_matched_vs_diverged_classifier_boundary() {
+    fn claim_matches_unchanged_prefix_and_diverges_on_held_message_edit() {
         let request = claim("m1", "m3", "version-1");
         let held = snapshot(
             "version-1",
@@ -1062,7 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_proof_cursor_expired_on_lineage_change() {
+    fn claim_cursor_expires_on_lineage_change() {
         let request = claim("m1", "m2", "version-1");
         let held = snapshot(
             "version-1",

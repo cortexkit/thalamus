@@ -679,9 +679,12 @@ async fn new_activity_during_settle_keeps_the_turn_and_queue_held() {
     f.flush().await;
     assert!(f.ends().is_empty());
     assert_eq!(f.wire().len(), 1);
+    assert_eq!(f.receipt("q"), ReceiptState::Accepted);
     f.settle().await;
     assert_eq!(f.ends().len(), 1);
     assert_eq!(f.wire().len(), 2);
+    assert_eq!(f.wire()[1]["message"], "held");
+    assert_eq!(f.receipt("q"), ReceiptState::HandedToHost);
 }
 
 #[tokio::test]

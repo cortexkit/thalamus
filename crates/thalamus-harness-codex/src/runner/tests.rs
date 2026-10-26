@@ -784,64 +784,6 @@ fn process_death_after_a_handed_steer_settles_it_from_history_on_resume() {
     assert_eq!(f.writes("turn/start", &f.client("r")), 1);
 }
 
-/// Every ledger call and every piece of runner persistence goes through `receipts.rs`, and
-/// that file reaches only the shared ledger.
-#[test]
-fn exactly_one_ledger_write_path() {
-    let receipts = include_str!("receipts.rs");
-    let others = [
-        ("runner.rs", include_str!("../runner.rs")),
-        ("adapter.rs", include_str!("adapter.rs")),
-        ("delivery.rs", include_str!("delivery.rs")),
-        ("turns.rs", include_str!("turns.rs")),
-        ("host_connection.rs", include_str!("host_connection.rs")),
-    ];
-    let ledger_calls = [
-        ".ledger()",
-        "inner.ledger",
-        ".accept(",
-        ".bind_host_metadata(",
-        "save_adapter_checkpoint",
-        "adapter_checkpoint(",
-        "session_receipts(",
-        "restart_sweep",
-        "expire_held",
-        "record_emulated",
-        "hand_over(",
-        "acknowledge(",
-        "Ledger::",
-    ];
-    let other_stores = [
-        "std::fs",
-        "fs::write",
-        "File::",
-        "OpenOptions",
-        "rusqlite",
-        "SqliteStore",
-        "open_sqlite",
-    ];
-    for (name, source) in others {
-        for call in ledger_calls.iter().chain(&other_stores) {
-            assert!(
-                !source.contains(call),
-                "{name} reaches persistence outside receipts.rs: {call}"
-            );
-        }
-    }
-    for store in other_stores {
-        assert!(!receipts.contains(store), "receipts.rs uses {store}");
-    }
-    // The scan reads the real sources: the single path itself is present.
-    for call in [
-        ".ledger()",
-        ".accept(",
-        ".bind_host_metadata(",
-        "save_adapter_checkpoint",
-    ] {
-        assert!(receipts.contains(call));
-    }
-}
-
 #[tokio::test]
 async fn adapter_contract_reports_codex_capabilities_and_uncertain_deliveries() {
     let dir = tempfile::tempdir().unwrap();

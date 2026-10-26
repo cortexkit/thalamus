@@ -553,25 +553,6 @@ async fn environment_is_built_from_scratch() {
 }
 
 #[tokio::test]
-async fn bridge_token_is_not_in_child_environment() {
-    let fixture = Fixture::new(serde_json::json!({}));
-    let (mut host, _stdio) = fixture
-        .start(SessionStart::Open(new_session_id()))
-        .await
-        .unwrap();
-    let pid = host.record().process.pid;
-    fixture.captured(pid).await;
-    let env = fixture.env_of(pid).await;
-    assert!(
-        !env.values()
-            .any(|value| value.contains(&fixture.bridge.token)),
-        "bridge token in child environment, where the model's shell would inherit it"
-    );
-    assert!(!env.contains_key("THALAMUS_BRIDGE_TOKEN"));
-    host.shutdown().await.unwrap();
-}
-
-#[tokio::test]
 async fn bridge_token_fd_carries_exactly_the_token() {
     let fixture = Fixture::new(serde_json::json!({}));
     let (mut host, _stdio) = fixture

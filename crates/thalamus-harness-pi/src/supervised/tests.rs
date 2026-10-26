@@ -570,8 +570,7 @@ async fn clear_is_acknowledged_before_abort_and_idle_is_required() {
     }
 }
 
-// Cargo-selected wrappers let the mutation runner run a named Node test against
-// the extension source.
+// These wrappers are the only path that runs the Node lifecycle tests.
 // They exercise the staged extension's source rather than a Rust reimplementation.
 fn extension_test(name: &str) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
