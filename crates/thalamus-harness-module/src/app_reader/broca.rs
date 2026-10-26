@@ -1045,11 +1045,7 @@ impl BrocaSource {
         }
     }
 
-    async fn history_window(
-        &self,
-        head: Head,
-        request: HistoryRequest,
-    ) -> Result<Snapshot, ReadError> {
+    async fn history_page(&self, request: HistoryRequest) -> Result<RawPage, ReadError> {
         let value = self
             .route
             .read(
@@ -1058,8 +1054,16 @@ impl BrocaSource {
                     .expect("history request serializes"),
             )
             .await?;
-        let page: RawPage =
-            serde_json::from_value(value).map_err(|error| invalid(error.to_string()))?;
+        serde_json::from_value(value).map_err(|error| invalid(error.to_string()))
+    }
+
+    async fn history_window(
+        &self,
+        head: Head,
+        request: HistoryRequest,
+    ) -> Result<Snapshot, ReadError> {
+        let mut page = self.history_page(request).await?;
+        self.echo_client_message_ids(&mut page.messages).await;
         let older = page.older.is_some();
         let newer = page.newer.is_some();
         self.project_window(head, page, older, newer).await
@@ -1162,10 +1166,12 @@ impl BrocaSource {
             if let Some(mid) = entries.first().and_then(|entry| entry["mid"].as_str()) {
                 // Ordinal zero can still have unnumbered host history before it.
                 older = !self
-                    .history_window(head.clone(), HistoryRequest::before_mid(mid).with_limit(1))
-                    .await?
-                    .rows
-                    .is_empty();
+                    .history_page(HistoryRequest::before_mid(mid).with_limit(1))
+                    .await
+                    .map(|page| page.messages.is_empty())
+                    // Unavailable host history must not hide the readable numbered page
+                    // or claim that the phone has reached the transcript's beginning.
+                    .unwrap_or(false);
             }
         }
         let newer = head.last_ordinal.is_some_and(|last| end <= last);
@@ -1227,8 +1233,13 @@ impl BrocaSource {
             }
             _ => return Ok(None),
         };
+        let page = self
+            .history_page(HistoryRequest::from_mid(&mid).with_limit(1))
+            .await?;
+        let older = page.older.is_some();
+        let newer = page.newer.is_some();
         let snapshot = self
-            .history_window(head.clone(), HistoryRequest::from_mid(&mid).with_limit(1))
+            .project_window(head.clone(), page, older, newer)
             .await?;
         snapshot
             .entries
@@ -1457,9 +1468,10 @@ impl TranscriptSource for BrocaSource {
             Anchor::Ordinal(ordinal) => Some(*ordinal),
             _ => entry.as_ref().and_then(|entry| entry["ordinal"].as_u64()),
         };
-        let snapshot = if let Some(ordinal) =
-            ordinal.filter(|ordinal| after || Some(*ordinal) != head.first_ordinal)
-        {
+        let snapshot = if let Some(ordinal) = ordinal.filter(|ordinal| {
+            *ordinal > head.first_ordinal.unwrap_or(0)
+                || (after && Some(*ordinal) == head.first_ordinal)
+        }) {
             if head.last_ordinal.is_none_or(|last| ordinal > last) {
                 return Err(expired());
             }
@@ -1505,7 +1517,13 @@ impl TranscriptSource for BrocaSource {
             after
                 && entry
                     .as_ref()
-                    .is_some_and(|entry| snapshot.entries.first() == Some(entry)),
+                    // Skip the after cursor's anchor by mid, even if client_message_id was added to the fresh page.
+                    .is_some_and(|entry| {
+                        snapshot
+                            .entries
+                            .first()
+                            .is_some_and(|first| first["mid"] == entry["mid"])
+                    }),
         );
         Ok(snapshot.page(start, snapshot.rows.len()))
     }
@@ -1529,11 +1547,19 @@ impl TranscriptSource for BrocaSource {
             Anchor::Ordinal(ordinal) => Some(*ordinal),
             _ => entry.as_ref().and_then(|entry| entry["ordinal"].as_u64()),
         };
-        let snapshot = if let Some(ordinal) = ordinal {
+        let snapshot = if let Some(ordinal) =
+            ordinal.filter(|ordinal| *ordinal >= head.first_ordinal.unwrap_or(0))
+        {
             let end = ordinal
                 .saturating_add(u64::from(SOURCE_PAGE_LIMIT))
                 .min(head.last_ordinal.unwrap_or(ordinal).saturating_add(1));
             self.numbered_window(head, ordinal, end).await?
+        } else if let Some(ordinal) = ordinal {
+            self.history_window(
+                head,
+                HistoryRequest::from_ordinal(ordinal).with_limit(u64::from(SOURCE_PAGE_LIMIT)),
+            )
+            .await?
         } else if let Some(entry) = entry {
             self.history_window(
                 head,
@@ -1561,6 +1587,27 @@ impl TranscriptSource for BrocaSource {
         let resolved = self.resolved.lock().expect("Broca binding");
         row.display["network"] = json!(resolved.network_at(row.written_at));
         Ok(Some(row))
+    }
+    async fn numbered_claim_anchor(&self, mid: &str) -> bool {
+        let request = HistoryRequest::from_mid(mid)
+            .with_limit(1)
+            .with_form(HistoryForm::Raw);
+        let Ok(value) = self
+            .route
+            .read(
+                ReadOp::History,
+                serde_json::to_value(request).expect("history request serializes"),
+            )
+            .await
+        else {
+            return false;
+        };
+        let Ok(page) = serde_json::from_value::<RawPage>(value) else {
+            return false;
+        };
+        page.messages
+            .first()
+            .is_some_and(|entry| entry["mid"] == mid && entry["ordinal"].as_u64().is_some())
     }
     fn changes(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
@@ -1686,6 +1733,7 @@ mod tests {
         /// The `role.describe` answer, or `None` to refuse the call.
         describe: Mutex<Option<Value>>,
         history_replies: Mutex<HashMap<u64, Result<Value, ReadError>>>,
+        anchor_replies: Mutex<HashMap<String, Result<Value, ReadError>>>,
         read_entries: AtomicUsize,
     }
 
@@ -1716,6 +1764,12 @@ mod tests {
         };
         let (start, end) = if let Some(mid) = params["from_mid"].as_str() {
             let start = locate(mid)?;
+            (start, (start + limit).min(entries.len()))
+        } else if let Some(ordinal) = params["from_ordinal"].as_u64() {
+            let start = entries
+                .iter()
+                .position(|entry| entry["ordinal"] == ordinal)
+                .ok_or_else(expired)?;
             (start, (start + limit).min(entries.len()))
         } else {
             let end = if let Some(mid) = params["before_mid"].as_str() {
@@ -1786,6 +1840,7 @@ mod tests {
                 head_extra: Mutex::new(serde_json::Map::new()),
                 describe: Mutex::new(Some(describe_with(&[]))),
                 history_replies: Mutex::new(HashMap::new()),
+                anchor_replies: Mutex::new(HashMap::new()),
                 read_entries: AtomicUsize::new(0),
             })
         }
@@ -1862,6 +1917,14 @@ mod tests {
                     )
                 }
                 "session.history" if params["form"] != "display" => {
+                    if let Some(mid) = params["from_mid"]
+                        .as_str()
+                        .or_else(|| params["before_mid"].as_str())
+                    {
+                        if let Some(reply) = self.anchor_replies.lock().unwrap().get(mid) {
+                            return reply.clone();
+                        }
+                    }
                     let entries = self.entries.lock().unwrap();
                     let limit = params["limit"].as_u64().unwrap_or(100) as usize;
                     let find_mid = |mid: &str| {
@@ -1872,6 +1935,12 @@ mod tests {
                     };
                     let (start, end) = if let Some(mid) = params["from_mid"].as_str() {
                         let start = find_mid(mid)?;
+                        (start, (start + limit).min(entries.len()))
+                    } else if let Some(ordinal) = params["from_ordinal"].as_u64() {
+                        let start = entries
+                            .iter()
+                            .position(|entry| entry["ordinal"] == ordinal)
+                            .ok_or_else(expired)?;
                         (start, (start + limit).min(entries.len()))
                     } else {
                         let end = if let Some(mid) = params["before_mid"].as_str() {
@@ -2060,7 +2129,7 @@ mod tests {
             .unwrap();
         assert_eq!(history["messages"].as_array().unwrap().len(), 2);
         assert_eq!(history["reachedStart"], true);
-        let mut claim = json!({"session":"s1", "limit":1, "claim":{"heldFloorMessageId":"m20", "sinceMessageId":"m21", "heldVersion":newest["version"]}});
+        let mut claim = json!({"session":"s1", "limit":3, "claim":{"heldFloorMessageId":"m20", "sinceMessageId":"m21", "heldVersion":newest["version"]}});
         *route.lineage.lock().unwrap() = "cut-b".into();
         let expired = reader
             .read(Some(source.as_ref()), claim.clone())
@@ -3009,6 +3078,7 @@ mod tests {
     mod client_message_ids;
     mod contract_goldens;
     mod describe_samples;
+    mod outside_window;
     mod part_keys;
     mod session_facts;
     mod tag_rows;

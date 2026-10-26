@@ -1,7 +1,7 @@
 use super::*;
 use cortexkit_role_llm_runner::display::{DisplayEntry, DisplayRow};
 
-fn populated(count: u64) -> Arc<FakeRoute> {
+pub(super) fn populated(count: u64) -> Arc<FakeRoute> {
     let route = FakeRoute::new();
     route
         .head_extra
@@ -35,6 +35,75 @@ fn populated(count: u64) -> Arc<FakeRoute> {
 }
 
 #[tokio::test]
+async fn numbered_history_before_a_cut_keeps_ordinal_and_mid_cursors() {
+    let route = populated(8);
+    route
+        .head_extra
+        .lock()
+        .unwrap()
+        .insert("first_ordinal".into(), json!(4));
+    let source = BrocaSource::new(resolved(), route);
+    let page = source.newest(4).await.unwrap();
+    assert_eq!(page.rows[0].mid, "m4");
+    let older = source
+        .older(&Anchor::Cursor(page.older.unwrap()), 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        older
+            .rows
+            .iter()
+            .map(|row| row.mid.as_str())
+            .collect::<Vec<_>>(),
+        ["m2", "m3"]
+    );
+    let oldest = source.older(&Anchor::Ordinal(2), 2).await.unwrap();
+    assert_eq!(
+        oldest
+            .rows
+            .iter()
+            .map(|row| row.mid.as_str())
+            .collect::<Vec<_>>(),
+        ["m0", "m1"]
+    );
+    assert!(oldest.older.is_none());
+    let exact = source.exact(&Anchor::Ordinal(1)).await.unwrap().unwrap();
+    assert_eq!(exact.mid, "m1");
+    assert_eq!(exact.ordinal, Some(1));
+    let after = source.newer("m3", 2).await.unwrap();
+    assert_eq!(
+        after
+            .rows
+            .iter()
+            .map(|row| row.mid.as_str())
+            .collect::<Vec<_>>(),
+        ["m4", "m5"]
+    );
+    assert!(source.exact(&Anchor::Ordinal(99)).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn unavailable_host_history_does_not_hide_the_numbered_window() {
+    let route = populated(4);
+    route.anchor_replies.lock().unwrap().insert(
+        "m0".into(),
+        Err(ReadError::new(
+            "history_unrepresentable",
+            "old rows have no recorded time",
+        )),
+    );
+    let source = BrocaSource::new(resolved(), route);
+    let page = source.newest(4).await.unwrap();
+    assert_eq!(page.rows.len(), 4);
+    assert_eq!(page.rows[0].mid, "m0");
+    assert_eq!(page.rows[3].mid, "m3");
+    assert!(
+        page.older.is_some(),
+        "unavailable history must not imply reachedStart"
+    );
+}
+
+#[tokio::test]
 async fn reader_window_cost_does_not_grow_with_the_transcript() {
     let mut costs = Vec::new();
     for count in [100, 20_000] {
@@ -65,6 +134,31 @@ async fn reader_window_cost_does_not_grow_with_the_transcript() {
             matched["newTurns"][0]["messageId"],
             format!("m{}", count - 1)
         );
+        let anchors = |route: &FakeRoute| {
+            route
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| {
+                    call["method"] == "session.history" && call["params"]["form"] == "raw"
+                })
+                .count()
+        };
+        assert_eq!(
+            anchors(&route),
+            0,
+            "an anchor on the newest page needs no lookup"
+        );
+        let mut gap = request.clone();
+        gap["claim"] = json!({"heldFloorMessageId":format!("m{}", count - 21),
+            "sinceMessageId":format!("m{}", count - 20), "heldVersion":newest["version"]});
+        let gap = app
+            .read(crate::app_reader::TRANSCRIPT_PAGE, gap)
+            .await
+            .unwrap();
+        assert_eq!(gap["claim"], "outside_window");
+        assert_eq!(anchors(&route), 1, "a gap gets one bounded anchor lookup");
         let mut older = request;
         older["beforeOrdinal"] = json!(count - 4);
         let older = app
@@ -88,5 +182,10 @@ async fn reader_window_cost_does_not_grow_with_the_transcript() {
     assert_eq!(
         costs[0], costs[1],
         "serving the same windows must not scan old turns"
+    );
+    assert_eq!(
+        costs[0],
+        (8, 16, 9),
+        "eight raw reads, sixteen raw entries, eight display echoes and one anchor lookup"
     );
 }

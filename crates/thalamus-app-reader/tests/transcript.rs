@@ -25,7 +25,7 @@ struct State {
     error: Option<&'static str>,
     unstable: usize,
     rewrite_at: Option<usize>,
-    wrong_delta_version: bool,
+    wrong_page_version: bool,
     exact_unavailable: bool,
     last_run: Option<cortexkit_role_llm_runner::read::LastRunState>,
 }
@@ -51,7 +51,7 @@ impl FakeSource {
                 error: None,
                 unstable: 0,
                 rewrite_at: None,
-                wrong_delta_version: false,
+                wrong_page_version: false,
                 exact_unavailable: false,
                 last_run: None,
             }),
@@ -82,7 +82,11 @@ impl FakeSource {
             older: (start > 0 && start < state.rows.len())
                 .then(|| format!("older:{}", state.rows[start].mid)),
             newer: (end < state.rows.len()).then(|| format!("newer:{}", state.rows[end - 1].mid)),
-            history_version: state.history_version,
+            history_version: if state.wrong_page_version {
+                Some(999)
+            } else {
+                state.history_version
+            },
             lineage_id: state.lineage.clone(),
         })
     }
@@ -188,7 +192,7 @@ impl TranscriptSource for FakeSource {
                 limit.min(self.chunk.load(Ordering::SeqCst) as u32),
             )
             .await?;
-        if self.state.lock().unwrap().wrong_delta_version {
+        if self.state.lock().unwrap().wrong_page_version {
             page.history_version = Some(999);
         }
         Ok(page)
@@ -460,10 +464,9 @@ async fn lineage_changes_and_history_rewrites_each_expire_claims() {
 }
 
 #[tokio::test]
-async fn a_claim_reads_the_entire_delta_after_a_change_sequence_gap() {
+async fn a_native_gap_resync_pages_back_without_losing_turns() {
     for harness in ["opencode", "broca", "pi"] {
         let source = FakeSource::new(harness, 2, 4, true);
-        source.chunk.store(2, Ordering::SeqCst);
         let reader = TranscriptReader::default();
         let page = read(&reader, &source, json!({"session":"s"})).await;
         source.append(205, 4);
@@ -474,18 +477,44 @@ async fn a_claim_reads_the_entire_delta_after_a_change_sequence_gap() {
             json!({"session":"s", "claim":claim_for(&page), "limit":3}),
         )
         .await;
-        assert_eq!(reply["claim"], "matched");
-        let turns = reply["newTurns"].as_array().unwrap();
-        assert_eq!(turns.len(), 205, "a coalesced change must not lose turns");
+        assert_eq!(reply["claim"], "outside_window");
+        assert_eq!(reply["version"], page["version"]);
+        let mut current = reply["resync"].clone();
+        let mut collected = std::collections::BTreeMap::new();
+        loop {
+            let rows = current["messages"].as_array().unwrap();
+            assert!(rows.len() <= 3);
+            for row in rows {
+                assert!(
+                    collected
+                        .insert(
+                            row["ordinal"].as_u64().unwrap(),
+                            row["messageId"].as_str().unwrap().to_string()
+                        )
+                        .is_none(),
+                    "pages must not overlap"
+                );
+            }
+            if rows.iter().any(|row| row["messageId"] == "m1") {
+                break;
+            }
+            let cursor = current["nextBeforeOrdinal"].as_u64().unwrap();
+            current = read(
+                &reader,
+                &source,
+                json!({"session":"s", "beforeOrdinal":cursor, "limit":3}),
+            )
+            .await;
+        }
         assert_eq!(
-            turns
-                .iter()
-                .map(|row| row["messageId"].as_str().unwrap())
+            collected
+                .range(2..)
+                .map(|(_, mid)| mid.clone())
                 .collect::<Vec<_>>(),
-            (2..207).map(|n| format!("m{n}")).collect::<Vec<_>>()
+            (2..207)
+                .map(|ordinal| format!("m{ordinal}"))
+                .collect::<Vec<_>>()
         );
-        assert!(reply.get("nextBeforeOrdinal").is_none());
-        assert_eq!(reply["vouchedFromMessageId"], "m0");
     }
 }
 
@@ -495,10 +524,10 @@ async fn deleted_or_unnumbered_claim_anchors_resync_instead_of_vouching() {
     let reader = TranscriptReader::default();
     let page = read(&reader, &source, json!({"session":"s"})).await;
     let held = claim_for(&page);
-    source.state.lock().unwrap().rows.remove(0);
+    source.state.lock().unwrap().rows.remove(3);
     let reply = read(&reader, &source, json!({"session":"s", "claim":held})).await;
     assert_eq!(reply["claim"], "cursor_expired");
-    assert_eq!(message_ids(&reply["resync"]), ["m1", "m2", "m3"]);
+    assert_eq!(message_ids(&reply["resync"]), ["m0", "m1", "m2"]);
 }
 
 #[tokio::test]
@@ -756,7 +785,7 @@ async fn transcript_watch_broca_large_delta_sends_one_trimmed_page_that_reads_ba
     assert_eq!(running.next().await["claim"], "matched");
     source.append(100, 3 * 1024);
     let trimmed = running.next().await;
-    assert_eq!(trimmed["claim"], "cursor_expired");
+    assert_eq!(trimmed["claim"], "outside_window");
     let kept = message_ids(&trimmed["resync"]);
     let cursor = trimmed["resync"]["nextBeforeOrdinal"].as_u64().unwrap();
     let older = read(
@@ -773,6 +802,10 @@ async fn transcript_watch_broca_large_delta_sends_one_trimmed_page_that_reads_ba
     source.append(1, 4);
     let matched = running.next().await;
     assert_eq!(matched["newTurns"][0]["messageId"], "m102");
+    assert_eq!(matched["claim"], "matched");
+    assert_eq!(matched["answers"]["heldFloorMessageId"], kept[0]);
+    assert_eq!(matched["answers"]["sinceMessageId"], "m101");
+    assert_eq!(matched["answers"]["heldVersion"], trimmed["version"]);
     running.end().await;
 }
 
@@ -1009,22 +1042,20 @@ fn display_sequence_numbers_never_replay_and_a_gap_requires_a_fresh_baseline() {
 }
 
 #[tokio::test]
-async fn a_delta_from_another_history_generation_requires_a_resync() {
+async fn a_native_page_from_another_history_generation_never_vouches() {
     let source = FakeSource::new("broca", 2, 4, true);
     let reader = TranscriptReader::default();
     let page = read(&reader, &source, json!({"session":"s"})).await;
     source.append(1, 4);
-    source.state.lock().unwrap().wrong_delta_version = true;
+    source.state.lock().unwrap().wrong_page_version = true;
     let reply = read(
         &reader,
         &source,
         json!({"session":"s", "claim":claim_for(&page)}),
     )
     .await;
-    assert_eq!(reply["claim"], "cursor_expired");
-    assert_eq!(message_ids(&reply["resync"]), ["m0", "m1", "m2"]);
+    assert_eq!(reply["error"]["code"], "observation_unstable");
     assert!(reply.get("newTurns").is_none());
-    assert_eq!(reply["historyVersion"], 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1041,7 +1072,7 @@ async fn a_delta_above_the_transport_limit_still_resyncs_within_the_notice_bound
         .unwrap_err();
     assert_eq!(polling.code, "reply_too_large");
     let trimmed = running.next().await;
-    assert_eq!(trimmed["claim"], "cursor_expired");
+    assert_eq!(trimmed["claim"], "outside_window");
     assert!(serde_json::to_vec(&trimmed).unwrap().len() <= NOTICE_BOUND);
     assert!(!message_ids(&trimmed["resync"]).is_empty());
     running.end().await;

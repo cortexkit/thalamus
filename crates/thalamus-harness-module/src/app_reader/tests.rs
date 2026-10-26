@@ -31,7 +31,7 @@ impl FakeSource {
                 mid: "m1".into(),
                 ordinal: Some(1),
                 written_at: Some(42),
-                display: json!({"role":"user", "text":"hello", "clientMessageId":"phone-1"}),
+                display: json!({"role":"user", "text":"hello", "clientMessageId":"phone-1", "blockSummaries":[], "parts":[]}),
             }],
             history_version: Some(1),
             ..Default::default()

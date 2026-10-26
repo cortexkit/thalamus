@@ -169,6 +169,9 @@ pub enum RunnerClaimEvaluation {
     CursorExpired {
         resync: Value,
     },
+    OutsideWindow {
+        resync: Value,
+    },
 }
 
 pub fn runner_claim_reply(
@@ -193,6 +196,12 @@ pub fn runner_claim_reply(
         }),
         RunnerClaimEvaluation::CursorExpired { resync } => json!({
             "claim": "cursor_expired",
+            "version": version,
+            "resync": resync,
+            "diagnostics": diagnostics,
+        }),
+        RunnerClaimEvaluation::OutsideWindow { resync } => json!({
+            "claim": "outside_window",
             "version": version,
             "resync": resync,
             "diagnostics": diagnostics,
