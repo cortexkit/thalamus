@@ -455,6 +455,16 @@ impl Tx<'_> {
         ))
     }
 
+    pub(crate) fn activate_setup_lifetime(&self, lineage: &str) -> rusqlite::Result<()> {
+        let retired:bool=self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=?1 AND lineage=?2)",rusqlite::params![self.session_ref,lineage],|row|row.get(0))?;
+        if retired {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "retired session writer".into(),
+            ));
+        }
+        thalamus_runner_core::retention::activate(self.tx, self.session_ref)
+    }
+
     pub(crate) fn record_renders(&self, count: u64) -> rusqlite::Result<u64> {
         // The peer supplies evidence, never a replacement counter. A replay can
         // advance this conservative fence but cannot reset or lower it.

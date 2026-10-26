@@ -34,6 +34,9 @@ mod retention_tests;
 mod run_limits;
 #[path = "tests_send_status.rs"]
 mod send_status;
+#[cfg(all(feature = "runner-crash-hooks", target_os = "linux"))]
+#[path = "tests_setup_crash.rs"]
+mod setup_crash;
 #[path = "tests_steer.rs"]
 mod steer_races;
 #[path = "tests_step_cost.rs"]

@@ -997,6 +997,132 @@ async fn a_ready_cut_preserves_session_changes_after_preparation() {
 }
 
 #[tokio::test]
+async fn render_races_reprepare_one_cut_without_repeating_setup() {
+    let mut h = compaction_tests::hosted();
+    h.admit().await;
+    h.read().await;
+    let key = h.session_ref();
+    h.deliver(&h.summary_view(1, 0, true).await).await;
+    let parent = h.f.runner.session(&key).unwrap().unwrap().lineage;
+    let mid =
+        h.f.runner
+            .store
+            .snapshot(&key, |tx| Ok(tx.entry_catalog(&parent)?.last_mid.unwrap()))
+            .unwrap();
+    for _render in 0..2 {
+        h.f.batch(vec![crate::bridge::shim_v4::Step {
+            included_through_mid: Some(mid.clone()),
+            ..Default::default()
+        }])
+        .await;
+        assert_eq!(
+            h.f.runner.cut(&key).await.unwrap()["reason"],
+            "stale_cut_preparation"
+        );
+        h.f.runner.prepare_window(&key).await.unwrap();
+    }
+    h.restart();
+    h.f.runner.prepare_window(&key).await.unwrap();
+    let setups: Vec<_> =
+        h.mc.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call["method"] == "compaction.setup")
+            .map(|call| call["params"]["lineage_id"].clone())
+            .collect();
+    eprintln!("SETUP_LINEAGES {setups:?}");
+    assert_eq!(setups.len(),2,"one initial Setup and one for the cut; re-preparing the same cut must reuse its accepted Setup");
+    let cut = h.f.runner.cut(&key).await.unwrap();
+    assert!(cut["lineage"].is_string(), "{cut}");
+    assert_eq!(setups[1], cut["lineage"]);
+    let mut message = row("msg_after_first_cut");
+    // Use a real SDK row's user agent and model for the post-cut message.
+    message["info"] = h.f.host.session(|host| {
+        host.rows
+            .iter()
+            .map(|raw| serde_json::from_str::<Value>(raw).unwrap())
+            .find(|row| row["info"]["role"] == "user")
+            .unwrap()["info"]
+            .clone()
+    });
+    message["info"]["id"] = json!("msg_after_first_cut");
+    h.f.host.push_raw(&message.to_string());
+    h.f.runner
+        .batch(
+            &key,
+            Batch {
+                lineage: cut["lineage"].as_str().unwrap().into(),
+                base: None,
+                messages: vec![crate::bridge::shim_v4::Message {
+                    mid: "msg_after_first_cut".into(),
+                    live: false,
+                    point_read: false,
+                    tag_rendered: Some(true),
+                    digest: store::transcript::digest(&message),
+                    tags: vec![],
+                    message,
+                }],
+                steps: vec![],
+                refusal: None,
+                resync: None,
+            },
+        )
+        .await
+        .unwrap();
+    let page: Value =
+        serde_json::from_str(&h.f.runner.read(&owner(), &json!({})).await.unwrap()).unwrap();
+    let last = page["messages"].as_array().unwrap().last().unwrap();
+    let second =
+        CompactionView::new(
+            key.clone(),
+            2,
+            cut["lineage"].as_str().unwrap(),
+            MessageRef {
+                ordinal: last["ordinal"].as_u64().unwrap(),
+                mid: last["mid"].as_str().unwrap().into(),
+            },
+            vec![ViewRange::replace(
+            1,
+            2,
+            json!([{"info":{"role":"user"},"parts":[{"type":"text","text":"second head"}]}])
+                .to_string(),
+        ), ViewRange::keep(2,3)],
+        )
+        .with_cut(ViewCut::new("further-cut", 1));
+    h.deliver(&second).await;
+    h.f.runner.hold(&key, 0).await.unwrap();
+    h.f.runner.prepare_window(&key).await.unwrap();
+    let further = h.f.runner.cut(&key).await.unwrap();
+    let engine = h.compaction().engine(&key).unwrap();
+    let events: Vec<String> =
+        h.f.store
+            .with_read(|conn| {
+                let mut q =
+                    conn.prepare("SELECT tokens FROM runner_compaction_event WHERE session=?1")?;
+                let rows = q.query_map([&key], |row| row.get(0))?;
+                rows.collect()
+            })
+            .unwrap();
+    assert!(further["lineage"].is_string(), "{further}; active={:?}; view_lineage={}; applied={:?}; pending={:?}; due={:?}; events={events:?}; notices={:?}",h.f.runner.session(&key).unwrap().unwrap().lineage,second.lineage_id,engine.applied(),engine.pending(),h.compaction().marker_due(&key).unwrap(),h.bus.notices.lock().unwrap().last());
+    assert_ne!(further["lineage"], cut["lineage"]);
+    let setups: Vec<_> =
+        h.mc.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call["method"] == "compaction.setup")
+            .map(|call| call["params"]["lineage_id"].clone())
+            .collect();
+    assert_eq!(
+        setups.len(),
+        3,
+        "each further cut needs exactly one additional Setup"
+    );
+    assert_eq!(setups[2], further["lineage"]);
+}
+
+#[tokio::test]
 async fn render_sequence_survives_typed_writes_restart_and_backup_restore() {
     let h = compaction_tests::hosted();
     h.admit().await;

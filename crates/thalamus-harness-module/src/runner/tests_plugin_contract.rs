@@ -88,7 +88,8 @@ try {
     line.clear();
     stdout.read_line(&mut line).unwrap();
     let model_after: Value = serde_json::from_str(line.trim()).unwrap();
-    let after = h.read().await;
+    let after: Value =
+        serde_json::from_str(&h.f.runner.read(&owner(), &json!({})).await.unwrap()).unwrap();
     let next = json!({"info":{"id":"msg_new_after_cut","role":"user","sessionID":raw[0]["info"]["sessionID"],"time":{"created":1_000_001}},"parts":[{"id":"new-part","type":"text","text":"new input"}]});
     h.f.host.push_raw(&next.to_string());
     let mut stdin = child.stdin.take().unwrap();
@@ -106,7 +107,9 @@ try {
     let model_next: Value = serde_json::from_str(tail.trim()).unwrap();
     let before_tags = tags(&before);
     let after_tags = tags(&after);
-    let next_tags = tags(&h.read().await);
+    let latest: Value =
+        serde_json::from_str(&h.f.runner.read(&owner(), &json!({})).await.unwrap()).unwrap();
+    let next_tags = tags(&latest);
     assert_eq!(
         model_before["tags"],
         serde_json::to_value(&before_tags).unwrap()

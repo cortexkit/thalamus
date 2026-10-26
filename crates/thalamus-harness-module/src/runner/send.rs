@@ -891,6 +891,11 @@ impl Runner {
         if first && interactive.is_none() {
             return Err(super::user_commands::missing_policy());
         }
+        if first {
+            self.store.write(session_ref, |tx| {
+                tx.activate_setup_lifetime(&session.lineage)
+            })?;
+        }
         // The host can finish between owner requests. Refresh its receipts and terminal
         // rows before a legacy steer chooses whether to join or start another run.
         if !first {

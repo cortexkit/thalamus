@@ -62,10 +62,12 @@ pub(crate) fn reached(point: &str) {
         // second, with an atomic rename. So the rig can never see `reached` while any
         // thread of the runner is still running. Absolute paths, because the module
         // may run without PATH; `kill` is a shell builtin.
+        // The helper's final stdout line also permits a blocking pipe barrier,
+        // without polling or sleeping in process-crash tests.
         let _ = Command::new("/bin/sh")
             .args([
                 "-c",
-                r#"kill -STOP "$1" && /bin/mv -f "$2" "$3""#,
+                r#"kill -STOP "$1" && /bin/mv -f "$2" "$3" && printf 'RUNNER_CRASH_REACHED ' && /bin/cat "$3" && printf '\n'"#,
                 "runner-crash-hook",
             ])
             .arg(pid.to_string())

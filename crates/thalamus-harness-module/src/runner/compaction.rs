@@ -281,8 +281,17 @@ impl Runner {
                 }
             }
         }
+        let generation = self
+            .compaction()
+            .map(|service| service.setup_generation(reference))
+            .transpose()?
+            .unwrap_or(0);
         let fetched = self
-            .session_io_identity(reference, guard, self.fetch_setup_data(reference, session))
+            .session_io_identity(
+                reference,
+                guard,
+                self.fetch_setup_data(reference, session, generation),
+            )
             .await?;
         let result = self.install_setup_data(reference, session, fetched);
         if let Some(mut current) = self.session(reference).map_err(|error| error.message)? {
@@ -301,7 +310,12 @@ impl Runner {
         Ok(result)
     }
 
-    async fn fetch_setup_data(&self, reference: &str, session: &SessionRecord) -> FetchedSetup {
+    async fn fetch_setup_data(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        generation: u64,
+    ) -> FetchedSetup {
         let fail = |reason: String| SetupFailure {
             code: errors::provider_codes::COMPACTION_UNAVAILABLE.into(),
             reason,
@@ -377,6 +391,7 @@ impl Runner {
                     newest,
                 },
                 limits,
+                generation,
             )
             .await;
         (limits, answer)

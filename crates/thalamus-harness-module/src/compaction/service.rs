@@ -41,13 +41,22 @@ use thalamus_runner_core::computed::{Basis, Numbering, Tagger};
 use thalamus_runner_core::TagStore;
 
 pub const NAMESPACE: &str = "harness_compaction";
-pub const MIGRATION_VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
-    version: MIGRATION_VERSION,
-    statements: "CREATE TABLE harness_compaction_state (
+pub const MIGRATION_VERSION: u32 = 2;
+pub(crate) const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        statements: "CREATE TABLE harness_compaction_state (
         session_ref TEXT PRIMARY KEY, state TEXT NOT NULL
     );",
-}];
+    },
+    Migration {
+        version: 2,
+        statements: "CREATE TABLE harness_compaction_setup (
+        session_ref TEXT NOT NULL, lineage TEXT NOT NULL, request_id TEXT NOT NULL,
+        request BLOB NOT NULL, receipt BLOB, PRIMARY KEY(session_ref,lineage)
+    );",
+    },
+];
 
 /// How long Setup and `view.get` may take before they count as unavailable.
 pub const SETUP_BUDGET: Duration = Duration::from_secs(20);
@@ -381,6 +390,37 @@ pub(crate) struct PreparedSetup {
     ttl_view_version: Option<u64>,
 }
 
+// The full envelope is authoritative across a crash. Caching only request_id
+// would still let a retry rebuild changed timestamps, model details or params.
+struct SetupIntent {
+    request_id: String,
+    request: Vec<u8>,
+    receipt: Option<Vec<u8>>,
+}
+
+fn check_setup_generation(
+    tx: &rusqlite::Transaction<'_>,
+    session: &str,
+    generation: u64,
+) -> rusqlite::Result<()> {
+    // Capture the lifetime under the runner guard, before external work. A late
+    // provider response must not recreate erased data for a retired lifetime.
+    let (current, retired) = tx
+        .query_row(
+            "SELECT generation,retired FROM runner_retention WHERE session=?1",
+            [session],
+            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()?
+        .unwrap_or((0, false));
+    if current != generation || retired {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "retired session writer".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) struct FetchedRewrite {
     view: Option<CompactionView>,
     ttl: Option<super::contract::cache_ttl::CacheTtl>,
@@ -642,6 +682,7 @@ impl Compaction {
         bus: Arc<dyn publisher::Bus>,
         clock: crate::runner::Clock,
     ) -> Result<Arc<Self>, crate::Error> {
+        thalamus_runner_core::retention::enable(&store)?;
         if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
             return Err("harness_compaction_schema_ahead".into());
         }
@@ -1033,12 +1074,73 @@ impl Compaction {
         self.state(session_ref).ok()?.ceiling
     }
 
+    pub(crate) fn setup_generation(&self, reference: &str) -> Result<u64, crate::Error> {
+        Ok(self.store.with_read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT generation FROM runner_retention WHERE session=?1",
+                    [reference],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0))
+        })?)
+    }
+
+    fn setup_intent(
+        &self,
+        reference: &str,
+        lineage: &str,
+    ) -> Result<Option<SetupIntent>, crate::Error> {
+        Ok(self.store.with_read(|conn|conn.query_row("SELECT request_id,request,receipt FROM harness_compaction_setup WHERE session_ref=?1 AND lineage=?2",params![reference,lineage],|row|Ok(SetupIntent{request_id:row.get(0)?,request:row.get(1)?,receipt:row.get(2)?})).optional())?)
+    }
+
+    fn store_setup_intent(
+        &self,
+        reference: &str,
+        lineage: &str,
+        request: &SetupRequest,
+        generation: u64,
+    ) -> Result<SetupIntent, crate::Error> {
+        let bytes = Client::setup_bytes(request)
+            .map_err(|error| format!("Setup serialization failed: {error:?}"))?;
+        Ok(self.store.with_conn_fenced(|tx| {
+            check_setup_generation(tx,reference,generation)?;
+            tx.execute("INSERT OR IGNORE INTO harness_compaction_setup(session_ref,lineage,request_id,request) VALUES(?1,?2,?3,?4)",params![reference,lineage,request.request_id,bytes])?;
+            tx.query_row("SELECT request_id,request,receipt FROM harness_compaction_setup WHERE session_ref=?1 AND lineage=?2",params![reference,lineage],|row|Ok(SetupIntent{request_id:row.get(0)?,request:row.get(1)?,receipt:row.get(2)?}))
+        })?)
+    }
+
+    fn store_setup_receipt(
+        &self,
+        reference: &str,
+        lineage: &str,
+        request: &[u8],
+        receipt: &[u8],
+        generation: u64,
+    ) -> Result<(), crate::Error> {
+        self.store.with_conn_fenced(|tx| {
+            check_setup_generation(tx,reference,generation)?;
+            let changed=tx.execute("UPDATE harness_compaction_setup SET receipt=?4 WHERE session_ref=?1 AND lineage=?2 AND request=?3",params![reference,lineage,request,receipt])?;
+            if changed != 1 { return Err(rusqlite::Error::InvalidParameterName("Setup intent disappeared".into())); }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub async fn setup(
         &self,
         record: &SessionCompaction,
         input: SetupInput<'_>,
     ) -> Result<Setup, SetupFailure> {
-        let prepared = self.fetch_setup(record, input, None).await?;
+        let generation =
+            self.setup_generation(input.session_ref)
+                .map_err(|error| SetupFailure {
+                    code: "compaction_unavailable".into(),
+                    reason: error.to_string(),
+                    provider_code: None,
+                })?;
+        let prepared = self.fetch_setup(record, input, None, generation).await?;
         self.apply_setup(prepared)
     }
 
@@ -1050,6 +1152,7 @@ impl Compaction {
         record: &SessionCompaction,
         input: SetupInput<'_>,
         limits: Option<(u64, Option<u64>)>,
+        generation: u64,
     ) -> Result<PreparedSetup, SetupFailure> {
         let unavailable = |reason: String| SetupFailure {
             code: cortexkit_role_llm_runner::errors::provider_codes::COMPACTION_UNAVAILABLE.into(),
@@ -1057,11 +1160,16 @@ impl Compaction {
             provider_code: None,
         };
         let client = self.routes.client(&record.item.provider, input.project);
-        let described = self
-            .described
-            .lock()
-            .map(|d| d.contains(&record.item.provider))
-            .unwrap_or(false);
+        let lineage = input.lineage.unwrap_or("");
+        let stored = self
+            .setup_intent(input.session_ref, lineage)
+            .map_err(|error| unavailable(error.to_string()))?;
+        let described = stored.is_some()
+            || self
+                .described
+                .lock()
+                .map(|d| d.contains(&record.item.provider))
+                .unwrap_or(false);
         if !described {
             match client.describe(SETUP_BUDGET).await {
                 Ok(_) => {
@@ -1102,28 +1210,87 @@ impl Compaction {
         let (window, output) = limits
             .map(|(window, output)| (Some(window), output))
             .unwrap_or((state.window, state.output));
-        let mut request = SetupRequest::new(
-            input.session,
-            "opencode",
-            uuid::Uuid::new_v4().to_string(),
-            record.item.composition.clone(),
-            input.model,
-            (self.clock)(),
-        )
-        .with_item(record.item.preset.clone(), params)
-        .with_model_details(input.variant.map(str::to_owned), window, output);
-        if let Some(lineage) = input.lineage {
-            request = request.with_lineage(lineage);
+        let intent = match stored {
+            Some(intent) => intent,
+            None => {
+                let mut request = SetupRequest::new(
+                    input.session,
+                    "opencode",
+                    uuid::Uuid::new_v4().to_string(),
+                    record.item.composition.clone(),
+                    input.model,
+                    (self.clock)(),
+                )
+                .with_item(record.item.preset.clone(), params.clone())
+                .with_model_details(
+                    input.variant.map(str::to_owned),
+                    window,
+                    output,
+                );
+                if let Some(lineage) = input.lineage {
+                    request = request.with_lineage(lineage);
+                }
+                if let Some(newest) = input.newest {
+                    request = request.with_newest(newest);
+                }
+                if let Some(descent) = input.descends_from {
+                    request = request.with_descends_from(descent.clone());
+                }
+                self.store_setup_intent(input.session_ref, lineage, &request, generation)
+                    .map_err(|error| unavailable(error.to_string()))?
+            }
+        };
+        let envelope: Value = serde_json::from_slice(&intent.request)
+            .map_err(|error| unavailable(error.to_string()))?;
+        if envelope["method"] != "compaction.setup"
+            || envelope["params"]["request_id"] != intent.request_id
+            || envelope["params"]["lineage_id"].as_str().unwrap_or("") != lineage
+        {
+            return Err(unavailable(
+                "stored Setup intent identity is invalid".into(),
+            ));
         }
-        if let Some(newest) = input.newest {
-            request = request.with_newest(newest);
+        if envelope["params"]["params"] != Value::Object(params)
+            || envelope["params"]["composition"] != Value::Object(record.item.composition.clone())
+            || envelope["params"]["preset"] != json!(record.item.preset)
+        {
+            return Err(SetupFailure {
+                code: "invalid_params".into(),
+                reason: "stored Setup plan is frozen".into(),
+                provider_code: None,
+            });
         }
-        if let Some(descent) = input.descends_from {
-            request = request.with_descends_from(descent.clone());
-        }
-        let answer = client
-            .setup(&request, SETUP_BUDGET)
-            .await
+        let request: SetupRequest = serde_json::from_value(envelope["params"].clone())
+            .map_err(|error| unavailable(error.to_string()))?;
+        self.store
+            .with_conn_fenced(|tx| check_setup_generation(tx, input.session_ref, generation))
+            .map_err(|error| unavailable(error.to_string()))?;
+        let bytes = match intent.receipt {
+            Some(bytes) => bytes,
+            None => {
+                tracing::info!(target:"thalamus-harness.compaction",session=input.session_ref,lineage,request_id=%intent.request_id,"sending durable Setup intent");
+                let bytes = client
+                    .send_raw(&intent.request, SETUP_BUDGET)
+                    .await
+                    .map_err(|error| unavailable(format!("compaction.setup failed: {error:?}")))?;
+                let answer = Client::decode_setup(&request, &bytes)
+                    .map_err(|error| unavailable(format!("compaction.setup failed: {error:?}")))?;
+                if answer.initial().is_some() {
+                    #[cfg(feature = "runner-crash-hooks")]
+                    crate::runner::crash_hook::reached("SetupAcceptedBeforeReceipt");
+                    self.store_setup_receipt(
+                        input.session_ref,
+                        lineage,
+                        &intent.request,
+                        &bytes,
+                        generation,
+                    )
+                    .map_err(|error| unavailable(error.to_string()))?;
+                }
+                bytes
+            }
+        };
+        let answer = Client::decode_setup(&request, &bytes)
             .map_err(|error| unavailable(format!("compaction.setup failed: {error:?}")))?;
         if input.descends_from.is_some() && answer.checkpoint().is_some() {
             return Err(unavailable("checkpoint_on_descent".into()));
@@ -1143,7 +1310,7 @@ impl Compaction {
         Ok(PreparedSetup {
             answer,
             session_ref: input.session_ref.to_owned(),
-            model: input.model.to_owned(),
+            model: request.model.clone(),
             had_setup: record.setup.is_some(),
             ttl_view_version: state.ttl_view_version,
         })
@@ -1604,6 +1771,10 @@ impl Compaction {
         self.store.with_conn_fenced(|conn| {
             conn.execute(
                 "DELETE FROM harness_compaction_state WHERE session_ref=?1",
+                [session_ref],
+            )?;
+            conn.execute(
+                "DELETE FROM harness_compaction_setup WHERE session_ref=?1",
                 [session_ref],
             )?;
             Ok(())

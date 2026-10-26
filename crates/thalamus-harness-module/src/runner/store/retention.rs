@@ -90,6 +90,7 @@ impl Tx<'_> {
             ("harness_shim_message", "session"),
             ("harness_shim_cursor", "session"),
             ("harness_compaction_state", "session_ref"),
+            ("harness_compaction_setup", "session_ref"),
             ("runner_tag_session", "session_id"),
             ("runner_tag_message", "session_id"),
             ("runner_tag_part", "session_id"),
@@ -115,7 +116,7 @@ impl Tx<'_> {
                 )
             };
             let old_lineage = match table {
-                "runner_tag_message" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.lineage)"),
+                "runner_tag_message" | "harness_compaction_setup" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.lineage)"),
                 "harness_runner_send" | "harness_runner_run" | "harness_runner_landing_intent" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=json_extract(NEW.record,'$.lineage'))"),
                 "harness_runner_entry" | "harness_runner_entry_media" | "harness_runner_media" | "harness_runner_entry_part" | "harness_runner_lineage" | "harness_runner_run_summary" | "harness_runner_entry_fact" | "harness_runner_window_view" => format!(" OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.{key} AND lineage=NEW.lineage)"),
                 "harness_runner_call" | "harness_runner_live_call" | "harness_runner_run_steer" | "harness_runner_call_cursor" | "harness_runner_mid_owner" => format!(" OR NOT EXISTS(SELECT 1 FROM harness_runner_run r WHERE r.session_ref=NEW.{key} AND r.run_id=NEW.run_id) OR EXISTS(SELECT 1 FROM harness_runner_run r JOIN harness_runner_tombstone t ON t.session_ref=r.session_ref AND t.lineage=json_extract(r.record,'$.lineage') WHERE r.session_ref=NEW.{key} AND r.run_id=NEW.run_id)"),

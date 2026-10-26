@@ -62,7 +62,6 @@ impl Runner {
         if let Some(mut pending) = tx.prepared_cut::<PreparedCut>()? {
             if pending.render_seq != Some(render_seq) {
                 pending.ready = false;
-                pending.abandoned = true;
                 tx.put_prepared_cut(&pending)?;
                 state["cut_ready"] = json!(false);
                 state["view_dirty"] = json!(true);
@@ -91,7 +90,6 @@ impl Runner {
             .map_err(|_| UNREADABLE)?;
         if pending.render_seq != Some(rendered) {
             pending.ready = false;
-            pending.abandoned = true;
             self.store
                 .write(reference, |tx| {
                     tx.put_prepared_cut(&pending)?;
@@ -419,6 +417,13 @@ impl Runner {
         {
             return Ok(());
         }
+        // Rendering the currently active lineage does not change the cut boundary
+        // or accepted Setup. Re-prepare that candidate with the new render sequence.
+        pending.render_seq = Some(
+            self.store
+                .snapshot(session_ref, |tx| tx.render_seq())
+                .map_err(|_| UNREADABLE)?,
+        );
         pending.ready = match self
             .ensure_setup_guarded(session_ref, &mut pending.session, &mut guard)
             .await
@@ -466,7 +471,6 @@ impl Runner {
             )
         {
             pending.ready = false;
-            pending.abandoned = true;
             self.store
                 .write(session_ref, |tx| {
                     tx.put_prepared_cut(pending)?;
@@ -545,8 +549,8 @@ impl Runner {
                 let source = self
                     .compaction_source(session_ref, &pending.session)
                     .map_err(|_| UNREADABLE)?;
-                compaction
-                    .prepare_cut_numbering(
+                if !compaction
+                    .extend_cut_numbering(
                         super::compaction::lineage_of(
                             session_ref,
                             &pending.session,
@@ -554,7 +558,19 @@ impl Runner {
                         ),
                         checkpoint,
                     )
-                    .map_err(|_| UNREADABLE)?;
+                    .map_err(|_| UNREADABLE)?
+                {
+                    compaction
+                        .prepare_cut_numbering(
+                            super::compaction::lineage_of(
+                                session_ref,
+                                &pending.session,
+                                source.as_ref(),
+                            ),
+                            checkpoint,
+                        )
+                        .map_err(|_| UNREADABLE)?;
+                }
                 pending.acked = if source.is_empty() {
                     Value::Null
                 } else {
@@ -635,7 +651,6 @@ impl Runner {
             .map_err(|_| UNREADABLE)?;
         if pending.render_seq != Some(rendered) {
             pending.ready = false;
-            pending.abandoned = true;
             self.store
                 .write(session_ref, |tx| {
                     tx.put_prepared_cut(&pending)?;

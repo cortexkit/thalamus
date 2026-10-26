@@ -176,6 +176,17 @@ impl Client {
         serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)
     }
 
+    pub(crate) fn setup_bytes(request: &SetupRequest) -> Result<Vec<u8>, Error> {
+        serde_json::to_vec(&OpRequest::new("compaction.setup", request))
+            .map_err(|_| Error::Malformed)
+    }
+
+    pub(crate) async fn send_raw(&self, body: &[u8], budget: Duration) -> Result<Vec<u8>, Error> {
+        tokio::time::timeout(budget, self.transport.request(body.to_vec(), budget))
+            .await
+            .map_err(|_| Error::Unavailable)?
+    }
+
     /// Admission must check the required operations by name before sending Setup.
     pub async fn describe(&self, budget: Duration) -> Result<RoleDescribe, Error> {
         let answer: Value = self
@@ -201,7 +212,12 @@ impl Client {
         request: &SetupRequest,
         budget: Duration,
     ) -> Result<SetupAnswer, Error> {
-        let raw: Value = self.call("compaction.setup", request, budget).await?;
+        let bytes = self.send_raw(&Self::setup_bytes(request)?, budget).await?;
+        Self::decode_setup(request, &bytes)
+    }
+
+    pub(crate) fn decode_setup(request: &SetupRequest, bytes: &[u8]) -> Result<SetupAnswer, Error> {
+        let raw: Value = serde_json::from_slice(bytes).map_err(|_| Error::Malformed)?;
         // A provider may echo the serializer profile it will read entries in. An echo
         // naming another profile than the runner declared means the provider would
         // misread every entry, so that Setup fails. The 0.3.1 contract does not require
