@@ -136,6 +136,30 @@ async fn an_old_line_step_does_not_acknowledge_an_unactivated_cut() {
 }
 
 #[tokio::test]
+async fn an_empty_reverted_window_keeps_descent_for_its_first_notice() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let original = h.read().await;
+    cut(&h, 1, 0).await;
+    let removed = original["messages"][1]["mid"].clone();
+    let native = h.f.host.session(|host| host.rows.iter()
+        .map(|raw| serde_json::from_str::<Value>(raw).unwrap())
+        .take_while(|row| row["info"]["id"] != removed).collect::<Vec<_>>());
+    resync(&h.f, native).await;
+    let head = h.f.runner.head(&owner(), &json!({})).await.unwrap();
+    assert_eq!(head["first_ordinal"], 1);
+    assert!(h.read().await["messages"].as_array().unwrap().is_empty());
+    h.f.call(&owner(), "session.send", send("input after empty revert", "after-empty-revert")).await.unwrap();
+    h.read().await;
+    let notices = h.bus.notices.lock().unwrap();
+    let first = notices.iter().find(|notice| Some(notice.lineage_id.as_str()) == head["lineage_id"].as_str()).unwrap();
+    let descent = first.descends_from.as_ref().expect("first notice lost its empty-window ancestry");
+    assert_eq!(Some(descent.lineage_id.as_str()), original["lineage_id"].as_str());
+    assert_eq!(descent.through_ordinal, 0);
+    assert_eq!(descent.through_digest, thalamus_runner_core::compaction::notice::message_digest(&original["messages"][0]["message"]));
+}
+
+#[tokio::test]
 async fn native_order_two_cut_revert_keeps_the_previous_cut() {
     let h = compaction_tests::hosted();
     h.admit().await;

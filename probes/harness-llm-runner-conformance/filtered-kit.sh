@@ -31,7 +31,9 @@ for path in root.rglob('*'):
     try:
         with path.open(errors='replace') as stream:
             for line in stream:
-                if 'native cut declined' in line or 'THALAMUS_CUT_WAIT' in line or 'native cut marker write failed' in line:
+                if ('native cut declined' in line or 'THALAMUS_CUT_WAIT' in line
+                    or 'native cut marker write failed' in line
+                    or any(term in line for term in ('panicked', 'overflowed its stack', 'fatal runtime', 'ERROR', 'module_id=thalamus-harness'))):
                     selected.append(f'{path.relative_to(root)}: {line.rstrip()}')
                 if 'SESSION_LOCK_HOLD' in line:
                     fields = dict(re.findall(r'\b(held_from|held_line|hold_us)=([^\s]+)', line))

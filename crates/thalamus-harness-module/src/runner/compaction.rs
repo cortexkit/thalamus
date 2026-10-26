@@ -515,8 +515,12 @@ impl Runner {
             self.store
                 .write(session_ref, |tx| tx.put_session(&session, now))?;
         }
-        self.store
-            .write(session_ref, |tx| tx.complete_transition(&session.lineage))?;
+        // An empty reverted window cannot emit an advance notice yet. Keep its
+        // saved ancestry until the first real message can carry that notice.
+        if !source.is_empty() {
+            self.store
+                .write(session_ref, |tx| tx.complete_transition(&session.lineage))?;
+        }
         Ok(())
     }
 
