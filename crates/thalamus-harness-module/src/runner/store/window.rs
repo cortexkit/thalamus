@@ -444,6 +444,36 @@ impl Tx<'_> {
         Ok(())
     }
 
+    pub(crate) fn render_seq(&self) -> rusqlite::Result<u64> {
+        let stored = self
+            .session::<Value>()?
+            .and_then(|row| row["render_seq"].as_u64())
+            .unwrap_or(0);
+        Ok(stored.max(
+            self.high_water
+                .map_or(0, |handle| handle.floor(crate::high_water::RENDERS.name)),
+        ))
+    }
+
+    pub(crate) fn record_renders(&self, count: u64) -> rusqlite::Result<u64> {
+        // The peer supplies evidence, never a replacement counter. A replay can
+        // advance this conservative fence but cannot reset or lower it.
+        let current = self.render_seq()?;
+        if count == 0 {
+            return Ok(current);
+        }
+        let next = current
+            .checked_add(count)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        if let Some(handle) = self.high_water {
+            handle
+                .admit(self.tx, crate::high_water::RENDERS.name, count)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        }
+        self.tx.execute("UPDATE harness_runner_session SET record=json_set(record,'$.render_seq',?2) WHERE session_ref=?1", rusqlite::params![self.session_ref,next])?;
+        Ok(next)
+    }
+
     pub(crate) fn transport(&self) -> rusqlite::Result<(u64, Value)> {
         Ok(self
             .tx

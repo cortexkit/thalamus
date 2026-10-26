@@ -840,6 +840,46 @@ impl Compaction {
         Ok(())
     }
 
+    pub(crate) fn extend_cut_numbering(
+        &self,
+        lin: Lineage<'_>,
+        checkpoint: u64,
+    ) -> Result<bool, crate::Error> {
+        let mut taggers = self
+            .cut_taggers
+            .lock()
+            .map_err(|_| "cut taggers poisoned")?;
+        let Some((id, tags)) = taggers.get_mut(lin.session_ref) else {
+            return Ok(false);
+        };
+        if id != lin.lineage
+            || tags
+                .basis
+                .as_ref()
+                .is_none_or(|basis| basis.checkpoint() != checkpoint)
+            || tags.entries > lin.count()
+        {
+            return Ok(false);
+        }
+        if lin.render_tags {
+            for (ordinal, message) in lin.source.messages(tags.entries)? {
+                tags.stream
+                    .push(&message, lin.source.tag_rendered(ordinal)?);
+            }
+            tags.tagger.observe(
+                tags.basis.clone().expect("checked basis"),
+                &tags.stream.parts,
+                true,
+            )?;
+            if let Some(head) = tags.tagger.head() {
+                self.tags.expose(lin.session_ref, head.highest())?;
+            }
+        }
+        tags.entries = lin.count();
+        tags.covered = lin.count();
+        Ok(true)
+    }
+
     pub(crate) fn activate_cut_numbering(
         &self,
         session: &str,

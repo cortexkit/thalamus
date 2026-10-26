@@ -503,3 +503,31 @@ test("a_live_payload_above_256_mib_is_refused_by_the_same_bound", async () => {
   assert.equal(queue.cursor, null);
   queue.close();
 });
+
+
+test("render_reports_remain_pending_through_ack_and_survive_replaced_batches", async () => {
+  const entered = deferred();
+  const release = deferred();
+  let first = true;
+  const { queue, calls } = fixture({ beforeBatch: async () => {
+    if (first) { first = false; entered.resolve(); await release.promise; }
+  } });
+  const a = { included_through_mid: "a" };
+  const b = { included_through_mid: "b" };
+  const c = { included_through_mid: "c" };
+  const messages = [message("a"), message("b"), message("c")];
+  queue.enqueue({ messages: messages.slice(0, 1), steps: [a], replay: replayOf(messages, [a]) });
+  await entered.promise;
+  assert.equal(queue.pendingRenders, true);
+  queue.enqueue({ messages: messages.slice(0, 2), steps: [b], replay: replayOf(messages, [b]) });
+  queue.enqueue({ messages, steps: [c], replay: replayOf(messages, [c]) });
+  release.resolve();
+  await queue.idle();
+  assert.deepEqual(calls.flatMap((batch) => batch.steps), [a, b, c]);
+  assert.equal(queue.pendingRenders, false);
+  queue.enqueue({ messages: [], steps: [c], replay: replayOf(messages, [c]) });
+  await queue.idle();
+  assert.deepEqual(calls.at(-1).steps, []);
+  assert.equal(queue.pendingRenders, false);
+  queue.close();
+});

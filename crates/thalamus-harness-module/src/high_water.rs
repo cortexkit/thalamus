@@ -20,6 +20,15 @@ pub const EVENT_LOG: thalamus_high_water::Family = thalamus_high_water::Family {
     unbounded: thalamus_high_water::Unbounded::WallClock,
 };
 
+/// Render confirmations reserve a restore-safe sequence just like notices.
+/// The session record survives window replacement; a scrub raises its sequence
+/// above confirmations that a restored database may have forgotten.
+pub const RENDERS: thalamus_high_water::Family = thalamus_high_water::Family {
+    name: "runner_renders",
+    block: 4_096,
+    unbounded: thalamus_high_water::Unbounded::WallClock,
+};
+
 pub const FAMILIES: &[thalamus_high_water::Family] = &[
     runner::TAGS,
     runner::NOTICES,
@@ -27,6 +36,7 @@ pub const FAMILIES: &[thalamus_high_water::Family] = &[
     RECEIPT_OUTBOX,
     LINEAGES,
     EVENT_LOG,
+    RENDERS,
 ];
 
 pub fn start_top_up(handle: &Arc<HighWater>) {
@@ -63,6 +73,7 @@ fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
     runner::repair(tx, scrub)?;
     thalamus_harness::high_water::repair(tx, scrub)?;
     let mut highest = 0;
+    let mut highest_render = 0;
     if exists(tx, "harness_runner_session")? {
         // The restore check needs only each session's lineage counters, so it reads just those
         // fields. It never loads a transcript, even from an old development record that
@@ -79,6 +90,9 @@ fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (session, lineage_no, lineage_generation, history_version) in rows {
+            let rendered: u64 = tx.query_row("SELECT COALESCE(json_extract(record,'$.render_seq'),0) FROM harness_runner_session WHERE session_ref=?1", [&session], |row| row.get(0))?;
+            highest_render = highest_render.max(rendered);
+            tx.execute("UPDATE harness_runner_session SET record=json_set(record,'$.render_seq',?2) WHERE session_ref=?1", params![session,scrub.raise(RENDERS.name).apply(rendered)])?;
             highest = highest
                 .max(lineage_no)
                 .max(lineage_generation)
@@ -118,6 +132,7 @@ fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
         }
     }
     scrub.lift_floor(tx, LINEAGES.name, highest)?;
+    scrub.lift_floor(tx, RENDERS.name, highest_render)?;
     if exists(tx, "harness_compaction_state")? {
         tx.execute("DELETE FROM harness_compaction_state", [])?;
     }

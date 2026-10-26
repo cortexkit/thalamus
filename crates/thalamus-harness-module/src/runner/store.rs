@@ -171,6 +171,11 @@ impl Tx<'_> {
             thalamus_runner_core::retention::activate(self.tx, self.session_ref)?;
         }
         let old = self.session::<Value>()?.unwrap_or(Value::Null);
+        // The render fence belongs to the session, not a lineage or its window.
+        // Typed session rewrites, cuts and expiry must preserve its high-water mark.
+        next["render_seq"] = serde_json::json!(self
+            .render_seq()?
+            .max(next["render_seq"].as_u64().unwrap_or(0)));
         if ["ended_reason", "expired_at", "parked"]
             .iter()
             .any(|field| next[*field] != old[*field])

@@ -5,6 +5,7 @@ import { ordinalMap, ordinalRanges } from "./persist.mjs";
 import { createCost } from "./cost.mjs";
 import { numberParts as defaultNumberParts, exposeModelText as defaultExposeModelText } from "./tags.mjs";
 import { requestModel } from "./rides.mjs";
+import { stampRender } from "./queue.mjs";
 
 const finished = (message) => message?.info?.role === "user" || typeof message?.info?.time?.completed === "number" || message?.info?.error != null;
 const midOf = (message) => message?.info?.id;
@@ -444,7 +445,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       nativeWithdrawals = nativeWithdrawals.filter((withdrawal) => !retired.has(withdrawal.id));
       withdrawn = withdrawn.filter((id) => !retired.has(id));
       for (const id of retired) { templates.delete(id); passed.delete(id); }
-      const retireStep = (step) => ({ ...step,
+      const retireStep = (step) => stampRender(step, { ...step,
         landings: (step.landings ?? []).filter((landing) => !retired.has(landing.id)),
         steers: (step.steers ?? []).filter((id) => !retired.has(id)),
         staged: (step.staged ?? []).filter((id) => !retired.has(id)),

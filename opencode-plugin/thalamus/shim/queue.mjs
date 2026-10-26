@@ -5,6 +5,18 @@ export const QUEUE_MESSAGES = 1024;
 export const MAX_MESSAGE_BYTES = 256 * 1024 * 1024;
 export const CHUNK_BYTES = 1024 * 1024 - 4096;
 
+// Evidence filtering copies Steps. Keep their identity out of the payload while
+// retaining it across those copies, so a replay is not another model render.
+const renderIdentities = new WeakMap();
+export function stampRender(step, copy = step) {
+  if (step.included_through_mid) {
+    const id = renderIdentities.get(step) ?? {};
+    renderIdentities.set(step, id);
+    renderIdentities.set(copy, id);
+  }
+  return copy;
+}
+
 // The hook hands over references, not copies. Only the drain measures messages,
 // builds bounded batches, or asks the window to replay a discarded suffix.
 export function createQueue({ client, acknowledge = () => {}, push = () => {}, cost = null,
@@ -31,6 +43,19 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
   let peakBytes = 0;
   let peakMessages = 0;
   const waiters = [];
+  let renderGeneration = 0;
+  const renderReports = new Map();
+  const acknowledgedRenders = new WeakSet();
+  const withRenders = (batch) => {
+    for (const step of batch.steps ?? []) {
+      const id = renderIdentities.get(stampRender(step));
+      if (!id || acknowledgedRenders.has(id)) continue;
+      const existing = renderReports.get(id);
+      if (existing) existing.step = step;
+      else renderReports.set(id, { step, generation: ++renderGeneration });
+    }
+    return { ...batch, renderThrough: renderGeneration };
+  };
   const wake = () => { for (const resolve of waiters.splice(0)) resolve(); };
   const serialize = (message) => {
     cost?.serialized.increment();
@@ -51,7 +76,7 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
   const replayNow = () => {
     if (!replay) throw Object.assign(new Error("replay_required"), { code: "replay_required" });
     overflow = false;
-    return replay(cursor);
+    return withRenders(replay(cursor));
   };
   async function upload(item, raw) {
     const upload_id = randomUUID();
@@ -157,8 +182,10 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
             const resync = snapshot ? { id: snapshot.id, reason: snapshot.reason, offset: sent, final: last,
               ...(snapshot.native ? { native: true } : {}) } : null;
             const sentRefusal = last ? stepRefusal ?? pending.refusal : null;
+            const rendered = last ? [...renderReports.values()].filter(({ generation }) => generation <= (pending.renderThrough ?? 0)).map(({ step }) => step) : [];
+            const steps = last ? [...(pending.steps ?? []).filter((step) => !step.included_through_mid), ...rendered] : [];
             const reply = await client.batch({ lineage: pending.lineage ?? lineage, base: cursor,
-              messages, steps: last ? pending.steps ?? [] : [],
+              messages, steps,
               ...(sentRefusal ? { refusal: sentRefusal } : {}), ...(resync ? { resync } : {}) }, encoded);
             if (generation !== startedGeneration) { overflow = true; break; }
             if (reply.accepted !== true) {
@@ -178,7 +205,10 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
             // Retire only the report; the acknowledged cursor now bounds their replay.
             if (snapshot && last && report === snapshot) { report = null; }
             if (stepRefusal === sentRefusal) stepRefusal = null;
-            if (!reply.staged) acknowledge(reply);
+            if (!reply.staged) {
+              for (const step of rendered) { const id = renderIdentities.get(step); renderReports.delete(id); acknowledgedRenders.add(id); }
+              acknowledge(reply);
+            }
             if (snapshot?.native && reply.reopen) {
               // A native resync replaced the stored window and lineage.
               // client.probe() installs a fresh open reply before old-branch events replay.
@@ -218,6 +248,10 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
   }
   return {
     configure(state) {
+      if (lineage && state.lineage !== lineage) {
+        for (const id of renderReports.keys()) acknowledgedRenders.add(id);
+        renderReports.clear();
+      }
       if (report && report.lineage !== state.lineage) { report = null; latest = null; overflow = false; }
       if (lineage && replay) overflow = true;
       generation++;
@@ -233,7 +267,7 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
       // Replacing an unmeasured batch is an overflow too: measuring here would
       // put a large JSON.stringify back on the model's critical path.
       if (latest || running) overflow = true;
-      latest = batch;
+      latest = withRenders(batch);
       if (batch.refusal) stepRefusal = batch.refusal;
       replay = batch.replay ?? replay;
       kick();
@@ -245,6 +279,7 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
       kick();
     },
     get cursor() { return cursor; },
+    get pendingRenders() { return renderReports.size > 0; },
     get refusal() { return refusal; },
     get stats() { return { queuedBytes, queuedMessages, peakBytes, peakMessages }; },
     async idle() {

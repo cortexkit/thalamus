@@ -965,6 +965,206 @@ async fn cut_retires_sources_below_its_first_ordinal() {
 }
 
 #[tokio::test]
+async fn render_sequence_survives_typed_writes_restart_and_backup_restore() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let key = h.session_ref();
+    let session = h.f.runner.session(&key).unwrap().unwrap();
+    let path = h.f._dir.path().join("store.db");
+    let backup = h.f._dir.path().join("render-backup.db");
+    let handle = crate::high_water::test_handle(&h.f.store);
+    let first =
+        h.f.runner
+            .store
+            .write(&key, |tx| tx.record_renders(2))
+            .unwrap();
+    h.f.runner
+        .store
+        .write(&key, |tx| {
+            tx.put_session(&session, 1_000_000)?;
+            tx.put_transport(&json!({"lineage":session.lineage}))?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        h.f.runner
+            .store
+            .snapshot(&key, |tx| tx.render_seq())
+            .unwrap(),
+        first
+    );
+    h.f.store
+        .with_read(|conn| conn.backup(rusqlite::DatabaseName::Main, &backup, None))
+        .unwrap();
+    let handed =
+        h.f.runner
+            .store
+            .write(&key, |tx| tx.record_renders(3))
+            .unwrap();
+    handle.close().unwrap();
+    let source = rusqlite::Connection::open(&backup).unwrap();
+    let mut destination = rusqlite::Connection::open(&path).unwrap();
+    rusqlite::backup::Backup::new(&source, &mut destination)
+        .unwrap()
+        .run_to_completion(256, std::time::Duration::ZERO, None)
+        .unwrap();
+    drop(destination);
+    let repaired = crate::high_water::open(h.f.store.clone(), &path).unwrap();
+    assert!(repaired.report().scrubbed);
+    let restored = store::Store::open(h.f.store.clone())
+        .unwrap()
+        .with_high_water(repaired.clone());
+    assert!(restored.snapshot(&key, |tx| tx.render_seq()).unwrap() >= handed);
+    let next = restored.write(&key, |tx| tx.record_renders(1)).unwrap();
+    assert!(next > handed);
+    repaired.close().unwrap();
+    let reopened = crate::high_water::open(h.f.store.clone(), &path).unwrap();
+    assert!(!reopened.report().scrubbed);
+    let restarted = store::Store::open(h.f.store.clone())
+        .unwrap()
+        .with_high_water(reopened);
+    assert_eq!(
+        restarted.snapshot(&key, |tx| tx.render_seq()).unwrap(),
+        next
+    );
+}
+
+#[tokio::test]
+async fn an_old_line_render_stales_a_prepared_cut_even_without_an_append() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    h.read().await;
+    let key = h.session_ref();
+    let view = h.summary_view(1, 0, true).await;
+    h.deliver(&view).await;
+    let original = h.f.runner.session(&key).unwrap().unwrap().lineage;
+    let mid =
+        h.f.runner
+            .store
+            .snapshot(&key, |tx| {
+                Ok(tx.entry_catalog(&original)?.last_mid.unwrap())
+            })
+            .unwrap();
+    let before =
+        h.f.runner
+            .store
+            .snapshot(&key, |tx| tx.render_seq())
+            .unwrap();
+    h.f.batch(vec![crate::bridge::shim_v4::Step {
+        included_through_mid: Some(mid.clone()),
+        cut_declined: true,
+        ..Default::default()
+    }])
+    .await;
+    let declined = h.f.runner.cut(&key).await.unwrap();
+    assert_eq!(
+        declined["reason"], "stale_cut_preparation",
+        "a rendered old line must fence its prepared checkpoint: {declined}"
+    );
+    assert_eq!(h.f.runner.recovery_status()["native_cuts_declined"], 2);
+    assert_eq!(h.f.runner.session(&key).unwrap().unwrap().lineage, original);
+    assert_eq!(
+        h.f.runner
+            .store
+            .snapshot(&key, |tx| tx.render_seq())
+            .unwrap(),
+        before + 1
+    );
+    h.f.batch(vec![crate::bridge::shim_v4::Step {
+        included_through_mid: Some(mid),
+        ..Default::default()
+    }])
+    .await;
+    assert_eq!(
+        h.f.runner
+            .store
+            .snapshot(&key, |tx| tx.render_seq())
+            .unwrap(),
+        before + 2
+    );
+    h.f.runner.prepare_window(&key).await.unwrap();
+    let cut = h.f.runner.cut(&key).await.unwrap();
+    assert!(
+        cut["lineage"].is_string(),
+        "a fresh off-hook preparation must activate: {cut}"
+    );
+    assert_eq!(
+        h.f.runner
+            .store
+            .snapshot(&key, |tx| tx.render_seq())
+            .unwrap(),
+        before + 2
+    );
+    let page = h.read().await;
+    assert_eq!(page["messages"][0]["tags"][0]["tag"], "§4§");
+}
+
+#[tokio::test]
+async fn a_prepared_cut_carries_an_append_before_its_native_handshake() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    h.read().await;
+    let key = h.session_ref();
+    h.f.runner.open(&key).await.unwrap();
+    let view = h.summary_view(1, 1, true).await;
+    h.deliver(&view).await;
+    let original = h.f.runner.session(&key).unwrap().unwrap().lineage;
+    h.f.host
+        .push_raw(&row("msg_appended_before_cut").to_string());
+    h.f.batch(vec![]).await;
+    let raw: Vec<Value> = h.f.host.session(|host| {
+        host.rows
+            .iter()
+            .map(|raw| serde_json::from_str(raw).unwrap())
+            .collect()
+    });
+    assert_eq!(
+        h.f.runner
+            .store
+            .snapshot(&key, |tx| Ok(tx.entry_catalog(&original)?.entry_count))
+            .unwrap(),
+        3
+    );
+    store::entries::take_visits();
+    let cut = h.f.runner.cut(&key).await.unwrap();
+    assert_eq!(
+        store::entries::take_visits().body_rows,
+        0,
+        "catch-up must finish off the native hook"
+    );
+    assert!(
+        cut["lineage"].is_string(),
+        "a normal append invalidated a ready cut: {cut}"
+    );
+    assert_ne!(cut["lineage"], original);
+    let head = h.f.runner.head(&owner(), &json!({})).await.unwrap();
+    assert_eq!(head["first_ordinal"], 2);
+    let page = h.read().await;
+    assert_eq!(page["messages"][0]["ordinal"], 2);
+    assert_eq!(page["messages"][0]["mid"], "msg_appended_before_cut");
+    assert_eq!(page["messages"][0]["tags"][0]["tag"], "§4§");
+    let painted=std::process::Command::new("node")
+        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args(["--input-type=module","-e",r#"
+import { createWindow } from './opencode-plugin/thalamus/shim/window.mjs';
+const {raw,cut}=JSON.parse(process.argv[1]);
+const window=createWindow({initial:{lineage:'old',first_ordinal:0,checkpoint:0,render_tags:true,view:{view_version:0,edits:[]}}});
+window.step(structuredClone(raw.slice(0,2)));
+window.acknowledge({accepted:true,assigned:raw.slice(0,2).map((entry,ordinal)=>({mid:entry.info.id,ordinal}))});
+const messages=structuredClone(raw); await window.before(messages,async()=>({})); window.push(cut); window.installCut(messages,cut); window.step(messages);
+console.log(JSON.stringify(messages.at(-1).parts[0].text));
+"#])
+        .arg(json!({"raw":raw,"cut":cut}).to_string()).output().unwrap();
+    assert!(
+        painted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&painted.stderr)
+    );
+    let model_text: String = serde_json::from_slice(&painted.stdout).unwrap();
+    assert!(model_text.starts_with("§4§ "), "{model_text}");
+}
+
+#[tokio::test]
 async fn a_send_survives_cut_preparation_during_its_host_limit_read() {
     let h = compaction_tests::hosted();
     let (reply, original, cut) = send_during_cut_preparation(&h, false).await;

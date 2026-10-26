@@ -10,6 +10,7 @@ import { createWindow } from "./window.mjs";
 import { createPersistence } from "./persist.mjs";
 import { createRides } from "./rides.mjs";
 import { createEvents } from "./events.mjs";
+import { stampRender } from "./queue.mjs";
 
 export const HANDSHAKE = "/bridge/v3/shim/handshake";
 export const STEP = "/bridge/v3/shim/step";
@@ -444,7 +445,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
           const withdrawingNative = new Set(state.window.nativeWithdrawals.map((withdrawal) => withdrawal.id));
           const staged = state.window.staged.filter((id) => !native.has(id) || state.durableNativeStages.has(id));
           const withdrawn = state.window.withdrawn.filter((id) => !withdrawingNative.has(id) || state.durableWithdrawals.has(id));
-          const evidence = (steps) => steps.map((step) => ({ ...step,
+          const evidence = (steps) => steps.map((step) => stampRender(step, { ...step,
             staged: (step.staged ?? []).filter((id) => !native.has(id) || state.durableNativeStages.has(id)),
             steers: (step.steers ?? []).filter((id) => durableSteers.has(id)),
             landings: (step.landings ?? []).filter((receipt) => durable.has(receipt.id)) }));
@@ -580,14 +581,21 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         if (messages === null) { state.enqueue(); return; }
          if (state.refusal) throw failure(state.refusal.reason);
          if (!refusal) await state.window.before(messages, (model) => rides.before({ settings, sessionID, model, push: (change) => state.window.push(change) }));
-         if (!refusal && state.cutReady) {
+          let cutDeclined = false;
+          if (!refusal && state.cutReady && state.connection.pendingRenders) {
+            // An older render is not durable yet: decline without waiting. This
+            // step renders the old line, whose report stales the preparation;
+            // after prompt acknowledgement the next preparation can cut.
+            cutDeclined = true;
+          } else if (!refusal && state.cutReady) {
            cost?.awaitedInHook?.increment();
            const begun = performance.now();
            const cut = await state.connection.cut();
             report({ code: "THALAMUS_CUT_WAIT", ms: performance.now() - begun, activated: !!cut.lineage, ...(cut.reason ? { reason: cut.reason } : {}) });
            if (cut.lineage) state.window.installCut(messages, cut);
          }
-        const batch = refusal ? { lineage: state.window.lineage, messages: [], steps: [], refusal } : state.window.step(messages, (frame) => stepBudget(state, frame));
+         const batch = refusal ? { lineage: state.window.lineage, messages: [], steps: [], refusal } : state.window.step(messages, (frame) => stepBudget(state, frame));
+         if (cutDeclined) for (const step of batch.steps ?? []) step.cut_declined = true;
         if (batch.landing_changed) {
           // A landing changes replayed history. Persist that view before returning
           // the request, so a restart cannot deliver both sides of a dedupe swap.
@@ -606,8 +614,9 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
             state.window.push({ view: reply.view });
             // The held request has not gone out. Render its new view now; it is
             // an exceptional ceiling boundary, not a steady-state prefix render.
-            state.window.refresh(messages);
-            state.enqueue();
+            // A ceiling refresh renders again even without new messages; retain
+            // that render's confirmation instead of reducing it to a replay.
+            state.enqueue(state.window.refresh(messages));
           }
         }
        if (refusal) throw failure(refusal.detail);

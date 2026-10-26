@@ -431,6 +431,7 @@ impl Runner {
             fields.insert("capture_steps".into(), json!(std::env::var_os(super::crash_hook::CRASH_DIR_ENV).is_some()));
             fields.remove("render_tags");
             fields.remove("last_step");
+            fields.remove("render_seq");
             if view_after==Some(None) {fields.insert("seq".into(),json!(seq));}
             if let Some(after)=view_after { if let Some(view)=tx.view_for_send(&session.lineage,after)? { fields.insert("view".into(),view); fields.insert("owned_ranges".into(),json!(tx.owned_ranges(&session.lineage)?)); } }
             Ok((seq, OpenState { render_tags: head.render_tags, fields }))

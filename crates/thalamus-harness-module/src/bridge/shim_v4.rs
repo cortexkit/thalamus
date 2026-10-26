@@ -90,6 +90,8 @@ pub struct Message {
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct Step {
     pub included_through_mid: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_declined: bool,
     #[serde(default)]
     pub staged: Vec<String>,
     #[serde(default)]

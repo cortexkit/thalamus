@@ -353,3 +353,50 @@ test("resync_snapshot_uses_bounded_batches_and_not_an_unbounded_report", async (
   assert.equal(new Set(requests.map((request) => request.resync.id)).size, 1);
   queue.close();
 });
+
+
+test("a_pending_old_render_declines_once_then_the_next_preparation_cuts", async () => {
+  const release = Promise.withResolvers();
+  let first = true;
+  let cuts = 0;
+  let declines = 0;
+  let seq = 0;
+  let queue;
+  const marker = { info: { id: "marker", role: "user" }, parts: [{ type: "compaction", tail_start_id: "v" }] };
+  const summary = { info: { id: "summary", role: "assistant", summary: true, time: { completed: 1 } }, parts: [] };
+  const cut = { ...initial, lineage: "after", first_ordinal: 1, checkpoint: 1, cut_ready: false,
+    cut: { mid: "marker", summary_mid: "summary", first_mid: "v", digest: digest(marker) }, native_pair: [marker, summary] };
+  const cost = createCost();
+  const shim = createShim({ cost, connect: (_settings, _session, { push, acknowledge }) => {
+    queue = createQueue({ acknowledge, client: { async batch(batch) {
+      if (first) { first = false; await release.promise; }
+      declines += batch.steps.filter((step) => step.cut_declined).length;
+      push({ seq: ++seq, cut_ready: true });
+      return { accepted: true, assigned: batch.messages.map((message, ordinal) => ({ mid: message.mid, ordinal: ordinal + (batch.lineage === "after" ? 1 : 0) })) };
+    } } });
+    queue.configure(initial);
+    queue.enqueue({ messages: [], steps: [{ included_through_mid: "u" }], replay: () => ({ messages: [], steps: [] }) });
+    return {
+      open: async () => ({ ...initial, cut_ready: true }),
+      get pendingRenders() { return queue.pendingRenders; },
+      enqueue: (batch) => queue.enqueue(batch),
+      async cut() { cuts++; queue.configure(cut); push({ ...cut, seq: ++seq }); return cut; },
+      close() { queue.close(); },
+    };
+  } });
+  cost.start();
+  const old = [user("u")];
+  await shim.step({}, "render-fence", old);
+  assert.equal(cuts, 0);
+  assert.equal(old[0].parts[0].text, "§1§ u");
+  assert.equal(cost.stop().awaitedInHook, 0);
+  release.resolve();
+  await queue.idle();
+  assert.equal(declines, 1);
+  const next = [user("u"), user("v")];
+  await shim.step({}, "render-fence", next);
+  assert.equal(cuts, 1);
+  assert.equal(next.at(-1).parts[0].text, "§2§ v");
+  await queue.idle();
+  shim.forget("render-fence");
+});

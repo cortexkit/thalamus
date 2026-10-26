@@ -253,6 +253,7 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
       return shimExchange(settings, "/bridge/v4/shim/hold", request, JSON.stringify(request), deadline, undefined, { signal: lifetime.signal });
     },
     enqueue(batch) { queue.enqueue(batch); },
+    get pendingRenders() { return queue.pendingRenders; },
     // Whether the newest tool gate record lets this session run a real tool now.
     toolGate: (id) => gate.allows(id),
     resync(report) { queue.resync(report); },

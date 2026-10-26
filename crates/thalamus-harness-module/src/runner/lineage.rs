@@ -14,6 +14,7 @@ pub(super) struct ResyncWindow {
 
 struct PreparingCut<'a> {
     active: &'a Mutex<std::collections::BTreeSet<String>>,
+    store: &'a store::Store,
     session: String,
 }
 impl Drop for PreparingCut<'_> {
@@ -22,6 +23,7 @@ impl Drop for PreparingCut<'_> {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&self.session);
+        self.store.window_changed(&self.session);
     }
 }
 
@@ -37,13 +39,174 @@ pub(super) struct PreparedCut {
     ready: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     abandoned: bool,
+    #[serde(default)]
+    render_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     empty_notice: Option<crate::compaction::service::CutNotice>,
     #[serde(default)]
     acked: Value,
 }
 
+impl PreparedCut {
+    fn log_id(&self) -> String {
+        format!("{}:{}:{}", self.parent, self.version, self.cut_id)
+    }
+}
+
 impl Runner {
+    pub(super) fn fence_prepared_render(
+        tx: &store::Tx<'_>,
+        state: &mut Value,
+        render_seq: u64,
+    ) -> rusqlite::Result<()> {
+        if let Some(mut pending) = tx.prepared_cut::<PreparedCut>()? {
+            if pending.render_seq != Some(render_seq) {
+                pending.ready = false;
+                pending.abandoned = true;
+                tx.put_prepared_cut(&pending)?;
+                state["cut_ready"] = json!(false);
+                state["view_dirty"] = json!(true);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn catch_up_prepared_cut(&self, reference: &str) -> Result<(), &'static str> {
+        let Some(current) = self.session(reference).map_err(|_| UNREADABLE)? else {
+            return Ok(());
+        };
+        let Some(mut pending) = self
+            .store
+            .snapshot(reference, |tx| tx.prepared_cut::<PreparedCut>())
+            .map_err(|_| UNREADABLE)?
+        else {
+            return Ok(());
+        };
+        if pending.parent != current.lineage {
+            return Ok(());
+        }
+        let rendered = self
+            .store
+            .snapshot(reference, |tx| tx.render_seq())
+            .map_err(|_| UNREADABLE)?;
+        if pending.render_seq != Some(rendered) {
+            pending.ready = false;
+            pending.abandoned = true;
+            self.store
+                .write(reference, |tx| {
+                    tx.put_prepared_cut(&pending)?;
+                    let (_, mut state) = tx.transport()?;
+                    state["cut_ready"] = json!(false);
+                    state["view_dirty"] = json!(true);
+                    tx.put_transport(&state)?;
+                    Ok(())
+                })
+                .map_err(|_| UNREADABLE)?;
+            return Ok(());
+        }
+        if !pending.ready {
+            return Ok(());
+        }
+        let changed = self
+            .store
+            .snapshot(reference, |tx| {
+                Ok(tx.entry_catalog(&current.lineage)?.entry_count
+                    != tx.entry_catalog(&pending.session.lineage)?.entry_count)
+            })
+            .map_err(|_| UNREADABLE)?;
+        if !changed {
+            return Ok(());
+        }
+        // Ordinary ingestion already owns the mutation guard. Copy only its new
+        // suffix and extend the staged tagger; the native hook never reads bodies.
+        self.store
+            .write(reference, |tx| {
+                tx.copy_lineage_tail(&current.lineage, &pending.session.lineage)
+            })
+            .map_err(|_| UNREADABLE)?;
+        let source = self
+            .compaction_source(reference, &pending.session)
+            .map_err(|_| UNREADABLE)?;
+        if pending.cut.first_mid.is_empty() {
+            let through = pending
+                .cut
+                .head
+                .as_ref()
+                .ok_or("cut_head_missing")?
+                .through_ordinal;
+            let tail = source
+                .host_after(through)
+                .map_err(|_| UNREADABLE)?
+                .ok_or("cut_tail_missing")?;
+            pending.cut.first_mid = tail.clone();
+            pending.pair[0]["parts"][0]["tail_start_id"] = json!(tail);
+            pending.cut.digest = store::transcript::digest(&pending.pair[0]);
+        }
+        let compaction = self.compaction().ok_or("compaction_missing")?;
+        let checkpoint = pending
+            .cut
+            .head
+            .as_ref()
+            .ok_or("cut_head_missing")?
+            .checkpoint;
+        if !compaction
+            .extend_cut_numbering(
+                super::compaction::lineage_of(reference, &pending.session, source.as_ref()),
+                checkpoint,
+            )
+            .map_err(|_| UNREADABLE)?
+        {
+            pending.ready = false;
+        }
+        let count = self
+            .store
+            .snapshot(reference, |tx| {
+                Ok(tx.entry_catalog(&pending.session.lineage)?.entry_count)
+            })
+            .map_err(|_| UNREADABLE)?;
+        let last = source
+            .message(count - 1)
+            .map_err(|_| UNREADABLE)?
+            .ok_or(UNREADABLE)?;
+        pending.acked = json!({"mid":last["info"]["id"],"ordinal":count-1,"last_part_id":last["parts"].as_array().and_then(|parts|parts.last()).map(|part|&part["id"]),"last_digest":store::transcript::digest(&last)});
+        pending.empty_notice = None;
+        self.store
+            .write(reference, |tx| {
+                tx.set_window_cut(&pending.session.lineage, Some(&pending.cut))?;
+                tx.put_prepared_cut(&pending)?;
+                if !pending.ready {
+                    let (_, mut state) = tx.transport()?;
+                    state["cut_ready"] = json!(false);
+                    state["view_dirty"] = json!(true);
+                    tx.put_transport(&state)?;
+                }
+                Ok(())
+            })
+            .map_err(|_| UNREADABLE)?;
+        Ok(())
+    }
+
+    pub(super) fn note_cut_decline(&self, reference: &str, cut: Option<&str>, reason: &str) {
+        self.cut_declines
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut logs = self
+            .cut_decline_logs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = logs
+            .entry(reference.into())
+            .or_insert_with(|| (cut.unwrap_or("unprepared").into(), false));
+        if let Some(cut) = cut {
+            if entry.0 != cut {
+                *entry = (cut.into(), false);
+            }
+        }
+        if !entry.1 {
+            entry.1 = true;
+            tracing::info!(target:"thalamus-harness.compaction",session=reference,cut=%entry.0,reason,"native cut declined; a later step can use a fresh preparation");
+        }
+    }
+
     /// Prepare the next lineage without changing what an in-flight request sees.
     /// Provider calls finish here, before a transform can attempt marker installation.
     pub(super) async fn prepare_cut(
@@ -70,6 +233,7 @@ impl Runner {
         }
         let _preparing = PreparingCut {
             active: &self.preparing_cuts,
+            store: &self.store,
             session: session_ref.into(),
         };
         let guard = self.lock(session_ref).await;
@@ -214,9 +378,27 @@ impl Runner {
             view: json!({"view_version":super::tool_result::version(&edits),"edits":edits}),
             ready: false,
             abandoned: false,
+            render_seq: Some(
+                self.store
+                    .snapshot(session_ref, |tx| tx.render_seq())
+                    .map_err(|_| UNREADABLE)?,
+            ),
             empty_notice: None,
             acked: Value::Null,
         };
+        {
+            let mut logs = self
+                .cut_decline_logs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let id = pending.log_id();
+            let entry = logs
+                .entry(session_ref.into())
+                .or_insert_with(|| (id.clone(), false));
+            if entry.0 != id {
+                *entry = (id, false);
+            }
+        }
         self.store
             .write(session_ref, |tx| tx.put_prepared_cut(&pending))
             .map_err(|_| UNREADABLE)?;
@@ -276,6 +458,28 @@ impl Runner {
         if current.lineage != pending.parent {
             return Ok(());
         }
+        if pending.render_seq
+            != Some(
+                self.store
+                    .snapshot(session_ref, |tx| tx.render_seq())
+                    .map_err(|_| UNREADABLE)?,
+            )
+        {
+            pending.ready = false;
+            pending.abandoned = true;
+            self.store
+                .write(session_ref, |tx| {
+                    tx.put_prepared_cut(pending)?;
+                    let (_, mut state) = tx.transport()?;
+                    state["cut_ready"] = json!(false);
+                    state["view_dirty"] = json!(true);
+                    tx.put_transport(&state)?;
+                    Ok(())
+                })
+                .map_err(|_| UNREADABLE)?;
+            self.store.window_changed(session_ref);
+            return Ok(());
+        }
         let prepared = &pending.session;
         let mut next = current.clone();
         next.lineage = prepared.lineage.clone();
@@ -319,19 +523,12 @@ impl Runner {
             if !representable {
                 pending.ready = false;
             } else {
-                let checkpoint = compaction
-                    .numbering_checkpoint(&super::compaction::lineage_of(
-                        session_ref,
-                        &current,
-                        old_source.as_ref(),
-                    ))
-                    .map_err(|_| UNREADABLE)?;
-                pending
+                let checkpoint = pending
                     .cut
                     .head
-                    .as_mut()
+                    .as_ref()
                     .ok_or("cut_head_missing")?
-                    .checkpoint = checkpoint;
+                    .checkpoint;
                 pending.cut.first_mid = tail.clone().unwrap_or_default();
                 if let Some(tail) = tail {
                     pending.pair[0]["parts"][0]["tail_start_id"] = json!(tail);
@@ -414,6 +611,7 @@ impl Runner {
     /// lineage and its rendered view intact so the request can proceed uncut.
     pub(super) async fn activate_cut(&self, session_ref: &str) -> Result<Value, &'static str> {
         let Some(_guard) = self.try_lock(session_ref) else {
+            self.note_cut_decline(session_ref, None, "session_busy");
             return Ok(json!({"nothing":true,"reason":"session_busy"}));
         };
         let current = self
@@ -425,9 +623,39 @@ impl Runner {
             .snapshot(session_ref, |tx| tx.prepared_cut::<PreparedCut>())
             .map_err(|_| UNREADABLE)?
         else {
+            self.note_cut_decline(session_ref, None, "cut_not_prepared");
             return Ok(json!({"nothing":true,"reason":"cut_not_prepared"}));
         };
+        // batch_locked commits this session counter with every conversation render
+        // confirmation (including repeated last_step payloads). An append alone
+        // cannot stale the checkpoint; a rendered old line always does.
+        let rendered = self
+            .store
+            .snapshot(session_ref, |tx| tx.render_seq())
+            .map_err(|_| UNREADABLE)?;
+        if pending.render_seq != Some(rendered) {
+            pending.ready = false;
+            pending.abandoned = true;
+            self.store
+                .write(session_ref, |tx| {
+                    tx.put_prepared_cut(&pending)?;
+                    let (_, mut state) = tx.transport()?;
+                    state["cut_ready"] = json!(false);
+                    state["view_dirty"] = json!(true);
+                    tx.put_transport(&state)?;
+                    Ok(())
+                })
+                .map_err(|_| UNREADABLE)?;
+            self.note_cut_decline(
+                session_ref,
+                Some(&pending.log_id()),
+                "stale_cut_preparation",
+            );
+            self.store.window_changed(session_ref);
+            return Ok(json!({"nothing":true,"reason":"stale_cut_preparation"}));
+        }
         if !pending.ready || pending.parent != current.lineage {
+            self.note_cut_decline(session_ref, Some(&pending.log_id()), "cut_not_ready");
             return Ok(json!({"nothing":true,"reason":"cut_not_ready"}));
         }
         let compaction = self.compaction().ok_or("compaction_missing")?;
@@ -444,16 +672,15 @@ impl Runner {
                     == tx.entry_catalog(&pending.session.lineage)?.entry_count)
             })
             .map_err(|_| UNREADABLE)?;
-        if !fresh
-            || compaction
-                .marker_due(session_ref)
-                .map_err(|_| UNREADABLE)?
-                .is_none_or(|(version, id, _)| version != pending.version || id != pending.cut_id)
+        if !fresh {
+            self.note_cut_decline(session_ref, Some(&pending.log_id()), "cut_catchup_pending");
+            return Ok(json!({"nothing":true,"reason":"cut_catchup_pending"}));
+        }
+        if compaction
+            .marker_due(session_ref)
+            .map_err(|_| UNREADABLE)?
+            .is_none_or(|(version, id, _)| version != pending.version || id != pending.cut_id)
             || !compaction.cut_numbering_ready(session_ref, &pending.session.lineage)
-            || (current.render_tags
-                && compaction
-                    .current_numbering(session_ref, &current.lineage)
-                    .is_none_or(|numbers| numbers.highest() != checkpoint))
         {
             pending.ready = false;
             self.store
@@ -466,6 +693,11 @@ impl Runner {
                 })
                 .map_err(|_| UNREADABLE)?;
             self.store.window_changed(session_ref);
+            self.note_cut_decline(
+                session_ref,
+                Some(&pending.log_id()),
+                "stale_cut_preparation",
+            );
             return Ok(json!({"nothing":true,"reason":"stale_cut_preparation"}));
         }
         let host = current.host.as_ref().ok_or("host_missing")?;
@@ -476,6 +708,7 @@ impl Runner {
         )
         .await;
         if !matches!(written, Ok(Ok(()))) {
+            self.note_cut_decline(session_ref, Some(&pending.log_id()), "marker_write_failed");
             tracing::warn!(target: "thalamus-harness.compaction", outcome = ?written, "native cut marker write failed");
             return Ok(json!({"nothing":true,"reason":"marker_write_failed"}));
         }

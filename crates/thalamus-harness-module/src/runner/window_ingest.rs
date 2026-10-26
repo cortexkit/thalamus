@@ -519,6 +519,17 @@ impl Runner {
                     .rev()
                     .find(|s| s.included_through_mid.is_some())
                 {
+                    // Conversation transforms report their actual renders here;
+                    // title passthrough does not tag the conversation or emit a Step.
+                    let render_seq = tx.record_renders(
+                        batch
+                            .steps
+                            .iter()
+                            .filter(|step| step.included_through_mid.is_some())
+                            .count() as u64,
+                    )?;
+                    Self::fence_prepared_render(tx, &mut state, render_seq)?;
+                    state["render_seq"] = json!(render_seq);
                     state["last_step"] = json!(step);
                 }
                 let confirmed: Vec<_> = batch
@@ -580,8 +591,14 @@ impl Runner {
             #[cfg(feature = "runner-crash-hooks")]
             super::crash_hook::reached(cortexkit_role_llm_runner::points::TOOL_RESULT_RECORDED);
         }
+        // Catch up before observation can release the guard for host I/O. A cut
+        // arriving during that I/O must already see the committed append.
+        self.catch_up_prepared_cut(session_ref)?;
         if observe {
             Box::pin(self.observe_locked(session_ref, guard)).await;
+        }
+        for _ in batch.steps.iter().filter(|step| step.cut_declined) {
+            self.note_cut_decline(session_ref, None, "render_report_unacknowledged");
         }
         #[cfg(feature = "runner-crash-hooks")]
         self.capture_window_steps(session_ref, &batch.steps);
