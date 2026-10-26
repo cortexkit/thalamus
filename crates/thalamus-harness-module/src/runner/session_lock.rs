@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::panic::Location;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ struct Held {
 #[derive(Default)]
 struct Measurements {
     current: Option<Held>,
-    longest: Duration,
+    longest: HashMap<(&'static str, u32), Duration>,
 }
 
 pub(super) struct SessionMutex {
@@ -93,8 +94,12 @@ impl Drop for SessionGuard {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             measurements.current = None;
-            let longest = elapsed > measurements.longest;
-            measurements.longest = measurements.longest.max(elapsed);
+            let previous = measurements
+                .longest
+                .entry((self.held.caller.file(), self.held.caller.line()))
+                .or_default();
+            let longest = elapsed > *previous;
+            *previous = (*previous).max(elapsed);
             longest
         };
         // Logging must not extend the measured critical section or retain its lock.

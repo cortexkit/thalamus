@@ -62,6 +62,14 @@ impl SubcTransport {
 #[async_trait]
 impl Transport for SubcTransport {
     async fn request(&self, body: Vec<u8>, budget: Duration) -> Result<Vec<u8>, Error> {
+        if let Ok(envelope) = serde_json::from_slice::<Value>(&body) {
+            if envelope["method"] == "compaction.setup" {
+                tracing::info!(target: "thalamus-harness.compaction",
+                    lineage = envelope["params"]["lineage_id"].as_str().unwrap_or(""),
+                    request_id = envelope["params"]["request_id"].as_str().unwrap_or(""),
+                    "COMPACTION_SETUP_RPC_DISPATCH");
+            }
+        }
         self.consumer
             .call(
                 RouteTarget::ToolProvider {

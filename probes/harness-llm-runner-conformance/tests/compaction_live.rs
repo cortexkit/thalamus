@@ -734,6 +734,13 @@ async fn fold(
 
     let firing_before = read_all(route).await.ok();
     let mc_before = mc_firing_snapshot(rig, &session_ref);
+    eprintln!(
+        "HISTORIAN_RESPONSE_RELEASE_REQUESTED unix_ms={}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    );
     drop(historian_response);
 
     // A historian publish adds a summary without rebuilding the history head.

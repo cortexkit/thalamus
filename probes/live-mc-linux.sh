@@ -162,18 +162,42 @@ printf 'live test exit status: %s; teardown exit status: %s\n' "$status" "$teard
 # The private runtime tree is removed by the EXIT trap. Print diagnostic lines
 # before cleanup; the build server returns output, not the files it produced.
 python3 - "$evidence" "$status" "$teardown_status" <<'PY'
-import pathlib, re, sys
+import base64, collections, gzip, json, pathlib, re, sys
 evidence = pathlib.Path(sys.argv[1])
 live = (evidence / 'live.log').read_text(errors='replace')
 roots = [pathlib.Path(p) for p in re.findall(r'private run folder (.+)', live)]
 failed = sys.argv[2:] != ['0', '0']
 out = []
+setup_attempts = collections.defaultdict(list)
+setup_rpc = collections.Counter()
+holds = {}
+mc_lines = []
 for root in roots:
     logs = sorted(p for p in root.rglob('*') if p.is_file()
                   and ('.log' in p.name or 'logs' in p.relative_to(root).parts))
     for path in logs:
         lines = path.read_text(errors='replace').splitlines()
         out.append(f'KEPT_LOG {path.relative_to(root)}: {len(lines)} lines')
+        for number, line in enumerate(lines, 1):
+            if 'COMPACTION_SETUP_RPC_DISPATCH' in line:
+                fields = dict(re.findall(r'\b(lineage|request_id)=([^\s]+)', line))
+                if set(fields) == {'lineage', 'request_id'}:
+                    setup_rpc[(fields['lineage'], fields['request_id'])] += 1
+                else:
+                    out.append(f'SETUP_EVIDENCE_UNPARSEABLE {path.relative_to(root)}:{number}: {line}')
+            if 'SESSION_LOCK_HOLD' in line:
+                fields = dict(re.findall(r'\b(held_from|held_line|hold_us)=([^\s]+)', line))
+                if set(fields) == {'held_from', 'held_line', 'hold_us'}:
+                    site = fields['held_from'] + ':' + fields['held_line']
+                    holds[site] = max(holds.get(site, 0), int(fields['hold_us']))
+            if 'sending durable Setup intent' in line:
+                fields = dict(re.findall(r'\b(session|lineage|request_id)=([^\s]+)', line))
+                if set(fields) == {'session', 'lineage', 'request_id'}:
+                    setup_attempts[(fields['session'], fields['lineage'])].append(fields['request_id'])
+                else:
+                    out.append(f'SETUP_EVIDENCE_UNPARSEABLE {path.relative_to(root)}:{number}: {line}')
+            if 'magic-context' in path.parts:
+                mc_lines.append(f'{path.relative_to(root)}:{number}: {line}')
         out.extend(line for line in lines if re.search(r'\b(?:WARN|ERROR|SESSION_LOCK_HOLD|SESSION_LOCK_BUSY|THALAMUS_CUT_WAIT|native cut declined)\b', line, re.I))
         if failed:
             out.append(f'LAST_80 {path.relative_to(root)}')
@@ -181,10 +205,24 @@ for root in roots:
 if not roots:
     out.append('No kept runtime folder was reported by the live test.')
 text = '\n'.join(out) + '\n'
+counts = [{'session_ref': session, 'lineage_id': lineage,
+           'module_send_attempts': len(requests), 'request_ids': requests,
+           'rpc_invocations': sum(setup_rpc[(lineage, request)] for request in set(requests))}
+          for (session, lineage), requests in sorted(setup_attempts.items())]
+text += 'LIVE_MC_SETUP_SEND_ATTEMPTS ' + json.dumps(counts, sort_keys=True) + '\n'
+text += 'LIVE_MC_LONGEST_LOCK_HOLDS_US ' + json.dumps(holds, sort_keys=True) + '\n'
+if not counts:
+    text += 'SETUP_EVIDENCE_UNAVAILABLE no durable Setup send records found\n'
+mc_text = '\n'.join(mc_lines) + '\n'
 for root in roots:
     text = text.replace(str(root), '<run>')
+    mc_text = mc_text.replace(str(root), '<run>')
 (evidence / 'runtime-log-evidence.txt').write_text(text)
+(evidence / 'mc-complete.log').write_text(mc_text)
 print(text, end='')
+# Preserve all severities from the Magic Context logs, including lines omitted
+# by the warning filter and final log tail.
+print('LIVE_MC_COMPLETE_LOG_GZIP_BASE64 ' + base64.b64encode(gzip.compress(mc_text.encode())).decode())
 PY
 if [[ $status != 0 ]]; then
     exit "$status"
