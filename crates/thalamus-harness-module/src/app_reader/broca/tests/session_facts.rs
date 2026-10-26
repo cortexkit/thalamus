@@ -613,11 +613,14 @@ async fn samples() -> Vec<(&'static str, Value)> {
     samples
 }
 
-/// The phone's samples are recorded from these handlers. With
-/// `THALAMUS_RECORD_SESSION_SAMPLES` set to a directory, the test writes them and
-/// their `SHA256SUMS` there instead of comparing.
+/// Compare the phone's published samples rather than letting an inherited
+/// recording flag replace the expected bytes and bypass the comparison.
 #[tokio::test]
 async fn the_session_fact_samples_are_what_the_handlers_answer() {
+    assert!(
+        std::env::var_os("THALAMUS_RECORD_SESSION_SAMPLES").is_none(),
+        "unset THALAMUS_RECORD_SESSION_SAMPLES: correctness tests must compare the published samples"
+    );
     // The set predates part identities and completion metadata. Remove part
     // identities and enrich the recorded completion expectation below; the
     // `phone-reader-broca-v2-keys` set pins part identities themselves.
@@ -627,22 +630,6 @@ async fn the_session_fact_samples_are_what_the_handlers_answer() {
     }
     for (name, reply) in &samples {
         assert_send_members(name, reply);
-    }
-    let sums: String = samples
-        .iter()
-        .map(|(name, reply)| {
-            let bytes = serde_json::to_vec(reply).unwrap();
-            format!("{:x}  {name}\n", Sha256::digest(&bytes))
-        })
-        .collect();
-    if let Some(dir) = std::env::var_os("THALAMUS_RECORD_SESSION_SAMPLES") {
-        let dir = std::path::PathBuf::from(dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        for (name, reply) in &samples {
-            std::fs::write(dir.join(name), serde_json::to_vec(reply).unwrap()).unwrap();
-        }
-        std::fs::write(dir.join("SHA256SUMS"), &sums).unwrap();
-        return;
     }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SAMPLES);
     let mut recorded_sums = String::new();

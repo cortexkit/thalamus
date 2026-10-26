@@ -670,7 +670,7 @@ fn the_send_is_advertised_as_a_mutation_beside_the_reads() {
 
 /// A worker steer no run takes expires, and the app's transcript watch on that
 /// session carries the late outcome as its own notice.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_expired_worker_steer_is_reported_on_the_sessions_transcript_watch() {
     let mut h = Harness::new();
     h.sends.worker.store(true, Ordering::SeqCst);
@@ -682,9 +682,11 @@ async fn an_expired_worker_steer_is_reported_on_the_sessions_transcript_watch() 
     let receipt = h.next().await;
     assert_eq!(receipt.header.ty, FrameType::Response);
     assert_eq!(body(&receipt)["result"]["ok"], true);
+    h.barrier().await;
     h.sends.expired.store(true, Ordering::SeqCst);
+    // Wake the follow of the fake's expired steer without paying its real interval.
+    tokio::time::advance(Duration::from_secs(60)).await;
     let mut notice = None;
-    // The sender checks a held steer every five seconds.
     for _ in 0..4 {
         let frame = h.next_within(15).await;
         if frame.header.corr == 1 && body(&frame).get("sendOutcome").is_some() {

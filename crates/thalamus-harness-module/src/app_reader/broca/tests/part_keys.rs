@@ -135,21 +135,15 @@ fn sums(samples: &[(String, Vec<u8>)]) -> String {
     lines.concat()
 }
 
-/// The key samples are recorded from these handlers. With
-/// `THALAMUS_RECORD_KEY_SAMPLES` set to a directory, the test writes them and
-/// their `SHA256SUMS` there instead of comparing.
+/// The key samples must match the handlers even when a recording flag leaks
+/// into the test environment; recording must not turn this check into a pass.
 #[tokio::test]
 async fn the_part_key_samples_are_what_the_handlers_answer() {
+    assert!(
+        std::env::var_os("THALAMUS_RECORD_KEY_SAMPLES").is_none(),
+        "unset THALAMUS_RECORD_KEY_SAMPLES: correctness tests must compare the published samples"
+    );
     let samples = key_samples().await;
-    if let Some(dir) = std::env::var_os("THALAMUS_RECORD_KEY_SAMPLES") {
-        let dir = std::path::PathBuf::from(dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        for (name, bytes) in &samples {
-            std::fs::write(dir.join(name), bytes).unwrap();
-        }
-        std::fs::write(dir.join("SHA256SUMS"), sums(&samples)).unwrap();
-        return;
-    }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(KEYS);
     let mut recorded_samples = Vec::new();
     for (name, bytes) in &samples {

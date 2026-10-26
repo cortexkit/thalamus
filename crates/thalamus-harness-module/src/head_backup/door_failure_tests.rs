@@ -942,6 +942,17 @@ fn retryable_lease_refusal_backs_off_persists_and_resets_on_success() {
         1,
         "retried before backoff expired"
     );
+    // Reopen each boundary probe so the CHECK_SECONDS last_check throttle cannot skip it.
+    let reopened = h.f.reopen();
+    reopened.set_source(Arc::new(Heads(vec![h.f.head.clone()])));
+    reopened.tick(&h.door, next - 1).unwrap();
+    assert_eq!(
+        *h.admits.lock().unwrap(),
+        1,
+        "retried one second before backoff expired"
+    );
+    let reopened = h.f.reopen();
+    reopened.set_source(Arc::new(Heads(vec![h.f.head.clone()])));
     reopened.tick(&h.door, next).unwrap();
     assert_eq!(reopened.retry_status().unwrap(), json!([]));
 }
