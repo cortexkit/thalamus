@@ -441,8 +441,7 @@ are the same three plus `session_ref_uses_runner_identity`, which is new in 0.14
 case checks the `session_ref` on each advance notice the subject observed, but this
 adapter's compaction observation reports no notices at all (`notices: Vec::new()` in
 `tests/support/compaction_capture.rs`), so the case fails before it compares anything.
-The runner's own reference is covered by its unit tests and by the mutation control
-`llm-runner-session-ref-names-the-runner-not-the-folder` in `mutations.d/harness-module.toml`.
+The runner's own reference is covered by its unit tests.
 
 ### Real-daemon integration tests
 
@@ -730,7 +729,6 @@ cargo fmt --manifest-path probes/harness-llm-runner-conformance/Cargo.toml -- --
 python3 probes/ignored_unit_tests.py
 python3 probes/latch_audit.py
 python3 probes/pin_reachability.py
-ckdev-mutate check
 ```
 
 The ignored-test catalogue explicitly lists this workspace's `live` target,

@@ -112,16 +112,13 @@ export THALAMUS_SUBCONSCIOUS_ROOT=/absolute/path/to/private/subconscious-checkou
 # The subconscious checkout must have no local changes, with HEAD at the daemon
 # revision recorded in this Thalamus repository's Cargo.toml metadata table.
 bash probes/codex/run_conformance.sh
-# Baseline green, then each of the three catalogue breaks, then restored green:
-bash probes/codex/run_conformance.sh mutate
 ```
 
 The script resolves Codex at `$(command -v codex)`, verifies **exactly**
 `codex-cli 0.144.0` and refuses other versions before starting the rig. It builds
 the harness test driver and passes its artifact path as
 `THALAMUS_CODEX_DRIVER_BIN`; the integration test stages that executable too.
-`python3` must be on PATH; the mutation command requires Python 3.11+ for the
-standard-library TOML reader. The exact ignored integration test is:
+`python3` must be on PATH. The exact ignored integration test is:
 
 ```sh
 THALAMUS_CODEX_BIN="$(command -v codex)" \
@@ -157,11 +154,12 @@ port 9999. No connection to that port is made. The test prints private evidence
 paths; the script retains build/test and mutation logs under
 `.cortexkit/internal-docs/investigations/codex-gateway-conformance/` (not `target/`).
 
-The three `codex-conformance-*` catalogue rows are Mac-only. The mutation script
-requires a clean worktree and a green baseline, stages the live source before
-mutating, records a non-empty diff, installs EXIT/INT/TERM restoration traps,
-requires exactly the named test to fail, restores and touches the original, and
-records an empty diff. A compile error does not count as a red test.
+The `codex-conformance-*` checks are Mac-only. To prove one of them guards what it
+claims, break the source it covers in a clean worktree with a green baseline:
+stage the live source before mutating, record a non-empty diff, install
+EXIT/INT/TERM restoration traps, require exactly the named test to fail, then
+restore and touch the original and record an empty diff. A compile error does not
+count as a red test.
 
 Production activation remains explicit: `AIPROXY_CODEX=1` requires
 `AIPROXY_UPSTREAM_CREDENTIALS=1`. The default is off. The production upstream is

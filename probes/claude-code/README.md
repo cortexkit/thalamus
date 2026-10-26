@@ -326,31 +326,25 @@ nor tool-use id is exported in that field. Errors are capped at 4096 characters.
 Evidence collection errors do not overwrite the original measurement failure;
 they appear as fixed exception names under `failure_evidence` instead.
 
-### Offline gates and mutation controls
+### Offline gates
 
-Run the same Python discovery gates used by the probe READMEs, then the CI
-catalogue validator (Python and Node versions are printed for the test record):
+Run the same Python discovery gates used by the probe READMEs (Python and Node
+versions are printed for the test record):
 
 ```sh
 python3 --version
 node --version
 python3 -m unittest discover -s probes/claude-code -p 'test_*.py' -v
 python3 -m unittest discover -s probes/cc_step_replay -p 'test_*.py' -v
-ckdev-mutate check
 ```
 
 The Claude Code discovery command should collect 48 unit tests and finish with
 `Ran 48 tests` / `OK`; replay discovery should collect 113 and finish with
 `Ran 113 tests` / `OK`. These counts confirm offline test collection, not live
-drop measurements. `ckdev-mutate check` exits 0 with
-`Catalogue anchors checked; verified 432 rows; 50 rows not verified`. The latter
-are platform-specific rows or command rows without a `list_command`, including
-these two new Python rows; their test names are exercised by the manual proofs.
-The append-only controls
+drop measurements. The append-only controls
 `cc-live-drop-marker-presence` and `cc-live-drop-bounded-fail-closed` neutralize,
 respectively, the actual forwarded-body marker predicate and the bounded failure
-guard. Each has a named unit test and is manually checked with an EXIT trap that
-restores the staged source, touches it, and confirms an empty `git diff --stat`.
+guard, and each has a named unit test that fails while the guard is neutralized.
 
 ## Reminder placement probe (Mac, fake providers only)
 

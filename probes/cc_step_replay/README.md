@@ -122,11 +122,10 @@ hold, release and status through the real management handler and requires
 `cc_step_lane::tests::replay_advance_notice_hold_releases_durable_outbox` checks that
 admission proceeds while notices are withheld and that release publishes them.
 
-The catalogue control `cc-async-unknown-tag-drop-uses-real-tool-route` breaks the
-actual `ctx_reduce` target and selects only the held-notice scenario,
+Breaking the actual `ctx_reduce` target must fail only the held-notice scenario,
 `private_magic_context_catches_up_drop_before_advance_notice`, which runs only on the
 Mac. For a standalone
-mutation run with the same exported binaries, use
+run of that check with the same exported binaries, use
 `bash probes/cc_step_replay/mutate_unknown_tag.sh`. It requires a clean scenario
 file, saves it, installs an EXIT restore trap **before** mutating, and prints the
 non-empty source diff while mutated and the empty diff after restoration.
@@ -208,7 +207,6 @@ python3 -m unittest discover -s probes/cc_step_replay -p 'test_*.py' -v
 cargo test --locked --manifest-path probes/cc_step_replay/Cargo.toml
 cargo clippy --locked --manifest-path probes/cc_step_replay/Cargo.toml --all-targets -- -D warnings
 cargo fmt --manifest-path probes/cc_step_replay/Cargo.toml -- --check
-ckdev-mutate check
 ```
 
 The real-daemon suite and private real-corpus replay are integration checks;

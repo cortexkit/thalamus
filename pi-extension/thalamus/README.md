@@ -123,7 +123,6 @@ Run the existing CI gates, then the new tests:
 node pi-extension/thalamus/check.mjs
 node --test pi-extension/thalamus/test/unit.test.mjs
 node --test pi-extension/thalamus/test/mc-ui.test.mjs pi-extension/mc-ui/grammar.test.mjs
-ckdev-mutate check
 ```
 
 CI runs all three test files.

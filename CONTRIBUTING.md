@@ -24,7 +24,7 @@ whole conversations (see [captures and diagnostics](docs/captures-and-diagnostic
 ## The gate
 
 CI runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on pushes to
-`master` and `train/**`, on pull requests, nightly and on manual dispatch. Every
+`master` and `train/**`, on pull requests, and on manual dispatch. Every
 check step runs even when an earlier one failed, so one red run reports each
 failure. Run the same checks locally before asking for review:
 
@@ -87,48 +87,14 @@ The layout check, `no_external_path_deps.py`, `latch_audit.py` and
 `pin_reachability.py` and `ignored_unit_tests.py` exit 2, not 0, when they cannot
 run their check.
 
-### Mutation catalogue
+### A bug fix comes with a test that fails without it
 
-[`mutations.d/`](mutations.d/) lists planted breaks, each marked
-`NON-VACUITY BREAK`, together with the exact tests that must fail for each one.
-Each crate with rows has a fragment named without the `thalamus-` prefix.
-Plugins, the Pi extension, probes, tests and documentation have their own
-fragments. Assign a row by the source file its break edits, not its test package,
-and preserve order within a fragment. Shared `prebuild` settings, if needed,
-belong only in `00-settings.toml`; none are currently needed. The runner discovers
-the directory from the repository root without flags. Do not create the legacy
-root catalogue alongside the directory: the tool refuses that ambiguous layout.
-The runner is `ckdev-mutate` from the `cortexkit-mutate` crate in
-cortexkit/commons, pinned by `CK_MUTATE_REV` in `ci.yml`. Install that exact
-commit:
-
-```sh
-rev=$(sed -n 's/^  CK_MUTATE_REV: //p' .github/workflows/ci.yml)
-cargo install --locked --git https://github.com/cortexkit/commons --rev "$rev" cortexkit-mutate
-ckdev-mutate check
-mkdir -p target/mutations
-ckdev-mutate run --only harness-receipt-forward-only --report target/mutations/one.json
-```
-
-`ckdev-mutate check` validates every anchor and expected test name; CI runs it on
-every push together with
-`python3 -m unittest -v probes.test_mutation_scan_controls`. It needs
-cargo-nextest installed, because some rows name nextest tests. CI replays touched
-rows on `train/**` pushes (`--diff origin/master`), the whole catalogue on
-`master` (`--all`), and a package-wide breadth audit nightly
-(`--all --broad`). Rows that start a real daemon need `THALAMUS_SUBCONSCIOUS_ROOT`.
-Run replays from a clean checkout and never edit files while one runs; reports
-belong under the ignored `target/mutations/`.
-
-A new test that guards a silent failure gets a row in its `mutations.d/` fragment: copy the `old`
-anchor from production code, make the smallest real break, and name the full
-test path in `expect_red` (`cargo test --locked -p <package> --lib -- --list`
-prints it). Keep the row only when a replay of it alone turns that test red.
-
-To verify a split against a single-file revision, run
-`python3 probes/mutation_catalogue_split.py --baseline <revision>` (Python 3.11+).
-It compares all row fields, rejects duplicate ids and checks source-area order.
-The baseline is explicit so later rows are not tested against an obsolete master.
+Every bug fix carries a test that fails on the unfixed code. The author runs that
+test once against the code as it was before the fix and says in the change that
+they did, naming the test and the failure it produced. There is no catalogue of
+planted breaks to keep in sync and no mutation tool to install: the point is that
+the new test demonstrably looks at the defect, not that the repository records
+every break it has ever seen.
 
 ## Ground rules
 
@@ -152,9 +118,9 @@ One coherent change per commit, with the code and the tests that prove it
 together. The subject line is an imperative sentence that says what changes in
 behaviour, for example "Read a request's upload before refusing it". The body
 says why, in plain prose: what failed or was missing, what now holds, and what
-proves it, including any new catalogue rows. A commit that changes what an
-existing test asserts says so and explains why. Never commit captures, `target/`,
-`.cortexkit/` internal files or anything holding credentials.
+proves it, including the test that failed without the fix. A commit that changes
+what an existing test asserts says so and explains why. Never commit captures,
+`target/`, `.cortexkit/` internal files or anything holding credentials.
 
 ## Where code goes
 

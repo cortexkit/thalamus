@@ -23,7 +23,7 @@ start = text.index("async fn ctx_reduce(")
 old = 'module_id: "magic-context".into(),'
 at = text.index(old, start)
 text = text[:at] + text[at:].replace(
-    old, 'module_id: "missing-ctx-reduce-route".into(), // NON-VACUITY BREAK', 1
+    old, 'module_id: "missing-ctx-reduce-route".into(), // NON-VACUITY', 1
 )
 path.write_text(text)
 PY
