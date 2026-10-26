@@ -2409,7 +2409,8 @@ mod tests {
             assert_eq!(method, "agent.session_for_runner");
             assert_eq!(params, json!({"runner":"broca", "session":"alfonso:s1"}));
             Ok(
-                json!({"result":{"runner":"broca", "session":"alfonso:s1", "harness":"broca", "project_root":"/workspace/resolved-project",
+                json!({"result":{"agent_id":"agent-test", "ref_kind":"alfonso", "ref":"test-ref", "incarnation":"entorhinal-test", "ended_at_ms":null,
+                "runner":"broca", "session":"alfonso:s1", "harness":"broca", "project_root":"/workspace/resolved-project",
                 "network":"yes", "network_history":[{"network":"yes", "since_ms":700}]}}),
             )
         }

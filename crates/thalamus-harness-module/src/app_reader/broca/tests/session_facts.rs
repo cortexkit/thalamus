@@ -183,7 +183,8 @@ struct ChangingNetwork;
 impl Entorhinal for ChangingNetwork {
     async fn request(&self, _: &str, _: Value) -> Result<Value, ReadError> {
         Ok(
-            json!({"result":{"runner":"broca", "session":"alfonso:s1", "harness":"broca", "project_root":"/workspace/resolved-project",
+            json!({"result":{"agent_id":"agent-test", "ref_kind":"alfonso", "ref":"test-ref", "incarnation":"entorhinal-test", "ended_at_ms":null,
+            "runner":"broca", "session":"alfonso:s1", "harness":"broca", "project_root":"/workspace/resolved-project",
             "network":"no", "network_history":[{"network":"yes", "since_ms":700}, {"network":"no", "since_ms":710}]}}),
         )
     }

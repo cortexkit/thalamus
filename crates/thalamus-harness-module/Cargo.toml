@@ -57,6 +57,8 @@ async-nats = "=0.50.0"
 futures-util = "0.3"
 base64 = "0.22"
 cortexkit-role-agent-data = { workspace = true }
+cortexkit-agent-identity = { workspace = true }
+cortexkit-project-identity = { workspace = true }
 cortexkit-role-llm-runner = { workspace = true }
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }

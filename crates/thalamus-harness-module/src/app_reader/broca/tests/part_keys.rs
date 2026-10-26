@@ -22,7 +22,8 @@ impl Entorhinal for AnySession {
     async fn request(&self, method: &str, params: Value) -> Result<Value, ReadError> {
         assert_eq!(method, "agent.session_for_runner");
         Ok(
-            json!({"result":{"runner":"broca", "session":params["session"], "harness":"broca",
+            json!({"result":{"agent_id":"agent-test", "ref_kind":"alfonso", "ref":"test-ref", "incarnation":"entorhinal-test", "ended_at_ms":null,
+            "runner":"broca", "session":params["session"], "harness":"broca",
             "project_root":"/workspace/project", "network":"yes", "network_history":[]}}),
         )
     }

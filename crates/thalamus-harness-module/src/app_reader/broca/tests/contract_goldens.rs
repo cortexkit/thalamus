@@ -136,7 +136,8 @@ struct GoldenLookup;
 impl Entorhinal for GoldenLookup {
     async fn request(&self, _: &str, _: Value) -> Result<Value, ReadError> {
         Ok(
-            json!({"result":{"runner":"broca", "session":"alfonso:s1", "harness":"broca",
+            json!({"result":{"agent_id":"agent-test", "ref_kind":"alfonso", "ref":"test-ref", "incarnation":"entorhinal-test", "ended_at_ms":null,
+            "runner":"broca", "session":"alfonso:s1", "harness":"broca",
             "project_root":"/workspace/project", "network":"no", "network_history":[
                 {"network":"yes", "since_ms":500}, {"network":"no", "since_ms":505}]}}),
         )

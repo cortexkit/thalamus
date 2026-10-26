@@ -36,9 +36,11 @@ impl Entorhinal for Lookup {
     async fn request(&self, method: &str, params: Value) -> Result<Value, ReadError> {
         let session = params["session"].as_str().unwrap_or_default();
         if method != "agent.session_for_runner" || (session != SESSION && session != HELD) {
-            return Ok(json!({"code": "not_found"}));
+            return Ok(json!({"code": "not_found", "message":"not registered"}));
         }
         Ok(json!({"result": {
+            "agent_id":"agent-test", "ref_kind":"alfonso", "ref":"test-ref",
+            "incarnation":"entorhinal-test", "ended_at_ms":null,
             "runner": "broca", "session": session, "harness": "broca",
             "project_root": self.root,
             "heldOn": (session == HELD).then_some("other-computer"),

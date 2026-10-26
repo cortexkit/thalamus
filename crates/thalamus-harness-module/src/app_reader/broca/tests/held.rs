@@ -33,9 +33,13 @@ impl Entorhinal for PlacementLookup {
                 assert_eq!(params["session"], self.binding["session"]);
                 assert_eq!(params["runner"], self.binding["runner"]);
                 if self.legacy {
-                    Ok(json!({"code":"not_found"}))
+                    Ok(json!({"code":"not_found", "message":"not registered"}))
                 } else {
-                    Ok(json!({"result":self.binding}))
+                    let mut binding = self.binding.clone();
+                    binding["agent_id"] = json!("agent_0000000000000101");
+                    binding["incarnation"] = json!("entorhinal-test");
+                    binding["network_history"] = json!([]);
+                    Ok(json!({"result":binding}))
                 }
             }
             "agent.for_session" if self.legacy => {
@@ -49,6 +53,7 @@ impl Entorhinal for PlacementLookup {
                 assert_eq!(params["ref"], self.binding["ref"]);
                 let mut binding = self.binding.clone();
                 binding["agent_id"] = json!("agent_0000000000000101");
+                binding["incarnation"] = json!("entorhinal-test");
                 binding["session_id"] = binding["session"].clone();
                 Ok(json!({"result":binding}))
             }
