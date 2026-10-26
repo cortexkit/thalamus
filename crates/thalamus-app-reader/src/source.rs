@@ -536,7 +536,7 @@ impl TranscriptReader {
             // carry resync messages. All repeat the session facts from the same head.
             head.describe_session(&mut reply);
             if native && reply["claim"] == "matched" {
-                // Native matches have never carried a cache token; preserve that wire shape.
+                // Native matches have never carried activityToken; preserve that wire shape.
                 decorate(&mut reply, &head, source);
                 return Ok(reply);
             }
