@@ -135,6 +135,60 @@ async fn an_old_line_step_does_not_acknowledge_an_unactivated_cut() {
 }
 
 #[tokio::test]
+async fn native_order_two_cut_revert_keeps_the_previous_cut() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let key = h.session_ref();
+    h.read().await;
+    h.f.call(&owner(), "session.send", send("second input", "second"))
+        .await.unwrap();
+    h.f.host.answer(&h.f.host.only(), "second answer", None);
+    h.read().await;
+    h.f.runner.open(&key).await.unwrap();
+    let original = h.read().await;
+    let previous_head = original["messages"][1]["mid"].clone();
+    let revert_mid = original["messages"][3]["mid"].as_str().unwrap().to_owned();
+    for (version, through) in [(1, 1), (2, 3)] {
+        let page = h.read().await;
+        let entries = page["messages"].as_array().unwrap();
+        let first = entries[0]["ordinal"].as_u64().unwrap();
+        let last = entries.last().unwrap();
+        let end = last["ordinal"].as_u64().unwrap() + 1;
+        assert!(end > through + 1, "each cut must retain a tail");
+        let view = CompactionView::new(
+            &key, version, page["lineage_id"].as_str().unwrap(),
+            MessageRef { ordinal: end - 1, mid: last["mid"].as_str().unwrap().into() },
+            vec![ViewRange::replace(first, through + 1,
+                json!([{"info":{"role":"user"},"parts":[{"type":"text","text":format!("fold {version}")}]}]).to_string()),
+                ViewRange::keep(through + 1, end)],
+        ).with_cut(ViewCut::new(format!("tail-cut-{version}"), through));
+        h.deliver(&view).await;
+        let (_, state) = h.f.runner.window_state(&key, None).unwrap();
+        assert_eq!(state.fields.get("cut_ready"), Some(&json!(true)), "cut {version}: {state:?}; pending={:?}; staged={:?}; due={:?}", h.compaction().engine(&key).unwrap().pending(), h.compaction().engine(&key).unwrap().staged_cut(), h.compaction().marker_due(&key));
+        let activated = h.f.runner.cut(&key).await.unwrap();
+        assert_eq!(activated["first_ordinal"], through + 1, "{activated}");
+        if version == 1 {
+            h.f.call(&owner(), "session.send", send("third input", "third"))
+                .await.unwrap();
+            h.f.host.answer(&h.f.host.only(), "third answer", None);
+            h.read().await;
+        }
+    }
+    let mut native = h.f.host.session(|host| host.rows.iter()
+        .map(|raw| serde_json::from_str::<Value>(raw).unwrap()).collect::<Vec<_>>());
+    let position = |row: &Value| (row["info"]["time"]["created"].as_u64().unwrap(), row["info"]["id"].as_str().unwrap().to_owned());
+    native.sort_by_key(&position);
+    let from = native.iter().position(|row| row["info"]["id"] == revert_mid).unwrap();
+    native.truncate(from);
+    // OpenCode pages by (time_created, id) and native undo removes the suffix.
+    // Do not preserve an earlier marker by hand: it must survive that ordering.
+    resync(&h.f, native).await;
+    let head = h.f.runner.head(&owner(), &json!({})).await.unwrap();
+    assert_eq!(head["first_ordinal"], 2, "{head}");
+    assert_eq!(head["cut"]["mid"], previous_head);
+}
+
+#[tokio::test]
 async fn a_view_fetch_does_not_hold_the_cut_lock_or_install_on_its_old_lineage() {
     let h = compaction_tests::hosted();
     h.admit().await;
