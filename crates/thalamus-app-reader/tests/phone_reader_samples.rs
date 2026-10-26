@@ -196,3 +196,61 @@ fn every_recorded_broca_assistant_row_carries_its_completion_time() {
         }
     }
 }
+
+/// A cancelled worker, a gap claim with and without the opt-in, and the newest pages of a
+/// long worker, recorded through the production module. Its README says what each shows.
+#[test]
+fn the_broca_last_run_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-broca-lastrun-v1", 26);
+}
+
+/// The properties the last-run set was recorded to show: `lastRun` rides only on replies
+/// that carry session facts, the opted-in claim answers `outside_window` where the plain
+/// one answers `cursor_expired` with the same resync, and paging back from that resync
+/// reaches the turns the phone held.
+#[test]
+fn the_recorded_gap_claim_resyncs_to_the_newest_page_and_pages_back_to_the_held_turns() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/phone-reader-broca-lastrun-v1");
+    let read = |name: &str| -> serde_json::Value {
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap();
+        value["result"].clone()
+    };
+    let ordinals = |page: &serde_json::Value| -> Vec<u64> {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["ordinal"].as_u64().unwrap())
+            .collect()
+    };
+
+    for name in [
+        "01-cancelled-session-details.json",
+        "02-cancelled-newest-page.json",
+    ] {
+        let run = &read(name)["lastRun"];
+        assert_eq!(run["state"], "cancelled", "{name}");
+        assert!(run.get("error").is_none(), "{name}");
+    }
+    for name in ["04-gap-older-page.json", "05-gap-held-page.json"] {
+        assert!(read(name).get("lastRun").is_none(), "{name}");
+    }
+
+    let opted_in = read("06-gap-claim-opted-in.json");
+    let plain = read("09-gap-claim-without-accept.json");
+    assert_eq!(opted_in["claim"], "outside_window");
+    assert_eq!(plain["claim"], "cursor_expired");
+    assert_eq!(opted_in["resync"], plain["resync"]);
+    assert_eq!(
+        ordinals(&opted_in["resync"]),
+        (145..=150).collect::<Vec<_>>()
+    );
+    assert_eq!(opted_in["resync"]["nextBeforeOrdinal"], 145);
+
+    let held = ordinals(&read("05-gap-held-page.json"));
+    let back = [read("07-gap-back-1.json"), read("08-gap-back-2.json")];
+    assert_eq!(ordinals(&back[0]), (139..=144).collect::<Vec<_>>());
+    assert_eq!(ordinals(&back[1]), held);
+}
