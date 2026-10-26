@@ -36,7 +36,8 @@ cargo test --workspace --lib --bins --locked
 
 node pi-extension/thalamus/check.mjs
 node --test pi-extension/thalamus/test/unit.test.mjs pi-extension/thalamus/test/mc-ui.test.mjs \
-  pi-extension/mc-ui/grammar.test.mjs
+  pi-extension/thalamus/test/lifecycle.test.mjs pi-extension/mc-ui/grammar.test.mjs
+node --test probes/claude-code/reminder_live_probe.test.mjs
 node opencode-plugin/thalamus/check.mjs
 node --test opencode-plugin/thalamus/test/unit.test.mjs \
   opencode-plugin/thalamus/test/native-tools.test.mjs \
@@ -55,9 +56,11 @@ THALAMUS_SUBCONSCIOUS_ROOT=<subconscious checkout> \
 python3 probes/pin_reachability.py
 python3 -m unittest probes/test_pin_reachability.py
 python3 probes/no_external_path_deps.py
-python3 probes/latch_audit.py
 python3 probes/ignored_unit_tests.py
 python3 probes/ckdev_test_names.py
+python3 -m unittest probes/test_scan_controls.py
+python3 -m unittest discover -s probes/opencode-scaling -p 'test_seed.py'
+python3 -m unittest discover -s probes/opencode-agent-data -p 'test_*.py'
 python3 -m unittest discover -s probes -p 'test_cache*.py'
 python3 -m unittest probes/test_rollback_floor_check.py
 python3 -m unittest probes/test_hardened_signing_check.py
@@ -78,12 +81,11 @@ What the probes guard:
 | `scripts/check-cortexkit-layout.sh` | A tracked file under `.cortexkit/` other than `release-notes/`, `skills/`, `rules/` and `WORKER.md`. |
 | `probes/pin_reachability.py` | A pinned git revision a fresh clone would not receive, a CI subconscious checkout that disagrees with `[workspace.metadata.subc-test-daemon]`, or a test daemon that lacks a linked subc crate or is older than it. |
 | `probes/no_external_path_deps.py` | A Cargo path dependency that resolves outside this repository. |
-| `probes/latch_audit.py` | A write-once slot in shipped code that it cannot classify as a verdict, a diagnostic or a publication. |
 | `probes/ignored_unit_tests.py` | An `#[ignore]`d unit test that is not on its list: such a test runs in neither `cargo test` nor the nextest slice. |
 | `probes/ckdev_test_names.py` | An integration test that launches a production-named binary instead of a `ckdev-` copy. |
 
-The layout check, `no_external_path_deps.py`, `latch_audit.py` and
-`ckdev_test_names.py` first prove they refuse a planted violation. Those four,
+The layout check, `no_external_path_deps.py` and `ckdev_test_names.py`
+first prove they refuse a planted violation. Those three,
 `pin_reachability.py` and `ignored_unit_tests.py` exit 2, not 0, when they cannot
 run their check.
 

@@ -122,16 +122,6 @@ hold, release and status through the real management handler and requires
 `cc_step_lane::tests::replay_advance_notice_hold_releases_durable_outbox` checks that
 admission proceeds while notices are withheld and that release publishes them.
 
-Breaking the actual `ctx_reduce` target must fail only the held-notice scenario,
-`private_magic_context_catches_up_drop_before_advance_notice`, which runs only on the
-Mac. For a standalone
-run of that check with the same exported binaries, use
-`bash probes/cc_step_replay/mutate_unknown_tag.sh`. It requires a clean scenario
-file, saves it, installs an EXIT restore trap **before** mutating, and prints the
-non-empty source diff while mutated and the empty diff after restoration.
-A nonzero exit is evidence only if the named
-scenario reached `ctx_reduce`; missing prerequisites are not a successful proof.
-
 For the real read-only capture corpus, use Magic Context's release binary and a
 copied provisioned `context.db`. The bus launcher comes from this workspace's
 release build. Release latency still requires the gateway executable/hash receipt

@@ -129,7 +129,26 @@ class InvariantTests(unittest.TestCase):
         rows, store, events = passing()
         rows[-1]['params']['unserved_subjects'].append({'subject_mid': 'uncalled', 'hook': 'post_tool',
                                                      'subject_part': 'tool-uncalled'})
-        self.assertEqual(len(build_fixture(rows, store, events)['hooks']), len(rows))
+        fixture = build_fixture(rows, store, events)
+        self.assertEqual([row['sequence'] for row in fixture['hooks']], [1, 2, 3, 4, 5])
+        self.assertEqual(fixture['hooks'][-1], {
+            'sequence': 5,
+            'params': {
+                'session': 'cc', 'harness': 'claude-code', 'lineage_id': 'L',
+                'subject_mid': 'm4', 'subject_ordinal': 3, 'hook': 'pre_user',
+                'raw_message': '{"role":"user","content":"m4"}',
+                'message': {'role': 'user', 'content': 'm4'}, 'blocks': ['m4'],
+                'unserved_subjects': [
+                    {'subject_mid': 'm3', 'hook': 'pre_user'},
+                    {'subject_mid': 'uncalled', 'hook': 'post_tool', 'subject_part': 'tool-uncalled'},
+                ],
+            },
+            'expected': {
+                'answer_bytes': list(b'{"answer": "ops", "ops": [{"op": "prepend", "block": 0, "text": "\\u00a74\\u00a7 "}]}'),
+                'applied': [{'op': 'prepend', 'block': 0, 'text': '§4§ '}],
+                'served': '{"role":"user","content":"§4§ m4"}',
+            },
+        })
 
     def test_e_next_clean_completion_must_promote_after_refusal(self):
         rows, store, events = passing()

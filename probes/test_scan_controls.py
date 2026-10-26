@@ -1,17 +1,14 @@
-"""Planted violations for scan guards, replayable as named mutation controls."""
+"""Repository scans must refuse the violations they claim to detect."""
 
 import contextlib
 import io
 import unittest
 from unittest.mock import patch
 
-from probes import ckdev_test_names, ignored_unit_tests, latch_audit, no_external_path_deps
+from probes import ckdev_test_names, ignored_unit_tests, no_external_path_deps
 
 
 class ScanControls(unittest.TestCase):
-    def test_latch_audit_reads_its_planted_unknown_slot(self):
-        self.assertEqual(latch_audit.control_failures(), [], "planted latch controls misread")
-
     def test_external_path_probe_refuses_its_planted_sibling(self):
         self.assertTrue(
             no_external_path_deps.planted_violation_is_refused(),

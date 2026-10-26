@@ -48,14 +48,14 @@ test "$(git -C "$SUBC" rev-parse HEAD)" = 81f6f4a22bf0b8c11fde1d0c79d03747442523
 CK_SUBC_BIN="$SUBC/target/debug/ck-subc" \
 CK_BUS_BIN="$SUBC/target/debug/ck-bus" \
 CK_NATS_SERVER_BIN="$(command -v nats-server)" \
-CK_BUS_TESTKIT_REQUIRE=1 \
 cargo test --locked --manifest-path probes/harness-session-events-bus/Cargo.toml \
   --test bus session_events::live::tests::private_daemon_publication_smoke \
   -- --ignored --exact --nocapture
 ```
 
-`CK_BUS_TESTKIT_REQUIRE=1` makes missing prerequisites fail, rather than the kit's
-default early-return skip. The test reads those four kit variables; internally
+The `cargo test --test bus` command above fails when the bus or daemon cannot start,
+without setting `CK_BUS_TESTKIT_REQUIRE=1`. It reads the three binary-path variables
+above; internally
 generated fixture environment includes `THALAMUS_HARNESS_CONFIG`,
 `SESSION_EVENTS_TRIGGER`, and `FIXTURE_EVIDENCE`. Launch credentials come only
 from the supervised private generation, never from operator environment input.
@@ -65,8 +65,8 @@ from the supervised private generation, never from operator environment input.
 The first attempt added the kit as a module dev-dependency. That introduced older
 wire crates alongside the workspace's wire group; `probes/pin_reachability.py`
 refused the lock/daemon version mismatch. The ignored-test catalogue (which refuses
-unregistered ignored tests) and latch audit (which inventories persistent verdict
-slots) passed. The test was therefore moved here with its own workspace and lockfile.
+unregistered ignored tests) passed. The test was therefore moved here with its own
+workspace and lockfile.
 This workspace links the same wire group as the root workspace, kept level with it
 so the two never disagree: subc-protocol 0.33, subc-client-rs 0.31, subc-control
 0.33, subc-transport 0.14 and subc-os 0.1.16, with the bus testkit at 0.2.0 because

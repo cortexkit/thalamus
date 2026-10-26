@@ -47,7 +47,7 @@ From the repository root, with Node 22 or newer (no package install):
 ```sh
 node --version
 node pi-extension/thalamus/check.mjs
-node --test pi-extension/thalamus/test/unit.test.mjs pi-extension/thalamus/test/mc-ui.test.mjs pi-extension/mc-ui/grammar.test.mjs
+node --test pi-extension/thalamus/test/unit.test.mjs pi-extension/thalamus/test/mc-ui.test.mjs pi-extension/thalamus/test/lifecycle.test.mjs pi-extension/mc-ui/grammar.test.mjs
 ```
 
 # Magic Context UI surfaces (default off)

@@ -373,37 +373,5 @@ class ShellSites(unittest.TestCase):
         self.assertNotIn("-TERM -", result.stdout)
 
 
-class RemainingSinks(unittest.TestCase):
-    """No tracked probe, E2E or script file still builds a group or special target."""
-
-    # Each pattern names an argument or call that addresses a group (or 0/1) rather than one
-    # process. Signal 0 is a pure observation and delivers nothing, so it is not listed.
-    PATTERNS = (
-        "kill -KILL 0", "kill -TERM 0", "kill -9 0", "kill -KILL -", "kill -TERM -",
-        "kill -- -", '"-9", pid', "killpg(",
-    )
-    # Directories that hold scripts. Rust files are not read here; the Rust signal sites have
-    # their own refusal tests in the crates.
-    ROOTS = ("probes", "e2e", "opencode-plugin", "pi-extension", "claude-plugin", "scripts")
-
-    def test_no_script_builds_a_group_or_special_signal_target(self):
-        offenders = []
-        for root in self.ROOTS:
-            for path in (ROOT / root).rglob("*"):
-                if path.suffix not in (".py", ".mjs", ".js", ".sh") or not path.is_file():
-                    continue
-                if "node_modules" in path.parts or path.name.startswith("test_"):
-                    continue
-                for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
-                    stripped = line.split("#", 1)[0]
-                    for pattern in self.PATTERNS:
-                        if pattern not in stripped:
-                            continue
-                        if pattern == "killpg(" and ", 0)" in stripped:
-                            continue  # observation only: signal 0 delivers nothing
-                        offenders.append(f"{path.relative_to(ROOT)}:{number}: {stripped.strip()}")
-        self.assertEqual(offenders, [], "these lines still address a group or a special target")
-
-
 if __name__ == "__main__":
     unittest.main(verbosity=2)

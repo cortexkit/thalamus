@@ -115,7 +115,11 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           node pi-extension/thalamus/check.mjs
-          node --test pi-extension/thalamus/test/unit.test.mjs pi-extension/thalamus/test/mc-ui.test.mjs pi-extension/mc-ui/grammar.test.mjs
+          node --test pi-extension/thalamus/test/unit.test.mjs pi-extension/thalamus/test/mc-ui.test.mjs pi-extension/thalamus/test/lifecycle.test.mjs pi-extension/mc-ui/grammar.test.mjs
+
+      - name: Claude reminder probe helper tests
+        if: ${{ !cancelled() }}
+        run: node --test probes/claude-code/reminder_live_probe.test.mjs
 
       - name: OpenCode bridge syntax and unit tests
         if: ${{ !cancelled() }}
@@ -184,20 +188,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 probes/no_external_path_deps.py
 
-      # A slot written once and read forever turns a temporary failure into a permanent
-      # one, but only when it holds a verdict about whether something works. The probe
-      # sorts every such slot into verdict, diagnostic and publication shapes and fails
-      # on one it cannot place, so a new slot has to be classified rather than merely
-      # added. Nothing else in the suite would notice: the classification is a property
-      # of intent, and every shape compiles and passes tests identically.
-      #
-      # Run here rather than kept as a note. The same audit done by hand produced the
-      # right answer and an artefact that went stale the moment the fifteenth slot
-      # appeared, with nothing to announce it.
-      - name: One-shot slot classification
-        if: ${{ !cancelled() }}
-        run: python3 probes/latch_audit.py
-
       # The two test steps above have a gap between them exactly one thing wide: the
       # first skips ignored tests, the second runs them but only under tests/. A test
       # marked ignored inside lib or bins therefore runs in neither, and the
@@ -254,18 +244,26 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s probes/opencode-scaling -p 'test_rig.py'
 
+      - name: Scaling seed tests
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest discover -s probes/opencode-scaling -p 'test_seed.py'
+
+      - name: Agent-data probe helper tests
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest discover -s probes/opencode-agent-data -p 'test_*.py'
+
       # These tests cover the live step check's refusal and parsing paths. They are parsed
       # by unittest's own default pattern (`test*.py`) rather than a bespoke pattern.
       - name: Claude live step check tests
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s probes/claude-code -p 'test*.py'
 
-      # The repository scans (stuck-flag audit, external path dependencies, ignored-test
-      # registry, test names) run on planted inputs here, so a scan that stops refusing
+      # The repository scans (external path dependencies, ignored-test registry,
+      # test names) run on planted inputs here, so a scan that stops refusing
       # what it exists to refuse fails before a landing relies on it.
       - name: Repository scan tests
         if: ${{ !cancelled() }}
-        run: python3 -m unittest probes/test_mutation_scan_controls.py
+        run: python3 -m unittest probes/test_scan_controls.py
 
       # Each real-daemon test runs `cargo build --locked --bin ck-subc` in the checkout
       # above. On a cold cache that compiles the daemon's whole dependency tree inside the

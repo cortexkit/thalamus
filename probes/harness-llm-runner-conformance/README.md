@@ -727,7 +727,6 @@ cargo test --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.
 cargo clippy --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.toml --all-targets -- -D warnings
 cargo fmt --manifest-path probes/harness-llm-runner-conformance/Cargo.toml -- --check
 python3 probes/ignored_unit_tests.py
-python3 probes/latch_audit.py
 python3 probes/pin_reachability.py
 ```
 
