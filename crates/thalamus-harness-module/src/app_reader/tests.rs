@@ -20,6 +20,8 @@ use tokio::{
 struct FakeSource {
     reads: AtomicUsize,
     stalled: AtomicBool,
+    head_started: tokio::sync::Notify,
+    head_release: tokio::sync::Notify,
     changes: watch::Sender<u64>,
 }
 
@@ -47,7 +49,8 @@ impl TranscriptSource for FakeSource {
     async fn head(&self) -> Result<Head, ReadError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         if self.stalled.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
+            self.head_started.notify_one();
+            self.head_release.notified().await;
         }
         Ok(Head {
             first_ordinal: Some(1),
@@ -100,10 +103,41 @@ impl SourceResolver for FakeResolver {
 /// route does, and return the body of the handler's first frame: a read's
 /// `{"result":…}` reply or a watch's first notice.
 pub(crate) async fn serve(app: &Arc<AppReader>, method: &str, params: &Value) -> Vec<u8> {
+    serve_on_channel(app, method, params, 1).await
+}
+
+pub(crate) async fn serve_on_channel(
+    app: &Arc<AppReader>,
+    method: &str,
+    params: &Value,
+    channel: u16,
+) -> Vec<u8> {
+    let frame = serve_frame(app, method, params, channel, Duration::from_secs(5)).await;
+    let expected = if method == TRANSCRIPT_WATCH {
+        FrameType::StreamData
+    } else {
+        FrameType::Response
+    };
+    assert_eq!(
+        frame.header.ty,
+        expected,
+        "{method}: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    frame.body
+}
+
+pub(crate) async fn serve_frame(
+    app: &Arc<AppReader>,
+    method: &str,
+    params: &Value,
+    channel: u16,
+    response_timeout: Duration,
+) -> Frame {
     let request = Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
-        1,
+        channel,
         1,
         1,
         json!({"method":method, "params":params})
@@ -138,25 +172,70 @@ pub(crate) async fn serve(app: &Arc<AppReader>, method: &str, params: &Value) ->
         )
         .await
         .unwrap();
-    let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+    let frame = tokio::time::timeout(response_timeout, rx.recv())
         .await
         .unwrap()
         .unwrap();
-    let expected = if method == TRANSCRIPT_WATCH {
-        FrameType::StreamData
-    } else {
-        FrameType::Response
-    };
-    assert_eq!(
-        frame.header.ty,
-        expected,
-        "{method}: {}",
-        String::from_utf8_lossy(&frame.body)
-    );
-    connection.end_route(1, 1);
+    connection.end_route(channel, 1);
     while connection.jobs.join_next().await.is_some() {}
     while connection.reads.join_next().await.is_some() {}
-    frame.body
+    frame
+}
+
+#[tokio::test(start_paused = true)]
+async fn reader_capture_survives_reads_started_before_collector_installation() {
+    // Other tests may install logging before this request starts. A separate
+    // process preserves the order: start without logging, then install capture.
+    const CHILD: &str = "THALAMUS_READER_CAPTURE_STARTUP_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app_reader::tests::reader_capture_survives_reads_started_before_collector_installation",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated reader capture failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let resolver = Arc::new(FakeResolver::default());
+    resolver.source.stalled.store(true, Ordering::SeqCst);
+    let app = Arc::new(AppReader::new(resolver.clone()));
+    let old_app = app.clone();
+    let started_before_capture = tokio::spawn(async move {
+        serve(
+            &old_app,
+            TRANSCRIPT_PAGE,
+            &json!({"session":"s", "limit":1}),
+        )
+        .await
+    });
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        resolver.source.head_started.notified(),
+    )
+    .await
+    .unwrap();
+
+    let (log, _capture) = super::observe::tests::capture();
+    resolver.source.stalled.store(false, Ordering::SeqCst);
+    resolver.source.head_release.notify_one();
+    started_before_capture.await.unwrap();
+    serve(&app, TRANSCRIPT_PAGE, &json!({"session":"s", "limit":1})).await;
+    let text = log.text();
+    assert_eq!(
+        text.matches("app reader request finished").count(),
+        2,
+        "{text}"
+    );
 }
 
 /// A runner session behind the app send: a worker's (when `worker` is set), whose

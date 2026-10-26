@@ -558,7 +558,7 @@ impl BrocaSources {
                 .clone()
         };
         // Only resolutions for this session wait for its network round trip.
-        let mut slot = slot.lock().await;
+        let mut slot = super::observe::step("source_slot", slot.lock()).await;
         if let Some(source) = slot.upgrade() {
             match source.refresh_binding().await {
                 Ok(()) => return Ok(source),
@@ -750,7 +750,7 @@ impl BrocaSource {
         self: &Arc<Self>,
         display: Option<(&str, &Arc<DisplayHub>)>,
     ) -> Result<SubscriptionLease, ReadError> {
-        let mut feed = self.feed.lock().await;
+        let mut feed = super::observe::step("feed_slot", self.feed.lock()).await;
         if self.retired.load(Ordering::Acquire) {
             return Err(ReadError::new(
                 "session_binding_changed",
@@ -782,7 +782,8 @@ impl BrocaSource {
         if let Some(old) = feed.take() {
             old.task.abort();
         }
-        let stream = self.route.subscribe().await?;
+        let stream =
+            super::observe::remote("broca", "session.subscribe", self.route.subscribe()).await?;
         // Attach before reading so control events committed during the cold read
         // stay queued, rather than disappearing between the snapshot and attach.
         self.newest(SOURCE_PAGE_LIMIT).await?;
@@ -814,7 +815,7 @@ impl BrocaSource {
     async fn refresh_binding(&self) -> Result<(), ReadError> {
         // Serialize lookup and publication together; an older lookup completing late
         // must not overwrite a newer network policy.
-        let _refresh = self.binding_refresh.lock().await;
+        let _refresh = super::observe::step("binding_refresh", self.binding_refresh.lock()).await;
         let reference = self
             .resolved
             .lock()
@@ -881,8 +882,12 @@ impl BrocaSource {
         self.bump();
     }
 
+    async fn remote_read(&self, op: ReadOp, params: Value) -> Result<Value, ReadError> {
+        super::observe::remote("broca", op.method(), self.route.read(op, params)).await
+    }
+
     async fn read_head(&self) -> Result<Head, ReadError> {
-        let value = self.route.read(ReadOp::Head, json!({})).await?;
+        let value = self.remote_read(ReadOp::Head, json!({})).await?;
         let meta: cortexkit_role_llm_runner::read::HeadMeta =
             serde_json::from_value(value.clone()).map_err(|error| invalid(error.to_string()))?;
         // A never-written session has no lineage or lineage-dependent metadata.
@@ -975,7 +980,7 @@ impl BrocaSource {
         if let Some(describe) = self.describe.lock().expect("Broca describe").clone() {
             return Some(describe);
         }
-        let value = self.route.read(ReadOp::Describe, json!({})).await.ok()?;
+        let value = self.remote_read(ReadOp::Describe, json!({})).await.ok()?;
         let describe = Arc::new(check_describe(&value).ok()?);
         *self.describe.lock().expect("Broca describe") = Some(describe.clone());
         Some(describe)
@@ -1005,8 +1010,7 @@ impl BrocaSource {
         // Use the same route and call deadline as session.read, with no retry:
         // reconciliation metadata must never make the raw transcript unavailable.
         let page = match self
-            .route
-            .read(
+            .remote_read(
                 ReadOp::History,
                 serde_json::to_value(request).expect("history request serializes"),
             )
@@ -1048,8 +1052,7 @@ impl BrocaSource {
 
     async fn history_page(&self, request: HistoryRequest) -> Result<RawPage, ReadError> {
         let value = self
-            .route
-            .read(
+            .remote_read(
                 ReadOp::History,
                 serde_json::to_value(request.with_max_bytes(2_097_152))
                     .expect("history request serializes"),
@@ -1086,7 +1089,9 @@ impl BrocaSource {
         if after.history_version != head.history_version || after.lineage_id != head.lineage_id {
             return Err(unstable());
         }
-        let mut rows = broca_entries::rows(&page.messages, false)?;
+        let mut rows = super::observe::synchronous("projection", || {
+            broca_entries::rows(&page.messages, false)
+        })?;
         let mut seen = HashSet::new();
         let mut last = None;
         let mut numbered = false;
@@ -1134,8 +1139,7 @@ impl BrocaSource {
                 .with_limit((end - next).min(u64::from(SOURCE_PAGE_LIMIT)))
                 .with_max_bytes(2_097_152);
             let value = self
-                .route
-                .read(
+                .remote_read(
                     ReadOp::Read,
                     serde_json::to_value(request).expect("read request serializes"),
                 )
@@ -1199,8 +1203,7 @@ impl BrocaSource {
             // Older heads may omit the newest ordinal; the native tail is still bounded.
             let request = ReadRequest::tail().with_limit(1).with_max_bytes(2_097_152);
             let value = self
-                .route
-                .read(
+                .remote_read(
                     ReadOp::Read,
                     serde_json::to_value(request).expect("read request serializes"),
                 )
@@ -1594,8 +1597,7 @@ impl TranscriptSource for BrocaSource {
             .with_limit(1)
             .with_form(HistoryForm::Raw);
         let Ok(value) = self
-            .route
-            .read(
+            .remote_read(
                 ReadOp::History,
                 serde_json::to_value(request).expect("history request serializes"),
             )

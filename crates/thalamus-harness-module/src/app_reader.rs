@@ -2,6 +2,7 @@
 
 pub mod broca;
 pub mod display_hub;
+mod observe;
 pub mod resolve;
 mod route;
 pub mod send;
@@ -235,9 +236,12 @@ impl AppReader {
 
     async fn source(&self, params: &Value) -> Result<Option<Arc<dyn TranscriptSource>>, ReadError> {
         let request = PageRequest::parse(params).map_err(ReadError::from)?;
-        self.resolver
-            .resolve(&request.session_id, request.requested_harness.as_deref())
-            .await
+        observe::step(
+            "resolution",
+            self.resolver
+                .resolve(&request.session_id, request.requested_harness.as_deref()),
+        )
+        .await
     }
 
     async fn read(&self, method: &str, params: Value) -> Result<Value, ReadError> {
@@ -251,7 +255,11 @@ impl AppReader {
         if method == DISPLAY_READ {
             let request = DisplayReadRequest::parse(&params)
                 .map_err(|e| ReadError::new(e.code, e.message))?;
-            self.resolver.validate_session(request.session).await?;
+            observe::step(
+                "resolution",
+                self.resolver.validate_session(request.session),
+            )
+            .await?;
             return Ok(serde_json::to_value(
                 request.read(self.display.projection(request.session).as_deref()),
             )
@@ -261,10 +269,12 @@ impl AppReader {
             let request = thalamus_app_reader::details::DetailsRequest::parse(&params)?;
             // The same resolver as the transcript reads, so a session they refuse
             // is refused here too.
-            let source = self
-                .resolver
-                .resolve(&request.session, request.harness.as_deref())
-                .await?;
+            let source = observe::step(
+                "resolution",
+                self.resolver
+                    .resolve(&request.session, request.harness.as_deref()),
+            )
+            .await?;
             return thalamus_app_reader::details::read(source.as_deref(), &request).await;
         }
         // The reader owns typed claim refusals as well as malformed request errors.
@@ -419,19 +429,8 @@ impl Connection {
             }
             let app = self.app.clone();
             let tx = tx.clone();
-            self.reads.spawn(async move {
-                let response = match app.read(&method, params).await {
-                    Ok(value) => route::frame(
-                        &frame,
-                        FrameType::Response,
-                        serde_json::to_vec(&serde_json::json!({"result": value})).unwrap(),
-                    ),
-                    Err(e) => route::read_error(&frame, &e),
-                };
-                if let Ok(response) = response {
-                    let _ = crate::wire::send(&tx, response).await;
-                }
-            });
+            self.reads
+                .spawn(route::serve_read(app, method, params, frame, tx));
             return Ok(());
         }
         let key = (frame.header.channel, frame.header.epoch, frame.header.corr);

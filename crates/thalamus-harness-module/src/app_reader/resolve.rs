@@ -163,12 +163,15 @@ impl Resolver {
         Self { lookup }
     }
 
+    async fn request(&self, method: &str, params: Value) -> Result<Value, ReadError> {
+        super::observe::remote("entorhinal", method, self.lookup.request(method, params)).await
+    }
+
     pub async fn resolve(&self, reference: &SessionRef) -> Result<Resolved, ReadError> {
         if reference.runner.is_empty() || reference.session.is_empty() {
             return Err(unknown(reference));
         }
         let primary = self
-            .lookup
             .request(
                 "agent.session_for_runner",
                 json!({
@@ -194,7 +197,6 @@ impl Resolver {
         let harness = "broca";
         let session = reference.session.as_str();
         let legacy = self
-            .lookup
             .request(
                 "agent.for_session",
                 json!({
@@ -204,7 +206,6 @@ impl Resolver {
             .await?;
         if let Some(agent) = decode::<AgentRef>(legacy)? {
             let reply = self
-                .lookup
                 .request(
                     "agent.session_for_ref",
                     json!({
