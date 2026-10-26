@@ -23,6 +23,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use cortexkit_role_llm_runner::archive_prunes_reasoning::{kinds, PrunedReasoning};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -108,6 +109,16 @@ struct Parsed {
 /// Decode a complete observed range before selecting app pages, so a tool result
 /// on the following source page can still decorate its issuing call.
 pub fn rows(entries: &[Value], full: bool) -> Result<Vec<Row>, ReadError> {
+    rows_with_pruned_reasoning(entries, full, &[])
+}
+
+/// Project stored entries with their page's pruning metadata. Only fully pruned
+/// reasoning is hidden; readable summaries and signature-only changes stay visible.
+pub fn rows_with_pruned_reasoning(
+    entries: &[Value],
+    full: bool,
+    pruned_reasoning: &[PrunedReasoning],
+) -> Result<Vec<Row>, ReadError> {
     let mut parsed = Vec::with_capacity(entries.len());
     let mut failures = HashMap::new();
     for (index, raw) in entries.iter().enumerate() {
@@ -115,6 +126,16 @@ pub fn rows(entries: &[Value], full: bool) -> Result<Vec<Row>, ReadError> {
             Ok(entry) if !entry.mid.is_empty() => {
                 let mut parts = Vec::new();
                 for (stored, value) in entry.message.content.iter().cloned().enumerate() {
+                    // Match stored positions before filtering, so later parts retain their keys.
+                    if entry.ordinal.is_some_and(|ordinal| {
+                        pruned_reasoning.iter().any(|pruned| {
+                            pruned.kind == kinds::REASONING
+                                && pruned.mid == entry.mid
+                                && pruned.part == format!("m{ordinal}#{stored}")
+                        })
+                    }) {
+                        continue;
+                    }
                     let call_id = tool_call_id(&value);
                     if let Some(part) = decode_part(value) {
                         let call_id = call_id
@@ -560,6 +581,37 @@ fn truncate(value: &str, cap: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_pruned_redacted_reasoning_keeps_its_existing_omission() {
+        // The runner contract's opaque-reasoning example keeps a summary inside
+        // redacted provider data. Pruning must not turn private payloads into display parts.
+        let page = json!({
+            "messages":[{"mid":"message-2", "ordinal":2, "message":{"role":"assistant", "content":[{
+                "type":"redacted_reasoning",
+                "data":"{\"id\":\"item-example\",\"summary\":[{\"text\":\"Consider the blue door.\",\"type\":\"summary_text\"}],\"type\":\"reasoning\"}",
+                "provider_format":"example-item"
+            }]}}],
+            "pruned_reasoning":[{
+                "mid":"message-2", "part":"m2#0", "kind":"opaque_reasoning", "bytes":245,
+                "sha256":"203f324596cf074ace9b366366d9ae49d079a8a62bf3a3fbe35f4fe8f888b53b"
+            }]
+        });
+        let entries = page["messages"].as_array().unwrap();
+        let pruning =
+            serde_json::from_value::<Vec<PrunedReasoning>>(page["pruned_reasoning"].clone())
+                .unwrap();
+        for full in [false, true] {
+            let ordinary = rows(entries, full).unwrap();
+            let pruned = rows_with_pruned_reasoning(entries, full, &pruning).unwrap();
+            assert_eq!(pruned[0].display["parts"], json!([]));
+            assert_eq!(pruned[0].display["text"], "");
+            assert_eq!(
+                serde_json::to_vec(&pruned[0].display).unwrap(),
+                serde_json::to_vec(&ordinary[0].display).unwrap()
+            );
+        }
+    }
 
     fn entry(content: Value) -> Value {
         json!({"mid":"m12", "ordinal":12, "message":{"role":"assistant", "content":content}})

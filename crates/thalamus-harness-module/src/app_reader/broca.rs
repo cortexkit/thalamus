@@ -1090,7 +1090,7 @@ impl BrocaSource {
             return Err(unstable());
         }
         let mut rows = super::observe::synchronous("projection", || {
-            broca_entries::rows(&page.messages, false)
+            broca_entries::rows_with_pruned_reasoning(&page.messages, false, &page.pruned_reasoning)
         })?;
         let mut seen = HashSet::new();
         let mut last = None;
@@ -1120,6 +1120,7 @@ impl BrocaSource {
             rows,
             head,
             entries: page.messages,
+            pruned_reasoning: page.pruned_reasoning,
             older,
             newer,
         })
@@ -1133,6 +1134,7 @@ impl BrocaSource {
     ) -> Result<Snapshot, ReadError> {
         let mut next = from;
         let mut entries = Vec::new();
+        let mut pruned_reasoning = Vec::new();
         let mut older = from > head.first_ordinal.unwrap_or(0);
         while next < end {
             let request = ReadRequest::range(next)
@@ -1162,6 +1164,7 @@ impl BrocaSource {
             });
             self.echo_client_message_ids(&mut page.messages).await;
             entries.extend(page.messages);
+            pruned_reasoning.extend(page.pruned_reasoning);
             let Some(cursor) = page.next_from_ordinal else {
                 break;
             };
@@ -1184,6 +1187,7 @@ impl BrocaSource {
             head.clone(),
             RawPage {
                 messages: entries,
+                pruned_reasoning,
                 next_from_ordinal: None,
                 older: None,
                 newer: None,
@@ -1360,6 +1364,8 @@ async fn pump(
 #[derive(Deserialize)]
 struct RawPage {
     messages: Vec<Value>,
+    #[serde(default)]
+    pruned_reasoning: Vec<cortexkit_role_llm_runner::archive_prunes_reasoning::PrunedReasoning>,
     #[serde(default, alias = "nextFromOrdinal")]
     next_from_ordinal: Option<u64>,
     #[serde(default)]
@@ -1374,6 +1380,7 @@ struct Snapshot {
     rows: Vec<Row>,
     head: Head,
     entries: Vec<Value>,
+    pruned_reasoning: Vec<cortexkit_role_llm_runner::archive_prunes_reasoning::PrunedReasoning>,
     older: bool,
     newer: bool,
 }
@@ -1579,7 +1586,11 @@ impl TranscriptSource for BrocaSource {
         }
         // Start result pairing at the selected message, as the full-message read
         // does, so an older unanswered call cannot consume an id-less result.
-        let mut rows = broca_entries::rows(&snapshot.entries, true)?;
+        let mut rows = broca_entries::rows_with_pruned_reasoning(
+            &snapshot.entries,
+            true,
+            &snapshot.pruned_reasoning,
+        )?;
         let mut row = rows.remove(0);
         if let Some(reason) = row
             .display
@@ -1712,6 +1723,7 @@ fn expired() -> ReadError {
 mod tests {
     mod held;
     mod live_frames;
+    mod pruned_reasoning;
 
     use super::super::resolve::{Entorhinal, Network, NetworkChange};
     use super::*;
