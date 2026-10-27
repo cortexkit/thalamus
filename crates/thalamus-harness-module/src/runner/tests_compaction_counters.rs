@@ -118,6 +118,9 @@ async fn compaction_costs_at_20000() {
     h.restart();
     take_visits();
     h.f.runner.recover().await.unwrap();
+    // The runner never saw the never-dispatched call, so the session is quiescent and
+    // stays parked; its first need seals the crash tail onto a new lineage.
+    h.f.runner.awaken(&key).await.unwrap();
     eprintln!("COMPACTION_COST recover_with_cut {:?}", take_visits());
     let after = h.read().await;
     assert_ne!(after["lineage_id"], before);

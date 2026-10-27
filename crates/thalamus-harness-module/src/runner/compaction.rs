@@ -648,6 +648,7 @@ impl Runner {
             record.applied_floor = 0;
         }
         session.lineage_generation = generation;
+        session.restore_recovery = true;
         self.move_lineage(&lost.session, &mut session, lineage)?;
         Ok(())
     }

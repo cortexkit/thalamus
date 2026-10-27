@@ -182,8 +182,25 @@ fn lineage_and_mids(page: &Value) -> (String, Vec<String>) {
     )
 }
 
-#[tokio::test]
-async fn store_reads_match_the_complete_list_across_appends_views_and_restart() {
+#[test]
+fn store_reads_match_the_complete_list_across_appends_views_and_restart() {
+    // Driving both sources through the runner's step futures nests deeply enough to
+    // overflow a debug build's default 2 MiB test-thread stack.
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(store_reads_match_across_appends_views_and_restart())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn store_reads_match_across_appends_views_and_restart() {
     let mut pair = Pair::new();
     both!(pair, |h| h.admit().await);
     agree(&pair, "admitted").await;

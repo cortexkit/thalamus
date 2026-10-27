@@ -278,7 +278,11 @@ impl Runner {
                 };
                 let (_, transport) = tx.transport()?;
                 let runs: Vec<super::read::RunMeta> = tx.run_summaries()?;
-                Ok(transport.is_object()
+                let restored = tx
+                    .session::<Value>()?
+                    .is_some_and(|session| session["restore_recovery"] == true);
+                Ok(!restored
+                    && transport.is_object()
                     && transport["ingest_error"].is_null()
                     && transport["refusal"].is_null()
                     && tx.window_is_open()?

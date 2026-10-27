@@ -445,6 +445,11 @@ pub(crate) struct SessionRecord {
     /// A crash-tail reconciliation deferred until this parked host is needed.
     #[serde(default)]
     pub parked_recovery: bool,
+    /// A store restore moved this session to a fresh lineage and cleared its Setup.
+    /// Startup recovery relaunches it eagerly, even when quiescent, so the new
+    /// history line is published before anything reads it; recovery clears this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restore_recovery: bool,
     #[serde(default)]
     pub registrations: Vec<Registration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

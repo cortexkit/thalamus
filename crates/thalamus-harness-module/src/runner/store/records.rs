@@ -478,11 +478,22 @@ impl Tx<'_> {
         self.tx.execute("UPDATE harness_runner_session SET record=json_set(record,'$.parked_recovery',json('false')) WHERE session_ref=?1", [self.session_ref])?;
         self.session()
     }
+    /// Startup recovery published the restored session's new history line.
+    pub(crate) fn clear_restore_recovery(&self) -> rusqlite::Result<()> {
+        self.tx.execute("UPDATE harness_runner_session SET record=json_remove(record,'$.restore_recovery') WHERE session_ref=?1", [self.session_ref])?;
+        Ok(())
+    }
     pub(crate) fn set_parking_flags(
         &self,
         parked: bool,
         recovery: bool,
     ) -> rusqlite::Result<Option<crate::runner::SessionRecord>> {
+        // Parking is a lifetime change like any typed session rewrite (put_session):
+        // it must wake lifetime watchers, which revoke the plugin's tool gate.
+        let was_parked = self.session::<Value>()?.map(|old| old["parked"] == true);
+        if was_parked.is_some_and(|was| was != parked) {
+            self.lifetime_changed.set(true);
+        }
         self.tx.execute("UPDATE harness_runner_session SET record=json_set(record,'$.parked',json(?2),'$.parked_recovery',json(CASE WHEN json_extract(record,'$.parked_recovery')=1 OR ?3 THEN 'true' ELSE 'false' END)) WHERE session_ref=?1", params![self.session_ref,if parked {"true"} else {"false"},recovery])?;
         self.session()
     }

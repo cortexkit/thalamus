@@ -779,6 +779,10 @@ impl Runner {
             super::compaction::StepState::of_host(host_state),
         )
         .await?;
+        if session.restore_recovery {
+            self.store
+                .write(session_ref, |tx| tx.clear_restore_recovery())?;
+        }
         if self.cut_work_pending(session_ref)? {
             drop(_guard.take());
             self.prepare_window(session_ref).await?;

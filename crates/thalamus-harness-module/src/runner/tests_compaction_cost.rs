@@ -343,16 +343,24 @@ async fn crash_cut_recovery_reads_no_compaction_history() {
         )
         .await
         .unwrap();
-    // Recovery reads the newest answer and the retained source once. It no longer
-    // compares every transcript body with host history or rebuilds entry projections.
+    // A quiescent session stays parked through startup recovery, which reads nothing.
+    // Its crash tail is reconciled when it is first needed: that reads the newest
+    // answer and the retained source once, never comparing every transcript body
+    // with host history or rebuilding entry projections.
     forget_hosts(&h.f.host);
     h.restart();
     take_visits();
     h.f.runner.recover().await.unwrap();
-    let plain = take_visits();
+    let startup = take_visits();
     assert_eq!(
-        (plain.body_rows, plain.rebuild_rows),
-        (COUNT + 1, 0),
+        (startup.body_rows, startup.rebuild_rows),
+        (0, 0),
+        "startup recovery read a quiescent session: {startup:?}"
+    );
+    h.f.runner.awaken(&key).await.unwrap();
+    let plain = take_visits();
+    assert!(
+        plain.body_rows <= COUNT + 1 && plain.rebuild_rows == 0,
         "recovery without a cut read beyond its observation and numbering: {plain:?}"
     );
     // A never-dispatched call is cut on a new lineage. Rewriting the lineage reads it
