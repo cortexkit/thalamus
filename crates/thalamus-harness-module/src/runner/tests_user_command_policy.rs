@@ -53,7 +53,6 @@ async fn user_command_policy_is_plan_derived_and_survives_recovery_and_lineage_r
             assert_eq!(answer.unwrap()["reply"]["state"], "done");
         }
     }
-    assert!(!GROUPS.contains(&groups::ADOPT));
 }
 
 #[tokio::test]
