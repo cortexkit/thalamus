@@ -180,7 +180,8 @@ def describe(run: dict) -> dict:
     per_step = {k: [(s["module"] or {}).get(k, 0) for s in steps] for k in module_keys}
     outcome, cause = outcome_of(run)
     return {
-        "mode": run["mode"], "n": run["n"], "w": run["meta"].get("w"), "steps": len(steps),
+        "mode": run["mode"], "n": run["n"], "w": run["meta"].get("w"),
+        "history": run["meta"].get("history", "import"), "steps": len(steps),
         "expected_steps": run["meta"]["k"] * run["meta"]["turns"],
         "outcome": outcome, "cause": cause, "build": run["meta"].get("build"),
         "test_run": run.get("test_run"),
@@ -340,10 +341,13 @@ def mib(kb) -> str:
 
 
 def label_of(row: dict) -> str:
+    turns = ", history from real turns" if row.get("history") == "turns" else ""
     if row["mode"] == "runner":
         cut = (row.get("adopt") or {}).get("cut")
-        return "ours, behind the runner's cut" if cut else "ours, no cut"
-    return "stock, behind an imported marker (reference)" if row["n"] > row.get("w", row["n"]) else "stock"
+        return ("ours, behind the runner's cut" if cut else "ours, no cut") + turns
+    if row["n"] > (row.get("w") or row["n"]):
+        return "stock, behind an imported marker (reference)"
+    return "stock" + turns
 
 
 def markdown(report: dict) -> str:

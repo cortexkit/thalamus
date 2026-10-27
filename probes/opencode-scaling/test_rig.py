@@ -446,7 +446,7 @@ class Driver(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             args = drive.argparse.Namespace(out=Path(tmp), root=Path(tmp, "root"), w=20, k=3,
                                             turns=2, seed=1, turn_timeout=150, budget=720,
-                                            release=False, large_every=1000)
+                                            release=False, large_every=1000, history="turns", poll_ms=50)
             calls = []
             killed = []
 
@@ -482,6 +482,12 @@ class Driver(unittest.TestCase):
             self.assertEqual(killed, [(4242, drive.signal.SIGKILL)])
             env = drive.runner_env(args, Path("/bin/true"), 20)
             self.assertEqual((env["THALAMUS_SCALING_BUDGET"], env["THALAMUS_SCALING_TURN_TIMEOUT"]), ("720", "150"))
+            self.assertEqual(env["THALAMUS_SCALING_HISTORY"], "turns")
+
+    def test_history_turns_reach_n_messages(self):
+        # A turn is a user message and K assistant steps.
+        self.assertEqual(drive.build_turns(1000, 8), 112)
+        self.assertEqual(drive.build_turns(999, 8), 111)
 
     def test_stock_sessions_above_the_window_end_in_an_imported_marker(self):
         args = drive.argparse.Namespace(w=1000, seed=1, large_every=1000)

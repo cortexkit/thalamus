@@ -187,6 +187,12 @@ fn plan() -> Value {
     })
 }
 
+/// The number of history turns that give a session at least `n` messages when each turn
+/// is a user message and `k` assistant steps. `drive.py` `build_turns` is the same rule.
+fn build_turns(n: u64, k: u64) -> u64 {
+    n.div_ceil(k + 1)
+}
+
 struct Params {
     executable: PathBuf,
     out: PathBuf,
@@ -197,6 +203,9 @@ struct Params {
     seed: u64,
     /// One tool output in this many is 128 KiB (`seed.py --large-every`).
     large_every: u64,
+    /// Where the session's history comes from: `import` (OpenCode's import into the parked
+    /// host, then the runner's cut above W) or `turns` (real turns through the runner).
+    history: String,
     /// The most any one turn may take.
     turn_timeout: Duration,
     /// The most the whole run may take, cleanup excluded.
@@ -311,7 +320,10 @@ async fn turn(
                 json!({"run_id": run_id, "status": status}),
             );
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // How often the run's status is read. Each read is a runner call the module serves
+        // while the run's steps go on; stock OpenCode is driven by one blocking request
+        // instead, so the interval is a knob to show how much these reads cost a step.
+        tokio::time::sleep(Duration::from_millis(env_number("THALAMUS_SCALING_POLL_MS", 50))).await;
     }
 }
 
@@ -606,71 +618,10 @@ async fn measure(
     };
     live.host_group = Some(host.process.group);
     let state_dir = host.state_dir.clone();
-    evidence.meta["adopt"] = json!({"native_session": native, "state_dir": state_dir});
+    evidence.meta["adopt"] = json!({"native_session": native, "state_dir": state_dir,
+                                   "history": params.history});
     evidence.save();
 
-    // The host must be stopped while OpenCode's import writes its database. The runner
-    // stops an idle host itself (parking); its next send relaunches the same session.
-    let parking = Instant::now();
-    let parked = loop {
-        if live
-            .runner
-            .session(&reference)
-            .ok()
-            .flatten()
-            .is_some_and(|session| session.parked)
-        {
-            break true;
-        }
-        if Instant::now() >= deadline.min(parking + Duration::from_secs(180)) {
-            break false;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    };
-    evidence.meta["adopt"]["park_wait_s"] = json!(parking.elapsed().as_secs_f64());
-    if !parked {
-        evidence.end("host_not_parked", "the runner did not park the idle host");
-        return Vec::new();
-    }
-
-    // Every seeded message is created after the first turn's messages, which all exist by
-    // now, so OpenCode orders the seeded history after them.
-    let start_ms = unix_ns() / 1_000_000 + 1;
-    let manifest = match seed_host(
-        repo,
-        params,
-        &state_dir,
-        &native,
-        start_ms,
-        &live.root.join("seed"),
-        deadline,
-    )
-    .await
-    {
-        Ok(manifest) => manifest,
-        Err(cause) => {
-            evidence.end("seed_failed", cause);
-            return Vec::new();
-        }
-    };
-    std::fs::write(
-        evidence.dir.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
-    evidence.meta["adopt"]["seed"] = json!({
-        "messages": manifest["messages"], "parts": manifest["parts"],
-        "history": manifest["history"], "window": manifest["window"],
-        "import_seconds": manifest["import_seconds"], "export_bytes": manifest["export_bytes"],
-        "cut_mid": manifest["cut_mid"], "last_mid": manifest["last_mid"]});
-    evidence.save();
-    // The next prompt must be created after the newest seeded message.
-    let last_ms = manifest["last_ms"].as_u64().unwrap_or(0);
-    while unix_ns() / 1_000_000 <= last_ms + 5 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    // This send relaunches the host, whose next hook hands the runner the whole session.
     let mut warm_index = 1;
     let warm = |index: usize| (format!("warm-{index}"), format!("SCALING_WARMUP {index}"));
     macro_rules! warm_up {
@@ -695,165 +646,278 @@ async fn measure(
             }
         }};
     }
-    warm_up!("relaunch");
 
-    // The shim reports finished messages off the model step; wait until the runner has
-    // numbered the newest seeded one. A host parked meanwhile is woken by another turn.
-    let ingest = Instant::now();
-    let last_mid = manifest["last_mid"].as_str().unwrap_or_default().to_owned();
-    let assigned = |mid: &str| {
-        live.runner
-            .store
-            .snapshot(&reference, |tx| tx.message_assignment(mid))
-            .ok()
-            .flatten()
-    };
-    // How far numbering got, sampled every few seconds, so a stalled intake shows where.
-    let progress = |live: &Live| {
-        let session = live.runner.session(&reference).ok().flatten();
-        let entries = session.as_ref().and_then(|s| {
+    // The ordinal the runner's cut goes through, when it places one.
+    let through: Option<u64> = 'history: {
+        if params.history == "turns" {
+            // The history is made of real turns through the runner, the same scripted turns
+            // `drive.py stock --history turns` sends stock OpenCode: each is a user message
+            // and K assistant steps. No import, no parking, no cut.
+            let built = Instant::now();
+            let count = build_turns(params.n, params.k);
+            for index in 0..count {
+                let label = format!("build-{index}");
+                let result = turn(
+                    &live.runner,
+                    &live.binding,
+                    &label,
+                    &format!("SCALING_TURN {label}"),
+                    limit(),
+                    None,
+                )
+                .await;
+                if result["state"] != "completed" {
+                    let cause = format!(
+                        "history turn {index} ended {}: {}",
+                        result["state"], result["cause"]
+                    );
+                    evidence.end("history_failed", cause);
+                    return Vec::new();
+                }
+            }
+            evidence.meta["adopt"]["built"] =
+                json!({"turns": count, "seconds": built.elapsed().as_secs_f64()});
+            evidence.save();
+            break 'history None;
+        }
+        // The host must be stopped while OpenCode's import writes its database. The runner
+        // stops an idle host itself (parking); its next send relaunches the same session.
+        let parking = Instant::now();
+        let parked = loop {
+            if live
+                .runner
+                .session(&reference)
+                .ok()
+                .flatten()
+                .is_some_and(|session| session.parked)
+            {
+                break true;
+            }
+            if Instant::now() >= deadline.min(parking + Duration::from_secs(180)) {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        evidence.meta["adopt"]["park_wait_s"] = json!(parking.elapsed().as_secs_f64());
+        if !parked {
+            evidence.end("host_not_parked", "the runner did not park the idle host");
+            return Vec::new();
+        }
+
+        // Every seeded message is created after the first turn's messages, which all exist by
+        // now, so OpenCode orders the seeded history after them.
+        let start_ms = unix_ns() / 1_000_000 + 1;
+        let manifest = match seed_host(
+            repo,
+            params,
+            &state_dir,
+            &native,
+            start_ms,
+            &live.root.join("seed"),
+            deadline,
+        )
+        .await
+        {
+            Ok(manifest) => manifest,
+            Err(cause) => {
+                evidence.end("seed_failed", cause);
+                return Vec::new();
+            }
+        };
+        std::fs::write(
+            evidence.dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        evidence.meta["adopt"]["seed"] = json!({
+        "messages": manifest["messages"], "parts": manifest["parts"],
+        "history": manifest["history"], "window": manifest["window"],
+        "import_seconds": manifest["import_seconds"], "export_bytes": manifest["export_bytes"],
+        "cut_mid": manifest["cut_mid"], "last_mid": manifest["last_mid"]});
+        evidence.save();
+        // The next prompt must be created after the newest seeded message.
+        let last_ms = manifest["last_ms"].as_u64().unwrap_or(0);
+        while unix_ns() / 1_000_000 <= last_ms + 5 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // This send relaunches the host, whose next hook hands the runner the whole session.
+        warm_up!("relaunch");
+
+        // The shim reports finished messages off the model step; wait until the runner has
+        // numbered the newest seeded one. A host parked meanwhile is woken by another turn.
+        let ingest = Instant::now();
+        let last_mid = manifest["last_mid"].as_str().unwrap_or_default().to_owned();
+        let assigned = |mid: &str| {
             live.runner
                 .store
-                .snapshot(&reference, |tx| tx.window_len(&s.lineage))
+                .snapshot(&reference, |tx| tx.message_assignment(mid))
                 .ok()
-        });
-        // The window intake's own state: an intake error or refusal stops numbering.
-        let transport = live
-            .runner
-            .store
-            .snapshot(&reference, |tx| tx.transport())
-            .ok()
-            .map(|(_, t)| json!({"ingest_error": t["ingest_error"], "refusal": t["refusal"],
-                                "acked": t["acked"], "native_pending": t["native_pending"]}));
-        json!({"s": ingest.elapsed().as_secs_f64(), "entries": entries,
-               "parked": session.as_ref().map(|s| s.parked), "transport": transport})
-    };
-    evidence.meta["adopt"]["ingest_progress"] = json!([]);
-    let mut sampled = Instant::now();
-    // Numbering normally finishes; if it stops moving for a minute short of the newest
-    // seeded message, the run records how many are missing and goes on to the cut, so a
-    // lost message is reported rather than ending the measurement.
-    let mut last_entries = None;
-    let mut moved = Instant::now();
-    let complete = loop {
-        if assigned(&last_mid).is_some() {
-            break true;
-        }
-        if sampled.elapsed() >= Duration::from_secs(5) {
-            sampled = Instant::now();
-            let sample = progress(live);
-            if sample["entries"] != last_entries.clone().unwrap_or(Value::Null) {
-                last_entries = Some(sample["entries"].clone());
-                moved = Instant::now();
-            }
-            evidence.meta["adopt"]["ingest_progress"]
-                .as_array_mut()
-                .unwrap()
-                .push(sample);
-            evidence.save();
-        }
-        if Instant::now() >= deadline {
-            evidence.end("ingest_incomplete", "the runner did not number every seeded message");
-            return Vec::new();
-        }
-        if moved.elapsed() >= Duration::from_secs(60) {
-            break false;
-        }
-        if live
-            .runner
-            .session(&reference)
-            .ok()
-            .flatten()
-            .is_some_and(|session| session.parked)
-        {
-            warm_up!("ingest");
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    };
-    evidence.meta["adopt"]["ingest_wait_s"] = json!(ingest.elapsed().as_secs_f64());
-    // Where the seeded messages landed: the stored transcript's ends, and the ordinals of
-    // the first and last seeded messages. OpenCode orders the seeded history before the
-    // relaunch turn; the ordinals show whether the runner numbered it in that order.
-    {
-        let lineage = live.runner.session(&reference).ok().flatten().map(|s| s.lineage);
-        let writers = lineage
-            .and_then(|lineage| {
+                .flatten()
+        };
+        // How far numbering got, sampled every few seconds, so a stalled intake shows where.
+        let progress = |live: &Live| {
+            let session = live.runner.session(&reference).ok().flatten();
+            let entries = session.as_ref().and_then(|s| {
                 live.runner
                     .store
-                    .snapshot(&reference, |tx| tx.window_writers(&lineage))
+                    .snapshot(&reference, |tx| tx.window_len(&s.lineage))
                     .ok()
-            })
-            .unwrap_or_default();
-        let ends: Vec<_> = writers
-            .iter()
-            .take(6)
-            .chain(writers.iter().rev().take(6).rev())
-            .map(|(ordinal, mid, _)| json!([ordinal, mid]))
-            .collect();
-        let seeded: Vec<_> = manifest["head_mids"]
-            .as_array()
-            .into_iter()
-            .chain(manifest["tail_mids"].as_array())
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(|mid| json!([mid, assigned(mid).map(|a| a.ordinal)]))
-            .collect();
-        evidence.meta["adopt"]["intake"] = json!({"complete": complete,
+            });
+            // The window intake's own state: an intake error or refusal stops numbering.
+            let transport = live
+                .runner
+                .store
+                .snapshot(&reference, |tx| tx.transport())
+                .ok()
+                .map(|(_, t)| {
+                    json!({"ingest_error": t["ingest_error"], "refusal": t["refusal"],
+                                "acked": t["acked"], "native_pending": t["native_pending"]})
+                });
+            json!({"s": ingest.elapsed().as_secs_f64(), "entries": entries,
+               "parked": session.as_ref().map(|s| s.parked), "transport": transport})
+        };
+        evidence.meta["adopt"]["ingest_progress"] = json!([]);
+        let mut sampled = Instant::now();
+        // Numbering normally finishes; if it stops moving for a minute short of the newest
+        // seeded message, the run records how many are missing and goes on to the cut, so a
+        // lost message is reported rather than ending the measurement.
+        let mut last_entries = None;
+        let mut moved = Instant::now();
+        let complete = loop {
+            if assigned(&last_mid).is_some() {
+                break true;
+            }
+            if sampled.elapsed() >= Duration::from_secs(5) {
+                sampled = Instant::now();
+                let sample = progress(live);
+                if sample["entries"] != last_entries.clone().unwrap_or(Value::Null) {
+                    last_entries = Some(sample["entries"].clone());
+                    moved = Instant::now();
+                }
+                evidence.meta["adopt"]["ingest_progress"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(sample);
+                evidence.save();
+            }
+            if Instant::now() >= deadline {
+                evidence.end(
+                    "ingest_incomplete",
+                    "the runner did not number every seeded message",
+                );
+                return Vec::new();
+            }
+            if moved.elapsed() >= Duration::from_secs(60) {
+                break false;
+            }
+            if live
+                .runner
+                .session(&reference)
+                .ok()
+                .flatten()
+                .is_some_and(|session| session.parked)
+            {
+                warm_up!("ingest");
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        evidence.meta["adopt"]["ingest_wait_s"] = json!(ingest.elapsed().as_secs_f64());
+        // Where the seeded messages landed: the stored transcript's ends, and the ordinals of
+        // the first and last seeded messages. OpenCode orders the seeded history before the
+        // relaunch turn; the ordinals show whether the runner numbered it in that order.
+        {
+            let lineage = live
+                .runner
+                .session(&reference)
+                .ok()
+                .flatten()
+                .map(|s| s.lineage);
+            let writers = lineage
+                .and_then(|lineage| {
+                    live.runner
+                        .store
+                        .snapshot(&reference, |tx| tx.window_writers(&lineage))
+                        .ok()
+                })
+                .unwrap_or_default();
+            let ends: Vec<_> = writers
+                .iter()
+                .take(6)
+                .chain(writers.iter().rev().take(6).rev())
+                .map(|(ordinal, mid, _)| json!([ordinal, mid]))
+                .collect();
+            let seeded: Vec<_> = manifest["head_mids"]
+                .as_array()
+                .into_iter()
+                .chain(manifest["tail_mids"].as_array())
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|mid| json!([mid, assigned(mid).map(|a| a.ordinal)]))
+                .collect();
+            evidence.meta["adopt"]["intake"] = json!({"complete": complete,
             "entries": writers.len(), "ends": ends, "seeded": seeded});
-        evidence.save();
-    }
+            evidence.save();
+        }
 
-    // The cut, through the runner's normal path: a provider view whose cut is the message
-    // just before the newest W. The runner prepares it now and the next model hook
-    // activates it and writes OpenCode's native marker pair.
-    let mut through = None;
-    if let Some(cut_mid) = manifest["cut_mid"].as_str() {
-        let Some(at) = assigned(cut_mid) else {
-            evidence.end("cut_unplaced", "the cut message has no ordinal");
-            return Vec::new();
-        };
-        let lineage = live.runner.session(&reference).ok().flatten().map(|s| s.lineage);
-        let Some(lineage) = lineage else {
-            evidence.end("cut_unplaced", "the session vanished before the cut");
-            return Vec::new();
-        };
-        let summary = json!([{"info":{"role":"user"},"parts":[{"type":"text",
+        // The cut, through the runner's normal path: a provider view whose cut is the message
+        // just before the newest W. The runner prepares it now and the next model hook
+        // activates it and writes OpenCode's native marker pair.
+        let mut through = None;
+        if let Some(cut_mid) = manifest["cut_mid"].as_str() {
+            let Some(at) = assigned(cut_mid) else {
+                evidence.end("cut_unplaced", "the cut message has no ordinal");
+                return Vec::new();
+            };
+            let lineage = live
+                .runner
+                .session(&reference)
+                .ok()
+                .flatten()
+                .map(|s| s.lineage);
+            let Some(lineage) = lineage else {
+                evidence.end("cut_unplaced", "the session vanished before the cut");
+                return Vec::new();
+            };
+            let summary = json!([{"info":{"role":"user"},"parts":[{"type":"text",
             "text":"Summary of the session before the cut."}]}]);
-        let view = CompactionView::new(
-            &reference,
-            2,
-            &lineage,
-            MessageRef {
-                ordinal: at.ordinal,
-                mid: cut_mid.into(),
-            },
-            vec![ViewRange::replace(0, at.ordinal + 1, summary.to_string())],
-        )
-        .with_cut(ViewCut::new("scaling-cut", at.ordinal));
-        live.provider
-            .views
-            .lock()
-            .unwrap()
-            .insert(view.view_version, view.clone());
-        let delivery = ViewDelivery {
-            ready: ViewReady::for_view(&view),
-            acks: Default::default(),
-        };
-        let delivered = Instant::now();
-        live.runner.compaction_deliver(&delivery).await;
-        let prepared = live
-            .runner
-            .store
-            .snapshot(&reference, |tx| tx.prepared_cut::<Value>())
-            .ok()
-            .flatten()
-            .is_some();
-        evidence.meta["adopt"]["cut"] = json!({"through": at.ordinal, "mid": cut_mid,
+            let view = CompactionView::new(
+                &reference,
+                2,
+                &lineage,
+                MessageRef {
+                    ordinal: at.ordinal,
+                    mid: cut_mid.into(),
+                },
+                vec![ViewRange::replace(0, at.ordinal + 1, summary.to_string())],
+            )
+            .with_cut(ViewCut::new("scaling-cut", at.ordinal));
+            live.provider
+                .views
+                .lock()
+                .unwrap()
+                .insert(view.view_version, view.clone());
+            let delivery = ViewDelivery {
+                ready: ViewReady::for_view(&view),
+                acks: Default::default(),
+            };
+            let delivered = Instant::now();
+            live.runner.compaction_deliver(&delivery).await;
+            let prepared = live
+                .runner
+                .store
+                .snapshot(&reference, |tx| tx.prepared_cut::<Value>())
+                .ok()
+                .flatten()
+                .is_some();
+            evidence.meta["adopt"]["cut"] = json!({"through": at.ordinal, "mid": cut_mid,
             "lineage": lineage, "acks": delivery.acks.load(Ordering::SeqCst),
             "prepared": prepared, "deliver_s": delivered.elapsed().as_secs_f64()});
-        evidence.save();
-        through = Some(at.ordinal);
-    }
+            evidence.save();
+            through = Some(at.ordinal);
+        }
+        through
+    };
     // The same unmeasured turns at every size: they activate a prepared cut and let both
     // sessions settle before measurement.
     for _ in 0..3 {
@@ -868,15 +932,17 @@ async fn measure(
     )
     .await
     .unwrap_or(Value::Null);
-    evidence.meta["adopt"]["head_before_measure"] =
-        json!({"first_ordinal": head["first_ordinal"], "last_ordinal": head["last_ordinal"],
+    evidence.meta["adopt"]["head_before_measure"] = json!({"first_ordinal": head["first_ordinal"], "last_ordinal": head["last_ordinal"],
                "cut": head["cut"], "lineage_id": head["lineage_id"]});
     if let Some(through) = through {
         if head["first_ordinal"].as_u64() != Some(through + 1) {
             evidence.end(
                 "cut_not_active",
-                format!("after the settle turns the window starts at {}, not {}",
-                    head["first_ordinal"], through + 1),
+                format!(
+                    "after the settle turns the window starts at {}, not {}",
+                    head["first_ordinal"],
+                    through + 1
+                ),
             );
             return Vec::new();
         }
@@ -889,7 +955,10 @@ async fn measure(
     let Ok((_, host, _)) =
         tokio::time::timeout_at(until, live.manager.runner_test_endpoint(&record.key)).await
     else {
-        evidence.end("host_unknown", "the manager did not name the relaunched host in time");
+        evidence.end(
+            "host_unknown",
+            "the manager did not name the relaunched host in time",
+        );
         return Vec::new();
     };
     live.host_group = Some(host.process.group);
@@ -964,7 +1033,8 @@ async fn run_one(repo: &Path, params: &Params) {
         dir,
         meta: json!({
             "mode": "runner", "n": n, "w": params.w, "k": params.k, "turns": params.turns,
-            "seed": params.seed, "turn_timeout_s": params.turn_timeout.as_secs(),
+            "seed": params.seed, "history": params.history,
+            "poll_ms": env_number("THALAMUS_SCALING_POLL_MS", 50), "turn_timeout_s": params.turn_timeout.as_secs(),
             "budget_s": params.budget.as_secs(), "module_pid": std::process::id(),
             "build": if cfg!(debug_assertions) { "debug" } else { "release" },
             "scratch_root": root, "opencode_bin": params.executable,
@@ -1056,6 +1126,7 @@ async fn real_opencode1_scaling_step_cost() {
         turns: env_number("THALAMUS_SCALING_TURNS", 12),
         seed: env_number("THALAMUS_SCALING_SEED", 1),
         large_every: env_number("THALAMUS_SCALING_LARGE_EVERY", 1_000),
+        history: std::env::var("THALAMUS_SCALING_HISTORY").unwrap_or_else(|_| "import".into()),
         turn_timeout: Duration::from_secs(env_number("THALAMUS_SCALING_TURN_TIMEOUT", 300)),
         // The 150,000-message import alone takes minutes; `drive.py` runs this test through
         // libtest, which has no time limit of its own, and stops it past this budget.

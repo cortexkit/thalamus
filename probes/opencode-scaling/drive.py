@@ -131,6 +131,12 @@ def profile_of(args, n: int) -> seed.Profile:
     return seed.Profile(n, args.w, args.seed, large_every=args.large_every, marker=n > args.w)
 
 
+def build_turns(n: int, k: int) -> int:
+    """History turns that give a session at least `n` messages when each turn is a user
+    message and `k` assistant steps; the runner test's `build_turns` is the same rule."""
+    return -(-n // (k + 1))
+
+
 def run_stock(args, binary: Path, n: int) -> Path:
     """One stock run: real OpenCode, no plugin, on a fresh copy of the seeded folder.
 
@@ -142,8 +148,8 @@ def run_stock(args, binary: Path, n: int) -> Path:
     for stale in ("meta.json", "model.json", "manifest.json"):
         (out / stale).unlink(missing_ok=True)
     meta = {"mode": "stock", "n": n, "w": args.w, "k": args.k, "turns": args.turns,
-            "seed": args.seed, "turn_timeout_s": args.turn_timeout, "budget_s": args.budget,
-            "outcome": "running", "warmups": [], "prompts": []}
+            "seed": args.seed, "history": args.history, "turn_timeout_s": args.turn_timeout,
+            "budget_s": args.budget, "outcome": "running", "warmups": [], "prompts": []}
 
     def save() -> None:
         (out / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -153,9 +159,15 @@ def run_stock(args, binary: Path, n: int) -> Path:
         save()
 
     save()
-    manifest = seed.build(binary, args.root, profile_of(args, n))
+    if args.history == "turns":
+        # A fresh private sandbox; the history is built below from real turns.
+        manifest = {"history": "turns", "n": n, "build_turns": build_turns(n, args.k)}
+        sandbox = args.root.resolve() / "sandbox"
+        seed.fresh_sandbox(sandbox)
+    else:
+        manifest = seed.build(binary, args.root, profile_of(args, n))
+        sandbox = seed.materialize(args.root, manifest)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
-    sandbox = seed.materialize(args.root, manifest)
     model, model_port = start_model(args.k)
     server = None
     log = None
@@ -186,8 +198,12 @@ def run_stock(args, binary: Path, n: int) -> Path:
                 return out
             time.sleep(0.25)
         http(f"http://127.0.0.1:{model_port}/control", "POST", {"pids": {"opencode": server.pid}})
-        session = manifest["session_id"]
         query = "?" + urllib.parse.urlencode({"directory": str(sandbox / "project")})
+        if args.history == "turns":
+            _, created = http(f"{base}/session{query}", "POST", {}, auth=auth)
+            session = created["id"]
+        else:
+            session = manifest["session_id"]
 
         def prompt(text: str) -> dict:
             limit = max(1.0, min(args.turn_timeout, deadline - time.monotonic()))
@@ -210,6 +226,17 @@ def run_stock(args, binary: Path, n: int) -> Path:
             return {"text": text, "sent_ns": sent, "ended_ns": time.time_ns(), "limit_s": limit,
                     **result}
 
+        if args.history == "turns":
+            # The same history turns the runner test sends: a user message and K steps each.
+            built = time.monotonic()
+            count = build_turns(n, args.k)
+            for index in range(count):
+                result = prompt(f"SCALING_TURN build-{index}")
+                if result["state"] != "completed":
+                    end("history_failed", f"history turn {index} ended {result['state']}: {result['cause']}")
+                    return out
+            meta["built"] = {"turns": count, "seconds": round(time.monotonic() - built, 1)}
+            save()
         # Warm-up turns are not measured: they load OpenCode's code paths and caches once.
         for index in range(WARMUPS):
             warm = prompt(f"SCALING_WARMUP {index}")
@@ -267,6 +294,8 @@ def runner_env(args, binary: Path, n: int) -> dict:
         "THALAMUS_SCALING_TURNS": str(args.turns),
         "THALAMUS_SCALING_SEED": str(args.seed),
         "THALAMUS_SCALING_LARGE_EVERY": str(args.large_every),
+        "THALAMUS_SCALING_HISTORY": args.history,
+        "THALAMUS_SCALING_POLL_MS": str(args.poll_ms),
         "THALAMUS_SCALING_TURN_TIMEOUT": str(int(args.turn_timeout)),
         "THALAMUS_SCALING_BUDGET": str(int(args.budget)),
     })
@@ -424,6 +453,11 @@ def main(argv=None) -> int:
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--large-every", type=int, default=seed.Profile.large_every,
                         help="one tool output in this many is 128 KiB")
+    parser.add_argument("--history", choices=("import", "turns"), default="import",
+                        help="seed the session through `opencode import` (and cut above W), "
+                             "or build it from real scripted turns")
+    parser.add_argument("--poll-ms", type=int, default=50,
+                        help="how often the runner test reads a turn's run.status")
     parser.add_argument("--turn-timeout", type=float, default=DEFAULT_TURN_TIMEOUT,
                         help="seconds any one turn may take")
     parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET,
