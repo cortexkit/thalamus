@@ -44,6 +44,35 @@ const limitsOf = (model) => {
 };
 const modelKey = (model) => typeof model?.providerID === "string" && typeof model?.id === "string"
   ? JSON.stringify([model.providerID, model.id]) : undefined;
+
+// Every part OpenCode stores has an id. A part without one was added for this step
+// alone by a plugin that runs before the bridge (a head's auth plugin marks reasoning
+// effort changes this way, and refuses the request if they are missing). Such parts
+// are not history: they stay out of the window, its digests and its tag numbers, and
+// go back onto their own message, unchanged and in order, once the step is rendered.
+export function takeTransientParts(messages) {
+  const transient = new Map();
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index];
+    const mid = message?.info?.id;
+    if (typeof mid !== "string" || !Array.isArray(message.parts)) continue;
+    const extra = message.parts.filter((part) => part && typeof part === "object" && part.id === undefined);
+    if (!extra.length) continue;
+    transient.set(mid, extra);
+    // A copy, so the host's own message object is never changed.
+    messages[index] = { ...message, parts: message.parts.filter((part) => !extra.includes(part)) };
+  }
+  return transient;
+}
+
+export function restoreTransientParts(messages, transient) {
+  if (!transient.size) return;
+  for (let index = 0; index < messages.length; index++) {
+    const extra = transient.get(messages[index]?.info?.id);
+    // A copy again: rendered prefix messages are cached across steps.
+    if (extra) messages[index] = { ...messages[index], parts: [...messages[index].parts, ...extra] };
+  }
+}
 // OpenCode 1.18.35 lists a session's messages by creation time, then by id
 // (`session/message-v2.ts`), and the model reads them in that order. Messages
 // queued from events arrive in event order instead: a steer sent while a tool call
@@ -604,6 +633,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         if (!state.window) throw failure("invalid_reply");
         if (messages === null) { state.enqueue(); return; }
          if (state.refusal) throw failure(state.refusal.reason);
+         const transient = takeTransientParts(messages);
          // Diagnostic builds distinguish the host's actual hook input from the
          // window after a ride or native-cut installation changes this array.
          const nativeMids = state.window.captureSteps ? messages.map((message) => message?.info?.id ?? null) : null;
@@ -622,6 +652,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
            if (cut.lineage) state.window.installCut(messages, cut);
          }
          const batch = refusal ? { lineage: state.window.lineage, messages: [], steps: [], refusal } : state.window.step(messages, (frame) => stepBudget(state, frame));
+         restoreTransientParts(messages, transient);
           if (nativeMids) for (const step of batch.steps ?? []) if (step.model_input) step.model_input.native_mids = nativeMids;
          if (cutDeclined) for (const step of batch.steps ?? []) step.cut_declined = true;
         if (batch.landing_changed) {

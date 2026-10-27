@@ -1595,7 +1595,9 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
 
     // A head loads the person's own plugins too. Like the Anthropic auth plugin, this
     // one adds a block to the system text, so the head's step proves the bridge
-    // composes after it rather than refusing the step.
+    // composes after it rather than refusing the step. It also adds an id-less part to
+    // the newest user message for that step alone, as the auth plugin marks a
+    // reasoning effort change, which the request must still carry.
     let appender = root.join("system-append.mjs");
     std::fs::write(
         &appender,
@@ -1603,6 +1605,10 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
          \x20 \"experimental.chat.system.transform\": async (_input, output) => {\n\
          \x20   if (!output.system.some((text) => text.includes(\"HEAD_PLUGIN_SYSTEM\")))\n\
          \x20     output.system.push(\"HEAD_PLUGIN_SYSTEM\");\n\
+         \x20 },\n\
+         \x20 \"experimental.chat.messages.transform\": async (_input, output) => {\n\
+         \x20   const user = output.messages.findLast((message) => message.info.role === \"user\");\n\
+         \x20   user?.parts.push({ type: \"text\", text: \"HEAD_PLUGIN_STEP_PART\" });\n\
          \x20 },\n\
          });\n",
     )
@@ -1722,6 +1728,11 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
         "the head plugin's system block was not frozen into the composed text exactly once"
     );
     assert_eq!(
+        request.matches("HEAD_PLUGIN_STEP_PART").count(),
+        1,
+        "the part a head plugin added for this step did not reach the request exactly once"
+    );
+    assert_eq!(
         env_line(&env_block(&sent[0]), "Working directory")
             .map(|dir| std::fs::canonicalize(dir).unwrap()),
         Some(std::fs::canonicalize(&project).unwrap()),
@@ -1754,6 +1765,10 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
     eprintln!(
         "head test: first read lists {listed:?} from first_ordinal {}",
         page["first_ordinal"]
+    );
+    assert!(
+        !page.to_string().contains("HEAD_PLUGIN_STEP_PART"),
+        "a part added for one step alone was stored as history"
     );
     let at = |marker: &str| listed.iter().position(|item| item.ends_with(marker));
     assert!(

@@ -21,7 +21,9 @@ const refusal = { message: "THALAMUS_MODEL_SEND_REFUSED", code: "THALAMUS_MODEL_
 function msg(id, { role = "user", text = `text of ${id}`, completed = true, parts } = {}) {
   const info = { id, sessionID: SESSION, role, time: { created: 1 } };
   if (role === "assistant" && completed) info.time.completed = 2;
-  return { info, parts: parts ?? [{ type: "text", text }, { type: "reasoning", text: `thinking ${id}` }] };
+  // Parts OpenCode stores always carry an id; the shim treats an id-less part as one a
+  // plugin added for a single step.
+  return { info, parts: parts ?? [{ id: `prt_${id}_0`, type: "text", text }, { id: `prt_${id}_1`, type: "reasoning", text: `thinking ${id}` }] };
 }
 
 function history(ids, options = {}) {
@@ -358,7 +360,7 @@ test("view edits apply by id and part index and re-apply byte-identically", asyn
   const bytes = JSON.stringify(first);
   assert.deepEqual(first.map((m) => m.info.id), ["summary", "m3", "m4", "m5", "m7"]);
   assert.equal(first[1].parts[0].text, "§3§ text of m3 [end]");
-  assert.deepEqual(first[2].parts, [{ type: "text", text: "[placeholder]" }]);
+  assert.deepEqual(first[2].parts, [{ id: "prt_m4_0", type: "text", text: "[placeholder]" }]);
   assert.equal(first[3].parts[0].state.output, "§5§ listing");
   // OpenCode's later processing may change the objects it was handed.
   first[0].parts.push({ type: "text", text: "host addition" });
