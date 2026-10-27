@@ -125,7 +125,10 @@ async fn an_old_line_step_does_not_acknowledge_an_unactivated_cut() {
     assert_eq!(head["lineage_id"], before["lineage_id"]);
     assert_eq!(h.f.host.session(|session| session.markers.len()), 0);
     let notices = h.bus.notices.lock().unwrap();
-    assert!(notices.len() > previous_notices, "the step must publish a notice");
+    assert!(
+        notices.len() > previous_notices,
+        "the step must publish a notice"
+    );
     assert!(
         notices.iter().all(|notice| {
             notice.applied_view_version != Some(1)
@@ -137,23 +140,39 @@ async fn an_old_line_step_does_not_acknowledge_an_unactivated_cut() {
 
 #[tokio::test]
 async fn a_partial_native_suffix_snapshot_cannot_commit_a_gapped_window() {
-    let h = compaction_tests::hosted();
+    let mut h = compaction_tests::hosted();
     h.admit().await;
     h.read().await;
     cut(&h, 1, 0).await;
-    h.f.call(&owner(), "session.send", send("later input", "later" )).await.unwrap();
+    h.f.call(&owner(), "session.send", send("later input", "later"))
+        .await
+        .unwrap();
     h.f.host.answer(&h.f.host.only(), "later answer", None);
     let page = h.read().await;
     let last = page["messages"].as_array().unwrap().last().unwrap()["message"].clone();
     let pair = h.f.host.session(|host| host.markers[0].clone());
     let key = h.session_ref();
     let session = h.f.runner.session(&key).unwrap().unwrap();
-    let result = h.f.runner.batch(&key, Batch {
-        lineage: session.lineage.clone(), base: None, messages: vec![], steps: vec![], refusal: None,
-        resync: Some(json!({"reason":"removed","messages":[pair[0],pair[1],last]})),
-    }).await;
-    assert!(result.is_err() || result.as_ref().is_ok_and(|ack| ack.staged), "partial suffix snapshot was committed: {result:?}");
-    assert_eq!(h.f.runner.session(&key).unwrap().unwrap().lineage, session.lineage);
+    let result =
+        h.f.runner
+            .batch(
+                &key,
+                Batch {
+                    lineage: session.lineage.clone(),
+                    base: None,
+                    messages: vec![],
+                    steps: vec![],
+                    refusal: None,
+                    resync: Some(json!({"reason":"removed","messages":[pair[0],pair[1],last]})),
+                },
+            )
+            .await;
+    assert_eq!(result.unwrap_err(), "native_window_incomplete");
+    assert_eq!(
+        h.f.runner.session(&key).unwrap().unwrap().lineage,
+        session.lineage
+    );
+    h.restart();
     assert_eq!(h.read().await["messages"].as_array().unwrap().len(), 3);
 }
 
@@ -164,80 +183,133 @@ async fn an_empty_reverted_window_keeps_descent_for_its_first_notice() {
     let original = h.read().await;
     cut(&h, 1, 0).await;
     let removed = original["messages"][1]["mid"].clone();
-    let native = h.f.host.session(|host| host.rows.iter()
-        .map(|raw| serde_json::from_str::<Value>(raw).unwrap())
-        .take_while(|row| row["info"]["id"] != removed).collect::<Vec<_>>());
+    let native = h.f.host.session(|host| {
+        host.rows
+            .iter()
+            .map(|raw| serde_json::from_str::<Value>(raw).unwrap())
+            .take_while(|row| row["info"]["id"] != removed)
+            .collect::<Vec<_>>()
+    });
     resync(&h.f, native).await;
     let head = h.f.runner.head(&owner(), &json!({})).await.unwrap();
     assert_eq!(head["first_ordinal"], 1);
     assert!(h.read().await["messages"].as_array().unwrap().is_empty());
-    h.f.call(&owner(), "session.send", send("input after empty revert", "after-empty-revert")).await.unwrap();
+    h.f.call(
+        &owner(),
+        "session.send",
+        send("input after empty revert", "after-empty-revert"),
+    )
+    .await
+    .unwrap();
     h.read().await;
     let notices = h.bus.notices.lock().unwrap();
-    let first = notices.iter().find(|notice| Some(notice.lineage_id.as_str()) == head["lineage_id"].as_str()).unwrap();
-    let descent = first.descends_from.as_ref().expect("first notice lost its empty-window ancestry");
-    assert_eq!(Some(descent.lineage_id.as_str()), original["lineage_id"].as_str());
+    let first = notices
+        .iter()
+        .find(|notice| Some(notice.lineage_id.as_str()) == head["lineage_id"].as_str())
+        .unwrap();
+    let descent = first
+        .descends_from
+        .as_ref()
+        .expect("first notice lost its empty-window ancestry");
+    assert_eq!(
+        Some(descent.lineage_id.as_str()),
+        original["lineage_id"].as_str()
+    );
     assert_eq!(descent.through_ordinal, 0);
-    assert_eq!(descent.through_digest, thalamus_runner_core::compaction::notice::message_digest(&original["messages"][0]["message"]));
+    assert_eq!(
+        descent.through_digest,
+        thalamus_runner_core::compaction::notice::message_digest(
+            &original["messages"][0]["message"]
+        )
+    );
 }
 
 #[tokio::test]
 async fn native_order_two_cut_revert_keeps_the_previous_cut() {
-    let mut h = compaction_tests::hosted();
-    h.admit().await;
-    let key = h.session_ref();
-    h.read().await;
-    h.f.call(&owner(), "session.send", send("second input", "second"))
-        .await.unwrap();
-    h.f.host.answer(&h.f.host.only(), "second answer", None);
-    h.read().await;
-    h.f.runner.open(&key).await.unwrap();
-    let original = h.read().await;
-    let previous_head = original["messages"][1]["mid"].clone();
-    let revert_mid = original["messages"][2]["mid"].as_str().unwrap().to_owned();
-    for (version, through) in [(1, 1), (2, 3)] {
-        let page = h.read().await;
-        let entries = page["messages"].as_array().unwrap();
-        let first = entries[0]["ordinal"].as_u64().unwrap();
-        let last = entries.last().unwrap();
-        let end = last["ordinal"].as_u64().unwrap() + 1;
-        assert!(end > through + 1, "each cut must retain a tail");
-        let view = CompactionView::new(
+    for revert_at in [2, 3] {
+        let mut h = compaction_tests::hosted();
+        h.admit().await;
+        let key = h.session_ref();
+        h.read().await;
+        h.f.call(&owner(), "session.send", send("second input", "second"))
+            .await
+            .unwrap();
+        h.f.host.answer(&h.f.host.only(), "second answer", None);
+        h.read().await;
+        h.f.runner.open(&key).await.unwrap();
+        let original = h.read().await;
+        let previous_head = original["messages"][1]["mid"].clone();
+        let revert_mid = original["messages"][revert_at]["mid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for (version, through) in [(1, 1), (2, 3)] {
+            let page = h.read().await;
+            let entries = page["messages"].as_array().unwrap();
+            let first = entries[0]["ordinal"].as_u64().unwrap();
+            let last = entries.last().unwrap();
+            let end = last["ordinal"].as_u64().unwrap() + 1;
+            assert!(end > through + 1, "each cut must retain a tail");
+            let view = CompactionView::new(
             &key, version, page["lineage_id"].as_str().unwrap(),
             MessageRef { ordinal: end - 1, mid: last["mid"].as_str().unwrap().into() },
             vec![ViewRange::replace(first, through + 1,
                 json!([{"info":{"role":"user"},"parts":[{"type":"text","text":format!("fold {version}")}]}]).to_string()),
                 ViewRange::keep(through + 1, end)],
         ).with_cut(ViewCut::new(format!("tail-cut-{version}"), through));
-        h.deliver(&view).await;
-        let (_, state) = h.f.runner.window_state(&key, None).unwrap();
-        assert_eq!(state.fields.get("cut_ready"), Some(&json!(true)), "cut {version}: {state:?}; pending={:?}; staged={:?}; due={:?}", h.compaction().engine(&key).unwrap().pending(), h.compaction().engine(&key).unwrap().staged_cut(), h.compaction().marker_due(&key));
-        let activated = h.f.runner.cut(&key).await.unwrap();
-        assert_eq!(activated["first_ordinal"], through + 1, "{activated}");
-        if version == 1 {
-            h.f.call(&owner(), "session.send", send("third input", "third"))
-                .await.unwrap();
-            h.f.host.answer(&h.f.host.only(), "third answer", None);
-            h.read().await;
+            h.deliver(&view).await;
+            let (_, state) = h.f.runner.window_state(&key, None).unwrap();
+            assert_eq!(
+                state.fields.get("cut_ready"),
+                Some(&json!(true)),
+                "cut {version}: {state:?}; pending={:?}; staged={:?}; due={:?}",
+                h.compaction().engine(&key).unwrap().pending(),
+                h.compaction().engine(&key).unwrap().staged_cut(),
+                h.compaction().marker_due(&key)
+            );
+            let activated = h.f.runner.cut(&key).await.unwrap();
+            assert_eq!(activated["first_ordinal"], through + 1, "{activated}");
+            if version == 1 {
+                h.f.call(&owner(), "session.send", send("third input", "third"))
+                    .await
+                    .unwrap();
+                h.f.host.answer(&h.f.host.only(), "third answer", None);
+                h.read().await;
+            }
         }
+        let mut native = h.f.host.session(|host| {
+            host.rows
+                .iter()
+                .map(|raw| serde_json::from_str::<Value>(raw).unwrap())
+                .collect::<Vec<_>>()
+        });
+        let position = |row: &Value| {
+            (
+                row["info"]["time"]["created"].as_u64().unwrap(),
+                row["info"]["id"].as_str().unwrap().to_owned(),
+            )
+        };
+        native.sort_by_key(&position);
+        let from = native
+            .iter()
+            .position(|row| row["info"]["id"] == revert_mid)
+            .unwrap();
+        native.truncate(from);
+        // OpenCode pages by (time_created, id) and native undo removes the suffix.
+        // Do not preserve an earlier marker by hand: it must survive that ordering.
+        resync(&h.f, native).await;
+        let head = h.f.runner.head(&owner(), &json!({})).await.unwrap();
+        assert_eq!(head["first_ordinal"], 2, "{head}");
+        assert_eq!(head["cut"]["mid"], previous_head);
+        assert_eq!(
+            h.read().await["messages"].as_array().unwrap().len(),
+            revert_at - 2
+        );
+        h.restart();
+        let reopened = h.f.runner.head(&owner(), &json!({})).await.unwrap();
+        assert_eq!(reopened["first_ordinal"], 2);
+        assert_eq!(reopened["cut"]["mid"], previous_head);
     }
-    let mut native = h.f.host.session(|host| host.rows.iter()
-        .map(|raw| serde_json::from_str::<Value>(raw).unwrap()).collect::<Vec<_>>());
-    let position = |row: &Value| (row["info"]["time"]["created"].as_u64().unwrap(), row["info"]["id"].as_str().unwrap().to_owned());
-    native.sort_by_key(&position);
-    let from = native.iter().position(|row| row["info"]["id"] == revert_mid).unwrap();
-    native.truncate(from);
-    // OpenCode pages by (time_created, id) and native undo removes the suffix.
-    // Do not preserve an earlier marker by hand: it must survive that ordering.
-    resync(&h.f, native).await;
-    let head = h.f.runner.head(&owner(), &json!({})).await.unwrap();
-    assert_eq!(head["first_ordinal"], 2, "{head}");
-    assert_eq!(head["cut"]["mid"], previous_head);
-    assert!(h.read().await["messages"].as_array().unwrap().is_empty());
-    h.restart();
-    let reopened = h.f.runner.head(&owner(), &json!({})).await.unwrap();
-    assert_eq!(reopened["first_ordinal"], 2);
-    assert_eq!(reopened["cut"]["mid"], previous_head);
 }
 
 #[tokio::test]
@@ -255,15 +327,21 @@ async fn a_view_fetch_does_not_hold_the_cut_lock_or_install_on_its_old_lineage()
         _ = h.mc.view_started.notified() => {},
         _ = &mut delivery => panic!("view fetch was not held"),
     }
-    let activated = tokio::time::timeout(std::time::Duration::from_millis(200), h.f.runner.cut(&key))
-        .await.expect("view fetch held the mutation guard").unwrap();
+    let activated =
+        tokio::time::timeout(std::time::Duration::from_millis(200), h.f.runner.cut(&key))
+            .await
+            .expect("view fetch held the mutation guard")
+            .unwrap();
     assert!(activated["lineage"].is_string(), "{activated}");
     h.mc.view_release.notify_one();
     assert_eq!(delivery.await, 1);
     let engine = h.compaction().engine(&key).unwrap();
     assert_eq!(engine.applied().unwrap().0, 1);
     assert_eq!(engine.pending(), None);
-    assert_eq!(h.f.runner.head(&owner(), &json!({})).await.unwrap()["lineage_id"], activated["lineage"]);
+    assert_eq!(
+        h.f.runner.head(&owner(), &json!({})).await.unwrap()["lineage_id"],
+        activated["lineage"]
+    );
 }
 
 #[tokio::test]
@@ -307,7 +385,10 @@ async fn an_expired_cut_lock_budget_keeps_the_old_line_and_retries() {
     tokio::time::advance(std::time::Duration::from_secs(2)).await;
     assert_eq!(cut.await.unwrap()["reason"], "cut_deadline");
     drop(guard);
-    assert_eq!(h.f.runner.head(&owner(), &json!({})).await.unwrap()["lineage_id"], before["lineage_id"]);
+    assert_eq!(
+        h.f.runner.head(&owner(), &json!({})).await.unwrap()["lineage_id"],
+        before["lineage_id"]
+    );
     assert_eq!(h.compaction().engine(&key).unwrap().applied(), None);
     assert_eq!(h.f.host.session(|session| session.markers.len()), 0);
     assert!(h.f.runner.cut(&key).await.unwrap()["lineage"].is_string());
@@ -1262,9 +1343,17 @@ async fn render_races_reprepare_one_cut_without_repeating_setup() {
             .clone()
     });
     message["info"]["id"] = json!("msg_after_first_cut");
-    message["info"]["time"]["created"] = json!(h.f.host.session(|host| host.rows.iter()
-        .map(|raw| serde_json::from_str::<Value>(raw).unwrap()["info"]["time"]["created"].as_u64().unwrap())
-        .max().unwrap() + 1));
+    message["info"]["time"]["created"] = json!(h.f.host.session(|host| host
+        .rows
+        .iter()
+        .map(
+            |raw| serde_json::from_str::<Value>(raw).unwrap()["info"]["time"]["created"]
+                .as_u64()
+                .unwrap()
+        )
+        .max()
+        .unwrap()
+        + 1));
     h.f.host.push_raw(&message.to_string());
     h.f.runner
         .batch(

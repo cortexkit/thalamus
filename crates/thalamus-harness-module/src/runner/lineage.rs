@@ -997,6 +997,21 @@ impl Runner {
             })
             .map(|raw| raw.get().to_owned())
             .collect();
+        // A surviving cut keeps its original lower bound. A snapshot starting
+        // at a later numbered message omits retained rows and would fail the
+        // store's lower-bound check on restart.
+        if let (Some(cut), Some(first)) = (&cut, raws.first()) {
+            let first: Value = serde_json::from_str(first).expect("batch JSON");
+            let assigned = self
+                .store
+                .snapshot(session_ref, |tx| {
+                    tx.message_assignment(first["info"]["id"].as_str().unwrap_or_default())
+                })
+                .map_err(|_| UNREADABLE)?;
+            if assigned.is_some_and(|assigned| assigned.ordinal != cut.first_ordinal) {
+                return Err("native_window_incomplete");
+            }
+        }
         let old_lineage = session.lineage.clone();
         let (retired, surviving_live) = self
             .session_io(
