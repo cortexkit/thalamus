@@ -530,7 +530,7 @@ fn the_manifest_declares_every_watch_as_a_subscribable_stream() {
 }
 
 #[tokio::test]
-async fn app_reads_admit_only_unscoped_callosum_routes() {
+async fn app_reads_admit_unscoped_callosum_routes_and_development_direct_callers() {
     let mut cases = vec![];
     for label in [
         "operator",
@@ -541,9 +541,13 @@ async fn app_reads_admit_only_unscoped_callosum_routes() {
     ] {
         cases.push((label, binding(label), true));
     }
+    // A plain local direct caller is admitted while apps are in development.
     let mut direct = binding("fed-phone:spoofed");
     direct.0 = Some(Principal::Direct);
-    cases.push(("direct spoof", direct, false));
+    cases.push(("direct", direct, true));
+    let mut unverified = binding("fed-phone:spoofed");
+    unverified.0 = Some(Principal::Unverified);
+    cases.push(("unverified", unverified, false));
     let mut absent = binding("fed-sim:spoofed");
     absent.0 = None;
     cases.push(("unattested", absent, false));
@@ -624,7 +628,7 @@ async fn refused_callers_cannot_probe_session_existence_or_request_validity() {
     for method in METHODS.into_iter().chain([SEND]) {
         let mut h = Harness::new();
         let mut b = binding("fed-phone:spoofed");
-        b.0 = Some(Principal::Direct);
+        b.0 = Some(Principal::Unverified);
         h.bind(7, 1, b).await;
         let mut refusals = vec![];
         for params in [
@@ -647,6 +651,30 @@ async fn refused_callers_cannot_probe_session_existence_or_request_validity() {
         assert_eq!(h.sends.calls.load(Ordering::SeqCst), 0);
         h.finish().await;
     }
+}
+
+#[test]
+fn a_development_direct_caller_is_a_device_only_on_this_modules_surface() {
+    let mut direct = binding("anything");
+    direct.0 = Some(Principal::Direct);
+    // Uploads accept it: its fingerprint is the shared development one.
+    assert_eq!(
+        crate::app_reader::admit(Some(&direct), "upload.begin").unwrap(),
+        crate::app_reader::Caller::Device {
+            class: "direct".into(),
+            fingerprint: crate::app_reader::DEVELOPMENT_DIRECT_FINGERPRINT.into(),
+        }
+    );
+    let mut elsewhere = direct.clone();
+    elsewhere.1 = RouteTarget::ManagementSurface {
+        module_id: "other".into(),
+    };
+    assert_eq!(
+        crate::app_reader::admit(Some(&elsewhere), "upload.begin")
+            .unwrap_err()
+            .code,
+        "carrier_op_not_permitted"
+    );
 }
 
 #[test]

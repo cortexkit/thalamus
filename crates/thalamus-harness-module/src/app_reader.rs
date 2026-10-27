@@ -76,7 +76,29 @@ pub enum Caller {
     Device { class: String, fingerprint: String },
 }
 
+/// Development admission. While the desktop app is being built it connects as a plain
+/// local `direct` caller, which the daemon cannot yet tell apart from any other local
+/// key-holder; until the daemon's `operator_app` stamp ships, such a caller gets what a
+/// paired device gets: the reads, the send and uploads. The release replaces exactly
+/// this admission with the stamp check, so it is one named place, never a setting.
+const DEVELOPMENT_DIRECT_ADMITTED: bool = true;
+
+/// The device fingerprint a development `direct` caller's uploads are bound to. Every
+/// such caller shares it, which is acceptable only while direct callers are admitted
+/// for development.
+pub(crate) const DEVELOPMENT_DIRECT_FINGERPRINT: &str = "00000000000000000000000000000000";
+
 pub fn admit(binding: Option<&RouteBinding>, method: &str) -> Result<Caller, ReadError> {
+    if let Some((Some(Principal::Direct), target, None, _)) = binding {
+        if DEVELOPMENT_DIRECT_ADMITTED
+            && matches!(target, RouteTarget::ManagementSurface { module_id } if module_id == crate::MODULE_ID)
+        {
+            return Ok(Caller::Device {
+                class: "direct".into(),
+                fingerprint: DEVELOPMENT_DIRECT_FINGERPRINT.into(),
+            });
+        }
+    }
     if let Some((Some(Principal::Reserved { module_id }), target, None, identity)) = binding {
         if module_id == "callosum"
             && matches!(target, RouteTarget::ManagementSurface { module_id } if module_id == crate::MODULE_ID)
