@@ -228,6 +228,25 @@ test("a_300_mib_message_is_refused_at_ingest_by_name", async () => {
   queue.close();
 });
 
+test("a batch the module refuses as invalid stops the queue by name instead of retrying", async () => {
+  let refused;
+  let batches = 0;
+  const queue = createQueue({ push: (state) => { refused = state; }, client: {
+    async probe() { return { accepted: true }; },
+    async batch() { batches++; return { accepted: false, reason: "invalid_request" }; },
+  } });
+  queue.configure({ lineage: "l" });
+  queue.enqueue({ messages: [message("m1", "text")] });
+  // A queue that keeps retrying never goes idle, so the wait is bounded; 600 ms
+  // covers several of the retries the old 100 ms backoff would have sent.
+  await Promise.race([queue.idle(), new Promise((resolve) => setTimeout(resolve, 600))]);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(batches, 1, "the same refused batch was sent again");
+  assert.equal(refused.reason, "invalid_request");
+  assert.equal(queue.refusal, "invalid_request");
+  queue.close();
+});
+
 test("batch_wire_bytes_reuse_the_message_serialization_and_carry_local_refusals", async () => {
   const { queue, calls } = fixture({ beforeBatch: async (batch, encoded) => {
     assert.deepEqual(encoded.map((raw) => JSON.parse(raw)), batch.messages);

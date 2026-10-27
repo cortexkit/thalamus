@@ -13,6 +13,7 @@ const BODY_LIMIT = "body_limit";
 // storage within the module's own deadline. Nothing was written, so the request is
 // retried on the queue's backoff like an unreachable module, never kept as a refusal.
 export const RETRYABLE_REFUSALS = new Set(["session_busy", "store_busy"]);
+const TERMINAL_REFUSALS = new Set(["message_too_large", "invalid_request"]);
 
 // Evidence filtering copies Steps. Keep their identity out of the payload while
 // retaining it across those copies, so a replay is not another model render.
@@ -113,7 +114,9 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
       if (needsProbe) {
         const reply = await client.probe();
         if (reply.accepted === false) throw new Error(reply.reason ?? "unreachable");
-        available();
+        // A reachable module is not an accepted batch: the backoff resets only when a
+        // batch is accepted, or a batch the module keeps refusing retries every 100 ms.
+        needsProbe = false;
       }
       if (bodyLimit) {
         // Report the refusal in a batch that carries nothing else, so the module
@@ -246,7 +249,9 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
             if (generation !== startedGeneration) { overflow = true; break; }
             if (reply.accepted !== true) {
               push(reply);
-              if (reply.reason === "message_too_large") { refusal = reply.reason; return; }
+              // The module refuses these for the request's own content, so the same
+              // bytes fail on every retry: stop and keep the refusal by name.
+              if (TERMINAL_REFUSALS.has(reply.reason)) { refusal = reply.reason; return; }
               throw Object.assign(new Error(reply.reason ?? "invalid_ack"), { code: reply.reason });
             }
             const finished = messages.filter((message) => message.live !== true);
