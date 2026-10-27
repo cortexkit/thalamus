@@ -691,6 +691,7 @@ async fn real_opencode1_asks_for_the_catalog_output_limit_up_to_128000() {
             None,
         )
         .unwrap();
+        manager.set_runner(&runner);
         let mut binding = owner();
         binding.identity = BindIdentity::new(&project, "opencode", "output-cap");
         let marker = format!("OUTPUT_CAP_TURN_{catalog_output}");
