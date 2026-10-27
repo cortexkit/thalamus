@@ -129,6 +129,7 @@ LOCAL_HOST_BINARY = {
     # conformance kit over real daemon management routes, with a scripted loopback
     # model and the kit's conformance_echo tool module running under the test daemon.
     "harness-llm-runner-conformance::live real_runner_conformance",
+    "harness-llm-runner-conformance::live real_runner_preflight_spawn",
     # CK_SUBC_BIN and CK_BUS_BIN select test builds; CK_NATS_SERVER_BIN (or PATH)
     # selects nats-server. CK_BUS_TESTKIT_REQUIRE=1 refuses missing prerequisites.
     # The kit starts isolated processes/state, never installed ck-* defaults or operator data.

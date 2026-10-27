@@ -184,7 +184,7 @@ async fn wait_file(path: &Path) -> Result<(), HarnessError> {
         }
     })
     .await
-    .map_err(error)
+    .map_err(|timeout| error(format!("timed out waiting for {}: {timeout}", path.display())))
 }
 
 pub struct Instance {

@@ -12,6 +12,34 @@ mod route;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires private pinned CK_SUBC_BIN, THALAMUS_SUBCONSCIOUS_ROOT and stock THALAMUS_OPENCODE_BIN; see README"]
+async fn real_runner_preflight_spawn() {
+    use cortexkit_role_harness::Harness;
+
+    let subject = rig::Subject::new();
+    let scratch = std::path::PathBuf::from(
+        std::env::var_os("THALAMUS_CONFORMANCE_SCRATCH")
+            .expect("set THALAMUS_CONFORMANCE_SCRATCH to private job storage"),
+    );
+    rig::private_dir(&scratch).unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("preflight-")
+        .tempdir_in(scratch)
+        .unwrap();
+    match subject.spawn(&root.path().join("smoke")).await {
+        Ok(instance) => drop(instance),
+        Err(error) => {
+            let kept = root.keep();
+            panic!(
+                "preflight spawn failed: {error:?}; evidence: {}",
+                kept.display()
+            );
+        }
+    }
+    subject.assert_shutdown_succeeded();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires private pinned CK_SUBC_BIN, THALAMUS_SUBCONSCIOUS_ROOT and stock THALAMUS_OPENCODE_BIN; see README"]
 async fn real_runner_conformance() {
     let subject = rig::Subject::new();
     // Remote checkout ancestors can belong to a different uid. The daemon only
