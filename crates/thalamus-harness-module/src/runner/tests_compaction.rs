@@ -919,6 +919,62 @@ async fn a_cache_heavy_reading_counts_cached_tokens_and_a_later_empty_row_change
     assert!(matches!(outcome, StepOutcome::Ceiling(_)), "{outcome:?}");
 }
 
+/// A finished answer whose provider measured its request at `input + read` tokens.
+fn measured_answer(h: &Hosted, id: &str, input: u64, read: u64) -> String {
+    let native = h.f.host.session(|s| s.native.clone());
+    json!({"info": {"id": id, "sessionID": native, "role": "assistant", "finish": "stop",
+        "time": {"created": 9001, "completed": 9001},
+        "tokens": {"input": input, "output": 2, "reasoning": 0, "cache": {"read": read, "write": 0}}},
+        "parts": [{"id": format!("prt_{id}"), "type": "text", "text": "ok"}]})
+    .to_string()
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_step_notices_estimate_the_whole_request_the_provider_measured() {
+    // No step here is held: the shim asks for a hold only near a ceiling, so on ordinary
+    // steps the module learns of each request only from the answer's measured usage.
+    let h = hosted();
+    h.admit().await;
+    let key = h.session_ref();
+    h.f.observe(&key).await;
+    let latest = |h: &Hosted| {
+        let notices = h.bus.notices.lock().unwrap();
+        let notice = notices.last().expect("a notice for the stored prefix");
+        (notice.through_ordinal, notice.est_tokens)
+    };
+    let (first, unmeasured) = latest(&h);
+    assert!(
+        unmeasured < 100,
+        "before any measured response the estimate is message text only: {unmeasured}"
+    );
+    h.f.call(&owner(), "session.send", send("next", "second"))
+        .await
+        .unwrap();
+    // The provider measured that request at 5,025 tokens, a few of them messages and
+    // the rest a large system text and tool definitions (mostly read from its cache).
+    h.f.host
+        .push_raw(&measured_answer(&h, "msg_9001", 25, 5_000));
+    h.f.observe(&key).await;
+    let (through, est) = latest(&h);
+    assert!(
+        through > first,
+        "the notice covers the measured answer: {through}"
+    );
+    assert!(
+        (5_025..5_045).contains(&est),
+        "the next request is the measured one plus the answer: {est}"
+    );
+    // The system text grows; the first response after it re-learns the overhead.
+    h.f.call(&owner(), "session.send", send("again", "third"))
+        .await
+        .unwrap();
+    h.f.host
+        .push_raw(&measured_answer(&h, "msg_9002", 25, 9_000));
+    h.f.observe(&key).await;
+    let (_, est) = latest(&h);
+    assert!((9_025..9_045).contains(&est), "{est}");
+}
+
 async fn notice_usage_fixture() -> Hosted {
     let h = hosted();
     h.admit().await;

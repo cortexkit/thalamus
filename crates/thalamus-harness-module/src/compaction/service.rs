@@ -180,7 +180,9 @@ struct State {
     sent: Option<Sent>,
     /// Tokens a request carries beyond its message text (the system prompt, tool
     /// definitions, message framing), learned from the provider's measured usage.
-    /// Added to every estimate, so the ceiling sees the request the provider sees.
+    /// Added to every estimate, so the ceiling and every notice's `est_tokens` see the
+    /// request the provider sees. `None` until the first measured response: until then
+    /// estimates count message text only.
     #[serde(default)]
     overhead: Option<u64>,
 }
@@ -214,19 +216,6 @@ impl State {
         {
             self.cache_ttl = Some(ttl.clone());
             self.cache_ttl_initialized = true;
-        }
-    }
-
-    /// Learn the overhead from the newest measured response to a request this runner
-    /// sent: the whole request the provider measured minus the text estimate that
-    /// request went out under. A response without a real reading changes nothing; the
-    /// overhead learned before stands.
-    fn learn_overhead(&mut self, facts: &LineageFacts) {
-        let Some(sent) = self.sent else {
-            return;
-        };
-        if let Some((_, measured)) = facts.measured_input(sent.entries) {
-            self.overhead = Some(measured.saturating_sub(sent.text_tokens));
         }
     }
 
@@ -1489,7 +1478,7 @@ impl Compaction {
         }
         state.tagged = count;
         record.tag_floor = record.tag_floor.max(self.tags.exposed(lin.session_ref)?);
-        state.learn_overhead(&facts);
+        self.learn_overhead(&mut state, &engine, &lin, &facts)?;
         let fresh = state.noticed < count || engine.notice_due().map_err(store_error)?;
         if state.notice_batch.is_none() && fresh && count > 0 {
             state.notice_batch = Some(NoticeBatch {
@@ -1681,6 +1670,66 @@ impl Compaction {
         }
     }
 
+    /// The message-text estimate, in tokens, of the first `count` entries as the next
+    /// request carries them: under the view the runner renders now when one applies to
+    /// this lineage, else every message as stored. A view replaces only ranges it
+    /// covers, never the entries after them, so the view's estimate of the whole
+    /// lineage less the stored text of the entries from `count` on is the estimate of
+    /// the first `count`.
+    fn text_tokens(
+        &self,
+        engine: &Engine,
+        lin: &Lineage<'_>,
+        count: u64,
+    ) -> Result<u64, crate::Error> {
+        let prefix = lin.source.facts(count)?.chars;
+        let Some(view) = engine
+            .applied_view()
+            .filter(|view| view.lineage_id == lin.lineage)
+        else {
+            return Ok(prefix.div_ceil(4));
+        };
+        let total = lin.source.facts(lin.count())?.chars;
+        let plan = thalamus_runner_core::compaction::plan::preferred_plan(&view);
+        Ok(lin
+            .source
+            .estimate(&plan)?
+            .saturating_sub(total.saturating_sub(prefix) / 4))
+    }
+
+    /// Learn the request overhead from the newest measured response: the whole request
+    /// the provider measured (input plus cache reads and writes) minus the message-text
+    /// estimate of that same request, the entries before the response. It needs no
+    /// call and no wait, so every ingest does it, on ordinary steps as well as held
+    /// ones. Each new reading re-learns it, so the overhead stays put while the system
+    /// text and tools stay the same and follows them at the first response after they
+    /// change. A step this runner held recorded the exact estimate it rendered
+    /// ([`State::sent`]); the response to that step uses it. A response without a real
+    /// reading changes nothing: the overhead learned before stands.
+    fn learn_overhead(
+        &self,
+        state: &mut State,
+        engine: &Engine,
+        lin: &Lineage<'_>,
+        facts: &LineageFacts,
+    ) -> Result<(), crate::Error> {
+        let Some((ordinal, measured)) = facts.reading else {
+            return Ok(());
+        };
+        let before = ordinal.saturating_sub(lin.source.first_ordinal());
+        if let Some(sent) = state.sent {
+            // The first reading after the held request is that request's own.
+            let earlier = lin.source.facts(before)?.reading;
+            if ordinal >= sent.entries && earlier.is_none_or(|(at, _)| at < sent.entries) {
+                state.overhead = Some(measured.saturating_sub(sent.text_tokens));
+                return Ok(());
+            }
+        }
+        let text = self.text_tokens(engine, lin, before)?;
+        state.overhead = Some(measured.saturating_sub(text));
+        Ok(())
+    }
+
     /// Record a notice for the newest of the first `count` entries. The digest is over
     /// the entry's `message` exactly as `session.read` serves it. A lineage that
     /// replaced another names the shared prefix: the shared entries are identical in
@@ -1714,7 +1763,9 @@ impl Compaction {
         let usage = facts
             .usage
             .map(|(input, read, write, output)| LastUsage::new(input, read, write, output));
-        let est = state.request_size(facts.chars.div_ceil(4));
+        // The whole next request: its message text under the current view plus what
+        // the provider measured beyond message text.
+        let est = state.request_size(self.text_tokens(engine, lin, count)?);
         let input = NoticeInput {
             lineage: lin.lineage,
             descent: None,
@@ -1904,7 +1955,7 @@ impl Compaction {
         let (provider, model) = lin.step_model(&facts)?;
         let client = self.routes.client(&record.item.provider, project);
         let mut state = self.state(lin.session_ref)?;
-        state.learn_overhead(&facts);
+        self.learn_overhead(&mut state, &engine, &lin, &facts)?;
         // Legacy callers know only the model cause. Window callers select all
         // rebuild causes in the shim and enter the same executor directly.
         if state.step_model.as_deref().is_some_and(|m| m != model) {

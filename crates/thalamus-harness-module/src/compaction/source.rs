@@ -35,13 +35,6 @@ pub struct LineageFacts {
     pub chars: u64,
 }
 
-impl LineageFacts {
-    /// [`opencode::measured_input`]: the newest reading at or after ordinal `from`.
-    pub fn measured_input(&self, from: u64) -> Option<(u64, u64)> {
-        self.reading.filter(|(ordinal, _)| *ordinal >= from)
-    }
-}
-
 pub trait EntrySource: Source + Send + Sync {
     fn first_ordinal(&self) -> u64 {
         self.first().unwrap_or(0)
