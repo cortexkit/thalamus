@@ -242,8 +242,9 @@ async fn forward_events(h: &compaction_tests::Hosted, key: &str, message: &Value
 
 /// The held call and steer as the plugin reports them when the module learns of the
 /// unfinished assistant only from OpenCode's forwarded events. No model step runs
-/// while the call is held: the steer reaches the module in an event batch beside the
-/// live assistant, and the finished assistant in a later event batch as a point read.
+/// while the call is held: the plugin's window batch for the announced steer carries
+/// the live assistant beside it, and after the assistant finishes a later window
+/// batch supplies it as a point read.
 /// The plugin lists event-queued messages in OpenCode's order (creation time, then
 /// id), so a replay of both lists the assistant first. The read must then give each
 /// part the number the next model step shows it.
@@ -293,7 +294,7 @@ async fn held_steer_from_event_batches_numbers_parts_in_the_order_the_model_sees
         refusal: None,
         resync: None,
     };
-    // The plugin's event batch for the announced steer carries the live assistant.
+    // The plugin's window batch for the announced steer carries the live assistant.
     let live = json!({"info":assistant["info"],"parts":[assistant["parts"][2]]});
     let ack =
         h.f.runner
