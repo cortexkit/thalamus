@@ -560,11 +560,13 @@ fn applied_cut(rig: &mc_rig::Rig, session_ref: &str) -> Option<u64> {
 
 /// The session's durable Setup rows in the harness store, as `(lineage, request_id)`.
 fn setup_rows(rig: &mc_rig::Rig, session_ref: &str) -> Vec<(String, String)> {
-    rig.query("SELECT session_ref, lineage, request_id FROM harness_compaction_setup ORDER BY rowid")
-        .iter()
-        .filter(|row| row[0] == session_ref)
-        .filter_map(|row| Some((row[1].as_str()?.to_owned(), row[2].as_str()?.to_owned())))
-        .collect()
+    rig.query(
+        "SELECT session_ref, lineage, request_id FROM harness_compaction_setup ORDER BY rowid",
+    )
+    .iter()
+    .filter(|row| row[0] == session_ref)
+    .filter_map(|row| Some((row[1].as_str()?.to_owned(), row[2].as_str()?.to_owned())))
+    .collect()
 }
 
 /// The newest notice once the runner has published one after `after` and then nothing
@@ -1030,7 +1032,11 @@ async fn fold(
         return;
     }
     let setups_before = setup_rows(rig, &session_ref);
-    let historians_before = model.seen().iter().filter(|s| s.historian.is_some()).count();
+    let historians_before = model
+        .seen()
+        .iter()
+        .filter(|s| s.historian.is_some())
+        .count();
     report.note(
         7,
         format!(
@@ -1105,7 +1111,10 @@ async fn fold(
             7,
             "usage_content_reached_model",
             requests.iter().any(|s| s.messages.contains(&opening)),
-            format!("turn {n}'s {} filler bytes were in a provider request", prompt.len()),
+            format!(
+                "turn {n}'s {} filler bytes were in a provider request",
+                prompt.len()
+            ),
         );
         report.check(
             7,
@@ -1118,7 +1127,10 @@ async fn fold(
             break;
         }
         if let Some(v) = applied_cut(rig, &session_ref) {
-            report.step(format!("cutting view {v} applied during usage turn {}", *n - 1));
+            report.step(format!(
+                "cutting view {v} applied during usage turn {}",
+                *n - 1
+            ));
             version = Some(v);
             page_before = before_step;
             marker_before = before_marker;
@@ -2123,12 +2135,17 @@ fn engine_sids<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         let mut rest = line;
         while let Some(at) = rest.find(PREFIX) {
             rest = &rest[at + PREFIX.len()..];
-            let hex = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_hexdigit()).len();
+            let hex = rest.len()
+                - rest
+                    .trim_start_matches(|c: char| c.is_ascii_hexdigit())
+                    .len();
             let Some(generation) = rest[hex..].strip_prefix(":async:") else {
                 continue;
             };
-            let digits =
-                generation.len() - generation.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let digits = generation.len()
+                - generation
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .len();
             if hex > 0 && digits > 0 {
                 let sid = format!("{PREFIX}{}:async:{}", &rest[..hex], &generation[..digits]);
                 if !out.contains(&sid) {
@@ -2164,7 +2181,9 @@ fn cell(value: rusqlite::types::ValueRef<'_>) -> Value {
         rusqlite::types::ValueRef::Text(t) => json!(String::from_utf8_lossy(t)),
         rusqlite::types::ValueRef::Blob(bytes) => match std::str::from_utf8(bytes) {
             Ok(text) => json!({"blob_utf8": text}),
-            Err(_) => json!({"blob_base64": base64::engine::general_purpose::STANDARD.encode(bytes)}),
+            Err(_) => {
+                json!({"blob_base64": base64::engine::general_purpose::STANDARD.encode(bytes)})
+            }
         },
     }
 }
@@ -2258,7 +2277,11 @@ fn export_runtime_rows(rig: &mc_rig::Rig) -> Value {
                     "SELECT * FROM harness_compaction_setup WHERE session_ref = ?1 ORDER BY rowid",
                     &[session_ref],
                 ),
-                None => sql_rows(store, "SELECT * FROM harness_compaction_setup ORDER BY rowid", &[]),
+                None => sql_rows(
+                    store,
+                    "SELECT * FROM harness_compaction_setup ORDER BY rowid",
+                    &[],
+                ),
             };
             json!({"store": relative(store), "rows": rows})
         })
@@ -2287,11 +2310,15 @@ fn export_runtime_rows(rig: &mc_rig::Rig) -> Value {
 /// loads a session (`time_created`, then `id`). `native` is [`mc_rig::Rig::native_marker`].
 fn marker_position(native: &Value, cut_mid: &str, tail_mid: Option<&str>) -> (bool, Value) {
     let named_after_cut = format!("{cut_mid}!");
-    let summary = native["markers"].as_array().into_iter().flatten().find(|marker| {
-        marker["data"]["parentID"]
-            .as_str()
-            .is_some_and(|parent| parent.starts_with(&named_after_cut))
-    });
+    let summary = native["markers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|marker| {
+            marker["data"]["parentID"]
+                .as_str()
+                .is_some_and(|parent| parent.starts_with(&named_after_cut))
+        });
     let (Some(summary), Some(database)) = (summary, native["database"].as_str()) else {
         return (
             false,
@@ -2519,7 +2546,10 @@ fn print_head_diagnostics(rig: &mc_rig::Rig, head: &Path) {
         }
     }
     let mut files = Vec::new();
-    logs(&rig.root.join("data/cortexkit/thalamus-harness/logs"), &mut files);
+    logs(
+        &rig.root.join("data/cortexkit/thalamus-harness/logs"),
+        &mut files,
+    );
     logs(&head.join("data/opencode/log"), &mut files);
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap_or_default();
@@ -2536,7 +2566,10 @@ fn print_head_diagnostics(rig: &mc_rig::Rig, head: &Path) {
     }
     for needle in ["setup", "Setup", "refus", "error"] {
         for line in rig.mc_log_lines(needle).into_iter().rev().take(15) {
-            eprintln!("ck-mc {needle}: {}", line.chars().take(400).collect::<String>());
+            eprintln!(
+                "ck-mc {needle}: {}",
+                line.chars().take(400).collect::<String>()
+            );
         }
     }
 }
@@ -2557,14 +2590,28 @@ async fn live_head_move_with_magic_context() {
     const SUMMARY: &str = "msg_0a1b2c3d4001HeadSummary001";
     const CHECKPOINT: u64 = 40;
     let seed = PathBuf::from(
-        std::env::var_os("MC_MOVE_SEED").expect("set MC_MOVE_SEED to Magic Context's fixture folder"),
+        std::env::var_os("MC_MOVE_SEED")
+            .expect("set MC_MOVE_SEED to Magic Context's fixture folder"),
     );
     for (file, sha256) in [
-        ("context.db", "074df20272b2ec3bce5e5f28bc45a0068df0f7e0fdc12b0f5b51ae41bd3bf61b"),
-        ("store.db", "0492df263daf354ef45cf81b6ec8a6c8ffd067f1ebb5b89f944da155a346b39c"),
-        ("opencode-session.json", "bc39d399f66a2ea4e2a501bb0f3f81f4794d42263db698a581615d8d013a6851"),
+        (
+            "context.db",
+            "074df20272b2ec3bce5e5f28bc45a0068df0f7e0fdc12b0f5b51ae41bd3bf61b",
+        ),
+        (
+            "store.db",
+            "0492df263daf354ef45cf81b6ec8a6c8ffd067f1ebb5b89f944da155a346b39c",
+        ),
+        (
+            "opencode-session.json",
+            "bc39d399f66a2ea4e2a501bb0f3f81f4794d42263db698a581615d8d013a6851",
+        ),
     ] {
-        assert_eq!(mc_rig::sha256_file(&seed.join(file)), sha256, "unexpected {file}");
+        assert_eq!(
+            mc_rig::sha256_file(&seed.join(file)),
+            sha256,
+            "unexpected {file}"
+        );
     }
     let opencode = PathBuf::from(
         std::env::var("THALAMUS_OPENCODE_BINS")
@@ -2629,8 +2676,14 @@ async fn live_head_move_with_magic_context() {
         .join(format!("launch-head-{NATIVE}"));
     let data = head.join("data/opencode");
     std::fs::create_dir_all(&data).unwrap();
-    for dir in [root.join("data/cortexkit/thalamus-harness"), head.clone(), head.join("data"), data.clone()] {
-        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    for dir in [
+        root.join("data/cortexkit/thalamus-harness"),
+        head.clone(),
+        head.join("data"),
+        data.clone(),
+    ] {
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
     }
     let source = std::fs::read_dir(person.join("data/opencode"))
         .unwrap()
@@ -2653,7 +2706,13 @@ async fn live_head_move_with_magic_context() {
         std::fs::copy(seed.join(file), moved.join(file)).unwrap();
     }
     let move_out = std::process::Command::new(&mc)
-        .args(["offline", "move-session", "--session", NATIVE, "--opencode-db"])
+        .args([
+            "offline",
+            "move-session",
+            "--session",
+            NATIVE,
+            "--opencode-db",
+        ])
         .arg(&head_db)
         .arg("--context-db")
         .arg(moved.join("context.db"))

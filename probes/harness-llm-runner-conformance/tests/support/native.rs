@@ -499,10 +499,15 @@ async fn revert_native(api: &HostApi, mid: &str) -> Result<(), HarnessError> {
         .iter()
         .position(|message| message["info"]["id"] == mid)
         .ok_or_else(|| error("native revert target missing"))?;
-    let reverted = api.request("POST", "revert", &json!({"messageID":mid}).to_string()).await?;
-    let effective = reverted["revert"]["messageID"].as_str()
+    let reverted = api
+        .request("POST", "revert", &json!({"messageID":mid}).to_string())
+        .await?;
+    let effective = reverted["revert"]["messageID"]
+        .as_str()
         .ok_or_else(|| error("native undo did not name its cleanup boundary"))?;
-    let from = messages.iter().position(|message| message["info"]["id"] == effective)
+    let from = messages
+        .iter()
+        .position(|message| message["info"]["id"] == effective)
         .filter(|from| *from <= requested)
         .ok_or_else(|| error("native undo boundary does not cover its requested target"))?;
     // Native undo delays its history cleanup until the next prompt. Complete the
@@ -616,11 +621,31 @@ async fn native_revert_uses_the_effective_user_boundary_for_an_assistant_target(
         ]);
         for (method, path, response) in [
             ("GET", "/session/private-native/message", messages),
-            ("POST", "/session/private-native/revert", json!({"revert":{"messageID":"user"}})),
-            ("DELETE", "/session/private-native/message/user", json!(true)),
-            ("DELETE", "/session/private-native/message/assistant", json!(true)),
-            ("DELETE", "/session/private-native/message/later", json!(true)),
-            ("GET", "/session/private-native/message", json!([{"info":{"id":"older","role":"assistant"}}])),
+            (
+                "POST",
+                "/session/private-native/revert",
+                json!({"revert":{"messageID":"user"}}),
+            ),
+            (
+                "DELETE",
+                "/session/private-native/message/user",
+                json!(true),
+            ),
+            (
+                "DELETE",
+                "/session/private-native/message/assistant",
+                json!(true),
+            ),
+            (
+                "DELETE",
+                "/session/private-native/message/later",
+                json!(true),
+            ),
+            (
+                "GET",
+                "/session/private-native/message",
+                json!([{"info":{"id":"older","role":"assistant"}}]),
+            ),
         ] {
             let mut request = server.recv().unwrap();
             assert_eq!(request.method().as_str(), method);
@@ -628,12 +653,22 @@ async fn native_revert_uses_the_effective_user_boundary_for_an_assistant_target(
             if method == "POST" {
                 let mut body = String::new();
                 request.as_reader().read_to_string(&mut body).unwrap();
-                assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"messageID":"assistant"}));
+                assert_eq!(
+                    serde_json::from_str::<Value>(&body).unwrap(),
+                    json!({"messageID":"assistant"})
+                );
             }
-            request.respond(tiny_http::Response::from_string(response.to_string())).unwrap();
+            request
+                .respond(tiny_http::Response::from_string(response.to_string()))
+                .unwrap();
         }
     });
-    let api = HostApi { project: PathBuf::from("/private-test-project"), native: "private-native".into(), port, authorization: "test-only".into() };
+    let api = HostApi {
+        project: PathBuf::from("/private-test-project"),
+        native: "private-native".into(),
+        port,
+        authorization: "test-only".into(),
+    };
     revert_native(&api, "assistant").await.unwrap();
     provider.join().unwrap();
 }
