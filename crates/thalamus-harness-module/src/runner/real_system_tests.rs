@@ -1656,13 +1656,27 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
     );
     // The runner numbered the seeded history before the head's own turn, in OpenCode's
     // order, rather than starting the head's history at its first new prompt.
-    let read = call(&runner, &binding, "session.read", json!({}))
-        .await
-        .to_string();
-    let (seeded, own) = (read.find("SEED_TURN"), read.find("HEAD_TURN"));
+    let page = call(&runner, &binding, "session.read", json!({})).await;
+    let listed: Vec<String> = page["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            let text = entry.to_string();
+            let marker = ["SEED_TURN", "SEED_REPLY", "HEAD_TURN"]
+                .into_iter()
+                .find(|marker| text.contains(marker))
+                .unwrap_or("other");
+            format!("{}:{marker}", entry["ordinal"])
+        })
+        .collect();
+    let at = |marker: &str| listed.iter().position(|item| item.ends_with(marker));
     assert!(
-        seeded.is_some() && own.is_some() && seeded < own,
-        "session.read does not list the seeded turn before the head's own: {read}"
+        at(":SEED_TURN").is_some()
+            && at(":SEED_REPLY").is_some()
+            && at(":SEED_TURN") < at(":SEED_REPLY")
+            && at(":SEED_REPLY") < at(":HEAD_TURN"),
+        "session.read does not list the seeded turn before the head's own: {listed:?}"
     );
     let attach: Value =
         serde_json::from_slice(&std::fs::read(head.join("attach.json")).unwrap()).unwrap();
