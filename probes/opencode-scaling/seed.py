@@ -697,6 +697,8 @@ def session_export(profile: Profile, session_id: str, start_ms: int, directory: 
     history = profile.history_len()
     count = parts = 0
     cut_mid = last_mid = None
+    head_mids: list[str] = []
+    tail_mids: list[str] = []
     with path.open("w", encoding="utf-8") as handle:
         handle.write('{"messages":[')
         for message in retimed(stream, session_id, start_ms, per_ms):
@@ -704,6 +706,9 @@ def session_export(profile: Profile, session_id: str, start_ms: int, directory: 
             count += 1
             parts += len(message["parts"])
             last_mid = message["info"]["id"]
+            if len(head_mids) < 3:
+                head_mids.append(last_mid)
+            tail_mids = (tail_mids + [last_mid])[-6:]
             if count == history:
                 cut_mid = last_mid
         last_ms = start_ms + (count - 1) // per_ms if count else start_ms
@@ -715,7 +720,8 @@ def session_export(profile: Profile, session_id: str, start_ms: int, directory: 
                 "version": OPENCODE_VERSION, "time": {"created": start_ms, "updated": last_ms}}
         handle.write('],"info":' + json.dumps(info, separators=(",", ":")) + "}")
     return {"messages": count, "parts": parts, "history": history, "window": count - history,
-            "cut_mid": cut_mid, "last_mid": last_mid, "first_ms": start_ms, "last_ms": last_ms,
+            "cut_mid": cut_mid, "last_mid": last_mid, "head_mids": head_mids, "tail_mids": tail_mids,
+            "first_ms": start_ms, "last_ms": last_ms,
             "export_bytes": path.stat().st_size}
 
 

@@ -195,6 +195,8 @@ struct Params {
     k: u64,
     turns: u64,
     seed: u64,
+    /// One tool output in this many is 128 KiB (`seed.py --large-every`).
+    large_every: u64,
     /// The most any one turn may take.
     turn_timeout: Duration,
     /// The most the whole run may take, cleanup excluded.
@@ -336,6 +338,7 @@ async fn seed_host(
         .arg("import-into")
         .args(["--n", &params.n.to_string(), "--w", &params.w.to_string()])
         .args(["--seed", &params.seed.to_string()])
+        .args(["--large-every", &params.large_every.to_string()])
         .arg("--state-dir")
         .arg(state_dir)
         .args(["--session", session, "--start-ms", &start_ms.to_string()])
@@ -705,13 +708,56 @@ async fn measure(
             .ok()
             .flatten()
     };
-    loop {
+    // How far numbering got, sampled every few seconds, so a stalled intake shows where.
+    let progress = |live: &Live| {
+        let session = live.runner.session(&reference).ok().flatten();
+        let entries = session.as_ref().and_then(|s| {
+            live.runner
+                .store
+                .snapshot(&reference, |tx| tx.window_len(&s.lineage))
+                .ok()
+        });
+        // The window intake's own state: an intake error or refusal stops numbering.
+        let transport = live
+            .runner
+            .store
+            .snapshot(&reference, |tx| tx.transport())
+            .ok()
+            .map(|(_, t)| json!({"ingest_error": t["ingest_error"], "refusal": t["refusal"],
+                                "acked": t["acked"], "native_pending": t["native_pending"]}));
+        json!({"s": ingest.elapsed().as_secs_f64(), "entries": entries,
+               "parked": session.as_ref().map(|s| s.parked), "transport": transport})
+    };
+    evidence.meta["adopt"]["ingest_progress"] = json!([]);
+    let mut sampled = Instant::now();
+    // Numbering normally finishes; if it stops moving for a minute short of the newest
+    // seeded message, the run records how many are missing and goes on to the cut, so a
+    // lost message is reported rather than ending the measurement.
+    let mut last_entries = None;
+    let mut moved = Instant::now();
+    let complete = loop {
         if assigned(&last_mid).is_some() {
-            break;
+            break true;
+        }
+        if sampled.elapsed() >= Duration::from_secs(5) {
+            sampled = Instant::now();
+            let sample = progress(live);
+            if sample["entries"] != last_entries.clone().unwrap_or(Value::Null) {
+                last_entries = Some(sample["entries"].clone());
+                moved = Instant::now();
+            }
+            evidence.meta["adopt"]["ingest_progress"]
+                .as_array_mut()
+                .unwrap()
+                .push(sample);
+            evidence.save();
         }
         if Instant::now() >= deadline {
             evidence.end("ingest_incomplete", "the runner did not number every seeded message");
             return Vec::new();
+        }
+        if moved.elapsed() >= Duration::from_secs(60) {
+            break false;
         }
         if live
             .runner
@@ -723,8 +769,39 @@ async fn measure(
             warm_up!("ingest");
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    };
     evidence.meta["adopt"]["ingest_wait_s"] = json!(ingest.elapsed().as_secs_f64());
+    // Where the seeded messages landed: the stored transcript's ends, and the ordinals of
+    // the first and last seeded messages. OpenCode orders the seeded history before the
+    // relaunch turn; the ordinals show whether the runner numbered it in that order.
+    {
+        let lineage = live.runner.session(&reference).ok().flatten().map(|s| s.lineage);
+        let writers = lineage
+            .and_then(|lineage| {
+                live.runner
+                    .store
+                    .snapshot(&reference, |tx| tx.window_writers(&lineage))
+                    .ok()
+            })
+            .unwrap_or_default();
+        let ends: Vec<_> = writers
+            .iter()
+            .take(6)
+            .chain(writers.iter().rev().take(6).rev())
+            .map(|(ordinal, mid, _)| json!([ordinal, mid]))
+            .collect();
+        let seeded: Vec<_> = manifest["head_mids"]
+            .as_array()
+            .into_iter()
+            .chain(manifest["tail_mids"].as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|mid| json!([mid, assigned(mid).map(|a| a.ordinal)]))
+            .collect();
+        evidence.meta["adopt"]["intake"] = json!({"complete": complete,
+            "entries": writers.len(), "ends": ends, "seeded": seeded});
+        evidence.save();
+    }
 
     // The cut, through the runner's normal path: a provider view whose cut is the message
     // just before the newest W. The runner prepares it now and the next model hook
@@ -916,6 +993,13 @@ async fn run_one(repo: &Path, params: &Params) {
     )
     .unwrap();
     std::env::remove_var("THALAMUS_SCALING_HOOK_LOG");
+    // The host's own log (OpenCode's and the plugin's output), for a run that went wrong.
+    if let Some(state_dir) = evidence.meta["adopt"]["state_dir"].as_str() {
+        if let Ok(log) = std::fs::read(Path::new(state_dir).join("server.log")) {
+            let tail = &log[log.len().saturating_sub(4 << 20)..];
+            let _ = std::fs::write(evidence.dir.join("server.log"), tail);
+        }
+    }
     live.stop().await;
 
     // The rig's own failures, after the evidence is saved.
@@ -944,6 +1028,11 @@ async fn run_one(repo: &Path, params: &Params) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 1.18.35 in THALAMUS_OPENCODE_BIN and THALAMUS_SCALING_OUT; run through probes/opencode-scaling/drive.py"]
 async fn real_opencode1_scaling_step_cost() {
+    // The runner's warnings go to the test's output, which the driver keeps.
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_max_level(tracing::Level::WARN)
+        .try_init();
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     // Read when the runner is built: the run waits for the idle host to be parked before
     // seeding it. Nothing else in this test process reads it.
@@ -966,6 +1055,7 @@ async fn real_opencode1_scaling_step_cost() {
         k: env_number("THALAMUS_SCALING_K", 8),
         turns: env_number("THALAMUS_SCALING_TURNS", 12),
         seed: env_number("THALAMUS_SCALING_SEED", 1),
+        large_every: env_number("THALAMUS_SCALING_LARGE_EVERY", 1_000),
         turn_timeout: Duration::from_secs(env_number("THALAMUS_SCALING_TURN_TIMEOUT", 300)),
         // The 150,000-message import alone takes minutes; `drive.py` runs this test through
         // libtest, which has no time limit of its own, and stops it past this budget.

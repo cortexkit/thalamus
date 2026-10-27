@@ -294,6 +294,19 @@ def checks(rows: list[dict], comparisons: list[dict]) -> list[dict]:
             value = row["hook_ms"][key] if row["hook_ms"] else None
             out.append({"check": f"hook {key} <= {HOOK_TARGET_MS:g} ms at N={row['n']}", "value": value,
                         "result": within(value, HOOK_TARGET_MS)})
+        intake = (row.get("adopt") or {}).get("intake")
+        if intake:
+            # Not part of the gate: whether the runner took in the history OpenCode's import
+            # wrote while the host was parked completely, and in OpenCode's order (the
+            # first turn's two messages, then the seeded history).
+            seeded = intake.get("seeded") or []
+            out.append({"check": f"intake: every seeded message numbered at N={row['n']}",
+                        "value": f"{sum(1 for _, o in seeded if o is None)} of {len(seeded)} sampled seeded messages unnumbered",
+                        "result": "pass" if intake.get("complete") else "fail"})
+            first = seeded[0][1] if seeded else None
+            out.append({"check": f"intake: seeded history numbered in OpenCode's order at N={row['n']}",
+                        "value": f"first seeded message at ordinal {first}",
+                        "result": "unknown" if first is None else ("pass" if first == 2 else "fail")})
     for entry in comparisons:
         if entry["kind"] == "added":
             out.append({"check": f"added cost: {entry['label']}, step p50 difference <= {ADDED_LIMIT_MS:g} ms",

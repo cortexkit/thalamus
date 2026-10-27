@@ -128,7 +128,7 @@ def profile_of(args, n: int) -> seed.Profile:
     """A stock run's session. Above the window, it ends in a compaction marker that
     OpenCode's import wrote, leaving the same W messages the runner's cut leaves: the
     stock reference for what OpenCode itself costs behind a marker."""
-    return seed.Profile(n, args.w, args.seed, marker=n > args.w)
+    return seed.Profile(n, args.w, args.seed, large_every=args.large_every, marker=n > args.w)
 
 
 def run_stock(args, binary: Path, n: int) -> Path:
@@ -266,6 +266,7 @@ def runner_env(args, binary: Path, n: int) -> dict:
         "THALAMUS_SCALING_K": str(args.k),
         "THALAMUS_SCALING_TURNS": str(args.turns),
         "THALAMUS_SCALING_SEED": str(args.seed),
+        "THALAMUS_SCALING_LARGE_EVERY": str(args.large_every),
         "THALAMUS_SCALING_TURN_TIMEOUT": str(int(args.turn_timeout)),
         "THALAMUS_SCALING_BUDGET": str(int(args.budget)),
     })
@@ -421,6 +422,8 @@ def main(argv=None) -> int:
     parser.add_argument("--k", type=int, default=DEFAULT_K, help="model steps per measured turn")
     parser.add_argument("--turns", type=int, default=DEFAULT_TURNS, help="measured turns per run")
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--large-every", type=int, default=seed.Profile.large_every,
+                        help="one tool output in this many is 128 KiB")
     parser.add_argument("--turn-timeout", type=float, default=DEFAULT_TURN_TIMEOUT,
                         help="seconds any one turn may take")
     parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET,
