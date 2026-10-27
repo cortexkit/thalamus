@@ -30,6 +30,14 @@ pub(crate) struct OrderedSend {
     pub proof_error: Option<Value>,
     #[serde(default)]
     pub proof_id: String,
+    /// How many times the send, chosen as a steer for a run, went back to the queue
+    /// because that run's model loop stopped before the steer's row reached the host.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub requeued: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 pub(super) fn declared_modes(
@@ -175,6 +183,7 @@ pub(super) fn prepare(
             offered: false,
             proof_error: None,
             proof_id: String::new(),
+            requeued: 0,
         })
     } else {
         None

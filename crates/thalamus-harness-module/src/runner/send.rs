@@ -49,6 +49,9 @@ const FROZEN_FIELDS: &[&str] = &[
 /// 7 days. A queued send is meant to wait for the turn to end, and a turn can run for
 /// hours, so the limit sits far beyond any real turn instead of a few minutes.
 const QUEUE_HOLD_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// How long a send of an ordered steer chosen for a running turn waits for the steer's
+/// row to be written to the host before it answers.
+const STEER_ROW_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The canonical (JCS) digest of one send member, named `name`. Members are plain JSON
 /// from the wire, so canonicalizing them does not fail in practice. If it ever does, the
@@ -85,6 +88,34 @@ fn reused_field(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) 
 
 fn short(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))[..24].to_owned()
+}
+
+/// Return an ordered steer that was chosen for a run, but whose row never reached the
+/// host, to the queue: the next boundary chooses its mode again. It gets back the run
+/// id it was accepted with, and a fresh delivery id, so the host reserves new native
+/// ids for it then: ids reserved now would sort its row before that later run's input.
+/// The caller retires the old delivery's receipt and copies its uploads.
+pub(super) fn requeue_ordered_steer(send: &mut SendRecord, session_ref: &str) {
+    let order = send.ordered.as_mut().expect("an ordered send");
+    order.landed_as = None;
+    order.staged = false;
+    order.offered = false;
+    order.requeued += 1;
+    send.delivery.clear();
+    send.run_id = format!(
+        "run_{}",
+        short(&format!("{session_ref}:{}:{}", send.lineage, send.send_id))
+    );
+    let stem = send
+        .delivery_id
+        .strip_suffix(":join")
+        .or_else(|| send.delivery_id.strip_suffix(":start"))
+        .unwrap_or(&send.delivery_id);
+    let stem = stem
+        .rsplit_once(":r")
+        .filter(|(_, count)| count.parse::<u32>().is_ok())
+        .map_or(stem, |(stem, _)| stem);
+    send.delivery_id = format!("{stem}:r{}:start", order.requeued);
 }
 
 /// A stable UUID for a launch, so a retried launch replays the manager's open record.
@@ -404,7 +435,7 @@ impl Runner {
 
     pub(super) async fn send(&self, binding: &Binding, params: Value) -> Result<Value, Refusal> {
         let session_ref = binding.session_ref()?;
-        let _send = self.send_gate(&session_ref).await;
+        let send_gate = self.send_gate(&session_ref).await;
         let mut _guard = Some(self.lock(&session_ref).await);
         let object = params.as_object().cloned().unwrap_or_default();
         super::attachments::upload_ids(&object)?;
@@ -535,22 +566,93 @@ impl Runner {
                 .await
             }
             Some(session) => {
-                self.follow(
-                    binding,
-                    &session_ref,
-                    session,
-                    object,
-                    prompt,
-                    send_id,
-                    delivery,
-                    retention,
-                    fields,
-                    ordered,
-                    &mut _guard,
-                )
-                .await
+                let reply = self
+                    .follow(
+                        binding,
+                        &session_ref,
+                        session,
+                        object,
+                        prompt,
+                        send_id.clone(),
+                        delivery,
+                        retention,
+                        fields,
+                        ordered,
+                        &mut _guard,
+                    )
+                    .await?;
+                self.await_steer_row(&session_ref, &send_id, &mut _guard, send_gate, reply)
+                    .await
             }
         }
+    }
+
+    /// An ordered steer chosen for a running turn (say, one waiting on a held tool
+    /// call) must have its row written before that turn's next model step, or the step
+    /// goes out without it. The row is written only after the shim stages the steer, so
+    /// the send waits for that, at most [`STEER_ROW_WAIT`], holding neither the session
+    /// lock nor the send gate, and waking on the session's change signal. It answers
+    /// from the records as they stand when the wait ends: `pending` while the steer
+    /// waits for its step, the retraction if it was retracted meanwhile. When the bound
+    /// passes, observation's rule takes over: the row is never posted once the turn's
+    /// loop has stopped, and the steer returns to the queue instead.
+    async fn await_steer_row(
+        &self,
+        session_ref: &str,
+        send_id: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        send_gate: tokio::sync::OwnedMutexGuard<()>,
+        reply: Value,
+    ) -> Result<Value, Refusal> {
+        // Subscribed before the first check, so no change after it is missed.
+        let mut changes = self.store.changes(session_ref);
+        if !self.steer_row_awaited(session_ref, send_id, true)? {
+            return Ok(reply);
+        }
+        drop(guard.take());
+        drop(send_gate);
+        let deadline = tokio::time::Instant::now() + STEER_ROW_WAIT;
+        while self.steer_row_awaited(session_ref, send_id, false)? {
+            match tokio::time::timeout_at(deadline, changes.changed()).await {
+                Ok(Ok(())) => {}
+                // The bound passed, or the runner is shutting down.
+                _ => break,
+            }
+        }
+        *guard = Some(self.lock(session_ref).await);
+        self.recorded_reply(session_ref, send_id)
+    }
+
+    /// Whether `send_id` is an ordered steer chosen for an active run whose row has not
+    /// been handed to the host. `chosen_now` also requires the run to be active, which
+    /// only the first check needs: a steer reserved ahead of an idle owner's input never
+    /// waits.
+    fn steer_row_awaited(
+        &self,
+        session_ref: &str,
+        send_id: &str,
+        chosen_now: bool,
+    ) -> Result<bool, Refusal> {
+        let (send, run) = self.store.snapshot(session_ref, |tx| {
+            let send: Option<SendRecord> = tx.send(send_id)?;
+            let run: Option<RunRecord> = match &send {
+                Some(send) => tx.run(&send.run_id)?,
+                None => None,
+            };
+            Ok((send, run))
+        })?;
+        let Some(send) = send else {
+            return Ok(false);
+        };
+        let waiting = send.state == SendState::Accepted
+            && send.delivery == "steer"
+            && send.ordered.is_some()
+            && send
+                .delivered
+                .as_ref()
+                .is_none_or(|d| d.r#as == delivered_as::PENDING)
+            && !self.handed(&send);
+        Ok(waiting && (!chosen_now || run.is_some_and(|run| run.state == "active")))
     }
 
     #[allow(clippy::too_many_arguments)]

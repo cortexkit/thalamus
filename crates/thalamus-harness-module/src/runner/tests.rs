@@ -638,6 +638,34 @@ impl Fixture {
                     dispatch.await
                 }
             }
+        } else if method == "session.send" && binding.session_ref().is_ok() {
+            // A connected plugin stages a steer's watch offer while the send that made
+            // it waits for the steer's row, so emulate that alongside the send. Both run
+            // in this one task: staging waiting for the session lock must not stop the
+            // send from being polled.
+            let session_ref = binding.session_ref().unwrap();
+            let mut changes = self.runner.store.changes(&session_ref);
+            let done = tokio::sync::Notify::new();
+            let send = async {
+                let result = (&mut dispatch).await;
+                done.notify_one();
+                result
+            };
+            let stage = async {
+                let mut staged = std::collections::BTreeSet::new();
+                loop {
+                    tokio::select! {
+                        changed = changes.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            Box::pin(self.stage_new_offers(&session_ref, &mut staged)).await;
+                        }
+                        _ = done.notified() => return,
+                    }
+                }
+            };
+            tokio::join!(Box::pin(send), Box::pin(stage)).0
         } else {
             dispatch.await
         };
@@ -665,6 +693,36 @@ impl Fixture {
             }
         }
         reply
+    }
+    /// Stage the window's steer offers not staged yet, as the plugin does when the
+    /// runner's watch offers them.
+    async fn stage_new_offers(
+        &self,
+        session_ref: &str,
+        staged: &mut std::collections::BTreeSet<String>,
+    ) {
+        let Ok((_, state)) = self.runner.window_state(session_ref, None) else {
+            return;
+        };
+        let fresh: Vec<String> = state.fields["pending_steers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|offer| offer["id"].as_str().map(str::to_owned))
+            .filter(|id| !staged.contains(id))
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        staged.extend(fresh.iter().cloned());
+        self.batch_for(
+            session_ref,
+            vec![crate::bridge::shim_v4::Step {
+                staged: fresh,
+                ..Default::default()
+            }],
+        )
+        .await;
     }
     pub fn sessions_written(&self) -> i64 {
         self.store

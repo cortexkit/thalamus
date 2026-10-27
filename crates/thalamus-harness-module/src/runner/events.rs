@@ -1049,6 +1049,52 @@ impl Runner {
                 })?;
                 changed_sends.push(index);
             }
+            // An ordered steer joins a model loop that is still running. OpenCode stores a
+            // no-reply row without restarting a stopped loop, so a row posted after the
+            // loop stopped would never reach the model; it would also become the run's
+            // newest input, which no answer follows, so the run would never read as
+            // finished. Until
+            // its row is handed to the host, a steer whose run has ended, or whose host is
+            // idle or gone (other than ahead of the owner input it is reserved for), cannot
+            // land now: it expires if it carries an expiry, and otherwise returns to the
+            // queue for a later run. While the host's state is unknown it waits.
+            if send.delivery == "steer" && send.ordered.is_some() {
+                let receipt = self
+                    .ledger
+                    .lock()
+                    .map_err(|_| "ledger mutex poisoned")?
+                    .record(&DeliveryId(send.delivery_id.clone()))?;
+                if receipt
+                    .as_ref()
+                    .is_none_or(|receipt| receipt.state == ReceiptState::Accepted)
+                {
+                    let reserved = starting
+                        .as_ref()
+                        .is_some_and(|(_, run)| *run == send.run_id);
+                    let run_live = runs
+                        .iter()
+                        .any(|run| run.run_id == send.run_id && !run.terminal());
+                    let stopped = !run_live
+                        || (matches!(state, host::HostState::Idle | host::HostState::Ended)
+                            && !reserved);
+                    if stopped {
+                        self.requeue_unlanded_steer(
+                            session_ref,
+                            send,
+                            receipt.as_ref(),
+                            &mut runs,
+                            &mut changed_runs,
+                            &mut events,
+                            now,
+                        )?;
+                        changed_sends.push(index);
+                        continue;
+                    }
+                    if state != host::HostState::Busy && !reserved {
+                        continue;
+                    }
+                }
+            }
             if send.delivery == "steer" && send.ordered.as_ref().is_some_and(|order| !order.staged)
             {
                 if let Some(request) = send
@@ -1915,6 +1961,84 @@ impl Runner {
                 runner.sweep().await;
             }
         })
+    }
+}
+
+impl Runner {
+    /// Return `send`, an ordered steer chosen for a run whose model loop stopped before
+    /// the steer's row reached the host, to the queue, or expire it when it carries an
+    /// expiry. It leaves the run it was chosen for, and `receipt`, the reservation of
+    /// native ids made for it, is retired `no_longer_current`.
+    #[allow(clippy::too_many_arguments)]
+    fn requeue_unlanded_steer(
+        &self,
+        session_ref: &str,
+        send: &mut SendRecord,
+        receipt: Option<&Receipt>,
+        runs: &mut [RunRecord],
+        changed_runs: &mut BTreeSet<String>,
+        events: &mut Vec<Value>,
+        now: u64,
+    ) -> Result<(), Error> {
+        let left = send.run_id.clone();
+        let old_delivery = send.delivery_id.clone();
+        for run in runs
+            .iter_mut()
+            .filter(|run| run.steers.contains(&send.send_id))
+        {
+            run.steers.retain(|id| *id != send.send_id);
+            changed_runs.insert(run.run_id.clone());
+        }
+        if send
+            .ordered
+            .as_ref()
+            .is_some_and(|order| order.expires_at_ms.is_some())
+        {
+            send.state = SendState::Expired;
+            send.prompt = None;
+            events.push(json!({"event": "send_expired", "send_id": send.send_id}));
+        } else {
+            // The prompt left the send record once the reservation held it.
+            if send.prompt.is_none() {
+                send.prompt = receipt.map(|receipt| receipt.request.text.clone());
+            }
+            super::send::requeue_ordered_steer(send, session_ref);
+            events.push(json!({"event": "send_requeued", "send_id": send.send_id, "run_id": left}));
+        }
+        let in_memory = runs.iter().any(|run| run.run_id == left);
+        self.store.write(session_ref, |tx| {
+            tx.put_send(&send.send_id, send)?;
+            if send.state == SendState::Accepted {
+                tx.copy_send_uploads(&old_delivery, &send.delivery_id)?;
+            }
+            for run in runs.iter().filter(|run| changed_runs.contains(&run.run_id)) {
+                tx.put_run_state(&run.run_id, run)?;
+            }
+            // A run that already ended is no longer among the live runs.
+            if !in_memory {
+                if let Some(mut run) = tx.run_state::<RunRecord>(&left)? {
+                    if run.steers.contains(&send.send_id) {
+                        run.steers.retain(|id| *id != send.send_id);
+                        tx.put_run_state(&left, &run)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if receipt.is_some() {
+            self.ledger
+                .lock()
+                .map_err(|_| "ledger mutex poisoned")?
+                .transition(
+                    &DeliveryId(old_delivery),
+                    ReceiptState::NotSent {
+                        reason: NotSentReason::NoLongerCurrent,
+                    },
+                    Timestamp(now),
+                )?;
+        }
+        self.store.window_changed(session_ref);
+        Ok(())
     }
 }
 

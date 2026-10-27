@@ -569,3 +569,238 @@ async fn ordered_steer_written_but_never_carried_by_a_model_step_stays_unknown_a
         unknown
     );
 }
+
+/// A first run whose model step is held on a running tool call, as OpenCode shows it.
+fn held_tool_step(f: &Fixture) -> Value {
+    let parent = f
+        .host
+        .session(|s| serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"].clone());
+    let step = json!({
+        "info":{"id":"held-step", "role":"assistant", "parentID":parent, "time":{"created":5}},
+        "parts":[{"id":"held-part", "type":"tool", "callID":"held-call", "tool":"read", "state":{"status":"running", "input":{}}}]
+    });
+    f.host.push_raw(&step.to_string());
+    step
+}
+
+/// The tool call of [`held_tool_step`] finishes, and the host takes its next model step.
+fn release_held_tool(f: &Fixture, mut step: Value) {
+    step["info"]["finish"] = json!("tool-calls");
+    step["info"]["time"]["completed"] = json!(6);
+    step["parts"][0]["state"]["status"] = json!("completed");
+    step["parts"][0]["state"]["output"] = json!("tool finished");
+    let host_id = f.host.only();
+    let mut hosts = f.host.sessions.lock().unwrap();
+    let host = hosts.get_mut(&host_id).unwrap();
+    host.rows[1] = step.to_string();
+    host.model_requests += 1;
+}
+
+fn host_rows_with(f: &Fixture, text: &str) -> usize {
+    f.host
+        .session(|s| s.rows.iter().filter(|row| row.contains(text)).count())
+}
+
+/// `session.send` straight to the runner, without the fixture's plugin emulation.
+async fn send_alone(f: &Fixture, params: Value) -> Value {
+    let body = json!({"method": "session.send", "params": params}).to_string();
+    serde_json::from_str(&f.runner.dispatch(&owner(), body.as_bytes()).await.unwrap()).unwrap()
+}
+
+fn steer_record(f: &Fixture, wire_send_id: &str) -> SendRecord {
+    f.runner
+        .store
+        .read(&owner().session_ref().unwrap(), |tx| {
+            tx.sends::<SendRecord>()
+        })
+        .unwrap()
+        .into_iter()
+        .find(|send| send.send_id.contains(wire_send_id))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_ordered_steer_sent_during_a_held_call_is_written_before_its_reply_and_rides_the_next_step(
+) {
+    let f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("first", "first"))
+        .await
+        .unwrap();
+    let step = held_tool_step(&f);
+    let session_ref = owner().session_ref().unwrap();
+    // The plugin stages the steer's watch offer while the send waits; the reply is
+    // checked against the host's rows the moment the send answers.
+    let mut changes = f.runner.store.changes(&session_ref);
+    let done = tokio::sync::Notify::new();
+    let send = async {
+        let reply = send_alone(
+            &f,
+            json!({"send_id":"held-steer", "prompt":"steer while held", "delivery":["steer"]}),
+        )
+        .await;
+        let written = host_rows_with(&f, "steer while held");
+        done.notify_one();
+        (reply, written)
+    };
+    let stage = async {
+        let mut staged = std::collections::BTreeSet::new();
+        loop {
+            tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    f.stage_new_offers(&session_ref, &mut staged).await;
+                }
+                _ = done.notified() => return,
+            }
+        }
+    };
+    let ((reply, written), ()) = tokio::join!(send, stage);
+    assert_eq!(reply["state"], "pending", "{reply}");
+    assert_eq!(
+        written, 1,
+        "the send answered before the steer's row was written to the host"
+    );
+    // The held call is released right after the reply: the next model step carries
+    // the steer, once, into the run it joined.
+    release_held_tool(&f, step);
+    f.runner.observe(&session_ref).await;
+    f.confirm_step().await;
+    let delivered = status(&f, "held-steer").await;
+    assert_eq!(delivered["delivered"]["as"], "step", "{delivered}");
+    assert_eq!(delivered["run_id"], first["run_id"]);
+    assert_eq!(host_rows_with(&f, "steer while held"), 1);
+}
+
+#[tokio::test]
+async fn an_ordered_steer_whose_row_misses_the_wait_is_requeued_never_posted_after_the_loop_stops()
+{
+    let f = fixture();
+    f.call(&owner(), "session.send", send("first", "first"))
+        .await
+        .unwrap();
+    let step = held_tool_step(&f);
+    let session_ref = owner().session_ref().unwrap();
+    // No plugin stages the offer within the wait: the send answers pending.
+    let started = std::time::Instant::now();
+    let reply = send_alone(
+        &f,
+        json!({"send_id":"late-steer", "prompt":"steer staged late", "delivery":["steer"]}),
+    )
+    .await;
+    assert!(started.elapsed() >= std::time::Duration::from_secs(2));
+    assert_eq!(reply["state"], "pending", "{reply}");
+    assert_eq!(host_rows_with(&f, "steer staged late"), 0);
+    let chosen = steer_record(&f, "late-steer");
+    assert_eq!(chosen.delivery, "steer");
+    // The held call finishes and the loop stops with a final answer; only then does
+    // the plugin stage the offer.
+    release_held_tool(&f, step);
+    f.host.answer(&f.host.only(), "final answer", None);
+    f.stage_new_offers(&session_ref, &mut Default::default())
+        .await;
+    f.runner.observe(&session_ref).await;
+    assert_eq!(
+        host_rows_with(&f, "steer staged late"),
+        0,
+        "a steer row was posted after the host's loop stopped"
+    );
+    let requeued = steer_record(&f, "late-steer");
+    assert_eq!(
+        requeued.delivery, "",
+        "the steer did not return to the queue"
+    );
+    assert_ne!(requeued.delivery_id, chosen.delivery_id);
+    assert_eq!(
+        f.ledger
+            .lock()
+            .unwrap()
+            .record(&thalamus_harness::contract::DeliveryId(chosen.delivery_id))
+            .unwrap()
+            .unwrap()
+            .state,
+        thalamus_harness::ledger::ReceiptState::NotSent {
+            reason: thalamus_harness::ledger::NotSentReason::NoLongerCurrent
+        }
+    );
+    assert_eq!(status(&f, "late-steer").await["state"], "pending");
+    // The owner's next turn is the next boundary: the steer goes out ahead of it and
+    // rides that run's first step.
+    f.call(&owner(), "session.send", send("next turn", "next"))
+        .await
+        .unwrap();
+    f.confirm_step().await;
+    let next = status(&f, "next").await;
+    assert!(next["run_id"].is_string(), "{next}");
+    let delivered = status(&f, "late-steer").await;
+    assert_eq!(delivered["delivered"]["as"], "step", "{delivered}");
+    assert_eq!(delivered["run_id"], next["run_id"]);
+    assert_eq!(host_rows_with(&f, "steer staged late"), 1);
+}
+
+#[tokio::test]
+async fn an_ordered_steer_with_an_expiry_expires_when_its_loop_stops_before_its_row() {
+    let f = fixture();
+    f.call(&owner(), "session.send", send("first", "first"))
+        .await
+        .unwrap();
+    let step = held_tool_step(&f);
+    let session_ref = owner().session_ref().unwrap();
+    let reply = send_alone(
+        &f,
+        json!({"send_id":"expiring-steer", "prompt":"steer with expiry", "delivery":["steer"], "expires_at_ms": 9_000_000_000_u64}),
+    )
+    .await;
+    assert_eq!(reply["state"], "pending", "{reply}");
+    release_held_tool(&f, step);
+    f.host.answer(&f.host.only(), "final answer", None);
+    f.stage_new_offers(&session_ref, &mut Default::default())
+        .await;
+    f.runner.observe(&session_ref).await;
+    assert_eq!(status(&f, "expiring-steer").await["state"], "expired");
+    assert_eq!(host_rows_with(&f, "steer with expiry"), 0);
+}
+
+#[tokio::test]
+async fn a_steer_waiting_for_its_row_holds_neither_the_session_lock_nor_the_send_gate() {
+    let f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("first", "first"))
+        .await
+        .unwrap();
+    held_tool_step(&f);
+    let session_ref = owner().session_ref().unwrap();
+    let body = json!({"method":"session.send", "params": {"send_id":"waiting-steer", "prompt":"steer that waits", "delivery":["steer"]}}).to_string();
+    let steer_owner = owner();
+    let waiting = f.runner.dispatch(&steer_owner, body.as_bytes());
+    tokio::pin!(waiting);
+    // The steer send reaches its wait for the row, which nothing stages.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), &mut waiting)
+            .await
+            .is_err(),
+        "the steer send answered without waiting for its row"
+    );
+    assert!(
+        f.runner.try_lock(&session_ref).is_some(),
+        "the session lock is held while a steer waits for its row"
+    );
+    let bound = std::time::Duration::from_millis(1000);
+    let head_body = json!({"method":"session.head","params":{}}).to_string();
+    let head = tokio::time::timeout(bound, f.runner.dispatch(&steer_owner, head_body.as_bytes()))
+        .await
+        .expect("session.head waited behind a steer's wait")
+        .unwrap();
+    let head: Value = serde_json::from_str(&head).unwrap();
+    assert_eq!(head["last_run_state"]["run_id"], first["run_id"]);
+    // Another send is not serialized behind the wait either.
+    let other = json!({"method":"session.send","params":{"send_id":"queued-behind","prompt":"queued","delivery":"queue"}}).to_string();
+    tokio::time::timeout(bound, f.runner.dispatch(&steer_owner, other.as_bytes()))
+        .await
+        .expect("a concurrent send waited behind a steer's wait")
+        .unwrap();
+    let reply: Value = serde_json::from_str(&waiting.await.unwrap()).unwrap();
+    assert_eq!(reply["state"], "pending", "{reply}");
+}

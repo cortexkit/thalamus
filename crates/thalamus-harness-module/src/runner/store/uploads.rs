@@ -202,6 +202,23 @@ impl Tx<'_> {
         }
         Ok(())
     }
+    /// Name `from`'s uploads under the delivery `to` too: a send handed over under a new
+    /// delivery id carries the same files.
+    pub(crate) fn copy_send_uploads(&self, from: &str, to: &str) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_upload_send
+             SELECT session_ref, ?3, uploads FROM harness_runner_upload_send
+             WHERE session_ref=?1 AND delivery_id=?2",
+            params![self.session_ref, from, to],
+        )?;
+        self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_upload_digest
+             SELECT session_ref, sha256, upload_id, ?3 FROM harness_runner_upload_digest
+             WHERE session_ref=?1 AND delivery_id=?2",
+            params![self.session_ref, from, to],
+        )?;
+        Ok(())
+    }
     /// The uploads with digest `sha256` that a send named, with that send's delivery.
     pub(crate) fn sent_uploads_with_digest(
         &self,
