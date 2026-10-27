@@ -1291,3 +1291,34 @@ async fn an_oversized_live_payload_refuses_by_name_and_ends_its_run() {
         "message_too_large"
     );
 }
+
+/// The plugin reports a batch its transport refused as over the request limit in
+/// a batch that carries only that refusal; the waiting run ends by that name.
+#[tokio::test]
+async fn a_body_limit_refusal_batch_ends_the_waiting_run_by_name() {
+    let f = fixture();
+    let (started, _) = active(&f).await;
+    let (bridge, launch) = super::step_cost_wiring::runner_bridge(&f, &key()).await;
+    let session = f.runner.session(&key()).unwrap().unwrap();
+    let mut request = super::step_cost_wiring::envelope(4);
+    request["lineage"] = json!(session.lineage);
+    request["messages"] = json!([]);
+    request["steps"] = json!([]);
+    request["refusal"] =
+        json!({"reason":"body_limit","detail":"a window batch exceeded the shim request limit"});
+    let (_, reply) = super::step_cost_wiring::post(
+        &bridge.url,
+        &launch.token,
+        crate::bridge::shim_v4::BATCH,
+        &request.to_string(),
+    )
+    .await;
+    assert_eq!(reply["accepted"], true, "{reply}");
+    let status = call(&f, "run.status", json!({"run_id":started["run_id"]})).await;
+    assert_eq!(status["state"], "interrupted", "{status}");
+    assert_eq!(status["reason"], "body_limit", "{status}");
+    assert_eq!(
+        f.runner.open(&key()).await.unwrap().fields["refusal"]["reason"],
+        "body_limit"
+    );
+}

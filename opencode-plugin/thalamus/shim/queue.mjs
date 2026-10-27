@@ -7,6 +7,8 @@ export const CHUNK_BYTES = 1024 * 1024 - 4096;
 // The chunk route binds every upload to a message id. An uploaded steps array is
 // bound to this fixed id, which the module requires when it resolves the batch.
 export const STEPS_UPLOAD_MID = "steps";
+// The transport's own refusal of a request over its body limit (transport.mjs).
+const BODY_LIMIT = "body_limit";
 
 // Evidence filtering copies Steps. Keep their identity out of the payload while
 // retaining it across those copies, so a replay is not another model render.
@@ -38,6 +40,8 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
   let scheduled = false;
   let closed = false;
   let refusal;
+  // A body_limit refusal waiting to be reported to the module.
+  let bodyLimit = null;
   let retry;
   let retryDelay = retryMs;
   let needsProbe = false;
@@ -106,6 +110,17 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
         const reply = await client.probe();
         if (reply.accepted === false) throw new Error(reply.reason ?? "unreachable");
         available();
+      }
+      if (bodyLimit) {
+        // Report the refusal in a batch that carries nothing else, so the module
+        // ends the waiting run by name. Then stop, as for message_too_large.
+        const reply = await client.batch({ lineage, base: cursor, messages: [], steps: [], refusal: bodyLimit });
+        if (reply.accepted !== true) throw Object.assign(new Error(reply.reason ?? "invalid_ack"), { code: reply.reason });
+        bodyLimit = null;
+        refusal = BODY_LIMIT;
+        acknowledge(reply);
+        push({ accepted: false, reason: BODY_LIMIT });
+        return;
       }
       let pending = overflow ? replayNow() : latest;
       latest = null;
@@ -268,6 +283,13 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
         if (!pending && snapshot && !report && renderReports.size) pending = withRenders({ messages: [], steps: [] });
       }
     } catch (error) {
+      // The transport refuses an over-limit request before sending it. The same
+      // bytes fail on every retry, so it is not an outage to wait out: messages and
+      // steps above the chunk bound are already uploaded, and anything still too
+      // large ends the run by name instead of retrying it forever.
+      if (error?.code === BODY_LIMIT && !bodyLimit) {
+        bodyLimit = { reason: BODY_LIMIT, detail: "a window batch exceeded the shim request limit" };
+      }
       if (!closed) {
         overflow = true;
         needsProbe = true;
@@ -303,7 +325,8 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
       lineage = state.lineage;
       cursor = state.acked ? { mid: state.acked.mid, ordinal: state.acked.ordinal } : null;
       bounds = { ...bounds, ...state.bounds };
-      refusal = state.reason === "message_too_large" ? state.reason : null;
+      refusal = state.reason === "message_too_large" ? state.reason
+        : state.refusal?.reason === BODY_LIMIT ? BODY_LIMIT : null;
       available();
     },
     available,

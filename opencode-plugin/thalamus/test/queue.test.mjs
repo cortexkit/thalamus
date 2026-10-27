@@ -709,3 +709,50 @@ for (const uploadedMessage of [false, true]) test(uploadedMessage
   }
   await immediate();
 });
+
+// Refusal details are not chunked, so an oversized one makes a batch the
+// transport refuses on every retry. The queue must report that refusal by name
+// once and stop, not back off and retry the same bytes forever.
+test("a_batch_over_the_body_limit_ends_the_run_by_name_instead_of_retrying", async () => {
+  const batches = [];
+  const server = createServer(async (request, response) => {
+    const url = new URL(request.url, "http://localhost");
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const value = request.method === "GET" ? Object.fromEntries(url.searchParams) : JSON.parse(Buffer.concat(chunks));
+    const reply = { protocol_version: 4, request_id: value.request_id };
+    if (url.pathname.endsWith("open")) Object.assign(reply, { lineage: "l", acked: null, render_tags: false });
+    else if (url.pathname.endsWith("watch")) return;
+    else {
+      batches.push(value);
+      Object.assign(reply, { accepted: true, assigned: value.messages.map((m, i) => ({ mid: m.mid, ordinal: i })) });
+    }
+    response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(reply));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const pushes = [];
+  const connection = connect({ origin: `http://127.0.0.1:${server.address().port}`, token: "secret" }, "session/a",
+    { push: (state) => pushes.push(state) });
+  try {
+    await connection.open();
+    connection.enqueue({ lineage: "l", messages: [message("m")], steps: [{ included_through_mid: "m" }],
+      refusal: { reason: "host_compaction_enabled", detail: "x".repeat(2 * 1024 * 1024) } });
+    const until = Date.now() + 5000;
+    while (!batches.some((batch) => batch.refusal?.reason === "body_limit")) {
+      assert.ok(Date.now() < until, "the body_limit refusal never reached the module");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    // Give a retrying queue time to try again: none may follow the refusal.
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    assert.deepEqual(batches.map((batch) => [batch.messages.length, batch.steps.length, batch.refusal?.reason]),
+      [[0, 0, "body_limit"]], "the refusal travels alone and nothing is resent after it");
+    assert.equal(pushes.filter((state) => state.error === "body_limit").length, 1, "the oversized batch was tried once");
+    assert.ok(pushes.some((state) => state.reason === "body_limit"));
+  } finally {
+    connection.close();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+  await immediate();
+});
