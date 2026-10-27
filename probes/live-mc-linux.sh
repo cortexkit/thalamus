@@ -109,8 +109,10 @@ export THALAMUS_OPENCODE_BINS="$work/opencode-owned"
 # A full run, not the optional fold-only diagnostic, is this lane's verdict.
 unset MC_LIVE_FOLD_ONLY
 set +e
+# LIVE_MC_TEST picks the scenario: the default compaction run, or
+# live_head_move_with_magic_context (also needs MC_MOVE_SEED, Magic Context's fixture folder).
 cargo test --locked --manifest-path "$probe/Cargo.toml" -j "$jobs" \
-    --test compaction_live live_compaction_with_magic_context -- \
+    --test compaction_live "${LIVE_MC_TEST:-live_compaction_with_magic_context}" -- \
     --ignored --exact --nocapture --test-threads=1 2>&1 | tee "$evidence/live.log"
 status=${PIPESTATUS[0]}
 set -e

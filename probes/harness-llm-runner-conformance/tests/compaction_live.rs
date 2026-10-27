@@ -2501,3 +2501,321 @@ async fn live_compaction_with_magic_context() {
         "live compaction run failed: {failures:?}"
     );
 }
+
+/// Warnings and errors from the harness module's log, the head's own OpenCode log and
+/// Magic Context's log, printed when the head's turn doesn't complete.
+fn print_head_diagnostics(rig: &mc_rig::Rig, head: &Path) {
+    fn logs(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                logs(&path, out);
+            } else if path.extension().is_some_and(|e| e == "log") {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    logs(&rig.root.join("data/cortexkit/thalamus-harness/logs"), &mut files);
+    logs(&head.join("data/opencode/log"), &mut files);
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                line.contains("WARN") || line.contains("ERROR") || line.contains("error")
+            })
+            .collect();
+        eprintln!("diagnostics {} ({} lines):", file.display(), lines.len());
+        for line in lines.iter().rev().take(40).rev() {
+            eprintln!("  {}", line.chars().take(400).collect::<String>());
+        }
+    }
+    for needle in ["setup", "Setup", "refus", "error"] {
+        for line in rig.mc_log_lines(needle).into_iter().rev().take(15) {
+            eprintln!("ck-mc {needle}: {}", line.chars().take(400).collect::<String>());
+        }
+    }
+}
+
+/// A head that standalone Magic Context already compacted moves to mode 3 and starts on
+/// this runner, end to end. Magic Context's fixture holds standalone state for one
+/// session (40 tags, one summary through its marker). OpenCode's own `opencode import`
+/// writes that session, Magic Context's real `offline move-session` moves it, and the
+/// runner then starts the head from its copied database, as `harness.host_start` does
+/// for a real head. The first read must start at the marker (Magic Context's cut) and
+/// number the first counted part after the move's checkpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the live-compaction inputs plus MC_MOVE_SEED; see README"]
+async fn live_head_move_with_magic_context() {
+    const NATIVE: &str = "ses_0a1b2c3d4ffeHeadSeedTest01";
+    const CUT: &str = "msg_0a1b2c3d3001HeadMarker0001";
+    const SUMMARY: &str = "msg_0a1b2c3d4001HeadSummary001";
+    const CHECKPOINT: u64 = 40;
+    let seed = PathBuf::from(
+        std::env::var_os("MC_MOVE_SEED").expect("set MC_MOVE_SEED to Magic Context's fixture folder"),
+    );
+    for (file, sha256) in [
+        ("context.db", "074df20272b2ec3bce5e5f28bc45a0068df0f7e0fdc12b0f5b51ae41bd3bf61b"),
+        ("store.db", "0492df263daf354ef45cf81b6ec8a6c8ffd067f1ebb5b89f944da155a346b39c"),
+        ("opencode-session.json", "bc39d399f66a2ea4e2a501bb0f3f81f4794d42263db698a581615d8d013a6851"),
+    ] {
+        assert_eq!(mc_rig::sha256_file(&seed.join(file)), sha256, "unexpected {file}");
+    }
+    let opencode = PathBuf::from(
+        std::env::var("THALAMUS_OPENCODE_BINS")
+            .expect("set THALAMUS_OPENCODE_BINS")
+            .split(':')
+            .next()
+            .unwrap(),
+    );
+    let inputs = mc_rig::Inputs::from_env(opencode.clone());
+    let mc = inputs.mc.clone();
+    let scratch = std::env::var_os("THALAMUS_CONFORMANCE_SCRATCH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".scratch"));
+    crash::private_dir(&scratch).unwrap();
+    let run = tempfile::Builder::new()
+        .prefix("mc-move-")
+        .tempdir_in(&scratch)
+        .unwrap();
+    let root = run.path().join("stack");
+    mc_rig::Rig::prepare(&root);
+
+    // 1. The person's session, written by OpenCode's own import in the project folder,
+    // so the session's directory is the project the route names.
+    let person = run.path().join("person");
+    for dir in ["home", "config/opencode", "data", "state", "cache", "tmp"] {
+        std::fs::create_dir_all(person.join(dir)).unwrap();
+    }
+    std::fs::write(
+        person.join("config/opencode/opencode.json"),
+        json!({"autoupdate": false, "compaction": {"auto": false, "prune": false}}).to_string(),
+    )
+    .unwrap();
+    let imported = std::process::Command::new(&opencode)
+        .arg("import")
+        .arg(seed.join("opencode-session.json"))
+        .current_dir(root.join("project"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", person.join("home"))
+        .env("XDG_CONFIG_HOME", person.join("config"))
+        .env("XDG_DATA_HOME", person.join("data"))
+        .env("XDG_STATE_HOME", person.join("state"))
+        .env("XDG_CACHE_HOME", person.join("cache"))
+        .env("TMPDIR", person.join("tmp"))
+        .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
+        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+        .env("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true")
+        .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&imported.stdout);
+    assert!(
+        imported.status.success() && stdout.contains(&format!("Imported session: {NATIVE}")),
+        "opencode import failed ({}):\n{stdout}\n{}",
+        imported.status,
+        String::from_utf8_lossy(&imported.stderr)
+    );
+
+    // 2. The head's folder holds a copy of that database, as seeding a head leaves it.
+    let head = root
+        .join("data/cortexkit/thalamus-harness")
+        .join(format!("launch-head-{NATIVE}"));
+    let data = head.join("data/opencode");
+    std::fs::create_dir_all(&data).unwrap();
+    for dir in [root.join("data/cortexkit/thalamus-harness"), head.clone(), head.join("data"), data.clone()] {
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    }
+    let source = std::fs::read_dir(person.join("data/opencode"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("opencode") && name.ends_with(".db")
+        })
+        .expect("the imported database");
+    let head_db = data.join("opencode.db");
+    rusqlite::Connection::open(&source)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [head_db.to_string_lossy().as_ref()])
+        .unwrap();
+
+    // 3. Magic Context's own offline move, on copies of its stores, before it starts.
+    let moved = run.path().join("mc-move");
+    std::fs::create_dir_all(&moved).unwrap();
+    for file in ["context.db", "store.db"] {
+        std::fs::copy(seed.join(file), moved.join(file)).unwrap();
+    }
+    let move_out = std::process::Command::new(&mc)
+        .args(["offline", "move-session", "--session", NATIVE, "--opencode-db"])
+        .arg(&head_db)
+        .arg("--context-db")
+        .arg(moved.join("context.db"))
+        .arg("--store-db")
+        .arg(moved.join("store.db"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", person.join("home"))
+        .output()
+        .unwrap();
+    let move_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&move_out.stdout),
+        String::from_utf8_lossy(&move_out.stderr)
+    );
+    eprintln!("move: {move_text}");
+    assert!(
+        move_out.status.success()
+            && move_text.contains("SESSION MOVED")
+            && move_text.contains(&format!("checkpoint={CHECKPOINT}"))
+            && move_text.contains(&format!("cut={CUT}")),
+        "the offline move failed: {move_text}"
+    );
+
+    // 4. The stack on the moved stores, and the head started and adopted as core does.
+    let model = mc_model::Model::start(WINDOW);
+    model
+        .shared
+        .lock()
+        .unwrap()
+        .windows
+        .insert(mc_rig::HISTORIAN_MODEL.into(), mc_rig::HISTORIAN_WINDOW);
+    let rig = mc_rig::Rig::start_with(
+        inputs,
+        &root,
+        &model.address,
+        WINDOW,
+        OUTPUT,
+        Some(mc_rig::McStores {
+            context: moved.join("context.db"),
+            store: moved.join("store.db"),
+        }),
+    )
+    .await;
+    let outcome = tokio::time::timeout(Duration::from_secs(900), async {
+        rig.wait_for_mc_bus(Duration::from_secs(60))
+            .await
+            .expect("Magic Context's bus never connected");
+        let route = rig.route(NATIVE).await;
+        let started = call(
+            &route,
+            "harness.host_start",
+            json!({"send_id": "start", "plan": plan(None), "model": {"provider": "fake", "model": "fake"}}),
+        )
+        .await
+        .expect("host start");
+        assert_eq!(started["started"], true, "{started}");
+        call(&route, "session.adopt", json!({"send_id": "adopt", "plan": plan(None)}))
+            .await
+            .expect("adopt");
+        let (_, _, status) = turn(&route, "HEAD_TURN after the move", "head-turn", false).await;
+        if state_of(&status) != "completed" {
+            print_head_diagnostics(&rig, &head);
+        }
+        assert_eq!(state_of(&status), "completed", "{status:?}");
+
+        // 5. One Setup, a first read from Magic Context's cut, and numbering after the
+        // move's checkpoint.
+        let session_ref = runner_sessions(&rig)
+            .into_iter()
+            .next()
+            .expect("the head's runner session")
+            .0;
+        let setups = setup_rows(&rig, &session_ref);
+        eprintln!("setups: {setups:?}");
+        assert_eq!(setups.len(), 1, "{setups:?}");
+        let page = read_all(&route).await.expect("first read");
+        let mids: Vec<&str> = page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["mid"].as_str().unwrap_or_default())
+            .collect();
+        eprintln!("first read: {mids:?}");
+        assert_eq!(mids.first(), Some(&CUT), "the window doesn't start at Magic Context's cut");
+        assert_eq!(mids.get(1), Some(&SUMMARY), "{mids:?}");
+        assert!(
+            !mids.iter().any(|mid| mid.starts_with("msg_0a1b2c3d1001") || mid.starts_with("msg_0a1b2c3d2001")),
+            "the old turn before the cut is readable: {mids:?}"
+        );
+        let numbers: Vec<u64> = tags_of(&page)
+            .values()
+            .filter_map(|(_, tag)| tag.as_deref())
+            .filter_map(|tag| tag.trim_matches('§').parse().ok())
+            .collect();
+        eprintln!("tag numbers: {numbers:?}");
+        assert_eq!(
+            numbers.iter().min().copied(),
+            Some(CHECKPOINT + 1),
+            "numbering doesn't continue after the move's checkpoint: {numbers:?}"
+        );
+        // Magic Context bound its imported summary to this read: it logs the import,
+        // clears the pending move from its compaction state, and rewrites the summary
+        // in terms of this runner's messages, ending at the cut.
+        // It binds on its own first completed read of the session, which follows the
+        // turn's change notice, so wait for it rather than checking at once.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        let imported = loop {
+            let imported = rig.mc_log_lines("moved standalone session imported");
+            if !imported.is_empty() || std::time::Instant::now() >= deadline {
+                break imported;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        };
+        eprintln!("ck-mc import: {imported:?}");
+        if imported.is_empty() {
+            for needle in ["moved", "standalone", "move", "WARN", "ERROR"] {
+                for line in rig.mc_log_lines(needle).into_iter().rev().take(10) {
+                    eprintln!("ck-mc {needle}: {}", line.chars().take(400).collect::<String>());
+                }
+            }
+        }
+        assert!(!imported.is_empty(), "ck-mc never logged the moved session's import");
+        let read_only = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let store = rig
+            .stores_with("mc_async_compaction")
+            .into_iter()
+            .next()
+            .expect("ck-mc's store");
+        let states: Vec<String> = {
+            let conn = rusqlite::Connection::open_with_flags(&store, read_only).unwrap();
+            let mut query = conn.prepare("SELECT state_json FROM mc_async_compaction").unwrap();
+            query.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        for state in &states {
+            let state: Value = serde_json::from_str(state).unwrap_or(Value::Null);
+            assert!(
+                state["standalone_move"]["pending"].is_null(),
+                "the move is still pending after the first read: {state}"
+            );
+        }
+        let ends: Vec<String> = {
+            let conn = rusqlite::Connection::open_with_flags(
+                rig.root.join("data/cortexkit/magic-context/context.db"),
+                read_only,
+            )
+            .unwrap();
+            let mut query = conn.prepare("SELECT end_message_id FROM compartments").unwrap();
+            query
+                .query_map([], |row| row.get::<_, Option<String>>(0))
+                .unwrap()
+                .filter_map(Result::unwrap)
+                .collect()
+        };
+        eprintln!("compartment ends: {ends:?}");
+        assert!(
+            ends.iter().any(|end| end == CUT),
+            "no summary was bound ending at the cut: {ends:?}"
+        );
+    })
+    .await;
+    rig.stop();
+    let kept = run.keep();
+    eprintln!("private run folder {}", kept.display());
+    assert!(outcome.is_ok(), "the head move scenario timed out");
+}

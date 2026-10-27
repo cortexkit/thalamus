@@ -27,8 +27,8 @@ use std::{
 /// Source revision and schema fences replace the staged Mach-O checksum: a Linux
 /// build of the same source has different bytes. The fixture is still checked by
 /// checksum and only ever copied, never opened in place.
-pub const MC_REVISION: &str = "7d33f2de9277ca60be9bd93856a276e8a986a55d";
-pub const MC_VERSION: &str = "ck-mc 0.49.19";
+pub const MC_REVISION: &str = "078697b20a13171633660c788fd5b7be20404f8c";
+pub const MC_VERSION: &str = "ck-mc 0.49.23";
 pub const MC_FENCES: &str = "context.db=103 store.db=74";
 pub const MC_FIXTURE_SHA256: &str =
     "81db0c89e2d689e1a8db68e71ed701293a323d3778b2d6d3e078378f672d860f";
@@ -47,6 +47,8 @@ pub const HISTORIAN_WINDOW: u64 = 200_000;
 /// two points (its default is 65); low, so the probe's short session folds.
 pub const EXECUTE_THRESHOLD_PERCENTAGE: u64 = 20;
 pub const SCOPE_REF: &str = "conformance";
+/// Where ck-mc opens its own store under the rig's data home, relative to the run root.
+pub const MC_STORE_PATH: &str = "data/cortexkit/magic-context/store.db";
 
 pub fn sha256_file(path: &Path) -> String {
     format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()))
@@ -209,6 +211,14 @@ fn children(root: &Path) -> Vec<(String, i32)> {
         .collect()
 }
 
+/// Magic Context stores a run starts on in place of the context fixture: a
+/// `context.db` and ck-mc's `store.db`, both already prepared (for example by
+/// `ck-mc offline move-session`). They're copied, never opened in place.
+pub struct McStores {
+    pub context: PathBuf,
+    pub store: PathBuf,
+}
+
 impl Rig {
     pub async fn start(
         inputs: Inputs,
@@ -217,6 +227,12 @@ impl Rig {
         window: u64,
         output: u64,
     ) -> Arc<Self> {
+        Self::start_with(inputs, root, model_address, window, output, None).await
+    }
+
+    /// The folders a run uses, created before anything starts, so a test can seed a
+    /// project or a module's data before the daemon launches.
+    pub fn prepare(root: &Path) {
         private_dir(root).unwrap();
         for name in [
             "home",
@@ -232,6 +248,9 @@ impl Rig {
         ] {
             private_dir(&root.join(name)).unwrap();
         }
+        if root.join("project/.git").exists() {
+            return;
+        }
         let initialized = Command::new("git")
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
@@ -244,10 +263,33 @@ impl Rig {
             initialized.success(),
             "could not isolate the scratch project"
         );
-        // Magic Context opens a copy of the fixture; the original is never opened.
-        let store = root.join("data/cortexkit/magic-context/context.db");
-        std::fs::copy(&inputs.fixture, &store).unwrap();
-        assert_eq!(sha256_file(&store), MC_FIXTURE_SHA256);
+    }
+
+    /// Start a run, with Magic Context on `stores` when given and on a copy of the
+    /// context fixture otherwise.
+    pub async fn start_with(
+        inputs: Inputs,
+        root: &Path,
+        model_address: &str,
+        window: u64,
+        output: u64,
+        stores: Option<McStores>,
+    ) -> Arc<Self> {
+        Self::prepare(root);
+        // Magic Context opens a copy of its stores; the originals are never opened.
+        let context = root.join("data/cortexkit/magic-context/context.db");
+        match stores {
+            Some(stores) => {
+                std::fs::copy(&stores.context, &context).unwrap();
+                let store = root.join(MC_STORE_PATH);
+                std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+                std::fs::copy(&stores.store, &store).unwrap();
+            }
+            None => {
+                std::fs::copy(&inputs.fixture, &context).unwrap();
+                assert_eq!(sha256_file(&context), MC_FIXTURE_SHA256);
+            }
+        }
         let bus = BusServer::start(BusOptions::default())
             .await
             .expect("private NATS bus (needs nats-server >= 2.10)");
