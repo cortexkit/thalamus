@@ -229,7 +229,7 @@ pub fn describe() -> Value {
 /// host enforces it, so an owner never sends a limit that would be refused.
 pub fn describe_with(limits: host::RunLimitSupport) -> Value {
     let mut value = serde_json::to_value(describe_contract(limits)).expect("role.describe is JSON");
-    value["extensions"] = json!([DELETE_EXTENSION]);
+    value["extensions"] = json!([DELETE_EXTENSION, HOST_START_EXTENSION]);
     value
 }
 

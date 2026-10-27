@@ -806,7 +806,10 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
         Some("admission")
     );
     assert_eq!(decoded.steer_receipt(), "confirm");
-    assert_eq!(value["extensions"], json!(["harness.delete"]));
+    assert_eq!(
+        value["extensions"],
+        json!(["harness.delete", "harness.host_start"])
+    );
     // Every op listed is one this module answers, and every op a declared group needs
     // is listed.
     for (group, ops) in cortexkit_role_llm_runner::capabilities::GROUPS {
