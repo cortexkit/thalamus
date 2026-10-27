@@ -153,7 +153,7 @@ requests and `proxy.status` are scanned for the planted secret. The test require
 an active daemon log, checks every owned Codex identity is gone after stop,
 checks the operator's Codex config/auth file digests are unchanged, and refuses
 port 9999. No connection to that port is made. The test prints private evidence
-paths; the script retains build/test and mutation logs under
+paths; the script retains build/test logs under
 `.cortexkit/internal-docs/investigations/codex-gateway-conformance/` (not `target/`).
 
 The `codex-conformance-*` checks are Mac-only. To prove one of them guards what it

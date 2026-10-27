@@ -1035,10 +1035,25 @@ pub fn render_with<L: RenderLookup>(
                 let Some((index, tool)) = lookup.part(mid, part)? else {
                     return Ok(Err("replace_text"));
                 };
+                // The core emits complete numbered media labels. The window owns
+                // visible prefixes, but other replacement text must remain intact.
+                let label = tool
+                    .then(|| text.strip_prefix('§'))
+                    .flatten()
+                    .and_then(|text| text.split_once("§ "))
+                    .and_then(|(number, label)| {
+                        use cortexkit_role_llm_runner::tags;
+                        let number = number.parse::<u64>().ok()?;
+                        (number > 0
+                            && (*text == tags::image_label(number)
+                                || *text == tags::media_label(number)))
+                        .then_some(label)
+                    })
+                    .unwrap_or(text);
                 out.push(ShimEdit::ReplaceText {
                     mid: mid.clone(),
                     part: index,
-                    text: text.clone(),
+                    text: label.to_owned(),
                     field: field_of(tool),
                 });
             }
@@ -1172,23 +1187,38 @@ pub fn place_marker_pair_at_cut(
     lineage: &str,
     tail: Option<&Value>,
 ) -> Result<(), &'static str> {
-    let mid = cut["info"]["id"].as_str().filter(|mid| !mid.is_empty()).ok_or("cut_id_missing")?;
-    let created = cut["info"]["time"]["created"].as_u64().ok_or("cut_time_missing")?;
-    if lineage.is_empty() || marker["info"]["role"] != "user"
+    let mid = cut["info"]["id"]
+        .as_str()
+        .filter(|mid| !mid.is_empty())
+        .ok_or("cut_id_missing")?;
+    let created = cut["info"]["time"]["created"]
+        .as_u64()
+        .ok_or("cut_time_missing")?;
+    if lineage.is_empty()
+        || marker["info"]["role"] != "user"
         || summary["info"]["role"] != "assistant"
         || summary["info"]["parentID"] != marker["info"]["id"]
         || marker["info"]["sessionID"] != summary["info"]["sessionID"]
         || marker["parts"][0]["type"] != "compaction"
-        || !marker["parts"].is_array() || !summary["parts"].is_array()
+        || !marker["parts"].is_array()
+        || !summary["parts"].is_array()
     {
         return Err("marker_pair_identity");
     }
     if marker["info"]["id"] == summary["info"]["id"]
-        || [(&*marker, &marker["info"]["id"]), (&*summary, &summary["info"]["id"])].iter().any(|(message, id)| {
-            message["parts"].as_array().is_none_or(|parts| parts.iter().any(|part| {
-                !part.is_object() || part["messageID"] != **id
-                    || part["sessionID"] != message["info"]["sessionID"]
-            }))
+        || [
+            (&*marker, &marker["info"]["id"]),
+            (&*summary, &summary["info"]["id"]),
+        ]
+        .iter()
+        .any(|(message, id)| {
+            message["parts"].as_array().is_none_or(|parts| {
+                parts.iter().any(|part| {
+                    !part.is_object()
+                        || part["messageID"] != **id
+                        || part["sessionID"] != message["info"]["sessionID"]
+                })
+            })
         })
     {
         return Err("marker_pair_identity");
@@ -1201,7 +1231,9 @@ pub fn place_marker_pair_at_cut(
     let summary_id = format!("{mid}!thalamus-cut-{lineage}-1");
     if let Some(tail) = tail {
         let tail_id = tail["info"]["id"].as_str().ok_or("cut_tail_id_missing")?;
-        let tail_time = tail["info"]["time"]["created"].as_u64().ok_or("cut_tail_time_missing")?;
+        let tail_time = tail["info"]["time"]["created"]
+            .as_u64()
+            .ok_or("cut_tail_time_missing")?;
         if (created, summary_id.as_str()) >= (tail_time, tail_id) {
             return Err("cut_marker_order");
         }
@@ -1209,7 +1241,10 @@ pub fn place_marker_pair_at_cut(
     for (message, id) in [(&mut *marker, &marker_id), (&mut *summary, &summary_id)] {
         message["info"]["id"] = json!(id);
         message["info"]["time"]["created"] = json!(created);
-        for part in message["parts"].as_array_mut().ok_or("marker_pair_identity")? {
+        for part in message["parts"]
+            .as_array_mut()
+            .ok_or("marker_pair_identity")?
+        {
             part["messageID"] = json!(id);
         }
     }
@@ -1217,7 +1252,10 @@ pub fn place_marker_pair_at_cut(
     // The retained tail is now after the pair. filterCompacted has already visited
     // it in reverse order; a tail_start_id would make it scan past the cut instead
     // of stopping here (message-v2.ts:538-550).
-    marker["parts"][0].as_object_mut().ok_or("marker_pair_identity")?.remove("tail_start_id");
+    marker["parts"][0]
+        .as_object_mut()
+        .ok_or("marker_pair_identity")?
+        .remove("tail_start_id");
     Ok(())
 }
 

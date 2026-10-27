@@ -20,7 +20,7 @@ fn entries() -> Vec<(u64, Value)> {
 }
 
 pub(super) fn tool_result_tag_edits(output: Value, attachments: Value) -> Vec<ShimEdit> {
-    use crate::compaction::source::{EntrySource, FullSlice};
+    use crate::compaction::source::FullSlice;
     use thalamus_runner_core::{
         compaction::{Engine, SignedPolicy, SourceStep, TagRender},
         computed::{AnchorSource, Basis, Numbering},
@@ -68,7 +68,13 @@ pub(super) fn tool_result_tag_edits(output: Value, attachments: Value) -> Vec<Sh
             Plan::default(),
         )
         .unwrap();
-    source.render(&plan, None).unwrap().unwrap()
+    // These standalone vectors include painted prefixes. The production renderer
+    // leaves prefix painting to the window, so use the complete reference edits.
+    reference_render(&plan, &transcript(&entries, &[]), None)
+        .unwrap()
+        .into_iter()
+        .map(|edit| serde_json::from_value(serde_json::to_value(edit).unwrap()).unwrap())
+        .collect()
 }
 
 fn after_tag(number: u64) -> ShimEdit {
@@ -86,6 +92,38 @@ fn tool_label(text: &str) -> ShimEdit {
         part: 0,
         text: text.into(),
         field: Field::Output,
+    }
+}
+
+#[test]
+fn media_labels_are_forwarded_without_window_prefixes() {
+    use cortexkit_role_llm_runner::tags;
+
+    let transcript = transcript(&entries(), &[]);
+    for (text, expected) in [
+        (tags::image_label(13), "[image]"),
+        (tags::media_label(13), "[media]"),
+        (tags::dropped_placeholder(13), "[dropped §13§]"),
+        ("§13§ literal output".into(), "§13§ literal output"),
+        ("§13§ [image] extra".into(), "§13§ [image] extra"),
+    ] {
+        let plan = Plan {
+            edits: vec![Edit::ReplaceText {
+                mid: "a1".into(),
+                part: "2".into(),
+                text,
+            }]
+            .into(),
+        };
+        assert_eq!(
+            render(&plan, &transcript, None).unwrap(),
+            vec![ShimEdit::ReplaceText {
+                mid: "a1".into(),
+                part: 2,
+                text: expected.into(),
+                field: Field::Output,
+            }]
+        );
     }
 }
 
@@ -232,7 +270,14 @@ fn logical_marker_pair_is_unique_and_between_same_millisecond_messages() {
     let user = json!({"info":{"id":cut_id,"agent":"build","model":{"providerID":"p","modelID":"m"},"time":{"created":created}}});
     let pathed = json!({"info":{"path":{"cwd":"/private-test","root":"/private-test"}}});
     let tail = json!({"info":{"id":stock_id(3),"time":{"created":created}}});
-    let (mut marker, mut summary) = marker_pair_of(&user, &pathed, "session", Some(tail["info"]["id"].as_str().unwrap()), 9999).unwrap();
+    let (mut marker, mut summary) = marker_pair_of(
+        &user,
+        &pathed,
+        "session",
+        Some(tail["info"]["id"].as_str().unwrap()),
+        9999,
+    )
+    .unwrap();
     let original = (marker.clone(), summary.clone());
     place_marker_pair_at_cut(&mut marker, &mut summary, &user, "lineage-1", Some(&tail)).unwrap();
     let marker_id = marker["info"]["id"].as_str().unwrap();
@@ -249,7 +294,14 @@ fn logical_marker_pair_is_unique_and_between_same_millisecond_messages() {
     assert_eq!(summary["parts"][0]["messageID"], summary["info"]["id"]);
     assert!(marker["parts"][0].get("tail_start_id").is_none());
     let (mut other, mut other_summary) = original;
-    place_marker_pair_at_cut(&mut other, &mut other_summary, &user, "lineage-2", Some(&tail)).unwrap();
+    place_marker_pair_at_cut(
+        &mut other,
+        &mut other_summary,
+        &user,
+        "lineage-2",
+        Some(&tail),
+    )
+    .unwrap();
     assert_ne!(marker["info"]["id"], other["info"]["id"]);
     assert_ne!(summary["info"]["id"], other_summary["info"]["id"]);
     assert!(super::marker(&marker) && super::marker(&summary));
@@ -262,10 +314,16 @@ fn logical_marker_rejects_an_out_of_order_imported_tail_and_bad_pair_references(
     let (mut marker, mut summary) = marker_pair_of(&user, &pathed, "session", None, 9999).unwrap();
     let original = (marker.clone(), summary.clone());
     let earlier = json!({"info":{"id":"msg_imported","time":{"created":122}}});
-    assert_eq!(place_marker_pair_at_cut(&mut marker, &mut summary, &user, "lineage", Some(&earlier)), Err("cut_marker_order"));
+    assert_eq!(
+        place_marker_pair_at_cut(&mut marker, &mut summary, &user, "lineage", Some(&earlier)),
+        Err("cut_marker_order")
+    );
     assert_eq!((marker.clone(), summary.clone()), original);
     summary["parts"][0]["messageID"] = json!("another-message");
-    assert_eq!(place_marker_pair_at_cut(&mut marker, &mut summary, &user, "lineage", None), Err("marker_pair_identity"));
+    assert_eq!(
+        place_marker_pair_at_cut(&mut marker, &mut summary, &user, "lineage", None),
+        Err("marker_pair_identity")
+    );
 }
 
 #[test]
@@ -281,9 +339,18 @@ fn logical_marker_storage_keeps_cut_time_in_column_and_json() {
     place_marker_pair_at_cut(&mut marker, &mut summary, &user, "lineage", None).unwrap();
     store_messages(&database, &[marker.clone(), summary.clone()]).unwrap();
     for message in [&marker, &summary] {
-        let (created, data): (u64, String) = conn.query_row("SELECT time_created,data FROM message WHERE id=?1", [message["info"]["id"].as_str().unwrap()], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        let (created, data): (u64, String) = conn
+            .query_row(
+                "SELECT time_created,data FROM message WHERE id=?1",
+                [message["info"]["id"].as_str().unwrap()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
         assert_eq!(created, 123);
-        assert_eq!(serde_json::from_str::<Value>(&data).unwrap()["time"]["created"], 123);
+        assert_eq!(
+            serde_json::from_str::<Value>(&data).unwrap()["time"]["created"],
+            123
+        );
     }
 }
 

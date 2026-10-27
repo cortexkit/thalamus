@@ -58,20 +58,6 @@ export CONFORMANCE_REPORT="$evidence/kit-report.txt"
 python3 --version
 rustc --version
 cargo --version
-if [[ ${KIT_MUTATION_PROOF:-} == 1 ]]; then
-    python3 - "$probe/tests/support" "$evidence" <<'PY'
-import pathlib, sys
-applied = []
-for name in ('kit_bus.rs', 'native.rs', 'rig.rs'):
-    path = pathlib.Path(sys.argv[1]) / name
-    for number, line in enumerate(path.read_text().splitlines(), 1):
-        if 'NON-VACUITY BREAK' in line:
-            applied.append(f'MUTATION_APPLIED {path}:{number}: {line.strip()}')
-for line in applied:
-    print(line)
-(pathlib.Path(sys.argv[2]) / 'mutation-applied.txt').write_text('\n'.join(applied) + '\n')
-PY
-fi
 pin="$(python3 - "$root/Cargo.toml" <<'PY'
 import sys, tomllib
 with open(sys.argv[1], 'rb') as source:
@@ -145,31 +131,14 @@ set +e
 kit_test=(cargo test --offline --manifest-path "$probe/Cargo.toml" \
     --config "patch.crates-io.cortexkit-role-llm-runner-conformance.path=\"$kit\"" \
     -j 8 --test live real_runner_conformance -- --ignored --exact --nocapture --test-threads=1)
-if [[ ${KIT_MUTATION_PROOF:-} == 1 ]]; then
-    # Keep case boundaries visible to the watchdog, while the outer Cargo
-    # no-real-kill failure stays out of the mutation runner's test-name parser.
-    "${kit_test[@]}" 2>&1 | python3 -u -c '
-import pathlib, sys
-with pathlib.Path(sys.argv[1]).open("w") as log:
-    for line in sys.stdin:
-        log.write(line)
-        log.flush()
-        for marker in ("KIT_CASE_START ", "KIT_CASE_END "):
-            if marker in line:
-                print(line[line.index(marker):], end="", flush=True)
-                break
-' "$evidence/kit.log"
-    status=${PIPESTATUS[0]}
-else
-    "${kit_test[@]}" 2>&1 | tee "$evidence/kit.log"
-    status=${PIPESTATUS[0]}
-fi
+"${kit_test[@]}" 2>&1 | tee "$evidence/kit.log"
+status=${PIPESTATUS[0]}
 # The kit's whole-suite verdict passes only when at least one crash case killed a real
 # process, so a selection without a crash case always fails it. In that case alone the
 # run is judged by the selected cases' own outcomes; any FAIL still fails the run.
 set +e
 python3 - "$evidence" "$status" <<'PY'
-import json, os, pathlib, sys, time
+import json, pathlib, sys, time
 root = pathlib.Path(sys.argv[1])
 selected = set(json.loads((root / 'selection.json').read_text()))
 report = (root / 'kit-report.txt').read_text()
@@ -188,15 +157,6 @@ for case, peak in sorted(by_case.items()):
     print('FILTERED_KIT_CASE_PEAK ' + json.dumps({'case': case, 'sampled_peak_servers': peak}))
 print('FILTERED_KIT_CASES_EXECUTED ' + str(len(actual)))
 failed = sorted(parts[1].rstrip(':') for line in report.splitlines() if (parts := line.split()) and parts[0] == 'FAIL')
-if os.environ.get('KIT_MUTATION_PROOF') == '1':
-    # Expose the real case result to the command mutation runner, not the outer
-    # Cargo test's no-real-kill verdict. SKIP/N/A cases provide no mutation proof.
-    outcomes = {parts[1].rstrip(':'): parts[0] for line in report.splitlines()
-                if (parts := line.split()) and parts[0] in ('PASS', 'FAIL', 'SKIP', 'N/A')}
-    assert all(outcome in ('PASS', 'FAIL') for outcome in outcomes.values()), outcomes
-    print(f'FILTERED_KIT_MUTATION_CASES {len(outcomes)} executed')
-    for case, outcome in sorted(outcomes.items()):
-        print(f'test {case} ... ' + ('ok' if outcome == 'PASS' else 'FAILED'))
 verdict = next((line for line in report.splitlines() if line.startswith('VERDICT')), 'VERDICT missing from the kit report')
 print('FILTERED_KIT_FAILED ' + json.dumps(failed))
 print(verdict)

@@ -1002,6 +1002,40 @@ function windowFixture(initial = windowInitial(), options = {}) {
   return { window, cost, reports, saved, acknowledge };
 }
 
+test("window paints tool-result contract bytes in suffixes and prepared views", () => {
+  const image = { mime: "image/png" }, pdf = { mime: "application/pdf" };
+  for (const [name, output, attachments, expected, after, label] of [
+    ["text_image_text", "first\nlater", [image], "§1§ first\nlater", "§2§ after"],
+    ["image_text", "first", [image], "§1§ first", "§2§ after"],
+    ["empty_text_then_text", "later", [], "§1§ later", "§2§ after"],
+    ["image_empty_text", "", [image], "§1§ [image]", "§2§ after", "[image]"],
+    ["pdf", "", [pdf], "§1§ [media]", "§2§ after", "[media]"],
+    ["image_pdf", "", [image, pdf], "§1§ [media]", "§2§ after", "[media]"],
+    ["empty_text", "", [], "", "§1§ after"],
+    ["structured_only", undefined, [], undefined, "§1§ after"],
+    ["json_text", '{"value":42}', [], '§1§ {"value":42}', "§2§ after"],
+    ["missing_image_output", undefined, [image], "§1§ [image]", "§2§ after", "[image]"],
+  ]) {
+    const fixture = windowFixture();
+    const seed = () => msg("seed", { text: "" });
+    const raw = () => [seed(), msg("a1", { role: "assistant", parts: [
+      { id: "tool", type: "tool", state: { status: "completed", output, attachments, metadata: { structured: { value: 42 } } } },
+      { id: "after", type: "text", text: "after" },
+    ] })];
+    fixture.acknowledge(fixture.window.step([seed()]));
+    for (const mode of ["suffix", "prepared view"]) {
+      const messages = raw();
+      fixture.acknowledge(fixture.window.step(messages));
+      assert.equal(messages[1].parts[0].state.output, expected, `${name}: ${mode}`);
+      assert.equal(messages[1].parts[1].text, after, `${name}: ${mode}`);
+      assert.deepEqual(messages[1].parts[0].state.attachments, attachments);
+      assert.deepEqual(messages[1].parts[0].state.metadata, { structured: { value: 42 } });
+      if (mode === "suffix") fixture.window.push({ view: { view_version: 1, edits: label
+        ? [{ op: "replace_text", mid: "a1", part: 0, field: "output", text: label }] : [] } });
+    }
+  }
+});
+
 function fakeWindowModule({ initial = windowInitial(), open } = {}) {
   let callbacks, connection;
   const batches = [], reports = [];

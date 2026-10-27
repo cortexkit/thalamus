@@ -16,8 +16,14 @@ const landingEdit = (edit) => (edit.op === "append" && edit.field === "output") 
   (edit.op === "insert" && edit.messages?.some((message) => midOf(message)?.startsWith("thalamus-send-")));
 const messageChars = (message) => message.parts.reduce((sum, part) => sum + (part.type === "text" || part.type === "reasoning" ? bytes(part.text) : part.type === "tool" ? bytes(JSON.stringify(part.state?.input ?? null)) + bytes(part.state?.output) : part.type === "file" ? bytes(part.url) : 0), 0);
 
-function changeText(part, expose) {
+function changeText(part, expose, labelMedia = false) {
   if (typeof part.text === "string" && part.type === "text") return { ...part, text: expose(part.text) };
+  if (labelMedia && part.type === "tool" && part.state?.status === "completed" &&
+      !(typeof part.state.output === "string" && part.state.output.length > 0) &&
+      Array.isArray(part.state.attachments) && part.state.attachments.length > 0) {
+    const label = part.state.attachments.every((file) => typeof file.mime === "string" && file.mime.startsWith("image/")) ? "[image]" : "[media]";
+    return { ...part, state: { ...part.state, output: expose(label) } };
+  }
   if (part.type === "tool" && typeof part.state?.output === "string") return { ...part, state: { ...part.state, output: expose(part.state.output) } };
   if (part.type === "tool" && part.state?.status === "error" && typeof part.state?.metadata?.output === "string" && part.state.metadata.interrupted === true) return { ...part, state: { ...part.state, metadata: { ...part.state.metadata, output: expose(part.state.metadata.output) } } };
   if (part.type === "tool" && part.state?.status === "error" && typeof part.state?.error === "string") return { ...part, state: { ...part.state, error: expose(part.state.error) } };
@@ -167,7 +173,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
         }
         const prefix = n === null || !state.render_tags || !paint ? "" : `§${n}§ `;
         const expose = (text) => prefix + exposeModelText(text, bit);
-        rendered.push(changeText(part, expose));
+        rendered.push(changeText(part, expose, n !== null && state.render_tags && paint));
       }
       tags.set(midOf(message), messageTags);
       numbered.set(midOf(message), partNumbers);
@@ -199,7 +205,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       const numbers = tagged.numbered.get(midOf(message));
       return { ...message, parts: message.parts.map((part, index) => {
         const n = numbers?.[positions[index]];
-        return n == null ? part : changeText(part, (text) => `§${n}§ ${text}`);
+        return n == null ? part : changeText(part, (text) => `§${n}§ ${text}`, true);
       }) };
     });
     return { ...tagged, output };
