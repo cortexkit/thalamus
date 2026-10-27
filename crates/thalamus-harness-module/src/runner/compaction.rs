@@ -1055,15 +1055,32 @@ impl Runner {
                 if provider == delivery.provider() {
                     let project_root = canonical_root(std::path::Path::new(&session.project_root))
                         .map_err(|error| error.message)?;
-                    let fetched = compaction.fetch_ready(delivery, provider, Project {
-                        root: &project_root, id: session.project_id(),
-                    }).await?;
+                    let fetched = compaction
+                        .fetch_ready(
+                            delivery,
+                            provider,
+                            Project {
+                                root: &project_root,
+                                id: session.project_id(),
+                            },
+                        )
+                        .await?;
                     if let Some(view) = fetched {
                         let _guard = self.lock(&session_ref).await;
-                        if let Some(current) = self.session(&session_ref).map_err(|error| error.message)? {
-                            if current.compaction.as_ref().is_some_and(|record| record.item.provider == *provider) {
+                        if let Some(current) =
+                            self.session(&session_ref).map_err(|error| error.message)?
+                        {
+                            if current
+                                .compaction
+                                .as_ref()
+                                .is_some_and(|record| record.item.provider == *provider)
+                            {
                                 let source = self.compaction_source(&session_ref, &current)?;
-                                compaction.install_ready(delivery.ready(), &view, lineage_of(&session_ref, &current, source.as_ref()))?;
+                                compaction.install_ready(
+                                    delivery.ready(),
+                                    &view,
+                                    lineage_of(&session_ref, &current, source.as_ref()),
+                                )?;
                             }
                         }
                     }
@@ -1071,7 +1088,8 @@ impl Runner {
             }
             delivery.ack().await?;
             Ok(())
-        }.await;
+        }
+        .await;
         if let Err(error) = result {
             tracing::warn!(target: "compaction", reason = "view_ready_failed", error = %error, "view_ready left for redelivery");
         } else if held.is_some()

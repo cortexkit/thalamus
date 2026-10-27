@@ -993,13 +993,20 @@ impl Host for FakeHost {
         let mut sessions = self.sessions.lock().unwrap();
         let s = sessions.get_mut(&session.0).ok_or("no session")?;
         // A logical cut pair belongs after its anchor, not after a retained tail.
-        if let Some(anchor) = messages.first()
+        if let Some(anchor) = messages
+            .first()
             .and_then(|message| message["info"]["id"].as_str())
             .and_then(|id| id.split_once("!thalamus-cut-").map(|(anchor, _)| anchor))
         {
-            let at = s.rows.iter().position(|raw| serde_json::from_str::<Value>(raw)
-                .is_ok_and(|row| row["info"]["id"] == anchor)).ok_or("marker_anchor_missing")?;
-            s.rows.splice(at + 1..at + 1, messages.iter().map(Value::to_string));
+            let at = s
+                .rows
+                .iter()
+                .position(|raw| {
+                    serde_json::from_str::<Value>(raw).is_ok_and(|row| row["info"]["id"] == anchor)
+                })
+                .ok_or("marker_anchor_missing")?;
+            s.rows
+                .splice(at + 1..at + 1, messages.iter().map(Value::to_string));
         } else {
             s.rows.extend(messages.iter().map(Value::to_string));
         }

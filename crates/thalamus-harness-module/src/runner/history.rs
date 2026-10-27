@@ -118,8 +118,7 @@ fn value(raw: &RawValue) -> Result<Value, Refusal> {
 
 fn history_message(row: &Value) -> bool {
     !crate::compaction::opencode::marker(row)
-        && (row["info"]["role"] != "assistant"
-            || row["info"]["time"]["completed"].is_number())
+        && (row["info"]["role"] != "assistant" || row["info"]["time"]["completed"].is_number())
 }
 
 impl Runner {
@@ -182,15 +181,24 @@ impl Runner {
                 .history_io(
                     session,
                     guard,
-                    self.host.history_page(&session.key, &host.id, cursor.as_deref(), limit),
+                    self.host
+                        .history_page(&session.key, &host.id, cursor.as_deref(), limit),
                 )
                 .await?
                 .map_err(|_| Refusal::transient("host history page unavailable"))?;
-            let rows = rows.iter().map(|r| value(r)).collect::<Result<Vec<_>, _>>()?;
-            let positions = rows.iter().map(Position::of).collect::<Result<Vec<_>, _>>()?;
+            let rows = rows
+                .iter()
+                .map(|r| value(r))
+                .collect::<Result<Vec<_>, _>>()?;
+            let positions = rows
+                .iter()
+                .map(Position::of)
+                .collect::<Result<Vec<_>, _>>()?;
             if rows.len() > limit
                 || positions.windows(2).any(|pair| pair[0] >= pair[1])
-                || before.as_ref().is_some_and(|bound| positions.last().is_some_and(|last| last >= bound))
+                || before
+                    .as_ref()
+                    .is_some_and(|bound| positions.last().is_some_and(|last| last >= bound))
             {
                 return Err(Refusal::transient("host returned an invalid history page"));
             }
@@ -202,7 +210,9 @@ impl Runner {
             // Logical marker pairs can fill a small native page before the tail.
             // Skip that control-only page, advancing by its raw oldest position;
             // never hand a caller an empty page that hides older transcript rows.
-            before = Some(oldest.ok_or_else(|| Refusal::transient("host history cursor did not advance"))?);
+            before = Some(
+                oldest.ok_or_else(|| Refusal::transient("host history cursor did not advance"))?,
+            );
         }
     }
 
@@ -1518,19 +1528,38 @@ mod tests {
         let mut summary = f.host.row(9);
         summary["info"]["summary"] = json!(true);
         summary["info"]["parentID"] = json!(mid(8));
-        f.host.overrides.lock().unwrap().extend([(8, marker), (9, summary)]);
+        f.host
+            .overrides
+            .lock()
+            .unwrap()
+            .extend([(8, marker), (9, summary)]);
         let mut page = f.page(json!({"limit":1})).await.unwrap();
         let mut observed = Vec::new();
         loop {
             let messages = page["messages"].as_array().unwrap();
-            assert!(!messages.is_empty(), "control-only page stranded older history: {page}");
-            observed.extend(messages.iter().map(|message| message["mid"].as_str().unwrap().to_owned()));
+            assert!(
+                !messages.is_empty(),
+                "control-only page stranded older history: {page}"
+            );
+            observed.extend(
+                messages
+                    .iter()
+                    .map(|message| message["mid"].as_str().unwrap().to_owned()),
+            );
             assert!(observed.len() <= 12, "cursor did not advance");
-            let Some(cursor) = page["older"].as_str() else { break; };
+            let Some(cursor) = page["older"].as_str() else {
+                break;
+            };
             page = f.page(json!({"cursor":cursor,"limit":1})).await.unwrap();
         }
         observed.reverse();
-        assert_eq!(observed, (0..14).filter(|n| ![8,9].contains(n)).map(mid).collect::<Vec<_>>());
+        assert_eq!(
+            observed,
+            (0..14)
+                .filter(|n| ![8, 9].contains(n))
+                .map(mid)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]

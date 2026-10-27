@@ -6,9 +6,6 @@ mod admission;
 mod attachments;
 #[path = "tests_compaction.rs"]
 mod compaction_tests;
-#[cfg(all(feature = "runner-crash-hooks", unix))]
-#[path = "tests_marker_live.rs"]
-mod marker_live;
 #[path = "tests_035.rs"]
 mod contract_035;
 #[path = "tests_036.rs"]
@@ -23,6 +20,9 @@ pub(super) mod fakes;
 mod lifecycle;
 #[path = "tests_lineage.rs"]
 mod lineage;
+#[cfg(all(feature = "runner-crash-hooks", unix))]
+#[path = "tests_marker_live.rs"]
+mod marker_live;
 #[path = "tests_native_hold.rs"]
 mod native_hold;
 #[path = "tests_plugin_contract.rs"]

@@ -354,14 +354,29 @@ impl Runner {
         let tail_message = if cut.first_mid.is_empty() {
             None
         } else {
-            Some(source.message(first).map_err(|_| UNREADABLE)?.ok_or(UNREADABLE)?)
+            Some(
+                source
+                    .message(first)
+                    .map_err(|_| UNREADABLE)?
+                    .ok_or(UNREADABLE)?,
+            )
         };
         crate::compaction::opencode::place_marker_pair_at_cut(
-            &mut marker, &mut summary, &cut_message, &next.lineage, tail_message.as_ref(),
+            &mut marker,
+            &mut summary,
+            &cut_message,
+            &next.lineage,
+            tail_message.as_ref(),
         )?;
         cut.marker_written_at = marker["info"]["time"]["created"].as_u64();
-        cut.mid = marker["info"]["id"].as_str().ok_or("marker_id_missing")?.into();
-        cut.summary_mid = summary["info"]["id"].as_str().ok_or("marker_id_missing")?.into();
+        cut.mid = marker["info"]["id"]
+            .as_str()
+            .ok_or("marker_id_missing")?
+            .into();
+        cut.summary_mid = summary["info"]["id"]
+            .as_str()
+            .ok_or("marker_id_missing")?
+            .into();
         cut.digest = store::transcript::digest(&marker);
         self.store
             .write(session_ref, |tx| {
@@ -553,7 +568,10 @@ impl Runner {
                     .checkpoint;
                 pending.cut.first_mid = tail.clone().unwrap_or_default();
                 if pending.marker_at_cut {
-                    pending.pair[0]["parts"][0].as_object_mut().ok_or("marker_part_missing")?.remove("tail_start_id");
+                    pending.pair[0]["parts"][0]
+                        .as_object_mut()
+                        .ok_or("marker_part_missing")?
+                        .remove("tail_start_id");
                 } else if let Some(tail) = tail {
                     pending.pair[0]["parts"][0]["tail_start_id"] = json!(tail);
                 } else if let Some(part) = pending.pair[0]["parts"][0].as_object_mut() {
@@ -754,7 +772,11 @@ impl Runner {
         )
         .await;
         if !matches!(written, Ok(Ok(()))) {
-            let reason = if written.is_err() { "cut_deadline" } else { "marker_write_failed" };
+            let reason = if written.is_err() {
+                "cut_deadline"
+            } else {
+                "marker_write_failed"
+            };
             self.note_cut_decline(session_ref, Some(&pending.log_id()), reason);
             tracing::warn!(target: "thalamus-harness.compaction", outcome = ?written, "native cut marker write failed");
             return Ok(json!({"nothing":true,"reason":reason}));
@@ -786,7 +808,15 @@ impl Runner {
             record.applied_floor = record.applied_floor.max(setup.applied_floor);
         }
         pending.session = next;
-        let committed = compaction.native_cut_commit(session_ref, pending.version, &pending.cut_id, marker, &pending.session.lineage, pending.empty_notice.as_ref())
+        let committed = compaction
+            .native_cut_commit(
+                session_ref,
+                pending.version,
+                &pending.cut_id,
+                marker,
+                &pending.session.lineage,
+                pending.empty_notice.as_ref(),
+            )
             .map_err(|_| UNREADABLE)?;
         if let Some(record) = pending.session.compaction.as_mut() {
             record.applied_floor = record.applied_floor.max(pending.version);
@@ -832,7 +862,9 @@ impl Runner {
             .lock()
             .map_err(|_| UNREADABLE)?
             .remove(session_ref);
-        compaction.finish_cut_notice(session_ref).map_err(|_| UNREADABLE)?;
+        compaction
+            .finish_cut_notice(session_ref)
+            .map_err(|_| UNREADABLE)?;
         drop(_guard);
         let runner = self.self_ref.clone();
         let changed = session_ref.to_owned();

@@ -517,10 +517,21 @@ fn rendered_version(edits: &[ShimEdit]) -> u64 {
     (u64::from_be_bytes(bytes) & ((1 << 53) - 1)).max(1)
 }
 
-fn render_marker(engine: &Engine, prior: Option<&MarkerRecord>, preparing: bool) -> Option<opencode::WrittenMarker> {
+fn render_marker(
+    engine: &Engine,
+    prior: Option<&MarkerRecord>,
+    preparing: bool,
+) -> Option<opencode::WrittenMarker> {
     let mut marker = prior.map(|record| record.written.clone());
-    if let Some((_, cut)) = preparing.then(|| engine.staged_cut()).flatten()
-        .or_else(|| engine.applied().and_then(|(version, cut)| cut.map(|cut| (version, cut)))) {
+    if let Some((_, cut)) = preparing
+        .then(|| engine.staged_cut())
+        .flatten()
+        .or_else(|| {
+            engine
+                .applied()
+                .and_then(|(version, cut)| cut.map(|cut| (version, cut)))
+        })
+    {
         if marker
             .as_ref()
             .is_none_or(|marker| marker.through_ordinal < cut.through_ordinal)
@@ -587,7 +598,11 @@ impl Compaction {
             &edits,
             version.is_none().then_some(&setup.initial),
         );
-        if let Some(version) = version.filter(|version| engine.applied().is_some_and(|(applied, _)| applied == *version)) {
+        if let Some(version) = version.filter(|version| {
+            engine
+                .applied()
+                .is_some_and(|(applied, _)| applied == *version)
+        }) {
             record.applied_floor = record.applied_floor.max(version);
         }
         Ok(Rendered {
@@ -906,7 +921,11 @@ impl Compaction {
                 },
                 prepared.through + 1,
                 &prepared.digest,
-                Some(NoticeDescent::new(&prepared.lineage, prepared.through, &prepared.digest)),
+                Some(NoticeDescent::new(
+                    &prepared.lineage,
+                    prepared.through,
+                    &prepared.digest,
+                )),
             )
             .map_err(store_error)?;
         Ok(notice.seq)
@@ -2014,7 +2033,8 @@ impl Compaction {
                 engine.prepare_cuts_from(step()).map_err(store_error)?;
             }
             engine.step_holding_cuts_from(step())
-        }.map_err(store_error)?;
+        }
+        .map_err(store_error)?;
         Ok(match boundary {
             Boundary::View { version, plan, .. } => (plan, Some(version)),
             Boundary::Initial => (
@@ -2078,7 +2098,13 @@ impl Compaction {
         project: Project<'_>,
     ) -> Result<Option<CompactionView>, crate::Error> {
         let client = self.routes.client(provider, project);
-        match client.view(&ViewGetRequest::for_ready(delivery.ready()), Duration::from_secs(5)).await {
+        match client
+            .view(
+                &ViewGetRequest::for_ready(delivery.ready()),
+                Duration::from_secs(5),
+            )
+            .await
+        {
             Ok(ViewGetAnswer::View { view, .. }) => Ok(Some(view)),
             Err(ClientError::Unavailable) => Err("view_get_unavailable".into()),
             _ => Ok(None),
@@ -2092,7 +2118,16 @@ impl Compaction {
         lin: Lineage<'_>,
     ) -> Result<(), crate::Error> {
         let engine = self.engine(lin.session_ref)?;
-        let outcome = engine.intake_window_from(ready, view, lin.lineage, lin.source, 0, lin.source.first_ordinal()).map_err(store_error)?;
+        let outcome = engine
+            .intake_window_from(
+                ready,
+                view,
+                lin.lineage,
+                lin.source,
+                0,
+                lin.source.first_ordinal(),
+            )
+            .map_err(store_error)?;
         if outcome == ViewDisposition::Apply && view.cut.is_none() {
             self.remember_view_ttl(lin.session_ref, view)?;
         }
@@ -2111,7 +2146,11 @@ impl Compaction {
         session_ref: &str,
     ) -> Result<Option<(u64, String, u64)>, crate::Error> {
         let engine = self.engine(session_ref)?;
-        let Some((version, cut)) = engine.staged_cut().or_else(|| engine.applied().and_then(|(version, cut)|cut.map(|cut|(version,cut)))) else {
+        let Some((version, cut)) = engine.staged_cut().or_else(|| {
+            engine
+                .applied()
+                .and_then(|(version, cut)| cut.map(|cut| (version, cut)))
+        }) else {
             return Ok(None);
         };
         let state = self.state(session_ref)?;
@@ -2184,10 +2223,15 @@ impl Compaction {
         let engine = self.engine(session)?;
         let view = engine.cut_commit(version, cut_id).map_err(store_error)?;
         let mut state = self.state(session)?;
-        state.marker = Some(MarkerRecord { cut_id: cut_id.into(), version, written });
+        state.marker = Some(MarkerRecord {
+            cut_id: cut_id.into(),
+            version,
+            written,
+        });
         state.noticed = state.noticed.saturating_sub(1);
         state.pending_cut_notice = empty_notice.map(|notice| PendingCutNotice {
-            lineage: lineage.into(), notice: notice.clone(),
+            lineage: lineage.into(),
+            notice: notice.clone(),
         });
         Ok(NativeCutCommit {
             engine,

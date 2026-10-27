@@ -151,7 +151,13 @@ pub(super) struct Hosted {
 
 fn attach(f: &Fixture, mc: &Arc<Mc>, bus: &Arc<Bus>) {
     let tick = f.clock.clone();
-    attach_to_runner(&f.runner, &f.store, Arc::new(move || tick.load(Ordering::SeqCst)), mc, bus);
+    attach_to_runner(
+        &f.runner,
+        &f.store,
+        Arc::new(move || tick.load(Ordering::SeqCst)),
+        mc,
+        bus,
+    );
 }
 
 pub(super) fn attach_to_runner(
@@ -213,18 +219,17 @@ impl Hosted {
 }
 
 pub(super) async fn deliver_to(runner: &Runner, mc: &Mc, view: &CompactionView) -> usize {
-        mc
-            .views
-            .lock()
-            .unwrap()
-            .insert(view.view_version, view.clone());
-        let ready = Ready {
-            ready: ViewReady::for_view(view),
-            provider: "magic-context".into(),
-            acks: AtomicUsize::new(0),
-        };
-        runner.compaction_deliver(&ready).await;
-        ready.acks.load(Ordering::SeqCst)
+    mc.views
+        .lock()
+        .unwrap()
+        .insert(view.view_version, view.clone());
+    let ready = Ready {
+        ready: ViewReady::for_view(view),
+        provider: "magic-context".into(),
+        acks: AtomicUsize::new(0),
+    };
+    runner.compaction_deliver(&ready).await;
+    ready.acks.load(Ordering::SeqCst)
 }
 
 impl Hosted {
@@ -1171,10 +1176,12 @@ async fn native_marker_is_written_only_after_its_covering_view_applies() {
     // A logical pair precedes the retained tail; a forward tail_start_id would
     // make stock reverse filtering scan past the cut instead of stopping there.
     assert!(pair[0]["parts"][0].get("tail_start_id").is_none());
-    let position = |message: &Value| (
-        message["info"]["time"]["created"].as_u64().unwrap(),
-        message["info"]["id"].as_str().unwrap().to_owned(),
-    );
+    let position = |message: &Value| {
+        (
+            message["info"]["time"]["created"].as_u64().unwrap(),
+            message["info"]["id"].as_str().unwrap().to_owned(),
+        )
+    };
     assert!(position(&removed["message"]) < position(&pair[0]));
     assert!(position(&pair[0]) < position(&pair[1]));
     assert!(position(&pair[1]) < position(&original["messages"][1]["message"]));
@@ -1182,7 +1189,16 @@ async fn native_marker_is_written_only_after_its_covering_view_applies() {
     assert_eq!(pair[1]["info"]["parentID"], pair[0]["info"]["id"]);
     // The marker rows never become transcript entries, and the outcome is announced.
     let head = h.f.call(&owner(), "session.head", json!({})).await.unwrap();
-    assert_eq!(h.f.runner.store.snapshot(&h.session_ref(), |tx| tx.window_cut(head["lineage_id"].as_str().unwrap())).unwrap().unwrap().first_mid, retained_mid.as_str().unwrap());
+    assert_eq!(
+        h.f.runner
+            .store
+            .snapshot(&h.session_ref(), |tx| tx
+                .window_cut(head["lineage_id"].as_str().unwrap()))
+            .unwrap()
+            .unwrap()
+            .first_mid,
+        retained_mid.as_str().unwrap()
+    );
     assert_eq!(head["first_ordinal"], 1);
     assert_eq!(head["cut"]["mid"], removed["mid"]);
     assert_eq!(head["cut"]["written_at"], removed["written_at"]);

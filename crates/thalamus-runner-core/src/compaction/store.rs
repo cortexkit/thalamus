@@ -242,18 +242,33 @@ impl CutCommit {
             return Err(rusqlite::Error::InvalidQuery);
         }
         conn.execute("INSERT INTO runner_compaction_applied SELECT session,version FROM runner_compaction_pending WHERE session=?1 ON CONFLICT(session) DO UPDATE SET version=excluded.version", [&self.session])?;
-        conn.execute("DELETE FROM runner_compaction_pending WHERE session=?1", [&self.session])?;
+        conn.execute(
+            "DELETE FROM runner_compaction_pending WHERE session=?1",
+            [&self.session],
+        )?;
         for (mid, part) in &self.staged.strips {
-            conn.execute("INSERT OR IGNORE INTO runner_compaction_strip VALUES (?1,?2,?3)", params![self.session,mid,part])?;
+            conn.execute(
+                "INSERT OR IGNORE INTO runner_compaction_strip VALUES (?1,?2,?3)",
+                params![self.session, mid, part],
+            )?;
         }
         for item in &self.staged.events {
             event(conn, &self.session, vec![item.clone()])?;
         }
-        let cut = self.staged.view.cut.as_ref().ok_or(rusqlite::Error::InvalidQuery)?;
-        event(conn, &self.session, vec![Event::MarkerOutcome {
-            cut_id: cut.cut_id.clone(),
-            outcome: MarkerOutcome::Applied,
-        }])?;
+        let cut = self
+            .staged
+            .view
+            .cut
+            .as_ref()
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        event(
+            conn,
+            &self.session,
+            vec![Event::MarkerOutcome {
+                cut_id: cut.cut_id.clone(),
+                outcome: MarkerOutcome::Applied,
+            }],
+        )?;
         scalar.high_water = scalar.high_water.max(version);
         scalar.applied = Some(version);
         scalar.pending = None;
@@ -480,18 +495,33 @@ impl Engine {
     pub fn staged_cut(&self) -> Option<(u64, ViewCut)> {
         let cache = self.cache.lock().unwrap();
         let staged = cache.staged_cut.as_ref()?;
-        (cache.scalar.pending == Some(staged.view.view_version))
-            .then(|| (staged.view.view_version, staged.view.cut.clone().expect("staged cut")))
+        (cache.scalar.pending == Some(staged.view.view_version)).then(|| {
+            (
+                staged.view.view_version,
+                staged.view.cut.clone().expect("staged cut"),
+            )
+        })
     }
 
     pub fn cut_commit(&self, version: u64, cut_id: &str) -> Result<CutCommit, Error> {
         let cache = self.cache.lock().unwrap();
-        let staged = cache.staged_cut.as_ref().filter(|staged| {
-            cache.scalar.pending == Some(version)
-                && staged.view.view_version == version
-                && staged.view.cut.as_ref().is_some_and(|cut| cut.cut_id == cut_id)
-        }).ok_or_else(|| Error::Invalid("cut is not staged".into()))?;
-        Ok(CutCommit { session: self.session.clone(), staged: staged.clone() })
+        let staged = cache
+            .staged_cut
+            .as_ref()
+            .filter(|staged| {
+                cache.scalar.pending == Some(version)
+                    && staged.view.view_version == version
+                    && staged
+                        .view
+                        .cut
+                        .as_ref()
+                        .is_some_and(|cut| cut.cut_id == cut_id)
+            })
+            .ok_or_else(|| Error::Invalid("cut is not staged".into()))?;
+        Ok(CutCommit {
+            session: self.session.clone(),
+            staged: staged.clone(),
+        })
     }
 
     /// Publish the committed candidate to the cache while the caller still owns
@@ -499,7 +529,10 @@ impl Engine {
     /// this swap; the next boundary rebuilds the plan for the retained window.
     pub fn cut_committed(&self) -> Result<(), Error> {
         let mut cache = self.cache.lock().unwrap();
-        let staged = cache.staged_cut.take().ok_or_else(|| Error::Invalid("committed cut is not staged".into()))?;
+        let staged = cache
+            .staged_cut
+            .take()
+            .ok_or_else(|| Error::Invalid("committed cut is not staged".into()))?;
         cache.scalar.high_water = cache.scalar.high_water.max(staged.view.view_version);
         cache.scalar.applied = Some(staged.view.view_version);
         cache.scalar.pending = None;
@@ -880,7 +913,10 @@ impl Engine {
         let mut companion = false;
         let mut events = Vec::new();
         let mut pending_discard = None;
-        if retry && !(cut_mode == CutMode::KeepCurrent && pending.as_ref().is_some_and(|v| v.cut.is_some())) {
+        if retry
+            && !(cut_mode == CutMode::KeepCurrent
+                && pending.as_ref().is_some_and(|v| v.cut.is_some()))
+        {
             if let Some(view) = &pending {
                 // Intake already checked the immutable payload with dispose_fetched.
                 // At a boundary only the acknowledgement and transcript prefix can
@@ -1023,7 +1059,9 @@ impl Engine {
         } else {
             &[]
         };
-        let staging = applying && cut_mode == CutMode::Stage && applied.as_ref().is_some_and(|v| v.cut.is_some());
+        let staging = applying
+            && cut_mode == CutMode::Stage
+            && applied.as_ref().is_some_and(|v| v.cut.is_some());
         let mut staged_tags = Default::default();
         let Cache {
             index: cached_index,
@@ -1065,8 +1103,13 @@ impl Engine {
             .map(|s| s.difference(&cache.strips).cloned().collect())
             .unwrap_or_default();
         if staging {
-            if self.store.with_read(|conn| marker_pending(conn, &self.session))? {
-                return Err(Error::Invalid("publish pending marker notice before preparing another cut".into()));
+            if self
+                .store
+                .with_read(|conn| marker_pending(conn, &self.session))?
+            {
+                return Err(Error::Invalid(
+                    "publish pending marker notice before preparing another cut".into(),
+                ));
             }
             let view = applied.expect("a staged cut has a view");
             cache.staged_cut = Some(StagedCut {
