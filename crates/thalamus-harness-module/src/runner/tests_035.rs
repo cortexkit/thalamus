@@ -407,3 +407,98 @@ async fn blocked_shutdown_sealing_still_tears_down_hosts_and_recovers_as_crash()
     f.runner.recover().await.unwrap();
     surfaces(&f, &run, "interrupted", "runner_crash").await;
 }
+
+/// Rewrites the run's stored terminal record, as a run ending in that state would leave it.
+fn end_run(f: &Fixture, run: &str, state: &str, reason: Option<&str>, error: Option<Value>) {
+    let session_ref = owner().session_ref().unwrap();
+    f.runner
+        .store
+        .write(&session_ref, |tx| {
+            let mut record: RunRecord = tx.run(run)?.unwrap();
+            record.state = state.into();
+            record.reason = reason.map(Into::into);
+            record.error = error.clone();
+            tx.put_run(run, &record)
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn head_reports_the_failed_runs_own_error_class_and_timing_without_its_message() {
+    let f = fixture();
+    let run = start(&f, None).await;
+    let error = json!({"class":"transient", "message":"provider said: secret detail",
+        "provider_code":"rate_limited", "status":429, "retry_after_secs":1.5,
+        "resets_at_ms":1_700_000_000_123u64, "account_ref":"acct-1", "provider":"anthropic",
+        "provider_detail_code":"overloaded_error"});
+    end_run(&f, &run, "error", None, Some(error));
+    let head = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_eq!(head["last_run_state"]["state"], "error", "{head}");
+    assert_eq!(
+        head["last_run_error"],
+        json!({"class":"transient", "retry_after_secs":1.5, "resets_at_ms":1_700_000_000_123u64}),
+        "{head}"
+    );
+    // Same values as `run.status` serves for that run.
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id":run}))
+        .await
+        .unwrap();
+    for field in ["class", "retry_after_secs", "resets_at_ms"] {
+        assert_eq!(
+            head["last_run_error"][field], status["error"][field],
+            "{field}"
+        );
+    }
+    let wire = head.to_string();
+    for private in [
+        "secret detail",
+        "rate_limited",
+        "acct-1",
+        "overloaded_error",
+        "anthropic",
+    ] {
+        assert!(!wire.contains(private), "{private} leaked: {wire}");
+    }
+
+    // An unknown class is kept as written; a delay that is negative is left out, not clamped.
+    end_run(
+        &f,
+        &run,
+        "error",
+        None,
+        Some(
+            json!({"class":"brand_new", "message":"m", "provider_code":"p", "retry_after_secs":-1.0}),
+        ),
+    );
+    let head = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_eq!(
+        head["last_run_error"],
+        json!({"class":"brand_new"}),
+        "{head}"
+    );
+
+    // An error state with no stored error reports nothing rather than an invented class.
+    end_run(&f, &run, "error", None, None);
+    let head = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_eq!(head["last_run_state"]["state"], "error", "{head}");
+    assert!(head.get("last_run_error").is_none(), "{head}");
+
+    // Paused, interrupted and completed runs carry none, even beside a stored error.
+    for (state, reason) in [
+        ("paused", Some("account_changed")),
+        ("interrupted", Some("runner_crash")),
+        ("completed", None),
+    ] {
+        end_run(
+            &f,
+            &run,
+            state,
+            reason,
+            Some(json!({"class":"transient", "message":"m", "provider_code":"p"})),
+        );
+        let head = f.call(&owner(), "session.head", json!({})).await.unwrap();
+        assert_eq!(head["last_run_state"]["state"], state, "{head}");
+        assert!(head.get("last_run_error").is_none(), "{state}: {head}");
+    }
+}

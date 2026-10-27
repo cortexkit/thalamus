@@ -205,6 +205,29 @@ impl RunMeta {
     }
 }
 
+/// The head's `last_run_error` for `run`: present only when the run ended in `error`
+/// and its own record holds an error `run.status` would serve. Class and timing are
+/// copied from that record, never derived; the message, provider codes and account
+/// are left out because the head is served to client apps that only decide whether
+/// to retry. A retry delay that is negative or not finite is dropped rather than
+/// clamped. A run in `error` without a decodable record reports nothing, which
+/// readers take as "not reported", not as a permanent failure.
+fn last_run_error(run: &RunMeta) -> Option<cortexkit_role_llm_runner::read::LastRunError> {
+    use cortexkit_role_llm_runner::read::{LastRunError, RetryAfterSecs};
+    if run.state != "error" {
+        return None;
+    }
+    let error: RunError = serde_json::from_value(run.error.clone()?).ok()?;
+    let mut head = LastRunError::new(error.class);
+    if let Some(secs) = error.retry_after_secs.and_then(RetryAfterSecs::new) {
+        head = head.with_retry_after_secs(secs);
+    }
+    if let Some(resets_at_ms) = error.resets_at_ms {
+        head = head.with_resets_at_ms(resets_at_ms);
+    }
+    Some(head)
+}
+
 /// A page envelope's `delivered_as`, as an entry stores it.
 fn encoded(delivery: &cortexkit_role_llm_runner::delivery_order::EntryDelivery) -> String {
     serde_json::to_string(delivery).expect("an entry delivery is JSON")
@@ -912,6 +935,9 @@ impl Runner {
                 state: run.state.clone(),
                 reason: run.reason.clone(),
             });
+            if let Some(error) = last_run_error(run) {
+                meta = meta.with_last_run_error(error);
+            }
         }
         Ok(serde_json::to_value(meta).expect("head is JSON"))
     }
