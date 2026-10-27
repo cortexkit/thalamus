@@ -187,10 +187,10 @@ FAKE_OPENCODE = textwrap.dedent("""\
 
 
 def opencode_tables(path: Path) -> sqlite3.Connection:
-    """The three tables as OpenCode 1.18.35 declares them (packages/core/src/session/sql.ts)."""
+    """The columns of OpenCode 1.18.35's tables these tests touch (packages/core/src/session/sql.ts)."""
     conn = sqlite3.connect(path)
     conn.executescript("""
-        CREATE TABLE session(id TEXT PRIMARY KEY, title TEXT);
+        CREATE TABLE session(id TEXT PRIMARY KEY, project_id TEXT, directory TEXT);
         CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
             time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
         CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
@@ -199,59 +199,126 @@ def opencode_tables(path: Path) -> sqlite3.Connection:
     return conn
 
 
-class Graft(unittest.TestCase):
+FAKE_IMPORT = textwrap.dedent("""\
+    #!/usr/bin/env python3
+    # Stands in for OpenCode's `import` into an existing host database: it adds the file's
+    # rows under the file's session id, as import.ts:179-224 does, and records its folder.
+    import json, os, sqlite3, sys
+    from pathlib import Path
+    assert sys.argv[1] == "import"
+    assert Path.cwd().name == "work", Path.cwd()
+    for key in ("HOME", "XDG_DATA_HOME"):
+        assert os.environ[key].startswith(os.environ["SEED_TEST_STATE"]), key
+    assert "plugin" not in json.load(open(os.environ["OPENCODE_CONFIG"]))
+    data = json.load(open(sys.argv[2]))
+    db = sqlite3.connect(Path(os.environ["XDG_DATA_HOME"]) / "opencode" / "opencode.db")
+    sid = data["info"]["id"]
+    if os.environ.get("SEED_TEST_MOVE"):
+        db.execute("UPDATE session SET directory='/elsewhere' WHERE id=?", (sid,))
+    for m in data["messages"]:
+        db.execute("INSERT INTO message VALUES (?,?,?,?,?)",
+                   (m["info"]["id"], sid, m["info"]["time"]["created"], 0, json.dumps(m["info"])))
+        for p in m["parts"]:
+            db.execute("INSERT INTO part VALUES (?,?,?,?,?,?)", (p["id"], m["info"]["id"], sid, 0, 0, "{}"))
+    db.commit()
+    print("Imported session: " + sid)
+    """)
+
+
+class ImportIntoHost(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.seed_db = Path(self.tmp.name, "seed.db")
-        self.live_db = Path(self.tmp.name, "live.db")
-        with closing(opencode_tables(self.seed_db)) as conn:
-            conn.execute("INSERT INTO session VALUES ('ses_seed', 'seed')")
-            for i in range(5):
-                conn.execute("INSERT INTO message VALUES (?, 'ses_seed', ?, ?, ?)",
-                             (f"msg_{i}", 100 + i, 100 + i, json.dumps({"role": "user", "i": i})))
-                conn.execute("INSERT INTO part VALUES (?, ?, 'ses_seed', ?, ?, ?)",
-                             (f"prt_{i}", f"msg_{i}", 100 + i, 100 + i, json.dumps({"type": "text"})))
-            conn.execute("INSERT INTO message VALUES ('msg_other', 'ses_other', 1, 1, '{}')")
+        base = Path(self.tmp.name).resolve()
+        self.state = base / "host"
+        (self.state / "work" / ".git").mkdir(parents=True)
+        (self.state / "data" / "opencode").mkdir(parents=True)
+        self.db = self.state / "data" / "opencode" / "opencode.db"
+        with closing(opencode_tables(self.db)) as conn:
+            conn.execute("INSERT INTO session VALUES ('ses_live', 'p1', ?)", (str(self.state / "work"),))
+            conn.execute("INSERT INTO message VALUES ('msg_first', 'ses_live', 5000, 5000, '{}')")
             conn.commit()
-        with closing(opencode_tables(self.live_db)) as conn:
-            conn.execute("INSERT INTO session VALUES ('ses_live', 'live')")
-            conn.execute("INSERT INTO message VALUES ('msg_live', 'ses_live', 5000, 5000, '{}')")
-            conn.commit()
+        self.binary = base / "opencode"
+        self.binary.write_text(FAKE_IMPORT)
+        self.binary.chmod(self.binary.stat().st_mode | stat.S_IXUSR)
+        self.scratch = base / "scratch"
+        # The stand-in reads these from the environment it is given.
+        self.real_env = seed.host_env
+        seed.host_env = lambda state, config, tmp: {
+            **self.real_env(state, config, tmp), "SEED_TEST_STATE": str(self.state),
+            **({"SEED_TEST_MOVE": "1"} if os.environ.get("SEED_TEST_MOVE") else {})}
 
     def tearDown(self):
+        seed.host_env = self.real_env
+        os.environ.pop("SEED_TEST_MOVE", None)
         self.tmp.cleanup()
 
-    def test_copies_rows_under_the_live_session_unchanged(self):
-        result = seed.graft(self.seed_db, self.live_db, "ses_seed", "ses_live")
-        self.assertEqual((result["messages"], result["parts"]), (5, 5))
-        with closing(sqlite3.connect(self.live_db)) as live, closing(sqlite3.connect(self.seed_db)) as source:
-            copied = live.execute("SELECT id, time_created, time_updated, data FROM message "
-                                  "WHERE session_id='ses_live' AND id != 'msg_live' ORDER BY id").fetchall()
-            original = source.execute("SELECT id, time_created, time_updated, data FROM message "
-                                      "WHERE session_id='ses_seed' ORDER BY id").fetchall()
-            self.assertEqual(copied, original)
-            parts = live.execute("SELECT id, message_id, session_id, data FROM part ORDER BY id").fetchall()
-            self.assertEqual(parts, [(f"prt_{i}", f"msg_{i}", "ses_live", '{"type": "text"}') for i in range(5)])
-            self.assertIsNone(live.execute("SELECT 1 FROM message WHERE id='msg_other'").fetchone())
+    def test_adds_the_messages_after_the_first_turn_and_names_the_cut(self):
+        profile = seed.Profile(40, 10, seed=3, marker=False)
+        result = seed.import_into_host(self.binary, self.state, "ses_live", profile, 6000, self.scratch)
+        self.assertEqual((result["messages"], result["history"], result["window"]), (40, 30, 10))
+        self.assertEqual(result["rows_after"][0] - result["rows_before"][0], 40)
+        self.assertEqual(result["session"], {"project_id": "p1", "directory": str(self.state / "work")})
+        self.assertFalse((self.scratch / "export.json").exists(), "the export file was kept")
+        with closing(sqlite3.connect(self.db)) as conn:
+            rows = conn.execute("SELECT id, time_created FROM message WHERE session_id='ses_live' "
+                                "ORDER BY time_created, id").fetchall()
+        self.assertEqual(rows[0][0], "msg_first", "seeded messages sorted before the first turn")
+        ordered = [row[0] for row in rows[1:]]
+        self.assertEqual(ordered[29], result["cut_mid"])
+        self.assertEqual(ordered[-1], result["last_mid"])
+        self.assertEqual(rows[-1][1], result["last_ms"])
+        self.assertEqual(result["last_ms"], 6000 + 39 // seed.PER_MS)
 
-    def test_refuses_history_newer_than_the_live_session(self):
-        with closing(sqlite3.connect(self.live_db)) as conn:
-            conn.execute("UPDATE message SET time_created=102")
-            conn.commit()
-        with self.assertRaisesRegex(RuntimeError, "older than the seeded"):
-            seed.graft(self.seed_db, self.live_db, "ses_seed", "ses_live")
+    def test_no_history_means_no_cut(self):
+        profile = seed.Profile(20, 20, seed=3, marker=False)
+        result = seed.import_into_host(self.binary, self.state, "ses_live", profile, 6000, self.scratch)
+        self.assertIsNone(result["cut_mid"])
+        self.assertEqual(result["window"], 20)
 
-    def test_refuses_an_unknown_session_or_a_different_schema(self):
+    def test_refuses_a_moved_session_an_unknown_session_and_a_marker(self):
+        profile = seed.Profile(20, 10, seed=3, marker=False)
         with self.assertRaisesRegex(RuntimeError, "no session"):
-            seed.graft(self.seed_db, self.live_db, "ses_seed", "ses_missing")
-        with closing(sqlite3.connect(self.live_db)) as conn:
-            conn.execute("ALTER TABLE part ADD COLUMN extra TEXT")
-            conn.commit()
-        with self.assertRaisesRegex(RuntimeError, "part table differs"):
-            seed.graft(self.seed_db, self.live_db, "ses_seed", "ses_live")
-        with closing(sqlite3.connect(self.live_db)) as conn:
-            self.assertEqual(conn.execute("SELECT count(*) FROM message").fetchone()[0], 1,
-                             "a refused graft left rows behind")
+            seed.import_into_host(self.binary, self.state, "ses_missing", profile, 6000, self.scratch)
+        with self.assertRaisesRegex(ValueError, "carries no marker"):
+            seed.import_into_host(self.binary, self.state, "ses_live", seed.Profile(20, 10), 6000,
+                                  self.scratch)
+        os.environ["SEED_TEST_MOVE"] = "1"
+        with self.assertRaisesRegex(RuntimeError, "changed the session's project or folder"):
+            seed.import_into_host(self.binary, self.state, "ses_live", profile, 6000, self.scratch)
+
+
+class Retimed(unittest.TestCase):
+    def test_content_is_unchanged_and_ids_and_times_follow_the_new_clock(self):
+        profile = seed.Profile(300, 100, seed=6, marker=False)
+        original = load(profile)
+        moved = list(seed.retimed(iter(load(profile)), "ses_target", 2_000_000_000_000))
+        self.assertEqual([content(m) for m in moved], [content(m) for m in original])
+        ids = [m["info"]["id"] for m in moved]
+        self.assertEqual(len(set(ids)), len(ids))
+        flat = [i for m in moved for i in [m["info"]["id"], *(p["id"] for p in m["parts"])]]
+        self.assertEqual([i[4:16] for i in flat], sorted(i[4:16] for i in flat),
+                         "ids ascend in the order they were written")
+        for index, message in enumerate(moved):
+            info = message["info"]
+            ms = 2_000_000_000_000 + index // seed.PER_MS
+            self.assertRegex(info["id"], r"^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$")
+            self.assertEqual(int(info["id"][4:16], 16) >> 12, ms & 0xFFFFFFFFF)
+            self.assertEqual(info["id"][16:], original[index]["info"]["id"][16:])
+            self.assertEqual(info["sessionID"], "ses_target")
+            self.assertEqual(set(info["time"].values()), {ms})
+            if "parentID" in info:
+                self.assertIn(info["parentID"], ids[:index])
+            for part in message["parts"]:
+                self.assertEqual((part["messageID"], part["sessionID"]), (info["id"], "ses_target"))
+                for holder in (part, part.get("state") or {}):
+                    self.assertTrue(set((holder.get("time") or {}).values()) <= {ms})
+
+    def test_window_matches_the_marker_profile_and_does_not_depend_on_n(self):
+        marked = seed.window_after_marker(load(seed.Profile(400, 120, seed=9)))
+        plain_small = load(seed.Profile(120, 120, seed=9, marker=False))
+        plain_large = load(seed.Profile(5000, 120, seed=9, marker=False))[-120:]
+        self.assertEqual([content(m) for m in plain_small], [content(m) for m in marked])
+        self.assertEqual([content(m) for m in plain_large], [content(m) for m in marked])
 
 
 class BuildAndCache(unittest.TestCase):

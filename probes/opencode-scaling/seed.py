@@ -15,11 +15,18 @@ for that session; nothing here writes OpenCode's SQLite tables.
 
 The session is a realistic mix of finished turns: a user text message, then one
 assistant message per model step. Steps carry reasoning, text, and completed tool
-calls whose outputs vary in size, with an occasional very large output. Near the
-end sits a completed compaction: a user message holding a `compaction` part and
-the assistant summary answering it (`summary: true`, `finish` set, no error),
-which is what `filterCompacted` (packages/opencode/src/session/message-v2.ts:534-585)
-treats as the start of the model's window. Exactly W finished messages follow it.
+calls whose outputs vary in size, with an occasional very large output. With a
+marker (stock reference runs only), a completed compaction sits before the last W
+messages: a user message holding a `compaction` part and the assistant summary
+answering it (`summary: true`, `finish` set, no error), which is what
+`filterCompacted` (packages/opencode/src/session/message-v2.ts:534-585) treats as
+the start of the model's window. Exactly W finished messages follow it.
+
+A session handed to the module's runner never carries a marker. `import_into_host`
+runs the real `opencode import` on a stopped runner host, in that host's own
+environment and folder, into the session the runner created, with the messages
+retimed to follow the runner's first turn; the runner then places its own cut
+before the last W messages through its normal cut path.
 
 The W messages after the marker are generated from the seed alone, independent of
 N, so a 1,000-message and a 150,000-message session built from the same seed send
@@ -67,7 +74,7 @@ from pathlib import Path
 from typing import Iterator
 
 # Bump when anything about the generated content changes, so stale caches are not reused.
-SEEDER_VERSION = 1
+SEEDER_VERSION = 2
 OPENCODE_VERSION = "1.18.35"
 # The fake model provider the seeded messages name, and the one every run configures.
 PROVIDER_ID = "probe"
@@ -89,10 +96,13 @@ class Profile:
     # One tool output in this many is `large_bytes` long.
     large_every: int = 1000
     large_bytes: int = 131_072
+    # Whether the file itself holds a completed compaction marker before the last W
+    # messages. Sessions handed to the runner never do: the runner places its own cut.
+    marker: bool = True
 
     def check(self) -> None:
-        if self.w < 0 or self.n < self.w + 2:
-            raise ValueError("need N >= W + 2: the compaction marker is two messages")
+        if self.w < 0 or self.n < self.w + (2 if self.marker else 0):
+            raise ValueError("need N >= W + 2 with a marker (it is two messages), N >= W without")
         # Turns are a user message plus at least one assistant message, so neither the
         # history before the marker nor the window after it can be exactly one message.
         if self.history_len() == 1 or self.w == 1:
@@ -102,8 +112,8 @@ class Profile:
             raise ValueError("large_every and large_bytes must be positive")
 
     def history_len(self) -> int:
-        """Messages before the compaction marker."""
-        return self.n - self.w - 2
+        """Messages before the compaction marker, or before the last W without one."""
+        return self.n - self.w - (2 if self.marker else 0)
 
 
 class Ids:
@@ -320,6 +330,8 @@ def messages(profile: Profile, project: str) -> tuple[str, Iterator[dict], Gener
     history_rng = random.Random(root.random())
     window_rng = random.Random(root.random())
     ids = Ids(random.Random(root.random()))
+    # The marker has its own stream, so the window is the same with or without one.
+    marker_rng = random.Random(root.random())
     session_id = ids.make("ses", BASE_MS, descending=True)
     generator = Generator(profile, session_id, project)
     history_text = Text(history_rng)
@@ -327,7 +339,8 @@ def messages(profile: Profile, project: str) -> tuple[str, Iterator[dict], Gener
 
     def all_messages() -> Iterator[dict]:
         yield from generator.turns(ids, history_rng, history_text, profile.history_len())
-        yield from generator.marker(ids, window_rng, window_text)
+        if profile.marker:
+            yield from generator.marker(ids, marker_rng, Text(marker_rng))
         # The window's tool-size and call counters restart too, so its large outputs and
         # call ids are the same whatever N is; the call-id prefix keeps them distinct from
         # the history's.
@@ -367,8 +380,9 @@ def generate_export(profile: Profile, project: str, path: Path) -> dict:
             parts += len(message["parts"])
         info = session_info(profile, session_id, project, first or BASE_MS, generator.clock)
         write('],"info":' + json.dumps(info, separators=(",", ":")) + "}")
+    window = count - marker_index - 2 if marker_index is not None else profile.w
     return {"session_id": session_id, "messages": count, "parts": parts,
-            "marker_index": marker_index, "window": count - marker_index - 2,
+            "marker_index": marker_index, "window": window,
             "export_sha256": digest.hexdigest(), "export_bytes": path.stat().st_size}
 
 
@@ -597,56 +611,201 @@ def materialize(root: Path, manifest: dict) -> Path:
     return sandbox
 
 
-def graft(cache_db: Path, target_db: Path, source_session: str, target_session: str) -> dict:
-    """Copy the seeded session's message and part rows into another OpenCode database,
-    under the session id `target_session`.
+# ---------------------------------------------------------------------------
+# Seeding a runner host's own session through `opencode import`
+# ---------------------------------------------------------------------------
 
-    This is the one place the rig writes OpenCode's tables, and it only copies rows that
-    OpenCode's own `opencode import` wrote. A runner-managed session cannot be imported
-    into: the runner creates its OpenCode session when it first launches the host, so the
-    session id exists only inside a running host, and the module offers no way to adopt a
-    session it did not create. Re-running `opencode import` into that host for every run
-    would also redo the 150,000-message import the cache exists to avoid.
+# Messages that share one millisecond in a session handed to a runner host. 150,000
+# messages then span under 19 seconds, so the whole seeded history fits between the
+# session's first turn and the next prompt; see `retimed`.
+PER_MS = 8
 
-    Retargeting the `session_id` column is the whole change, because OpenCode keeps a
-    message's and a part's session only in that column: import strips `sessionID` from the
-    stored JSON (packages/opencode/src/cli/cmd/import.ts:196-225), and the tables hold
-    nothing else per session (packages/core/src/session/sql.ts:68-98). The seeded rows are
-    all older than anything the running host wrote, which is checked, so OpenCode orders
-    them before the session's own messages.
+
+def retimed(stream: Iterator[dict], session_id: str, start_ms: int,
+            per_ms: int = PER_MS) -> Iterator[dict]:
+    """`stream`'s messages, content unchanged, moved into session `session_id` and onto a
+    clock that starts at `start_ms`, with `per_ms` messages per millisecond.
+
+    A runner host's session already holds the runner's first turn, and OpenCode orders
+    a session's messages by creation time, then id (packages/opencode/src/session/
+    message-v2.ts:452). Seeded messages must sort after that turn and before the next
+    prompt, so their clock starts after the first turn and spans seconds instead of the
+    weeks the generator's clock spans. Every time a message or part carries becomes its
+    message's time. Ids are minted again in OpenCode's format for the new clock, in the
+    order the generator wrote them, so they still ascend (packages/schema/src/
+    identifier.ts:14-30); each keeps its random tail, and `parentID` and `messageID`
+    follow the new ids.
     """
+    last = -1
+    counter = 0
+    renamed: dict[str, str] = {}
+    minted: set[str] = set()
+
+    def mint(old: str, ms: int) -> str:
+        nonlocal last, counter
+        if ms != last:
+            last, counter = ms, 0
+        counter += 1
+        if counter >= 0x1000:
+            raise ValueError("too many ids in one millisecond; lower per_ms")
+        value = ms * 0x1000 + counter
+        prefix, _, rest = old.partition("_")
+        stamp = "".join(f"{(value >> (40 - 8 * index)) & 0xFF:02x}" for index in range(6))
+        new = f"{prefix}_{stamp}{rest[12:]}"
+        renamed[old] = new
+        minted.add(new)
+        return new
+
+    def stamp_times(holder: dict, ms: int) -> None:
+        times = holder.get("time")
+        if isinstance(times, dict):
+            for key in times:
+                times[key] = ms
+
+    for index, message in enumerate(stream):
+        ms = start_ms + index // per_ms
+        info = message["info"]
+        info["id"] = mint(info["id"], ms)
+        info["sessionID"] = session_id
+        if "parentID" in info:
+            # The generator reads a user message's id after this loop has renamed it in
+            # place, so a parent may already carry its new id.
+            parent = renamed.get(info["parentID"], info["parentID"])
+            if parent not in minted:
+                raise ValueError(f"{info['id']} answers {parent}, which came before no message")
+            info["parentID"] = parent
+        stamp_times(info, ms)
+        for part in message["parts"]:
+            part["id"] = mint(part["id"], ms)
+            part["messageID"] = info["id"]
+            part["sessionID"] = session_id
+            stamp_times(part, ms)
+            if isinstance(part.get("state"), dict):
+                stamp_times(part["state"], ms)
+        yield message
+
+
+def session_export(profile: Profile, session_id: str, start_ms: int, directory: str,
+                   path: Path, per_ms: int = PER_MS) -> dict:
+    """Write an `opencode export` file whose session is `session_id` and whose messages
+    are `profile`'s, retimed to start at `start_ms` (see `retimed`). Without a marker in
+    the profile, `cut_mid` names the last message before the newest W, where the runner
+    is asked to cut; it is None when there is no history before them."""
+    if profile.marker:
+        raise ValueError("a session handed to the runner carries no marker; the runner cuts")
+    _, stream, _ = messages(profile, directory)
+    history = profile.history_len()
+    count = parts = 0
+    cut_mid = last_mid = None
+    head_mids: list[str] = []
+    tail_mids: list[str] = []
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write('{"messages":[')
+        for message in retimed(stream, session_id, start_ms, per_ms):
+            handle.write(("," if count else "") + json.dumps(message, separators=(",", ":")))
+            count += 1
+            parts += len(message["parts"])
+            last_mid = message["info"]["id"]
+            if len(head_mids) < 3:
+                head_mids.append(last_mid)
+            tail_mids = (tail_mids + [last_mid])[-6:]
+            if count == history:
+                cut_mid = last_mid
+        last_ms = start_ms + (count - 1) // per_ms if count else start_ms
+        # `opencode import` replaces projectID, directory and path with the importing
+        # folder's own, and on an existing id changes nothing else of the session
+        # (packages/opencode/src/cli/cmd/import.ts:179-194).
+        info = {"id": session_id, "slug": f"scaling-{profile.n}-{profile.w}-{profile.seed}",
+                "projectID": "global", "directory": directory, "title": "Scaling seed",
+                "version": OPENCODE_VERSION, "time": {"created": start_ms, "updated": last_ms}}
+        handle.write('],"info":' + json.dumps(info, separators=(",", ":")) + "}")
+    return {"messages": count, "parts": parts, "history": history, "window": count - history,
+            "cut_mid": cut_mid, "last_mid": last_mid, "head_mids": head_mids, "tail_mids": tail_mids,
+            "first_ms": start_ms, "last_ms": last_ms,
+            "export_bytes": path.stat().st_size}
+
+
+def host_env(state_dir: Path, config: Path, tmp: Path) -> dict:
+    """The environment the module launches its private OpenCode 1 host with
+    (crates/thalamus-harness-opencode/src/host.rs:1104-1142), so `opencode import` opens
+    the host's own database and resolves the same project, except for the config file:
+    the import gets one without the plugin, which has no bridge to talk to here."""
+    env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
+    env.update({
+        "HOME": str(state_dir / "home"),
+        "XDG_CONFIG_HOME": str(state_dir / "config"),
+        "XDG_DATA_HOME": str(state_dir / "data"),
+        "XDG_STATE_HOME": str(state_dir / "state"),
+        "XDG_CACHE_HOME": str(state_dir / "cache"),
+        "OPENCODE_CONFIG": str(config),
+        "OPENCODE_DISABLE_AUTOUPDATE": "true",
+        "OPENCODE_DISABLE_PROJECT_CONFIG": "true",
+        "OPENCODE_DISABLE_EXTERNAL_SKILLS": "true",
+        "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
+        "OPENCODE_DISABLE_MODELS_FETCH": "true",
+        "TMPDIR": str(tmp),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    })
+    return env
+
+
+def session_row(db: Path, session_id: str) -> dict | None:
+    """A read-only look at the fields `opencode import` may change on an existing session."""
+    with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+        row = conn.execute("SELECT project_id, directory FROM session WHERE id=?",
+                           (session_id,)).fetchone()
+    return None if row is None else {"project_id": row[0], "directory": row[1]}
+
+
+def import_into_host(binary: Path, state_dir: Path, session_id: str, profile: Profile,
+                     start_ms: int, scratch: Path) -> dict:
+    """Seed a stopped runner host's own session with `profile`'s messages through the real
+    `opencode import`, run in the host's environment and working folder.
+
+    The rows are the ones OpenCode's import writes (import.ts:196-224); nothing here
+    writes OpenCode's tables. The host must be stopped. The session's project and folder
+    are read before and after and must not change, and the session must gain exactly the
+    file's messages and parts."""
+    state_dir = state_dir.resolve()
+    work = state_dir / "work"
+    if not (work / ".git").is_dir():
+        raise RuntimeError(f"{work} is not a private host's session folder")
+    db = database_file(state_dir / "data")
+    before = session_row(db, session_id)
+    if before is None:
+        raise RuntimeError(f"{db} has no session {session_id}")
+    counts_before = count_rows(db, session_id)
+    scratch.mkdir(parents=True, exist_ok=True)
+    (scratch / "tmp").mkdir(exist_ok=True)
+    config = scratch / "import-config.json"
+    config.write_text(json.dumps(opencode_config(), indent=2))
+    export = scratch / "export.json"
     started = time.monotonic()
-    with closing(sqlite3.connect(target_db, timeout=60, uri=True)) as conn:
-        conn.execute("ATTACH DATABASE ? AS seed", (f"file:{cache_db}?mode=ro",))
-        if not conn.execute("SELECT 1 FROM main.session WHERE id=?", (target_session,)).fetchone():
-            raise RuntimeError(f"{target_db} has no session {target_session}")
-        newest_seed = conn.execute("SELECT max(time_created) FROM seed.message WHERE session_id=?",
-                                   (source_session,)).fetchone()[0]
-        oldest_live = conn.execute("SELECT min(time_created) FROM main.message WHERE session_id=?",
-                                   (target_session,)).fetchone()[0]
-        if newest_seed is None:
-            raise RuntimeError(f"{cache_db} has no messages for {source_session}")
-        if oldest_live is not None and oldest_live <= newest_seed:
-            raise RuntimeError("the live session has messages older than the seeded history")
-        counts = {}
-        conn.execute("BEGIN IMMEDIATE")
-        for table in ("message", "part"):
-            columns = [row[1] for row in conn.execute(f"PRAGMA seed.table_info({table})")]
-            if columns != [row[1] for row in conn.execute(f"PRAGMA main.table_info({table})")]:
-                raise RuntimeError(f"the {table} table differs between the seed and the host")
-            select = ", ".join("?" if name == "session_id" else name for name in columns)
-            cursor = conn.execute(
-                f"INSERT INTO main.{table} ({', '.join(columns)}) "
-                f"SELECT {select} FROM seed.{table} WHERE session_id=?",
-                (target_session, source_session))
-            counts[table] = cursor.rowcount
-        conn.commit()
-    return {"messages": counts["message"], "parts": counts["part"],
-            "seconds": round(time.monotonic() - started, 3)}
-
-
-def cached_database(root: Path, manifest: dict) -> Path:
-    return root.resolve() / "cache" / manifest["key"] / "tree" / manifest["database"]
+    summary = session_export(profile, session_id, start_ms, str(work), export)
+    generated = time.monotonic() - started
+    started = time.monotonic()
+    result = subprocess.run([str(binary), "import", str(export)], cwd=work,
+                            env=host_env(state_dir, config, scratch / "tmp"),
+                            capture_output=True, text=True)
+    imported = time.monotonic() - started
+    export.unlink(missing_ok=True)
+    if result.returncode != 0 or f"Imported session: {session_id}" not in result.stdout:
+        raise RuntimeError(f"opencode import failed ({result.returncode}):\n"
+                           f"{result.stdout[-2000:]}\n{result.stderr[-4000:]}")
+    after = session_row(db, session_id)
+    if after != before:
+        raise RuntimeError(f"opencode import changed the session's project or folder: "
+                           f"{before} -> {after}")
+    counts_after = count_rows(db, session_id)
+    gained = (counts_after[0] - counts_before[0], counts_after[1] - counts_before[1])
+    if gained != (summary["messages"], summary["parts"]):
+        raise RuntimeError(f"import added {gained} (messages, parts); "
+                           f"the file holds {(summary['messages'], summary['parts'])}")
+    return {**summary, "session_id": session_id, "opencode_version": OPENCODE_VERSION,
+            "profile": asdict(profile), "database": str(db), "session": before,
+            "rows_before": counts_before, "rows_after": counts_after,
+            "generate_seconds": round(generated, 3), "import_seconds": round(imported, 3)}
 
 
 def default_root() -> Path:
@@ -660,33 +819,44 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     export = sub.add_parser("export", help="write the export file only (no OpenCode needed)")
     build_cmd = sub.add_parser("build", help="import into a cached private data folder")
-    graft_cmd = sub.add_parser("graft", help="build (or reuse) the cache, then copy its session "
-                               "into a running host's database under that host's session id")
-    for command in (export, build_cmd, graft_cmd):
+    into = sub.add_parser("import-into", help="import the session, retimed, into a stopped "
+                          "runner host's own session through `opencode import`")
+    for command in (export, build_cmd, into):
         command.add_argument("--n", type=int, required=True, help="messages in the session")
-        command.add_argument("--w", type=int, required=True, help="messages after the compaction marker")
+        command.add_argument("--w", type=int, required=True,
+                             help="messages after the marker, or after the runner's cut point")
         command.add_argument("--seed", type=int, default=1)
         command.add_argument("--large-every", type=int, default=Profile.large_every)
         command.add_argument("--large-bytes", type=int, default=Profile.large_bytes)
+    for command in (export, build_cmd):
+        command.add_argument("--no-marker", action="store_true",
+                             help="no compaction marker before the last W messages")
     export.add_argument("--project", default="/scaling/project")
     export.add_argument("--out", type=Path, required=True)
-    for command in (build_cmd, graft_cmd):
-        command.add_argument("--root", type=Path, default=default_root())
+    build_cmd.add_argument("--root", type=Path, default=default_root())
     build_cmd.add_argument("--keep-export", action="store_true")
-    graft_cmd.add_argument("--target-db", type=Path, required=True)
-    graft_cmd.add_argument("--session", required=True, help="the running host's session id")
+    into.add_argument("--state-dir", type=Path, required=True, help="the stopped host's state folder")
+    into.add_argument("--session", required=True, help="the host's native session id")
+    into.add_argument("--start-ms", type=int, required=True,
+                      help="creation time of the first seeded message, after the session's last")
+    into.add_argument("--scratch", type=Path, required=True, help="a folder outside the host's")
+    # The resource watchdog shares stdout with this script, so the result goes to a file.
+    into.add_argument("--manifest", type=Path, required=True, help="where the result JSON goes")
     args = parser.parse_args(argv)
-    profile = Profile(args.n, args.w, args.seed, args.large_every, args.large_bytes)
+    marker = args.command != "import-into" and not args.no_marker
+    profile = Profile(args.n, args.w, args.seed, args.large_every, args.large_bytes, marker)
     if args.command == "export":
         print(json.dumps(generate_export(profile, args.project, args.out), indent=2))
         return 0
     binary = os.environ.get("THALAMUS_OPENCODE_BIN")
     if not binary:
         parser.error("set THALAMUS_OPENCODE_BIN to the OpenCode 1.18.35 binary")
-    manifest = build(Path(binary), args.root, profile, getattr(args, "keep_export", False))
-    if args.command == "graft":
-        manifest["graft"] = graft(cached_database(args.root, manifest), args.target_db,
-                                  manifest["session_id"], args.session)
+    if args.command == "import-into":
+        manifest = import_into_host(Path(binary), args.state_dir, args.session, profile,
+                                    args.start_ms, args.scratch)
+        args.manifest.write_text(json.dumps(manifest, indent=2) + "\n")
+        return 0
+    manifest = build(Path(binary), args.root, profile, args.keep_export)
     print(json.dumps(manifest, indent=2))
     return 0
 

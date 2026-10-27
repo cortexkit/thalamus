@@ -1,37 +1,40 @@
 #!/usr/bin/env python3
-"""Run the OpenCode scaling benchmark on this Mac. Opt-in, one run at a time.
+"""Run the OpenCode scaling gate on the Linux build server. Opt-in, one run at a time.
 
     THALAMUS_OPENCODE_BIN=/path/to/opencode-1.18.35 \\
-        python3 probes/opencode-scaling/drive.py all --out <evidence dir>
+        python3 probes/opencode-scaling/drive.py all --release --out <evidence dir>
 
-`all` runs, for every N (default 1,000 and 150,000):
+`all` runs, for every N (default 1,000 and 150,000; W defaults to 1,000):
 
-- `stock`: real OpenCode on a copy of the cached seeded folder, no plugin, driven by
-  this script. This is OpenCode's own cost: 1.18.35 reads the session's whole history
-  on every step (`MessageV2.stream`, packages/opencode/src/session/message-v2.ts:482-503).
+- `stock`: real OpenCode on a copy of a cached session its own `opencode import` wrote,
+  no plugin, driven by this script. Above W the session ends in an imported compaction
+  marker before the same W messages: OpenCode's own cost behind a marker, a reference.
 - `runner`: the module's ignored test
-  `runner::scaling_tests::real_opencode1_scaling_step_cost`, once per N, which drives the
-  same turns through the real runner and our plugin (wrapped by `timed-plugin.mjs`) and
-  records the module's per-step counters. `--release` builds it in release mode.
+  `runner::scaling_tests::real_opencode1_scaling_step_cost`, once per N, which seeds its
+  own host through `opencode import`, cuts above W through the runner's normal cut path,
+  drives the same turns through the real runner and our plugin (wrapped by
+  `timed-plugin.mjs`) and records the module's per-step counters. `--release` builds it
+  in release mode.
 
 then `report` turns the raw evidence into `report.json` and `report.md`.
 
 Each N/mode pair writes one raw folder `<out>/<mode>-n<N>/`:
 
-    manifest.json   the seeded folder's manifest (seed.py)
+    manifest.json   the seeded session's manifest (seed.py)
     model.json      every model request: arrival/finish times, size, RSS samples
     meta.json       mode, N, W, K, turns, each prompt's send/finish time and result, and
                     `outcome`/`cause`: how the run ended (completed, or why it stopped)
     hooks.jsonl     runner only: time inside the transform hook per call
-    module.json     runner only: the module's counters per shim step request
-    nextest.json    runner only: the test's exit code and duration
+    module.json     runner only: the module's counters per request
+    run.json        runner only: the test's exit code, duration and leftover processes
 
 Every turn is bounded by `--turn-timeout` and each N's run by `--budget`; a turn that
 does not finish ends that N's measurement with its cause recorded, and the next N runs.
 
 Everything runs in private folders under `--root` (default `<repo>/target/opencode-scaling`)
-with an allowlisted environment; the model is on loopback, port 9999 is refused, and the
-operator's OpenCode home and database are never read.
+or the test's own scratch folder, with an allowlisted environment; the model is on
+loopback, port 9999 is refused, and the operator's OpenCode home and database are never
+read.
 """
 
 from __future__ import annotations
@@ -59,13 +62,16 @@ import report  # noqa: E402
 import seed  # noqa: E402
 
 DEFAULT_NS = (1_000, 150_000)
-DEFAULT_W = 200
+# The window the runner keeps after its cut, and the whole of the smallest session.
+DEFAULT_W = 1_000
 DEFAULT_K = 8
-DEFAULT_TURNS = 4
-# Seconds. The runner's run goes through nextest, which stops a test at 900 s
-# (.config/nextest.toml); a 720 s budget leaves room for the host's start and cleanup.
-DEFAULT_TURN_TIMEOUT = 150
-DEFAULT_BUDGET = 720
+DEFAULT_TURNS = 12
+# Seconds. The runner's run goes through libtest, which has no time limit of its own, so
+# the driver stops it `RUNNER_GRACE` after its budget; the 150,000-message import alone
+# takes several minutes.
+DEFAULT_TURN_TIMEOUT = 300
+DEFAULT_BUDGET = 2_400
+RUNNER_GRACE = 600
 WARMUPS = 2
 
 
@@ -119,7 +125,16 @@ def stop(process: subprocess.Popen | None) -> None:
 
 
 def profile_of(args, n: int) -> seed.Profile:
-    return seed.Profile(n, args.w, args.seed)
+    """A stock run's session. Above the window, it ends in a compaction marker that
+    OpenCode's import wrote, leaving the same W messages the runner's cut leaves: the
+    stock reference for what OpenCode itself costs behind a marker."""
+    return seed.Profile(n, args.w, args.seed, large_every=args.large_every, marker=n > args.w)
+
+
+def build_turns(n: int, k: int) -> int:
+    """History turns that give a session at least `n` messages when each turn is a user
+    message and `k` assistant steps; the runner test's `build_turns` is the same rule."""
+    return -(-n // (k + 1))
 
 
 def run_stock(args, binary: Path, n: int) -> Path:
@@ -133,8 +148,8 @@ def run_stock(args, binary: Path, n: int) -> Path:
     for stale in ("meta.json", "model.json", "manifest.json"):
         (out / stale).unlink(missing_ok=True)
     meta = {"mode": "stock", "n": n, "w": args.w, "k": args.k, "turns": args.turns,
-            "seed": args.seed, "turn_timeout_s": args.turn_timeout, "budget_s": args.budget,
-            "outcome": "running", "warmups": [], "prompts": []}
+            "seed": args.seed, "history": args.history, "turn_timeout_s": args.turn_timeout,
+            "budget_s": args.budget, "outcome": "running", "warmups": [], "prompts": []}
 
     def save() -> None:
         (out / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -144,9 +159,15 @@ def run_stock(args, binary: Path, n: int) -> Path:
         save()
 
     save()
-    manifest = seed.build(binary, args.root, profile_of(args, n))
+    if args.history == "turns":
+        # A fresh private sandbox; the history is built below from real turns.
+        manifest = {"history": "turns", "n": n, "build_turns": build_turns(n, args.k)}
+        sandbox = args.root.resolve() / "sandbox"
+        seed.fresh_sandbox(sandbox)
+    else:
+        manifest = seed.build(binary, args.root, profile_of(args, n))
+        sandbox = seed.materialize(args.root, manifest)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
-    sandbox = seed.materialize(args.root, manifest)
     model, model_port = start_model(args.k)
     server = None
     log = None
@@ -177,8 +198,12 @@ def run_stock(args, binary: Path, n: int) -> Path:
                 return out
             time.sleep(0.25)
         http(f"http://127.0.0.1:{model_port}/control", "POST", {"pids": {"opencode": server.pid}})
-        session = manifest["session_id"]
         query = "?" + urllib.parse.urlencode({"directory": str(sandbox / "project")})
+        if args.history == "turns":
+            _, created = http(f"{base}/session{query}", "POST", {}, auth=auth)
+            session = created["id"]
+        else:
+            session = manifest["session_id"]
 
         def prompt(text: str) -> dict:
             limit = max(1.0, min(args.turn_timeout, deadline - time.monotonic()))
@@ -201,6 +226,17 @@ def run_stock(args, binary: Path, n: int) -> Path:
             return {"text": text, "sent_ns": sent, "ended_ns": time.time_ns(), "limit_s": limit,
                     **result}
 
+        if args.history == "turns":
+            # The same history turns the runner test sends: a user message and K steps each.
+            built = time.monotonic()
+            count = build_turns(n, args.k)
+            for index in range(count):
+                result = prompt(f"SCALING_TURN build-{index}")
+                if result["state"] != "completed":
+                    end("history_failed", f"history turn {index} ended {result['state']}: {result['cause']}")
+                    return out
+            meta["built"] = {"turns": count, "seconds": round(time.monotonic() - built, 1)}
+            save()
         # Warm-up turns are not measured: they load OpenCode's code paths and caches once.
         for index in range(WARMUPS):
             warm = prompt(f"SCALING_WARMUP {index}")
@@ -238,13 +274,13 @@ TEST = "runner::scaling_tests::real_opencode1_scaling_step_cost"
 
 
 def runner_command(release: bool) -> list[str]:
-    """The nextest command for one runner run. `--release` builds the test as shipped
+    """The libtest command for one runner run. `--release` builds the test as shipped
     (no debug assertions); the run records which build it was in `meta.json`."""
-    command = ["cargo", "nextest", "run"]
+    command = ["cargo", "test"]
     if release:
         command.append("--release")
-    return command + ["--locked", "-p", "thalamus-harness-module", "--lib",
-                      "--run-ignored", "only", "--no-capture", "-E", f"test(={TEST})"]
+    return command + ["--locked", "-p", "thalamus-harness-module", "--lib", "--",
+                      "--ignored", "--exact", TEST, "--nocapture"]
 
 
 def runner_env(args, binary: Path, n: int) -> dict:
@@ -252,12 +288,14 @@ def runner_env(args, binary: Path, n: int) -> dict:
     env.update({
         "THALAMUS_OPENCODE_BIN": str(binary),
         "THALAMUS_SCALING_OUT": str(args.out.resolve()),
-        "THALAMUS_SCALING_ROOT": str(args.root.resolve()),
         "THALAMUS_SCALING_N": str(n),
         "THALAMUS_SCALING_W": str(args.w),
         "THALAMUS_SCALING_K": str(args.k),
         "THALAMUS_SCALING_TURNS": str(args.turns),
         "THALAMUS_SCALING_SEED": str(args.seed),
+        "THALAMUS_SCALING_LARGE_EVERY": str(args.large_every),
+        "THALAMUS_SCALING_HISTORY": args.history,
+        "THALAMUS_SCALING_POLL_MS": str(args.poll_ms),
         "THALAMUS_SCALING_TURN_TIMEOUT": str(int(args.turn_timeout)),
         "THALAMUS_SCALING_BUDGET": str(int(args.budget)),
     })
@@ -359,12 +397,11 @@ def reap(scratch_root: Path | None, wait_s: float = 15) -> list[dict]:
 def run_runner(args, binary: Path, ns: list[int]) -> None:
     """The runner runs through the module's ignored test, which owns the in-process runner.
 
-    One nextest run per N, so each N has nextest's whole 900 s limit and a stalled N cannot
-    stop the next one. The seeded folders are built here first, outside that limit, so the
-    test only copies them. A failed or killed run is recorded in `<out>/runner-n<N>/
-    nextest.json` and the next N still runs."""
-    for n in ns:
-        seed.build(binary, args.root, profile_of(args, n))
+    One test run per N, so a stalled N cannot stop the next one. The test seeds its own
+    host, so nothing is built here. libtest has no time limit, so a run still going
+    `RUNNER_GRACE` seconds past its budget is stopped: cargo and the test binary run in a
+    process group this driver created for them, and that group is killed. A failed or
+    killed run is recorded in `<out>/runner-n<N>/run.json` and the next N still runs."""
     # A server left by an earlier killed run is not this run's to stop: the driver records
     # what it launched, and nothing here searches the process table for other runs.
     for n in ns:
@@ -372,7 +409,18 @@ def run_runner(args, binary: Path, ns: list[int]) -> None:
         folder = args.out / f"runner-n{n}"
         folder.mkdir(parents=True, exist_ok=True)
         started = time.monotonic()
-        result = subprocess.run(runner_command(args.release), cwd=REPO, env=runner_env(args, binary, n))
+        child = subprocess.Popen(runner_command(args.release), cwd=REPO,
+                                 env=runner_env(args, binary, n), start_new_session=True)
+        timed_out = False
+        try:
+            returncode = child.wait(timeout=args.budget + RUNNER_GRACE)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            returncode = child.wait()
         # The test may have been killed before its own cleanup ran; its servers must not be
         # left running, and any that were are recorded as a failure of the run.
         meta = report.read_json(folder / "meta.json") or {}
@@ -380,16 +428,17 @@ def run_runner(args, binary: Path, ns: list[int]) -> None:
         left = reap(scratch)
         if scratch is not None and not survivors(scratch) and scratch.is_dir():
             shutil.rmtree(scratch, ignore_errors=True)
-        (folder / "nextest.json").write_text(json.dumps({
-            "exit_code": result.returncode, "seconds": round(time.monotonic() - started, 1),
+        (folder / "run.json").write_text(json.dumps({
+            "runner": "cargo test", "exit_code": returncode, "timed_out": timed_out,
+            "seconds": round(time.monotonic() - started, 1),
             "release": args.release, "scratch_root": str(scratch) if scratch else None,
             "survivors": left}, indent=2))
         signalled = [row for row in left if "reason" not in row]
         if left:
             print(f"runner run N={n}: {len(left)} processes outlived it, "
                   f"{len(signalled)} signalled after re-reading their recorded start time", flush=True)
-        if result.returncode != 0:
-            print(f"runner run N={n} failed (exit {result.returncode}); continuing", flush=True)
+        if returncode != 0:
+            print(f"runner run N={n} failed (exit {returncode}); continuing", flush=True)
 
 
 def main(argv=None) -> int:
@@ -402,10 +451,17 @@ def main(argv=None) -> int:
     parser.add_argument("--k", type=int, default=DEFAULT_K, help="model steps per measured turn")
     parser.add_argument("--turns", type=int, default=DEFAULT_TURNS, help="measured turns per run")
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--large-every", type=int, default=seed.Profile.large_every,
+                        help="one tool output in this many is 128 KiB")
+    parser.add_argument("--history", choices=("import", "turns"), default="import",
+                        help="seed the session through `opencode import` (and cut above W), "
+                             "or build it from real scripted turns")
+    parser.add_argument("--poll-ms", type=int, default=50,
+                        help="how often the runner test reads a turn's run.status")
     parser.add_argument("--turn-timeout", type=float, default=DEFAULT_TURN_TIMEOUT,
                         help="seconds any one turn may take")
     parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET,
-                        help="seconds one N's run may take; the runner's must fit nextest's 900 s")
+                        help="seconds one N's run may take; the driver stops a runner run RUNNER_GRACE seconds past it")
     parser.add_argument("--release", action="store_true",
                         help="build the module test in release mode, as shipped")
     args = parser.parse_args(argv)
