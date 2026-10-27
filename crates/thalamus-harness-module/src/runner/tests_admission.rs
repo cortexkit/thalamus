@@ -99,6 +99,47 @@ async fn stranger_session_reads_are_refused_before_observation() {
 }
 
 #[tokio::test]
+async fn a_refused_stranger_read_names_no_principal() {
+    let h = compaction_tests::hosted();
+    let reply = h.admit().await;
+    // The owner's module id, as its principal would name it.
+    let owner = "prefrontal-core";
+    let stranger = stranger();
+    for (method, params) in [
+        ("session.read", json!({})),
+        ("session.history", json!({})),
+        ("session.head", json!({})),
+        ("session.resolve", json!({"tag": "§1§"})),
+        (
+            "session.media_read",
+            json!({"sha256": "a".repeat(64), "offset": 0, "length": 1}),
+        ),
+        ("run.status", json!({"run_id": reply["run_id"]})),
+        ("run.result", json!({"run_id": reply["run_id"]})),
+        ("run.tool_calls", json!({"run_id": reply["run_id"]})),
+        ("send.status", json!({"send_id": "first"})),
+    ] {
+        let error = h.f.call(&stranger, method, params).await.unwrap_err();
+        assert_eq!(error.code, errors::SCOPE_OWNER_MISMATCH, "{method}");
+        assert_eq!(
+            error.message, "only the session's owner may do this",
+            "{method}"
+        );
+        assert_eq!(error.detail, None, "{method} named a principal");
+        let wire = format!("{} {}", error.message, json!(error.detail));
+        assert!(!wire.contains(owner), "{method} leaked the owner: {wire}");
+    }
+    let error =
+        h.f.runner
+            .subscribe(&stranger, &json!({"from": "start"}))
+            .await
+            .err()
+            .unwrap();
+    assert_eq!(error.code, errors::SCOPE_OWNER_MISMATCH);
+    assert_eq!(error.detail, None);
+}
+
+#[tokio::test]
 async fn direct_and_unattested_session_reads_are_refused_before_observation() {
     let h = compaction_tests::hosted();
     let reply = h.admit().await;

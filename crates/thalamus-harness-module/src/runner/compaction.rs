@@ -68,6 +68,21 @@ const PROVIDER_OPS: &[&str] = &[
     ops::SESSION_RESOLVE,
 ];
 
+/// The ops that read a session's state rather than act on it. A non-owner refused one
+/// of these learns only that it was refused, never who owns the session.
+const READ_OPS: &[&str] = &[
+    ops::SESSION_READ,
+    ops::SESSION_HISTORY,
+    ops::SESSION_MEDIA_READ,
+    ops::SESSION_HEAD,
+    ops::SESSION_RESOLVE,
+    ops::SESSION_SUBSCRIBE,
+    ops::RUN_STATUS,
+    ops::RUN_RESULT,
+    ops::RUN_TOOL_CALLS,
+    ops::SEND_STATUS,
+];
+
 /// A stored transcript entry that cannot be read back as an OpenCode message with an
 /// id, a role and a parts array. Tags, advance notices and views address entries by
 /// message id and part index, so such an entry is never replaced by a placeholder: the
@@ -248,7 +263,11 @@ impl Runner {
             .is_some_and(|v| v == RUNNER_ROLE_VERSION);
         let provider = session.provider.as_deref();
         if !PROVIDER_OPS.contains(&method) || !declared || provider != Some(module.as_str()) {
-            return Err(Refusal::not_owner(Some(&session.owner)));
+            // A refused read names nobody: the owner's principal would tell a stranger
+            // who runs the session. The owner-only operations the contract lists keep
+            // the owner in their refusal's detail.
+            let owner = (!READ_OPS.contains(&method)).then_some(&session.owner);
+            return Err(Refusal::not_owner(owner));
         }
         window()
     }
