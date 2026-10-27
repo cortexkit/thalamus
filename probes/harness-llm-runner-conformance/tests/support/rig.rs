@@ -339,7 +339,18 @@ fn case_progress(
         use cortexkit_role_llm_runner_conformance::SuiteProgress;
         match event {
             SuiteProgress::CaseStarted { case, .. } => eprintln!("KIT_CASE_START {case}"),
-            SuiteProgress::CaseFinished { case, .. } => {
+            SuiteProgress::CaseFinished {
+                case,
+                outcome,
+                elapsed_ms,
+                ..
+            } => {
+                // Keep completed outcomes in the log even if a resource stop
+                // prevents the suite from writing its final report.
+                eprintln!(
+                    "KIT_CASE_RESULT {}",
+                    json!({"case":case,"outcome":format!("{outcome:?}"),"elapsed_ms":elapsed_ms})
+                );
                 // The suite retains its main handle. Stop every still-live
                 // instance now, not only those whose handles it has dropped.
                 instances.lock().unwrap().retain(|instance| {
