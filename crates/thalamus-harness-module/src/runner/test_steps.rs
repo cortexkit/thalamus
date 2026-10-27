@@ -1,5 +1,5 @@
-//! A test-only step hook wired like the module's own (`wire::start_compaction`), shared by
-//! the step-cost tests, which run everywhere, and the Linux-only scaling benchmark.
+//! A test-only step hook wired like the module's own (`wire::start_compaction`), used by
+//! the step-cost tests, which run everywhere.
 use super::*;
 use std::time::Duration;
 
