@@ -58,22 +58,25 @@ pub(super) fn admit(request: &StructuredOutput, tools: &[String]) -> Result<(), 
     Ok(())
 }
 
-/// A later send's member against the one the session froze: the same value, or the
-/// send is refused naming `structured_output`. Absent on both is the same value.
+/// A later send's member against the one the session froze (`structured_output_per_session`):
+/// the same mode, name and schema, the schema compared by its JCS bytes, or the send is
+/// refused naming `structured_output`. Absent on both is the same member.
 pub(super) fn check_follow(
     object: &Map<String, Value>,
     frozen: &Map<String, Value>,
 ) -> Result<(), Refusal> {
-    let sent = object.get(FIELD).filter(|v| !v.is_null());
-    if let Some(value) = sent {
-        // A malformed member names its own field before the comparison does.
-        let mut request = cortexkit_role_llm_runner::send::SendRequest::new("", "");
-        request
-            .runner_params
-            .insert(FIELD.to_owned(), value.clone());
-        request.structured_output().map_err(Refusal::invalid)?;
-    }
-    if sent != frozen.get(FIELD) {
+    // A malformed member names its own field before the comparison does.
+    let sent = parse(object)?;
+    let same = match (sent, of_session(frozen)) {
+        (None, None) => true,
+        (Some(sent), Some(frozen)) => {
+            sent.mode == frozen.mode
+                && sent.name == frozen.name
+                && sent.schema_jcs().ok() == frozen.schema_jcs().ok()
+        }
+        _ => false,
+    };
+    if !same {
         return Err(Refusal::invalid(FIELD));
     }
     Ok(())
@@ -245,6 +248,22 @@ mod tests {
         // A session that froze none refuses a later send that names one.
         assert!(check_follow(&frozen, &Map::new()).is_err());
         assert!(check_follow(&Map::new(), &Map::new()).is_ok());
+        // The schema is compared by its JCS bytes: member order doesn't matter.
+        let reordered: Map<String, Value> = [(
+            FIELD.to_owned(),
+            json!({"schema":{"required":["n"],"properties":{"n":{"type":"integer"}},"type":"object"},"mode":"submit_tool"}),
+        )]
+        .into_iter()
+        .collect();
+        assert!(check_follow(&reordered, &frozen).is_ok());
+        // A name the first send didn't carry is a different member.
+        let named: Map<String, Value> = [(
+            FIELD.to_owned(),
+            json!({"mode":"submit_tool","name":"result","schema":object_schema()}),
+        )]
+        .into_iter()
+        .collect();
+        assert!(check_follow(&named, &frozen).is_err());
     }
 
     #[test]

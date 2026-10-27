@@ -235,17 +235,23 @@ async fn core_first_sends_admit_through_session_send() {
                 .collect::<Vec<_>>(),
             providers
         );
-        // Every tool fetch carried the plan's composition verbatim, and every text fetch
-        // carried its item as `system_text` with empty params.
+        // Every fetch carried the plan's composition verbatim. A provider's required text
+        // item rides that provider's tool fetch, beside the tool preset, so its tool list
+        // describes the tools in the same reply; a text item fetched on its own carries
+        // empty params and no tool preset.
+        let mut rode_a_tool_fetch = false;
         for (_, request) in s.provider.requests.lock().unwrap().iter() {
-            assert_eq!(
-                request["arguments"]["composition"],
-                params["plan"]["composition"]
-            );
-            if request["arguments"].get("system_text").is_some() {
-                assert_eq!(request["arguments"]["params"], json!({}));
+            let arguments = &request["arguments"];
+            assert_eq!(arguments["composition"], params["plan"]["composition"]);
+            if arguments.get("system_text").is_some() {
+                if arguments.get("preset").is_some() {
+                    rode_a_tool_fetch = true;
+                } else {
+                    assert_eq!(arguments["params"], json!({}));
+                }
             }
         }
+        assert!(rode_a_tool_fetch, "{name}: no text item rode a tool fetch");
     }
 }
 
@@ -276,16 +282,17 @@ fn role_describe_reply_is_pinned() {
                 "role.describe", "session.baseline", "session.send", "send.status", "session.read", "session.history", "session.head",
                 "run.result", "run.status", "run.cancel", "session.retract", "session.subscribe", "run.tool_calls",
                 "session.resolve", "session.user_command", "session.user_command_status",
-                "session.upload_begin", "session.upload_append", "session.upload_status", "session.upload_commit", "session.media_read"
+                "session.upload_begin", "session.upload_append", "session.upload_status", "session.upload_commit", "session.media_read",
+                "session.adopt"
             ], "stability": "alpha"}],
             "implementation_version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["transcript_reads", "host_history", "history_display", "run_ops", "run_status", "held_calls", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "live_events", "plans", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "tags", "compaction", "user_commands", "attachments"],
+            "capabilities": ["transcript_reads", "host_history", "history_display", "run_ops", "run_status", "held_calls", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "live_events", "plans", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "tags", "compaction", "tag_checkpoint", "user_commands", "attachments", "adopt", "structured_output"],
             "delivery_order_modes": ["tool_result", "steer", "idle_start"],
             "session_capabilities_from": "admission",
             "max_bytes": {"default": 1048576, "maximum": 3145728},
             "steer_receipt": "confirm",
             "retention": {"max_seconds": 31536000, "delete_within_ms": 300000},
-            "extensions": ["harness.delete"]
+            "extensions": ["harness.delete", "harness.host_start"]
         })
     );
 }

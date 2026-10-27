@@ -28,18 +28,18 @@ management dialect is gone, and any method not listed here or in the
 | Member | Value |
 |---|---|
 | major | `llm-runner/v1`, stability `alpha` |
-| ops | `role.describe`, `session.baseline`, `session.send`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls`, `session.resolve`, `session.user_command`, `session.user_command_status`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read` |
-| base capabilities | `transcript_reads`, `host_history`, `history_display`, `run_ops`, `run_status`, `held_calls`, `run_cancel`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `live_events`, `plans`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `tags`, `compaction`, `user_commands`, `attachments` |
+| ops | `role.describe`, `session.baseline`, `session.send`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls`, `session.resolve`, `session.user_command`, `session.user_command_status`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.adopt` |
+| base capabilities | `transcript_reads`, `host_history`, `history_display`, `run_ops`, `run_status`, `held_calls`, `run_cancel`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `live_events`, `plans`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `tags`, `compaction`, `tag_checkpoint`, `user_commands`, `attachments`, `adopt`, `structured_output` |
 | conditional capabilities | `max_steps`, `max_output_tokens`, `no_tools`, each added only when the host reports that it enforces that limit |
 | `session_capabilities_from` | `admission` |
 | `max_bytes` | default 1 MiB, maximum 3 MiB |
 | `steer_receipt` | `confirm`: durable acceptance alone does not confirm delivery |
 | `delivery_order_modes` | `tool_result`, `steer`, `idle_start` |
 | `retention` | `max_seconds` 31,536,000 (one year), `delete_within_ms` 300,000 |
-| `extensions` | `["harness.delete"]`. This is not part of the role. On a session route, `harness.delete` with no `session` param deletes the bound session and its private host history, and only its owner may call it. |
+| `extensions` | `["harness.delete", "harness.host_start"]`. These are not part of the role. On a session route, `harness.delete` with no `session` param deletes the bound session and its private host history, and only its owner may call it. |
 
-Not declared, and therefore refused: `session_change`,
-`adopt`, `structured_output`, `input_token_cap`, `model_view`, `output_refs` and `dispatch_attribution`.
+Not declared, and therefore refused: `session_change`, `input_token_cap`, `model_view`,
+`output_refs` and `dispatch_attribution`.
 `compaction` is declared together with the `tags` group it requires (see
 [Hosting a compaction provider](#hosting-a-compaction-provider)).
 The base groups and ops above match `runner.rs::GROUPS` and `OPS`;
@@ -772,8 +772,8 @@ the member, before any send is recorded. There is no generic fallback to `queue`
 | `retention` | served | Whole-lineage deletion, including the ingest journal and template text |
 | `retract` | served | Pending sends can be withdrawn |
 | `input_token_cap` | refused | `budget` is refused; no invented token estimate |
-| `structured_output` | refused | `structured_output` is refused |
-| `adopt` | later | Served with the host-start head plan; `session.adopt` currently refuses `invalid_params` naming `method` |
+| `structured_output` | served | Fixed at admission: a later send repeats it exactly or is refused naming `structured_output`. `submit_tool` offers the runner's `submit_result`; calls after the step's counted `submit_result` are refused unexecuted (`skipped_after_submit`), and an earlier call may already have run, because OpenCode dispatches calls as they stream. Enforcement is `best_effort` with `catalog_unknown`. |
+| `adopt` | served | Confirms the plan `harness.host_start` applied when it started the head's host |
 | `tags` | **served** | Every session's text parts and finished tool outputs are tagged in the shared tag ledger and served in reads and `session.resolve`; `plan.render_tags: true` renders them with or without a compaction provider (see [Tags](#tags)) |
 | `run_tool_calls` | served | Durable `run.tool_calls` pages with host arguments, outcome, stored JSON result size and the serving module as `dispatched_to`; a call the host is still running is `indeterminate` |
 | `run_usage` | served | `usage` on `run.result` and `run.status`, from OpenCode's stored token counts (see [Run usage](#run-usage)) |

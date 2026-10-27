@@ -792,9 +792,9 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
     );
     // Compaction is hosted with its required `tags` group: both are declared.
     assert!(decoded.declares("compaction") && decoded.declares("tags"));
+    assert!(decoded.declares("structured_output"));
     for absent in [
         "session_change",
-        "structured_output",
         "input_token_cap",
         "model_view",
         "dispatch_attribution",
