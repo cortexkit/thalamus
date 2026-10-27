@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use cortexkit_role_llm_runner::read::{LastRunError, LastRunState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::watch;
@@ -100,6 +101,8 @@ impl SendGrant {
 pub struct Head {
     /// The oldest assigned ordinal, if numbered history exists.
     pub first_ordinal: Option<u64>,
+    /// The newest assigned ordinal, for bounded source reads; not a phone field.
+    pub last_ordinal: Option<u64>,
     /// Rises when already-served history is rewritten (an edit or a revert), never on
     /// an append, and never when compaction starts a new lineage at a summary cut,
     /// since a cut leaves every stored message in place. Without an `incarnation`,
@@ -123,6 +126,32 @@ pub struct Head {
     /// The session's durable spend in the runner's own shape. `None` means unknown.
     pub usage: Option<Value>,
     pub sender: SendGrant,
+    pub last_run: Option<LastRunState>,
+    /// Absent means the runner did not report an error classification.
+    pub last_run_error: Option<LastRunError>,
+}
+
+/// Only runner codes reach the phone, never provider messages or diagnostic bodies.
+pub fn last_run_value(run: &LastRunState) -> Value {
+    last_run_with_error_value(run, None)
+}
+
+fn last_run_with_error_value(run: &LastRunState, error: Option<&LastRunError>) -> Value {
+    let mut value = json!({"runId": run.run_id, "state": run.state});
+    if let Some(reason) = &run.reason {
+        value["reason"] = json!(reason);
+    }
+    if let Some(error) = error {
+        let mut error_value = json!({"class": error.class});
+        if let Some(retry) = error.retry_after_secs {
+            error_value["retryAfterSecs"] = json!(retry);
+        }
+        if let Some(resets) = error.resets_at_ms {
+            error_value["resetsAtMs"] = json!(resets);
+        }
+        value["error"] = error_value;
+    }
+    value
 }
 
 impl Head {
@@ -138,12 +167,15 @@ impl Head {
 
     /// The session facts every newest page and every turn-carrying claim reply
     /// repeats from the head read in the same request: the next send's model and
-    /// whether the app may send.
+    /// whether the app may send, and the most recent run's outcome.
     pub(crate) fn describe_session(&self, reply: &mut Value) {
         if let Some(model) = &self.model {
             reply["model"] = model.clone();
         }
         self.sender.write(reply);
+        if let Some(run) = &self.last_run {
+            reply["lastRun"] = last_run_with_error_value(run, self.last_run_error.as_ref());
+        }
     }
 }
 
@@ -226,6 +258,15 @@ pub trait TranscriptSource: Send + Sync {
     async fn newer(&self, from_mid: &str, limit: u32) -> Result<HistoryPage, ReadError>;
     /// Exact reads use full content, with none of the display summary budgets.
     async fn exact(&self, anchor: &Anchor) -> Result<Option<Row>, ReadError>;
+    /// Prove that the held message ID still names a row with an ordinal.
+    /// Missing rows and read errors keep the caller on the cursor-expired path.
+    async fn numbered_claim_anchor(&self, mid: &str) -> bool {
+        self.exact(&Anchor::Mid(mid.into()))
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.mid == mid && row.ordinal.is_some())
+    }
     fn changes(&self) -> watch::Receiver<u64>;
     fn activity(&self) -> Option<(&'static str, i64)>;
     /// A disconnected feed cannot authorize an activity-token cache hit.
@@ -379,36 +420,6 @@ impl TranscriptReader {
             decorate(&mut reply, &head, source);
             return Ok(reply);
         }
-        if let Some(held) = request.claim.as_ref() {
-            let head = source.head().await?;
-            if let Some(version) = head.claim_version() {
-                if claim::discriminate_runner_lineage(&held.held_version, Some(&version))
-                    == claim::RunnerLineageDisposition::Matched
-                {
-                    match self.delta(source, &request, &head).await {
-                        Ok(turns) => {
-                            let mut reply = claim::runner_claim_reply(
-                                &version,
-                                true,
-                                claim::RunnerClaimEvaluation::Matched {
-                                    new_turns: turns,
-                                    vouched_from_message_id: held.held_floor_message_id.clone(),
-                                },
-                            );
-                            decorate(&mut reply, &head, source);
-                            head.describe_session(&mut reply);
-                            return Ok(reply);
-                        }
-                        Err(error)
-                            if matches!(
-                                error.code,
-                                "unknown_mid" | "cursor_expired" | "observation_unstable"
-                            ) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-            }
-        }
         let stable = self
             .activity
             .read_newest_transcript_page_stably(&request.session_id, || async {
@@ -452,6 +463,17 @@ impl TranscriptReader {
                 } else {
                     None
                 };
+                let numbered_anchor = if let Some(held) = request.claim.as_ref().filter(|held| {
+                    head.claim_version().as_deref() == Some(held.held_version.as_str())
+                        && !page
+                            .rows
+                            .iter()
+                            .any(|row| row.mid == held.since_message_id && row.ordinal.is_some())
+                }) {
+                    source.numbered_claim_anchor(&held.since_message_id).await
+                } else {
+                    false
+                };
                 let after = source.head().await?;
                 self.sync_revision(&request.session_id, *events.borrow());
                 if revision != *events.borrow()
@@ -461,10 +483,10 @@ impl TranscriptReader {
                 {
                     self.activity.note_transcript_activity(&request.session_id);
                 }
-                Ok::<_, ReadError>((head, page, boundary))
+                Ok::<_, ReadError>((head, page, boundary, numbered_anchor))
             })
             .await?;
-        let (head, history, boundary) = stable.page;
+        let (head, history, boundary, numbered_anchor) = stable.page;
         let mut mapped = map_page(history, &head, request.before_cursor.is_some(), boundary)?;
         let version = head
             .claim_version()
@@ -487,13 +509,32 @@ impl TranscriptReader {
                 Err(_) => return Ok(claim::identity_unsupported_reply()),
             };
             let mut reply = if native {
-                claim::runner_claim_reply(
-                    &version,
-                    true,
+                let evaluation = if held.held_version == version {
+                    let messages = mapped["messages"].as_array().expect("mapped messages");
+                    if let Some(index) = messages
+                        .iter()
+                        .position(|row| row["messageId"] == held.since_message_id)
+                    {
+                        claim::RunnerClaimEvaluation::Matched {
+                            new_turns: messages[index + 1..].to_vec(),
+                            vouched_from_message_id: held.held_floor_message_id.clone(),
+                        }
+                    } else if numbered_anchor && request.accepts_outside_window {
+                        // Equal versions preserve held ordinals; only the delivery window was missed.
+                        claim::RunnerClaimEvaluation::OutsideWindow {
+                            resync: current.resync_page(),
+                        }
+                    } else {
+                        claim::RunnerClaimEvaluation::CursorExpired {
+                            resync: current.resync_page(),
+                        }
+                    }
+                } else {
                     claim::RunnerClaimEvaluation::CursorExpired {
                         resync: current.resync_page(),
-                    },
-                )
+                    }
+                };
+                claim::runner_claim_reply(&version, true, evaluation)
             } else {
                 let previous = self
                     .claims
@@ -506,9 +547,14 @@ impl TranscriptReader {
                 )
             };
             self.record(&request.session_id, current);
-            // Every verdict that reaches here (matched, diverged or
-            // cursor_expired) carries turns; refusals returned above.
+            // Matched replies carry newTurns; diverged, cursor_expired and outside_window
+            // carry resync messages. All repeat the session facts from the same head.
             head.describe_session(&mut reply);
+            if native && reply["claim"] == "matched" {
+                // Native matches have never carried activityToken; preserve that wire shape.
+                decorate(&mut reply, &head, source);
+                return Ok(reply);
+            }
             reply
         } else {
             mapped["version"] = json!(version);
@@ -546,75 +592,6 @@ impl TranscriptReader {
         }
         decorate(&mut reply, &head, source);
         Ok(reply)
-    }
-
-    async fn delta(
-        &self,
-        source: &dyn TranscriptSource,
-        request: &PageRequest,
-        head: &Head,
-    ) -> Result<Vec<Value>, ReadError> {
-        let held = request.claim.as_ref().expect("a delta requires a claim");
-        // The held-floor and since message IDs must still refer to numbered
-        // rows, even when older history is available through opaque cursors.
-        for mid in [&held.held_floor_message_id, &held.since_message_id] {
-            if !source
-                .exact(&Anchor::Mid(mid.clone()))
-                .await?
-                .is_some_and(|row| row.ordinal.is_some())
-            {
-                return Err(ReadError::new(
-                    "unknown_mid",
-                    "the claim anchor is no longer numbered history",
-                ));
-            }
-        }
-        let mut page = source
-            .newer(&held.since_message_id, request.limit as u32)
-            .await?;
-        let mut cursors = HashSet::new();
-        let mut ids = HashSet::new();
-        let mut turns = Vec::new();
-        loop {
-            if !page.agrees_with(head) {
-                return Err(ReadError::new(
-                    "observation_unstable",
-                    "history changed during the delta read",
-                ));
-            }
-            for row in page.rows {
-                if row.ordinal.is_none()
-                    || row.mid == held.since_message_id
-                    || !ids.insert(row.mid.clone())
-                {
-                    return Err(ReadError::new(
-                        "cursor_expired",
-                        "the delta cursor repeated or lost a numbered anchor",
-                    ));
-                }
-                turns.push(row.value()?);
-            }
-            let Some(cursor) = page.newer else {
-                break;
-            };
-            if !cursors.insert(cursor.clone()) {
-                return Err(ReadError::new(
-                    "cursor_expired",
-                    "the delta cursor did not advance",
-                ));
-            }
-            page = source
-                .older(&Anchor::Cursor(cursor), request.limit as u32)
-                .await?;
-        }
-        if source.head().await?.claim_version() != head.claim_version() {
-            return Err(ReadError::new(
-                "observation_unstable",
-                "history changed after the delta read",
-            ));
-        }
-        turns.sort_by_key(|row| row["ordinal"].as_u64());
-        Ok(turns)
     }
 
     fn record(&self, session: &str, snapshot: TranscriptPageSnapshot) {

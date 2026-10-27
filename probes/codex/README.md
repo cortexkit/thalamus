@@ -99,7 +99,7 @@ Codex puts the git checkout around its working directory (remote URL, commit, di
 # Shipping gateway conformance (local macOS only)
 
 This is a separate test from the direct fake-provider probe. It runs Codex through
-the harness's sealed `HostLauncher` and `Runner`, a wire observer, the **shipping**
+the harness's sealed `HostLauncher` and host transport, a wire observer, the **shipping**
 `ck-thalamus` executable, and a fake ChatGPT Responses endpoint. A private daemon
 supervises the gateway and fake Claustrum/routing modules. The gateway and daemon
 are published with `ckdev_binary` before launch, never executed under a `ck-` name
@@ -112,21 +112,20 @@ export THALAMUS_SUBCONSCIOUS_ROOT=/absolute/path/to/private/subconscious-checkou
 # The subconscious checkout must have no local changes, with HEAD at the daemon
 # revision recorded in this Thalamus repository's Cargo.toml metadata table.
 bash probes/codex/run_conformance.sh
-# Baseline green, then each of the three catalogue breaks, then restored green:
-bash probes/codex/run_conformance.sh mutate
 ```
 
 The script resolves Codex at `$(command -v codex)`, verifies **exactly**
 `codex-cli 0.144.0` and refuses other versions before starting the rig. It builds
 the harness test driver and passes its artifact path as
 `THALAMUS_CODEX_DRIVER_BIN`; the integration test stages that executable too.
-`python3` must be on PATH; the mutation command requires Python 3.11+ for the
-standard-library TOML reader. The exact ignored integration test is:
+The script verifies that the binary lists the exact ignored driver test
+`gateway::conformance::real_codex_gateway_conformance_driver` before launching the rig.
+`python3` must be on PATH. The exact ignored integration test is:
 
 ```sh
 THALAMUS_CODEX_BIN="$(command -v codex)" \
 THALAMUS_CODEX_DRIVER_BIN=/absolute/path/to/built/thalamus_harness_codex-libtest \
-cargo test --locked -p thalamus-module --test credential_wire_vectors \
+cargo test --locked -p thalamus-module --features codex-conformance --test credential_wire_vectors \
   real_daemon_tests::codex_conformance::real_codex_gateway_conformance \
   -- --ignored --exact --nocapture
 ```
@@ -157,11 +156,12 @@ port 9999. No connection to that port is made. The test prints private evidence
 paths; the script retains build/test and mutation logs under
 `.cortexkit/internal-docs/investigations/codex-gateway-conformance/` (not `target/`).
 
-The three `codex-conformance-*` catalogue rows are Mac-only. The mutation script
-requires a clean worktree and a green baseline, stages the live source before
-mutating, records a non-empty diff, installs EXIT/INT/TERM restoration traps,
-requires exactly the named test to fail, restores and touches the original, and
-records an empty diff. A compile error does not count as a red test.
+The `codex-conformance-*` checks are Mac-only. To prove one of them guards what it
+claims, break the source it covers in a clean worktree with a green baseline:
+stage the live source before mutating, record a non-empty diff, install
+EXIT/INT/TERM restoration traps, require exactly the named test to fail, then
+restore and touch the original and record an empty diff. A compile error does not
+count as a red test.
 
 Production activation remains explicit: `AIPROXY_CODEX=1` requires
 `AIPROXY_UPSTREAM_CREDENTIALS=1`. The default is off. The production upstream is

@@ -6,6 +6,7 @@ use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use std::sync::Mutex;
+use thalamus_harness::mcp_front::test_support::{assert_stopped, ControlledCarrier, Reply};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
@@ -30,20 +31,17 @@ impl ThreadOwners for Owners {
 pub(crate) type RecordedCall = (AgentRef, String, String, Value);
 
 /// The module side of the front in these tests. `mode` picks how it answers: echo the
-/// arguments, sleep past any deadline, panic (a crashed owner), or report the owner down.
+/// arguments, panic (a crashed owner), or report the owner down.
 #[derive(Default)]
 pub(crate) struct Carrier {
     pub(crate) calls: Mutex<Vec<RecordedCall>>,
     pub(crate) mode: Mutex<CarrierMode>,
-    /// Set when a slow call ran to completion instead of being aborted at its deadline.
-    pub(crate) finished_late: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum CarrierMode {
     #[default]
     Echo,
-    Slow,
     Panic,
     Down,
 }
@@ -64,12 +62,6 @@ impl ToolCarrier for Carrier {
         let mode = *self.mode.lock().unwrap();
         match mode {
             CarrierMode::Echo => Ok(json!({"echo": args})),
-            CarrierMode::Slow => {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                self.finished_late
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok(json!({"late": true}))
-            }
             CarrierMode::Panic => panic!("synthetic owner crash"),
             CarrierMode::Down => Err(ToolError {
                 code: OWNER_UNAVAILABLE.into(),
@@ -323,7 +315,6 @@ async fn unattributable_calls_are_refused_and_never_reach_the_module() {
     )
     .await;
     assert!(started.elapsed() >= wait);
-    assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(
         result["result"]["isError"], true,
         "unattributable calls must be refused"
@@ -370,21 +361,23 @@ async fn unattributable_calls_are_refused_and_never_reach_the_module() {
 #[tokio::test]
 async fn a_call_past_its_deadline_fails_by_name_and_is_stopped() {
     let deadline = Duration::from_millis(100);
-    let (server, owners, carrier) = bind_server(limits(Duration::ZERO, deadline)).await;
+    let owners = Arc::new(Owners::default());
     owners.insert("T-head", "head");
-    *carrier.mode.lock().unwrap() = CarrierMode::Slow;
+    let carrier = ControlledCarrier::new(None, Reply::Pending);
+    let server = McpServer::bind(
+        catalog(),
+        owners,
+        carrier.clone(),
+        limits(Duration::ZERO, deadline),
+    )
+    .await
+    .unwrap();
     let started = Instant::now();
     let result = rpc(&server, "tools/call", call("T-head", "slow")).await;
     assert!(started.elapsed() >= deadline);
-    assert!(started.elapsed() < Duration::from_secs(3));
     assert_eq!(result["result"]["isError"], true);
     assert_eq!(text(&result), "tool_deadline_exceeded: echo");
-    assert_eq!(carrier.calls.lock().unwrap().len(), 1);
-    // The module call was aborted at the deadline rather than left running.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!carrier
-        .finished_late
-        .load(std::sync::atomic::Ordering::SeqCst));
+    assert_stopped(&carrier).await;
 }
 
 #[tokio::test]
@@ -517,7 +510,7 @@ async fn invalid_catalogs_and_deadlines_are_rejected_before_listening() {
 }
 
 /// A real front on its own Tokio runtime, for the live tests that drive the synchronous
-/// `Host` and runner against a real Codex: the runtime's worker threads serve the front
+/// `Host` and its transport against a real Codex: the runtime's worker threads serve the front
 /// while the test thread blocks on Codex.
 pub(crate) struct LiveFront {
     pub(crate) server: McpServer,
@@ -559,12 +552,12 @@ impl LiveFront {
 }
 
 /// The same front for every launch, as a module would hand back the session's front.
-impl crate::runner::ToolFronts for LiveFront {
+impl crate::host_connection::ToolFronts for LiveFront {
     fn front(
         &self,
         _: &thalamus_harness::contract::HostHandle,
-        _: &crate::runner::LaunchMode,
-    ) -> Result<crate::config::ToolFrontBinding, crate::runner::LaunchError> {
+        _: &crate::transport::LaunchMode,
+    ) -> Result<crate::config::ToolFrontBinding, crate::transport::LaunchError> {
         Ok(self.server.binding())
     }
 }

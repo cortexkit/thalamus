@@ -159,7 +159,7 @@
       "numbers": [
         1,
         2,
-        null,
+        3,
         null,
         null
       ]
@@ -1172,6 +1172,650 @@
       true,
       false,
       true,
+      true
+    ]
+  },
+  {
+    "checkpoint": 0,
+    "cut_mid": null,
+    "expected": {
+      "exposed": [
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "t1",
+              "state": {
+                "attachments": [
+                  {
+                    "mime": "image/png"
+                  },
+                  {
+                    "mime": "application/pdf"
+                  }
+                ],
+                "metadata": {
+                  "structured": {
+                    "value": 42
+                  }
+                },
+                "output": "first\nlater",
+                "status": "completed"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "after",
+              "text": "after",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "numbers": [
+        1,
+        2
+      ],
+      "rendered": [
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "t1",
+              "state": {
+                "attachments": [
+                  {
+                    "mime": "image/png"
+                  },
+                  {
+                    "mime": "application/pdf"
+                  }
+                ],
+                "metadata": {
+                  "structured": {
+                    "value": 42
+                  }
+                },
+                "output": "§1§ first\nlater",
+                "status": "completed"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "after",
+              "text": "§2§ after",
+              "type": "text"
+            }
+          ]
+        }
+      ]
+    },
+    "messages": [
+      {
+        "info": {
+          "id": "a1",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "id": "t1",
+            "state": {
+              "attachments": [
+                {
+                  "mime": "image/png"
+                },
+                {
+                  "mime": "application/pdf"
+                }
+              ],
+              "metadata": {
+                "structured": {
+                  "value": 42
+                }
+              },
+              "output": "first\nlater",
+              "status": "completed"
+            },
+            "type": "tool"
+          },
+          {
+            "id": "after",
+            "text": "after",
+            "type": "text"
+          }
+        ]
+      }
+    ],
+    "name": "tool_result_first_non_empty_text",
+    "tag_edits": [
+      {
+        "field": "output",
+        "mid": "a1",
+        "op": "prepend",
+        "part": 0,
+        "text": "§1§ "
+      },
+      {
+        "field": "text",
+        "mid": "a1",
+        "op": "prepend",
+        "part": 1,
+        "text": "§2§ "
+      }
+    ],
+    "tag_rendered": [
+      true
+    ]
+  },
+  {
+    "checkpoint": 0,
+    "cut_mid": null,
+    "expected": {
+      "exposed": [
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "t1",
+              "state": {
+                "attachments": [
+                  {
+                    "mime": "image/png"
+                  }
+                ],
+                "metadata": {
+                  "structured": {
+                    "value": 42
+                  }
+                },
+                "output": "",
+                "status": "completed"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "after",
+              "text": "after",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "numbers": [
+        1,
+        2
+      ],
+      "rendered": [
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "t1",
+              "state": {
+                "attachments": [
+                  {
+                    "mime": "image/png"
+                  }
+                ],
+                "metadata": {
+                  "structured": {
+                    "value": 42
+                  }
+                },
+                "output": "§1§ [image]",
+                "status": "completed"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "after",
+              "text": "§2§ after",
+              "type": "text"
+            }
+          ]
+        }
+      ]
+    },
+    "messages": [
+      {
+        "info": {
+          "id": "a1",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "id": "t1",
+            "state": {
+              "attachments": [
+                {
+                  "mime": "image/png"
+                }
+              ],
+              "metadata": {
+                "structured": {
+                  "value": 42
+                }
+              },
+              "output": "",
+              "status": "completed"
+            },
+            "type": "tool"
+          },
+          {
+            "id": "after",
+            "text": "after",
+            "type": "text"
+          }
+        ]
+      }
+    ],
+    "name": "tool_result_empty_text_ignored",
+    "tag_edits": [
+      {
+        "field": "output",
+        "mid": "a1",
+        "op": "replace_text",
+        "part": 0,
+        "text": "§1§ [image]"
+      },
+      {
+        "field": "text",
+        "mid": "a1",
+        "op": "prepend",
+        "part": 1,
+        "text": "§2§ "
+      }
+    ],
+    "tag_rendered": [
+      true
+    ]
+  },
+  {
+    "checkpoint": 0,
+    "cut_mid": null,
+    "expected": {
+      "exposed": [
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "t1",
+              "state": {
+                "attachments": [
+                  {
+                    "mime": "image/png"
+                  },
+                  {
+                    "mime": "image/jpeg"
+                  }
+                ],
+                "metadata": {
+                  "structured": {
+                    "value": 42
+                  }
+                },
+                "output": "",
+                "status": "completed"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "after",
+              "text": "after",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "numbers": [
+        1,
+        2
+      ],
+      "rendered": [
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "t1",
+              "state": {
+                "attachments": [
+                  {
+                    "mime": "image/png"
+                  },
+                  {
+                    "mime": "image/jpeg"
+                  }
+                ],
+                "metadata": {
+                  "structured": {
+                    "value": 42
+                  }
+                },
+                "output": "§1§ [image]",
+                "status": "completed"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "after",
+              "text": "§2§ after",
+              "type": "text"
+            }
+          ]
+        }
+      ]
+    },
+    "messages": [
+      {
+        "info": {
+          "id": "a1",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "id": "t1",
+            "state": {
+              "attachments": [
+                {
+                  "mime": "image/png"
+                },
+                {
+                  "mime": "image/jpeg"
+                }
+              ],
+              "metadata": {
+                "structured": {
+                  "value": 42
+                }
+              },
+              "output": "",
+              "status": "completed"
+            },
+            "type": "tool"
+          },
+          {
+            "id": "after",
+            "text": "after",
+            "type": "text"
+          }
+        ]
+      }
+    ],
+    "name": "tool_result_images_only",
+    "tag_edits": [
+      {
+        "field": "output",
+        "mid": "a1",
+        "op": "replace_text",
+        "part": 0,
+        "text": "§1§ [image]"
+      },
+      {
+        "field": "text",
+        "mid": "a1",
+        "op": "prepend",
+        "part": 1,
+        "text": "§2§ "
+      }
+    ],
+    "tag_rendered": [
+      true
+    ]
+  },
+  {
+    "checkpoint": 0,
+    "cut_mid": null,
+    "expected": {
+      "exposed": [
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "t1",
+              "state": {
+                "attachments": [
+                  {
+                    "mime": "application/pdf"
+                  }
+                ],
+                "metadata": {
+                  "structured": {
+                    "value": 42
+                  }
+                },
+                "output": "",
+                "status": "completed"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "after",
+              "text": "after",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "numbers": [
+        1,
+        2
+      ],
+      "rendered": [
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "t1",
+              "state": {
+                "attachments": [
+                  {
+                    "mime": "application/pdf"
+                  }
+                ],
+                "metadata": {
+                  "structured": {
+                    "value": 42
+                  }
+                },
+                "output": "§1§ [media]",
+                "status": "completed"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "after",
+              "text": "§2§ after",
+              "type": "text"
+            }
+          ]
+        }
+      ]
+    },
+    "messages": [
+      {
+        "info": {
+          "id": "a1",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "id": "t1",
+            "state": {
+              "attachments": [
+                {
+                  "mime": "application/pdf"
+                }
+              ],
+              "metadata": {
+                "structured": {
+                  "value": 42
+                }
+              },
+              "output": "",
+              "status": "completed"
+            },
+            "type": "tool"
+          },
+          {
+            "id": "after",
+            "text": "after",
+            "type": "text"
+          }
+        ]
+      }
+    ],
+    "name": "tool_result_other_media",
+    "tag_edits": [
+      {
+        "field": "output",
+        "mid": "a1",
+        "op": "replace_text",
+        "part": 0,
+        "text": "§1§ [media]"
+      },
+      {
+        "field": "text",
+        "mid": "a1",
+        "op": "prepend",
+        "part": 1,
+        "text": "§2§ "
+      }
+    ],
+    "tag_rendered": [
+      true
+    ]
+  },
+  {
+    "checkpoint": 0,
+    "cut_mid": null,
+    "expected": {
+      "exposed": [
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "t1",
+              "state": {
+                "attachments": [],
+                "metadata": {
+                  "structured": {
+                    "value": 42
+                  }
+                },
+                "output": "",
+                "status": "completed"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "after",
+              "text": "after",
+              "type": "text"
+            }
+          ]
+        }
+      ],
+      "numbers": [
+        null,
+        1
+      ],
+      "rendered": [
+        {
+          "info": {
+            "id": "a1",
+            "role": "assistant"
+          },
+          "parts": [
+            {
+              "id": "t1",
+              "state": {
+                "attachments": [],
+                "metadata": {
+                  "structured": {
+                    "value": 42
+                  }
+                },
+                "output": "",
+                "status": "completed"
+              },
+              "type": "tool"
+            },
+            {
+              "id": "after",
+              "text": "§1§ after",
+              "type": "text"
+            }
+          ]
+        }
+      ]
+    },
+    "messages": [
+      {
+        "info": {
+          "id": "a1",
+          "role": "assistant"
+        },
+        "parts": [
+          {
+            "id": "t1",
+            "state": {
+              "attachments": [],
+              "metadata": {
+                "structured": {
+                  "value": 42
+                }
+              },
+              "output": "",
+              "status": "completed"
+            },
+            "type": "tool"
+          },
+          {
+            "id": "after",
+            "text": "after",
+            "type": "text"
+          }
+        ]
+      }
+    ],
+    "name": "tool_result_structured_only",
+    "tag_edits": [
+      {
+        "field": "text",
+        "mid": "a1",
+        "op": "prepend",
+        "part": 1,
+        "text": "§1§ "
+      }
+    ],
+    "tag_rendered": [
       true
     ]
   }

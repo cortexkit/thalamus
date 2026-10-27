@@ -204,11 +204,7 @@ mod tests {
     #[test]
     fn persisted_sha256_matches_rustcrypto_for_large_random_splits() {
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x4d69647374617465);
-        for length in [
-            2 * 1024 * 1024 + 55,
-            3 * 1024 * 1024 + 64,
-            4 * 1024 * 1024 + 65,
-        ] {
+        for length in [3 * 64 + 55, 3 * 64 + 56, 3 * 64 + 64, 2 * 1024 * 1024 + 65] {
             let mut input = vec![0; length];
             rng.fill_bytes(&mut input);
             let expected: [u8; 32] = Sha256::digest(&input).into();
@@ -220,12 +216,16 @@ mod tests {
                 63,
                 64,
                 65,
+                length / 2,
                 length - 65,
                 length - 64,
                 length - 1,
                 length,
             ];
-            splits.extend((0..=64).map(|n| length * n / 64));
+            // Retain block/padding edges and a large partial-block midstate without
+            // rehashing the same multi-MiB input at dozens of redundant offsets.
+            splits.sort_unstable();
+            splits.dedup();
             for split in splits {
                 let mut state = State::default();
                 state.update(&input[..split]);

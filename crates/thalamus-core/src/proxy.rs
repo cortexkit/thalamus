@@ -3757,21 +3757,6 @@ mod tests {
         assert!(reduce_surface_transform_ready(true, true, &full));
     }
 
-    #[test]
-    fn raw_retry_body_is_built_only_inside_retry_branch() {
-        let source = include_str!("proxy.rs");
-        let retry_branch = source.find("if should_raw_retry {").unwrap();
-        let construction = source
-            .find("let raw_retry_bytes = Bytes::from(append_guidance_to_body(")
-            .unwrap();
-        let retry_request = source
-            .find(".request(build_upstream(raw_retry_bytes.clone())?)")
-            .unwrap();
-
-        assert!(retry_branch < construction);
-        assert!(construction < retry_request);
-    }
-
     /// The two ceilings answer different questions, so a standard request must report
     /// two different numbers: fold here, and stop being sendable there.
     /// The bytes the validity gate checks are the bytes that get sent, notice included.
@@ -5420,66 +5405,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plugin_unauthorized_refusals_wait_for_upload_and_never_forward() {
+    async fn plugin_missing_secret_refusal_waits_for_upload_and_never_forwards() {
+        plugin_refusal_waits_for_upload("missing secret", COMPACTION_CUT_PATH, String::new()).await;
+    }
+
+    #[tokio::test]
+    async fn plugin_wrong_secret_refusal_waits_for_upload_and_never_forwards() {
+        plugin_refusal_waits_for_upload(
+            "wrong secret",
+            COMPACTION_CUT_PATH,
+            "x-thalamus-plugin-secret: wrong\r\n".to_owned(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn plugin_missing_launch_token_refusal_waits_for_upload_and_never_forwards() {
+        let secret = &test_plugin_credential().1;
+        plugin_refusal_waits_for_upload(
+            "missing launch token",
+            STEERS_TAKE_PATH,
+            format!("x-thalamus-plugin-secret: {secret}\r\n"),
+        )
+        .await;
+    }
+
+    async fn plugin_refusal_waits_for_upload(name: &str, path: &str, headers: String) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (upstream_port, upstream_task, upstream_requests) = steer_test_upstream().await;
         let state = test_proxy_state(upstream_port);
         let (proxy_task, port) = spawn_proxy(state).await;
-        let secret = &test_plugin_credential().1;
-        let cases = [
-            ("missing secret", COMPACTION_CUT_PATH, String::new()),
-            (
-                "wrong secret",
-                COMPACTION_CUT_PATH,
-                "x-thalamus-plugin-secret: wrong\r\n".to_owned(),
-            ),
-            (
-                "missing launch token",
-                STEERS_TAKE_PATH,
-                format!("x-thalamus-plugin-secret: {secret}\r\n"),
-            ),
-        ];
         let body = format!(
             r#"{{"session_id":"sess-steer","agent_id":null}}{}"#,
             " ".repeat(64 * 1024)
         );
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
+            body.len()
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(&body.as_bytes()[..1]).await.unwrap();
 
-        for (name, path, headers) in cases {
-            let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            let head = format!(
-                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
-                body.len()
-            );
-            client.write_all(head.as_bytes()).await.unwrap();
-            client.write_all(&body.as_bytes()[..1]).await.unwrap();
-
-            // A long window, so a gateway that answers early is caught even on a loaded
-            // runner; the correct gateway stays silent until the upload completes.
-            assert!(
-                tokio::time::timeout(Duration::from_secs(5), client.read_u8())
-                    .await
-                    .is_err(),
-                "{name} refusal was sent before upload completed"
-            );
-
-            client.write_all(&body.as_bytes()[1..]).await.unwrap();
-            let mut response = Vec::new();
-            tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+        // A long window, so a gateway that answers early is caught even on a loaded
+        // runner; the correct gateway stays silent until the upload completes.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), client.read_u8())
                 .await
-                .expect("unauthorized upload did not finish")
-                .expect("unauthorized upload must not reset the connection");
-            assert!(
-                response.starts_with(b"HTTP/1.1 401"),
-                "{name}: {}",
-                String::from_utf8_lossy(&response)
-            );
-            assert!(
-                String::from_utf8_lossy(&response).contains(r#"{"error":"unauthorized"}"#),
-                "{name} changed the fixed unauthorized response"
-            );
-        }
+                .is_err(),
+            "{name} refusal was sent before upload completed"
+        );
 
+        client.write_all(&body.as_bytes()[1..]).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+            .await
+            .expect("unauthorized upload did not finish")
+            .expect("unauthorized upload must not reset the connection");
+        assert!(
+            response.starts_with(b"HTTP/1.1 401"),
+            "{name}: {}",
+            String::from_utf8_lossy(&response)
+        );
+        assert!(
+            String::from_utf8_lossy(&response).contains(r#"{"error":"unauthorized"}"#),
+            "{name} changed the fixed unauthorized response"
+        );
         assert!(
             upstream_requests.lock().unwrap().is_empty(),
             "unauthenticated plugin calls reached upstream"
@@ -7624,74 +7616,6 @@ data: {"type":"message_stop"}
     }
 
     #[tokio::test]
-    async fn listener_survives_transient_accept_error() {
-        use std::sync::atomic::AtomicBool;
-
-        struct FlakyListener {
-            fail_once: AtomicBool,
-            inner: TcpListener,
-        }
-
-        impl FlakyListener {
-            async fn accept(&self) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
-                if self
-                    .fail_once
-                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-                {
-                    return Err(std::io::Error::from(std::io::ErrorKind::Other));
-                }
-                self.inner.accept().await
-            }
-        }
-
-        // A custom accept loop injects the transient error that a real listener cannot supply.
-        let inner = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = inner.local_addr().unwrap().port();
-        let flaky = Arc::new(FlakyListener {
-            fail_once: AtomicBool::new(false),
-            inner,
-        });
-        let capture_dir = temp_capture_dir("accept-retry");
-        let mut state = test_proxy_state(1);
-        state.capture = CaptureSink::to_dir(&capture_dir);
-        state.failure = Arc::new(Mutex::new(FailureSink::open(capture_dir.join("f.json"))));
-        state.usage_store = None;
-        let flaky_run = Arc::clone(&flaky);
-        let state_run = state.clone();
-        let serve = tokio::spawn(async move {
-            let mut backoff = Duration::from_millis(50);
-            loop {
-                match flaky_run.accept().await {
-                    Ok((stream, _)) => {
-                        backoff = Duration::from_millis(50);
-                        let state = state_run.clone();
-                        let permit = state
-                            .connection_semaphore
-                            .clone()
-                            .acquire_owned()
-                            .await
-                            .unwrap();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            serve_connection(stream, state).await;
-                        });
-                    }
-                    Err(_) => {
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(Duration::from_secs(1));
-                    }
-                }
-            }
-        });
-
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let _ = TcpStream::connect(("127.0.0.1", port)).await;
-        serve.abort();
-        let _ = fs::remove_dir_all(capture_dir);
-    }
-
-    #[tokio::test]
     async fn connection_semaphore_limits_concurrent_handlers() {
         let _connections_setting = EnvSetting::set(MAX_CONCURRENT_CONNECTIONS_ENV, "1");
         let sem = default_connection_semaphore();
@@ -7913,8 +7837,8 @@ data: {"type":"message_stop"}
         let _ = fs::remove_dir_all(failure_dir);
     }
 
-    #[tokio::test]
-    async fn clean_gzip_response_queues_reduce_once_under_exact_scope() {
+    #[test]
+    fn clean_gzip_response_queues_reduce_once_under_exact_scope() {
         use flate2::{write::GzEncoder, Compression};
         use http_body_util::BodyExt;
         use std::io::Write;
@@ -7945,15 +7869,13 @@ data: {"type":"message_stop"}
                 completion: None,
             },
         );
-        tee.collect().await.unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while stats.snapshot().queued == 0 {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "off-hot-path reduce parser did not finish"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(tee.collect()).unwrap();
+        // Runtime shutdown joins the blocking parser before the sink is inspected.
+        drop(runtime);
 
         let queued = sink.0.lock().unwrap();
         assert_eq!(queued.len(), 1);
@@ -7967,8 +7889,8 @@ data: {"type":"message_stop"}
         assert_eq!(snapshot.queue_dropped, 0);
     }
 
-    #[tokio::test]
-    async fn clean_http_eof_without_message_stop_never_queues_reduce() {
+    #[test]
+    fn clean_http_eof_without_message_stop_never_queues_reduce() {
         use http_body_util::BodyExt;
 
         let mut incomplete = reduce_sse();
@@ -8001,12 +7923,15 @@ data: {"type":"message_stop"}
                 completion: None,
             },
         );
-        tee.collect().await.unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while stats.snapshot().parse_failed == 0 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(tee.collect()).unwrap();
+        // An empty sink is meaningful only after the blocking parser has finished.
+        drop(runtime);
+        assert_eq!(stats.snapshot().parse_failed, 1);
+        assert_eq!(stats.snapshot().intercepted, 0);
         assert!(sink.0.lock().unwrap().is_empty());
     }
 

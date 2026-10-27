@@ -215,7 +215,7 @@ async fn real_codex_gateway_conformance() {
             .args([
                 "--ignored",
                 "--exact",
-                "runner::conformance::real_codex_gateway_conformance_driver",
+                "gateway::conformance::real_codex_gateway_conformance_driver",
                 "--nocapture",
             ])
             .env("THALAMUS_CODEX_BIN", codex)

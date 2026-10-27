@@ -163,6 +163,99 @@ impl Transport for ProbeRefusal {
 }
 
 #[test]
+fn expected_checkpoint_probe_answers_log_info_without_warning() {
+    let mut f = Fixture::new("opencode");
+    f.tick(0);
+    for (code, trimming) in [
+        ("checkpoint_invalid_offsets", checkpoints::Trimming::On),
+        ("plane_version_unsupported", checkpoints::Trimming::Off),
+    ] {
+        for module_frame in [false, true] {
+            let backup = f.reopen();
+            let calls = Arc::new(Mutex::new(0));
+            let door = EngramDoor::new(LiveClient::with_transport(ProbeRefusal {
+                error: json!({"code": code, "message": "refused"}),
+                module_frame,
+                calls: calls.clone(),
+            }));
+            let log = Captured::default();
+            log.run(|| {
+                for now in [0, 60, 3600] {
+                    backup.probe_trimming(&door, std::slice::from_ref(&f.head), now);
+                    assert_eq!(backup.trimming(), Some(trimming));
+                }
+            });
+            assert_eq!(*calls.lock().unwrap(), 2);
+            assert!(
+                log.with_message("engram session door call failed")
+                    .is_empty(),
+                "expected probe answer must not warn: code={code}, module_frame={module_frame}"
+            );
+            let info = log.with_message("engram trimming probe answered");
+            assert_eq!(info.len(), 2);
+            for line in info {
+                assert_eq!(line["level"], "INFO");
+                assert_eq!(line["trimming"], format!("{trimming:?}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn real_checkpoint_refusals_still_warn() {
+    for code in ["checkpoint_invalid_offsets", "plane_version_unsupported"] {
+        let h = Harness::on(
+            "session.checkpoint",
+            Some(Script::Call {
+                error: CallError::Module(FrameError {
+                    code: code.into(),
+                    message: "refused".into(),
+                    detail: None,
+                }),
+                refusal: None,
+                deliver: false,
+            }),
+        );
+        let error = h
+            .log
+            .run(|| h.door.checkpoint(&h.f.head.reference(), 0, 17))
+            .unwrap_err();
+        assert_eq!(crate::engram_door::retention_code(&error), Some(code));
+        let warnings = h.log.with_message("engram session door call failed");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["level"], "WARN");
+        assert_eq!(warnings[0]["method"], "session.checkpoint");
+        assert_eq!(warnings[0]["cause_code"], code);
+    }
+}
+
+#[test]
+fn other_methods_still_warn_for_checkpoint_probe_answer_codes() {
+    for code in ["checkpoint_invalid_offsets", "plane_version_unsupported"] {
+        let h = Harness::on(
+            "session.trim",
+            Some(Script::Call {
+                error: CallError::Module(FrameError {
+                    code: code.into(),
+                    message: "refused".into(),
+                    detail: None,
+                }),
+                refusal: None,
+                deliver: false,
+            }),
+        );
+        h.log
+            .run(|| h.door.trim(&h.f.head.reference(), 0))
+            .unwrap_err();
+        let warnings = h.log.with_message("engram session door call failed");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["level"], "WARN");
+        assert_eq!(warnings[0]["method"], "session.trim");
+        assert_eq!(warnings[0]["cause_code"], code);
+    }
+}
+
+#[test]
 fn unserved_checkpoint_probe_logs_info_once_and_keeps_checking() {
     let mut f = Fixture::new("opencode");
     f.tick(0);
@@ -849,6 +942,17 @@ fn retryable_lease_refusal_backs_off_persists_and_resets_on_success() {
         1,
         "retried before backoff expired"
     );
+    // Reopen each boundary probe so the CHECK_SECONDS last_check throttle cannot skip it.
+    let reopened = h.f.reopen();
+    reopened.set_source(Arc::new(Heads(vec![h.f.head.clone()])));
+    reopened.tick(&h.door, next - 1).unwrap();
+    assert_eq!(
+        *h.admits.lock().unwrap(),
+        1,
+        "retried one second before backoff expired"
+    );
+    let reopened = h.f.reopen();
+    reopened.set_source(Arc::new(Heads(vec![h.f.head.clone()])));
     reopened.tick(&h.door, next).unwrap();
     assert_eq!(reopened.retry_status().unwrap(), json!([]));
 }

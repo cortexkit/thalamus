@@ -20,6 +20,10 @@ struct FakeRunner {
     kind: Kind,
     /// Whether the session's frozen plan names `thalamus-harness` at all.
     named: AtomicBool,
+    sender: Mutex<Option<Value>>,
+    head_sender: AtomicBool,
+    /// Broca validates a new run's model before checking sender permissions.
+    require_model: AtomicBool,
     running: AtomicBool,
     /// Whether a steer joins the running turn at once, instead of waiting.
     lands: AtomicBool,
@@ -27,6 +31,7 @@ struct FakeRunner {
     calls: Mutex<Vec<(String, Value)>>,
     sends: Mutex<HashMap<String, (Value, String)>>,
     scripted: Mutex<VecDeque<Result<Value, RunnerError>>>,
+    captured: Mutex<HashMap<&'static str, Value>>,
 }
 
 impl FakeRunner {
@@ -34,12 +39,16 @@ impl FakeRunner {
         Arc::new(Self {
             kind,
             named: AtomicBool::new(true),
+            sender: Mutex::default(),
+            head_sender: AtomicBool::new(false),
+            require_model: AtomicBool::new(false),
             running: AtomicBool::new(true),
             lands: AtomicBool::new(false),
             unreachable: AtomicBool::new(false),
             calls: Mutex::default(),
             sends: Mutex::default(),
             scripted: Mutex::default(),
+            captured: Mutex::default(),
         })
     }
 
@@ -99,13 +108,20 @@ impl FakeRunner {
     }
 
     fn send(&self, body: &Value) -> Result<Value, RunnerError> {
-        if !self.named.load(Ordering::SeqCst) {
-            return Self::refuse("scope_owner_mismatch", None);
-        }
         let delivery = &body["delivery"];
         let starts = delivery
             .as_array()
             .is_some_and(|modes| modes.iter().any(|mode| mode == "idle_start"));
+        if self.require_model.load(Ordering::SeqCst) && starts && body.get("model").is_none() {
+            return Err(RunnerError::Refused {
+                code: "invalid_params".into(),
+                message: "model is required unless a joining delivery can inherit it from an existing episode".into(),
+                detail: Some(json!({"field": "model"})),
+            });
+        }
+        if !self.named.load(Ordering::SeqCst) {
+            return Self::refuse("scope_owner_mismatch", None);
+        }
         if self.kind == Kind::Worker && (starts || delivery == "interrupt") {
             return Self::refuse("invalid_params", Some("delivery"));
         }
@@ -156,17 +172,38 @@ impl SendTarget for Target {
             .lock()
             .unwrap()
             .push((method.into(), params.clone()));
-        if let Some(scripted) = self.0.scripted.lock().unwrap().pop_front() {
-            return scripted;
+        if method == "session.send" {
+            if let Some(scripted) = self.0.scripted.lock().unwrap().pop_front() {
+                return scripted;
+            }
         }
         if self.0.unreachable.load(Ordering::SeqCst) {
             return Err(RunnerError::Unreachable("route lost".into()));
         }
+        if let Some(reply) = self.0.captured.lock().unwrap().get(method) {
+            return crate::app_reader::broca::runner_result(reply.clone());
+        }
         match method {
-            "session.head" => Ok(json!({
+            "session.head" => {
+                let mut head = json!({
                 "lineage_id": "l1", "first_ordinal": 0, "history_version": 1, "updated_at": 1,
                 "last_run_state": {"run_id": "r1", "state": if self.0.running.load(Ordering::SeqCst) { "active" } else { "completed" }},
-            })),
+                });
+                if let Some(sender) = self.0.sender.lock().unwrap().as_ref() {
+                    head["sender"] = sender.clone();
+                }
+                Ok(head)
+            }
+            "role.describe" => Ok(
+                serde_json::to_value(RoleDescribe::default().with_capabilities(
+                    if self.0.head_sender.load(Ordering::SeqCst) {
+                        vec!["head_sender".into()]
+                    } else {
+                        vec![]
+                    },
+                ))
+                .unwrap(),
+            ),
             "session.send" => self.0.send(&params),
             "send.status" => self.0.status(&params),
             other => panic!("the sender called {other}"),
@@ -262,6 +299,132 @@ fn message(id: &str, text: &str) -> Value {
     json!({"session": "s", "text": text, "clientMessageId": id})
 }
 
+fn granted_fixture(kind: Kind) -> Fixture {
+    let f = fixture(kind);
+    *f.runner.sender.lock().unwrap() = Some(match kind {
+        Kind::Head => json!({"modes": ["steer", "idle_start"], "interrupt": true}),
+        Kind::Worker => json!({"modes": ["tool_result", "steer"], "interrupt": false}),
+    });
+    // Head fixtures have a default model; workers must inherit one by joining.
+    f.runner
+        .require_model
+        .store(kind == Kind::Worker, Ordering::SeqCst);
+    f
+}
+
+fn call_counts(runner: &FakeRunner) -> (usize, usize, usize) {
+    let calls = runner.calls();
+    let count = |name| calls.iter().filter(|(method, _)| method == name).count();
+    (
+        count("session.head"),
+        count("session.send"),
+        count("role.describe"),
+    )
+}
+
+#[tokio::test]
+async fn a_granted_worker_steers_even_when_model_validation_precedes_the_grant() {
+    let f = granted_fixture(Kind::Worker);
+    f.runner.lands.store(true, Ordering::SeqCst);
+    let receipt = f
+        .sender
+        .send(json!({
+            "session": "s", "harness": "broca", "clientMessageId": "phone-1", "text": "hello",
+            "ambient": {"page": "phone"}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(receipt["ok"], true);
+    assert_eq!(sends(&f.runner)[0]["delivery"], json!(["steer"]));
+    assert_eq!(call_counts(&f.runner), (1, 1, 0));
+}
+
+#[tokio::test]
+async fn a_granted_worker_reuses_the_head_read_and_a_repeat_calls_nothing() {
+    let f = granted_fixture(Kind::Worker);
+    f.runner.lands.store(true, Ordering::SeqCst);
+    let first = f.sender.send(message("w1", "hello")).await.unwrap();
+    assert_eq!(first["ok"], true);
+    assert_eq!(sends(&f.runner)[0]["delivery"], json!(["steer"]));
+    assert_eq!(call_counts(&f.runner), (1, 1, 0));
+    let before = f.runner.calls();
+    let repeat = f.sender.send(message("w1", "hello")).await.unwrap();
+    assert_eq!(repeat["effectId"], first["effectId"]);
+    assert_eq!(repeat["duplicate"], true);
+    assert_eq!(f.runner.calls(), before);
+    assert_eq!(f.targets.opened.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_granted_idle_worker_is_paused_without_a_send() {
+    let f = granted_fixture(Kind::Worker);
+    f.runner.running.store(false, Ordering::SeqCst);
+    assert_eq!(
+        f.sender
+            .send(message("w1", "hello"))
+            .await
+            .unwrap_err()
+            .code,
+        "task_paused"
+    );
+    assert_eq!(call_counts(&f.runner), (1, 0, 0));
+}
+
+#[tokio::test]
+async fn granted_interrupts_require_a_head_and_its_interrupt_permission() {
+    for kind in [Kind::Head, Kind::Worker] {
+        let f = granted_fixture(kind);
+        f.runner.sender.lock().unwrap().as_mut().unwrap()["interrupt"] =
+            json!(kind == Kind::Worker);
+        assert_eq!(
+            f.sender
+                .send(json!({
+                    "session": "s", "text": "stop", "mode": "interrupt"
+                }))
+                .await
+                .unwrap_err()
+                .code,
+            "enqueue_not_authorized"
+        );
+        assert_eq!(call_counts(&f.runner), (1, 0, 0));
+    }
+}
+
+#[tokio::test]
+async fn a_declared_missing_sender_grant_refuses_without_a_send() {
+    let f = fixture(Kind::Worker);
+    f.runner.head_sender.store(true, Ordering::SeqCst);
+    f.runner.require_model.store(true, Ordering::SeqCst);
+    assert_eq!(
+        f.sender
+            .send(message("w1", "hello"))
+            .await
+            .unwrap_err()
+            .code,
+        "enqueue_not_authorized"
+    );
+    assert_eq!(call_counts(&f.runner), (1, 0, 1));
+}
+
+#[tokio::test]
+async fn an_unknown_grant_keeps_the_trial_path_including_model_first_refusals() {
+    let f = fixture(Kind::Worker);
+    f.runner.lands.store(true, Ordering::SeqCst);
+    f.runner.require_model.store(true, Ordering::SeqCst);
+    let refusal = f.sender.send(message("w1", "hello")).await.unwrap_err();
+    assert_eq!(refusal.code, "runner_refused");
+    assert!(refusal.message.contains("model is required"));
+    assert_eq!(call_counts(&f.runner), (1, 1, 1));
+    f.runner.require_model.store(false, Ordering::SeqCst);
+    let sent = f.sender.send(message("w1", "hello")).await.unwrap();
+    assert_eq!(sent["ok"], true);
+    assert_eq!(
+        sends(&f.runner).last().unwrap()["delivery"],
+        json!(["steer"])
+    );
+    assert_eq!(call_counts(&f.runner), (2, 3, 2));
+}
+
 fn sends(runner: &FakeRunner) -> Vec<Value> {
     runner
         .calls()
@@ -351,7 +514,7 @@ async fn unknown_and_unserved_sessions_are_refused_and_an_unreachable_lookup_is_
 
 #[tokio::test]
 async fn head_modes_map_onto_the_plan_granted_deliveries() {
-    let f = fixture(Kind::Head);
+    let f = granted_fixture(Kind::Head);
     for (id, mode, delivery) in [
         ("q", None, json!(["idle_start"])),
         ("q2", Some("queue"), json!(["idle_start"])),
@@ -375,12 +538,7 @@ async fn head_modes_map_onto_the_plan_granted_deliveries() {
             "a head send never expires"
         );
     }
-    // A head is never read before a send: the plan's grant decides.
-    assert!(f
-        .runner
-        .calls()
-        .iter()
-        .all(|(method, _)| method == "session.send"));
+    assert_eq!(call_counts(&f.runner), (4, 4, 0));
     assert_eq!(f.runner.written().len(), 4);
 }
 
@@ -395,14 +553,22 @@ async fn a_worker_takes_only_a_steer_into_its_running_turn_that_expires_after_si
     assert_eq!(receipt["ok"], true);
     let calls = f.runner.calls();
     let methods: Vec<_> = calls.iter().map(|(method, _)| method.as_str()).collect();
-    assert_eq!(methods, ["session.send", "session.head", "session.send"]);
+    assert_eq!(
+        methods,
+        [
+            "session.head",
+            "role.describe",
+            "session.send",
+            "session.send"
+        ]
+    );
     // The head delivery is refused for a worker and writes nothing.
-    assert_eq!(calls[0].1["delivery"], json!(["idle_start"]));
-    let steer = &calls[2].1;
+    assert_eq!(calls[2].1["delivery"], json!(["idle_start"]));
+    let steer = &calls[3].1;
     assert_eq!(steer["delivery"], json!(["steer"]));
     assert_eq!(steer["expires_at_ms"], START + 60_000);
     assert_eq!(steer["send_id"], receipt["effectId"]);
-    assert_ne!(steer["send_id"], calls[0].1["send_id"]);
+    assert_ne!(steer["send_id"], calls[2].1["send_id"]);
     assert_eq!(f.runner.written(), vec![steer.clone()]);
     // An explicit steer is the same delivery; an interrupt stays core's.
     let steered = f
@@ -439,7 +605,7 @@ async fn a_worker_without_a_running_turn_is_refused_at_once_and_nothing_is_writt
         .into_iter()
         .map(|(method, _)| method)
         .collect();
-    assert_eq!(methods, ["session.send", "session.head"]);
+    assert_eq!(methods, ["session.head", "role.describe", "session.send"]);
     // A refusal is not a receipt: the same id may be sent once the worker runs.
     assert!(f.receipts.get("s", "w1", START).unwrap().is_none());
 }
@@ -569,7 +735,7 @@ async fn a_repeat_within_48_hours_answers_the_first_receipt_and_never_reaches_th
         .unwrap();
     assert_eq!(elsewhere["duplicate"], false);
     assert_ne!(elsewhere["effectId"], first["effectId"]);
-    assert_eq!(f.runner.calls().len(), calls + 1);
+    assert_eq!(f.runner.calls().len(), calls + 3);
     assert_eq!(f.targets.opened.load(Ordering::SeqCst), 2);
 }
 
@@ -851,4 +1017,53 @@ async fn a_restart_after_the_deadline_settles_each_held_steer_from_send_status()
         (json!("steer_expired"), json!(true))
     );
     assert_eq!(f.runner.calls().len(), calls);
+}
+
+mod samples_0_7 {
+    include!("../../../../thalamus-app-reader/tests/fixtures/broca_0_7.rs");
+}
+
+#[tokio::test]
+async fn broca_0_7_heads_and_describes_keep_enqueue_permissions() {
+    use crate::app_reader::{AppReader, UnwiredResolver, SEND};
+    for head_file in [
+        "session.head.completed.json",
+        "session.head.error.fractional.json",
+        "session.head.error.missing-delay.json",
+    ] {
+        for (name, head) in samples_0_7::samples(head_file) {
+            let f = fixture(Kind::Head);
+            f.runner
+                .captured
+                .lock()
+                .unwrap()
+                .insert("session.head", head);
+            let app = AppReader::with_sender(Arc::new(UnwiredResolver), f.sender.clone());
+            let reply = app
+                .read(SEND, message("phone-granted", "hello"))
+                .await
+                .unwrap();
+            assert_eq!(reply["ok"], true, "{name}: {reply}");
+            assert_eq!(f.runner.written().len(), 1, "{name}");
+            assert_eq!(call_counts(&f.runner), (1, 1, 0), "{name}");
+        }
+    }
+    for file in ["role.describe.before.json", "role.describe.after.json"] {
+        for (name, describe) in samples_0_7::samples(file) {
+            let f = fixture(Kind::Head);
+            f.runner
+                .captured
+                .lock()
+                .unwrap()
+                .insert("role.describe", describe);
+            let app = AppReader::with_sender(Arc::new(UnwiredResolver), f.sender.clone());
+            let error = app
+                .read(SEND, message("phone-refused", "hello"))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "enqueue_not_authorized", "{name}");
+            assert_eq!(call_counts(&f.runner), (1, 0, 1), "{name}");
+            assert!(f.runner.written().is_empty(), "{name}");
+        }
+    }
 }

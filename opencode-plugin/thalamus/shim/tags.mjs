@@ -31,8 +31,7 @@ function counts({ role, part, tagRendered }) {
   const state = part.state;
   if (state?.status === "completed") {
     if (textOf(state.output).length > 0) return true;
-    return Array.isArray(state.attachments) && state.attachments.length > 0
-      && state.attachments.every((file) => typeof file?.mime === "string" && file.mime.startsWith("image/"));
+    return Array.isArray(state.attachments) && state.attachments.length > 0;
   }
   if (state?.status === "error") {
     const output = state.metadata?.interrupted === true && typeof state.metadata.output === "string"

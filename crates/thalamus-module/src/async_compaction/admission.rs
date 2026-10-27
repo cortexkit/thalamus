@@ -194,9 +194,8 @@ pub fn parts(source: &SourceMessage) -> Result<Vec<NativePart>, Error> {
 }
 
 /// What one Anthropic content block (or a scalar `content` string) holds in the tag
-/// contract's terms, for a message of `role`. A tool result counts by its text (its
-/// scalar content or its first text child, error text included) or, holding only
-/// images, as an image-only result.
+/// contract's terms, for a message of `role`. Tool-result blocks are classified
+/// together by the shared tagger, including empty text and non-image media.
 pub fn content(role: &str, block: &Value) -> Content {
     let text = |text: &str| {
         if role == "assistant" {
@@ -213,26 +212,26 @@ pub fn content(role: &str, block: &Value) -> Content {
         Some("tool_use") => Content::Other(PartKind::ToolCall),
         Some("thinking" | "redacted_thinking") => Content::Other(PartKind::Reasoning),
         Some("image" | "document") => Content::Other(PartKind::UserAttachment),
-        Some("tool_result") => match &block["content"] {
-            Value::String(text) => Content::ToolResultText(text.clone()),
-            Value::Array(children) => {
-                match children
-                    .iter()
-                    .find(|child| child["type"] == "text")
-                    .and_then(|child| child["text"].as_str())
-                {
-                    Some(text) => Content::ToolResultText(text.to_owned()),
-                    None if !children.is_empty()
-                        && children.iter().all(|child| child["type"] == "image") =>
-                    {
-                        Content::ToolResultImageOnly
-                    }
-                    None => Content::ToolResultText(String::new()),
-                }
-            }
-            _ => Content::ToolResultText(String::new()),
-        },
+        Some("tool_result") => computed::tool_result(&tool_result_blocks(&block["content"])),
         _ => Content::Other(PartKind::EmptyText),
+    }
+}
+
+fn tool_result_blocks(content: &Value) -> Vec<tags::ToolResultBlock<'_>> {
+    use tags::ToolResultBlock;
+    match content {
+        Value::String(text) => vec![ToolResultBlock::Text(text)],
+        Value::Array(children) => children
+            .iter()
+            .map(|child| match child["type"].as_str() {
+                Some("text") => ToolResultBlock::Text(child["text"].as_str().unwrap_or_default()),
+                Some("image") => ToolResultBlock::Image,
+                Some("document") => ToolResultBlock::Media,
+                // Preserve native indices without making structured values count.
+                _ => ToolResultBlock::Text(""),
+            })
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -525,7 +524,7 @@ fn freeze_record(
 type Rendered = (Box<RawValue>, Vec<(usize, u64)>);
 
 /// The path to the text a part's number goes in front of: the scalar content, a text
-/// block's `text`, or a tool result's scalar content or first text child.
+/// block's `text`, or a tool result's scalar content or first non-empty text child.
 fn text_path(value: &Value, index: usize) -> Option<Vec<PathStep<'static>>> {
     if value["content"].is_string() {
         return Some(vec![PathStep::Member("content")]);
@@ -543,10 +542,7 @@ fn text_path(value: &Value, index: usize) -> Option<Vec<PathStep<'static>>> {
             PathStep::Member("content"),
         ]),
         "tool_result" => {
-            let child = block["content"]
-                .as_array()?
-                .iter()
-                .position(|child| child["type"] == "text")?;
+            let child = tags::numbered_block_index(&tool_result_blocks(&block["content"]))?;
             Some(vec![
                 PathStep::Member("content"),
                 PathStep::Index(index),
@@ -565,8 +561,9 @@ fn text_path(value: &Value, index: usize) -> Option<Vec<PathStep<'static>>> {
 /// (`render_counted_text`). Where that changes nothing but the prefix, the prefix is
 /// spliced into the original bytes, keeping their exact JSON spelling; any other
 /// change rewrites only that one string. Thinking, signatures and tool-call arguments
-/// are never touched. An image-only tool result shows its number as a label block
-/// placed first inside the `tool_result`, before its images (`tags::image_label`).
+/// are never touched. A counted tool result without non-empty text shows the contract's
+/// image label when all media are images, or its media label otherwise. The label
+/// precedes the existing blocks inside the `tool_result`.
 /// A message before the numbering's cut (`in_tail` false) is history the checkpoint
 /// already counts: its text is cleaned but shows no number.
 fn render(source: &SourceMessage, numbering: &Numbering, in_tail: bool) -> Result<Rendered, Error> {
@@ -600,6 +597,8 @@ fn render(source: &SourceMessage, numbering: &Numbering, in_tail: bool) -> Resul
             numbered.push((index, number));
             if classified.kind == PartKind::ToolResultImageOnly {
                 labels.push((index, tags::image_label(number)));
+            } else if classified.kind == PartKind::ToolResultMediaOnly {
+                labels.push((index, tags::media_label(number)));
             }
         }
         let (Some(stored), Some(exposed)) = (stored, classified.exposed) else {
@@ -810,7 +809,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        // An image-only result counts once, a result holding no text and no image
+        // An image-only result counts once, a result holding no text and no media
         // shows no number.
         assert_eq!(
             content(
@@ -830,6 +829,147 @@ mod tests {
             .kind,
             PartKind::EmptyText
         );
+    }
+
+    fn assert_tool_result_blocks(original: Value, expected: Value, counted: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = store(dir.path());
+        let tags = tag_store(&db);
+        let ledger = StepLedger::from_shared(db).unwrap();
+        let raw = serde_json::json!({"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"call","content":original},
+            {"type":"text","text":"after"}
+        ]})
+        .to_string();
+        let source = source(0, &raw);
+        ledger
+            .with_actor(&scope(), |actor| {
+                actor.admit(source.clone())?;
+                freeze(actor, &tags, "reference", &source).unwrap();
+                let rendered: Value =
+                    serde_json::from_str(served(actor, &source).unwrap().get()).unwrap();
+                assert_eq!(rendered["content"][0]["content"], expected);
+                assert_eq!(rendered["content"][0]["tool_use_id"], "call");
+                assert_eq!(
+                    rendered["content"][1]["text"],
+                    if counted {
+                        "§2§ after"
+                    } else {
+                        "§1§ after"
+                    }
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn gateway_tool_result_numbers_first_non_empty_text() {
+        use serde_json::json;
+        assert_tool_result_blocks(
+            json!([{"type":"image"},{"type":"text","text":"first"},{"type":"text","text":"later"}]),
+            json!([{"type":"image"},{"type":"text","text":"§1§ first"},{"type":"text","text":"later"}]),
+            true,
+        );
+    }
+
+    #[test]
+    fn gateway_tool_result_ignores_empty_text_blocks() {
+        use serde_json::json;
+        for text in ["first", "§99§ first"] {
+            assert_tool_result_blocks(
+                json!([{"type":"text","text":""},{"type":"text","text":text}]),
+                json!([{"type":"text","text":""},{"type":"text","text":"§1§ first"}]),
+                true,
+            );
+            assert_tool_result_blocks(
+                json!([{"type":"text","text":""},{"type":"image"},{"type":"text","text":text},{"type":"text","text":""}]),
+                json!([{"type":"text","text":""},{"type":"image"},{"type":"text","text":"§1§ first"},{"type":"text","text":""}]),
+                true,
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_tool_result_images_only_label() {
+        use serde_json::json;
+        assert_tool_result_blocks(
+            json!([{"type":"text","text":""},{"type":"image"}]),
+            json!([{"type":"text","text":"§1§ [image]"},{"type":"text","text":""},{"type":"image"}]),
+            true,
+        );
+    }
+
+    #[test]
+    fn gateway_tool_result_other_media_label() {
+        use serde_json::json;
+        for blocks in [
+            json!([{"type":"document"}]),
+            json!([{"type":"text","text":""},{"type":"image"},{"type":"document"}]),
+        ] {
+            let mut expected = blocks.as_array().unwrap().clone();
+            expected.insert(0, json!({"type":"text","text":"§1§ [media]"}));
+            assert_tool_result_blocks(blocks, Value::Array(expected), true);
+        }
+    }
+
+    #[test]
+    fn gateway_tool_result_without_text_or_media_is_uncounted() {
+        use serde_json::json;
+        for content in [
+            json!(""),
+            json!([]),
+            json!([{"type":"text","text":""}]),
+            json!({"structured":42}),
+        ] {
+            assert_tool_result_blocks(content.clone(), content, false);
+        }
+    }
+
+    #[test]
+    fn gateway_runs_every_published_tool_result_vector() {
+        let bytes = cortexkit_role_llm_runner::vectors::FILES
+            .iter()
+            .find(|(name, _)| *name == "tags.json")
+            .unwrap()
+            .1;
+        let file: Value = serde_json::from_str(bytes).unwrap();
+        let cases = file["tool_results"].as_array().unwrap();
+        assert!(cases.len() >= 9);
+        for case in cases {
+            let mut original = case["result"]
+                .get("content")
+                .cloned()
+                .unwrap_or_else(|| case["result"].clone());
+            let mut expected = case["rendered_blocks"].clone();
+            // The contract's PDF file blocks use Claude Code's document shape.
+            for content in [&mut original, &mut expected] {
+                if let Some(blocks) = content.as_array_mut() {
+                    for block in blocks {
+                        if block["type"] == "file" {
+                            assert_eq!(block["mime_type"], "application/pdf");
+                            block["type"] = Value::String("document".into());
+                        }
+                    }
+                }
+            }
+            if !original.is_array() {
+                expected = original.clone();
+            }
+            // The published vectors start at checkpoint 40; this fresh store starts at 0.
+            if let Some(blocks) = expected.as_array_mut() {
+                for block in blocks {
+                    if let Some(text) = block["text"]
+                        .as_str()
+                        .and_then(|text| text.strip_prefix("§41§ "))
+                    {
+                        block["text"] = Value::String(format!("§1§ {text}"));
+                    }
+                }
+            }
+            let numbers = case["numbers"].as_array().unwrap();
+            assert_tool_result_blocks(original, expected, numbers[0].is_number());
+        }
     }
 
     /// An image-only tool result renders its number as a text block placed first

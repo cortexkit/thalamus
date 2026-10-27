@@ -1781,6 +1781,35 @@ async fn real_opencode2_private_host() {
     let (status, body) = http(record.port, None, "GET", "/global/health", None).await;
     assert_eq!(status, 200);
     assert!(serde_json::from_slice::<serde_json::Value>(&body).is_err());
+    // A ready server is not session admission: the shipped bridge must authenticate
+    // the session's creation with the module before the session can be used.
+    let (status, body) = http(
+        record.port,
+        Some(&password),
+        "POST",
+        "/api/session",
+        Some(serde_json::json!({"title":"host qualification"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let session: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let session_id = session["data"]["id"].as_str().unwrap();
+    assert!(!session_id.is_empty());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if rig
+                .bridge_calls()
+                .await
+                .iter()
+                .any(|call| call["path"] == "/bridge/v2/admit" && call["authorized"] == true)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the bridge never admitted the created session");
     host.shutdown().await.unwrap();
     assert!(read_identity(record.process.pid).unwrap().is_none());
     assert!(fixture.records().is_empty());
@@ -2198,6 +2227,50 @@ async fn private_hosts_of_both_lanes_never_load_project_config_or_external_skill
         }
         host.shutdown().await.unwrap();
     }
+}
+
+/// A V1 host is launched with OpenCode's output-token cap at 128,000 instead of OpenCode's
+/// default 32,000, and the module's own environment cannot change it: a value inherited from
+/// the operator's shell is replaced, not passed on.
+#[tokio::test]
+async fn v1_launch_sets_output_token_cap_over_any_inherited_value() {
+    const CHILD: &str = "THALAMUS_OPENCODE_HOST_OUTPUT_CAP_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Run the scenario in a copy of this test binary whose own environment already
+        // carries a different cap, as an operator's shell might.
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "host::tests::v1_launch_sets_output_token_cap_over_any_inherited_value",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX", "4096")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    assert_eq!(
+        std::env::var("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX").as_deref(),
+        Ok("4096"),
+        "the scenario needs an inherited cap to replace"
+    );
+    let fixture = Fixture::new(serde_json::json!({}));
+    let mut host = start_managed(fixture.config.clone(), fixture.bridge(HostLane::V1))
+        .await
+        .unwrap();
+    assert_eq!(host.lane(), HostLane::V1);
+    let state_dir = host.record().unwrap().state_dir.clone();
+    let env: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir.join("captured.json")).unwrap()).unwrap();
+    assert_eq!(env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"], "128000");
+    host.shutdown().await.unwrap();
 }
 
 /// The launch's own list of OpenCode configuration directories honours the project-config

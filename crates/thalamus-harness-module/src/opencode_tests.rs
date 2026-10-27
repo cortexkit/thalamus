@@ -921,10 +921,10 @@ async fn native_owner_outage_never_changes_frozen_catalog() {
 async fn native_execution_honors_owner_deadline_not_fixed_budget() {
     let (_root, manager, owner, _, _) = native_fixture_with_clock(25, true).await;
     owner.mode.store(2, std::sync::atomic::Ordering::SeqCst);
-    // Keep the socket request and its guard on real time. A paused clock can skip
-    // straight to the guard while the runtime is waiting for loopback I/O.
+    // The exact boundary is checked without sockets in native_tools' paused-clock
+    // test. This integration checks the wire outcome with only a hang watchdog.
     let reply = tokio::time::timeout(
-        Duration::from_millis(500),
+        Duration::from_secs(30),
         native_http(
             &manager,
             "/bridge/v2/native-tools/execute",
@@ -932,7 +932,7 @@ async fn native_execution_honors_owner_deadline_not_fixed_budget() {
         ),
     )
     .await
-    .expect("fixed module deadline replaced AFT deadline");
+    .expect("native HTTP execution stalled");
     assert_eq!(reply["result"]["outcome"], "deadline_exceeded");
 }
 

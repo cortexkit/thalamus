@@ -244,6 +244,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "cortexkit-agent-identity"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6559f0fe8a15c29d3ec8cb6ea90106054ee74c23e38d9e4725a50411ec599d9"
+dependencies = [
+ "cortexkit-project-identity",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cortexkit-anthropic-policy"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -341,6 +352,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57e7ea934b88f1cd195c79fdeb56bda1a4595252a444eba543689fda561ea7a4"
 
 [[package]]
+name = "cortexkit-project-identity"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d621991ba599532775822fc6a9f8d30c6a042b42027550801578d28c592b6c99"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cortexkit-rich-ui-syntax"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -361,9 +382,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-compaction-provider"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33b4707d7f373a7c0f52ac3b2b159a83d501e6ffd0815e5612076b6b473d8d7a"
+checksum = "bfcbb51f67c6cac9bd79578f07af6a50c184d53bb9fbc2c7bde8b312e06cdcb3"
 dependencies = [
  "cortexkit-role-llm-runner",
  "serde",
@@ -374,9 +395,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.7.0"
+version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ffc531f67e5a9f5cd838b07c1f1949bcce04ed0a14608929d695b7bba4cbfaed"
+checksum = "a9a9f64f8fba73eb045e56de2dd3d54c73d0824f93ef58f7d8a4dab423fba544"
 dependencies = [
  "cortexkit-rich-ui-syntax",
  "serde",
@@ -1767,6 +1788,7 @@ name = "thalamus-app-reader"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "cortexkit-role-llm-runner",
  "serde",
  "serde_json",
  "sha2",
@@ -1876,10 +1898,12 @@ dependencies = [
  "async-trait",
  "base64",
  "bytes",
+ "cortexkit-agent-identity",
  "cortexkit-bus-naming",
  "cortexkit-bus-nats",
  "cortexkit-log",
  "cortexkit-paths",
+ "cortexkit-project-identity",
  "cortexkit-role-agent-data",
  "cortexkit-role-llm-runner",
  "cortexkit-role-tool-provider",

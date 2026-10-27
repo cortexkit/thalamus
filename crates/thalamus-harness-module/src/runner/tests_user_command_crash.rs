@@ -133,7 +133,13 @@ fn user_command_sigkill_replays_unknown_or_the_reply_stored_before_crash() {
         }
         let reached: Value =
             serde_json::from_slice(&std::fs::read(crash.join("reached")).unwrap()).unwrap();
-        assert_eq!(reached, json!({"point":point,"pid":child.id()}));
+        let identity = crate::process_identity::read_identity(child.id())
+            .unwrap()
+            .expect("the stopped child still has a process identity");
+        assert_eq!(
+            reached,
+            json!({"point": point, "pid": child.id(), "identity": identity})
+        );
         child.kill().unwrap();
         assert_eq!(child.wait().unwrap().signal(), Some(9));
         let mut verify = spawn(

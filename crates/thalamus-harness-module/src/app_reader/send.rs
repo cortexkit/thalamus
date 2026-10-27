@@ -25,11 +25,16 @@ use std::{
 use async_trait::async_trait;
 use cortexkit_role_llm_runner::{
     delivery_order::{DeliveryOrder, Mode as Order},
+    describe::RoleDescribe,
+    read::HeadMeta,
     send::{states, Delivery, SendReply, SendRequest as RunnerSend},
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use thalamus_app_reader::send::{codes, Mode, SendRefusal, SendRequest};
+use thalamus_app_reader::{
+    send::{codes, Mode, SendRefusal, SendRequest},
+    source::SendGrant,
+};
 use tokio::sync::broadcast;
 
 use super::{resolve::SessionRef, send_store::Receipts};
@@ -274,41 +279,100 @@ impl Sender {
             Err(error) => return Ok(not_sent(None, &request, &error.message)),
         };
 
-        // Neither Entorhinal nor the runner says whether a session is a head or a
-        // worker; the session's plan does, through what it grants this module. A
-        // head's entry grants `idle_start` and `interrupt`, a worker's neither. So
-        // the head delivery goes first, and a refusal naming `delivery` (which writes
-        // nothing) means the plan grants only steers into a running turn.
         let head_id = runner_send_id(target.reference(), &request, Role::Head);
-        let head = match requested {
-            Mode::Queue => Planned::Order(DeliveryOrder::new(vec![Order::IdleStart])),
-            Mode::Steer => Planned::Order(DeliveryOrder::new(vec![Order::Steer, Order::IdleStart])),
-            Mode::Interrupt => Planned::String(Delivery::Interrupt),
+        let head = match target.call("session.head", json!({})).await {
+            Ok(head) => head,
+            Err(RunnerError::Unreachable(message)) => {
+                return Ok(not_sent(Some(&head_id), &request, &message))
+            }
+            Err(RunnerError::Refused {
+                code,
+                message,
+                detail,
+            }) => return Err(refused(&code, &message, detail.as_ref())),
         };
-        let body = runner_body(&request, &head_id, &head);
-        let outcome = target.call("session.send", body).await;
-        let worker = matches!(&outcome, Err(RunnerError::Refused { code, detail, .. })
-            if code == "invalid_params" && names_delivery(detail.as_ref()));
-        // A worker takes steers only, and a mode the app did not name is a queue:
-        // both become the worker steer. An interrupt is never turned into a steer:
-        // the runner's refusal of it is the answer, since only the worker's owner
-        // (Prefrontal core) may interrupt a worker.
-        let (send_id, reply, follow_until) = if worker && requested != Mode::Interrupt {
-            match self.worker_steer(target.as_ref(), &request).await? {
+        let meta: HeadMeta = serde_json::from_value(head.clone()).map_err(|error| {
+            SendRefusal::new(
+                "invalid_provider_reply",
+                format!("runner head reply: {error}"),
+            )
+        })?;
+        let describe: Option<RoleDescribe> = if meta.sender.is_none() {
+            target
+                .call("role.describe", json!({}))
+                .await
+                .ok()
+                .and_then(|value| serde_json::from_value(value).ok())
+        } else {
+            None
+        };
+        let grant = super::broca::send_grant(&meta, describe.as_ref(), false);
+        let trial = matches!(&grant, SendGrant::Unknown);
+        // A worker's grant lacks idle_start. Choose its steer before sending:
+        // runners may reject a missing model before checking a forbidden delivery.
+        let worker = match grant {
+            SendGrant::Granted(sender) => {
+                let modes = sender.get("modes").and_then(Value::as_array);
+                let has = |mode: &str| modes.is_some_and(|modes| modes.iter().any(|m| m == mode));
+                let worker = !has("idle_start") && has("steer");
+                if (!has("idle_start") && !worker)
+                    || (requested == Mode::Interrupt
+                        && (worker || sender.get("interrupt") != Some(&Value::Bool(true))))
+                {
+                    return Err(SendRefusal::new(
+                        "enqueue_not_authorized",
+                        "the session's sender grant does not authorize this delivery",
+                    ));
+                }
+                worker
+            }
+            SendGrant::MayNotSend => {
+                return Err(SendRefusal::new(
+                    "enqueue_not_authorized",
+                    "the session does not grant this sender permission to send",
+                ));
+            }
+            SendGrant::Unknown => false,
+        };
+        let (send_id, reply, follow_until) = if worker {
+            match self.worker_steer(target.as_ref(), &request, &head).await? {
                 Ok(sent) => sent,
                 Err(message) => return Ok(not_sent(None, &request, &message)),
             }
         } else {
-            match outcome {
-                Ok(reply) => (head_id, reply, None),
-                Err(RunnerError::Unreachable(message)) => {
-                    return Ok(not_sent(Some(&head_id), &request, &message))
+            let delivery = match requested {
+                Mode::Queue => Planned::Order(DeliveryOrder::new(vec![Order::IdleStart])),
+                Mode::Steer => {
+                    Planned::Order(DeliveryOrder::new(vec![Order::Steer, Order::IdleStart]))
                 }
-                Err(RunnerError::Refused {
-                    code,
-                    message,
-                    detail,
-                }) => return Err(refused(&code, &message, detail.as_ref())),
+                Mode::Interrupt => Planned::String(Delivery::Interrupt),
+            };
+            let body = runner_body(&request, &head_id, &delivery);
+            let outcome = target.call("session.send", body).await;
+            let worker = trial
+                && matches!(&outcome, Err(RunnerError::Refused { code, detail, .. })
+            if code == "invalid_params" && names_delivery(detail.as_ref()));
+            // A worker takes steers only, and a mode the app did not name is a queue:
+            // both become the worker steer. An interrupt is never turned into a steer:
+            // the runner's refusal of it is the answer, since only the process that
+            // owns the worker may interrupt it.
+            if worker && requested != Mode::Interrupt {
+                match self.worker_steer(target.as_ref(), &request, &head).await? {
+                    Ok(sent) => sent,
+                    Err(message) => return Ok(not_sent(None, &request, &message)),
+                }
+            } else {
+                match outcome {
+                    Ok(reply) => (head_id, reply, None),
+                    Err(RunnerError::Unreachable(message)) => {
+                        return Ok(not_sent(Some(&head_id), &request, &message))
+                    }
+                    Err(RunnerError::Refused {
+                        code,
+                        message,
+                        detail,
+                    }) => return Err(refused(&code, &message, detail.as_ref())),
+                }
             }
         };
         let reply: SendReply = serde_json::from_value(reply).map_err(|error| {
@@ -374,16 +438,8 @@ impl Sender {
         &self,
         target: &dyn SendTarget,
         request: &SendRequest,
+        head: &Value,
     ) -> Result<Result<(String, Value, Option<i64>), String>, SendRefusal> {
-        let head = match target.call("session.head", json!({})).await {
-            Ok(head) => head,
-            Err(RunnerError::Unreachable(message)) => return Ok(Err(message)),
-            Err(RunnerError::Refused {
-                code,
-                message,
-                detail,
-            }) => return Err(refused(&code, &message, detail.as_ref())),
-        };
         if head["last_run_state"]["state"].as_str()
             != Some(cortexkit_role_llm_runner::run::states::ACTIVE)
         {

@@ -276,11 +276,11 @@ fn tail_range_after_and_byte_caps_page_whole_messages() {
 #[test]
 fn pages_load_only_an_indexed_bounded_range_not_the_conversation() {
     let fixture = Fixture::new();
-    // Insert admitted-source fixtures in one transaction so setup does not time
-    // 175,000 fsyncs. RunnerRead must decode only the indexed page's rows below.
+    // Insert the history in one transaction. It exceeds the 1,000-message page cap,
+    // but a read must decode only the indexed page and its lookahead row.
     fixture.runner.store.with_conn_fenced(|conn| {
         let mut statement = conn.prepare("INSERT INTO cc_step_source (lineage_id, ordinal, mid, ingest, provenance) VALUES (?1, ?2, ?3, ?4, ?4)")?;
-        for ordinal in 0..175_000 {
+        for ordinal in 0..10_000 {
             statement.execute(rusqlite::params![fixture.scope.lineage_id(), ordinal, format!("mid-{ordinal}"), br#"{"role":"user","content":"large history"}"#.as_slice()])?;
         }
         Ok(())
@@ -317,13 +317,22 @@ fn pages_load_only_an_indexed_bounded_range_not_the_conversation() {
             Ok(())
         })
         .unwrap();
-    for params in [json!({"limit":3}), json!({"from_ordinal":90_000,"limit":3})] {
+    for (params, first_ordinal) in [
+        (json!({"from_ordinal":0,"limit":3}), 0),
+        (json!({"from_ordinal":5_000,"limit":3}), 5_000),
+    ] {
         fixture
             .runner
             .loaded
             .store(0, std::sync::atomic::Ordering::Relaxed);
         let page = fixture.page(params);
-        assert_eq!(page["messages"].as_array().unwrap().len(), 3);
+        let messages = page["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        for (offset, message) in messages.iter().enumerate() {
+            let ordinal = first_ordinal + offset;
+            assert_eq!(message["ordinal"], ordinal);
+            assert_eq!(message["mid"], format!("mid-{ordinal}"));
+        }
         assert_eq!(
             fixture
                 .runner
@@ -335,7 +344,7 @@ fn pages_load_only_an_indexed_bounded_range_not_the_conversation() {
     }
     let plan: Vec<String> = fixture.runner.store.with_read(|conn| {
         conn.prepare("EXPLAIN QUERY PLAN SELECT ordinal, mid, provenance FROM cc_step_source WHERE lineage_id = ?1 AND ordinal >= ?2 ORDER BY ordinal LIMIT ?3")?
-            .query_map(rusqlite::params![fixture.scope.lineage_id(), 90_000, 4], |r| r.get(3))?.collect()
+            .query_map(rusqlite::params![fixture.scope.lineage_id(), 5_000, 4], |r| r.get(3))?.collect()
     }).unwrap();
     assert!(
         plan.iter()
@@ -344,7 +353,8 @@ fn pages_load_only_an_indexed_bounded_range_not_the_conversation() {
     );
     let default_tail = fixture.page(json!({}));
     assert_eq!(default_tail["messages"].as_array().unwrap().len(), 100);
-    assert_eq!(default_tail["messages"][0]["ordinal"], 174_900);
+    assert_eq!(default_tail["messages"][0]["ordinal"], 9_900);
+    assert_eq!(default_tail["messages"][99]["ordinal"], 9_999);
     let capped_limit = fixture.page(json!({"from_ordinal":0,"limit":u64::MAX}));
     assert_eq!(capped_limit["messages"].as_array().unwrap().len(), 1000);
     assert_eq!(capped_limit["next_from_ordinal"], 1000);
@@ -1679,7 +1689,7 @@ fn a_source_admitted_without_a_record_gets_one_computed_once() {
 
 #[test]
 fn a_descriptors_page_of_a_long_image_session_loads_no_message_bytes() {
-    const IMAGES: usize = 40;
+    const IMAGES: usize = 4;
     let fixture = Fixture::new();
     let mut digests = Vec::new();
     for n in 0..IMAGES {

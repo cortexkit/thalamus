@@ -10,6 +10,123 @@ use thalamus_app_reader::source::SENDER_UNKNOWN;
 
 const SAMPLES: &str = "../thalamus-app-reader/test-vectors/phone-session-facts-v2";
 
+fn last_run() -> Value {
+    json!({"runId":"r1", "state":"active"})
+}
+
+#[tokio::test]
+async fn last_run_facts_are_codes_only_on_pages_claims_details_and_watches() {
+    let route = FakeRoute::new();
+    *route.run_state.lock().unwrap() = Value::Null;
+    let app = sending(&route);
+    let without = page(&app, params()).await;
+    for reply in [
+        without.clone(),
+        details(&app).await,
+        page(&app, claim(&without, "m20", "m21")).await,
+    ] {
+        assert!(reply.get("lastRun").is_none(), "{reply}");
+    }
+    for (state, reason) in [
+        ("error", Some("provider_error")),
+        ("future_state", Some("future_reason")),
+        ("completed", None),
+    ] {
+        *route.run_state.lock().unwrap() = json!({"run_id":"failed-run", "state":state, "reason":reason,
+            "message":"PRIVATE MESSAGE", "provider_body":"PRIVATE BODY",
+            "error":{"class":"permanent", "retry_after_secs":10, "message":"PRIVATE ERROR"}});
+        let mut expected = json!({"runId":"failed-run", "state":state});
+        if let Some(reason) = reason {
+            expected["reason"] = json!(reason);
+        }
+        let newest = page(&app, params()).await;
+        let request = claim(&newest, "m20", "m21");
+        let watch: Value = serde_json::from_slice(
+            &crate::app_reader::tests::serve(&app, crate::app_reader::TRANSCRIPT_WATCH, &request)
+                .await,
+        )
+        .unwrap();
+        for reply in [
+            newest,
+            page(&app, request).await,
+            details(&app).await,
+            watch,
+        ] {
+            let reply = reply.get("result").unwrap_or(&reply);
+            assert_eq!(reply["lastRun"], expected, "{reply}");
+            assert!(!reply.to_string().contains("PRIVATE"), "{reply}");
+        }
+    }
+}
+
+async fn assert_last_run_phone_bytes(state: Value, error: Option<Value>, expected: &str) {
+    let route = FakeRoute::new();
+    *route.run_state.lock().unwrap() = state;
+    if let Some(error) = error {
+        set_head(&route, "last_run_error", error);
+    }
+    let app = sending(&route);
+    let newest = page(&app, params()).await;
+    let request = claim(&newest, "m20", "m21");
+    for (method, params) in [
+        (TRANSCRIPT_PAGE, params()),
+        (TRANSCRIPT_PAGE, request.clone()),
+        (DETAILS, json!({"session":"alfonso:s1", "harness":"broca"})),
+        (crate::app_reader::TRANSCRIPT_WATCH, request),
+    ] {
+        let bytes = crate::app_reader::tests::serve(&app, method, &params).await;
+        let body = std::str::from_utf8(&bytes).unwrap();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        let reply = reply.get("result").unwrap_or(&reply);
+        assert_eq!(
+            reply["lastRun"],
+            serde_json::from_str::<Value>(expected).unwrap(),
+            "{method}: {body}"
+        );
+        assert!(
+            body.contains(&format!("\"lastRun\":{expected}")),
+            "{method}: {body}"
+        );
+        assert!(!body.contains("PRIVATE"), "{method}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn reported_last_run_error_reaches_the_phone_bytes_without_diagnostics() {
+    assert_last_run_phone_bytes(
+        json!({"run_id":"r-error", "state":"error", "reason":"provider_error"}),
+        Some(json!({"class":"transient", "retry_after_secs":0.125,
+            "resets_at_ms":18446744073709551615_u64,
+            "message":"PRIVATE MESSAGE", "provider_code":"PRIVATE CODE", "account":"PRIVATE ACCOUNT"})),
+        r#"{"error":{"class":"transient","resetsAtMs":18446744073709551615,"retryAfterSecs":0.125},"reason":"provider_error","runId":"r-error","state":"error"}"#,
+    ).await;
+    assert_last_run_phone_bytes(
+        json!({"run_id":"r-error", "state":"error", "reason":"provider_error"}),
+        Some(json!({"class":"future_provider_class"})),
+        r#"{"error":{"class":"future_provider_class"},"reason":"provider_error","runId":"r-error","state":"error"}"#,
+    ).await;
+}
+
+#[tokio::test]
+async fn unreported_last_run_error_stays_absent_from_the_phone_bytes() {
+    assert_last_run_phone_bytes(
+        json!({"run_id":"r-error", "state":"error", "reason":"provider_error"}),
+        None,
+        r#"{"reason":"provider_error","runId":"r-error","state":"error"}"#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn completed_last_run_has_no_error_in_the_phone_bytes() {
+    assert_last_run_phone_bytes(
+        json!({"run_id":"r-completed", "state":"completed"}),
+        None,
+        r#"{"runId":"r-completed","state":"completed"}"#,
+    )
+    .await;
+}
+
 fn model() -> Value {
     json!({"provider":"anthropic", "model":"claude-opus-4-1", "variant":"thinking"})
 }
@@ -66,7 +183,8 @@ struct ChangingNetwork;
 impl Entorhinal for ChangingNetwork {
     async fn request(&self, _: &str, _: Value) -> Result<Value, ReadError> {
         Ok(
-            json!({"result":{"runner":"broca", "session":"alfonso:s1", "harness":"broca", "project_root":"/workspace/resolved-project",
+            json!({"result":{"agent_id":"agent-test", "ref_kind":"alfonso", "ref":"test-ref", "incarnation":"entorhinal-test", "ended_at_ms":null,
+            "runner":"broca", "session":"alfonso:s1", "harness":"broca", "project_root":"/workspace/resolved-project",
             "network":"no", "network_history":[{"network":"yes", "since_ms":700}, {"network":"no", "since_ms":710}]}}),
         )
     }
@@ -188,7 +306,7 @@ async fn session_details_reads_one_head_and_no_messages() {
     let reply = details(&app).await;
     assert_eq!(
         reply,
-        json!({"model":model(), "usage":usage(), "sender":grant(), "incarnation":"log-7f3a"})
+        json!({"model":model(), "usage":usage(), "sender":grant(), "incarnation":"log-7f3a", "lastRun":last_run()})
     );
     let methods: Vec<_> = route
         .calls
@@ -204,7 +322,10 @@ async fn session_details_reads_one_head_and_no_messages() {
         clear_head(&route, key);
     }
     let heads = calls(&route, "session.head");
-    assert_eq!(details(&app).await, json!({SENDER_UNKNOWN: true}));
+    assert_eq!(
+        details(&app).await,
+        json!({SENDER_UNKNOWN: true, "lastRun":last_run()})
+    );
     assert_eq!(calls(&route, "session.head"), heads + 1);
     assert_eq!(calls(&route, "session.read"), 0);
 
@@ -214,7 +335,10 @@ async fn session_details_reads_one_head_and_no_messages() {
     huge["steps"] = json!(1_u64 << 53);
     set_head(&route, "usage", huge);
     set_head(&route, "incarnation", json!("x".repeat(129)));
-    assert_eq!(details(&app).await, json!({SENDER_UNKNOWN: true}));
+    assert_eq!(
+        details(&app).await,
+        json!({SENDER_UNKNOWN: true, "lastRun":last_run()})
+    );
 
     let refused = |params: Value| {
         let app = app.clone();
@@ -490,14 +614,17 @@ async fn samples() -> Vec<(&'static str, Value)> {
     samples
 }
 
-/// The phone's samples are recorded from these handlers. With
-/// `THALAMUS_RECORD_SESSION_SAMPLES` set to a directory, the test writes them and
-/// their `SHA256SUMS` there instead of comparing.
+/// Compare the phone's published samples rather than letting an inherited
+/// recording flag replace the expected bytes and bypass the comparison.
 #[tokio::test]
 async fn the_session_fact_samples_are_what_the_handlers_answer() {
-    // The set was recorded before rows carried part identities. Those members are
-    // additive, so without them the replies must still be the recorded bytes; the
-    // `phone-reader-broca-v2-keys` set pins the members themselves.
+    assert!(
+        std::env::var_os("THALAMUS_RECORD_SESSION_SAMPLES").is_none(),
+        "unset THALAMUS_RECORD_SESSION_SAMPLES: correctness tests must compare the published samples"
+    );
+    // The set predates part identities and completion metadata. Remove part
+    // identities and enrich the recorded completion expectation below; the
+    // `phone-reader-broca-v2-keys` set pins part identities themselves.
     let mut samples = samples().await;
     for (_, reply) in &mut samples {
         thalamus_app_reader::broca_entries::without_part_identity(reply);
@@ -505,34 +632,38 @@ async fn the_session_fact_samples_are_what_the_handlers_answer() {
     for (name, reply) in &samples {
         assert_send_members(name, reply);
     }
-    let sums: String = samples
-        .iter()
-        .map(|(name, reply)| {
-            let bytes = serde_json::to_vec(reply).unwrap();
-            format!("{:x}  {name}\n", Sha256::digest(&bytes))
-        })
-        .collect();
-    if let Some(dir) = std::env::var_os("THALAMUS_RECORD_SESSION_SAMPLES") {
-        let dir = std::path::PathBuf::from(dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        for (name, reply) in &samples {
-            std::fs::write(dir.join(name), serde_json::to_vec(reply).unwrap()).unwrap();
-        }
-        std::fs::write(dir.join("SHA256SUMS"), &sums).unwrap();
-        return;
-    }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SAMPLES);
+    let mut recorded_sums = String::new();
     for (name, reply) in &samples {
         let recorded = std::fs::read(root.join(name)).unwrap();
+        recorded_sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(&recorded)));
+        let mut expected: Value = serde_json::from_slice(&recorded).unwrap();
+        super::part_keys::add_recorded_completion(&mut expected);
+        // May-not-send replies carry neither sender member, so handler paths name these samples.
+        let session_fact_replies = [
+            "newest-page-model.json",
+            "matched-claim-model.json",
+            "details-usage.json",
+            "details-no-usage.json",
+            "details-no-grant.json",
+            "details-sender-refused.json",
+            "newest-page-network.json",
+        ];
+        if session_fact_replies.contains(name) {
+            super::part_keys::add_recorded_last_run(
+                &mut expected,
+                &json!({"run_id":"r1", "state":"active"}),
+            );
+        }
         assert_eq!(
-            String::from_utf8(recorded).unwrap(),
+            serde_json::to_string(&expected).unwrap(),
             serde_json::to_string(reply).unwrap(),
             "{name}"
         );
     }
     assert_eq!(
         std::fs::read_to_string(root.join("SHA256SUMS")).unwrap(),
-        sums
+        recorded_sums
     );
     let mut listed: Vec<_> = std::fs::read_dir(&root)
         .unwrap()

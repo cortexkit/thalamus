@@ -2,9 +2,9 @@
 //! from the real handlers through the module's frame loop.
 //!
 //! `the_published_samples_are_what_the_handlers_answer` records the set again and
-//! compares it byte for byte with `tests/fixtures/phone-upload-v1/`. With
-//! `THALAMUS_PRINT_PHONE_UPLOAD_SAMPLES=1` it prints each recorded file as
-//! `SAMPLE <name> <hex bytes>` instead, which is how the committed files were made.
+//! compares it byte for byte with `tests/fixtures/phone-upload-v1/`.
+//! `THALAMUS_PRINT_PHONE_UPLOAD_SAMPLES` is rejected so an inherited flag cannot
+//! skip that comparison.
 
 use super::*;
 
@@ -245,14 +245,11 @@ async fn record() -> Vec<(String, Vec<u8>)> {
 
 #[tokio::test]
 async fn the_published_samples_are_what_the_handlers_answer() {
+    assert!(
+        std::env::var_os("THALAMUS_PRINT_PHONE_UPLOAD_SAMPLES").is_none(),
+        "unset THALAMUS_PRINT_PHONE_UPLOAD_SAMPLES: correctness tests must compare the published samples"
+    );
     let recorded = record().await;
-    if std::env::var_os("THALAMUS_PRINT_PHONE_UPLOAD_SAMPLES").is_some() {
-        for (name, bytes) in &recorded {
-            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            println!("SAMPLE {name} {hex}");
-        }
-        return;
-    }
     // Every refusal code the phone's retry policy reads has a sample.
     for code in [
         codes::UPLOAD_TOO_LARGE,

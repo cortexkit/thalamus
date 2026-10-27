@@ -169,6 +169,10 @@ impl BrocaRoute for TagRoute {
                 "messages":self.entries,
                 "history_version":0,
                 "lineage_id":LINEAGE}}),
+            "session.history" => raw_history(
+                &json!({"messages":self.entries, "history_version":0, "lineage_id":LINEAGE}),
+                &request["params"],
+            )?,
             "role.describe" => self.describe.clone(),
             _ => panic!("a tag-row read unexpectedly called {method}"),
         };
@@ -197,7 +201,8 @@ struct TagLookup;
 impl Entorhinal for TagLookup {
     async fn request(&self, _: &str, _: Value) -> Result<Value, ReadError> {
         Ok(
-            json!({"result":{"runner":"broca", "session":"alfonso:s1", "harness":"broca",
+            json!({"result":{"agent_id":"agent-test", "ref_kind":"alfonso", "ref":"test-ref", "incarnation":"entorhinal-test", "ended_at_ms":null,
+            "runner":"broca", "session":"alfonso:s1", "harness":"broca",
             "project_root":"/workspace/project", "network":"no", "network_history":[]}}),
         )
     }

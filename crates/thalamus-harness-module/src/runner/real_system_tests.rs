@@ -629,6 +629,91 @@ async fn real_opencode1_run_limits_reach_the_provider_request() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A module-launched OpenCode 1.18.35 asks the provider for the model's own catalog output
+/// limit up to 128,000 tokens, not OpenCode's default cap of 32,000. Two catalog limits above
+/// 32,000 are checked: one below 128,000, which OpenCode must send unchanged, and one above it,
+/// which the launch's 128,000 must cap. With no plan output limit the plugin lowers nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs pinned OpenCode 1.18.35 in THALAMUS_OPENCODE_BIN; loopback fake model, no quota"]
+async fn real_opencode1_asks_for_the_catalog_output_limit_up_to_128000() {
+    let executable = std::env::var_os("THALAMUS_OPENCODE_BIN").expect("set THALAMUS_OPENCODE_BIN");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut child = std::process::Command::new("python3")
+        .arg(repo.join("probes/opencode/mock_provider.py"))
+        .current_dir(repo.join("probes/opencode"))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port: u16 = line.trim().parse().unwrap();
+    assert_ne!(port, 9999);
+    let _model = Kill(child);
+    let url = format!("http://127.0.0.1:{port}/");
+    for catalog_output in [64_000u64, 200_000] {
+        let root = crate::tests::scratch::scratch(&format!("real-output-cap-{catalog_output}"));
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let (store, ledger) = crate::tests::open(&root.join("store.db"));
+        let config = crate::opencode::Config {
+            allowed_roots: vec![root.clone()],
+            session_events: false,
+            executable: executable.clone().into(),
+            plugin: repo.join("opencode-plugin/thalamus/index.mjs"),
+            providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":1_000_000,"output":catalog_output}}}}}}),
+            native_tools: Default::default(),
+            mc_ui: Default::default(),
+        };
+        let manager = Arc::new(
+            crate::opencode::Manager::new_with_store(
+                config,
+                root.clone(),
+                ledger.clone(),
+                Arc::new(crate::health::Health::default()),
+                Some(store.clone()),
+            )
+            .unwrap(),
+        );
+        let runner = Runner::new(
+            store.clone(),
+            crate::high_water::test_handle(&store),
+            ledger,
+            manager.clone(),
+            None,
+        )
+        .unwrap();
+        let mut binding = owner();
+        binding.identity = BindIdentity::new(&project, "opencode", "output-cap");
+        let marker = format!("OUTPUT_CAP_TURN_{catalog_output}");
+        let (_, status) = run_to_end(
+            &runner,
+            &binding,
+            json!({"prompt": format!("{marker} say hello"), "send_id": "a"}),
+        )
+        .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let sent = requests_with(&http(&url, None, "GET", Value::Null).await, &marker);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            sent[0]["max_tokens"],
+            catalog_output.min(128_000),
+            "OpenCode did not ask for the catalog output limit up to 128,000"
+        );
+        drop(runner);
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 /// Every path under `root`, relative to it, except the git directory.
 fn repository_tree(root: &Path) -> std::collections::BTreeSet<String> {
     let mut found = std::collections::BTreeSet::new();

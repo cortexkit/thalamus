@@ -30,6 +30,23 @@ impl ClaimRefusal {
     }
 }
 
+/// Older clients reject unfamiliar verdicts, so a new verdict requires explicit acceptance.
+pub fn accepts_outside_window(params: &Value) -> Result<bool, ClaimRefusal> {
+    let outside_window = if let Some(raw) = params.get("acceptClaims") {
+        let verdicts = raw
+            .as_array()
+            .filter(|values| values.iter().all(Value::is_string))
+            .ok_or_else(|| ClaimRefusal {
+                code: "invalid_claim",
+                message: "acceptClaims must be an array of strings".into(),
+            })?;
+        verdicts.iter().any(|verdict| verdict == "outside_window")
+    } else {
+        false
+    };
+    Ok(outside_window)
+}
+
 pub fn parse_claim(params: &Value) -> Result<Option<TranscriptClaim>, ClaimRefusal> {
     let Some(raw_claim) = params.get("claim") else {
         return Ok(None);
@@ -169,6 +186,9 @@ pub enum RunnerClaimEvaluation {
     CursorExpired {
         resync: Value,
     },
+    OutsideWindow {
+        resync: Value,
+    },
 }
 
 pub fn runner_claim_reply(
@@ -193,6 +213,12 @@ pub fn runner_claim_reply(
         }),
         RunnerClaimEvaluation::CursorExpired { resync } => json!({
             "claim": "cursor_expired",
+            "version": version,
+            "resync": resync,
+            "diagnostics": diagnostics,
+        }),
+        RunnerClaimEvaluation::OutsideWindow { resync } => json!({
+            "claim": "outside_window",
             "version": version,
             "resync": resync,
             "diagnostics": diagnostics,
@@ -703,6 +729,35 @@ mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
 
+    #[test]
+    fn accept_claims_requires_strings_and_ignores_unknown_verdicts() {
+        assert!(!accepts_outside_window(&json!({})).unwrap());
+        for (accepted, expected) in [
+            (json!([]), false),
+            (json!(["future_verdict"]), false),
+            (json!(["outside_window"]), true),
+            (json!(["future_verdict", "outside_window"]), true),
+        ] {
+            assert_eq!(
+                accepts_outside_window(&json!({"acceptClaims":accepted})).unwrap(),
+                expected
+            );
+        }
+        for accepted in [
+            Value::Null,
+            json!(false),
+            json!(1),
+            json!("outside_window"),
+            json!({}),
+            json!(["outside_window", 1]),
+            json!([null]),
+        ] {
+            let error = accepts_outside_window(&json!({"acceptClaims":accepted})).unwrap_err();
+            assert_eq!(error.code, "invalid_claim");
+            assert_eq!(error.message, "acceptClaims must be an array of strings");
+        }
+    }
+
     fn message(ordinal: i64, message_id: &str, text: &str) -> Value {
         json!({
             "ordinal": ordinal,
@@ -891,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_proof_runner_lineage_discrimination_equal_absent_unequal_never_diverges() {
+    fn runner_lineage_matches_equal_ids_and_otherwise_expires_the_cursor() {
         assert_eq!(
             discriminate_runner_lineage("lineage-a", Some("lineage-a")),
             RunnerLineageDisposition::Matched
@@ -907,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_proof_claim_activity_token_exclusivity_refusal() {
+    fn claim_and_activity_token_are_mutually_exclusive() {
         let params = json!({
             "activityToken": "activity-current",
             "claim": {
@@ -931,7 +986,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_proof_claim_before_ordinal_refusal() {
+    fn claim_with_before_ordinal_is_refused() {
         let params = json!({
             "beforeOrdinal": 40,
             "claim": {
@@ -946,7 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_proof_harness_mismatch_message_names_both_values() {
+    fn harness_mismatch_message_names_both_harnesses() {
         let reply = harness_mismatch_reply("broca", "ses_a1", "opencode");
         assert_eq!(reply["error"]["code"], json!("harness_mismatch"));
         assert_eq!(
@@ -957,7 +1012,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_proof_matched_vs_diverged_classifier_boundary() {
+    fn claim_matches_unchanged_prefix_and_diverges_on_held_message_edit() {
         let request = claim("m1", "m3", "version-1");
         let held = snapshot(
             "version-1",
@@ -1007,7 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_proof_cursor_expired_on_lineage_change() {
+    fn claim_cursor_expires_on_lineage_change() {
         let request = claim("m1", "m2", "version-1");
         let held = snapshot(
             "version-1",

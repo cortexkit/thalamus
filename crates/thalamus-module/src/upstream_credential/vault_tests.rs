@@ -361,13 +361,11 @@ async fn request_after_watch_task_abort_falls_back_to_direct_list() {
     assert!(vault.polling.load(Ordering::SeqCst));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn refused_watch_lists_once_then_polls_without_reopening() {
     let resolver = Arc::new(FakeResolver::new(CredentialErrorClass::Unclassified, false));
     let vault = VaultClient::new(resolver.clone(), Arc::new(ZeroClock), false, 0);
-    tokio::time::timeout(Duration::from_millis(100), vault.watch_rosters())
-        .await
-        .expect("refused watch must not be reopened");
+    vault.watch_rosters().await;
     assert_eq!(resolver.watch_calls.load(Ordering::SeqCst), 1);
     assert_eq!(resolver.list_calls.load(Ordering::SeqCst), 1);
     assert!(!vault.watch_healthy.load(Ordering::SeqCst));
@@ -376,17 +374,6 @@ async fn refused_watch_lists_once_then_polls_without_reopening() {
     vault.refresh_rosters(true).await.unwrap();
     assert_eq!(resolver.list_calls.load(Ordering::SeqCst), 2);
     assert_eq!(resolver.watch_calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn unknown_watch_method_falls_back_to_polling() {
-    let resolver = Arc::new(FakeResolver::new(CredentialErrorClass::Unclassified, false));
-    let vault = VaultClient::new(resolver.clone(), Arc::new(ZeroClock), false, 0);
-    vault.watch_rosters().await;
-    assert_eq!(resolver.watch_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(resolver.list_calls.load(Ordering::SeqCst), 1);
-    assert!(!vault.watch_healthy.load(Ordering::SeqCst));
-    assert!(vault.polling.load(Ordering::SeqCst));
 }
 
 #[tokio::test]

@@ -164,7 +164,7 @@ pub fn edit_text(
 
 /// Insert `§N§ ` into an existing text carrier without re-encoding any source bytes.
 /// `part_index` is the native content index (0 for scalar content); a tool result
-/// targets its scalar content or its first text child, without adding a block.
+/// targets its scalar content or its first non-empty text child, without adding a block.
 /// The caller remains responsible for admission policy, including signed thinking.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn splice_admission_tag(
@@ -195,9 +195,9 @@ pub fn splice_admission_tags(
     Ok(served)
 }
 
-/// Place an image-only tool result's numbered label (`§N§ [image]`) as a text block
-/// first inside that `tool_result`, before its images, which is where Anthropic's API
-/// accepts text beside an image. `part_index` is the tool result's native content
+/// Place a tool result's numbered image or media label as a text block first inside
+/// that `tool_result`, where Anthropic's API accepts text beside media. The caller
+/// supplies the label selected by the contract. `part_index` is the result's native content
 /// index. Every byte the message already held keeps its spelling and order.
 pub fn splice_image_label(
     message: &RawValue,

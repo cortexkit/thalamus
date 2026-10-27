@@ -23,6 +23,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use cortexkit_role_llm_runner::archive_prunes_reasoning::{kinds, PrunedReasoning};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -108,6 +109,16 @@ struct Parsed {
 /// Decode a complete observed range before selecting app pages, so a tool result
 /// on the following source page can still decorate its issuing call.
 pub fn rows(entries: &[Value], full: bool) -> Result<Vec<Row>, ReadError> {
+    rows_with_pruned_reasoning(entries, full, &[])
+}
+
+/// Project stored entries with their page's pruning metadata. Only fully pruned
+/// reasoning is hidden; readable summaries and signature-only changes stay visible.
+pub fn rows_with_pruned_reasoning(
+    entries: &[Value],
+    full: bool,
+    pruned_reasoning: &[PrunedReasoning],
+) -> Result<Vec<Row>, ReadError> {
     let mut parsed = Vec::with_capacity(entries.len());
     let mut failures = HashMap::new();
     for (index, raw) in entries.iter().enumerate() {
@@ -115,6 +126,16 @@ pub fn rows(entries: &[Value], full: bool) -> Result<Vec<Row>, ReadError> {
             Ok(entry) if !entry.mid.is_empty() => {
                 let mut parts = Vec::new();
                 for (stored, value) in entry.message.content.iter().cloned().enumerate() {
+                    // Match stored positions before filtering, so later parts retain their keys.
+                    if entry.ordinal.is_some_and(|ordinal| {
+                        pruned_reasoning.iter().any(|pruned| {
+                            pruned.kind == kinds::REASONING
+                                && pruned.mid == entry.mid
+                                && pruned.part == format!("m{ordinal}#{stored}")
+                        })
+                    }) {
+                        continue;
+                    }
                     let call_id = tool_call_id(&value);
                     if let Some(part) = decode_part(value) {
                         let call_id = call_id
@@ -441,6 +462,13 @@ fn project(
         .or(message.entry.message.completed_at_ms)
     {
         display["completedAtMs"] = json!(at);
+    } else if message.entry.message.role == "assistant" {
+        // Broca writes an assistant message only after its step completes.
+        if let Some(at) = message.entry.written_at {
+            display["completedAtMs"] = json!(at);
+        } else {
+            display["completion"] = json!("unknown");
+        }
     }
     if let Some(id) = message
         .entry
@@ -554,6 +582,37 @@ fn truncate(value: &str, cap: usize) -> &str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn opaque_pruned_redacted_reasoning_keeps_its_existing_omission() {
+        // The runner contract's opaque-reasoning example keeps a summary inside
+        // redacted provider data. Pruning must not turn private payloads into display parts.
+        let page = json!({
+            "messages":[{"mid":"message-2", "ordinal":2, "message":{"role":"assistant", "content":[{
+                "type":"redacted_reasoning",
+                "data":"{\"id\":\"item-example\",\"summary\":[{\"text\":\"Consider the blue door.\",\"type\":\"summary_text\"}],\"type\":\"reasoning\"}",
+                "provider_format":"example-item"
+            }]}}],
+            "pruned_reasoning":[{
+                "mid":"message-2", "part":"m2#0", "kind":"opaque_reasoning", "bytes":245,
+                "sha256":"203f324596cf074ace9b366366d9ae49d079a8a62bf3a3fbe35f4fe8f888b53b"
+            }]
+        });
+        let entries = page["messages"].as_array().unwrap();
+        let pruning =
+            serde_json::from_value::<Vec<PrunedReasoning>>(page["pruned_reasoning"].clone())
+                .unwrap();
+        for full in [false, true] {
+            let ordinary = rows(entries, full).unwrap();
+            let pruned = rows_with_pruned_reasoning(entries, full, &pruning).unwrap();
+            assert_eq!(pruned[0].display["parts"], json!([]));
+            assert_eq!(pruned[0].display["text"], "");
+            assert_eq!(
+                serde_json::to_vec(&pruned[0].display).unwrap(),
+                serde_json::to_vec(&ordinary[0].display).unwrap()
+            );
+        }
+    }
+
     fn entry(content: Value) -> Value {
         json!({"mid":"m12", "ordinal":12, "message":{"role":"assistant", "content":content}})
     }
@@ -578,12 +637,18 @@ mod tests {
                 value
             })
             .collect();
-        // The vector predates the part identity members, which are additive: without
-        // them the page is exactly the pinned one.
+        // The vector predates part identities and completion metadata. Keep the
+        // published vector intact and add the new completion expectation here.
         let mut actual = json!(actual);
         assert_eq!(actual[1]["parts"][1][CALL_ID], "call_read_1");
         without_part_identity(&mut actual);
-        assert_eq!(actual, vector["reply"]["messages"]);
+        let mut expected = vector["reply"]["messages"].clone();
+        for row in expected.as_array_mut().unwrap() {
+            if row["role"] == "assistant" {
+                row["completion"] = json!("unknown");
+            }
+        }
+        assert_eq!(actual, expected);
         let serialized = actual.to_string();
         assert!(!serialized.contains("RESULT-BODY"));
         assert!(!serialized.contains("\"content\""));
@@ -681,11 +746,18 @@ mod tests {
         raw["message"]["createdAtMs"] = json!(700);
         raw["created_at_ms"] = json!(710);
         raw["message"]["completed_at"] = json!(720);
+        raw["written_at"] = json!(730);
         raw["client_message_id"] = json!("phone-id");
-        let mapped = rows(&[raw], false).unwrap();
+        let mapped = rows(&[raw.clone()], false).unwrap();
         assert_eq!(mapped[0].written_at, Some(710));
         assert_eq!(mapped[0].display["completedAtMs"], 720);
+        assert!(mapped[0].display.get("completion").is_none());
         assert_eq!(mapped[0].display["clientMessageId"], "phone-id");
+        raw["completed_at_ms"] = json!(740);
+        let mapped = rows(&[raw], false).unwrap();
+        assert_eq!(mapped[0].written_at, Some(710));
+        assert_eq!(mapped[0].display["completedAtMs"], 740);
+        assert!(mapped[0].display.get("completion").is_none());
         let broken = json!({"mid":"broken", "ordinal":13, "message":{"content":false}});
         let mapped = rows(&[entry(json!([])), broken], false).unwrap();
         assert_eq!(mapped.len(), 2);

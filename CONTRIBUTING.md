@@ -24,7 +24,7 @@ whole conversations (see [captures and diagnostics](docs/captures-and-diagnostic
 ## The gate
 
 CI runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on pushes to
-`master` and `train/**`, on pull requests, nightly and on manual dispatch. Every
+`master` and `train/**`, on pull requests, and on manual dispatch. Every
 check step runs even when an earlier one failed, so one red run reports each
 failure. Run the same checks locally before asking for review:
 
@@ -36,7 +36,8 @@ cargo test --workspace --lib --bins --locked
 
 node pi-extension/thalamus/check.mjs
 node --test pi-extension/thalamus/test/unit.test.mjs pi-extension/thalamus/test/mc-ui.test.mjs \
-  pi-extension/mc-ui/grammar.test.mjs
+  pi-extension/thalamus/test/lifecycle.test.mjs pi-extension/mc-ui/grammar.test.mjs
+node --test probes/claude-code/reminder_live_probe.test.mjs
 node opencode-plugin/thalamus/check.mjs
 node --test opencode-plugin/thalamus/test/unit.test.mjs \
   opencode-plugin/thalamus/test/native-tools.test.mjs \
@@ -56,9 +57,11 @@ THALAMUS_SUBCONSCIOUS_ROOT=<subconscious checkout> \
 python3 probes/pin_reachability.py
 python3 -m unittest probes/test_pin_reachability.py
 python3 probes/no_external_path_deps.py
-python3 probes/latch_audit.py
 python3 probes/ignored_unit_tests.py
 python3 probes/ckdev_test_names.py
+python3 -m unittest probes/test_scan_controls.py
+python3 -m unittest discover -s probes/opencode-scaling -p 'test_seed.py'
+python3 -m unittest discover -s probes/opencode-agent-data -p 'test_*.py'
 python3 -m unittest discover -s probes -p 'test_cache*.py'
 python3 -m unittest probes/test_rollback_floor_check.py
 python3 -m unittest probes/test_hardened_signing_check.py
@@ -79,57 +82,22 @@ What the probes guard:
 | `scripts/check-cortexkit-layout.sh` | A tracked file under `.cortexkit/` other than `release-notes/`, `skills/`, `rules/` and `WORKER.md`. |
 | `probes/pin_reachability.py` | A pinned git revision a fresh clone would not receive, a CI subconscious checkout that disagrees with `[workspace.metadata.subc-test-daemon]`, or a test daemon that lacks a linked subc crate or is older than it. |
 | `probes/no_external_path_deps.py` | A Cargo path dependency that resolves outside this repository. |
-| `probes/latch_audit.py` | A write-once slot in shipped code that it cannot classify as a verdict, a diagnostic or a publication. |
 | `probes/ignored_unit_tests.py` | An `#[ignore]`d unit test that is not on its list: such a test runs in neither `cargo test` nor the nextest slice. |
 | `probes/ckdev_test_names.py` | An integration test that launches a production-named binary instead of a `ckdev-` copy. |
 
-The layout check, `no_external_path_deps.py`, `latch_audit.py` and
-`ckdev_test_names.py` first prove they refuse a planted violation. Those four,
+The layout check, `no_external_path_deps.py` and `ckdev_test_names.py`
+first prove they refuse a planted violation. Those three,
 `pin_reachability.py` and `ignored_unit_tests.py` exit 2, not 0, when they cannot
 run their check.
 
-### Mutation catalogue
+### A bug fix comes with a test that fails without it
 
-[`mutations.d/`](mutations.d/) lists planted breaks, each marked
-`NON-VACUITY BREAK`, together with the exact tests that must fail for each one.
-Each crate with rows has a fragment named without the `thalamus-` prefix.
-Plugins, the Pi extension, probes, tests and documentation have their own
-fragments. Assign a row by the source file its break edits, not its test package,
-and preserve order within a fragment. Shared `prebuild` settings, if needed,
-belong only in `00-settings.toml`; none are currently needed. The runner discovers
-the directory from the repository root without flags. Do not create the legacy
-root catalogue alongside the directory: the tool refuses that ambiguous layout.
-The runner is `ckdev-mutate` from the `cortexkit-mutate` crate in
-cortexkit/commons, pinned by `CK_MUTATE_REV` in `ci.yml`. Install that exact
-commit:
-
-```sh
-rev=$(sed -n 's/^  CK_MUTATE_REV: //p' .github/workflows/ci.yml)
-cargo install --locked --git https://github.com/cortexkit/commons --rev "$rev" cortexkit-mutate
-ckdev-mutate check
-mkdir -p target/mutations
-ckdev-mutate run --only harness-receipt-forward-only --report target/mutations/one.json
-```
-
-`ckdev-mutate check` validates every anchor and expected test name; CI runs it on
-every push together with
-`python3 -m unittest -v probes.test_mutation_scan_controls`. It needs
-cargo-nextest installed, because some rows name nextest tests. CI replays touched
-rows on `train/**` pushes (`--diff origin/master`), the whole catalogue on
-`master` (`--all`), and a package-wide breadth audit nightly
-(`--all --broad`). Rows that start a real daemon need `THALAMUS_SUBCONSCIOUS_ROOT`.
-Run replays from a clean checkout and never edit files while one runs; reports
-belong under the ignored `target/mutations/`.
-
-A new test that guards a silent failure gets a row in its `mutations.d/` fragment: copy the `old`
-anchor from production code, make the smallest real break, and name the full
-test path in `expect_red` (`cargo test --locked -p <package> --lib -- --list`
-prints it). Keep the row only when a replay of it alone turns that test red.
-
-To verify a split against a single-file revision, run
-`python3 probes/mutation_catalogue_split.py --baseline <revision>` (Python 3.11+).
-It compares all row fields, rejects duplicate ids and checks source-area order.
-The baseline is explicit so later rows are not tested against an obsolete master.
+Every bug fix carries a test that fails on the unfixed code. The author runs that
+test once against the code as it was before the fix and says in the change that
+they did, naming the test and the failure it produced. There is no catalogue of
+planted breaks to keep in sync and no mutation tool to install: the point is that
+the new test demonstrably looks at the defect, not that the repository records
+every break it has ever seen.
 
 ## Ground rules
 
@@ -153,9 +121,9 @@ One coherent change per commit, with the code and the tests that prove it
 together. The subject line is an imperative sentence that says what changes in
 behaviour, for example "Read a request's upload before refusing it". The body
 says why, in plain prose: what failed or was missing, what now holds, and what
-proves it, including any new catalogue rows. A commit that changes what an
-existing test asserts says so and explains why. Never commit captures, `target/`,
-`.cortexkit/` internal files or anything holding credentials.
+proves it, including the test that failed without the fix. A commit that changes
+what an existing test asserts says so and explains why. Never commit captures,
+`target/`, `.cortexkit/` internal files or anything holding credentials.
 
 ## Where code goes
 

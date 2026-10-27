@@ -63,6 +63,10 @@ const RESYNC_DECORATIONS: &[&str] = &[
     "timing",
     "version",
     "historyVersion",
+    "model",
+    "sender",
+    crate::source::SENDER_UNKNOWN,
+    "lastRun",
 ];
 
 /// What the transport supplies to [`run`].
@@ -199,15 +203,20 @@ async fn transcript_read<H: TranscriptWatchHost>(
     host.read(params).await
 }
 
-/// A reply that would pass the bound is sent as `cursor_expired` whose resync
-/// is the newest page, trimmed from the oldest end until the body fits.
-/// Version, lineage and metadata come from a fresh newest-page read.
+/// Fit a fresh newest page by trimming its oldest end. An outside-window verdict
+/// survives only while that page still has the held version; a rewrite expires it.
+/// Version, lineage and metadata come from the fresh read.
 async fn oversize_transcript<H: TranscriptWatchHost>(
     host: &H,
     session: &str,
     params: &Value,
     claim: &Map<String, Value>,
+    outside_window: bool,
 ) -> TranscriptStep<H::Refusal> {
+    let accepts_outside_window = match crate::claim::accepts_outside_window(params) {
+        Ok(accepts) => accepts,
+        Err(error) => return error_end(error.code, error.message),
+    };
     let mut newest_params = params.clone();
     if let Some(object) = newest_params.as_object_mut() {
         object.remove("claim");
@@ -225,8 +234,17 @@ async fn oversize_transcript<H: TranscriptWatchHost>(
         return TranscriptStep::Retry;
     };
     let reply_with = |resync: Option<&Value>| {
+        let verdict = if outside_window
+            && accepts_outside_window
+            && resync.is_some()
+            && claim.get("heldVersion").and_then(Value::as_str) == Some(version.as_str())
+        {
+            "outside_window"
+        } else {
+            "cursor_expired"
+        };
         let mut reply = json!({
-            "claim": "cursor_expired",
+            "claim": verdict,
             "answers": claim,
             "version": version,
             "diagnostics": newest
@@ -251,6 +269,10 @@ async fn oversize_transcript<H: TranscriptWatchHost>(
             "activity",
             "activityAtMs",
             "historyVersion",
+            "model",
+            "sender",
+            crate::source::SENDER_UNKNOWN,
+            "lastRun",
         ] {
             if let Some(value) = newest.get(field) {
                 reply[field] = value.clone();
@@ -305,14 +327,23 @@ async fn evaluate_transcript<H: TranscriptWatchHost>(
     if params.get("session").is_none() {
         params["session"] = json!(session);
     }
+    let accepts_outside_window = match crate::claim::accepts_outside_window(&params) {
+        Ok(accepts) => accepts,
+        Err(error) => return error_end(error.code, error.message),
+    };
     params["claim"] = Value::Object(claim.clone());
     let mut reply = match transcript_outcome(transcript_read(host, params.clone()).await) {
         Ok(reply) => reply,
         Err(step) => return step,
     };
     reply["answers"] = Value::Object(claim.clone());
+    let outside_window = reply["claim"] == "outside_window";
+    // Ordinary notices and oversize_transcript resyncs use cursor_expired unless outside_window was accepted.
+    if outside_window && !accepts_outside_window {
+        reply["claim"] = json!("cursor_expired");
+    }
     if encode(&reply).len() > NOTICE_BOUND {
-        return oversize_transcript(host, session, &params, claim).await;
+        return oversize_transcript(host, session, &params, claim, outside_window).await;
     }
     TranscriptStep::Reply {
         reply,
@@ -339,7 +370,9 @@ pub fn advance_claim(claim: &mut Map<String, Value>, reply: &Value) {
                 claim.insert("sinceMessageId".into(), json!(last));
             }
         }
-        Some("cursor_expired") => {
+        Some("cursor_expired") | Some("outside_window") => {
+            // The delivered page is the watch's baseline. The phone can independently
+            // stitch older held turns to an outside-window page by ordinal.
             if let Some(page) = reply.get("resync") {
                 let ids = message_ids(page);
                 if let (Some(oldest), Some(newest)) = (ids.first(), ids.last()) {
@@ -368,17 +401,18 @@ pub fn advance_claim(claim: &mut Map<String, Value>, reply: &Value) {
 #[derive(Default)]
 pub struct TranscriptEmitted {
     any: bool,
-    /// The page of the last emitted diverged or cursor_expired notice.
+    /// The page of the last emitted diverged, cursor_expired or outside_window notice.
     page: Option<TranscriptPageSnapshot>,
     /// A matched notice with newTurns has been emitted since that page.
     turns_since_page: bool,
     activity: Option<Value>,
     history_version: Option<Value>,
+    last_run: Option<Value>,
 }
 
 impl TranscriptEmitted {
     /// The first reply is always sent. After that a matched reply is sent only
-    /// with new turns or a changed `activity`; a diverged or cursor_expired
+    /// with new turns or changed run/activity facts; a diverged, cursor_expired or outside_window
     /// reply is held back only when its page equals the last page sent, no
     /// turns were sent since, and `activity` is unchanged.
     pub fn should_emit(&self, reply: &Value) -> bool {
@@ -391,6 +425,10 @@ impl TranscriptEmitted {
         if reply.get("historyVersion") != self.history_version.as_ref() {
             return true;
         }
+        // A failed run can leave both the transcript and idle activity unchanged.
+        if reply.get("lastRun") != self.last_run.as_ref() {
+            return true;
+        }
         match reply.get("claim").and_then(Value::as_str) {
             Some("matched") => {
                 reply
@@ -399,7 +437,7 @@ impl TranscriptEmitted {
                     .is_some_and(|turns| !turns.is_empty())
                     || activity != self.activity
             }
-            Some("diverged") | Some("cursor_expired") => {
+            Some("diverged") | Some("cursor_expired") | Some("outside_window") => {
                 let page = reply.get("resync").and_then(page_material);
                 let suppressed = same_material(self.page.as_ref(), page.as_ref())
                     && !self.turns_since_page
@@ -416,6 +454,7 @@ impl TranscriptEmitted {
         self.any = true;
         self.activity = reply.get("activity").cloned();
         self.history_version = reply.get("historyVersion").cloned();
+        self.last_run = reply.get("lastRun").cloned();
         match reply.get("claim").and_then(Value::as_str) {
             Some("matched") => {
                 if reply
@@ -426,7 +465,7 @@ impl TranscriptEmitted {
                     self.turns_since_page = true;
                 }
             }
-            Some("diverged") | Some("cursor_expired") => {
+            Some("diverged") | Some("cursor_expired") | Some("outside_window") => {
                 self.page = reply.get("resync").and_then(page_material);
                 self.turns_since_page = false;
             }

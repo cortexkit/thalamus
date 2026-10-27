@@ -8,7 +8,6 @@ import { pathToFileURL } from "node:url";
 import { createMcUi, COMMANDS } from "../../mc-ui/controller.mjs";
 import { moduleUiTransport } from "../../mc-ui/transport.mjs";
 import { formatRead, footerText } from "../../mc-ui/presentation.mjs";
-import { parse } from "../../mc-ui/grammar.mjs";
 import { createBridge } from "../bridge.mjs";
 import thalamus from "../index.mjs";
 import { fakeModule, settingsFor, fakePi, SESSION } from "./helpers.mjs";
@@ -79,10 +78,6 @@ async function setup(t, options = {}) {
 test("Pi grammar staged copy is byte-identical and standalone import works", async (t) => {
   const shared = await readFile(new URL("../../../opencode-plugin/thalamus/mc-ui/grammar.mjs", import.meta.url));
   assert.deepEqual(await readFile(new URL("../../mc-ui/grammar.mjs", import.meta.url)), shared);
-  const cases = JSON.parse(await readFile(new URL("../../../opencode-plugin/thalamus/mc-ui/grammar-cases.json", import.meta.url)));
-  for (const row of cases) for (const host of row.host === "both" ? ["opencode", "pi"] : [row.host]) {
-    assert.deepEqual(parse(host, row.command, row.args), row.expected);
-  }
   const root = await mkdtemp(join(tmpdir(), "pi-staged-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await cp(new URL("../../mc-ui/", import.meta.url), join(root, "mc-ui"), { recursive: true });

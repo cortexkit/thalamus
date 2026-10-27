@@ -92,10 +92,7 @@ pub use ingress::{IngressAllocator, RequestStamp, MAX_REQUEST_SEQUENCE};
 pub use instance_map::{
     InstanceEntry, InstanceMap, ToolUseRecorder, ToolUseResolution, UnresolvedReason,
 };
-pub use legacy_hook_cut::{
-    CompactionCutService, CutRecord, CutRequest, CutResponse, CutState, FoldBoundary,
-    FoldBoundarySource, WireAlignments,
-};
+pub use legacy_hook_cut::{CutRecord, CutState};
 pub use lineage_cohort::{
     BeginTicket, LineageCohort, LineageRequest, LINEAGE_COHORT_IDLE_TTL_MS,
     LINEAGE_COHORT_REAP_TTL_MS,

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { cleanModelText, exposeModelText, numberParts } from "../shim/tags.mjs";
+import { apply, compile } from "../shim/view.mjs";
 
 const vectors = JSON.parse(readFileSync(new URL("./vectors/opencode-tags.json", import.meta.url), "utf8"));
 const marker = (message) => message.info.summary === true || message.parts.some((part) => part.type === "compaction");
@@ -21,7 +22,7 @@ function canonical(value) {
 const bytes = (value) => Buffer.from(JSON.stringify(canonical(value)), "utf8");
 
 test("opencode_tag_vectors_match", () => {
-  assert.equal(vectors.length, 12);
+  assert.equal(vectors.length, 17);
   for (const vector of vectors) {
     const exposed = structuredClone(vector.messages);
     exposed.forEach((message, index) => {
@@ -31,7 +32,13 @@ test("opencode_tag_vectors_match", () => {
       }
     });
     const numbers = numberParts(vector.checkpoint, vector.cut_mid, descriptors(vector));
-    assert.deepEqual(bytes({ numbers, exposed }), bytes(vector.expected), vector.name);
+    const actual = { numbers, exposed };
+    if (vector.tag_edits) {
+      const rendered = structuredClone(vector.messages);
+      apply(rendered, compile(0, vector.tag_edits));
+      actual.rendered = rendered;
+    }
+    assert.deepEqual(bytes(actual), bytes(vector.expected), vector.name);
   }
 });
 

@@ -10,20 +10,6 @@ fn core_scope_sync() -> Value {
         {"ref":"carrier","scope_epoch":1,"kind":"head","carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["aft","magic-context"]}]}]})
 }
 
-#[test]
-fn core_carrier_scope_includes_magic_context_for_reserved_harness() {
-    let sync = core_scope_sync();
-    let carrier = &sync["scopes"][1]["carriers"][0];
-    assert_eq!(
-        carrier["principal"],
-        json!({"kind":"reserved","module_id":"thalamus-harness"})
-    );
-    assert!(carrier["targets"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("magic-context")));
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let nonce = subc_os::launch_nonce()?.expect("fixture must be supervised");

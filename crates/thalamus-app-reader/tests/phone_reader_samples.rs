@@ -108,3 +108,325 @@ fn contract_valid_head_samples_change_only_the_opaque_activity_token() {
 fn the_broca_live_text_samples_are_complete_and_their_checksums_verify() {
     verify_published_set("test-vectors/phone-reader-broca-live-v1", 91);
 }
+
+/// Sends, session details and message times recorded from real Broca workers
+/// through the production module. Its README says what each file shows.
+#[test]
+fn the_broca_send_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-broca-sends-v1", 20);
+}
+
+/// Pages recorded from a Broca worker that ran before Broca recorded write times
+/// and from one started after. Its README says what each file shows.
+#[test]
+fn the_broca_completion_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-broca-completion-v1", 10);
+}
+
+/// A send into a running Broca worker and the pages around it, recorded through the
+/// production module. Its README says what each file shows.
+#[test]
+fn the_broca_echo_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-broca-echo-v1", 16);
+}
+
+/// The property the echo set was recorded to show: the stored row of the phone's send
+/// carries the receipt's `clientMessageId`, and no other row carries one.
+#[test]
+fn the_recorded_send_is_echoed_on_its_stored_row_only() {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/phone-reader-broca-echo-v1");
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap()
+    };
+    let receipt = read("06-new-send-receipt.json");
+    let sent = receipt["result"]["clientMessageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut echoed = Vec::new();
+    for name in [
+        "02-old-newest-page.json",
+        "03-old-older-page.json",
+        "04-new-newest-page.json",
+        "05-new-older-page.json",
+        "07-new-newest-page-after-send.json",
+    ] {
+        for row in read(name)["result"]["messages"].as_array().unwrap() {
+            if let Some(id) = row.get("clientMessageId") {
+                assert_eq!(row["role"], "user", "{name}");
+                echoed.push((name, row["messageId"].clone(), id.clone()));
+            }
+        }
+    }
+    assert_eq!(
+        echoed,
+        vec![(
+            "07-new-newest-page-after-send.json",
+            serde_json::json!("m8"),
+            serde_json::json!(sent)
+        )]
+    );
+}
+
+/// The property the completion set was recorded to show: every assistant row says
+/// when it finished, and no other row carries completion members.
+#[test]
+fn every_recorded_broca_assistant_row_carries_its_completion_time() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/phone-reader-broca-completion-v1");
+    for name in [
+        "02-old-newest-page.json",
+        "03-old-older-page.json",
+        "04-new-newest-page.json",
+        "05-new-older-page.json",
+    ] {
+        let page: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap();
+        let rows = page["result"]["messages"].as_array().unwrap();
+        assert!(rows.iter().any(|row| row["role"] == "assistant"), "{name}");
+        for row in rows {
+            if row["role"] == "assistant" {
+                assert_eq!(row["completedAtMs"], row["createdAtMs"], "{name}");
+                assert!(row["completedAtMs"].is_i64(), "{name}");
+            } else {
+                assert!(row.get("completedAtMs").is_none(), "{name}");
+            }
+            assert!(row.get("completion").is_none(), "{name}");
+        }
+    }
+}
+
+/// A cancelled worker, a gap claim with and without the opt-in, and the newest pages of a
+/// long worker, recorded through the production module. Its README says what each shows.
+#[test]
+fn the_broca_last_run_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-broca-lastrun-v1", 26);
+}
+
+/// The properties the last-run set was recorded to show: `lastRun` rides only on replies
+/// that carry session facts, the opted-in claim answers `outside_window` where the plain
+/// one answers `cursor_expired` with the same resync, and paging back from that resync
+/// reaches the turns the phone held.
+#[test]
+fn the_recorded_gap_claim_resyncs_to_the_newest_page_and_pages_back_to_the_held_turns() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/phone-reader-broca-lastrun-v1");
+    let read = |name: &str| -> serde_json::Value {
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap();
+        value["result"].clone()
+    };
+    let ordinals = |page: &serde_json::Value| -> Vec<u64> {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["ordinal"].as_u64().unwrap())
+            .collect()
+    };
+
+    for name in [
+        "01-cancelled-session-details.json",
+        "02-cancelled-newest-page.json",
+    ] {
+        let run = &read(name)["lastRun"];
+        assert_eq!(run["state"], "cancelled", "{name}");
+        assert!(run.get("error").is_none(), "{name}");
+    }
+    for name in ["04-gap-older-page.json", "05-gap-held-page.json"] {
+        assert!(read(name).get("lastRun").is_none(), "{name}");
+    }
+
+    let opted_in = read("06-gap-claim-opted-in.json");
+    let plain = read("09-gap-claim-without-accept.json");
+    assert_eq!(opted_in["claim"], "outside_window");
+    assert_eq!(plain["claim"], "cursor_expired");
+    assert_eq!(opted_in["resync"], plain["resync"]);
+    assert_eq!(
+        ordinals(&opted_in["resync"]),
+        (145..=150).collect::<Vec<_>>()
+    );
+    assert_eq!(opted_in["resync"]["nextBeforeOrdinal"], 145);
+
+    let held = ordinals(&read("05-gap-held-page.json"));
+    let back = [read("07-gap-back-1.json"), read("08-gap-back-2.json")];
+    assert_eq!(ordinals(&back[0]), (139..=144).collect::<Vec<_>>());
+    assert_eq!(ordinals(&back[1]), held);
+}
+
+/// The phone's project uploads, recorded through the production module. Its README
+/// lists what each case shows.
+#[test]
+fn the_upload_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-uploads-v1", 84);
+}
+
+/// The properties the upload set was recorded to show: a repeated finish gives the same
+/// answer, a piece already held is accepted without moving `committed`, a name is cleaned
+/// rather than refused, refusals carry their code and detail, and the steer naming the
+/// placed path is stored with the receipt's `clientMessageId`.
+#[test]
+fn the_recorded_uploads_place_clean_names_and_repeat_finishes_unchanged() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/phone-uploads-v1");
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap()
+    };
+
+    assert_eq!(
+        read("01-small-begin.json")["result"]["chunk_bytes"],
+        1 << 20
+    );
+    let finished = read("03-small-finish.json");
+    assert_eq!(finished, read("04-small-finish-again.json"));
+    assert_eq!(
+        read("05-small-abort-after-finish.json")["result"]["aborted"],
+        false
+    );
+
+    assert_eq!(
+        read("09-chunked-status-partway.json")["result"]["committed"],
+        1 << 20
+    );
+    assert_eq!(
+        read("10-chunked-chunk-0-repeat.json")["result"]["committed"],
+        1 << 20
+    );
+    assert_eq!(read("14-chunked-finish.json")["result"]["size"], 3_145_851);
+
+    assert_eq!(
+        read("15-cleaned-name-begin.request.json")["name"],
+        "../CON.txt"
+    );
+    let placed = read("17-cleaned-name-finish.json")["result"]["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        placed.ends_with("/.cortexkit/uploads/2026-10-26/_CON.txt"),
+        "{placed}"
+    );
+
+    for (name, code, detail) in [
+        (
+            "19-aborted-chunk-offset-gap.json",
+            "offset_gap",
+            "committed",
+        ),
+        (
+            "20-aborted-finish-incomplete.json",
+            "checksum_mismatch",
+            "committed",
+        ),
+        ("23-begin-too-large.json", "upload_too_large", "max_bytes"),
+    ] {
+        let refusal = read(name);
+        assert_eq!(refusal["code"], code, "{name}");
+        assert!(refusal["detail"].get(detail).is_some(), "{name}");
+        assert!(refusal.get("result").is_none(), "{name}");
+    }
+    assert_eq!(read("21-aborted-abort.json")["result"]["aborted"], true);
+    assert_eq!(
+        read("22-aborted-status-after-abort.refusal.json")["code"],
+        "upload_unknown"
+    );
+
+    let path = finished["result"]["path"].as_str().unwrap().to_string();
+    let sent = read("06-send-linking-path.request.json");
+    assert!(sent["text"].as_str().unwrap().contains(&path));
+    let receipt = &read("06-send-linking-path.json")["result"]["clientMessageId"];
+    let page = read("24-newest-page-after-send.json");
+    let echoed: Vec<_> = page["result"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row.get("clientMessageId").is_some())
+        .collect();
+    assert_eq!(echoed.len(), 1);
+    assert_eq!(echoed[0]["role"], "user");
+    assert_eq!(&echoed[0]["clientMessageId"], receipt);
+}
+
+#[path = "fixtures/broca_0_7.rs"]
+mod broca_0_7;
+
+#[test]
+fn broca_0_7_approved_read_keeps_tool_pairing_and_ignores_dispatch_metadata() {
+    for (name, reply) in broca_0_7::samples("approved.session.read.json") {
+        let entries = reply["result"]["messages"].as_array().unwrap();
+        assert_eq!(
+            entries[1]["tool_calls"][0]["call_key"],
+            format!("{}:5", reply["result"]["lineage_id"].as_str().unwrap()),
+            "{name}"
+        );
+        for full in [false, true] {
+            let rows = thalamus_app_reader::broca_entries::rows(entries, full).unwrap();
+            assert_eq!(rows.len(), 4, "{name}");
+            assert_eq!(rows[1].display["parts"][0]["tool"], "work", "{name}");
+            assert_eq!(
+                rows[1].display["parts"][0]["callId"], "approved-call",
+                "{name}"
+            );
+            assert!(
+                rows[1].display["parts"][0]["outputBytes"].as_u64().unwrap() > 0,
+                "{name}"
+            );
+            if full {
+                assert_eq!(rows[1].display["parts"][0]["isError"], false, "{name}");
+                assert!(
+                    rows[1].display.get("fullContentUnavailable").is_none(),
+                    "{name}"
+                );
+            }
+            for row in &rows {
+                assert!(row.display.get("unreadable").is_none(), "{name}");
+                assert!(!row.display.to_string().contains("call_key"), "{name}");
+                assert!(!row.display.to_string().contains("schema_pin"), "{name}");
+            }
+            let mut legacy = entries.clone();
+            legacy[1].as_object_mut().unwrap().remove("tool_calls");
+            let old_rows = thalamus_app_reader::broca_entries::rows(&legacy, full).unwrap();
+            assert_eq!(
+                serde_json::to_value(rows.iter().map(|r| &r.display).collect::<Vec<_>>()).unwrap(),
+                serde_json::to_value(old_rows.iter().map(|r| &r.display).collect::<Vec<_>>())
+                    .unwrap(),
+                "{name}: attribution is intentionally not projected"
+            );
+        }
+    }
+}
+
+#[test]
+fn broca_0_7_tool_events_are_ignored_by_live_display_mapping() {
+    use serde_json::json;
+    for file in [
+        "tool_started.json",
+        "tool_finished.json",
+        "approved.tool_started.json",
+        "approved.tool_finished.json",
+        "tool_started.frame.json",
+        "tool_finished.frame.json",
+        "approved.tool_started.frame.json",
+        "approved.tool_finished.frame.json",
+    ] {
+        for (name, value) in broca_0_7::samples(file) {
+            let envelope = if file.ends_with(".frame.json") {
+                value
+            } else {
+                json!({"kind":"control", "event":value})
+            };
+            assert!(
+                thalamus_app_reader::display_events::map(&envelope).is_none(),
+                "{name}"
+            );
+            let mut legacy = envelope;
+            for field in ["call_key", "schema_pin"] {
+                legacy["event"].as_object_mut().unwrap().remove(field);
+            }
+            assert!(
+                thalamus_app_reader::display_events::map(&legacy).is_none(),
+                "{name}: legacy tools have no pin"
+            );
+        }
+    }
+}

@@ -345,6 +345,14 @@ mod tests {
                 "messages[0].role == system",
             ),
             (
+                json!({"messages":[{"role":"tool","content":"x"}]}),
+                "messages[0] has unsupported role 'tool'",
+            ),
+            (
+                json!({"messages":[{"content":"x"}]}),
+                "messages[0] has no string role",
+            ),
+            (
                 json!({"messages":[{"role":"user","content":"x"},{"content":"y"}]}),
                 "messages[1] has no string role",
             ),
@@ -408,32 +416,6 @@ mod tests {
             error.starts_with("outbound body is not valid JSON"),
             "refused for the wrong reason: {error}"
         );
-    }
-
-    #[test]
-    fn rejects_missing_empty_or_leading_system_messages() {
-        for body in [
-            json!({}),
-            json!({"messages": []}),
-            json!({"messages": [{"role":"system","content":"x"}]}),
-        ] {
-            assert!(validate_anthropic_outbound(&serde_json::to_vec(&body).unwrap()).is_err());
-        }
-    }
-
-    #[test]
-    fn rejects_invalid_system_placement_and_roles() {
-        for body in [
-            json!({"messages":[
-                {"role":"user","content":"x"},
-                {"role":"system","content":"s"},
-                {"role":"user","content":"y"}
-            ]}),
-            json!({"messages":[{"role":"tool","content":"x"}]}),
-            json!({"messages":[{"content":"x"}]}),
-        ] {
-            assert!(validate_anthropic_outbound(&serde_json::to_vec(&body).unwrap()).is_err());
-        }
     }
 
     #[test]

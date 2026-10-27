@@ -6,6 +6,17 @@ use tokio::net::{TcpListener, TcpStream};
 
 type OpenErrors = std::collections::HashMap<String, std::collections::VecDeque<Option<Outcome>>>;
 
+// Loopback tests synchronize on request frames and explicit terminal frames.
+// The watchdog detects hangs; the longer request budget must not win those races.
+const IO_WATCHDOG: Duration = Duration::from_secs(30);
+const PENDING_REQUEST_BUDGET: Duration = Duration::from_secs(60);
+
+async fn io_watchdog(work: impl std::future::Future<Output = ()>) {
+    tokio::time::timeout(IO_WATCHDOG, work)
+        .await
+        .expect("native transport test stalled waiting for an explicit frame");
+}
+
 pub(crate) struct FakeAft {
     pub mode: Arc<AtomicU8>,
     pub requests: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
@@ -282,161 +293,157 @@ fn project_attribution_does_not_change_scope_authority() {
 
 #[tokio::test]
 async fn correlated_drain_frames_settle_every_held_request() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let stream = TcpStream::connect(listener.local_addr().unwrap())
-        .await
-        .unwrap();
-    let (mut owner, _) = listener.accept().await.unwrap();
-    let opened = subc_route::start(stream, 7, 1);
-    let route = opened.route.clone();
-    let first = tokio::spawn(async move {
-        route
-            .request(json!({"name":"bash"}), Duration::from_secs(2))
+    io_watchdog(async {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
             .await
-    });
-    let route = opened.route.clone();
-    let second = tokio::spawn(async move {
-        route
-            .request(json!({"name":"bash"}), Duration::from_secs(2))
-            .await
-    });
-    let one = read_frame(&mut owner).await.unwrap().unwrap();
-    let two = read_frame(&mut owner).await.unwrap().unwrap();
-    for (request, code) in [(two, "cancelled"), (one, "outcome_unknown_module_draining")] {
-        let answer =
-            json!({"code":code,"message":"typed drain outcome","detail":{"retryable":false}});
-        let frame = Frame::build(
-            FrameType::Error,
-            Flags::new(false, Priority::Interactive, false),
-            7,
-            1,
-            request.header.corr,
-            answer.to_string().into_bytes(),
-        )
-        .unwrap();
-        write_frame(&mut owner, &frame).await.unwrap();
-    }
-    let outcomes = tokio::time::timeout(Duration::from_millis(500), async {
-        vec![first.await.unwrap(), second.await.unwrap()]
+            .unwrap();
+        let (mut owner, _) = listener.accept().await.unwrap();
+        let opened = subc_route::start(stream, 7, 1);
+        let route = opened.route.clone();
+        let first = tokio::spawn(async move {
+            route
+                .request(json!({"name":"bash"}), PENDING_REQUEST_BUDGET)
+                .await
+        });
+        let route = opened.route.clone();
+        let second = tokio::spawn(async move {
+            route
+                .request(json!({"name":"bash"}), PENDING_REQUEST_BUDGET)
+                .await
+        });
+        let one = read_frame(&mut owner).await.unwrap().unwrap();
+        let two = read_frame(&mut owner).await.unwrap().unwrap();
+        for (request, code) in [(two, "cancelled"), (one, "outcome_unknown_module_draining")] {
+            let answer =
+                json!({"code":code,"message":"typed drain outcome","detail":{"retryable":false}});
+            let frame = Frame::build(
+                FrameType::Error,
+                Flags::new(false, Priority::Interactive, false),
+                7,
+                1,
+                request.header.corr,
+                answer.to_string().into_bytes(),
+            )
+            .unwrap();
+            write_frame(&mut owner, &frame).await.unwrap();
+        }
+        let outcomes = [first.await.unwrap(), second.await.unwrap()];
+        for code in ["cancelled", "outcome_unknown_module_draining"] {
+            assert!(outcomes.iter().any(|o| matches!(o, Err(Outcome::ProviderError { code: c, detail, .. }) if c == code && detail == &json!({"retryable":false}))), "missing typed drain outcome {code}: {outcomes:?}");
+        }
+        opened.route.close().await;
     })
-    .await
-    .expect("drain dropped a held terminal outcome");
-    for code in ["cancelled", "outcome_unknown_module_draining"] {
-        assert!(outcomes.iter().any(|o| matches!(o, Err(Outcome::ProviderError { code: c, detail, .. }) if c == code && detail == &json!({"retryable":false}))), "missing typed drain outcome {code}: {outcomes:?}");
-    }
-    opened.route.close().await;
+    .await;
 }
 
 #[tokio::test]
 async fn dropping_execution_sends_cancel_with_original_correlation() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let stream = TcpStream::connect(listener.local_addr().unwrap())
-        .await
-        .unwrap();
-    let (mut owner, _) = listener.accept().await.unwrap();
-    let opened = subc_route::start(stream, 7, 1);
-    let route = opened.route.clone();
-    let held = tokio::spawn(async move {
-        route
-            .request(json!({"name":"bash"}), Duration::from_secs(10))
+    io_watchdog(async {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
             .await
-    });
-    let request = read_frame(&mut owner).await.unwrap().unwrap();
-    held.abort();
-    let _ = held.await;
-    let cancel = tokio::time::timeout(Duration::from_millis(500), read_frame(&mut owner))
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(cancel.header.ty, FrameType::Cancel);
-    assert_eq!(cancel.header.corr, request.header.corr);
-    opened.route.close().await;
+            .unwrap();
+        let (mut owner, _) = listener.accept().await.unwrap();
+        let opened = subc_route::start(stream, 7, 1);
+        let route = opened.route.clone();
+        let held = tokio::spawn(async move {
+            route
+                .request(json!({"name":"bash"}), PENDING_REQUEST_BUDGET)
+                .await
+        });
+        let request = read_frame(&mut owner).await.unwrap().unwrap();
+        held.abort();
+        let _ = held.await;
+        let cancel = read_frame(&mut owner).await.unwrap().unwrap();
+        assert_eq!(cancel.header.ty, FrameType::Cancel);
+        assert_eq!(cancel.header.corr, request.header.corr);
+        opened.route.close().await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn completion_push_during_bind_is_not_lost() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let stream = TcpStream::connect(listener.local_addr().unwrap())
-        .await
+    io_watchdog(async {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut owner, _) = listener.accept().await.unwrap();
+        let opening = tokio::spawn(async move {
+            subc_route::bind_stream(stream, json!({"op":"route.open"}))
+                .await
+                .unwrap()
+        });
+        let request = read_frame(&mut owner).await.unwrap().unwrap();
+        let notice = json!({"type":"bash_completed","session_id":"ses_host","task_id":"task-bind"});
+        let push = Frame::build(
+            FrameType::Push,
+            Flags::new(false, Priority::Interactive, false),
+            7,
+            1,
+            0,
+            notice.to_string().into_bytes(),
+        )
         .unwrap();
-    let (mut owner, _) = listener.accept().await.unwrap();
-    let opening = tokio::spawn(async move {
-        subc_route::bind_stream(stream, json!({"op":"route.open"}))
-            .await
-            .unwrap()
-    });
-    let request = read_frame(&mut owner).await.unwrap().unwrap();
-    let notice = json!({"type":"bash_completed","session_id":"ses_host","task_id":"task-bind"});
-    let push = Frame::build(
-        FrameType::Push,
-        Flags::new(false, Priority::Interactive, false),
-        7,
-        1,
-        0,
-        notice.to_string().into_bytes(),
-    )
-    .unwrap();
-    write_frame(&mut owner, &push).await.unwrap();
-    let answer = Frame::build(
-        FrameType::Response,
-        Flags::new(false, Priority::Interactive, false),
-        0,
-        0,
-        request.header.corr,
-        json!({"route_channel":7,"route_epoch":1})
-            .to_string()
-            .into_bytes(),
-    )
-    .unwrap();
-    write_frame(&mut owner, &answer).await.unwrap();
-    let mut opened = opening.await.unwrap();
-    assert_eq!(
-        tokio::time::timeout(Duration::from_millis(500), opened.pushes.recv())
-            .await
-            .unwrap(),
-        Some(notice)
-    );
-    opened.route.close().await;
+        write_frame(&mut owner, &push).await.unwrap();
+        let answer = Frame::build(
+            FrameType::Response,
+            Flags::new(false, Priority::Interactive, false),
+            0,
+            0,
+            request.header.corr,
+            json!({"route_channel":7,"route_epoch":1})
+                .to_string()
+                .into_bytes(),
+        )
+        .unwrap();
+        write_frame(&mut owner, &answer).await.unwrap();
+        let mut opened = opening.await.unwrap();
+        assert_eq!(opened.pushes.recv().await, Some(notice));
+        opened.route.close().await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn daemon_route_close_settles_held_call_without_waiting_for_deadline() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let stream = TcpStream::connect(listener.local_addr().unwrap())
-        .await
+    io_watchdog(async {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut owner, _) = listener.accept().await.unwrap();
+        let opened = subc_route::start(stream, 7, 1);
+        let route = opened.route.clone();
+        let held = tokio::spawn(async move {
+            route
+                .request(json!({"name":"bash"}), PENDING_REQUEST_BUDGET)
+                .await
+        });
+        read_frame(&mut owner).await.unwrap().unwrap();
+        let push = Frame::build(
+            FrameType::Push,
+            Flags::new(false, Priority::Interactive, false),
+            0,
+            0,
+            0,
+            json!({"op":"route.closed","channels":[7],"reason":"module_removed"})
+                .to_string()
+                .into_bytes(),
+        )
         .unwrap();
-    let (mut owner, _) = listener.accept().await.unwrap();
-    let opened = subc_route::start(stream, 7, 1);
-    let route = opened.route.clone();
-    let held = tokio::spawn(async move {
-        route
-            .request(json!({"name":"bash"}), Duration::from_secs(10))
-            .await
-    });
-    read_frame(&mut owner).await.unwrap().unwrap();
-    let push = Frame::build(
-        FrameType::Push,
-        Flags::new(false, Priority::Interactive, false),
-        0,
-        0,
-        0,
-        json!({"op":"route.closed","channels":[7],"reason":"module_removed"})
-            .to_string()
-            .into_bytes(),
-    )
-    .unwrap();
-    write_frame(&mut owner, &push).await.unwrap();
-    assert_eq!(
-        tokio::time::timeout(Duration::from_millis(500), held)
-            .await
-            .unwrap()
-            .unwrap(),
-        Err(Outcome::OutcomeUnknown {
-            code: "module_removed".into()
-        })
-    );
-    assert!(opened.route.is_closed());
+        write_frame(&mut owner, &push).await.unwrap();
+        assert_eq!(
+            held.await.unwrap(),
+            Err(Outcome::OutcomeUnknown {
+                code: "module_removed".into()
+            })
+        );
+        assert!(opened.route.is_closed());
+    })
+    .await;
 }
 
 pub(super) fn freeze_ledger() -> (tempfile::TempDir, SharedLedger) {
@@ -455,6 +462,151 @@ fn daemon_catalog_selects_only_declared_tool_provider_roles() {
     .unwrap();
     assert_eq!(modules, ["aft", "repository"]);
     assert!(subc_route::provider_modules(&json!({"modules":[{"module_id":"broken"}]})).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_execution_uses_the_exact_owner_deadline() {
+    use std::task::Poll;
+    use thalamus_harness_opencode::runner as host_runner;
+
+    struct PendingOwner(Arc<tokio::sync::Notify>);
+    #[async_trait]
+    impl Route for PendingOwner {
+        async fn request(&self, body: Value, budget: Duration) -> Result<Value, Outcome> {
+            if body["name"] == "tool.catalog" {
+                return Ok(catalog(25));
+            }
+            assert_eq!(body["name"], "bash");
+            assert_eq!(budget, Duration::from_millis(25));
+            self.0.notify_one();
+            std::future::pending().await
+        }
+        async fn close(&self) {}
+    }
+    #[async_trait]
+    impl Provider for PendingOwner {
+        async fn modules(&self) -> Result<Vec<String>, Outcome> {
+            Ok(vec!["aft".into()])
+        }
+        async fn open(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&crate::management::SessionScope>,
+        ) -> Result<OpenedRoute, Outcome> {
+            Ok(OpenedRoute {
+                route: Arc::new(Self(self.0.clone())),
+                pushes: mpsc::channel(1).1,
+            })
+        }
+    }
+
+    // No host is contacted: this owner never pushes a notice to the runner.
+    struct UnusedHost;
+    #[async_trait]
+    impl host_runner::Currentness for UnusedHost {
+        async fn still_current(
+            &self,
+            _: &DeliveryId,
+            _: &SessionId,
+            _: DeliveryClass,
+        ) -> Result<bool, host_runner::CurrentnessError> {
+            panic!("a pending owner call must not consult host currentness")
+        }
+    }
+    impl host_runner::Clock for UnusedHost {
+        fn now(&self) -> Timestamp {
+            Timestamp(0)
+        }
+    }
+    fn host<T>(value: T) -> Capability<T> {
+        Capability::Host { value }
+    }
+    let facts = HostFacts {
+        scope: ScopeFacts {
+            scope: ScopeId("scope".into()),
+            authority_owner: "reserved:prefrontal-core".into(),
+            owner_authorized: true,
+            kind: ScopeKind::Head {
+                agent_id: "agent".into(),
+            },
+        },
+        capabilities: Capabilities {
+            runner: host(true),
+            bridge: host(true),
+            steer: host(None),
+            steer_interrupts_tools: host(false),
+            queue: host(None),
+            start_turn_idle: host(true),
+            interrupt: host(true),
+            transcript_pages: host(false),
+            turn_end_quality: host(Quality::Weak),
+            hooks: host(vec![]),
+            tools: host(ToolEntry::Native),
+            replaces_builtins: host(Default::default()),
+            tool_loading: host(ToolLoading {
+                can_defer_definitions: false,
+                module_tools: AlwaysLoaded::Native,
+                mid_session_changes: false,
+            }),
+            system_notice: host(SystemNoticeMode::Unsupported),
+            ui_notice: host(false),
+            wire_only: host(vec![]),
+            emulated_history: host(EmulatedHistory::NoPersistence),
+        },
+    };
+    let (_root, ledger) = freeze_ledger();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let lane = Lane::freeze(
+        Arc::new(PendingOwner(entered.clone())),
+        ledger.clone(),
+        scope(),
+        &selections(),
+    )
+    .await
+    .unwrap();
+    let runner = host_runner::Runner::new(
+        host_runner::ServerEndpoint {
+            base_url: "http://127.0.0.1:1/".into(),
+            password: "unused".into(),
+        },
+        ledger,
+        Arc::new(UnusedHost),
+        Arc::new(UnusedHost),
+        facts,
+        host_runner::RunnerOptions {
+            maintenance_interval: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let session = SessionHandle {
+        id: SessionId("deadline".into()),
+        native_id: NativeSessionId("native".into()),
+        host: HostHandle {
+            id: HostId("host".into()),
+            harness: HarnessIdentity::Opencode,
+        },
+    };
+    let execution = lane.execute(
+        runner,
+        session,
+        "bash",
+        "call_deadline",
+        json!({"command":"hold","wait":true}),
+    );
+    tokio::pin!(execution);
+    assert!(futures_util::poll!(&mut execution).is_pending());
+    let notified = entered.notified();
+    tokio::pin!(notified);
+    assert_eq!(futures_util::poll!(&mut notified), Poll::Ready(()));
+    tokio::time::advance(Duration::from_millis(24)).await;
+    assert!(futures_util::poll!(&mut execution).is_pending());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(
+        futures_util::poll!(&mut execution),
+        Poll::Ready(Outcome::DeadlineExceeded)
+    );
 }
 
 #[tokio::test]

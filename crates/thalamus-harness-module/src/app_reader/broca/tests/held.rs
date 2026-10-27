@@ -33,9 +33,13 @@ impl Entorhinal for PlacementLookup {
                 assert_eq!(params["session"], self.binding["session"]);
                 assert_eq!(params["runner"], self.binding["runner"]);
                 if self.legacy {
-                    Ok(json!({"code":"not_found"}))
+                    Ok(json!({"code":"not_found", "message":"not registered"}))
                 } else {
-                    Ok(json!({"result":self.binding}))
+                    let mut binding = self.binding.clone();
+                    binding["agent_id"] = json!("agent_0000000000000101");
+                    binding["incarnation"] = json!("entorhinal-test");
+                    binding["network_history"] = json!([]);
+                    Ok(json!({"result":binding}))
                 }
             }
             "agent.for_session" if self.legacy => {
@@ -49,6 +53,7 @@ impl Entorhinal for PlacementLookup {
                 assert_eq!(params["ref"], self.binding["ref"]);
                 let mut binding = self.binding.clone();
                 binding["agent_id"] = json!("agent_0000000000000101");
+                binding["incarnation"] = json!("entorhinal-test");
                 binding["session_id"] = binding["session"].clone();
                 Ok(json!({"result":binding}))
             }
@@ -73,6 +78,12 @@ impl SendTarget for PlacementSender {
     }
 
     async fn call(&self, method: &'static str, _: Value) -> Result<Value, RunnerError> {
+        if method == "session.head" {
+            return Ok(json!({
+                "sender": {"modes": ["idle_start", "steer"], "interrupt": true},
+                "last_run_state": {"run_id": "r1", "state": "active"},
+            }));
+        }
         assert_eq!(method, "session.send");
         self.1.fetch_add(1, Ordering::Relaxed);
         Ok(json!({"state":"active", "run_id":"r1"}))

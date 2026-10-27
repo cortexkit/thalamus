@@ -432,7 +432,7 @@ fn an_armed_point_stops_the_runner_right_after_its_durable_write() {
             serde_json::from_slice(&std::fs::read(crash.join("reached")).unwrap()).unwrap();
         let identity = thalamus_harness::process_identity::read_identity(child.id())
             .unwrap()
-            .expect("stopped runner child identity");
+            .expect("the stopped child still has a process identity");
         assert_eq!(
             ack,
             json!({"point": point, "pid": child.id(), "identity": identity})

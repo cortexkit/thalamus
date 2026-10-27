@@ -3,6 +3,11 @@
 use std::{path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
+use cortexkit_agent_identity::{
+    AgentSessionForRefParams, AgentSessionForRefReply, AgentSessionForRunnerParams,
+    AgentSessionForRunnerReply, SessionNetwork,
+};
+use cortexkit_project_identity::{Outcome, Presence, Refusal, RefusalCode};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use subc_client_rs::consumer::{CallOptions, SubcConsumer};
@@ -111,7 +116,12 @@ impl Entorhinal for DaemonEntorhinal {
                 }
             });
         match bytes {
-            Err(error) if error.code == "not_found" => Ok(json!({"code":"not_found"})),
+            Err(error) if error.code == "not_found" => {
+                Ok(
+                    serde_json::to_value(Refusal::new(RefusalCode::NotFound, error.message, None))
+                        .expect("lookup refusal serializes"),
+                )
+            }
             Err(error) => Err(error),
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|error| invalid(format!("entorhinal reply: {error}"))),
@@ -119,18 +129,57 @@ impl Entorhinal for DaemonEntorhinal {
     }
 }
 
+/// Resolution's local view, decoded through the published runner-lookup reply.
 #[derive(Deserialize)]
+#[serde(try_from = "AgentSessionForRunnerReply")]
 struct RunnerBinding {
     runner: String,
     session: String,
     harness: String,
     project_root: Option<PathBuf>,
-    #[serde(default)]
     network: Network,
-    #[serde(default)]
     network_history: Vec<NetworkChange>,
-    #[serde(rename = "heldOn")]
     held_on: Option<String>,
+}
+
+impl TryFrom<AgentSessionForRunnerReply> for RunnerBinding {
+    type Error = &'static str;
+
+    fn try_from(reply: AgentSessionForRunnerReply) -> Result<Self, Self::Error> {
+        Ok(Self {
+            runner: reply.runner,
+            session: reply.session,
+            harness: reply.harness.ok_or("session binding has no harness")?,
+            project_root: reply.project_root.map(PathBuf::from),
+            network: reply.network.into(),
+            network_history: reply
+                .network_history
+                .into_iter()
+                .map(|entry| NetworkChange {
+                    network: entry.network.into(),
+                    since_ms: entry.since_ms,
+                })
+                .collect(),
+            held_on: present(reply.held_on),
+        })
+    }
+}
+
+impl From<SessionNetwork> for Network {
+    fn from(network: SessionNetwork) -> Self {
+        match network {
+            SessionNetwork::Yes => Self::Yes,
+            SessionNetwork::No => Self::No,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+fn present<T>(value: Presence<T>) -> Option<T> {
+    match value {
+        Presence::Present(value) => Some(value),
+        _ => None,
+    }
 }
 
 #[derive(Deserialize)]
@@ -141,17 +190,36 @@ struct AgentRef {
     reference: String,
 }
 
+/// The legacy lookup binding carries the agent, reference, harness, and session
+/// values that the resolver checks against the earlier lookup.
 #[derive(Deserialize)]
+#[serde(try_from = "AgentSessionForRefReply")]
 struct RefBinding {
     agent_id: String,
     ref_kind: String,
-    #[serde(rename = "ref")]
     reference: String,
     harness: String,
     session_id: String,
     project_root: Option<PathBuf>,
-    #[serde(rename = "heldOn")]
     held_on: Option<String>,
+}
+
+impl TryFrom<AgentSessionForRefReply> for RefBinding {
+    type Error = &'static str;
+
+    fn try_from(reply: AgentSessionForRefReply) -> Result<Self, Self::Error> {
+        Ok(Self {
+            agent_id: reply.agent_id,
+            ref_kind: reply.ref_kind,
+            reference: reply.session_ref,
+            harness: reply.harness.ok_or("session binding has no harness")?,
+            session_id: reply
+                .session_id
+                .ok_or("session binding has no session_id")?,
+            project_root: reply.project_root.map(PathBuf::from),
+            held_on: present(reply.held_on),
+        })
+    }
 }
 
 pub struct Resolver {
@@ -163,19 +231,29 @@ impl Resolver {
         Self { lookup }
     }
 
+    async fn request(&self, method: &str, params: Value) -> Result<Value, ReadError> {
+        super::observe::remote("entorhinal", method, self.lookup.request(method, params)).await
+    }
+
     pub async fn resolve(&self, reference: &SessionRef) -> Result<Resolved, ReadError> {
         if reference.runner.is_empty() || reference.session.is_empty() {
             return Err(unknown(reference));
         }
-        let primary = self
-            .lookup
+        let mut primary = self
             .request(
                 "agent.session_for_runner",
-                json!({
-                    "runner": reference.runner, "session": reference.session,
-                }),
+                serde_json::to_value(AgentSessionForRunnerParams::new(
+                    reference.runner.clone(),
+                    reference.session.clone(),
+                ))
+                .expect("runner lookup params serialize"),
             )
             .await?;
+        // Older registrations omitted network metadata; absence still means unknown, not local.
+        if let Some(result) = primary.get_mut("result").and_then(Value::as_object_mut) {
+            result.entry("network").or_insert_with(|| json!("unknown"));
+            result.entry("network_history").or_insert_with(|| json!([]));
+        }
         if let Some(binding) = decode::<RunnerBinding>(primary)? {
             if binding.runner != reference.runner || binding.session != reference.session {
                 return Err(invalid("entorhinal returned a different runner/session"));
@@ -194,7 +272,6 @@ impl Resolver {
         let harness = "broca";
         let session = reference.session.as_str();
         let legacy = self
-            .lookup
             .request(
                 "agent.for_session",
                 json!({
@@ -204,12 +281,13 @@ impl Resolver {
             .await?;
         if let Some(agent) = decode::<AgentRef>(legacy)? {
             let reply = self
-                .lookup
                 .request(
                     "agent.session_for_ref",
-                    json!({
-                        "ref_kind": agent.ref_kind, "ref": agent.reference,
-                    }),
+                    serde_json::to_value(AgentSessionForRefParams::new(
+                        agent.ref_kind.clone(),
+                        agent.reference.clone(),
+                    ))
+                    .expect("reference lookup params serialize"),
                 )
                 .await?;
             if let Some(binding) = decode::<RefBinding>(reply)? {
@@ -291,15 +369,12 @@ fn invalid(message: impl Into<String>) -> ReadError {
     ReadError::new("invalid_provider_reply", message)
 }
 
-fn decode<T: DeserializeOwned>(reply: Value) -> Result<Option<T>, ReadError> {
-    if reply.get("code").and_then(Value::as_str) == Some("not_found") {
-        return Ok(None);
-    }
-    let result = reply
-        .get("result")
-        .ok_or_else(|| invalid(format!("entorhinal refusal or malformed reply: {reply}")))?;
+fn decode<T: DeserializeOwned>(mut reply: Value) -> Result<Option<T>, ReadError> {
     // Keep malformed placement distinct from an unsupported harness in the send adapter.
-    if let Some(held_on) = result.get("heldOn").filter(|value| !value.is_null()) {
+    if let Some(held_on) = reply["result"]
+        .get("heldOn")
+        .filter(|value| !value.is_null())
+    {
         if !held_on
             .as_str()
             .is_some_and(|machine_id| !machine_id.trim().is_empty())
@@ -308,9 +383,21 @@ fn decode<T: DeserializeOwned>(reply: Value) -> Result<Option<T>, ReadError> {
                 .with_detail(json!({"field":"heldOn"})));
         }
     }
-    serde_json::from_value(result.clone())
-        .map(Some)
-        .map_err(|error| invalid(format!("entorhinal result: {error}")))
+    // Older replies used null for local placement; the typed contract represents it by omission.
+    if reply["result"]["heldOn"].is_null() {
+        if let Some(result) = reply.get_mut("result").and_then(Value::as_object_mut) {
+            result.remove("heldOn");
+        }
+    }
+    match serde_json::from_value::<Outcome<T>>(reply.clone())
+        .map_err(|error| invalid(format!("entorhinal result: {error}")))?
+    {
+        Outcome::Success(success) => Ok(Some(success.result)),
+        Outcome::Refusal(refusal) if refusal.code == RefusalCode::NotFound => Ok(None),
+        _ => Err(invalid(format!(
+            "entorhinal refusal or malformed reply: {reply}"
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -361,7 +448,7 @@ mod tests {
             ),
             (
                 REFERENCE,
-                "f8314b13df331e185f2c4960a314a3e8fac97af5d8e9904150ba024973fbb69a",
+                "3e9e99950c167a2b2c5b3315fca35d353f50bc29e8ad93afe616c15e7cb703f6",
                 "agent.session_for_ref",
             ),
         ] {
@@ -384,6 +471,24 @@ mod tests {
                 assert_eq!(decoded, found);
             }
         }
+    }
+
+    /// Entorhinal 0.1.47 adds the binding's recorded `runner` to `agent.session_for_ref`
+    /// replies. The reader takes the harness and session from the reply as before, and a
+    /// member it doesn't use must never make the lookup fail.
+    #[test]
+    fn reference_reply_naming_its_runner_still_decodes() {
+        let records: Vec<Value> = serde_json::from_str(REFERENCE).unwrap();
+        let with_runner = records
+            .iter()
+            .find(|record| record["reply"]["result"].get("runner").is_some())
+            .expect("the published sample carries a reply naming its runner");
+        let binding = decode::<RefBinding>(with_runner["reply"].clone())
+            .unwrap()
+            .expect("a reply naming its runner is still a binding");
+        assert_eq!(binding.harness, "broca");
+        assert_eq!(binding.session_id, "broca-session-001");
+        assert_eq!(binding.reference, "44444444444444444444444444444444");
     }
 
     pub(super) struct FakeEntorhinal(Mutex<VecDeque<(String, Value, Value)>>);
@@ -463,6 +568,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runner_lookup_without_network_metadata_keeps_unknown_defaults() {
+        let records: Vec<Value> = serde_json::from_str(RUNNER).unwrap();
+        let mut reply = records[0]["reply"].clone();
+        let result = reply["result"].as_object_mut().unwrap();
+        result.remove("network");
+        result.remove("network_history");
+        let fake = FakeEntorhinal::new(vec![("agent.session_for_runner", primary_params(), reply)]);
+        let result = Resolver::new(fake).resolve(&reference()).await.unwrap();
+        assert_eq!(result.network, Network::Unknown);
+        assert!(result.network_history.is_empty());
+    }
+
+    #[tokio::test]
     async fn legacy_reference_lookup_supplies_root_without_guessing_network() {
         let records: Vec<Value> = serde_json::from_str(REFERENCE).unwrap();
         let mut reply = records[0]["reply"].clone();
@@ -530,7 +648,7 @@ mod tests {
             missing(),
             json!({"result":{
                 "agent_id":"agent_0000000000000101", "ref_kind":"broca-session", "ref":"0123456789abcdef0123456789abcdef",
-                "harness":"broca", "session_id":"broca-live", "project_root":null,
+                "harness":"broca", "session_id":"broca-live", "project_root":null, "incarnation":"entorhinal-test",
             }}),
         ] {
             let fake = FakeEntorhinal::new(vec![

@@ -1,5 +1,5 @@
 //! Codex addresses MCP tools by namespace (`mcp__thalamus`) and bare tool name.
-//! Its `_meta.threadId` identifies a runner-registered thread, not a native call ID.
+//! Its `_meta.threadId` identifies a registered session thread, not a native call ID.
 //! The shared front attributes by thread and generates a unique key for each call.
 
 use crate::config::ToolFrontBinding;

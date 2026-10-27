@@ -6,8 +6,8 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  MODEL_REFUSED, NOTICE_REFUSED, OBSERVED_EVENTS, QUEUE_CAPACITY, SESSION_CAPACITY, TOOL_REFUSED,
-  capabilities, createBridge,
+  MODEL_REFUSED, NOTICE_REFUSED, QUEUE_CAPACITY, SESSION_CAPACITY, TOOL_REFUSED,
+  createBridge,
 } from "../bridge.mjs";
 import { MAX_TOKEN_BYTES, readTokenFd, takeLaunchSettings } from "../launch.mjs";
 import { PLUGIN_VERSION } from "../transport.mjs";
@@ -62,7 +62,13 @@ test("session_start admits before the first prompt and authenticates every call"
   assert.equal(admissions.length, 1);
   assert.equal(admissions[0].body.plugin_version, PLUGIN_VERSION);
   assert.equal(admissions[0].body.pi_version, "1.3.0");
-  assert.deepEqual(admissions[0].body.capabilities, capabilities());
+  assert.deepEqual(admissions[0].body.capabilities, {
+    model_send_gate: true,
+    dispatch_fence: true,
+    tool_gate: true,
+    observe_hooks: ["pi.session_start", "pi.message_end", "pi.turn_end", "pi.agent_settled", "pi.tool_result", "pi.session_shutdown"],
+    native_tools: false,
+  });
   for (const request of module.requests) {
     assert.equal(request.headers.authorization, `Bearer ${TOKEN}`);
     assert.equal(request.headers["content-type"], "application/json");
@@ -205,8 +211,12 @@ test("the entry registers its fences even with no launch settings", async () => 
   const { default: thalamus } = await import("../index.mjs");
   const pi = fakePi();
   thalamus(pi.api);
-  for (const name of ["context", "before_provider_request", "tool_call", ...OBSERVED_EVENTS]) {
-    assert.equal(pi.handlers.get(name)?.length, 1, name);
+  assert.deepEqual([...pi.handlers.keys()].sort(), [
+    "context", "before_provider_request", "tool_call", "session_start", "message_end",
+    "turn_end", "agent_settled", "tool_result", "session_shutdown",
+  ].sort());
+  for (const [name, handlers] of pi.handlers) {
+    assert.equal(handlers.length, 1, name);
   }
   assert(!pi.handlers.has("session_before_compact"), "the extension does not intercept native compaction");
   assert(pi.commands.has("thalamus-notice"));
@@ -214,15 +224,16 @@ test("the entry registers its fences even with no launch settings", async () => 
 });
 
 test("a gate joins an admission in flight without skipping or repeating it", async (t) => {
-  let release;
+  let release, enter;
   const held = new Promise((resolve) => { release = resolve; });
+  const entered = new Promise((resolve) => { enter = resolve; });
   const { module, pi, bridge } = await setup(t, { decide: async (request) => {
-    if (request.url === "/bridge/v2/admit") await held;
+    if (request.url === "/bridge/v2/admit") { enter(); await held; }
     return undefined;
   } });
   await pi.emit("session_start", { reason: "startup" });
   const outgoing = pi.step();
-  await new Promise((resolve) => setTimeout(resolve, 25));
+  await entered;
   assert.equal(module.hooks().length, 0, "a gate must not run before admission completes");
   release();
   assert.equal((await outgoing).sent, true);

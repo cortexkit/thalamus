@@ -68,6 +68,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests::subscribe_live::real_opencode1_subscribe_streams_reasoning_and_a_tool",
     "thalamus-harness-module runner::real_system_tests::real_opencode1_frozen_system_and_fail_closed",
     "thalamus-harness-module runner::real_system_tests::real_opencode1_run_limits_reach_the_provider_request",
+    "thalamus-harness-module runner::real_system_tests::real_opencode1_asks_for_the_catalog_output_limit_up_to_128000",
     # THALAMUS_OPENCODE_BIN (must be OpenCode 1.18.35), git and python3 (loopback model):
     # a runner session whose plan root is a scratch git repository loads none of its
     # .opencode plugin, agents, commands, opencode.json, AGENTS.md or skills, offers only the
@@ -97,9 +98,6 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_CODEX_BIN: pinned codex-cli 0.144.0 with fresh HOME/CODEX_HOME/XDG;
     # loopback fake Responses provider, no operator auth or provider quota.
     "thalamus-harness-codex host::tests::real_codex_private_host",
-    # THALAMUS_CODEX_BIN: the runner on the same sealed host and loopback fake provider;
-    # send, held steer, module-held queue and a winning interrupt. No operator auth or quota.
-    "thalamus-harness-codex runner::live_tests::real_codex_runner_send_steer_queue_and_interrupt",
     # THALAMUS_CODEX_BIN: the same sealed host and loopback fake Responses provider; the model
     # calls a fake module tool once through the authenticated MCP front, then apply_patch adds
     # one file inside the private workspace under Codex's network-off workspace-write sandbox.
@@ -120,7 +118,7 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_CODEX_BRIDGE_PORT (attested management), THALAMUS_CODEX_GATEWAY_PORT
     # (actual proxy), and THALAMUS_CODEX_EVIDENCE (private evidence directory).
     # python3 must be on PATH. Upstreams are loopback fakes; no account is used.
-    "thalamus-harness-codex runner::conformance::real_codex_gateway_conformance_driver",
+    "thalamus-harness-codex gateway::conformance::real_codex_gateway_conformance_driver",
     # Claude Code at /opt/homebrew/bin/claude (2.1.291) and Node: record dummy-key
     # requests with new empty HOME/config directories and a private Thalamus plugin
     # copy against fake_provider.mjs. THALAMUS_NODE_BIN optionally names Node.
@@ -152,14 +150,9 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_OPENCODE_BIN (1.18.35): native tools off and on through the private host's
     # bridge, with a loopback fake model and a fake tool provider.
     "thalamus-harness-module opencode::tests::real_opencode_native_tools_off_and_on_provider_envelope",
-    # THALAMUS_OPENCODE2_BIN: a private OpenCode 2.0.26 (probes/opencode2/install.sh), driven
-    # with probes/opencode2/host.py's scripted model on a private port and scratch root.
-    "thalamus-harness-opencode runner_v2::live_tests::real_opencode2_runner_private_host",
     # THALAMUS_PI_BIN: the pinned Pi 1.3.0 release, on a private agent dir against the probes'
     # loopback fake provider (probes/pi/mock_provider.py); never the operator's ~/.pi.
     "thalamus-harness-pi host::tests::real_pi_private_host",
-    # THALAMUS_PI_BIN: Pi 1.3.0 with a private agent dir; probes/pi/mock_provider.py is the model.
-    "thalamus-harness-pi runner::live_tests::real_pi_runner_delivery_turns_and_interrupt",
     # THALAMUS_CLAUDE_BIN: Claude Code 2.1.291 with private HOME/config and the loopback
     # fake_provider.mjs as the model; init, idle EOF, and cleanup of a busy Claude process
     # left orphaned after its owner died. No real provider usage or billing is consumed.
@@ -203,7 +196,6 @@ LINUX_ONLY_MODULES = (
     "thalamus-harness-claude mcp::tests::live::",
     "thalamus-harness-codex host::tests::",
     "thalamus-harness-codex mcp::tests::live_tests::",
-    "thalamus-harness-codex runner::live_tests::",
     "thalamus-harness-module runner::scaling_tests::",
     "thalamus-harness-opencode host::tests::",
     "thalamus-harness-pi host::tests::",

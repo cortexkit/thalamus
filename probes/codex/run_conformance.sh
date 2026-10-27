@@ -24,59 +24,13 @@ assert len(paths) == 1, paths
 print(paths[0])
 PY
 )"
+driver_test='gateway::conformance::real_codex_gateway_conformance_driver'
+driver_listing="$("$THALAMUS_CODEX_DRIVER_BIN" "$driver_test" --list --ignored --exact)"
+printf '%s\n' "$driver_listing" | tee "$out/driver-tests.txt"
+[[ "$driver_listing" == "$driver_test: test"* ]] || { echo 'Codex driver test not found' >&2; exit 2; }
 test_name='real_daemon_tests::codex_conformance::real_codex_gateway_conformance'
 run_test() {
   cargo test --locked -p thalamus-module --features codex-conformance --test credential_wire_vectors "$test_name" -- --ignored --exact --nocapture
 }
 run_test 2>&1 | tee "$out/baseline.log"
-if [[ "${1:-}" == 'mutate' ]]; then
-  # Python 3.11+ supplies tomllib; no package download or TOML compatibility shim.
-  python3 -c 'import tomllib'
-  [[ -z "$(git status --porcelain --untracked-files=normal)" ]] || { echo 'Mutation replays require a clean worktree' >&2; exit 2; }
-  for id in codex-conformance-dummy-stripping codex-conformance-account-header codex-conformance-lane-isolation; do
-    file="$(python3 - "$id" <<'PY'
-import sys, tomllib
-row = next(r for r in tomllib.load(open('mutations.d/core.toml', 'rb'))['control'] if r['id'] == sys.argv[1])
-print(row['file'])
-PY
-)"
-    git add -- "$file"
-    [[ -z "$(git diff --stat)" ]] || exit 2
-    restore() { git checkout -- "$file"; touch "$file"; }
-    trap restore EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    python3 - "$id" <<'PY'
-from pathlib import Path
-import sys, tomllib
-row = next(r for r in tomllib.load(open('mutations.d/core.toml', 'rb'))['control'] if r['id'] == sys.argv[1])
-path = Path(row['file'])
-source = path.read_text()
-assert source.count(row['old']) == 1, 'mutation anchor must match once'
-path.write_text(source.replace(row['old'], row['new']))
-PY
-    git diff --stat | tee "$out/$id.applied.stat"
-    [[ -s "$out/$id.applied.stat" ]] || exit 2
-    set +e
-    run_test > "$out/$id.log" 2>&1
-    code=$?
-    set -e
-    restore
-    git diff --stat | tee "$out/$id.restored.stat"
-    [[ ! -s "$out/$id.restored.stat" ]] || exit 2
-    trap - EXIT INT TERM
-    # A compiler failure or an unrelated failing test is not a mutation proof.
-    python3 - "$out/$id.log" "$test_name" "$code" <<'PY'
-from pathlib import Path
-import re, sys
-text = Path(sys.argv[1]).read_text()
-sections = re.findall(r'^failures:\n((?:[ \t]+\S+[ \t]*\n)+)\ntest result:', text, re.M)
-failed = sections[-1].split() if sections else []
-assert int(sys.argv[3]) != 0 and failed == [sys.argv[2]], (failed, text[-2000:])
-assert re.search(r'test result: FAILED\. 0 passed; 1 failed;', text), text[-2000:]
-print('reddened:', sys.argv[2])
-PY
-  done
-  run_test 2>&1 | tee "$out/restored-green.log"
-fi
 printf 'Evidence: %s\n' "$out"

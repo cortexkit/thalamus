@@ -134,17 +134,22 @@ fn spool_write_rechecks_space_after_preflight_without_affecting_non_heads() {
 fn pi_first_copy_and_outage_keep_one_bounded_batch_and_resume_exact_bytes() {
     assert_eq!(resources::HEAD_CAP, 64 * 1024 * 1024);
     let mut f = Fixture::new("pi");
+    f.backup.limits = resources::Limits {
+        head: 64 * 1024,
+        total: 128 * 1024,
+    };
     let path = f.pi_file();
     let mut native = fs::OpenOptions::new().append(true).open(&path).unwrap();
-    let bytes = vec![b'p'; 1024 * 1024];
-    for _ in 0..65 {
+    let bytes = vec![b'p'; 32 * 1024];
+    for _ in 0..6 {
         native.write_all(&bytes).unwrap();
     }
     let (door, failing) = outage(&f);
     assert!(f.backup.tick(&door, 0).is_err());
     let first = f.state();
+    assert!(first.stream.length > 0);
     assert!(first.native_offset < fs::metadata(&path).unwrap().len());
-    assert!(first.stream.length <= resources::HEAD_CAP);
+    assert!(first.stream.length <= f.backup.limits.head);
     assert_eq!(pending(&f), first.stream.length);
     // The door outage is not the spool cap: its notice names the failed
     // admission and must not also claim backpressure.
@@ -171,12 +176,28 @@ fn pi_first_copy_and_outage_keep_one_bounded_batch_and_resume_exact_bytes() {
     )
     .unwrap();
     reopened.set_space(f.backup.space.clone());
+    reopened.limits = resources::Limits {
+        head: f.backup.limits.head,
+        total: f.backup.limits.total,
+    };
     reopened.set_source(Arc::new(Heads(vec![f.head.clone()])));
     f.backup = reopened;
     f.backup.tick(&door, 90).unwrap();
     assert_eq!(f.state().stream, first.stream);
     failing.store(false, Ordering::Relaxed);
-    f.backup.tick(&door, 180).unwrap();
+    let mut batches = 1;
+    // Small batches still use the real upload path; its final tail waits for the backstop.
+    for now in (3..10).map(|tick| tick * 60).chain([4000]) {
+        let before = f.state().stream.length;
+        f.backup.tick(&door, now).unwrap();
+        let appended = f.state().stream.length - before;
+        assert!(appended <= f.backup.limits.head);
+        batches += usize::from(appended > 0);
+    }
+    assert!(
+        batches >= 3,
+        "first copy did not cross several bounded batches"
+    );
     assert_eq!(pending(&f), 0);
     let mut restored = Vec::new();
     pi::unwrap(&f.full_stream(&f.state().stream), &mut restored).unwrap();
@@ -185,11 +206,15 @@ fn pi_first_copy_and_outage_keep_one_bounded_batch_and_resume_exact_bytes() {
 
 #[test]
 fn opencode_first_copy_and_outage_preserve_dirty_rows_and_tombstones() {
-    let f = Fixture::new("opencode");
+    let mut f = Fixture::new("opencode");
+    f.backup.limits = resources::Limits {
+        head: 64 * 1024,
+        total: 128 * 1024,
+    };
     let database = f.database();
     let data = format!(
         "{{\"type\":\"text\",\"text\":\"{}\",\"time\":{{\"end\":1}}}}",
-        "q".repeat(4 * 1024 * 1024)
+        "q".repeat(8 * 1024)
     );
     for id in 0..20 {
         database
@@ -202,8 +227,13 @@ fn opencode_first_copy_and_outage_preserve_dirty_rows_and_tombstones() {
     let (door, failing) = outage(&f);
     assert!(f.backup.tick(&door, 0).is_err());
     let first = f.state();
-    assert!(first.stream.length <= resources::HEAD_CAP);
+    assert!(first.stream.length > 0);
+    assert!(first.stream.length <= f.backup.limits.head);
     assert!(f.backup.remaining(&f.head, &first).unwrap());
+    // These rows must reach the first cut, or later removal would not require a tombstone.
+    let first_keys = f.folded_keys();
+    assert!(first_keys.contains(&"part-000".to_owned()));
+    assert!(first_keys.contains(&"part-002".to_owned()));
     database
         .execute(
             "UPDATE part SET data='changed during outage',time_updated=2 WHERE id='part-000'",
@@ -216,8 +246,33 @@ fn opencode_first_copy_and_outage_preserve_dirty_rows_and_tombstones() {
     assert!(f.backup.tick(&door, 60).is_err());
     assert_eq!(f.state().stream, first.stream);
     assert_eq!(pending(&f), first.stream.length);
+    let mut reopened = Backup::open(
+        f.backup.store.clone(),
+        f.backup.config.clone(),
+        f.backup.opencode.clone(),
+    )
+    .unwrap();
+    reopened.set_space(f.backup.space.clone());
+    reopened.limits = resources::Limits {
+        head: f.backup.limits.head,
+        total: f.backup.limits.total,
+    };
+    reopened.set_source(Arc::new(Heads(vec![f.head.clone()])));
+    f.backup = reopened;
+    assert_eq!(f.state().stream, first.stream);
     failing.store(false, Ordering::Relaxed);
-    f.backup.tick(&door, 180).unwrap();
+    let mut batches = 1;
+    for now in (3..10).map(|tick| tick * 60).chain([4000]) {
+        let before = f.state().stream.length;
+        f.backup.tick(&door, now).unwrap();
+        let appended = f.state().stream.length - before;
+        assert!(appended <= f.backup.limits.head);
+        batches += usize::from(appended > 0);
+    }
+    assert!(
+        batches >= 3,
+        "first copy did not cross several bounded batches"
+    );
     assert_eq!(pending(&f), 0);
     assert!(!f.backup.remaining(&f.head, &f.state()).unwrap());
     let p = f.backup.opencode.as_ref().unwrap();

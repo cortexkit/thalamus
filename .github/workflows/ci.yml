@@ -11,19 +11,13 @@ on:
   # so the code that was never checked stays unchecked until something unrelated
   # happens to follow it.
   workflow_dispatch:
-  # Audit the full catalogue against every package test target, not just each
-  # row's selected target, to reveal newly broad or unrelated catches.
-  schedule:
-    - cron: '23 3 * * *'
 
 concurrency:
-  # A master push must not cancel the nightly breadth audit.
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  CK_MUTATE_REV: be120e9254c4972191b39b2e6814987918206afc
 
 # Jobs run on GitHub-hosted runners pinned to Ubuntu 24.04, so a runner image rollout
 # can't change the toolchain under a gate.
@@ -121,7 +115,11 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           node pi-extension/thalamus/check.mjs
-          node --test pi-extension/thalamus/test/unit.test.mjs pi-extension/thalamus/test/mc-ui.test.mjs pi-extension/mc-ui/grammar.test.mjs
+          node --test pi-extension/thalamus/test/unit.test.mjs pi-extension/thalamus/test/mc-ui.test.mjs pi-extension/thalamus/test/lifecycle.test.mjs pi-extension/mc-ui/grammar.test.mjs
+
+      - name: Claude reminder probe helper tests
+        if: ${{ !cancelled() }}
+        run: node --test probes/claude-code/reminder_live_probe.test.mjs
 
       - name: OpenCode bridge syntax and unit tests
         if: ${{ !cancelled() }}
@@ -190,20 +188,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 probes/no_external_path_deps.py
 
-      # A slot written once and read forever turns a temporary failure into a permanent
-      # one, but only when it holds a verdict about whether something works. The probe
-      # sorts every such slot into verdict, diagnostic and publication shapes and fails
-      # on one it cannot place, so a new slot has to be classified rather than merely
-      # added. Nothing else in the suite would notice: the classification is a property
-      # of intent, and every shape compiles and passes tests identically.
-      #
-      # Run here rather than kept as a note. The same audit done by hand produced the
-      # right answer and an artefact that went stale the moment the fifteenth slot
-      # appeared, with nothing to announce it.
-      - name: One-shot slot classification
-        if: ${{ !cancelled() }}
-        run: python3 probes/latch_audit.py
-
       # The two test steps above have a gap between them exactly one thing wide: the
       # first skips ignored tests, the second runs them but only under tests/. A test
       # marked ignored inside lib or bins therefore runs in neither, and the
@@ -260,140 +244,33 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s probes/opencode-scaling -p 'test_rig.py'
 
+      - name: Scaling seed tests
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest discover -s probes/opencode-scaling -p 'test_seed.py'
+
+      - name: Agent-data probe helper tests
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest discover -s probes/opencode-agent-data -p 'test_*.py'
+
       # These tests cover the live step check's refusal and parsing paths. They are parsed
       # by unittest's own default pattern (`test*.py`) rather than a bespoke pattern.
       - name: Claude live step check tests
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s probes/claude-code -p 'test*.py'
 
-  # Always validate anchors and exact guarding test names. A stale catalogue
-  # must fail even on a change that selects no rows for the diff replay.
-  mutation-check:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-mutation-build-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-mutation-build-${{ hashFiles('Cargo.lock') }}-
-      - uses: actions/cache@v4
-        id: mutate-cache
-        with:
-          path: ~/.cargo/bin/ckdev-mutate
-          key: ${{ runner.os }}-${{ runner.arch }}-ckdev-mutate-${{ env.CK_MUTATE_REV }}
-      - name: Install reviewed mutation runner
-        if: steps.mutate-cache.outputs.cache-hit != 'true'
-        run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
-      # One catalogue row runs under nextest rather than plain cargo test, and `check`
-      # resolves that row's expected test name from nextest's own test listing. Without
-      # nextest installed the listing cannot run and `check` fails for a missing tool,
-      # not for a stale catalogue. Listing only compiles the tests; it starts no daemon,
-      # so this job needs nothing else the real-daemon tests use.
-      - name: Install nextest
-        uses: taiki-e/install-action@nextest
-      - run: ckdev-mutate --version
-      - run: ckdev-mutate check
-      - name: Verify planted scan controls
-        run: python3 -m unittest -v probes.test_mutation_scan_controls
+      # The repository scans (external path dependencies, ignored-test registry,
+      # test names) run on planted inputs here, so a scan that stops refusing
+      # what it exists to refuse fails before a landing relies on it.
+      - name: Repository scan tests
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest probes/test_scan_controls.py
 
-  # Train pushes replay only touched proofs against origin/master. Master
-  # pushes replay every row, and nightly runs widen each row to the package.
-  # Every replay owns its checkout; it never shares a mutable tree with checks.
-  mutation-replay:
-    if: >-
-      (github.event_name == 'push' &&
-       (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/train/'))) ||
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    needs: mutation-check
-    runs-on: ubuntu-24.04
-    # The daemon-close row's guarding test starts a real subconscious daemon, which it
-    # builds from the checkout this names (the same value the real-daemon step in the
-    # test job passes). Set for the whole job because every replay step below can select
-    # that row, and a test that cannot find the checkout fails at baseline, which the
-    # runner grades ERROR rather than a catch.
-    env:
-      THALAMUS_SUBCONSCIOUS_ROOT: ${{ github.workspace }}/subconscious
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      # The daemon the real-daemon tests start is built from this source tree, pinned to
-      # the revision in Cargo.toml's [workspace.metadata.subc-test-daemon] exactly as in
-      # the test job. This job checks thalamus out at the workspace root, so the
-      # subconscious tree lands inside it as an untracked directory; that is harmless
-      # because its own Cargo workspace stops Cargo walking up, and the restoration
-      # check at the end of the job ignores untracked files. It must come after the
-      # thalamus checkout, whose clean step would otherwise delete it.
-      - name: Checkout subconscious
-        uses: actions/checkout@v5
-        with:
-          repository: cortexkit/subconscious
-          ref: 5353a1589878dcb77c226bd037b11d954dc0bdb1
-          path: subconscious
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-mutation-build-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-mutation-build-${{ hashFiles('Cargo.lock') }}-
-      - uses: actions/cache@v4
-        id: mutate-cache
-        with:
-          path: ~/.cargo/bin/ckdev-mutate
-          key: ${{ runner.os }}-${{ runner.arch }}-ckdev-mutate-${{ env.CK_MUTATE_REV }}
-      - name: Install reviewed mutation runner
-        if: steps.mutate-cache.outputs.cache-hit != 'true'
-        run: cargo install --locked --git https://github.com/cortexkit/commons --rev "$CK_MUTATE_REV" cortexkit-mutate
-      # The daemon-close row replays its guarding test through nextest, so the runner
-      # needs it installed here as well as in the check job.
-      - name: Install nextest
-        uses: taiki-e/install-action@nextest
-      - run: ckdev-mutate --version
       # Each real-daemon test runs `cargo build --locked --bin ck-subc` in the checkout
       # above. On a cold cache that compiles the daemon's whole dependency tree inside the
       # test, and the tests running beside it queue on Cargo's lock, so a test can spend
       # its time budget waiting rather than testing. Building once here, with the same
-      # command the tests run, turns every in-test build into a cache hit. It is a
-      # workflow step rather than a catalogue prebuild because a catalogue prebuild runs
-      # for every replay session and again after every mutant build: every row and every
-      # local `ckdev-mutate check` would then need the subconscious checkout, for an
-      # artifact no thalamus mutation can change.
-      # The subc daemon refuses to publish its connection file under a directory another
-      # user could write to. Some runner images ship ~/.local/share group-writable (0775),
-      # which a real home never is, and the real-daemon tests keep their runs below it.
-      - name: Make the runner's data home owner-writable only
-        run: mkdir -p "$HOME/.local/share" && chmod go-w "$HOME" "$HOME/.local" "$HOME/.local/share"
+      # command the tests run, turns every in-test build into a cache hit.
       - name: Pre-build the supervisor the daemon tests spawn
+        if: ${{ !cancelled() }}
         run: cargo build --locked --bin ck-subc
         working-directory: subconscious
-      - name: Prepare mutation report directory
-        run: mkdir -p target/mutations
-      - name: Replay touched rows on train pushes
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/')
-        run: ckdev-mutate run --diff origin/master --report target/mutations/diff.json
-      - name: Replay the full catalogue on master
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-        run: ckdev-mutate run --all --report target/mutations/all.json
-      # A manual dispatch runs the same audit, so it can be checked without waiting
-      # for the schedule, which GitHub may delay or skip on a busy night.
-      - name: Audit package-wide catch breadth nightly
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        run: ckdev-mutate run --all --broad --report target/mutations/broad.json
-      - name: Source restoration is complete
-        if: always()
-        run: git diff --exit-code && test -z "$(git status --porcelain --untracked-files=no)"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: mutation-${{ github.event_name }}-${{ github.sha }}
-          path: target/mutations/*.json

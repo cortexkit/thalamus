@@ -20,9 +20,9 @@ durable receipt ledger and moves sessions between machines through the
 | `thalamus-module` | `ck-thalamus`: daemon handshake, management surface, Magic Context transform client and gateway credential clients. |
 | `thalamus-harness` | Harness adapter contract, process identity and the durable delivery-receipt ledger. |
 | `thalamus-harness-module` | `ck-thalamus-harness`: supervised harness control, management operations, host bridges and the `agent-data/v1` participant. |
-| `thalamus-harness-opencode` | OpenCode adapter: host process lifecycle and runners for the OpenCode 1 and OpenCode 2 lanes. |
-| `thalamus-harness-pi` | Pi adapter: per-session RPC host, JSON-lines client and runner. |
-| `thalamus-harness-claude` | Claude Code adapter: headless host, stream-json protocol, runner, transcript reader and MCP front. |
+| `thalamus-harness-opencode` | OpenCode adapter: host process lifecycle for both lanes and the OpenCode 1 runner. |
+| `thalamus-harness-pi` | Pi adapter: per-session RPC host, JSON-lines client and supervised host lifecycle. |
+| `thalamus-harness-claude` | Claude Code adapter: headless host, stream-json protocol, transcript reader and MCP front. |
 | `thalamus-test-procinfo` | Test-only helper that reads process owners for the real-daemon tests' orphan sweep. |
 
 The JavaScript host bridges sit beside the crates: `opencode-plugin/thalamus`,

@@ -13,6 +13,68 @@ use thalamus_app_reader::{
 };
 use tokio::sync::{mpsc, watch};
 
+pub(super) async fn serve_read(
+    app: Arc<AppReader>,
+    method: String,
+    params: Value,
+    request: Frame,
+    tx: mpsc::Sender<Frame>,
+) {
+    let session = params["session"].as_str().unwrap_or_default().to_string();
+    let correlation = format!(
+        "{}:{}:{}",
+        request.header.channel, request.header.epoch, request.header.corr
+    );
+    super::observe::request(&method, &session, correlation, async {
+        let work = async {
+            let result = super::observe::step("reader", app.read(&method, params)).await;
+            let response = super::observe::synchronous("reply_encode", || match result {
+                Ok(value) => frame(
+                    &request,
+                    FrameType::Response,
+                    serde_json::to_vec(&serde_json::json!({"result": value}))
+                        .expect("a JSON value serializes"),
+                ),
+                Err(error) => {
+                    super::observe::outcome(error.code);
+                    read_error(&request, &error)
+                }
+            });
+            match response {
+                Ok(response) => {
+                    // This is the handoff to the shared writer queue, not an assertion
+                    // that the device has received the bytes. The writer has its own timeout.
+                    if super::observe::step("reply_write_queue", crate::wire::send(&tx, response))
+                        .await
+                        .is_err()
+                    {
+                        super::observe::outcome("reply_write_failed");
+                    }
+                }
+                Err(_) => super::observe::outcome("reply_encode_failed"),
+            }
+        };
+        if super::observe::deadline(&method, work).await.is_err() {
+            super::observe::outcome("deadline");
+            let refusal = ReadError::new(
+                "provider_unavailable",
+                "reader request exceeded its 45 second deadline; retry this read",
+            )
+            .with_detail(serde_json::json!({"retryable":true}));
+            if let Ok(response) = read_error(&request, &refusal) {
+                // Do not start another wait after exhausting the overall budget.
+                // A blocked or disconnected writer cannot accept a refusal either.
+                if super::observe::synchronous("deadline_reply_queue", || tx.try_send(response))
+                    .is_err()
+                {
+                    super::observe::outcome("deadline_reply_not_queued");
+                }
+            }
+        }
+    })
+    .await;
+}
+
 pub(super) fn frame(request: &Frame, ty: FrameType, body: Vec<u8>) -> Result<Frame, crate::Error> {
     Ok(Frame::build_with_version(
         request.header.ver,

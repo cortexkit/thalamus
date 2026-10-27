@@ -6,7 +6,7 @@ mod session_events {
         mod tests {
             use crate::sample;
             use cortexkit_bus_testkit::{
-                skip_or_fail, trust, BusOptions, BusServer, DaemonOptions, Module, PrivateDaemon,
+                trust, BusOptions, BusServer, DaemonOptions, Module, PrivateDaemon,
             };
             use futures_util::StreamExt;
             use serde_json::{json, Value};
@@ -40,13 +40,9 @@ mod session_events {
             #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
             #[ignore = "requires CK_SUBC_BIN, CK_BUS_BIN and NATS >=2.10; see this probe's README"]
             async fn private_daemon_publication_smoke() {
-                let bus = match BusServer::start(BusOptions::default()).await {
-                    Ok(bus) => bus,
-                    Err(error) => {
-                        skip_or_fail(error);
-                        return;
-                    }
-                };
+                let bus = BusServer::start(BusOptions::default())
+                    .await
+                    .unwrap_or_else(|error| panic!("private bus prerequisites failed: {error}"));
                 let root = tempfile::tempdir().unwrap();
                 let trigger = root.path().join("observe");
                 let evidence = root.path().join("scopes.json");
@@ -77,7 +73,7 @@ mod session_events {
                 core.reserved = true;
                 core.env
                     .insert("FIXTURE_EVIDENCE".into(), evidence.display().to_string());
-                let daemon = match PrivateDaemon::start(
+                let daemon = PrivateDaemon::start(
                     &bus,
                     DaemonOptions {
                         modules: vec![harness, core],
@@ -85,13 +81,7 @@ mod session_events {
                     },
                 )
                 .await
-                {
-                    Ok(daemon) => daemon,
-                    Err(error) => {
-                        skip_or_fail(error);
-                        return;
-                    }
-                };
+                .unwrap_or_else(|error| panic!("private daemon prerequisites failed: {error}"));
                 let outcome = timeout(LIMIT, check(&bus, &daemon, &trigger, &evidence)).await;
                 assert!(
                     outcome.is_ok(),

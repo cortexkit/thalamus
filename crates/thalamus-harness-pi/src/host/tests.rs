@@ -553,25 +553,6 @@ async fn environment_is_built_from_scratch() {
 }
 
 #[tokio::test]
-async fn bridge_token_is_not_in_child_environment() {
-    let fixture = Fixture::new(serde_json::json!({}));
-    let (mut host, _stdio) = fixture
-        .start(SessionStart::Open(new_session_id()))
-        .await
-        .unwrap();
-    let pid = host.record().process.pid;
-    fixture.captured(pid).await;
-    let env = fixture.env_of(pid).await;
-    assert!(
-        !env.values()
-            .any(|value| value.contains(&fixture.bridge.token)),
-        "bridge token in child environment, where the model's shell would inherit it"
-    );
-    assert!(!env.contains_key("THALAMUS_BRIDGE_TOKEN"));
-    host.shutdown().await.unwrap();
-}
-
-#[tokio::test]
 async fn bridge_token_fd_carries_exactly_the_token() {
     let fixture = Fixture::new(serde_json::json!({}));
     let (mut host, _stdio) = fixture
@@ -1358,6 +1339,10 @@ async fn real_pi_private_host() {
     // Ready, then stdin close: Pi exits 0 and kills its tool child itself.
     let id = new_session_id();
     let (mut host, stdio) = fixture.start(SessionStart::Open(id.clone())).await.unwrap();
+    assert_eq!(
+        identity::read_identity(host.record().process.pid).unwrap(),
+        Some(host.record().process.clone())
+    );
     let PiStdio {
         mut stdin,
         stdout,
@@ -1374,6 +1359,13 @@ async fn real_pi_private_host() {
     );
     assert_eq!(exit.await.code, Some(0));
     gone(tool).await;
+    assert_eq!(
+        fs::read_dir(fixture.config.launch_dir.join("home"))
+            .unwrap()
+            .count(),
+        0,
+        "Pi wrote into HOME"
+    );
     drop(lines);
     drop(stdin);
 

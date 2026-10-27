@@ -207,6 +207,8 @@ mod tests {
                 Some("engram_catalog_write_failed: permission_denied")
             );
             assert!(!dir.join(FILE_NAME).exists());
+        } else {
+            eprintln!("SKIP read_only_data_dir_reports_instead_of_aborting: permission denial is unsupported when the write probe succeeds (for example, running as root)");
         }
     }
 

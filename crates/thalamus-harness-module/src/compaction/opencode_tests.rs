@@ -19,6 +19,137 @@ fn entries() -> Vec<(u64, Value)> {
     ]
 }
 
+pub(super) fn tool_result_tag_edits(output: Value, attachments: Value) -> Vec<ShimEdit> {
+    use crate::compaction::source::{EntrySource, FullSlice};
+    use thalamus_runner_core::{
+        compaction::{Engine, SignedPolicy, SourceStep, TagRender},
+        computed::{AnchorSource, Basis, Numbering},
+    };
+    const SESSION: &str = "992d99dfe214d0107bfedf618402a35c";
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = crate::tests::open(&dir.path().join("store.db"));
+    let engine = Engine::open(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        SESSION,
+    )
+    .unwrap();
+    let entries = vec![(
+        0,
+        json!({"info":{"id":"a1","role":"assistant","time":{"completed":1}},"parts":[
+            {"id":"tool","type":"tool","state":{"status":"completed","output":output,"attachments":attachments}},
+            {"id":"after","type":"text","text":"after"}
+        ]}),
+    )];
+    let source = FullSlice::new(entries.clone());
+    let numbering = Numbering::compute(
+        Basis::new(
+            SESSION,
+            "lineage",
+            AnchorSource::Stored {
+                checkpoint: 0,
+                cut: None,
+            },
+        ),
+        &stream(&entries, &[]),
+    )
+    .unwrap();
+    let plan = engine
+        .prepare_initial_from(
+            SourceStep {
+                lineage: "lineage",
+                source: &source,
+                tags: TagRender::Render(&numbering),
+                provider: "test",
+                harness: &OpenCode,
+                signed_policy: SignedPolicy::StripCompletedOrDefer,
+                revert_below: 0,
+            },
+            Plan::default(),
+        )
+        .unwrap();
+    source.render(&plan, None).unwrap().unwrap()
+}
+
+fn after_tag(number: u64) -> ShimEdit {
+    ShimEdit::Prepend {
+        mid: "a1".into(),
+        part: 1,
+        text: format!("§{number}§ "),
+        field: Field::Text,
+    }
+}
+
+fn tool_label(text: &str) -> ShimEdit {
+    ShimEdit::ReplaceText {
+        mid: "a1".into(),
+        part: 0,
+        text: text.into(),
+        field: Field::Output,
+    }
+}
+
+#[test]
+fn opencode_tool_result_numbers_first_non_empty_text() {
+    // OpenCode stores one output string, not a list of text blocks. Its attachments
+    // and all lines of output still consume only one number together.
+    assert_eq!(
+        tool_result_tag_edits(
+            json!("first\nlater"),
+            json!([{"mime":"image/png"},{"mime":"application/pdf"}])
+        ),
+        vec![
+            ShimEdit::Prepend {
+                mid: "a1".into(),
+                part: 0,
+                text: "§1§ ".into(),
+                field: Field::Output
+            },
+            after_tag(2)
+        ]
+    );
+}
+
+#[test]
+fn opencode_tool_result_ignores_empty_text() {
+    assert_eq!(
+        tool_result_tag_edits(json!(""), json!([{"mime":"image/png"}])),
+        vec![tool_label("§1§ [image]"), after_tag(2)]
+    );
+}
+
+#[test]
+fn opencode_tool_result_images_only_label() {
+    assert_eq!(
+        tool_result_tag_edits(
+            Value::Null,
+            json!([{"mime":"image/png"},{"mime":"image/jpeg"}])
+        ),
+        vec![tool_label("§1§ [image]"), after_tag(2)]
+    );
+}
+
+#[test]
+fn opencode_tool_result_other_media_label() {
+    for attachments in [
+        json!([{"mime":"application/pdf"}]),
+        json!([{"mime":"audio/wav"}]),
+        json!([{"mime":"image/png"},{"mime":"text/plain"}]),
+    ] {
+        assert_eq!(
+            tool_result_tag_edits(json!(""), attachments),
+            vec![tool_label("§1§ [media]"), after_tag(2)]
+        );
+    }
+}
+
+#[test]
+fn opencode_tool_result_without_text_or_media_is_uncounted() {
+    for output in [json!(""), Value::Null, json!({"structured":42})] {
+        assert_eq!(tool_result_tag_edits(output, json!([])), vec![after_tag(1)]);
+    }
+}
+
 #[test]
 fn only_text_and_finished_tool_output_count_and_signed_reasoning_is_recognised() {
     use cortexkit_role_llm_runner::tags::PartKind as Kind;

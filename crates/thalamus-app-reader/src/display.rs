@@ -689,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_proof_display_read_is_repeatable_and_read_only_for_the_same_since_seq() {
+    fn display_read_is_repeatable_and_read_only_for_the_same_since_seq() {
         let projection = DisplayProjection::new(2).unwrap();
         projection.observe_display(chunk("paint"));
         let params = serde_json::json!({"session":"ses_1","sinceSeq":0});
