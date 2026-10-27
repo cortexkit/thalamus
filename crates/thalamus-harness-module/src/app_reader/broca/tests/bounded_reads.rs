@@ -479,10 +479,13 @@ async fn reader_deadline_covers_resolution_and_accumulated_remote_work() {
         );
         assert!(text.contains("outcome=\"deadline\""), "{text}");
         assert!(text.contains("duration_ms=45000"), "{text}");
+        // Without the held lookup, the two head calls take 40 of the 45 seconds, so
+        // the deadline falls during the next call: the initial `describe` request,
+        // which the read uses to check whether the runner stamps rich UI.
         let step = if hold_lookup {
             "entorhinal.agent.session_for_runner"
         } else {
-            "broca.session.read"
+            "broca.role.describe"
         };
         assert!(text.contains(&format!("pending_step=\"{step}\"")), "{text}");
 
