@@ -90,6 +90,7 @@ pub(super) async fn runner_bridge(
     launch.set_runner_session(Some(session_ref));
     let mut admit = envelope(2);
     admit["plugin_version"] = json!("0.1.0");
+    admit["bridge_protocols"] = crate::bridge::bridge_protocols();
     admit["opencode_version"] = json!("1.18.35");
     admit["capabilities"] = json!({"model_send_gate":true,"tool_gate":true,
         "observe_hooks":["event","chat.message","tool.execute.after"],"native_tools":false});

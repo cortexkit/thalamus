@@ -51,7 +51,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createShim } from './opencode-plugin/thalamus/shim/index.mjs';
 import { connect } from './opencode-plugin/thalamus/shim/transport.mjs';
-import { CAPABILITIES, PLUGIN_VERSION } from './opencode-plugin/thalamus/transport.mjs';
+import { BRIDGE_PROTOCOLS, CAPABILITIES, PLUGIN_VERSION } from './opencode-plugin/thalamus/transport.mjs';
 const [origin, token, sessionID, raw, order] = process.argv.slice(1);
 const settings = { origin, token };
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
@@ -63,7 +63,7 @@ setTimeout(() => { console.error('removal synchronization did not finish', JSON.
 const admission = await fetch(origin + '/bridge/v2/admit', {
   method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},
   body:JSON.stringify({protocol_version:2,request_id:randomUUID(),session_id:sessionID,
-    plugin_version:PLUGIN_VERSION,opencode_version:'1.18.35',capabilities:CAPABILITIES}),
+    plugin_version:PLUGIN_VERSION,bridge_protocols:BRIDGE_PROTOCOLS,opencode_version:'1.18.35',capabilities:CAPABILITIES}),
 });
 assert.equal((await admission.json()).decision,'allow');
 const realFetch = globalThis.fetch;

@@ -7,7 +7,7 @@ import { numberParts, cleanModelText, exposeModelText } from "./shim/tags.mjs";
 import { hostCompactionRefusal } from "./shim/host-config.mjs";
 import { LOCALLY_REFUSED, toolCallRefusal } from "./shim/tool-gate.mjs";
 import {
-  CAPABILITIES, DEADLINE_MS, PLUGIN_VERSION, PROTOCOL_VERSION,
+  BRIDGE_PROTOCOLS, CAPABILITIES, DEADLINE_MS, PLUGIN_VERSION, PROTOCOL_VERSION,
   encode, exchange, failure, settingsFromEnv, within,
 } from "./transport.mjs";
 
@@ -98,6 +98,7 @@ export function createBridge({ env = process.env, now = () => performance.now(),
         const reply = await exchange(settings, "/bridge/v2/admit", {
           ...envelope(sessionID),
           plugin_version: PLUGIN_VERSION,
+          bridge_protocols: BRIDGE_PROTOCOLS,
           opencode_version: settings.version,
           capabilities,
         }, deadline, now);

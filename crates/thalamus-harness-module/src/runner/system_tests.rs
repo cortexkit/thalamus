@@ -196,7 +196,7 @@ async fn bridge_system_route_serves_the_modules_durable_composition() {
     let launch = bridge.launch().unwrap();
     launch.set_runner_session(Some(&key));
     let auth = format!("Bearer {}", launch.token);
-    let reply = http(&format!("{}/bridge/v2/admit", bridge.url), Some(&auth), "POST", json!({"protocol_version":2,"request_id":uuid::Uuid::new_v4(),"session_id":native,"plugin_version":"0.1.0","opencode_version":"1.18.35","capabilities":{"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"native_tools":false}})).await;
+    let reply = http(&format!("{}/bridge/v2/admit", bridge.url), Some(&auth), "POST", json!({"protocol_version":2,"request_id":uuid::Uuid::new_v4(),"session_id":native,"plugin_version":"0.1.0","bridge_protocols":crate::bridge::bridge_protocols(),"opencode_version":"1.18.35","capabilities":{"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"native_tools":false}})).await;
     assert_eq!(reply["runner_managed"], true);
     for host in ["Original host", "Changed host"] {
         let reply = http(&format!("{}/bridge/v3/shim/system", bridge.url), Some(&auth), "POST", json!({"protocol_version":3,"request_id":uuid::Uuid::new_v4(),"session_id":native,"model":"p/m","host_system":host})).await;
@@ -230,7 +230,7 @@ async fn system_text_names_the_plan_root_instead_of_the_session_folder() {
         ),
     );
     let auth = format!("Bearer {}", launch.token);
-    let reply = http(&format!("{}/bridge/v2/admit", bridge.url), Some(&auth), "POST", json!({"protocol_version":2,"request_id":uuid::Uuid::new_v4(),"session_id":native,"plugin_version":"0.1.0","opencode_version":"1.18.35","capabilities":{"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"native_tools":false}})).await;
+    let reply = http(&format!("{}/bridge/v2/admit", bridge.url), Some(&auth), "POST", json!({"protocol_version":2,"request_id":uuid::Uuid::new_v4(),"session_id":native,"plugin_version":"0.1.0","bridge_protocols":crate::bridge::bridge_protocols(),"opencode_version":"1.18.35","capabilities":{"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"native_tools":false}})).await;
     assert_eq!(reply["runner_managed"], true);
     let host = "<env>\n  Working directory: /state/launch-a/work\n  Workspace root folder: /state/launch-a/work\n  Is directory a git repo: yes\n</env>\nSee /state/launch-a/work/src.";
     let expected = "<env>\n  Working directory: /plan/root\n  Workspace root folder: /plan/root\n  Is directory a git repo: no\n</env>\nSee /plan/root/src.\n\nPersona\n\nAFT\n\nMagic Context";

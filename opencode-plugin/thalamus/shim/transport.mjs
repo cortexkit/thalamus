@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { failure, within } from "../transport.mjs";
+import { failure, within, SHIM_PROTOCOL_VERSION, WINDOW_PROTOCOL_VERSION } from "../transport.mjs";
 import { createQueue } from "./queue.mjs";
 import { createToolGate } from "./tool-gate.mjs";
 
-export const SHIM_PROTOCOL_VERSION = 3;
+export { SHIM_PROTOCOL_VERSION, WINDOW_PROTOCOL_VERSION };
 // A view with tens of thousands of edits is several megabytes; the bridge's
 // request cap does not bound what the module sends back.
 export const MAX_REPLY_BYTES = 64 * 1024 * 1024;
@@ -82,7 +82,7 @@ export async function shimExchange(settings, path, request, body, deadline, now 
 }
 
 export function postEvents(settings, sessionID, batch, now = () => performance.now()) {
-  const request = { ...shimEnvelope(sessionID), protocol_version: 4, ...batch };
+  const request = { ...shimEnvelope(sessionID), protocol_version: WINDOW_PROTOCOL_VERSION, ...batch };
   // Event delivery is off the model step. Give it the same bounded transport
   // budget as finished-window writes, not the synchronous hook's one second.
   return shimExchange(settings, "/bridge/v4/shim/events", request, JSON.stringify(request), now() + 30_000, now);
@@ -102,7 +102,7 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
   let resumeRetry;
   let watchRetryDelay = 100;
   const lifetime = new AbortController();
-  const envelope = () => ({ protocol_version: 4, request_id: randomUUID(), session_id: sessionID });
+  const envelope = () => ({ protocol_version: WINDOW_PROTOCOL_VERSION, request_id: randomUUID(), session_id: sessionID });
   // The tool gate record is taken only from a reply to a request sent in the current
   // generation. Closing, reopening or losing the watch withdraws the gate at once and
   // starts a new generation, so a reply that was already on its way cannot restore it.

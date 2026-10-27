@@ -1,6 +1,18 @@
 import { closeSync, readSync } from "node:fs";
 
 export const PROTOCOL_VERSION = 2;
+// The other two protocols this plugin speaks with the Thalamus harness module: the
+// synchronous model-step shim (/bridge/v3/shim/...) and the asynchronous window
+// transport (/bridge/v4/shim/...). Admission declares all three, so a module built
+// for other versions refuses this plugin by name when the host launches with it,
+// before any model step would reach a route it cannot answer.
+export const SHIM_PROTOCOL_VERSION = 3;
+export const WINDOW_PROTOCOL_VERSION = 4;
+export const BRIDGE_PROTOCOLS = Object.freeze({
+  bridge: PROTOCOL_VERSION,
+  shim: SHIM_PROTOCOL_VERSION,
+  window: WINDOW_PROTOCOL_VERSION,
+});
 export const PLUGIN_VERSION = "0.1.0";
 export const DEADLINE_MS = 1_000;
 export const MAX_BYTES = 1_048_576;

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import thalamus from "../index.mjs";
 import { createBridge, QUEUE_CAPACITY, SESSION_CAPACITY } from "../bridge.mjs";
-import { CAPABILITIES, DEADLINE_MS, MAX_BYTES, PLUGIN_VERSION, within } from "../transport.mjs";
+import { BRIDGE_PROTOCOLS, CAPABILITIES, DEADLINE_MS, MAX_BYTES, PLUGIN_VERSION, within } from "../transport.mjs";
 import { envFor, fakeModule, history, httpServer, json, tool } from "./helpers.mjs";
 
 function bridge(url, options = {}) {
@@ -119,6 +119,9 @@ test("admission on session start authenticates all calls and leaves admitted his
   const admissions = module.requests.filter((r) => r.path === "/bridge/v2/admit");
   assert.equal(admissions.length, 1);
   assert.equal(admissions[0].body.plugin_version, PLUGIN_VERSION);
+  // Every protocol the plugin speaks, so a module built for others refuses it at launch.
+  assert.deepEqual(admissions[0].body.bridge_protocols, { bridge: 2, shim: 3, window: 4 });
+  assert.deepEqual(admissions[0].body.bridge_protocols, BRIDGE_PROTOCOLS);
   assert.equal(admissions[0].body.opencode_version, "1.18.35");
   assert.deepEqual(admissions[0].body.capabilities, CAPABILITIES);
   for (const request of module.requests) {

@@ -59,12 +59,12 @@ import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { createShim } from './opencode-plugin/thalamus/shim/index.mjs';
 import { connect } from './opencode-plugin/thalamus/shim/transport.mjs';
-import { CAPABILITIES, PLUGIN_VERSION } from './opencode-plugin/thalamus/transport.mjs';
+import { BRIDGE_PROTOCOLS, CAPABILITIES, PLUGIN_VERSION } from './opencode-plugin/thalamus/transport.mjs';
 const [origin,token,sessionID,encoded]=process.argv.slice(1),raw=JSON.parse(encoded),settings={origin,token};
 const input=createInterface({input:process.stdin,terminal:false})[Symbol.asyncIterator]();
 const ack=[Promise.withResolvers(),Promise.withResolvers()],ready=Promise.withResolvers(),nextAssigned=Promise.withResolvers();let count=0,cut;
 setTimeout(()=>{console.error('normal cut flow did not finish');process.exit(1)},15000).unref();
-const response=await fetch(origin+'/bridge/v2/admit',{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({protocol_version:2,request_id:randomUUID(),session_id:sessionID,plugin_version:PLUGIN_VERSION,opencode_version:'1.18.35',capabilities:CAPABILITIES})});
+const response=await fetch(origin+'/bridge/v2/admit',{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({protocol_version:2,request_id:randomUUID(),session_id:sessionID,plugin_version:PLUGIN_VERSION,bridge_protocols:BRIDGE_PROTOCOLS,opencode_version:'1.18.35',capabilities:CAPABILITIES})});
 assert.equal((await response.json()).decision,'allow');
 const fetchOriginal=globalThis.fetch;globalThis.fetch=async(...args)=>{const response=await fetchOriginal(...args);if(new URL(args[0]).pathname.endsWith('/cut'))cut=await response.clone().json();return response;};
 const shim=createShim({connect:(options,id,callbacks)=>connect(options,id,{...callbacks,push(change){callbacks.push(change);if(change.cut_ready)ready.resolve();},acknowledge(reply){callbacks.acknowledge(reply);if(reply.assigned?.some(({mid})=>mid==='msg_new_after_cut'))nextAssigned.resolve();ack[count++]?.resolve();}})});
@@ -172,7 +172,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createShim } from './opencode-plugin/thalamus/shim/index.mjs';
 import { connect } from './opencode-plugin/thalamus/shim/transport.mjs';
-import { CAPABILITIES, PLUGIN_VERSION } from './opencode-plugin/thalamus/transport.mjs';
+import { BRIDGE_PROTOCOLS, CAPABILITIES, PLUGIN_VERSION } from './opencode-plugin/thalamus/transport.mjs';
 const [origin, token, sessionID, raw] = process.argv.slice(1);
 const settings = { origin, token };
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
@@ -182,7 +182,7 @@ setTimeout(() => { console.error('cut ACK race did not finish'); process.exit(1)
 const admission = await fetch(origin + '/bridge/v2/admit', {
   method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
   body: JSON.stringify({ protocol_version: 2, request_id: randomUUID(), session_id: sessionID,
-    plugin_version: PLUGIN_VERSION, opencode_version: '1.18.35', capabilities: CAPABILITIES }),
+    plugin_version: PLUGIN_VERSION, bridge_protocols: BRIDGE_PROTOCOLS, opencode_version: '1.18.35', capabilities: CAPABILITIES }),
 });
 assert.equal((await admission.json()).decision, 'allow');
 const realFetch = globalThis.fetch;
@@ -333,13 +333,13 @@ import { randomUUID } from 'node:crypto';
 import { createShim } from './opencode-plugin/thalamus/shim/index.mjs';
 import { connect } from './opencode-plugin/thalamus/shim/transport.mjs';
 import { numberParts, cleanModelText, exposeModelText } from './opencode-plugin/thalamus/shim/tags.mjs';
-import { CAPABILITIES, PLUGIN_VERSION } from './opencode-plugin/thalamus/transport.mjs';
+import { BRIDGE_PROTOCOLS, CAPABILITIES, PLUGIN_VERSION } from './opencode-plugin/thalamus/transport.mjs';
 const [origin, token, sessionID, raw] = process.argv.slice(1);
 const settings = { origin, token };
 const admission = await fetch(origin + '/bridge/v2/admit', {
   method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
   body: JSON.stringify({ protocol_version: 2, request_id: randomUUID(), session_id: sessionID,
-    plugin_version: PLUGIN_VERSION, opencode_version: '1.18.35', capabilities: CAPABILITIES }),
+    plugin_version: PLUGIN_VERSION, bridge_protocols: BRIDGE_PROTOCOLS, opencode_version: '1.18.35', capabilities: CAPABILITIES }),
 });
 assert.equal(admission.status, 200);
 assert.equal((await admission.json()).decision, 'allow');

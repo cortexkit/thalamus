@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { canonical } from "./digest.mjs";
-import { shimExchange } from "./transport.mjs";
+import { shimExchange, WINDOW_PROTOCOL_VERSION } from "./transport.mjs";
 
 const FIVE_MINUTES = 5 * 60_000;
 export const RIDE_DEADLINE_MS = 10_000;
@@ -43,7 +43,7 @@ const ttlEntry = (value) => value && typeof value.model === "string" && typeof v
 // transcript, so a large tool result cannot add work to cache-rebuild detection.
 export function createRides({ now = () => performance.now(), cost, deadlineMs = RIDE_DEADLINE_MS,
   ride = async (settings, sessionID, fields, deadline) => {
-    const request = { protocol_version: 4, request_id: randomUUID(), session_id: sessionID, ...fields };
+    const request = { protocol_version: WINDOW_PROTOCOL_VERSION, request_id: randomUUID(), session_id: sessionID, ...fields };
     return shimExchange(settings, "/bridge/v4/shim/ride", request, JSON.stringify(request), deadline, now);
   } } = {}) {
   const sessions = new Map();

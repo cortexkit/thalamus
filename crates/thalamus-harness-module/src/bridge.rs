@@ -20,6 +20,26 @@ type ResponseBody = http_body_util::combinators::BoxBody<Bytes, std::convert::In
 
 const LIMIT: usize = 1024 * 1024;
 
+/// The `protocol_version` of the v2 bridge routes: admission, hooks, observations
+/// and native tools (`/bridge/v2/...`).
+pub const PROTOCOL_VERSION: u64 = 2;
+/// The refusal for a plugin that speaks other bridge protocol versions than this
+/// module, answered at admission so the host launch fails by name instead of the
+/// first model step reaching a route the two sides read differently.
+pub const BRIDGE_PROTOCOL_MISMATCH: &str = "bridge_protocol_mismatch";
+
+/// Every protocol version this module speaks with its OpenCode plugin, under the names
+/// the plugin declares them by at admission (`BRIDGE_PROTOCOLS` in
+/// opencode-plugin/thalamus/transport.mjs): `bridge` for the v2 routes, `shim` for the
+/// synchronous model-step shim and `window` for the asynchronous window transport.
+pub fn bridge_protocols() -> Value {
+    json!({
+        "bridge": PROTOCOL_VERSION,
+        "shim": shim::PROTOCOL_VERSION,
+        "window": shim_v4::PROTOCOL_VERSION,
+    })
+}
+
 /// The bridge path of a native tool call, whose body carries the call's arguments.
 const NATIVE_EXECUTE: &str = "/bridge/v2/native-tools/execute";
 /// Room kept for everything in a native tool call besides its arguments: the bridge's
@@ -64,6 +84,9 @@ struct LaunchState {
     /// The facts the plugin's local tool gate is pushed on the window's open and watch
     /// replies (see `tool_gate`).
     gate: tool_gate::GateState,
+    /// Why the plugin's last admission on this launch was refused, when the refusal has
+    /// a name the launch's own failure should carry.
+    admission_refusal: Option<&'static str>,
 }
 #[derive(Clone)]
 pub struct Launch {
@@ -124,6 +147,14 @@ impl Launch {
             }
         }
         state.ui_binding = binding;
+    }
+    /// Why the plugin's admission on this launch was refused, if it was refused for a
+    /// named reason (today only [`BRIDGE_PROTOCOL_MISMATCH`]).
+    pub fn admission_refusal(&self) -> Option<&'static str> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.admission_refusal)
     }
     /// Marks the launch's session as runner-managed (off by default). Set it before
     /// the plugin admits the session, since only the admission reply carries it.
@@ -676,7 +707,7 @@ async fn native_exchange(
     path: &str,
     value: Value,
 ) -> Response<Full<Bytes>> {
-    if value["protocol_version"] != 2 || !uuid(&value["request_id"]) {
+    if value["protocol_version"] != PROTOCOL_VERSION || !uuid(&value["request_id"]) {
         return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}));
     }
     let admitted = match native_admission(launch, path, &value) {
@@ -762,13 +793,33 @@ fn handle(
     value: Value,
 ) -> Response<Full<Bytes>> {
     let invalid = || response(StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}));
-    if value["protocol_version"] != 2
+    if path == "/bridge/v2/admit"
+        && value["protocol_version"] != PROTOCOL_VERSION
+        && uuid(&value["request_id"])
+        && valid_id(&value["session_id"])
+    {
+        // A plugin built for another bridge protocol cannot read this module's replies,
+        // so it is refused by name here and on the launch, never left to fail later.
+        tracing::warn!(target: "bridge", reason = BRIDGE_PROTOCOL_MISMATCH,
+            declared = %value["protocol_version"], expected = PROTOCOL_VERSION,
+            "plugin admission refused: bridge protocol version differs from this module's");
+        if let Ok(mut launch) = launch.lock() {
+            if launch.active {
+                launch.admission_refusal = Some(BRIDGE_PROTOCOL_MISMATCH);
+            }
+        }
+        return response(
+            StatusCode::BAD_REQUEST,
+            json!({"error":BRIDGE_PROTOCOL_MISMATCH,"expected_protocols":bridge_protocols()}),
+        );
+    }
+    if value["protocol_version"] != PROTOCOL_VERSION
         || !uuid(&value["request_id"])
         || !valid_id(&value["session_id"])
     {
         return invalid();
     }
-    let mut reply = json!({"protocol_version":2,"request_id":value["request_id"]});
+    let mut reply = json!({"protocol_version":PROTOCOL_VERSION,"request_id":value["request_id"]});
     let Ok(mut launch) = launch.lock() else {
         return response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -787,7 +838,16 @@ fn handle(
     match path {
         "/bridge/v2/admit" => {
             let capabilities = crate::lanes::capabilities(launch.native_tools.is_some());
-            if value["plugin_version"] != "0.1.0"
+            let protocols = bridge_protocols();
+            if value["bridge_protocols"] != protocols {
+                tracing::warn!(target: "bridge", reason = BRIDGE_PROTOCOL_MISMATCH,
+                    declared = %value["bridge_protocols"], expected = %protocols,
+                    "plugin admission refused: bridge protocol versions differ from this module's");
+                launch.admission_refusal = Some(BRIDGE_PROTOCOL_MISMATCH);
+                reply["decision"] = json!("deny");
+                reply["reason"] = json!(BRIDGE_PROTOCOL_MISMATCH);
+                reply["expected_protocols"] = protocols;
+            } else if value["plugin_version"] != "0.1.0"
                 || value["opencode_version"] != crate::lanes::VERSION
                 || value["capabilities"] != capabilities
             {
@@ -795,6 +855,7 @@ fn handle(
                 reply["reason"] = json!("unsupported_capabilities_or_version");
             } else {
                 launch.session = Some(session.to_owned());
+                launch.admission_refusal = None;
                 if launch.runner_managed {
                     reply["runner_managed"] = json!(true);
                 }
@@ -930,7 +991,7 @@ mod tests {
     }
     fn admit(session: &str) -> Value {
         json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000001","session_id":session,
-            "plugin_version":"0.1.0","opencode_version":"1.18.35","capabilities":{"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"native_tools":false}})
+            "plugin_version":"0.1.0","bridge_protocols":bridge_protocols(),"opencode_version":"1.18.35","capabilities":{"model_send_gate":true,"tool_gate":true,"observe_hooks":["event","chat.message","tool.execute.after"],"native_tools":false}})
     }
     fn hook(session: &str) -> Value {
         json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000002","session_id":session,"hook":"experimental.chat.messages.transform","payload":{"message_ids":["msg_fake"],"message_count":1}})
@@ -1074,6 +1135,63 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn a_plugin_speaking_other_bridge_protocols_is_refused_by_name_at_admission() {
+        let bridge = Bridge::start(Arc::new(Health::default())).unwrap();
+        let launch = bridge.launch().unwrap();
+        let mut newer_window = admit("ses_one");
+        newer_window["bridge_protocols"]["window"] = json!(5);
+        let mut undeclared = admit("ses_one");
+        undeclared
+            .as_object_mut()
+            .unwrap()
+            .remove("bridge_protocols");
+        for body in [newer_window, undeclared] {
+            let (status, reply) = post(&bridge.url, &launch.token, "/bridge/v2/admit", body).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(reply["decision"], "deny", "{reply}");
+            assert_eq!(reply["reason"], BRIDGE_PROTOCOL_MISMATCH, "{reply}");
+            assert_eq!(reply["expected_protocols"], bridge_protocols());
+            assert!(!launch.admitted(&NativeSessionId("ses_one".into())));
+            assert_eq!(launch.admission_refusal(), Some(BRIDGE_PROTOCOL_MISMATCH));
+        }
+        // An admission envelope of another bridge version is named too, not just invalid.
+        let mut older_bridge = admit("ses_one");
+        older_bridge["protocol_version"] = json!(1);
+        let (status, reply) =
+            post(&bridge.url, &launch.token, "/bridge/v2/admit", older_bridge).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply["error"], BRIDGE_PROTOCOL_MISMATCH, "{reply}");
+        assert!(!launch.admitted(&NativeSessionId("ses_one".into())));
+        // The plugin that matches is admitted and clears the refusal.
+        let (_, reply) = post(
+            &bridge.url,
+            &launch.token,
+            "/bridge/v2/admit",
+            admit("ses_one"),
+        )
+        .await;
+        assert_eq!(reply["decision"], "allow", "{reply}");
+        assert_eq!(launch.admission_refusal(), None);
+    }
+    /// The plugin shipped beside this module declares exactly the versions it expects;
+    /// a bump on one side alone fails here, before either ships.
+    #[test]
+    fn the_shipped_plugin_declares_this_modules_bridge_protocols() {
+        let output = std::process::Command::new("node")
+            .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .args([
+                "--input-type=module",
+                "-e",
+                "import { BRIDGE_PROTOCOLS } from './opencode-plugin/thalamus/transport.mjs'; \
+                 process.stdout.write(JSON.stringify(BRIDGE_PROTOCOLS));",
+            ])
+            .output()
+            .expect("node runs the plugin's transport module");
+        assert!(output.status.success(), "{output:?}");
+        let declared: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(declared, bridge_protocols());
+    }
+    #[tokio::test]
     async fn unsupported_bridge_shapes_and_loss_are_visible() {
         let health = Arc::new(Health::default());
         let bridge = Bridge::start(health.clone()).unwrap();
@@ -1126,7 +1244,7 @@ mod lane_tests {
     use super::tests::post;
     use super::*;
     fn body(version: &str) -> Value {
-        json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000001","session_id":"session_one","plugin_version":"0.1.0","capabilities":crate::lanes::capabilities(false),"opencode_version":version})
+        json!({"protocol_version":2,"request_id":"00000000-0000-4000-8000-000000000001","session_id":"session_one","plugin_version":"0.1.0","bridge_protocols":bridge_protocols(),"capabilities":crate::lanes::capabilities(false),"opencode_version":version})
     }
     #[tokio::test]
     async fn admission_version_and_observe_hooks_are_exact() {

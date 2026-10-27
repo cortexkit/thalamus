@@ -1077,6 +1077,7 @@ impl Manager {
                 Ok(session)
             }
             Err(error) => {
+                let refused = launch.admission_refusal();
                 self.bridge.revoke(&launch);
                 let host_log_path = host.log_path();
                 let _ = host.shutdown().await;
@@ -1084,12 +1085,18 @@ impl Manager {
                     target: "host",
                     reason = "private_host_reach_failed",
                     code = open_session_error_code(error),
+                    admission_refusal = refused,
                     error = %error,
                     host_log_path = ?host_log_path,
                     "private host session could not be reached"
                 );
-                self.health
-                    .bridge_for(caller, Some("plugin admission not recorded".into()));
+                self.health.bridge_for(
+                    caller,
+                    Some(refused.map_or_else(
+                        || "plugin admission not recorded".into(),
+                        |reason| format!("plugin admission refused: {reason}"),
+                    )),
+                );
                 Err(if native.is_some() && error == OpenSessionError::HostGone {
                     Refusal::SessionGone
                 } else if error == OpenSessionError::ProjectRootNotApplied {

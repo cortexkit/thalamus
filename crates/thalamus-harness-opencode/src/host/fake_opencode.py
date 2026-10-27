@@ -223,7 +223,7 @@ class Health(BaseHTTPRequestHandler):
             log.write(json.dumps({"path": self.path, "directory": self.headers.get("x-opencode-directory"), "body": body}) + "\n")
         if self.path == "/session":
             if options.get("bridge"):
-                reply = bridge("/bridge/v2/admit", {"plugin_version": "0.1.0", "opencode_version": "1.18.35", "capabilities": {"model_send_gate": True, "tool_gate": True, "observe_hooks": ["event", "chat.message", "tool.execute.after"], "native_tools": os.environ.get("THALAMUS_NATIVE_TOOLS") == "true"}})
+                reply = bridge("/bridge/v2/admit", {"plugin_version": "0.1.0", "bridge_protocols": {"bridge": 2, "shim": 3, "window": 4}, "opencode_version": "1.18.35", "capabilities": {"model_send_gate": True, "tool_gate": True, "observe_hooks": ["event", "chat.message", "tool.execute.after"], "native_tools": os.environ.get("THALAMUS_NATIVE_TOOLS") == "true"}})
                 assert reply["decision"] == "allow"
             result = {"id": "ses_fake"}
         elif self.path == "/session/ses_fake/abort":

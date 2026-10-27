@@ -75,7 +75,7 @@ async fn admitted() -> Gate {
         .0;
     let (status, reply) = call(&bridge.url, &launch.token, "POST", "/bridge/v2/admit",
         json!({"protocol_version":2,"request_id":uuid::Uuid::new_v4().to_string(),"session_id":native,
-            "plugin_version":"0.1.0","opencode_version":crate::lanes::VERSION,"capabilities":crate::lanes::capabilities(false)})).await;
+            "plugin_version":"0.1.0","bridge_protocols":crate::bridge::bridge_protocols(),"opencode_version":crate::lanes::VERSION,"capabilities":crate::lanes::capabilities(false)})).await;
     assert_eq!(
         (status, &reply["decision"]),
         (200, &json!("allow")),
@@ -258,7 +258,7 @@ async fn a_missing_sink_is_reported_before_the_lifetime_fence() {
     launch.set_runner_session(Some(&g.session_ref));
     let (_, reply) = call(&g.bridge.url, &launch.token, "POST", "/bridge/v2/admit",
         json!({"protocol_version":2,"request_id":uuid::Uuid::new_v4().to_string(),"session_id":g.native,
-            "plugin_version":"0.1.0","opencode_version":crate::lanes::VERSION,"capabilities":crate::lanes::capabilities(true)})).await;
+            "plugin_version":"0.1.0","bridge_protocols":crate::bridge::bridge_protocols(),"opencode_version":crate::lanes::VERSION,"capabilities":crate::lanes::capabilities(true)})).await;
     assert_eq!(reply["decision"], "allow", "{reply}");
     g.change_record(|session| session.ended_reason = Some("session_gone".into()));
     let (status, reply) = call(&g.bridge.url, &launch.token, "POST", "/bridge/v2/native-tools/execute",

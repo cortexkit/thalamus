@@ -33,6 +33,8 @@ const STEPS_UPLOAD_MID: &str = "steps";
 const MAX_UPLOADS: usize = 128;
 const UPLOAD_TTL: Duration = Duration::from_secs(300);
 pub const WATCH_TIMEOUT: Duration = Duration::from_secs(25);
+/// Window transport requests and replies carry this `protocol_version`.
+pub const PROTOCOL_VERSION: u64 = 4;
 
 // OPEN, BATCH and CHUNK are posted by the plugin with a 30 s deadline each
 // (`post` in opencode-plugin/thalamus/shim/transport.mjs). Every wait they make for
@@ -642,7 +644,7 @@ pub(super) async fn exchange(
     path: &str,
     value: Value,
 ) -> Response<Full<Bytes>> {
-    if value["protocol_version"] != 4
+    if value["protocol_version"] != PROTOCOL_VERSION
         || !uuid(&value["request_id"])
         || !valid_id(&value["session_id"])
     {
@@ -731,7 +733,7 @@ pub(super) async fn exchange(
             .collect();
         reply["surface"] = json!({"system_digest":system_digest,"tools":tools});
     }
-    reply["protocol_version"] = json!(4);
+    reply["protocol_version"] = json!(PROTOCOL_VERSION);
     reply["request_id"] = value["request_id"].clone();
     response(StatusCode::OK, reply)
 }
