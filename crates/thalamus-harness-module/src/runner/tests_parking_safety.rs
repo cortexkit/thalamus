@@ -339,3 +339,16 @@ async fn send_rechecks_a_park_completed_after_its_preliminary_wake() {
     );
     assert!(!h.f.host.sessions.lock().unwrap()[&current.host.unwrap().id.0].ended);
 }
+
+#[tokio::test]
+async fn a_string_containing_delivery_json_is_not_a_delivery_object() {
+    let h = finished().await;
+    h.f.store.with_conn_fenced(|conn| {
+        conn.execute("UPDATE harness_runner_send SET record=json_set(record,'$.delivered',?2) WHERE session_ref=?1", rusqlite::params![key(),r#"{"as":"unknown"}"#])?;
+        Ok(())
+    }).unwrap();
+    assert!(
+        !h.f.runner.quiescent(&key()),
+        "double-encoded delivery metadata authorized parking"
+    );
+}

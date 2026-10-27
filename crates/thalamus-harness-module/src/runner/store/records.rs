@@ -431,22 +431,28 @@ impl Tx<'_> {
     }
     /// Parking must not hide unresolved deliveries retained across a lineage move.
     pub(crate) fn has_unsettled_sends(&self) -> rusqlite::Result<bool> {
-        let mut query = self.tx.prepare("SELECT json_extract(record,'$.state'),json_extract(record,'$.delivered'),json_extract(record,'$.reconcile_deadline_ms') FROM harness_runner_send WHERE session_ref=?1")?;
+        let mut query = self.tx.prepare("SELECT json_extract(record,'$.state'),json_extract(record,'$.delivered'),json_extract(record,'$.reconcile_deadline_ms'),json_type(record,'$.delivered') FROM harness_runner_send WHERE session_ref=?1")?;
         let rows = query.query_map([self.session_ref], |row| {
             Ok((
                 row.get::<_, Option<String>>(0)?,
                 row.get::<_, Option<String>>(1)?,
                 row.get::<_, Option<u64>>(2)?,
+                row.get::<_, Option<String>>(3)?,
             ))
         })?;
         for row in rows {
-            let (state, delivered, reconciliation) = row?;
+            let (state, delivered, reconciliation, delivered_type) = row?;
             if reconciliation.is_some() {
                 return Ok(true);
             }
             match state.as_deref() {
                 Some("retracted" | "superseded" | "expired") => continue,
                 Some("accepted") => {
+                    // JSON extraction also unwraps strings; do not mistake an
+                    // encoded object inside a string for delivery metadata.
+                    if delivered_type.as_deref() != Some("object") {
+                        return Ok(true);
+                    }
                     let Some(delivered) = delivered else {
                         return Ok(true);
                     };
