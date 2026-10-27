@@ -707,6 +707,61 @@ async fn host_start_applies_the_plan_and_adopt_confirms_only_that_plan() {
     assert_eq!(drift.code, "plan_drift");
 }
 
+/// A turn the person types in their own app on a head is a run (llm-runner, `adopt`):
+/// it gets a run id but no send, starts on `session.subscribe` and ends when OpenCode's
+/// loop stops, with the person's message and the reply both attributed to it.
+#[tokio::test]
+async fn a_turn_typed_on_a_head_is_a_run_without_a_send() {
+    let f = fixture();
+    let start = json!({"send_id":"start", "plan":worker_plan(),
+        "model":{"provider":"anthropic","model":"claude-opus-5-5"}});
+    f.call(&owner(), HOST_START_EXTENSION, start).await.unwrap();
+    f.call(
+        &owner(),
+        "session.adopt",
+        json!({"send_id":"adopt", "plan":worker_plan()}),
+    )
+    .await
+    .unwrap();
+    f.host.push_raw(
+        &json!({"info":{"id":"msg_typed","role":"user","time":{"created":10}},
+        "parts":[{"id":"prt_typed","type":"text","text":"typed by the person"}]})
+        .to_string(),
+    );
+    f.host.push_raw(
+        &json!({"info":{"id":"msg_reply","role":"assistant","parentID":"msg_typed",
+        "finish":"stop","time":{"created":11,"completed":12}},
+        "parts":[{"id":"prt_reply","type":"text","text":"answer"}]})
+        .to_string(),
+    );
+    f.observe(&owner().session_ref().unwrap()).await;
+    let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    let messages = page["messages"].as_array().unwrap();
+    let typed = messages.iter().find(|m| m["mid"] == "msg_typed").unwrap();
+    let reply = messages.iter().find(|m| m["mid"] == "msg_reply").unwrap();
+    let run = typed["run"]["run_id"]
+        .as_str()
+        .expect("the typed turn is a run");
+    assert_eq!(reply["run"]["run_id"], run, "{page}");
+    let mut stream = f
+        .runner
+        .subscribe(&owner(), &json!({"from": "start"}))
+        .await
+        .unwrap();
+    let events = f.runner.poll(&mut stream).unwrap();
+    let started = events
+        .iter()
+        .find(|e| e["runner_event"] == "run_started" && e["run_id"] == run)
+        .unwrap_or_else(|| panic!("no run_started for {run} in {events:?}"));
+    assert!(started.get("send_id").is_none(), "{started}");
+    f.observe(&owner().session_ref().unwrap()).await;
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id": run}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "completed", "{result}");
+}
+
 #[tokio::test]
 async fn undeclared_role_methods_get_named_role_refusals() {
     let f = fixture();

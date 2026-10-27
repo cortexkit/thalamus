@@ -1444,7 +1444,9 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
         .to_string(),
     )
     .unwrap();
-    // The person's session already holds one finished turn. OpenCode's own `opencode import`
+    // The person's session already holds an old turn, a standalone Magic Context fold of it
+    // (a user message with a `compaction` part, then a `summary` reply from provider
+    // `magic-context`), and one finished turn after that, as a real head's history does. OpenCode's own `opencode import`
     // writes it, so the rows are exactly the ones OpenCode stores, and the session's folder
     // is the folder the import runs in (import.ts:179-184).
     let native = "ses_0a1b2c3d4ffeHeadSeedTest01".to_owned();
@@ -1453,11 +1455,55 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
         "msg_0a1b2c3d6001HeadSeedReply1",
     );
     let directory = project.to_string_lossy().into_owned();
+    let (old_user, old_reply, marker, summary) = (
+        "msg_0a1b2c3d1001HeadOldUser001",
+        "msg_0a1b2c3d2001HeadOldReply01",
+        "msg_0a1b2c3d3001HeadMarker0001",
+        "msg_0a1b2c3d4001HeadSummary001",
+    );
+    let finished_reply = |id: &str, parent: &str, created: u64, text: &str, summary: bool| {
+        let mut info = json!({"id": id, "sessionID": native, "role": "assistant",
+            "time": {"created": created, "completed": created + 1},
+            "parentID": parent, "modelID": "probe", "providerID": "probe",
+            "mode": "build", "agent": "build",
+            "path": {"cwd": directory, "root": directory}, "cost": 0,
+            "tokens": {"input": 10, "output": 2, "reasoning": 0,
+                "cache": {"read": 0, "write": 0}}, "finish": "stop"});
+        // Standalone Magic Context records a fold as a user message with a `compaction`
+        // part followed by this `summary` reply from provider `magic-context`. Its
+        // `offline move-session` command, which moves a session to mode 3, accepts only
+        // that shape as the boundary.
+        if summary {
+            info["summary"] = json!(true);
+            info["providerID"] = json!("magic-context");
+            info["modelID"] = json!("magic-context");
+            info["mode"] = json!("compaction");
+            info["tokens"] = json!({"input": 0, "output": 0, "reasoning": 0,
+                "cache": {"read": 0, "write": 0}});
+        }
+        json!({"info": info, "parts": [{"id": format!("prt_{}", &id[4..]), "sessionID": native,
+            "messageID": id, "type": "text", "text": text,
+            "time": {"start": created, "end": created}}]})
+    };
     let export = json!({
         "info": {"id": native, "slug": "head-seed", "projectID": "global",
             "directory": directory, "title": "head seed", "version": "1.18.35",
-            "time": {"created": 1_700_000_000_000u64, "updated": 1_700_000_002_000u64}},
+            "time": {"created": 1_699_999_990_000u64, "updated": 1_700_000_002_000u64}},
         "messages": [
+            {"info": {"id": old_user, "sessionID": native, "role": "user",
+                "time": {"created": 1_699_999_990_000u64}, "agent": "build",
+                "model": {"providerID": "probe", "modelID": "probe"}},
+             "parts": [{"id": "prt_0a1b2c3d1001HeadOldPart001", "sessionID": native,
+                "messageID": old_user, "type": "text", "text": "OLD_TURN before the compaction",
+                "time": {"start": 1_699_999_990_000u64, "end": 1_699_999_990_000u64}}]},
+            finished_reply(old_reply, old_user, 1_699_999_991_000, "OLD_REPLY ok", false),
+            {"info": {"id": marker, "sessionID": native, "role": "user",
+                "time": {"created": 1_699_999_995_000u64}, "agent": "build",
+                "model": {"providerID": "probe", "modelID": "probe"}},
+             "parts": [{"id": "prt_0a1b2c3d3001HeadMarkPart01", "sessionID": native,
+                "messageID": marker, "type": "compaction", "auto": true}]},
+            finished_reply(summary, marker, 1_699_999_996_000,
+                "SEED_SUMMARY [Compacted by magic-context]", true),
             {"info": {"id": user, "sessionID": native, "role": "user",
                 "time": {"created": 1_700_000_000_000u64}, "agent": "build",
                 "model": {"providerID": "probe", "modelID": "probe"}},
@@ -1641,8 +1687,12 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
     assert_eq!(sent.len(), 1, "{sent:?}");
     let request = sent[0].to_string();
     assert!(
-        request.contains("SEED_TURN"),
-        "the head's turn went out without the seeded history"
+        request.contains("SEED_TURN") && request.contains("SEED_SUMMARY"),
+        "the head's turn went out without the seeded history after its compaction"
+    );
+    assert!(
+        !request.contains("OLD_TURN"),
+        "the head's turn carried history from before the compaction marker"
     );
     assert!(
         request.contains("HEAD_PERSONA_TEXT"),
@@ -1663,14 +1713,30 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
         .flatten()
         .map(|entry| {
             let text = entry.to_string();
-            let marker = ["SEED_TURN", "SEED_REPLY", "HEAD_TURN"]
-                .into_iter()
-                .find(|marker| text.contains(marker))
-                .unwrap_or("other");
+            let marker = [
+                "OLD_TURN",
+                "OLD_REPLY",
+                "SEED_SUMMARY",
+                "compaction",
+                "SEED_TURN",
+                "SEED_REPLY",
+                "HEAD_TURN",
+            ]
+            .into_iter()
+            .find(|marker| text.contains(marker))
+            .unwrap_or("other");
             format!("{}:{marker}", entry["ordinal"])
         })
         .collect();
+    eprintln!(
+        "head test: first read lists {listed:?} from first_ordinal {}",
+        page["first_ordinal"]
+    );
     let at = |marker: &str| listed.iter().position(|item| item.ends_with(marker));
+    assert!(
+        at(":OLD_TURN").is_none() && at(":OLD_REPLY").is_none(),
+        "the head's history starts before the compaction marker: {listed:?}"
+    );
     assert!(
         at(":SEED_TURN").is_some()
             && at(":SEED_REPLY").is_some()
@@ -1684,6 +1750,64 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
     assert!(attach["url"]
         .as_str()
         .is_some_and(|u| u.starts_with("http")));
+
+    // The person types a turn in their own attached app: OpenCode starts it, not a
+    // send. It must still be a run with no send, ending when OpenCode's loop stops.
+    use base64::Engine as _;
+    let auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD
+            .encode(format!("opencode:{}", attach["password"].as_str().unwrap()))
+    );
+    let head_turn_run = call(&runner, &binding, "session.head", json!({})).await["last_run_state"]
+        ["run_id"]
+        .clone();
+    assert!(
+        head_turn_run.is_string(),
+        "the head's own turn left no last run"
+    );
+    bounded(
+        "the person's own turn",
+        http(
+            &format!(
+                "{}/session/{native}/message?directory={directory}",
+                attach["url"].as_str().unwrap()
+            ),
+            Some(&auth),
+            "POST",
+            json!({"parts":[{"type":"text","text":"PERSON_TURN say bye"}],
+                "model":{"providerID":"probe","modelID":"probe"}}),
+        ),
+    )
+    .await;
+    let person_run = bounded("the person's run to end", async {
+        loop {
+            let head = call(&runner, &binding, "session.head", json!({})).await;
+            let last = &head["last_run_state"];
+            if last["run_id"] != head_turn_run && last["state"] == "completed" {
+                break last["run_id"].as_str().unwrap().to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    let page = call(&runner, &binding, "session.read", json!({})).await;
+    let typed = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry.to_string().contains("PERSON_TURN"))
+        .unwrap_or_else(|| panic!("the person's turn was never read: {page}"));
+    assert_eq!(typed["run"]["run_id"], person_run.as_str(), "{typed}");
+    let result = call(
+        &runner,
+        &binding,
+        "run.result",
+        json!({"run_id": person_run}),
+    )
+    .await;
+    assert_eq!(result["state"], "completed", "{result}");
+    eprintln!("head test: the person's turn ran as {person_run}");
     drop(runner);
     manager.shutdown().await;
     let _ = std::fs::remove_dir_all(root);

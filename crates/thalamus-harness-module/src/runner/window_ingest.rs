@@ -242,13 +242,22 @@ impl Runner {
             (messages, steers)
         };
         let mut deliveries = self.entry_deliveries(&sends).map_err(|_| UNREADABLE)?;
-        let (mut current, fresh_users) = self
+        let (mut current, fresh_users, mut active_run) = self
             .store
             .snapshot(session_ref, |tx| {
                 let state = tx.transport()?.1;
                 let current = match state.get("last_user_run") {
                     Some(value) => value.as_str().map(str::to_owned),
                     None => tx.newest_entry_run(&session.lineage)?.flatten(),
+                };
+                let active_run = if session.head {
+                    tx.live_runs::<super::RunRecord>()?
+                        .into_iter()
+                        .rev()
+                        .find(|run| run.state == "active")
+                        .map(|run| run.run_id)
+                } else {
+                    None
                 };
                 let mut fresh = std::collections::BTreeSet::new();
                 for message in &batch.messages {
@@ -270,31 +279,54 @@ impl Runner {
                         fresh.insert(message.mid.clone());
                     }
                 }
-                Ok((current, fresh))
+                Ok((current, fresh, active_run))
             })
             .map_err(|_| UNREADABLE)?;
-        let owners: Vec<_> = batch
-            .messages
-            .iter()
-            .map(|m| {
-                let info = &m.message["info"];
-                if info["role"] == "user" {
-                    let owner = messages.get(&m.mid).cloned().or_else(|| {
-                        (thalamus_harness_opencode::runner::native_run_start(&m.mid) == Some(false))
-                            .then(|| current.clone())
-                            .flatten()
+        // Turns the person types in their own app on a head are runs too (llm-runner,
+        // `adopt`): a user message no send wrote (its id isn't runner-reserved) starts a
+        // run with no `send_id`, or joins the head's active run, as OpenCode folds a
+        // message typed mid-turn into its running loop.
+        let mut person_runs: Vec<(String, String)> = Vec::new();
+        let mut owners = Vec::with_capacity(batch.messages.len());
+        for m in &batch.messages {
+            let info = &m.message["info"];
+            let owner = if info["role"] == "user" {
+                let native = thalamus_harness_opencode::runner::native_run_start(&m.mid);
+                let mut owner = messages
+                    .get(&m.mid)
+                    .cloned()
+                    .or_else(|| (native == Some(false)).then(|| current.clone()).flatten());
+                if owner.is_none()
+                    && session.head
+                    && native.is_none()
+                    && fresh_users.contains(&m.mid)
+                {
+                    let run_id = active_run.clone().unwrap_or_else(|| {
+                        let run_id = format!(
+                            "run_{}",
+                            super::send::short(&format!(
+                                "{session_ref}:{}:person:{}",
+                                session.lineage, m.mid
+                            ))
+                        );
+                        person_runs.push((run_id.clone(), m.mid.clone()));
+                        run_id
                     });
-                    if fresh_users.contains(&m.mid) {
-                        current = owner.clone();
-                    }
-                    owner
-                } else if let Some(parent) = info["parentID"].as_str() {
-                    messages.get(parent).cloned()
-                } else {
-                    current.clone()
+                    active_run = Some(run_id.clone());
+                    messages.insert(m.mid.clone(), run_id.clone());
+                    owner = Some(run_id);
                 }
-            })
-            .collect();
+                if fresh_users.contains(&m.mid) {
+                    current = owner.clone();
+                }
+                owner
+            } else if let Some(parent) = info["parentID"].as_str() {
+                messages.get(parent).cloned()
+            } else {
+                current.clone()
+            };
+            owners.push(owner);
+        }
         let policy = self
             .store
             .snapshot(session_ref, |tx| {
@@ -346,6 +378,35 @@ impl Runner {
                         return Err(rusqlite::Error::InvalidParameterName(
                             "cursor_mismatch".into(),
                         ));
+                    }
+                }
+                for (run_id, mid) in &person_runs {
+                    if tx.run_state::<super::RunRecord>(run_id)?.is_none() {
+                        tx.put_run(
+                            run_id,
+                            &super::RunRecord {
+                                held_calls: Vec::new(),
+                                tag_rendered: session.render_tags,
+                                directives: Vec::new(),
+                                run_id: run_id.clone(),
+                                lineage: session.lineage.clone(),
+                                send_id: String::new(),
+                                state: "active".into(),
+                                reason: None,
+                                error: None,
+                                end_detail: None,
+                                context_ceiling: None,
+                                calls: vec![],
+                                call_cursors: std::collections::BTreeMap::new(),
+                                calls_lineage_changed: false,
+                                start_message: Some(mid.clone()),
+                                steers: vec![],
+                                cancel_requested: false,
+                                started_at: Some(now),
+                                ended_at: None,
+                            },
+                        )?;
+                        tx.event(json!({"event": "run_started", "run_id": run_id}));
                     }
                 }
                 let mut seen = std::collections::BTreeSet::new();
@@ -437,7 +498,15 @@ impl Runner {
                                         state["native_unlimited"] = json!(current.is_none());
                                     }
                                 }
-                                None => state["native_unlimited"] = json!(owners[at].is_none()),
+                                // No send's limits bind a person's own turn.
+                                None => {
+                                    state["native_unlimited"] = json!(
+                                        owners[at].is_none()
+                                            || person_runs
+                                                .iter()
+                                                .any(|(_, mid)| *mid == message.mid)
+                                    )
+                                }
                             }
                         }
                     }

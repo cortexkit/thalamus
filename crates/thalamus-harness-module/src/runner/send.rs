@@ -86,7 +86,7 @@ fn reused_field(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) 
         .cloned()
 }
 
-fn short(text: &str) -> String {
+pub(super) fn short(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))[..24].to_owned()
 }
 
