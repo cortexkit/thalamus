@@ -222,6 +222,172 @@ async fn held_native_steer(release: &str) {
     }
 }
 
+/// The plugin forwards OpenCode's events for a message: its info, then each part as
+/// it changes.
+async fn forward_events(h: &compaction_tests::Hosted, key: &str, message: &Value) {
+    let mut batch = vec![json!({"type":"message.updated","properties":{"info":message["info"]}})];
+    for part in message["parts"].as_array().unwrap() {
+        let mut part = part.clone();
+        part["messageID"] = message["info"]["id"].clone();
+        batch.push(json!({"type":"message.part.updated","properties":{"part":part}}));
+    }
+    h.f.runner
+        .ingest_events(
+            key,
+            crate::bridge::shim_v4::EventBatch { batch, gap: false },
+        )
+        .await
+        .unwrap();
+}
+
+/// The held call and steer as the plugin reports them when the module learns of the
+/// unfinished assistant only from OpenCode's forwarded events. No model step runs
+/// while the call is held: the steer reaches the module in an event batch beside the
+/// live assistant, and the finished assistant in a later event batch as a point read.
+/// The plugin lists event-queued messages in OpenCode's order (creation time, then
+/// id), so a replay of both lists the assistant first. The read must then give each
+/// part the number the next model step shows it.
+#[tokio::test]
+async fn held_steer_from_event_batches_numbers_parts_in_the_order_the_model_sees() {
+    use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
+    let h = compaction_tests::hosted();
+    let mut opening = send("cf-held-prompt-5", "opening");
+    opening["plan"] = compaction_tests::rendering_plan();
+    h.f.call(&owner(), "session.send", opening).await.unwrap();
+    let key = owner().session_ref().unwrap();
+    let parent: Value =
+        h.f.host
+            .session(|session| serde_json::from_str(&session.rows[0]).unwrap());
+    let mut assistant = json!({"info":{"id":ASSISTANT,"role":"assistant","parentID":parent["info"]["id"],"time":{"created":parent["info"]["time"]["created"]}},"parts":[
+        {"id":"start","type":"step-start"},
+        {"id":TEXT,"type":"text","text":"cf-held-step-1"},
+        {"id":TOOL,"type":"tool","tool":"read","callID":"held","state":{"status":"running","input":{}}}]});
+    h.f.host.push_raw(&assistant.to_string());
+    forward_events(&h, &key, &assistant).await;
+    // The tool call is held. The steer is sent, and the host stores it after the
+    // unfinished assistant.
+    let mut native = send("cf-held-steer-7", "native-steer");
+    native["delivery"] = json!("steer");
+    h.f.call(&owner(), "session.send", native).await.unwrap();
+    let user = h
+        .f
+        .host
+        .session(|session| serde_json::from_str::<Value>(session.rows.last().unwrap()).unwrap());
+    let steer = user["info"]["id"].as_str().unwrap().to_owned();
+    forward_events(&h, &key, &user).await;
+    let lineage = h.f.runner.session(&key).unwrap().unwrap().lineage;
+    let message = |value: &Value, live: bool, point_read: bool| Message {
+        mid: value["info"]["id"].as_str().unwrap().to_owned(),
+        digest: store::transcript::digest(value),
+        message: value.clone(),
+        live,
+        point_read,
+        tag_rendered: Some(true),
+        tags: vec![],
+    };
+    let batch = |messages: Vec<Message>| Batch {
+        lineage: lineage.clone(),
+        base: None,
+        messages,
+        steps: vec![],
+        refusal: None,
+        resync: None,
+    };
+    // The plugin's event batch for the announced steer carries the live assistant.
+    let live = json!({"info":assistant["info"],"parts":[assistant["parts"][2]]});
+    let ack =
+        h.f.runner
+            .batch(
+                &key,
+                batch(vec![
+                    message(&user, false, false),
+                    message(&live, true, false),
+                ]),
+            )
+            .await
+            .unwrap();
+    assert!(ack.staged && ack.assigned.is_empty());
+    h.f.runner.observe(&key).await;
+    // The call is released and the assistant finishes asking for its next step.
+    assistant["info"]["time"]["completed"] = json!(7);
+    assistant["info"]["finish"] = json!("tool-calls");
+    assistant["parts"][2]["state"] =
+        json!({"status":"completed","input":{},"output":"{\"marker\":\"cf-call-3-result\"}"});
+    {
+        let host = h.f.host.only();
+        let mut sessions = h.f.host.sessions.lock().unwrap();
+        let session = sessions.get_mut(&host).unwrap();
+        let at = session
+            .rows
+            .iter()
+            .position(|raw| serde_json::from_str::<Value>(raw).unwrap()["info"]["id"] == ASSISTANT)
+            .unwrap();
+        session.rows[at] = assistant.to_string();
+    }
+    forward_events(&h, &key, &assistant).await;
+    // A replay of the plugin's event-queued messages: the finished assistant as a
+    // point read, then the steer still waiting for its ordinal.
+    let point = json!({"info":assistant["info"],"parts":[]});
+    h.f.runner
+        .batch(
+            &key,
+            batch(vec![
+                message(&point, false, true),
+                message(&user, false, false),
+            ]),
+        )
+        .await
+        .unwrap();
+    h.f.runner.observe(&key).await;
+    // The next model step's window carries both again, in OpenCode's order.
+    h.f.runner
+        .batch(
+            &key,
+            batch(vec![
+                message(&assistant, false, false),
+                message(&user, false, false),
+            ]),
+        )
+        .await
+        .unwrap();
+    let (assistant_at, steer_at) =
+        h.f.runner
+            .store
+            .snapshot(&key, |tx| {
+                Ok((
+                    tx.message_assignment(ASSISTANT)?.map(|a| a.ordinal),
+                    tx.message_assignment(&steer)?.map(|a| a.ordinal),
+                ))
+            })
+            .unwrap();
+    assert!(
+        assistant_at.is_some() && assistant_at < steer_at,
+        "the steer took a position ahead of the assistant before it: assistant {assistant_at:?}, steer {steer_at:?}"
+    );
+    let page = h.read().await;
+    let tag = |mid: &str, part: &str| {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["mid"] == mid)
+            .unwrap()["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tag| tag["part"] == part)
+            .unwrap()["tag"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    // The model's numbers for OpenCode's order: prompt, the step's text and its
+    // tool result, then the steer.
+    assert_eq!(tag(ASSISTANT, "1"), "§2§");
+    assert_eq!(tag(ASSISTANT, "2"), "§3§");
+    assert_eq!(tag(&steer, "0"), "§4§");
+}
+
 #[tokio::test]
 async fn native_steer_tag_numbers_match_the_captured_model_order() {
     held_native_steer("finished").await;

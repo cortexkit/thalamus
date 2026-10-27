@@ -375,6 +375,39 @@ test("held_call_is_reported_when_its_info_event_precedes_the_connection", async 
   assert.equal(live.parts[0].callID, "native-call");
 });
 
+test("a_steer_announced_during_a_held_call_replays_after_that_call_s_assistant", async () => {
+  const queued = [];
+  let observers;
+  const shim = createShim({ connect: (_settings, _session, hooks) => {
+    observers = hooks;
+    return { open: async () => initial(), enqueue: (batch) => queued.push(batch), resync() {}, close() {} };
+  } });
+  try {
+    await shim.step({}, "session", [user()]);
+    observers.acknowledge({ accepted: true, assigned: [{ mid: "u1", ordinal: 0 }] });
+    // The model's step answers with text and a tool call, which is held running.
+    const held = { id: "m2", sessionID: "session", role: "assistant", parentID: "u1", time: { created: 2 } };
+    shim.event({ type: "message.updated", properties: { info: held } }, "session");
+    shim.event({ type: "message.part.updated", properties: { part: { id: "m2-text", messageID: "m2", type: "text", text: "step" } } }, "session");
+    const call = { id: "m2-call", messageID: "m2", type: "tool", tool: "read", callID: "held", state: { status: "running", input: {} } };
+    shim.event({ type: "message.part.updated", properties: { part: call } }, "session");
+    // A steer arrives while the call is held. OpenCode stores it after the
+    // assistant, so the model reads it after that assistant's step and result.
+    const steer = { id: "m3", sessionID: "session", role: "user", time: { created: 3 } };
+    const text = { id: "m3-text", messageID: "m3", type: "text", text: "steer" };
+    shim.message({}, { sessionID: "session" }, { message: steer, parts: [text] });
+    shim.event({ type: "message.updated", properties: { info: steer } }, "session");
+    shim.event({ type: "message.part.updated", properties: { part: text } }, "session");
+    await shim.settled("session");
+    // The call is released and the assistant finishes. Its point read is queued
+    // after the steer was, but the module assigns ordinals in batch order.
+    shim.event({ type: "message.part.updated", properties: { part: { ...call, state: { status: "completed", input: {}, output: "result" } } } }, "session");
+    shim.event({ type: "message.updated", properties: { info: { ...held, finish: "tool-calls", time: { created: 2, completed: 4 } } } }, "session");
+    const finished = (messages) => messages.filter((entry) => !entry.live).map((entry) => entry.mid);
+    assert.deepEqual(finished(queued.at(-1).replay().messages), ["m2", "m3"]);
+  } finally { shim.forget("session"); }
+});
+
 test("landing_evidence_is_not_published_until_the_history_write_is_durable", async () => {
   let releaseWrite, startedWrite, observer;
   const writing = new Promise((resolve) => { startedWrite = resolve; });

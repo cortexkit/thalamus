@@ -44,6 +44,14 @@ const limitsOf = (model) => {
 };
 const modelKey = (model) => typeof model?.providerID === "string" && typeof model?.id === "string"
   ? JSON.stringify([model.providerID, model.id]) : undefined;
+// OpenCode 1.18.35 lists a session's messages by creation time, then by id
+// (`session/message-v2.ts`), and the model reads them in that order. Messages
+// queued from events arrive in event order instead: a steer sent while a tool call
+// is held is announced before the assistant holding that call finishes. The module
+// gives ordinals in the order a batch lists messages, so event-queued messages are
+// listed in the host's order.
+const createdOf = (entry) => entry.message?.info?.time?.created ?? 0;
+const hostOrder = (a, b) => createdOf(a) - createdOf(b) || (a.mid < b.mid ? -1 : a.mid > b.mid ? 1 : 0);
 
 // Pairs each system-prompt array OpenCode hands the system hook with the one
 // history transform (`messages.transform`) of the same model request, whichever
@@ -456,7 +464,8 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
           const replay = () => {
             const input = state.window.replay();
             const messages = new Map(input.messages.map((m) => [m.mid, m]));
-            for (const [mid, message] of state.pendingMessages) if (!messages.has(mid)) messages.set(mid, message);
+            const queued = [...state.pendingMessages.values()].filter((message) => !messages.has(message.mid)).sort(hostOrder);
+            for (const message of queued) messages.set(message.mid, message);
             return { lineage: state.window.lineage,
               messages: [...messages.values()].filter((message) => !uncommittedNative.has(message.mid)).concat(live()),
               steps: [...evidence(input.steps), ...extra], ...(refusal ? { refusal } : {}) };
@@ -464,10 +473,12 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
           const messages = [...(batch.messages ?? [])];
           // Enqueue only newly finished events. The asynchronous retry drain can
           // inspect unacknowledged entries without making each event scan them.
+          const fresh = [];
           for (const [mid, entry] of state.newEvents) {
             cost?.eventCandidates?.increment();
-            if (!state.queuedEvents.has(mid)) { messages.push(entry); state.queuedEvents.add(mid); }
+            if (!state.queuedEvents.has(mid)) { fresh.push(entry); state.queuedEvents.add(mid); }
           }
+          for (const entry of fresh.sort(hostOrder)) messages.push(entry);
           state.newEvents.clear();
           state.connection.enqueue({ lineage: state.window.lineage, messages: messages.filter((message) => !uncommittedNative.has(message.mid)).concat(live()),
             steps: [...evidence(batch.steps ?? []), ...extra], ...(refusal ? { refusal } : {}), replay });
