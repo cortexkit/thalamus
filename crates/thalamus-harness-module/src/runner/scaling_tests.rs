@@ -323,7 +323,11 @@ async fn turn(
         // How often the run's status is read. Each read is a runner call the module serves
         // while the run's steps go on; stock OpenCode is driven by one blocking request
         // instead, so the interval is a knob to show how much these reads cost a step.
-        tokio::time::sleep(Duration::from_millis(env_number("THALAMUS_SCALING_POLL_MS", 50))).await;
+        tokio::time::sleep(Duration::from_millis(env_number(
+            "THALAMUS_SCALING_POLL_MS",
+            50,
+        )))
+        .await;
     }
 }
 
@@ -744,8 +748,9 @@ async fn measure(
         // This send relaunches the host, whose next hook hands the runner the whole session.
         warm_up!("relaunch");
 
-        // The shim reports finished messages off the model step; wait until the runner has
-        // numbered the newest seeded one. A host parked meanwhile is woken by another turn.
+        // The plugin's shim reports finished messages to the module in batches sent after
+        // the model step, not during it; wait until the runner has numbered the newest
+        // seeded one. A host parked meanwhile is woken by another turn.
         let ingest = Instant::now();
         let last_mid = manifest["last_mid"].as_str().unwrap_or_default().to_owned();
         let assigned = |mid: &str| {

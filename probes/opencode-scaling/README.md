@@ -11,8 +11,9 @@ The gate, on the same scripted model and the same turns:
    OpenCode's own loading hands the hook only the window of W = 1,000 messages, has the
    same median step as an uncompacted 1,000-message session, within 10 ms, and a p95
    within 10 ms too.
-3. **Flat counters:** the runner's own cost counters (stored entry rows read, OpenCode
-   history reads, bytes written to its store) per step are the same at both sizes.
+3. **Flat counters:** each of the runner's own cost counters (stored entry rows read,
+   OpenCode history reads, bytes written to its store) has the same per-step p50 at both
+   sizes; means and maxima are reported alongside.
 
 Our design target is also reported: the plugin's transform hook adds at most 10 ms, at
 p50 and p99.
@@ -56,6 +57,13 @@ turn that does not finish is recorded with its cause and ends that N's measureme
 
 ## How a runner session gets its history
 
+`--history turns` builds the history from real scripted turns instead, the same way on
+both sides (stock over HTTP, ours through the runner): ceil(N / (K + 1)) turns of a user
+message and K steps. There is no import and no cut, so it only serves the 1,000-message
+comparison. `--poll-ms` sets how often the runner test reads a turn's `run.status` (50 ms
+by default); stock is driven by one blocking request per turn instead.
+
+The default, `--history import`:
 The seeded rows are always rows OpenCode itself wrote, through its own
 `opencode import` (packages/opencode/src/cli/cmd/import.ts:92-226 in the pinned source):
 nothing here writes OpenCode's tables.

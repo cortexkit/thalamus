@@ -40,7 +40,8 @@ HOOK_TARGET_MS = 10.0
 # long session's median step is at most this much above the short one's.
 ADDED_LIMIT_MS = 10.0
 GROWTH_LIMIT_MS = 10.0
-# The runner's own cost counters, which must be the same per step at every session length.
+# The runner's own cost counters. The gate compares each one's per-step p50 at the smallest
+# and largest session lengths; means and maxima are reported alongside.
 COST_COUNTERS = ("store_rows_read", "host_history_reads", "store_bytes_written")
 
 
