@@ -274,7 +274,11 @@ async fn real_daemon_handshake_role_describe_and_clean_eof() {
     let answer: Value =
         cortexkit_role_llm_runner::wire::read_reply(&serde_json::to_vec(&result).unwrap())
             .unwrap_or_else(|e| panic!("role.describe is not wrapped once: {e}: {result}"));
-    assert_eq!(answer["extensions"], json!(["harness.delete"]), "{result}");
+    assert_eq!(
+        answer["extensions"],
+        json!(["harness.delete", "harness.host_start"]),
+        "{result}"
+    );
     daemon.child.kill().unwrap();
     daemon.child.wait().unwrap();
     wait_for_file(&exit_file).await;
