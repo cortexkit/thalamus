@@ -444,7 +444,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         state.durableSteers = [];
         state.durableNativeStages = new Set();
         state.durableWithdrawals = new Set();
-        state.enqueue = (batch = {}, refusal = null) => {
+        state.enqueue = (batch = {}, refusal = null, step = false) => {
           if (!state.window) return;
           const durable = new Set(state.durableReceipts.map((receipt) => receipt.id));
           const durableSteers = new Set(state.durableSteers.map((receipt) => receipt.id));
@@ -464,7 +464,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
           const replay = () => {
             const input = state.window.replay();
             const messages = new Map(input.messages.map((m) => [m.mid, m]));
-            const queued = state.window.started ? [...state.pendingMessages.values()].filter((message) => !messages.has(message.mid)).sort(hostOrder) : [];
+            const queued = !state.captureFirst || state.reported ? [...state.pendingMessages.values()].filter((message) => !messages.has(message.mid)).sort(hostOrder) : [];
             for (const message of queued) messages.set(message.mid, message);
             return { lineage: state.window.lineage,
               messages: [...messages.values()].filter((message) => !uncommittedNative.has(message.mid)).concat(live()),
@@ -474,12 +474,15 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
           // Enqueue only newly finished events. The asynchronous retry drain can
           // inspect unacknowledged entries without making each event scan them.
           // Ordinals follow OpenCode's order, and an event names one message without the
-          // host messages before it. Until a model hook has captured OpenCode's array in this
-          // process (a head's or relaunched host's first step), the window cannot tell
-          // whether older host history precedes the event's message, so event-learned
-          // messages wait; that first step reports them in order with everything before them.
+          // host messages before it. A head carries on history OpenCode held before the
+          // module served it, so until a step's batch has reported OpenCode's array from
+          // this process, event-learned messages wait and that batch carries them, in order
+          // behind everything before them. `reported` is set only by the step's own enqueue:
+          // the hook awaits rides, cuts and landing saves between capturing the array and
+          // enqueuing its batch, and an event enqueued in that gap must still wait.
+          if (step) state.reported = true;
           const fresh = [];
-          if (state.window.started) {
+          if (!state.captureFirst || state.reported) {
             for (const [mid, entry] of state.newEvents) {
               cost?.eventCandidates?.increment();
               if (!state.queuedEvents.has(mid)) { fresh.push(entry); state.queuedEvents.add(mid); }
@@ -504,6 +507,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
                if (Object.hasOwn(change, "step_budget_ms")) state.stepBudget = change.step_budget_ms;
                if (Object.hasOwn(change, "cut_ready")) state.cutReady = change.cut_ready === true;
               if (Object.hasOwn(change, "native_run_ids")) state.nativeRunIds = change.native_run_ids === true;
+              if (Object.hasOwn(change, "capture_first")) state.captureFirst = change.capture_first === true;
               if (Object.hasOwn(change, "native_unlimited")) state.serverUnlimited = change.native_unlimited === true;
              if (change.reason === "message_too_large") state.refusal = { reason: change.reason };
             if (change.reopen) { state.reopen = true; return; }
@@ -560,6 +564,8 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
             if (initial.limits != null && state.limits === null) state.limits = runLimitsOf(initial.limits);
             state.nativeRunIds ??= initial.native_run_ids === true;
             state.serverUnlimited ??= initial.native_unlimited === true;
+            state.captureFirst = initial.capture_first === true;
+            state.reported = false;
             state.recoverBudget = true;
             state.durableReceipts = [...(initial.landing_receipts ?? [])];
             state.durableSteers = [...(initial.steer_receipts ?? [])];
@@ -626,7 +632,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
           state.durableReceipts = [...state.window.receipts];
           state.durableSteers = [...state.window.steerReceipts];
         }
-        state.enqueue(batch, refusal);
+        state.enqueue(batch, refusal, !refusal);
         const policy = state.ceiling?.policy ?? state.ceiling;
         if (!refusal && policy && Number.isFinite(state.contextWindow) && batch.estimate >= state.contextWindow * policy.at_share) {
           cost?.awaitedInHook?.increment();

@@ -461,6 +461,10 @@ impl Runner {
             // the model's smaller output limit; the frozen contract value is unchanged.
             state["limits"] = json!({"max_output_tokens":limits.max_output_tokens.map(|cap|cap.min((1<<53)-1)),"max_steps":limits.max_steps.map(|max|max.min((1<<53)-1)),"run_id":run.as_ref().map(|r| &r.run_id),"start_mid":run.as_ref().and_then(|run|run.start_message.as_deref()),"completed_steps":steps,"completed_through_ordinal":facts.as_ref().and_then(|facts|facts.final_assistant),"final_step":limits.max_steps.is_some_and(|max| steps + 1 >= max)});
             state["native_run_ids"] = json!(true);
+            // A head carries on history OpenCode held before this module served it, which no
+            // event announces. Its plugin reports event-learned messages only after a model
+            // step has captured OpenCode's array, so none is numbered ahead of that history.
+            state["capture_first"] = json!(session.head);
             let mut ordered_pending=Vec::new();
             for send in &sends {if let Some(slot)=super::tool_result::slot(send) {if let Some(landing)=pending.remove(&slot) {ordered_pending.push(landing);}}}
             state["pending_landings"] = json!(ordered_pending);

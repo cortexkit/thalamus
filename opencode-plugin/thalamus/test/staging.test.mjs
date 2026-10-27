@@ -47,6 +47,29 @@ test("a_no_reply_user_is_ingested_only_after_all_announced_parts_arrive", async 
   shim.forget("session");
 });
 
+test("a_head_reports_its_first_prompt_only_behind_the_history_opencode_already_held", async () => {
+  const batches = [];
+  let opened;
+  const opening = new Promise((resolve) => { opened = resolve; });
+  const shim = createShim({ connect: () => ({
+    open: async () => { opened(); return { ...initial(), capture_first: true }; },
+    enqueue: (batch) => batches.push(batch), resync() {}, close() {},
+  }) });
+  // OpenCode held this turn before the module served the head; no event announces it.
+  const seeded = [user(), { ...tool("a1"), info: { ...tool("a1").info, finish: "stop" } }];
+  const prompt = { info: { id: "u2", role: "user", sessionID: "session", time: { created: 9 } }, parts: [{ id: "p9", type: "text", text: "next" }] };
+  shim.message({}, { sessionID: "session" }, { message: prompt.info, parts: prompt.parts });
+  await opening;
+  await shim.settled("session");
+  shim.event({ type: "message.updated", properties: { info: prompt.info } }, "session");
+  shim.event({ type: "message.part.updated", properties: { part: { ...prompt.parts[0], messageID: "u2" } } }, "session");
+  const reported = () => batches.flatMap((batch) => batch.messages).map((entry) => entry.mid);
+  assert.deepEqual(reported(), [], "the head's prompt was reported before the history OpenCode already held");
+  await shim.step({}, "session", [...seeded, prompt]);
+  assert.deepEqual([...new Set(reported())], ["u1", "a1", "u2"]);
+  shim.forget("session");
+});
+
 test("stalled_user_ingest_inspects_only_new_finished_events", async () => {
   let inspected = 0;
   let latest;
