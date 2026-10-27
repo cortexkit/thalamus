@@ -109,18 +109,21 @@ async fn compaction_costs_at_20000() {
     sent(h.step().await);
     eprintln!("COMPACTION_COST step_after_restart {:?}", take_visits());
     last_seed_is_numbered(&h).await;
-    let parent =
-        h.f.host
-            .session(|s| serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"].clone());
-    h.f.host.push_raw(&json!({"info":{"id":"msg_cut","role":"assistant","parentID":parent,"finish":"tool-calls","time":{"created":12,"completed":13}},"parts":[{"id":"prt_cut","type":"tool","callID":"never_dispatched","tool":"read","state":{"status":"pending","input":{}}}]}).to_string());
+    // A never-dispatched call only exists inside a run that is still active: the
+    // model wrote the call, then the module crashed before dispatching it. That run
+    // keeps the session out of quiescent parking, so startup recovery cuts eagerly.
+    h.f.call(&owner(), "session.send", send("cut-run", "cut-run"))
+        .await
+        .unwrap();
+    let parent = h.f.host.session(|s| {
+        serde_json::from_str::<Value>(s.rows.last().unwrap()).unwrap()["info"]["id"].clone()
+    });
+    h.f.host.push_raw(&json!({"info":{"id":"msg_cut","role":"assistant","parentID":parent,"finish":"tool-calls","time":{"created":30003,"completed":30004}},"parts":[{"id":"prt_cut","type":"tool","callID":"never_dispatched","tool":"read","state":{"status":"pending","input":{}}}]}).to_string());
     let before = h.read().await["lineage_id"].clone();
     forget_hosts(&h.f.host);
     h.restart();
     take_visits();
     h.f.runner.recover().await.unwrap();
-    // The runner never saw the never-dispatched call, so the session is quiescent and
-    // stays parked; its first need seals the crash tail onto a new lineage.
-    h.f.runner.awaken(&key).await.unwrap();
     eprintln!("COMPACTION_COST recover_with_cut {:?}", take_visits());
     let after = h.read().await;
     assert_ne!(after["lineage_id"], before);
@@ -130,9 +133,10 @@ async fn compaction_costs_at_20000() {
             .store
             .read(&key, |tx| tx.entry_catalog(&session.lineage))
             .unwrap();
+    // The seeds, the appended entry and the active run's prompt survive the cut.
     assert_eq!(
         catalog.entry_count as usize,
-        ROWS + 1,
+        ROWS + 2,
         "the cut kept every other entry"
     );
     assert_ne!(catalog.last_mid.as_deref(), Some("msg_cut"));
