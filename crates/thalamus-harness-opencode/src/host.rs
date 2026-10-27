@@ -254,6 +254,9 @@ pub struct HostHandle {
     endpoint: ServerEndpoint,
     version: String,
     process: Option<OwnedProcess>,
+    /// A head instance's project folder, which it serves its head from instead of the
+    /// private folder inside its state directory.
+    head_folder: Option<PathBuf>,
 }
 
 struct OwnedProcess {
@@ -288,12 +291,16 @@ impl HostHandle {
             .map(|p| p.record.state_dir.join(STARTUP_LOG_FILE))
     }
 
-    /// The private folder this host serves every session from: its own project root inside
-    /// the host's state directory, the same folder on every launch of that directory.
+    /// The folder this host serves its sessions from: for a worker host, its own project
+    /// root inside the host's state directory, the same folder on every launch of that
+    /// directory; for a head instance, the head's own project folder.
     pub fn session_directory(&self) -> Option<PathBuf> {
-        self.process
-            .as_ref()
-            .map(|p| session_directory(&p.record.state_dir))
+        let process = self.process.as_ref()?;
+        Some(
+            self.head_folder
+                .clone()
+                .unwrap_or_else(|| session_directory(&process.record.state_dir)),
+        )
     }
 
     /// Waits for termination and removes the inventory only after the owned process is gone.
@@ -1282,6 +1289,7 @@ fn prepare_spawn_mode(
                 record_path,
                 _log: log,
             }),
+            head_folder: config.head.is_some().then(|| session_folder.clone()),
         };
         let process = handle.process.as_ref().unwrap();
         // A V1 record is written after stdout supplies its bound port, before
