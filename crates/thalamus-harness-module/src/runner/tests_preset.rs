@@ -67,10 +67,9 @@ async fn tool_item_preset_is_optional_and_absent_stays_absent() {
     let mut params = send("hello", "with-presets");
     params["plan"] = worker_plan();
     f.call(&owner(), "session.send", params).await.unwrap();
-    let tool_requests: Vec<(String, Value)> = catalog_requests(&f)
-        .into_iter()
-        .filter(|(_, request)| request.get("system_text").is_none())
-        .collect();
+    // Each provider's text item rides its tool request, so every request is a tool
+    // request.
+    let tool_requests: Vec<(String, Value)> = catalog_requests(&f);
     assert_eq!(tool_requests.len(), 2, "{tool_requests:?}");
     for (module, request) in tool_requests {
         assert_eq!(request["preset"], "worker", "{module}");
@@ -93,10 +92,7 @@ async fn tool_item_preset_is_optional_and_absent_stays_absent() {
         .await
         .unwrap_or_else(|refusal| panic!("a preset-less tool item was refused: {refusal:?}"));
     assert_eq!(reply["state"], "active");
-    let tool_requests: Vec<(String, Value)> = catalog_requests(&f)
-        .into_iter()
-        .filter(|(_, request)| request.get("system_text").is_none())
-        .collect();
+    let tool_requests: Vec<(String, Value)> = catalog_requests(&f);
     // One tool request per tool item: the plan's own items, not merely some requests.
     assert_eq!(
         tool_requests.len(),
@@ -158,6 +154,39 @@ async fn tool_item_preset_is_optional_and_absent_stays_absent() {
         !serde_json::to_string(baseline).unwrap().contains("preset"),
         "{answer}"
     );
+}
+
+/// A provider's system text rides the same `tool.catalog` request as its tool item, so
+/// the text's `tool_names` are the tools that reply serves. Fetched alone, the text gets
+/// the provider's default variant, whose tools differ from the plan's preset: core's
+/// head plan was refused `plan_stale` (`text_tool_names`, missing `browser_use`,
+/// `computer_use`, `sidekick`) exactly that way.
+#[tokio::test]
+async fn system_text_rides_its_providers_tool_fetch() {
+    let f = fixture();
+    text_answers(&f);
+    // Core's default variant leaves out one of the worker preset's tools.
+    f.provider
+        .default_variant_drops
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "sidekick".into());
+    let mut params = send("hello", "one-fetch");
+    params["plan"] = worker_plan();
+    let reply = f
+        .call(&owner(), "session.send", params)
+        .await
+        .unwrap_or_else(|refusal| panic!("the plan was refused: {refusal:?}"));
+    assert_eq!(reply["state"], "active", "{reply}");
+    let requests = catalog_requests(&f);
+    let core: Vec<&Value> = requests
+        .iter()
+        .filter(|(module, _)| module == "prefrontal-core")
+        .map(|(_, request)| request)
+        .collect();
+    assert_eq!(core.len(), 1, "one fetch from core: {core:?}");
+    assert_eq!(core[0]["preset"], "worker", "{core:?}");
+    assert!(core[0].get("system_text").is_some(), "{core:?}");
 }
 
 /// A step that runs under a preset-less plan: the launched session still answers a turn,

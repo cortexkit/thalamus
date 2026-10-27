@@ -442,9 +442,10 @@ fn stale(differences: Vec<Value>) -> Refusal {
 }
 
 /// Fetch every plan item from its provider under the session's scope, within
-/// [`ADMISSION_DEADLINE`], and check what came back against the composition. Tools are
-/// fetched first; text items follow with the admitted composition, as core's plan
-/// expects. Nothing is written: a refusal leaves no trace.
+/// [`ADMISSION_DEADLINE`], and check what came back against the composition. A provider's
+/// system text item rides the same request as its tool item, so the text's `tool_names`
+/// name exactly the tools that reply serves; a text item whose provider has no tool item
+/// is fetched on its own after the tools. Nothing is written: a refusal leaves no trace.
 pub async fn fetch(
     plan: &PlanSpec,
     provider: &Arc<dyn Provider>,
@@ -478,6 +479,8 @@ pub async fn fetch(
     let mut offered: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut commands = Vec::new();
     let mut command_providers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // System text answered in its provider's tool fetch, by the text item's index.
+    let mut combined = BTreeMap::new();
     for item in &plan.tool_items {
         if !modules.contains(&item.provider) {
             return Err(fetch_unavailable(&item.provider, "unknown_module", None));
@@ -489,6 +492,27 @@ pub async fn fetch(
         // learns the presets a provider serves (§4.3).
         let request = match &item.preset {
             Some(preset) => request.with_preset(preset),
+            None => request,
+        };
+        // The provider's first not-yet-paired required text item rides this request, so
+        // its `tool_names` describe the tools this same reply serves. An optional item
+        // keeps its own fetch: a refusal of it must leave it absent, never sink the tools.
+        let text_index = plan
+            .system_text_items
+            .iter()
+            .enumerate()
+            .find(|(index, text)| {
+                text.provider == item.provider && !text.optional && !combined.contains_key(index)
+            })
+            .map(|(index, _)| index);
+        let request = match text_index {
+            Some(index) => {
+                let text = &plan.system_text_items[index];
+                request.with_system_text(SystemTextItem {
+                    preset: text.preset.clone(),
+                    params: text.params.clone(),
+                })
+            }
             None => request,
         };
         let fetched = get(item.provider.clone(), request)
@@ -507,6 +531,9 @@ pub async fn fetch(
             );
         }
         let answer = fetched.catalog;
+        if let Some(index) = text_index {
+            combined.insert(index, answer.system_text.clone());
+        }
         if let Some(got) = &answer.composition_digest {
             if *got != plan.composition_digest {
                 differences.push(json!({"kind":"composition_digest","provider":item.provider,"expected":plan.composition_digest,"got":got}));
@@ -560,35 +587,40 @@ pub async fn fetch(
         return Err(stale(differences));
     }
     let mut texts = Vec::new();
-    for item in &plan.system_text_items {
-        let request = CatalogRequest::new(Map::new())
-            .with_composition(plan.composition.clone())
-            .with_system_text(SystemTextItem {
-                // The plan item's own preset, straight through: absent stays absent.
-                preset: item.preset.clone(),
-                params: item.params.clone(),
-            });
-        let answer = if modules.contains(&item.provider) {
-            get(item.provider.clone(), request).await
-        } else {
-            Err(("unknown_module", None))
-        };
-        let answer = match answer {
-            Ok(answer) => answer.catalog,
-            Err((reason, code)) if item.optional => {
-                absent.push(AbsentItem {
-                    provider: item.provider.clone(),
-                    kind: "system_text".into(),
-                    reason: reason.into(),
-                    provider_code: code,
-                });
-                continue;
+    for (index, item) in plan.system_text_items.iter().enumerate() {
+        let system_text = match combined.remove(&index) {
+            Some(system_text) => system_text,
+            None => {
+                let request = CatalogRequest::new(Map::new())
+                    .with_composition(plan.composition.clone())
+                    .with_system_text(SystemTextItem {
+                        // The plan item's own preset, straight through: absent stays absent.
+                        preset: item.preset.clone(),
+                        params: item.params.clone(),
+                    });
+                let answer = if modules.contains(&item.provider) {
+                    get(item.provider.clone(), request).await
+                } else {
+                    Err(("unknown_module", None))
+                };
+                match answer {
+                    Ok(answer) => answer.catalog.system_text,
+                    Err((reason, code)) if item.optional => {
+                        absent.push(AbsentItem {
+                            provider: item.provider.clone(),
+                            kind: "system_text".into(),
+                            reason: reason.into(),
+                            provider_code: code,
+                        });
+                        continue;
+                    }
+                    Err((reason, code)) => {
+                        return Err(fetch_unavailable(&item.provider, reason, code.as_deref()))
+                    }
+                }
             }
-            Err((reason, code)) => {
-                return Err(fetch_unavailable(&item.provider, reason, code.as_deref()))
-            }
         };
-        let Some(text) = &answer.system_text else {
+        let Some(text) = &system_text else {
             return Err(fetch_unavailable(
                 &item.provider,
                 "refused",

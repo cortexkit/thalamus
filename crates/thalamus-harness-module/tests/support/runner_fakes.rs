@@ -57,6 +57,10 @@ pub struct FakeProvider {
     pub opened: Mutex<Vec<(String, Option<String>, SessionScope)>>,
     /// Every project root a session's tools were asked to be served for.
     pub roots: Mutex<Vec<std::path::PathBuf>>,
+    /// Per module, a tool its default variant leaves out: a request naming no `preset`
+    /// is served without it, as a real provider serves a preset-less request its default
+    /// variant (`tool-provider/v1` §3).
+    pub default_variant_drops: Mutex<BTreeMap<String, String>>,
 }
 
 impl FakeProvider {
@@ -191,7 +195,18 @@ impl Route for FakeRoute {
         if let Some(composition) = &composition {
             *self.provider.composition.lock().unwrap() = Some(composition.clone());
         }
-        let tools = self.provider.tools(&self.module, composition.as_ref());
+        let mut tools = self.provider.tools(&self.module, composition.as_ref());
+        if arguments.get("preset").is_none() {
+            if let Some(dropped) = self
+                .provider
+                .default_variant_drops
+                .lock()
+                .unwrap()
+                .get(&self.module)
+            {
+                tools.retain(|(name, _)| name != dropped);
+            }
+        }
         let mut answer =
             json!({"generation": "fake", "catalog_digest": format!("catalog-{}", self.module)});
         if let Some(commands) = self.provider.commands.lock().unwrap().get(&self.module) {
@@ -223,9 +238,10 @@ impl Route for FakeRoute {
                 .get(&self.module)
                 .cloned()
                 .unwrap_or_default();
+            // A real provider serves its tools in the same reply, and the text's
+            // `tool_names` are exactly those tools (prefrontal-core's `answer_body`).
             let mut names: Vec<String> = tools.iter().map(|(n, _)| n.clone()).collect();
             names.sort();
-            answer["tools"] = json!([]);
             answer["system_text"] = json!({
                 "text": text,
                 // The answer is a pure function of what the request named, as a real
@@ -238,7 +254,8 @@ impl Route for FakeRoute {
                 "composition_digest": answer["composition_digest"],
                 "tool_names": names,
             });
-        } else {
+        }
+        {
             answer["tools"] = tools
                 .iter()
                 .map(|(name, capabilities)| {
