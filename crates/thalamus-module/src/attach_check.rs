@@ -7,9 +7,9 @@ pub enum AttachCheck {
 }
 
 pub const LINKED_ROLE_PACKAGES: [(&str, &str); 3] = [
-    ("compaction-provider", "0.7.1"),
-    ("llm-runner", "0.7.6"),
-    ("tool-provider", "0.13.0"),
+    ("compaction-provider", "0.7.6"),
+    ("llm-runner", "0.7.15"),
+    ("tool-provider", "0.13.2"),
 ];
 
 pub fn classify_describe(bytes: &[u8]) -> AttachCheck {

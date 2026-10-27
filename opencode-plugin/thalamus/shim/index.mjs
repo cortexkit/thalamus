@@ -348,8 +348,8 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
     }
   }
 
-  // The never-executed result of a call blocked before it ran, naming why. The module
-  // reads `reason` back from the host's stored tool part.
+  // The never-executed result of a call blocked before it ran, naming why. OpenCode
+  // stores the error text on the call's tool part, where the module reads it back.
   function notExecuted(reason) {
     const error = new Error(`${NOT_EXECUTED}: ${reason}`);
     error.code = NOT_EXECUTED;
