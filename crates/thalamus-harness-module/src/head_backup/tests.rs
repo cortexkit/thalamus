@@ -12,6 +12,8 @@ use thalamus_harness::{
     ledger::HoldLimit,
 };
 
+#[path = "adoption_tests.rs"]
+mod adoption_tests;
 #[path = "audit_regressions.rs"]
 mod audit_regressions;
 #[path = "checkpoint_tests.rs"]
