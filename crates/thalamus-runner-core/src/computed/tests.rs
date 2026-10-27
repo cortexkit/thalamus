@@ -394,6 +394,37 @@ fn a_cut_missing_from_the_stream_or_a_repeated_part_is_refused() {
     ));
 }
 
+/// A head anchored by a Setup checkpoint holds no entries until its host reports the
+/// history the cut is in. Until then nothing is numbered and nothing is refused; once
+/// the history arrives, numbering starts at the cut with the checkpoint, exactly as a
+/// fresh computation over the same parts does.
+#[test]
+fn a_cut_waits_for_an_empty_stream_and_numbers_from_it_once_reported() {
+    let anchored = || basis("l", 40, Some("marker"));
+    let empty = Numbering::compute(anchored(), &[]).unwrap();
+    assert!(empty.is_empty());
+    let stream = vec![
+        part("marker", "0", Kind::UserText, 0),
+        part("summary", "0", Kind::AssistantText, 1),
+        part("turn", "0", Kind::UserText, 2),
+    ];
+    let mut tagger = Tagger::new();
+    assert_eq!(
+        tagger.observe(anchored(), &[], true).unwrap(),
+        Observed::Recomputed { renumbered: false }
+    );
+    assert!(matches!(
+        tagger.observe(anchored(), &stream, true).unwrap(),
+        Observed::Recomputed { .. }
+    ));
+    let head = tagger.head().unwrap();
+    let fresh = Numbering::compute(anchored(), &stream).unwrap();
+    for (mid, number) in [("marker", 41), ("summary", 42), ("turn", 43)] {
+        assert_eq!(head.number_of(mid, "0"), Some(number), "{mid}");
+        assert_eq!(fresh.number_of(mid, "0"), Some(number), "{mid}");
+    }
+}
+
 /// The model's text is cleaned by the contract's rules for a tag-rendering writer, and
 /// nothing else is: user text, a tool result's text, an untagged writer's text and a
 /// structured-output run's final text are exposed byte for byte, and reasoning and tool

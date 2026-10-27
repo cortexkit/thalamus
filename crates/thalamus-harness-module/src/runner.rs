@@ -167,6 +167,9 @@ pub const GROUPS: &[&str] = &[
     groups::INTERRUPT_REASON,
     groups::TAGS,
     groups::COMPACTION,
+    // A Setup checkpoint anchors numbering at its cut message (`apply_setup`), so a
+    // session moved in from standalone Magic Context keeps its tag numbers.
+    groups::TAG_CHECKPOINT,
     groups::USER_COMMANDS,
     groups::ATTACHMENTS,
     groups::ADOPT,

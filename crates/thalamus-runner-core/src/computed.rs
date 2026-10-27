@@ -223,25 +223,46 @@ pub struct Numbering {
     tail: Option<(PartRef, String)>,
     /// The highest rendering position numbered so far.
     last_rendered: Option<u64>,
+    /// The basis names a cut, but the stream held no parts yet: a head whose history
+    /// hasn't been reported. Nothing is numbered, and the next observation computes
+    /// again from the cut instead of extending from the stream's start.
+    awaiting_cut: bool,
 }
 
 impl Numbering {
     /// Number `stream`, every part of the lineage in storage order, from the basis's
-    /// cut. Refused when the cut is not in the stream, when one identity appears
-    /// twice, or when the checkpoint plus the counted parts would not fit a `u64`
-    /// ([`TagError::NumberingOverflow`]): numbering past the top would give two
-    /// parts one number.
+    /// cut. Refused when the cut is not in a non-empty stream, when one identity
+    /// appears twice, or when the checkpoint plus the counted parts would not fit a
+    /// `u64` ([`TagError::NumberingOverflow`]): numbering past the top would give two
+    /// parts one number. An empty stream numbers nothing and waits for its cut: a
+    /// head anchored by a Setup checkpoint holds no entries until its host reports
+    /// the history the cut is in.
     pub fn compute(basis: Basis, stream: &[Counted]) -> Result<Self, TagError> {
         static GENERATIONS: AtomicU64 = AtomicU64::new(1);
         let start = match basis.cut() {
             None => 0,
-            Some(cut) => stream
-                .iter()
-                .position(|part| part.id.mid == cut)
-                .ok_or_else(|| TagError::CutMissing {
-                    session: basis.session.clone(),
-                    cut: cut.to_owned(),
-                })?,
+            Some(cut) => match stream.iter().position(|part| part.id.mid == cut) {
+                Some(at) => at,
+                None if stream.is_empty() => {
+                    return Ok(Self {
+                        numbers: HashMap::new(),
+                        by_number: Vec::new(),
+                        start: 0,
+                        covered: 0,
+                        tail: None,
+                        last_rendered: None,
+                        awaiting_cut: true,
+                        basis,
+                        generation: GENERATIONS.fetch_add(1, Ordering::Relaxed),
+                    })
+                }
+                None => {
+                    return Err(TagError::CutMissing {
+                        session: basis.session.clone(),
+                        cut: cut.to_owned(),
+                    })
+                }
+            },
         };
         let mut numbering = Self {
             numbers: HashMap::new(),
@@ -250,6 +271,7 @@ impl Numbering {
             covered: start,
             tail: None,
             last_rendered: None,
+            awaiting_cut: false,
             basis,
             generation: GENERATIONS.fetch_add(1, Ordering::Relaxed),
         };
@@ -307,7 +329,7 @@ impl Numbering {
     /// same lineage and the last part still in place prove the stored prefix; the
     /// rendering positions prove nothing new renders inside it.
     fn extended_by(&self, stream: &[Counted]) -> bool {
-        if stream.len() < self.covered {
+        if self.awaiting_cut || stream.len() < self.covered {
             return false;
         }
         let tail_in_place = match &self.tail {
