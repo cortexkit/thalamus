@@ -201,6 +201,8 @@ pub(super) struct RunMeta {
     pub context_ceiling: Option<cortexkit_role_llm_runner::errors::ContextCeilingDetail>,
     #[serde(default)]
     pub steers: Vec<String>,
+    #[serde(default)]
+    pub structured_output: Option<Value>,
 }
 impl RunMeta {
     pub(super) fn terminal(&self) -> bool {
@@ -229,6 +231,31 @@ fn last_run_error(run: &RunMeta) -> Option<cortexkit_role_llm_runner::read::Last
         head = head.with_resets_at_ms(resets_at_ms);
     }
     Some(head)
+}
+
+/// The `structured_output` result of an ended run of a session that froze the member:
+/// the one fixed when a `submit_result` call ended the run, the validated final text of
+/// a completed `final_text` run, and `absent` for every other ending. `None` while the
+/// run is still going, and for a session admitted without the member.
+fn structured_of(
+    session: &SessionRecord,
+    run: &RunMeta,
+    final_text: Option<&str>,
+) -> Option<cortexkit_role_llm_runner::structured_output::StructuredOutputResult> {
+    use super::structured::{result, Produced};
+    use cortexkit_role_llm_runner::structured_output::Mode;
+    let request = super::structured::of_session(&session.frozen)?;
+    if !run.terminal() {
+        return None;
+    }
+    if let Some(stored) = &run.structured_output {
+        return serde_json::from_value(stored.clone()).ok();
+    }
+    let produced = match (request.mode, run.state.as_str(), final_text) {
+        (Mode::FinalText, "completed", Some(text)) => Produced::FinalText(text),
+        _ => Produced::Nothing,
+    };
+    Some(result(&request, produced, Vec::new()))
 }
 
 /// A page envelope's `delivered_as`, as an entry stores it.
@@ -1101,6 +1128,13 @@ impl Runner {
             if let Some(finish) = &facts.final_finish {
                 value["final_step_finish_reason"] = json!(finish);
             }
+            // The same result `run.result` serves, read from it so the two always agree.
+            if super::structured::of_session(&session.frozen).is_some() {
+                let result = self.run_result_of(session_ref, session, run)?;
+                if let Some(structured) = result.get("structured_output") {
+                    value["structured_output"] = structured.clone();
+                }
+            }
         }
         Ok(value)
     }
@@ -1160,6 +1194,7 @@ impl Runner {
                 .filter(|_| facts.final_assistant.is_some())
                 .map(|(_, row)| row.clone()))
         })?;
+        let mut final_text = None;
         if let Some((index, row)) = final_row {
             let text = if row.role == "assistant" {
                 // The final text as every exposure shows it: cleaned of tag notation
@@ -1177,11 +1212,15 @@ impl Runner {
             } else {
                 String::new()
             };
+            final_text = Some(text.clone());
             result = result.with_final_message(FinalMessage {
                 ordinal: index,
                 mid: row.id.clone(),
                 text,
             });
+        }
+        if let Some(structured) = structured_of(session, run, final_text.as_deref()) {
+            result = result.with_structured_output(structured);
         }
         Ok(serde_json::to_value(result).expect("run result is JSON"))
     }

@@ -24,6 +24,14 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 // fallback only when the owner omitted reply metadata, never instead of a declaration.
 pub const UNDECLARED_REPLY_MS: u64 = 120_000;
 pub const RELAY_MARGIN_MS: u64 = 5_000;
+/// The `module_id` a catalog gives a tool the runner itself defines, such as
+/// `submit_result`, which the plugin answers without calling any provider.
+pub const RUNNER_TOOL_MODULE: &str = "thalamus-harness";
+
+/// A catalog with no tools, in the shape the plugin reads.
+pub fn empty_catalog() -> Value {
+    json!({"tools":[],"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS,"held_calls":true})
+}
 pub const DISCOVERY_MS: u64 = 30_000;
 
 #[derive(Clone, Default, Deserialize)]
@@ -559,6 +567,11 @@ impl Lane {
         self.entries.iter().all(|e| e.tools.is_empty())
     }
     pub fn catalog(&self) -> Value {
+        let mut catalog = empty_catalog();
+        catalog["tools"] = json!(self.catalog_tools());
+        catalog
+    }
+    fn catalog_tools(&self) -> Vec<Value> {
         let tools: Vec<_> = self
             .entries
             .iter()
@@ -570,7 +583,7 @@ impl Lane {
                 })
             })
             .collect();
-        json!({"tools":tools,"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS,"held_calls":true})
+        tools
     }
     pub fn deadline(&self, tool: &CatalogTool, args: &Value) -> u64 {
         OwnerLane::deadline(tool, args)

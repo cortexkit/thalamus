@@ -104,6 +104,17 @@ class Mock(BaseHTTPRequestHandler):
                 "tool_calls": [{"id": "call_absent", "type": "function", "function": {
                     "name": "todowrite", "arguments": '{"todos":[]}'}}]}
             answer["choices"][0]["finish_reason"] = "tool_calls"
+        elif "SUBMIT_TURN" in text and not any(m.get("role") == "tool" for m in messages):
+            # One step with a call before submit_result and one after it, for the
+            # runner's structured output (llm-runner 9.4).
+            answer["choices"][0]["message"] = {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "call_before", "type": "function", "function": {
+                    "name": "bash", "arguments": '{"command":"printf BEFORE_SUBMIT","description":"Runs before the submission"}'}},
+                {"id": "call_submit", "type": "function", "function": {
+                    "name": "submit_result", "arguments": '{"verdict":"pass"}'}},
+                {"id": "call_after", "type": "function", "function": {
+                    "name": "bash", "arguments": '{"command":"printf AFTER_SUBMIT","description":"Must never run"}'}}]}
+            answer["choices"][0]["finish_reason"] = "tool_calls"
         elif "TOOL_TURN" in text and not any(m.get("role") == "tool" for m in body.get("messages", [])):
             answer["choices"][0]["message"] = {"role": "assistant", "content": None,
                 "tool_calls": [{"id": "call_probe", "type": "function", "function": {
@@ -130,7 +141,8 @@ class Mock(BaseHTTPRequestHandler):
             chunk = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1,
                      "model": "probe", "choices": [{"index": 0, "delta": choice["message"], "finish_reason": None}]}
             if "tool_calls" in choice["message"]:
-                chunk["choices"][0]["delta"]["tool_calls"][0]["index"] = 0
+                for index, call in enumerate(chunk["choices"][0]["delta"]["tool_calls"]):
+                    call["index"] = index
             end = {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": choice["finish_reason"]}], "usage": answer["usage"]}
             payload = "data: " + json.dumps(chunk) + "\n\ndata: " + json.dumps(end) + "\n\ndata: [DONE]\n\n"
             if "LIVE_EVENTS" in text:

@@ -41,6 +41,10 @@ pub struct OpenParams {
     /// for no tools (`tools: []`).
     #[serde(skip)]
     pub no_tools: bool,
+    /// The runner's `submit_result` definition the host offers, set by the runner for a
+    /// session admitted with `structured_output` in `submit_tool` mode.
+    #[serde(skip)]
+    pub submit: Option<serde_json::Value>,
 }
 
 /// Immutable host instructions and native tool policy for a session.

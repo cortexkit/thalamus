@@ -538,3 +538,35 @@ test("ordinary_hook_batches_do_not_replay_acknowledged_steer_history", async () 
     assert.equal(last.steps.flatMap((step) => step.steers ?? []).length, 0);
   }
 });
+
+test("a_counted_submit_result_skips_the_rest_of_its_step_and_refuses_the_next_step", async () => {
+  const a = runId(1);
+  const { shim } = budgetShim({ max_steps: 5, run_id: "A", start_mid: a, completed_steps: 0 });
+  shim.runnerTool("submit_result");
+  await shim.step({}, "session", [runUser(a)]);
+  // A sibling before submit_result has already been dispatched by the host.
+  assert.equal(shim.toolRefusal("session", "read"), null);
+  assert.equal(shim.toolRefusal("session", "submit_result"), null, "the first submit_result counts");
+  for (const later of ["bash", "submit_result"]) {
+    const refusal = shim.toolRefusal("session", later);
+    assert.equal(refusal?.code, NOT_EXECUTED, `${later} after the counted call`);
+    assert.equal(refusal.reason, "skipped_after_submit");
+  }
+  // The run's next model step never goes out.
+  await assert.rejects(shim.step({}, "session", [runUser(a), tool()]), { code: "THALAMUS_MODEL_SEND_REFUSED", detail: "submitted" });
+  // A newer run's prompt starts afresh: its calls run again.
+  await shim.step({}, "session", [runUser(a), tool(), runUser(runId(2))]);
+  assert.equal(shim.toolRefusal("session", "bash"), null);
+});
+
+test("submit_result_counts_on_the_last_allowed_step_and_a_plan_tool_of_that_name_does_not", async () => {
+  const a = runId(1);
+  const { shim } = budgetShim({ max_steps: 1, run_id: "A", start_mid: a, completed_steps: 0 });
+  await shim.step({}, "session", [runUser(a)]);
+  // Without the runner's own submit_result, the name is an ordinary tool: the step
+  // limit still blocks it.
+  assert.equal(shim.toolRefusal("session", "submit_result")?.reason, "max_steps");
+  shim.runnerTool("submit_result");
+  assert.equal(shim.toolRefusal("session", "submit_result"), null, "neither is max_steps");
+  assert.equal(shim.toolRefusal("session", "read")?.reason, "skipped_after_submit");
+});

@@ -3,6 +3,12 @@ import { exchange, failure, PROTOCOL_VERSION } from "./transport.mjs";
 import { toolCallRefusal } from "./shim/tool-gate.mjs";
 
 const DISCOVERY_MS = 30_000;
+// The runner's own tool for structured output (llm-runner 9.4). The catalog marks it
+// `runner: true`; the plugin answers it itself, so its input never travels to a provider.
+export const SUBMIT_RESULT_TOOL = "submit_result";
+// What a counted submit_result call returns to the model. The module reads only the
+// call's input, never this text.
+export const SUBMITTED_TEXT = "Result submitted. The task is complete.";
 
 // A native tool call's arguments go from the module through the daemon to the tool
 // provider, and its result comes back the same way. The daemon delivers frames of at
@@ -42,8 +48,10 @@ function identifier(value) {
 // allowed the call without a request, and false when it awaited ordinary admission.
 // `refused(sessionID, callID)` records a call the module refused for authorization.
 // The OpenCode 2 lane passes only `admit`, which keeps its ordinary admission.
+// `runnerTool(name)` is told about each tool the runner itself defines, so the shim can
+// apply that tool's rules (a counted submit_result ends the step).
 export async function nativeTools({ settings, env, admit, refused = () => {}, now = () => performance.now(),
-  authorize = async (sessionID) => { await admit(sessionID); return false; } }) {
+  authorize = async (sessionID) => { await admit(sessionID); return false; }, runnerTool = () => {} }) {
   if (env.THALAMUS_NATIVE_TOOLS !== "true") return null;
   if (!settings) throw failure("invalid_launch_settings");
   const envelope = () => ({ protocol_version: PROTOCOL_VERSION, request_id: randomUUID() });
@@ -60,6 +68,27 @@ export async function nativeTools({ settings, env, admit, refused = () => {}, no
   for (const tool of tools) {
     const name = identifier(tool.name);
     const moduleID = identifier(tool.module_id);
+    if (tool.runner === true) {
+      // The caller's schema is the input schema as it stands, so only its being an
+      // object is checked here; admission compiled it.
+      if (name !== SUBMIT_RESULT_TOOL || byName.has(name) || typeof tool.description !== "string" ||
+          !tool.input_schema || typeof tool.input_schema !== "object" || Array.isArray(tool.input_schema)) throw failure("invalid_catalog");
+      byName.set(name, tool);
+      const properties = tool.input_schema.properties;
+      definitions[name] = {
+        description: tool.description,
+        args: properties && typeof properties === "object" && !Array.isArray(properties) ? properties : {},
+        // The shim's tool gate has already counted this call, or refused it as a later
+        // call of the same step, before this runs. The module reads the submitted value
+        // from the host's own tool part once the step finishes.
+        async execute(_args, context) {
+          identifier(context?.sessionID);
+          return SUBMITTED_TEXT;
+        },
+      };
+      runnerTool(name);
+      continue;
+    }
     if (byName.has(name) || typeof tool.description !== "string" || tool.input_schema?.type !== "object" ||
         !tool.input_schema.properties || typeof tool.input_schema.properties !== "object" ||
         (tool.reply && (!Number.isSafeInteger(tool.reply.max_ms) || tool.reply.max_ms < 1))) throw failure("invalid_catalog");

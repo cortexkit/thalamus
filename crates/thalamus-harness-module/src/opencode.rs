@@ -293,6 +293,8 @@ pub struct OpenOptions<'a> {
     /// Create the native session with every tool denied (an llm-runner `tools: []`
     /// admission). Only OpenCode 1 supports it.
     pub no_tools: bool,
+    /// The runner's `submit_result` definition, offered in the launch's tool catalog.
+    pub submit: Option<&'a Value>,
 }
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -642,6 +644,7 @@ impl Manager {
             runner_session_ref,
             native_tools: native_policy,
             no_tools,
+            submit,
         } = options;
         if self.config.executable.as_os_str().is_empty() {
             return Err(Refusal::NoAdapter);
@@ -742,6 +745,7 @@ impl Manager {
             .map_err(|_| Refusal::HostUnavailable)?;
         launch.set_runner_session(runner_session_ref);
         launch.require_scope(self.config.native_tools.enabled && scope.is_none());
+        launch.set_submit(submit.cloned());
         if self.config.mc_ui.enabled {
             let root = project_root.unwrap_or(&self.root).to_path_buf();
             let harness: String = "opencode".into();
@@ -829,7 +833,9 @@ impl Manager {
                     deny_ungranted_skill(&mut providers, &native_registrations);
                     providers
                 },
-                native_tools: offered,
+                // The plugin loads its tool catalog when the runner offers it any tool,
+                // its own `submit_result` included.
+                native_tools: offered || submit.is_some(),
                 mc_ui: self.config.mc_ui.enabled,
                 disabled_builtins: Vec::new(),
                 // A runner-managed session's history belongs to the runner and its

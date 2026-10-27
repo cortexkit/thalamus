@@ -73,6 +73,9 @@ sha2 = { workspace = true, features = ["compress"] }
 hyper-rustls = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
+# Validates structured output (llm-runner §9.4) with JSON Schema draft 2020-12. No
+# default features: a schema reference is never fetched over the network or from files.
+jsonschema = { version = "=0.58.6", default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }

@@ -13,6 +13,7 @@ fn params(root: &std::path::Path) -> OpenParams {
         model_variant: None,
         runner_session_ref: None,
         no_tools: false,
+        submit: None,
     }
 }
 /// The host key the runner launches under.

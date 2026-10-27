@@ -34,7 +34,6 @@ pub(crate) const REFUSED_FIELDS: &[&str] = &[
     "one_shot",
     "auth",
     "on_restart",
-    "structured_output",
     "context_management",
 ];
 /// Members frozen at admission that a later send must repeat exactly or omit.
@@ -757,6 +756,25 @@ impl Runner {
                 (Some(admitted), Some(spec.identity))
             }
         };
+        // Structured output is checked against the tools the run is offered: none with
+        // `tools: []`, otherwise the plan's.
+        let structured = super::structured::parse(&object)?;
+        if let Some(request) = &structured {
+            let tools: Vec<String> = if limits.no_tools {
+                Vec::new()
+            } else {
+                admitted
+                    .as_ref()
+                    .map(|a| {
+                        a.tools
+                            .iter()
+                            .flat_map(|(_, names)| names.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            super::structured::admit(request, &tools)?;
+        }
         let key = format!("runner:{session_ref}:{lineage_no}");
         let launch = host::Launch {
             session_ref: session_ref.to_owned(),
@@ -772,6 +790,7 @@ impl Runner {
             native_id: head.clone(),
             open_id: launch_id(session_ref, lineage_no, 0),
             no_tools: limits.no_tools,
+            submit: structured.as_ref().and_then(super::structured::submit_tool),
         };
         let offered = admitted
             .as_ref()
@@ -845,6 +864,15 @@ impl Runner {
             })
             .collect();
         frozen.extend(super::run_params::frozen(&limits));
+        if let Some(value) = object
+            .get(cortexkit_role_llm_runner::structured_output::FIELD)
+            .filter(|v| !v.is_null())
+        {
+            frozen.insert(
+                cortexkit_role_llm_runner::structured_output::FIELD.to_owned(),
+                value.clone(),
+            );
+        }
         let lineage = format!(
             "lin_{}",
             short(&format!(
@@ -973,6 +1001,7 @@ impl Runner {
             }
         }
         super::run_params::check_follow(&object, &session.frozen)?;
+        super::structured::check_follow(&object, &session.frozen)?;
         if let Some(seconds) = retention {
             let limits = Retention::new(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS);
             let check = cortexkit_role_llm_runner::send::SendRequest::new(&prompt, &send_id)
@@ -1248,6 +1277,7 @@ impl Runner {
                         cancel_requested: false,
                         started_at: None,
                         ended_at: Some(now),
+                        structured_output: None,
                     },
                 )?;
                 tx.event(json!({"event": "run_ended", "run_id": run_id, "state": "error"}));
@@ -1274,6 +1304,7 @@ impl Runner {
                         cancel_requested: false,
                         started_at: None,
                         ended_at: None,
+                        structured_output: None,
                     },
                 )?;
             }

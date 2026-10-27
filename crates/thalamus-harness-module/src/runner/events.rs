@@ -1062,6 +1062,7 @@ impl Runner {
                         cancel_requested: false,
                         started_at: None,
                         ended_at: None,
+                        structured_output: None,
                     });
                     changed_runs.insert(send.run_id.clone());
                 }
@@ -1572,6 +1573,12 @@ impl Runner {
         }
         // Run summaries are folded as batches append. Observation reads only each
         // open run's newest assistant and native user identity, not earlier bodies.
+        // A `submit_tool` session ends a run by the step that calls `submit_result`, which
+        // only the run's newest assistant body shows.
+        let submit_tool = super::structured::of_session(&session.frozen).filter(|request| {
+            request.mode == cortexkit_role_llm_runner::structured_output::Mode::SubmitTool
+        });
+        let mut submitted_bodies: BTreeMap<String, Value> = BTreeMap::new();
         let (rows, attribution, completed_steps, starts, latest_users) =
             self.store.snapshot(session_ref, |tx| {
                 let mut rows = Vec::new();
@@ -1594,6 +1601,11 @@ impl Runner {
                         latest_users.insert(run.run_id.clone(), mid);
                     }
                     if let Some(entry) = tx.last_assistant_of_run(&session.lineage, &run.run_id)? {
+                        if submit_tool.is_some() {
+                            if let Ok(body) = serde_json::from_str::<Value>(&entry.raw) {
+                                submitted_bodies.insert(run.run_id.clone(), body);
+                            }
+                        }
                         rows.extend(parse_rows(vec![serde_json::value::RawValue::from_string(
                             entry.raw,
                         )
@@ -1626,8 +1638,25 @@ impl Runner {
             .iter_mut()
             .filter(|r| r.lineage == session.lineage && r.state == "active")
         {
+            // The step that called `submit_result` has finished: the run completes here,
+            // before its next model step (which the plugin refuses), whatever else the
+            // run's limits say (llm-runner section 9.4).
+            let submitted = submit_tool.as_ref().and_then(|request| {
+                let body = submitted_bodies.get(&run.run_id)?;
+                body["info"]["time"]["completed"].as_u64()?;
+                let (value, skipped) = super::structured::submission(body)?;
+                Some(super::structured::result(
+                    request,
+                    super::structured::Produced::Submitted(&value),
+                    skipped,
+                ))
+            });
             let ended = if ceiling.is_some() {
                 Some(("context_ceiling".to_owned(), None))
+            } else if let Some(result) = submitted {
+                run.structured_output =
+                    Some(serde_json::to_value(result).expect("structured output is JSON"));
+                Some(("completed".to_owned(), None))
             } else if state == host::HostState::Ended {
                 Some((
                     if run.cancel_requested {

@@ -165,3 +165,25 @@ test("a module refusing a call's size fails the tool rather than returning a res
     (error) => error.code === "http_status",
   );
 });
+
+test("the runner's submit_result is answered by the plugin with the caller's schema and never executes through the module", async (t) => {
+  const schema = { type: "object", properties: { verdict: { enum: ["pass", "fail"] } }, required: ["verdict"], additionalProperties: false };
+  const submit = { module_id: "thalamus-harness", name: "submit_result", description: "Submit the task's result.", input_schema: schema, runner: true };
+  const { module, bridge } = await fixture(t, () => { throw new Error("submit_result reached the module"); }, [...tools, submit]);
+  const output = {};
+  bridge.hooks["tool.definition"]({ toolID: "submit_result" }, output);
+  assert.deepEqual(output.jsonSchema, schema);
+  assert.equal(await bridge.hooks.tool.submit_result.execute({ verdict: "pass" }, { sessionID: "ses_host", callID: "call_submit" }),
+    "Result submitted. The task is complete.");
+  assert.equal(module.requests.filter((r) => r.path.endsWith("/execute")).length, 0);
+});
+
+test("a catalog naming another runner tool is refused", async (t) => {
+  const odd = { module_id: "thalamus-harness", name: "finish", description: "x", input_schema: { type: "object" }, runner: true };
+  const module = await fakeModule(async (request) => request.url.endsWith("/catalog")
+    ? { catalog: { tools: [odd], fallback_ms: 120_000, relay_margin_ms: 10, held_calls: false } } : {});
+  t.after(() => module.close());
+  const bridge = createBridge({ env: { ...envFor(module.url), THALAMUS_NATIVE_TOOLS: "true" }, report() {} });
+  await bridge.initializeNativeTools();
+  assert.equal(bridge.hooks.tool, undefined, "an unknown runner tool was registered");
+});

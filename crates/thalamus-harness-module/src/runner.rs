@@ -38,6 +38,7 @@ mod scaling_tests;
 mod send;
 mod session_lock;
 pub(crate) mod store;
+mod structured;
 mod subscribe;
 #[cfg(test)]
 mod system_tests;
@@ -173,6 +174,8 @@ pub const GROUPS: &[&str] = &[
     groups::USER_COMMANDS,
     groups::ATTACHMENTS,
     groups::ADOPT,
+    // `submit_tool` and `final_text`, frozen per session (`structured`).
+    groups::STRUCTURED_OUTPUT,
 ];
 
 /// The role ops served, which are exactly the ops of [`GROUPS`] plus the required ones.
@@ -595,6 +598,11 @@ pub(crate) struct RunRecord {
     pub started_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,
+    /// A `submit_tool` run that ended by its counted `submit_result` call: the
+    /// `structured_output` result, fixed when it ended. Other runs of a session that
+    /// froze `structured_output` derive theirs when read ([`structured`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<Value>,
 }
 impl RunRecord {
     fn terminal(&self) -> bool {

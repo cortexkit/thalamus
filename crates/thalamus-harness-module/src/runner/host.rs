@@ -42,6 +42,11 @@ pub struct Launch {
     /// the model is offered none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_tools: bool,
+    /// The runner's own `submit_result` definition, for a session admitted with
+    /// `structured_output` in `submit_tool` mode. The host offers it from its first
+    /// request, so every relaunch must offer it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit: Option<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -191,6 +196,7 @@ fn open_params(launch: &Launch) -> OpenParams {
         model_variant: launch.variant.clone(),
         runner_session_ref: Some(launch.session_ref.clone()),
         no_tools: launch.no_tools,
+        submit: launch.submit.clone(),
     }
 }
 
@@ -339,6 +345,7 @@ mod tests {
             native_id: None,
             open_id: uuid::Uuid::new_v4(),
             no_tools: false,
+            submit: None,
         };
         let params = open_params(&launch);
         assert_eq!(params.bootstrap.system, None);

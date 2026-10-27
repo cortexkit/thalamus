@@ -404,6 +404,7 @@ impl Runner {
                                 cancel_requested: false,
                                 started_at: Some(now),
                                 ended_at: None,
+                                structured_output: None,
                             },
                         )?;
                         tx.event(json!({"event": "run_started", "run_id": run_id}));

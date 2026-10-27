@@ -1271,6 +1271,125 @@ async fn real_opencode1_large_module_tool_result_is_not_truncated() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A `submit_tool` run on real OpenCode (llm-runner 9.4): the model is offered
+/// `submit_result` with the caller's schema; one step calls a tool, then
+/// `submit_result`, then another tool. The run ends `completed` after that step with
+/// the validated value, the call after the submission never runs and is listed as a
+/// skipped sibling, and OpenCode sends no further model request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs pinned OpenCode 1.18.35 in THALAMUS_OPENCODE_BIN; loopback fake model, no quota"]
+async fn real_opencode1_submit_result_ends_the_run_with_the_validated_value() {
+    let executable = std::env::var_os("THALAMUS_OPENCODE_BIN").expect("set THALAMUS_OPENCODE_BIN");
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut child = std::process::Command::new("python3")
+        .arg(checkout.join("probes/opencode/mock_provider.py"))
+        .current_dir(checkout.join("probes/opencode"))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port: u16 = line.trim().parse().unwrap();
+    assert_ne!(port, 9999);
+    let _model = Kill(child);
+
+    let root = crate::tests::scratch::scratch("real-opencode-submit-result");
+    let (store, ledger) = crate::tests::open(&root.join("store.db"));
+    let config = crate::opencode::Config {
+        allowed_roots: vec![root.clone()],
+        session_events: false,
+        executable: executable.into(),
+        plugin: checkout.join("opencode-plugin/thalamus/index.mjs"),
+        providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
+        native_tools: Default::default(),
+        mc_ui: Default::default(),
+        hosts: Default::default(),
+    };
+    let plans = super::tests::fakes::FakeProvider::with_modules(&["aft", "prefrontal-core"]);
+    let mut manager = crate::opencode::Manager::new_with_store(
+        config,
+        root.clone(),
+        ledger.clone(),
+        Arc::new(crate::health::Health::default()),
+        Some(store.clone()),
+    )
+    .unwrap();
+    manager.serve_native_tools_from(Arc::new(super::tests::fakes::ProviderHandle(plans.clone())));
+    let manager = Arc::new(manager);
+    let runner = Runner::new(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger,
+        manager.clone(),
+        Some(Arc::new(super::tests::fakes::ProviderHandle(plans.clone()))),
+    )
+    .unwrap();
+    manager.set_runner(&runner);
+    let mut binding = owner();
+    binding.identity = BindIdentity::new(&root, "opencode", "submit-result");
+    let schema = json!({"type":"object","properties":{"verdict":{"enum":["pass","fail"]}},"required":["verdict"],"additionalProperties":false});
+    let mut request = json!({"prompt":"SUBMIT_TURN decide", "send_id":"submit",
+        "structured_output":{"mode":"submit_tool","schema":schema}});
+    request["plan"] = super::tests::worker_plan();
+    let (run_id, status) = run_to_end(&runner, &binding, request).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let expected = json!({"mode":"submit_tool","enforcement":"best_effort","reason":"catalog_unknown",
+        "validation":"passed","value":{"verdict":"pass"},
+        "skipped_siblings":[{"tool_call_id":"call_after","tool":"bash"}]});
+    assert_eq!(status["structured_output"], expected, "{status}");
+    let result = call(&runner, &binding, "run.result", json!({"run_id": run_id})).await;
+    assert_eq!(result["structured_output"], expected, "{result}");
+
+    // Give a refused or stray step time to reach the model before reading captures.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let captures = http(
+        &format!("http://127.0.0.1:{port}/"),
+        None,
+        "GET",
+        Value::Null,
+    )
+    .await;
+    manager.shutdown().await;
+    let steps = requests_with(&captures, "SUBMIT_TURN");
+    assert_eq!(
+        steps.len(),
+        1,
+        "the model was asked again after submit_result"
+    );
+    let offered = steps[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "submit_result")
+        .expect("submit_result was not offered");
+    for (member, value) in schema.as_object().unwrap() {
+        assert_eq!(
+            offered["function"]["parameters"][member], *value,
+            "{member}"
+        );
+    }
+    let bash: Vec<Value> = plans
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(module, body)| module == "aft" && body["name"] == "bash")
+        .map(|(_, body)| body.clone())
+        .collect();
+    assert_eq!(bash.len(), 1, "{bash:?}");
+    assert!(bash[0].to_string().contains("BEFORE_SUBMIT"), "{bash:?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// An image OpenCode re-encodes before saving is still the send's message: the run
 /// ends normally, and the upload's own digest stays readable.
 ///

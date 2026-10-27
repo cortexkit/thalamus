@@ -31,6 +31,11 @@ const MARKER = "THALAMUS_MODEL_SEND_REFUSED";
 // step limit: the call's never-executed result. The module's runner reads it back from
 // the host's tool part (NOT_EXECUTED in crates/thalamus-harness-module/src/runner/run_params.rs).
 export const NOT_EXECUTED = "THALAMUS_TOOL_NOT_EXECUTED";
+// llm-runner 9.4: once a step's first submit_result call is counted, every call that
+// reaches the gate after it in that step gets the never-executed result with this
+// reason, and the run's next model step is refused, so the run ends after that step.
+const SUBMIT_RESULT_TOOL = "submit_result";
+const SKIPPED_AFTER_SUBMIT = "skipped_after_submit";
 const NO_BASE = Object.freeze({ last_mid: null, last_digest: null });
 const DIGEST = /^[0-9a-f]{64}$/;
 // The model's context window and output limit as OpenCode resolved them, for the
@@ -293,6 +298,8 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
   // Per session: the module's cursor as last confirmed (null until a handshake), the
   // module's request cap, the compiled view, and the tail of its serialized steps.
   const sessions = new Map();
+  // Tools the runner itself defines on this host, from the native-tool catalog.
+  const runnerTools = new Set();
   const material = systemTracker();
   const composed = new WeakMap();
   const rides = createRides({ now, cost });
@@ -339,6 +346,15 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       material.rejectedSystem(sessionID, request);
       throw systemRefusal();
     }
+  }
+
+  // The never-executed result of a call blocked before it ran, naming why. The module
+  // reads `reason` back from the host's stored tool part.
+  function notExecuted(reason) {
+    const error = new Error(`${NOT_EXECUTED}: ${reason}`);
+    error.code = NOT_EXECUTED;
+    error.reason = reason;
+    return error;
   }
 
   function refuse(cause) {
@@ -728,15 +744,21 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       }
       return true;
     },
-    // A tool call of the run's last allowed step: refused before it executes, with
-    // the never-executed result, so the run ends `max_steps` with nothing dispatched.
-    toolRefusal(sessionID) {
+    // The runner defines `name` on this host (its own submit_result).
+    runnerTool(name) { runnerTools.add(name); },
+    // A tool call refused before it executes, with the never-executed result: every
+    // call after the step's counted submit_result, and every call of the run's last
+    // allowed step except a submit_result, which ends the run as submit_result always
+    // does (llm-runner 9.4: neither is max_steps).
+    toolRefusal(sessionID, tool) {
       const state = sessions.get(sessionID);
+      if (state?.submitted) return notExecuted(SKIPPED_AFTER_SUBMIT);
+      if (state && tool === SUBMIT_RESULT_TOOL && runnerTools.has(SUBMIT_RESULT_TOOL)) {
+        state.submitted = true;
+        return null;
+      }
       if ((state?.connection ? state.stepFinal : state?.limits?.finalStep) !== true) return null;
-      const error = new Error(`${NOT_EXECUTED}: max_steps`);
-      error.code = NOT_EXECUTED;
-      error.reason = "max_steps";
-      return error;
+      return notExecuted("max_steps");
     },
     // Rewrites `messages` (the host's array) in place for this model step, or throws
     // the model-send refusal.
@@ -749,6 +771,14 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         sessions.set(sessionID, state);
       }
       const result = state.tail.then(async () => {
+        // The previous step counted a submit_result: that step ended the run, and the
+        // module ends it once the host reports the step finished. Its next model step
+        // is refused; a newer run's own prompt starts afresh.
+        if (state.submitted) {
+          const last = messages.at(-1)?.info;
+          if (last?.role === "assistant" || nativeRunKind(last?.id) === "join") throw refuse(failure("submitted"));
+          state.submitted = false;
+        }
         if (connect) await windowRun(settings, sessionID, messages, state, refusal);
         else await run(settings, sessionID, messages, state, refusal);
         const request = material.deferred(sessionID, taken);

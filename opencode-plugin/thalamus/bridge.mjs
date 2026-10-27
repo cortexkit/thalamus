@@ -310,7 +310,7 @@ export function createBridge({ env = process.env, now = () => performance.now(),
       // runs: built-in and plugin tools (session/tools.ts:106), MCP resource tools
       // (:175, :258, :338) and MCP tools (:402). Throwing here is the only point where a
       // call the model already made can still be kept from executing.
-      const refusal = shim.toolRefusal(input?.sessionID);
+      const refusal = shim.toolRefusal(input?.sessionID, input?.tool);
       if (refusal) { shim.toolDenied(input); throw refusal; }
       if (runnerSession(input?.sessionID)) {
         const denied = localToolRefusal(input, output);
@@ -354,7 +354,8 @@ export function createBridge({ env = process.env, now = () => performance.now(),
             await admit(sessionID, now() + DEADLINE_MS);
             return false;
           },
-          refused: (sessionID, callID) => shim.toolDenied({ sessionID, callID }) });
+          refused: (sessionID, callID) => shim.toolDenied({ sessionID, callID }),
+          runnerTool: (name) => shim.runnerTool(name) });
         if (lane) {
           Object.assign(hooks, lane);
           nativeReady = true;

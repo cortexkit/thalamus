@@ -87,6 +87,10 @@ struct LaunchState {
     /// Why the plugin's last admission on this launch was refused, when the refusal has
     /// a name the launch's own failure should carry.
     admission_refusal: Option<&'static str>,
+    /// The runner's own `submit_result` definition for a `submit_tool` session
+    /// (llm-runner §9.4). The catalog serves it beside the provider tools; the plugin
+    /// answers its calls itself, so it never reaches the execute route.
+    submit: Option<Value>,
 }
 #[derive(Clone)]
 pub struct Launch {
@@ -182,6 +186,12 @@ impl Launch {
     pub fn require_scope(&self, missing: bool) {
         if let Ok(mut state) = self.state.lock() {
             state.scope_missing = missing;
+        }
+    }
+    /// Offers the runner's `submit_result` definition in this launch's catalog.
+    pub(crate) fn set_submit(&self, submit: Option<Value>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.submit = submit;
         }
     }
     pub fn attach(&self, runner: impl Into<Runner>, session: SessionHandle) -> Result<(), Error> {
@@ -654,6 +664,27 @@ struct NativeAdmission {
     runner_session: Option<String>,
 }
 
+/// The catalog of an active launch that offers the runner's `submit_result`: the
+/// provider tools, when the session has any, and that definition after them. `None`
+/// when the launch offers no `submit_result`, so the ordinary catalog answers.
+fn submit_catalog(launch: &Mutex<LaunchState>) -> Option<Value> {
+    let (lane, submit) = {
+        let state = launch.lock().ok()?;
+        if !state.active {
+            return None;
+        }
+        (state.native_tools.clone(), state.submit.clone()?)
+    };
+    let mut catalog = lane
+        .map(|lane| lane.catalog())
+        .unwrap_or_else(crate::native_tools::empty_catalog);
+    let mut tool = submit;
+    tool["module_id"] = json!(crate::native_tools::RUNNER_TOOL_MODULE);
+    tool["runner"] = json!(true);
+    catalog["tools"].as_array_mut()?.push(tool);
+    Some(catalog)
+}
+
 /// The launch's authorization for a native tool request, decided under one short hold
 /// of the launch mutex. Execution calls it twice, before and after reading the runner's
 /// lifetime facts, so each rule here is one predicate that covers both checks.
@@ -709,6 +740,14 @@ async fn native_exchange(
 ) -> Response<Full<Bytes>> {
     if value["protocol_version"] != PROTOCOL_VERSION || !uuid(&value["request_id"]) {
         return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}));
+    }
+    if path == "/bridge/v2/native-tools/catalog" {
+        if let Some(catalog) = submit_catalog(launch) {
+            return response(
+                StatusCode::OK,
+                json!({"protocol_version":2,"request_id":value["request_id"],"catalog":catalog}),
+            );
+        }
     }
     let admitted = match native_admission(launch, path, &value) {
         Ok(admitted) => admitted,
