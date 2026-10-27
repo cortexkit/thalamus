@@ -1021,6 +1021,42 @@ async fn provider_error_must_agree_with_final_history() {
     assert_eq!(f.writes(), 2);
 }
 #[tokio::test]
+async fn a_prompt_refused_before_its_first_step_ends_its_turn_and_releases_the_queue() {
+    let f = Fixture::new().await;
+    f.send("active", DeliveryClass::Steer).await;
+    f.send("queued", DeliveryClass::Queue).await;
+    let generation = f.runner.begin_stream(&f.handle).await.unwrap();
+    let lock = f.runner.session(&f.handle).unwrap();
+    let mut events = lock.lock().await.events.subscribe();
+    // OpenCode stored the prompt, then refused it before any model step: it never
+    // went busy, wrote no assistant row, and reported the refusal only as an error.
+    f.mock.state.lock().unwrap().busy = false;
+    f.runner
+        .ingest(
+            &f.handle,
+            EventStamp {
+                generation,
+                sequence: 1,
+            },
+            json!({"type":"session.error", "properties":{"sessionID":"ses_mock",
+                "error":{"name":"UnknownError", "data":{"message":"Model not found"}}}}),
+        )
+        .await
+        .unwrap();
+    let mut ended = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let AdapterEventKind::TurnEnded { outcome, .. } = event.unwrap().kind {
+            ended.push(outcome);
+        }
+    }
+    assert_eq!(ended, vec![TurnOutcome::Failed]);
+    assert_eq!(
+        f.writes(),
+        2,
+        "the queued prompt is posted once the turn ends"
+    );
+}
+#[tokio::test]
 async fn stale_stream_frames_and_nonmonotonic_reports_are_dropped() {
     let f = Fixture::new().await;
     let old = f.runner.begin_stream(&f.handle).await.unwrap();

@@ -354,9 +354,24 @@ impl Runner {
                     None
                 }
             });
+            // OpenCode reports a prompt it refuses before its first model step (an
+            // unknown model, say) only as `session.error`: it writes no assistant row
+            // for it, so waiting for that row would hold this epoch, and every queued
+            // prompt behind it, forever. A step that fails has its assistant row
+            // stored before the error is published, so its own row still decides.
+            let never_stepped = state
+                .checkpoint
+                .epoch_parent
+                .as_ref()
+                .is_some_and(|parent| {
+                    !history.iter().any(|row| {
+                        row["info"]["role"] == "assistant" && row["info"]["parentID"] == *parent
+                    })
+                });
             let outcome = match (state.checkpoint.error, outcome) {
                 (Some(earlier), Some(later)) if earlier == later => Some(later),
                 (None, later) => later,
+                (Some(TurnOutcome::Failed), None) if never_stepped => Some(TurnOutcome::Failed),
                 _ => None,
             };
             if let Some(outcome) = outcome {
@@ -458,7 +473,11 @@ impl Runner {
         state.checkpoint.ingress = stamp.sequence;
         match event["type"].as_str() {
             Some("session.error") => {
-                state.checkpoint.error = Some(error_outcome(&event["properties"]["error"]))
+                state.checkpoint.error = Some(error_outcome(&event["properties"]["error"]));
+                // A prompt refused before its first step never changes the session's
+                // status, so no idle event follows to settle the turn.
+                self.reconcile_locked(&mut state).await?;
+                self.drain(&mut state).await?;
             }
             Some("session.status") if event["properties"]["status"]["type"] == "busy" => {
                 self.start_epoch(&mut state)?;
