@@ -622,7 +622,9 @@ async fn malformed_tag_rendering_and_senders_are_refused() {
 }
 
 #[tokio::test]
-async fn unassigned_template_tag_slots_are_refused() {
+async fn template_tag_slots_on_a_session_without_tags_are_part_gone() {
+    // A session whose plan does not render tags shows no part a number, so a part_tag
+    // slot names a part its next request does not show: `template_part_gone`.
     let f = fixture();
     let template = json!({"id":"tag", "text":"See {tag}", "slots":{"tag":{"type":"part_tag"}}});
     let typed: Template = serde_json::from_value(template.clone()).unwrap();
@@ -633,7 +635,8 @@ async fn unassigned_template_tag_slots_are_refused() {
     f.call(&owner(), "session.send", first).await.unwrap();
     let before = f.sessions_written();
     let error = f.call(&binding_as("magic-context"), "session.send", json!({"send_id":"tag", "delivery":["steer"], "template":{"id":"tag","digest":template_digest(&typed),"slots":{"tag":{"mid":"msg_1","part":"0"}}}})).await.unwrap_err();
-    assert_eq!(error.detail.unwrap()["field"], "template");
+    assert_eq!(error.code, errors::TEMPLATE_PART_GONE);
+    assert_eq!(error.detail.unwrap(), json!({"slot": "tag"}));
     assert_eq!(f.sessions_written(), before);
 }
 

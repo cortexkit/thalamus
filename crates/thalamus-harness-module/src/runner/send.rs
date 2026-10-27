@@ -430,13 +430,17 @@ impl Runner {
             None if binding.attested().is_none() => return Err(Refusal::not_owner(None)),
             _ => {}
         }
-        let mut prepared = delivery::prepare(binding, record.as_ref(), &request)?;
+        let mut prepared = delivery::prepare(binding, record.as_ref(), &request, || {
+            self.shown_numbering(&session_ref, record.as_ref())
+        })?;
         if record
             .as_ref()
             .is_some_and(|session| session.parked || session.parked_recovery)
         {
             record = self.awaken_guarded(&session_ref, &mut _guard).await?;
-            prepared = delivery::prepare(binding, record.as_ref(), &request)?;
+            prepared = delivery::prepare(binding, record.as_ref(), &request, || {
+                self.shown_numbering(&session_ref, record.as_ref())
+            })?;
         }
         let (prompt, delivery, ordered) = prepared;
         super::directives::requested(&object)?;

@@ -4,6 +4,7 @@ use cortexkit_role_llm_runner::{
     delivery_order::{self as order, Boundary, DeliveryOrder, Mode, PlanSender},
     send::{Delivery, SendRequest},
 };
+use thalamus_runner_core::computed::Numbering;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct OrderedSend {
@@ -92,10 +93,13 @@ pub(super) fn request(object: &Map<String, Value>) -> Result<SendRequest, Refusa
     Ok(request)
 }
 
+/// `numbering` answers the tag numbers the session's next model request shows; it is
+/// asked only when the send uses a template.
 pub(super) fn prepare(
     binding: &Binding,
     session: Option<&SessionRecord>,
     request: &SendRequest,
+    numbering: impl FnOnce() -> Result<Option<Arc<Numbering>>, Refusal>,
 ) -> Result<(String, String, Option<OrderedSend>), Refusal> {
     let caller = sender(binding)?;
     let plan_senders = match session {
@@ -133,9 +137,20 @@ pub(super) fn prepare(
                 .find(|s| s.module == caller)
                 .map(|s| s.templates.as_slice())
                 .unwrap_or_default();
-            // No part shows a tag number yet: this runner cannot yet name the number
-            // a template part_tag slot refers to, so every such slot is refused.
-            order::render(templates, use_, |_| None).map_err(|_| Refusal::invalid("template"))?
+            // A part_tag slot renders the number the session's next request shows for
+            // that part. A part that request does not show (no such part, or a session
+            // that renders no tags) is refused `template_part_gone` naming the slot;
+            // every other problem is `invalid_params` on `template`.
+            let numbering = numbering()?;
+            let shown = |part: &order::PartRef| {
+                numbering
+                    .as_deref()
+                    .and_then(|numbering| numbering.number_of(&part.mid, &part.part))
+            };
+            order::render(templates, use_, shown).map_err(|problem| {
+                let (code, detail) = problem.refusal();
+                Refusal::new(code, "the send's template cannot render", Some(detail))
+            })?
         }
         None => request.prompt_text().to_owned(),
     };
@@ -170,6 +185,31 @@ pub(super) fn prepare(
         Delivery::Interrupt => "interrupt",
     };
     Ok((text, legacy.into(), ordered))
+}
+
+impl Runner {
+    /// The tag numbers the session's next model request shows, numbered from the
+    /// runner's stored window as `session.read` numbers them (never from the host's
+    /// own history). `None` when the session renders no tags.
+    pub(super) fn shown_numbering(
+        &self,
+        session_ref: &str,
+        session: Option<&SessionRecord>,
+    ) -> Result<Option<Arc<Numbering>>, Refusal> {
+        let Some(session) = session.filter(|session| session.render_tags) else {
+            return Ok(None);
+        };
+        let Some(compaction) = self.compaction() else {
+            return Ok(None);
+        };
+        let source = self.compaction_source(session_ref, session)?;
+        compaction
+            .numbering(
+                &super::compaction::lineage_of(session_ref, session, source.as_ref()),
+                false,
+            )
+            .map_err(|error| Refusal::transient(&error.to_string()))
+    }
 }
 
 /// The first mode of the send's list possible at this boundary. `tool_due` says a tool

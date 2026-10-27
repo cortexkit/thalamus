@@ -408,6 +408,93 @@ async fn a_provider_that_is_also_a_plan_sender_keeps_only_its_delivery_grants() 
 }
 
 #[tokio::test]
+async fn a_template_part_tag_renders_the_shown_number_and_a_part_not_shown_is_gone() {
+    use cortexkit_role_llm_runner::delivery_order::{template_digest, Template};
+    let h = compaction_tests::hosted();
+    let template = json!({
+        "id": "drop_hint", "text": "Consider dropping {part}.",
+        "slots": {"part": {"type": "part_tag"}}
+    });
+    let typed: Template = serde_json::from_value(template.clone()).unwrap();
+    let mut first = send("owner prompt", "owner-first");
+    first["plan"] = compaction_tests::plan();
+    first["plan"]["senders"] = json!([{"module": "magic-context", "templates": [template]}]);
+    h.f.call(&owner(), "session.send", first).await.unwrap();
+    h.f.host
+        .answer(&h.f.host.only(), "general kenobi", Some("call_1"));
+    let page = h.read().await;
+    let (mid, part, tag) = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|message| {
+            let row = message["tags"]
+                .as_array()?
+                .iter()
+                .find(|row| row["tag"].is_string())?;
+            Some((
+                message["mid"].clone(),
+                row["part"].clone(),
+                row["tag"].as_str().unwrap().to_owned(),
+            ))
+        })
+        .expect("the session shows a numbered part");
+    let binding = binding_as("magic-context");
+    let template_send = |send_id: &str, part: Value| {
+        json!({
+            "send_id": send_id, "delivery": ["turn_system", "steer"],
+            "template": {"id": "drop_hint", "digest": template_digest(&typed), "slots": {"part": part}}
+        })
+    };
+    let before = h.read().await;
+    let history = h.f.host.history_reads.load(Ordering::SeqCst);
+    let error = h
+        .f
+        .call(
+            &binding,
+            "session.send",
+            template_send("gone", json!({"mid": "msg_no_such_message", "part": "0"})),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, errors::TEMPLATE_PART_GONE, "{error:?}");
+    assert_eq!(error.detail, Some(json!({"slot": "part"})));
+    assert_eq!(h.read().await, before, "a refused template send changed the transcript");
+    assert_eq!(
+        h.f.host.history_reads.load(Ordering::SeqCst),
+        history,
+        "resolving a part_tag slot read the host's history"
+    );
+    let accepted =
+        h.f.call(
+            &binding,
+            "session.send",
+            template_send("shown", json!({"mid": mid, "part": part})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted["state"], "pending", "{accepted}");
+    h.f.call(&owner(), "session.send", send("next turn", "owner-next"))
+        .await
+        .unwrap();
+    h.f.confirm_step().await;
+    let delivered =
+        h.f.call(
+            &binding,
+            "session.send",
+            template_send("shown", json!({"mid": mid, "part": part})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delivered["delivered"]["as"], "step", "{delivered}");
+    let expected = format!("Consider dropping {tag}.");
+    assert!(
+        h.read().await.to_string().contains(&expected),
+        "the delivered template does not show {expected:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_plan_named_sender_reads_the_head_and_no_history() {
     let f = fixture();
     let mut first = send("owner prompt", "first");
