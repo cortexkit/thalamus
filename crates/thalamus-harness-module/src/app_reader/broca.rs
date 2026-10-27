@@ -1724,6 +1724,7 @@ mod tests {
     mod held;
     mod live_frames;
     mod pruned_reasoning;
+    mod tool_outage_1027;
 
     use super::super::resolve::{Entorhinal, Network, NetworkChange};
     use super::*;
