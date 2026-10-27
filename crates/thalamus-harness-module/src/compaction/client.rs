@@ -272,20 +272,92 @@ impl Client {
     /// A ride whose failure is reported, so a ceiling hold can tell an unreachable
     /// provider (`provider_unavailable`) from one that had no view (`view_timeout`).
     pub async fn ride_checked(&self, request: &RideRequest) -> Result<RideAnswer, Error> {
+        self.ride_logged(request, None).await
+    }
+
+    /// [`Client::ride_checked`], naming the newest view version the runner already
+    /// holds for the session (`None` before any view): a ride asks the provider for a
+    /// view newer than that one, since the request itself carries no version.
+    ///
+    /// Every ride sent is logged at info with its method, cause and that version, and
+    /// its outcome is logged too: at info when the provider answered (with the answer
+    /// kind and the version of any view it returned), at warn when it did not (the
+    /// provider was unreachable, the answer was malformed or invalid, or the ride's
+    /// deadline dropped it first). No view or provider message content is ever logged.
+    pub async fn ride_logged(
+        &self,
+        request: &RideRequest,
+        held_view_version: Option<u64>,
+    ) -> Result<RideAnswer, Error> {
         if request.check().is_err() {
             return Ok(RideAnswer::nothing());
         }
-        match self
+        let cause = request.cause.as_str();
+        tracing::info!(target: RIDE_LOG_TARGET, method = "compaction.ride",
+            session = %request.session_ref, cause, held_view_version = ?held_view_version,
+            deadline_ms = request.deadline_ms, "compaction ride sent");
+        // The ride machine drops this future when the ride's deadline passes first; the
+        // guard still records that the ride ended without an answer.
+        let mut unanswered = UnansweredRide {
+            cause,
+            session: &request.session_ref,
+            pending: true,
+        };
+        let result = self
             .call(
                 "compaction.ride",
                 request,
                 Duration::from_millis(request.deadline_ms),
             )
-            .await
-        {
-            Err(Error::Unavailable) => Err(Error::Unavailable),
-            Ok(answer) => Ok(answer),
-            Err(_) => Ok(RideAnswer::nothing()),
+            .await;
+        unanswered.pending = false;
+        let refused = |refusal: &str| {
+            tracing::warn!(target: RIDE_LOG_TARGET, method = "compaction.ride",
+                session = %request.session_ref, cause, refusal, "compaction ride refused");
+        };
+        match result {
+            Ok(answer) => {
+                let (outcome, view_version) = match &answer {
+                    RideAnswer::View { view, .. } => ("view", Some(view.view_version)),
+                    _ => ("nothing", None),
+                };
+                tracing::info!(target: RIDE_LOG_TARGET, method = "compaction.ride",
+                    session = %request.session_ref, cause, outcome,
+                    view_version = ?view_version, "compaction ride answered");
+                Ok(answer)
+            }
+            Err(Error::Unavailable) => {
+                refused("provider_unavailable");
+                Err(Error::Unavailable)
+            }
+            Err(Error::Invalid(_)) => {
+                refused("invalid_answer");
+                Ok(RideAnswer::nothing())
+            }
+            Err(_) => {
+                refused("malformed_answer");
+                Ok(RideAnswer::nothing())
+            }
+        }
+    }
+}
+
+/// The log target of every `compaction.ride` the runner sends and its outcome.
+pub(crate) const RIDE_LOG_TARGET: &str = "thalamus-harness.compaction";
+
+/// Logs, when dropped while still pending, that a sent ride got no answer because the
+/// caller stopped waiting for it (its deadline passed).
+struct UnansweredRide<'a> {
+    cause: &'a str,
+    session: &'a str,
+    pending: bool,
+}
+impl Drop for UnansweredRide<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            tracing::warn!(target: RIDE_LOG_TARGET, method = "compaction.ride",
+                session = %self.session, cause = self.cause, refusal = "deadline_passed",
+                "compaction ride refused");
         }
     }
 }
@@ -503,6 +575,146 @@ mod tests {
             RideAnswer::nothing()
         );
         assert_eq!(start.elapsed(), Duration::from_millis(50));
+    }
+
+    /// Every log line written while `run` executes on this thread, without colour codes.
+    async fn logged<F: std::future::Future>(run: F) -> (F::Output, String) {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _default = tracing::subscriber::set_default(subscriber);
+        // Another test thread may have met these callsites first with no subscriber of
+        // its own and cached that nobody listens; recompute with this one in place.
+        tracing::callsite::rebuild_interest_cache();
+        let output = run.await;
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        (output, text)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_sent_ride_logs_its_cause_held_version_and_outcome_but_no_content() {
+        use super::super::contract::{
+            lineage::MessageRef,
+            ride::RideCause,
+            view::{CompactionView, ViewRange},
+        };
+        let session = "a".repeat(32);
+        let view = CompactionView::new(
+            &session,
+            7,
+            "l1",
+            MessageRef {
+                ordinal: 0,
+                mid: "m0".into(),
+            },
+            vec![ViewRange::keep(0, 1)],
+        );
+        let (viewing, _) = client(serde_json::to_value(RideAnswer::view(view)).unwrap());
+        let ((), lines) = logged(async {
+            let answer = viewing
+                .ride_logged(
+                    &RideRequest::new(&session, RideCause::Ceiling, 1000),
+                    Some(6),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(answer, RideAnswer::View { .. }));
+        })
+        .await;
+        let sent = lines.lines().find(|l| l.contains("compaction ride sent"));
+        let sent = sent.unwrap_or_else(|| panic!("no sent line: {lines}"));
+        for field in [
+            " INFO ",
+            "method=\"compaction.ride\"",
+            "cause=\"ceiling\"",
+            "held_view_version=Some(6)",
+        ] {
+            assert!(sent.contains(field), "{field} missing: {sent}");
+        }
+        let answered = lines
+            .lines()
+            .find(|l| l.contains("compaction ride answered"));
+        let answered = answered.unwrap_or_else(|| panic!("no outcome line: {lines}"));
+        for field in [
+            " INFO ",
+            "cause=\"ceiling\"",
+            "outcome=\"view\"",
+            "view_version=Some(7)",
+        ] {
+            assert!(answered.contains(field), "{field} missing: {answered}");
+        }
+        assert!(!lines.contains("m0"), "view content was logged: {lines}");
+
+        // A malformed answer and an unreachable provider are refusals, logged at warn
+        // by name only; the provider's text never reaches the log.
+        let (garbled, _) = client(json!({"answer":"view","view":"provider secret text"}));
+        let (answer, lines) = logged(garbled.ride_logged(
+            &RideRequest::new(&session, RideCause::SurfaceChange, 1000),
+            None,
+        ))
+        .await;
+        assert_eq!(answer.unwrap(), RideAnswer::nothing());
+        let refused = lines
+            .lines()
+            .find(|l| l.contains("compaction ride refused"));
+        let refused = refused.unwrap_or_else(|| panic!("no refusal line: {lines}"));
+        for field in [
+            " WARN ",
+            "cause=\"surface_change\"",
+            "refusal=\"malformed_answer\"",
+        ] {
+            assert!(refused.contains(field), "{field} missing: {refused}");
+        }
+        assert!(!lines.contains("provider secret text"), "{lines}");
+
+        // A ride whose deadline passes first is refused too, not silently dropped.
+        let slow = Client::new(Arc::new(Slow));
+        let (answer, lines) = logged(async {
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                slow.ride_logged(
+                    &RideRequest::new(&session, RideCause::TtlExpired, 1000),
+                    Some(3),
+                ),
+            )
+            .await
+        })
+        .await;
+        assert!(answer.is_err(), "the slow ride should have been dropped");
+        let refused = lines
+            .lines()
+            .find(|l| l.contains("compaction ride refused"));
+        let refused = refused.unwrap_or_else(|| panic!("no refusal line: {lines}"));
+        for field in [
+            " WARN ",
+            "cause=\"ttl_expired\"",
+            "refusal=\"deadline_passed\"",
+        ] {
+            assert!(refused.contains(field), "{field} missing: {refused}");
+        }
+        let (answer, lines) =
+            logged(slow.ride_logged(&RideRequest::new(&session, RideCause::Ceiling, 50), None))
+                .await;
+        assert_eq!(answer.unwrap_err(), Error::Unavailable);
+        assert!(
+            lines.contains("refusal=\"provider_unavailable\"") && lines.contains(" WARN "),
+            "{lines}"
+        );
     }
     #[test]
     fn shared_compaction_route_binds_no_session() {

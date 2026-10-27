@@ -465,20 +465,34 @@ impl RideClock for Monotonic {
     }
 }
 
-struct Ride<'a>(&'a Client);
+/// A ceiling ride; `held` is the view version the hold began with, so the ride asks
+/// for a newer one.
+struct Ride<'a> {
+    client: &'a Client,
+    held: Option<u64>,
+}
 impl RideCall for Ride<'_> {
     async fn call(&self, request: RideRequest) -> Result<RideAnswer, ()> {
-        self.0.ride_checked(&request).await.map_err(|_| ())
+        self.client
+            .ride_logged(&request, self.held)
+            .await
+            .map_err(|_| ())
     }
 }
 
 struct RewriteCall<'a> {
     client: &'a Client,
+    /// The newest view version the session holds when the rewrite ride is sent.
+    held: Option<u64>,
     ttl: Mutex<Option<super::contract::cache_ttl::CacheTtl>>,
 }
 impl RideCall for RewriteCall<'_> {
     async fn call(&self, request: RideRequest) -> Result<RideAnswer, ()> {
-        let answer = self.client.ride_checked(&request).await.map_err(|_| ())?;
+        let answer = self
+            .client
+            .ride_logged(&request, self.held)
+            .await
+            .map_err(|_| ())?;
         *self.ttl.lock().map_err(|_| ())? = answer.cache_ttl().cloned();
         Ok(answer)
     }
@@ -693,8 +707,14 @@ impl Compaction {
             });
         };
         let client = self.routes.client(&record.item.provider, project);
+        let engine = self.engine(reference)?;
+        let held = engine
+            .pending()
+            .map(|(version, _)| version)
+            .max(engine.applied().map(|(version, _)| version));
         let call = RewriteCall {
             client: &client,
+            held,
             ttl: Mutex::new(None),
         };
         let view = machine.ride(&clock, &call, ride).await;
@@ -1925,7 +1945,17 @@ impl Compaction {
                     request = request.with_overflow(overflow);
                 }
                 self.hold(lin.session_ref, &machine, &clock);
-                if let Some(view) = machine.ride(&clock, &Ride(&client), request).await {
+                if let Some(view) = machine
+                    .ride(
+                        &clock,
+                        &Ride {
+                            client: &client,
+                            held: version,
+                        },
+                        request,
+                    )
+                    .await
+                {
                     self.intake_ride(&engine, &view, &lin)?;
                 }
                 loop {
