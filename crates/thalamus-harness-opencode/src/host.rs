@@ -97,8 +97,8 @@ pub struct HeadLaunch {
     /// private session folder, so the seeded session stays in the project it was created
     /// in and OpenCode resolves the same project for it.
     pub project_root: PathBuf,
-    /// OpenCode plugin entry points loaded after the bridge, such as the person's auth
-    /// plugins.
+    /// OpenCode plugin entry points loaded before the bridge, such as the person's auth
+    /// plugins, so the bridge's hooks see what they add.
     pub plugins: Vec<PathBuf>,
     /// Variables set in the host's environment after the private roots, for plugins that
     /// need them, such as an auth plugin's connection and enrollment files.
@@ -1045,9 +1045,15 @@ fn prepare_spawn_mode(
         let mut file = private_file(&config_path)?;
         let mut settings = launch_settings(lane, bridge.as_ref())?;
         if let (Some(head), Some(list)) = (&config.head, settings["plugin"].as_array_mut()) {
-            for plugin in &head.plugins {
-                list.push(serde_json::json!(file_uri(&fs::canonicalize(plugin)?)?));
-            }
+            // OpenCode runs each hook in plugin order. The bridge freezes the system text
+            // a model step sends, so it must run after every plugin that adds to it (an
+            // auth plugin's system prompt, say), or the step it composed is not the one sent.
+            let head_plugins = head
+                .plugins
+                .iter()
+                .map(|plugin| Ok(serde_json::json!(file_uri(&fs::canonicalize(plugin)?)?)))
+                .collect::<Result<Vec<_>, HostError>>()?;
+            list.splice(0..0, head_plugins);
         }
         if let Some(system) = bridge.as_ref().and_then(|b| b.system.as_ref()) {
             let path = state_dir.join("bootstrap-system.md");

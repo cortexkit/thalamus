@@ -1593,6 +1593,20 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
         )
         .unwrap();
 
+    // A head loads the person's own plugins too. Like the Anthropic auth plugin, this
+    // one adds a block to the system text, so the head's step proves the bridge
+    // composes after it rather than refusing the step.
+    let appender = root.join("system-append.mjs");
+    std::fs::write(
+        &appender,
+        "export const SystemAppend = async () => ({\n\
+         \x20 \"experimental.chat.system.transform\": async (_input, output) => {\n\
+         \x20   if (!output.system.some((text) => text.includes(\"HEAD_PLUGIN_SYSTEM\")))\n\
+         \x20     output.system.push(\"HEAD_PLUGIN_SYSTEM\");\n\
+         \x20 },\n\
+         });\n",
+    )
+    .unwrap();
     let (store, ledger) = crate::tests::open(&root.join("store.db"));
     let config = crate::opencode::Config {
         allowed_roots: vec![root.clone()],
@@ -1602,7 +1616,10 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":provider}),
         native_tools: Default::default(),
         mc_ui: Default::default(),
-        heads: Default::default(),
+        heads: crate::opencode::Heads {
+            plugins: vec![appender],
+            env: Default::default(),
+        },
     };
     let manager = Arc::new(
         crate::opencode::Manager::new_with_store(
@@ -1698,6 +1715,11 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
     assert!(
         request.contains("HEAD_PERSONA_TEXT"),
         "the head's turn went out without the plan's system text"
+    );
+    assert_eq!(
+        request.matches("HEAD_PLUGIN_SYSTEM").count(),
+        1,
+        "the head plugin's system block was not frozen into the composed text exactly once"
     );
     assert_eq!(
         env_line(&env_block(&sent[0]), "Working directory")
