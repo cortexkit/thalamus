@@ -361,6 +361,18 @@ pub struct FakeHost {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    pub pause_next_newest: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    pub pause_next_relaunch: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     pub pause_next_stop: Mutex<
         Option<(
             tokio::sync::oneshot::Sender<()>,
@@ -421,6 +433,8 @@ impl FakeHost {
             history_reads: std::sync::atomic::AtomicUsize::new(0),
             point_reads: std::sync::atomic::AtomicUsize::new(0),
             pause_next_message: Mutex::new(None),
+            pause_next_newest: Mutex::new(None),
+            pause_next_relaunch: Mutex::new(None),
             pause_next_stop: Mutex::new(None),
             pause_next_ceiling: Mutex::new(None),
             fail_marker: std::sync::atomic::AtomicBool::new(false),
@@ -561,6 +575,11 @@ impl Host for FakeHost {
                 .lock()
                 .unwrap()
                 .push(launch.session_ref.clone());
+            let pause = self.pause_next_relaunch.lock().unwrap().take();
+            if let Some((entered, released)) = pause {
+                let _ = entered.send(());
+                let _ = released.await;
+            }
         }
         let delay = *self.relaunch_delay.lock().unwrap();
         if launch.native_id.is_some() && !delay.is_zero() {
@@ -813,6 +832,11 @@ impl Host for FakeHost {
     ) -> Result<Vec<Box<RawValue>>, ReadError> {
         self.history_reads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pause = self.pause_next_newest.lock().unwrap().take();
+        if let Some((entered, released)) = pause {
+            let _ = entered.send(());
+            let _ = released.await;
+        }
         if let Some(error) = self.fail_next_rows.lock().unwrap().take() {
             return Err(error);
         }

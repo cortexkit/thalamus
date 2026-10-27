@@ -179,6 +179,8 @@ impl Runner {
                 return Ok(None);
             };
             if !current.parked || current.ended_reason.is_some() {
+                self.finish_parked_recovery(reference, &mut current, guard)
+                    .await?;
                 return Ok(Some(current));
             }
             if current.lineage_no != previous.lineage_no
@@ -255,9 +257,10 @@ impl Runner {
     ) -> Result<(), Error> {
         if session.parked_recovery && !session.parked && session.ended_reason.is_none() {
             self.seal_cut(reference, session, guard).await?;
-            session.parked_recovery = false;
-            self.store
-                .write(reference, |tx| tx.put_session(session, self.now()))?;
+            *session = self
+                .store
+                .write(reference, |tx| tx.clear_parked_recovery())?
+                .ok_or("session vanished during crash reconciliation")?;
         }
         Ok(())
     }
@@ -266,23 +269,8 @@ impl Runner {
     /// Missing or unreadable evidence keeps the ordinary eager recovery path.
     pub(super) fn quiescent(&self, reference: &str) -> bool {
         let proven = || -> Result<bool, Error> {
-            if self
-                .preparing_cuts
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .contains(reference)
-            {
+            if self.cut_work_pending(reference)? {
                 return Ok(false);
-            }
-            if let Some(compaction) = self.compaction() {
-                if compaction.marker_due(reference)?.is_some()
-                    || compaction
-                        .engine(reference)?
-                        .pending()
-                        .is_some_and(|(_, cut)| cut.is_some())
-                {
-                    return Ok(false);
-                }
             }
             self.store.snapshot(reference, |tx| {
                 let no_entries = |value: &Value| {
@@ -290,11 +278,23 @@ impl Runner {
                 };
                 let (_, transport) = tx.transport()?;
                 let runs: Vec<super::read::RunMeta> = tx.run_summaries()?;
-                Ok(tx.window_is_open()?
+                Ok(transport.is_object()
+                    && transport["ingest_error"].is_null()
+                    && transport["refusal"].is_null()
+                    && tx.window_is_open()?
                     && !tx.window_session_is_legacy()?
-                    && runs
-                        .iter()
-                        .all(|run| run.terminal() && run.held_calls.is_empty())
+                    && runs.iter().all(|run| {
+                        matches!(
+                            run.state.as_str(),
+                            "completed"
+                                | "interrupted"
+                                | "cancelled"
+                                | "error"
+                                | "max_steps"
+                                | "context_ceiling"
+                                | "retracted"
+                        ) && run.held_calls.is_empty()
+                    })
                     && !tx.has_unsettled_sends()?
                     && !tx.commands_pending()?
                     && tx.live_source_mids()?.is_empty()
@@ -306,6 +306,29 @@ impl Runner {
             })
         };
         proven().unwrap_or(false)
+    }
+
+    pub(super) fn cut_work_pending(&self, reference: &str) -> Result<bool, Error> {
+        if self
+            .preparing_cuts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(reference)
+        {
+            return Ok(true);
+        }
+        if let Some(compaction) = self.compaction() {
+            if compaction.marker_due(reference)?.is_some()
+                || compaction
+                    .engine(reference)?
+                    .pending()
+                    .is_some_and(|(_, cut)| cut.is_some())
+            {
+                return Ok(true);
+            }
+        }
+        self.store
+            .snapshot(reference, |tx| Ok(tx.prepared_cut::<Value>()?.is_some()))
     }
 
     /// Stop only the manager's owned launch, keeping native data and runner
@@ -328,27 +351,82 @@ impl Runner {
         {
             return Ok(false);
         }
-        let host = session.host.as_ref().expect("host checked above");
-        self.session_io(reference, guard, self.host.stop(&session.key, &host.id))
-            .await??;
-        // Stopping releases the mutation lock. New work or a cut preparation
-        // that arrived during I/O must retain eager recovery, not be parked.
-        if !self.quiescent(reference) {
-            return Ok(false);
+        let runner = self.self_ref.upgrade().ok_or("runner is shutting down")?;
+        let reference_owned = reference.to_owned();
+        let owned_guard = guard.take().ok_or("parking needs a guarded session")?;
+        let stopping = session.clone();
+        // Stop is the destructive transition: keep this session's guard through
+        // its outcome write. An owned task keeps that fence if its waiter is cancelled.
+        let operation = tokio::spawn(async move {
+            use futures_util::FutureExt;
+            let host = stopping.host.as_ref().expect("host checked above");
+            let stopped = std::panic::AssertUnwindSafe(runner.host.stop(&stopping.key, &host.id))
+                .catch_unwind()
+                .await;
+            let result: Result<bool, Error> = async {
+                match stopped {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => return Err("private host stop panicked".into()),
+                }
+                if !runner.quiescent(&reference_owned) {
+                    return Err(
+                        super::recovery::Failure::transient("host_cleanup_unavailable").into(),
+                    );
+                }
+                let preparing = runner
+                    .preparing_cuts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if preparing.contains(&reference_owned) {
+                    return Err(
+                        super::recovery::Failure::transient("host_cleanup_unavailable").into(),
+                    );
+                }
+                runner
+                    .store
+                    .write(&reference_owned, |tx| {
+                        tx.set_parking_flags(true, recovering)
+                    })?
+                    .ok_or("session vanished during parking")?;
+                runner.forget_host_activity(&reference_owned);
+                Ok(true)
+            }
+            .await;
+            if result.is_err() {
+                // A failed or superseded stop cannot be treated as a live host.
+                let _ = runner
+                    .store
+                    .write(&reference_owned, |tx| tx.set_parking_flags(false, true));
+                let unavailable: Error =
+                    super::recovery::Failure::transient("host_cleanup_unavailable").into();
+                runner.defer_recovery(&reference_owned, &unavailable);
+            }
+            (owned_guard, result)
+        });
+        let result = match operation.await {
+            Ok((returned_guard, result)) => {
+                *guard = Some(returned_guard);
+                result
+            }
+            Err(_) => {
+                *guard = Some(self.lock(reference).await);
+                let _ = self
+                    .store
+                    .write(reference, |tx| tx.set_parking_flags(false, true));
+                let unavailable: Error =
+                    super::recovery::Failure::transient("host_cleanup_unavailable").into();
+                self.defer_recovery(reference, &unavailable);
+                Err(unavailable)
+            }
+        };
+        if let Some(current) = self
+            .store
+            .snapshot(reference, |tx| tx.session::<SessionRecord>())?
+        {
+            *session = current;
         }
-        let preparing = self
-            .preparing_cuts
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if preparing.contains(reference) {
-            return Ok(false);
-        }
-        session.parked = true;
-        session.parked_recovery |= recovering;
-        self.store
-            .write(reference, |tx| tx.put_session(session, self.now()))?;
-        self.forget_host_activity(reference);
-        Ok(true)
+        result
     }
 
     /// A watcher-only check over indexed live records and the bounded transport

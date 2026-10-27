@@ -431,7 +431,54 @@ impl Tx<'_> {
     }
     /// Parking must not hide unresolved deliveries retained across a lineage move.
     pub(crate) fn has_unsettled_sends(&self) -> rusqlite::Result<bool> {
-        self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.state')='accepted' AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL))", [self.session_ref], |row| row.get(0))
+        let mut query = self.tx.prepare("SELECT json_extract(record,'$.state'),json_extract(record,'$.delivered'),json_extract(record,'$.reconcile_deadline_ms') FROM harness_runner_send WHERE session_ref=?1")?;
+        let rows = query.query_map([self.session_ref], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<u64>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (state, delivered, reconciliation) = row?;
+            if reconciliation.is_some() {
+                return Ok(true);
+            }
+            match state.as_deref() {
+                Some("retracted" | "superseded" | "expired") => continue,
+                Some("accepted") => {
+                    let Some(delivered) = delivered else {
+                        return Ok(true);
+                    };
+                    let delivered: cortexkit_role_llm_runner::send::Delivered =
+                        serde_json::from_str(&delivered).map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                        })?;
+                    if !delivered.is_delivered()
+                        && !matches!(delivered.r#as.as_str(), "unknown" | "not_sent")
+                    {
+                        return Ok(true);
+                    }
+                }
+                _ => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+    /// Clear only this flag; sealing may have committed newer compaction floors.
+    pub(crate) fn clear_parked_recovery(
+        &self,
+    ) -> rusqlite::Result<Option<crate::runner::SessionRecord>> {
+        self.tx.execute("UPDATE harness_runner_session SET record=json_set(record,'$.parked_recovery',json('false')) WHERE session_ref=?1", [self.session_ref])?;
+        self.session()
+    }
+    pub(crate) fn set_parking_flags(
+        &self,
+        parked: bool,
+        recovery: bool,
+    ) -> rusqlite::Result<Option<crate::runner::SessionRecord>> {
+        self.tx.execute("UPDATE harness_runner_session SET record=json_set(record,'$.parked',json(?2),'$.parked_recovery',json(CASE WHEN json_extract(record,'$.parked_recovery')=1 OR ?3 THEN 'true' ELSE 'false' END)) WHERE session_ref=?1", params![self.session_ref,if parked {"true"} else {"false"},recovery])?;
+        self.session()
     }
     pub(crate) fn send_by_proof<T: DeserializeOwned>(
         &self,

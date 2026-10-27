@@ -430,7 +430,15 @@ impl Runner {
             None if binding.attested().is_none() => return Err(Refusal::not_owner(None)),
             _ => {}
         }
-        let (prompt, delivery, ordered) = delivery::prepare(binding, record.as_ref(), &request)?;
+        let mut prepared = delivery::prepare(binding, record.as_ref(), &request)?;
+        if record
+            .as_ref()
+            .is_some_and(|session| session.parked || session.parked_recovery)
+        {
+            record = self.awaken_guarded(&session_ref, &mut _guard).await?;
+            prepared = delivery::prepare(binding, record.as_ref(), &request)?;
+        }
+        let (prompt, delivery, ordered) = prepared;
         super::directives::requested(&object)?;
         // The namespace includes the attested sender, not just the caller's key.
         let caller = delivery::sender(binding)?;
@@ -915,6 +923,23 @@ impl Runner {
             .ensure_setup_guarded(session_ref, &mut session, guard)
             .await?
             .err();
+        if !first {
+            let current = self
+                .session(session_ref)?
+                .ok_or_else(|| Refusal::transient("session record missing"))?;
+            if current.parked
+                || current.parked_recovery
+                || current.ended_reason.is_some()
+                || current.expired_at.is_some()
+                || current.lineage != session.lineage
+                || current.host.as_ref().map(|host| &host.id)
+                    != session.host.as_ref().map(|host| &host.id)
+            {
+                return Err(Refusal::transient(
+                    "private host changed during send preparation",
+                ));
+            }
+        }
         let runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.runs())?;
         // A native POST may be in flight before its user row or first model request
         // is visible. Steers belong to that starting run too. An accepted queue entry

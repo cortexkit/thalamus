@@ -52,7 +52,7 @@ async fn orderly_shutdown_parks_quiescent_history_without_deleting_it() {
     h.f.runner.shutdown().await.unwrap();
     let parked = h.f.runner.session(&key()).unwrap().unwrap();
     assert!(parked.parked);
-    assert!(!parked.parked_recovery);
+    assert!(parked.parked_recovery);
     let host = original.host.unwrap();
     assert!(h.f.host.sessions.lock().unwrap()[&host.id.0].ended);
     assert!(!h.f.host.sessions.lock().unwrap()[&host.id.0].deleted);
@@ -195,47 +195,77 @@ async fn a_native_held_call_blocks_parking_even_after_the_run_ended() {
 }
 
 #[tokio::test]
-async fn new_recovery_work_during_host_stop_cannot_be_parked() {
-    for obstruction in ["native_pending", "preparing_cut"] {
-        let h = finished().await;
-        let reference = key();
-        let (entered_tx, entered) = tokio::sync::oneshot::channel();
-        let (release, released) = tokio::sync::oneshot::channel();
-        *h.f.host.pause_next_stop.lock().unwrap() = Some((entered_tx, released));
-        let runner = h.f.runner.clone();
-        let key = reference.clone();
-        let parking = tokio::spawn(async move {
-            let mut guard = Some(runner.lock(&key).await);
-            let mut session = runner.session(&key).unwrap().unwrap();
-            runner
-                .park_quiescent(&key, &mut session, &mut guard, false)
-                .await
-        });
-        entered.await.unwrap();
-        if obstruction == "preparing_cut" {
-            h.f.runner
-                .preparing_cuts
-                .lock()
-                .unwrap()
-                .insert(reference.clone());
-        } else {
-            let _guard = h.f.runner.lock(&reference).await;
-            h.f.runner
-                .store
-                .write(&reference, |tx| {
-                    tx.defer_native_input(
-                        "during-stop",
-                        &json!({"info":{"id":"during-stop","role":"assistant"},"parts":[]}),
-                        false,
-                    )
-                })
-                .unwrap();
-        }
-        release.send(()).unwrap();
-        assert!(!matches!(parking.await.unwrap(), Ok(true)), "{obstruction}");
-        assert!(!h.f.runner.session(&reference).unwrap().unwrap().parked);
-        assert!(!h.f.runner.quiescent(&reference));
-    }
+async fn a_cut_announced_during_stop_retains_eager_recovery() {
+    let h = finished().await;
+    let reference = key();
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    *h.f.host.pause_next_stop.lock().unwrap() = Some((entered_tx, released));
+    let runner = h.f.runner.clone();
+    let key = reference.clone();
+    let parking = tokio::spawn(async move {
+        let mut guard = Some(runner.lock(&key).await);
+        let mut session = runner.session(&key).unwrap().unwrap();
+        runner
+            .park_quiescent(&key, &mut session, &mut guard, false)
+            .await
+    });
+    entered.await.unwrap();
+    h.f.runner
+        .preparing_cuts
+        .lock()
+        .unwrap()
+        .insert(reference.clone());
+    release.send(()).unwrap();
+    assert!(parking.await.unwrap().is_err());
+    let current = h.f.runner.session(&reference).unwrap().unwrap();
+    assert!(!current.parked);
+    assert!(current.parked_recovery);
+    assert!(!h.f.runner.recovery_status()["pending"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn native_work_queued_behind_parking_wakes_the_host() {
+    let h = finished().await;
+    let reference = key();
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    *h.f.host.pause_next_stop.lock().unwrap() = Some((entered_tx, released));
+    let runner = h.f.runner.clone();
+    let key = reference.clone();
+    let parking = tokio::spawn(async move {
+        let mut guard = Some(runner.lock(&key).await);
+        let mut session = runner.session(&key).unwrap().unwrap();
+        runner
+            .park_quiescent(&key, &mut session, &mut guard, false)
+            .await
+    });
+    entered.await.unwrap();
+    let queued = async {
+        let _guard = h.f.runner.lock(&reference).await;
+        h.f.runner
+            .store
+            .write(&reference, |tx| {
+                tx.defer_native_input(
+                    "after-stop",
+                    &json!({"info":{"id":"after-stop","role":"assistant"},"parts":[]}),
+                    false,
+                )
+            })
+            .unwrap();
+    };
+    tokio::pin!(queued);
+    assert!(futures_util::poll!(queued.as_mut()).is_pending());
+    release.send(()).unwrap();
+    parking.await.unwrap().unwrap();
+    queued.await;
+    assert!(!h.f.runner.quiescent(&reference));
+    h.f.runner.sweep().await;
+    assert!(!h.f.runner.session(&reference).unwrap().unwrap().parked);
+    assert!(!h.f.host.session(|host| host.ended));
 }
 
 #[tokio::test]

@@ -214,7 +214,7 @@ impl Runner {
                 .snapshot(&session_ref, |tx| tx.session::<SessionRecord>())?
             {
                 if session.ended_reason.is_none() && !session.parked {
-                    self.park_quiescent(&session_ref, &mut session, &mut _guard, false)
+                    self.park_quiescent(&session_ref, &mut session, &mut _guard, true)
                         .await?;
                 }
             }
@@ -222,7 +222,7 @@ impl Runner {
         Ok(())
     }
 
-    fn defer_recovery(&self, session_ref: &str, error: &Error) {
+    pub(super) fn defer_recovery(&self, session_ref: &str, error: &Error) {
         let reason = error
             .downcast_ref::<super::recovery::Failure>()
             .map(|failure| failure.reason.clone())
@@ -705,7 +705,7 @@ impl Runner {
         if session.ended_reason.is_some() {
             return Ok(());
         }
-        if session.parked {
+        if session.parked && self.quiescent(session_ref) {
             return Ok(());
         }
         self.store.write(session_ref, |tx| {
@@ -738,15 +738,17 @@ impl Runner {
                 return Err(failure.into());
             }
             session.ended_reason = Some(failure.reason);
+        } else {
+            session.parked = false;
         }
         self.store
             .write(session_ref, |tx| tx.put_session(&session, self.now()))?;
         self.seal_cut(session_ref, &mut session, &mut _guard)
             .await?;
         if session.parked_recovery {
-            session.parked_recovery = false;
             self.store
-                .write(session_ref, |tx| tx.put_session(&session, self.now()))?;
+                .write(session_ref, |tx| tx.clear_parked_recovery())?
+                .ok_or("session vanished during crash reconciliation")?;
         }
         let host_state = self.observe_inner(session_ref, true, &mut _guard).await?;
         self.compaction_observed(
@@ -754,6 +756,10 @@ impl Runner {
             super::compaction::StepState::of_host(host_state),
         )
         .await?;
+        if self.cut_work_pending(session_ref)? {
+            drop(_guard.take());
+            self.prepare_window(session_ref).await?;
+        }
         Ok(())
     }
 
@@ -1875,7 +1881,7 @@ impl Runner {
                         }))
                 })
                 .unwrap_or(false);
-            if outstanding {
+            if outstanding || (session.parked && !self.quiescent(&session_ref)) {
                 if session.parked
                     && self
                         .awaken_guarded(&session_ref, &mut _guard)
@@ -1888,6 +1894,10 @@ impl Runner {
             }
             if let Err(error) = self.park_if_idle(&session_ref, &mut _guard).await {
                 tracing::warn!(target: "runner", %error, "idle private host stop will retry");
+            }
+            if self.cut_work_pending(&session_ref).unwrap_or(false) {
+                drop(_guard.take());
+                let _ = self.prepare_window(&session_ref).await;
             }
         }
     }

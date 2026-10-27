@@ -25,6 +25,8 @@ mod lineage;
 mod marker_live;
 #[path = "tests_native_hold.rs"]
 mod native_hold;
+#[path = "tests_parking_safety.rs"]
+mod parking_safety;
 #[path = "tests_plugin_contract.rs"]
 mod plugin_contract;
 #[path = "tests_recovery.rs"]
