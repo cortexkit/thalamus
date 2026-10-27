@@ -698,11 +698,17 @@ an execute pass (usage at or above the execute threshold), a `ttl_expired`,
 once the historian has completed, the probe keeps driving the same session (no second
 Setup, no second firing of its own making). Usage on this lane is the `est_tokens` the
 runner reports on its advance notices, as a share of the notice's `window`. The probe
-reads the newest notice, sends a filler prompt sized to take `est_tokens` to just
-under 90% of the window (the filler really is in the message; the usage report is never
-changed), and repeats from the new reading, up to four turns, until a notice is in
-86–94%: above the execute threshold and in the force band, below Magic Context's
-emergency band at 95%. A model-change request cannot be used here: plan-driven
+reads the newest notice, sends a filler prompt sized to take `est_tokens` to its target
+(the filler really is in the message; the usage report is never changed), and repeats
+from the new reading, up to four turns. The target is just under 90% of the window,
+lowered so the provider request stays inside the window: `est_tokens` counts message
+text only, so the request also carries an overhead (system text, tool definitions)
+that the probe measures from the notices themselves, as the largest `last_usage`
+request minus `est_tokens` on a notice that first carries that reading. With the
+fake model's 12,000-token window and about 2,600 tokens of overhead the target is
+about 75%: past Magic Context's default 65% execute threshold (and the rig's 20%),
+below its force band. Aiming the estimate at 88% made a 12,989-token request that the
+provider refused. A model-change request cannot be used here: plan-driven
 sessions freeze the model at admission and reject a different model on later
 `session.send`s.
 

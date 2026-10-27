@@ -260,45 +260,111 @@ const FOLD_FILLER: usize = 800;
 /// How long the historian may take to finish once its held response is released.
 const HISTORIAN_LIMIT: Duration = Duration::from_secs(120);
 
-/// Usage between 86% and 94% of the window: above Magic Context's execute threshold
-/// (65% by default) and in its force band, below its emergency band at 95%, where its
-/// emergency behaviour would muddy the cut.
+/// Usage between 86% and 94% of the window: Magic Context's force band, below its
+/// emergency band at 95%, where its emergency behaviour would muddy the cut.
 fn in_force_band(tokens: u64, window: u64) -> bool {
     (window * 86..=window * 94).contains(&(tokens * 100))
 }
 
+/// Magic Context's default execute threshold, as a percentage of the window. The rig
+/// configures a lower one; usage past the default is past both.
+const DEFAULT_EXECUTE_PERCENT: u64 = 65;
+
 /// Tokens left below the target for what a turn adds besides its prompt text: the fake
-/// model's short reply, the prompt's tag prefix, and a change in the step overhead the
-/// runner learns from the provider's measured input.
+/// model's short reply and the prompt's tag prefix.
 const RAMP_MARGIN: u64 = 150;
 
-/// A prompt that takes a notice's `est_tokens` from `est` to just under 90% of `window`.
-/// The runner's estimate counts message text at four characters per token, so the
-/// filler itself carries the added usage; nothing about the usage report is changed.
-fn ramp_filler(turn: usize, est: u64, window: u64) -> String {
-    let tokens = (window * 90 / 100)
-        .saturating_sub(est)
-        .saturating_sub(RAMP_MARGIN);
+/// Tokens kept between the provider request a usage turn produces and the window, for
+/// error in the measured overhead.
+const REQUEST_MARGIN: u64 = 300;
+
+/// The largest gap between the request the provider measured (`last_usage`) and the
+/// runner's `est_tokens`, over each notice that first carries a new reading. The
+/// estimate counts message text only, so the gap is what else the request carries
+/// (system text, tool definitions, framing). The largest gap is used because a notice
+/// that also covers a newer prompt understates it.
+fn measured_overhead(notices: &[Usage]) -> Option<u64> {
+    let mut previous = None;
+    let mut overhead = None;
+    for notice in notices {
+        if let Some(measured) = notice.measured.filter(|_| notice.measured != previous) {
+            overhead = overhead.max(Some(measured.saturating_sub(notice.est_tokens)));
+        }
+        previous = notice.measured;
+    }
+    overhead
+}
+
+/// The `est_tokens` a usage turn aims for: just under 90% of the window, lowered so the
+/// provider request (the estimate plus `overhead`) stays inside the window. On a
+/// 12,000-token window with about 2,600 tokens of overhead that is about 75%: past the
+/// execute threshold, below the force band.
+fn ramp_target(window: u64, overhead: u64) -> u64 {
+    (window * 90 / 100).min(
+        window
+            .saturating_sub(overhead)
+            .saturating_sub(REQUEST_MARGIN),
+    )
+}
+
+/// A prompt that takes a notice's `est_tokens` from `est` to the [`ramp_target`]. The
+/// runner's estimate counts message text at four characters per token, so the filler
+/// itself carries the added usage; nothing about the usage report is changed.
+fn ramp_filler(turn: usize, est: u64, target: u64) -> String {
+    let tokens = target.saturating_sub(est).saturating_sub(RAMP_MARGIN);
     filler(turn, (tokens * 4) as usize)
 }
 
 #[test]
-fn force_band_excludes_emergency_usage_and_filler_targets_its_middle() {
+fn usage_turn_passes_execute_and_keeps_the_request_inside_the_window() {
     assert!(!in_force_band(10_319, WINDOW));
     assert!(in_force_band(10_320, WINDOW));
     assert!(in_force_band(11_280, WINDOW));
     assert!(!in_force_band(11_281, WINDOW));
-    assert!(!in_force_band(11_400, WINDOW));
-    for est in [2_000, 6_000, 9_000] {
-        let prompt = ramp_filler(12, est, WINDOW);
-        let added = mc_model::tokens(prompt.len());
-        // A turn that adds nothing beyond its prompt, and one that adds the whole margin.
-        for extra in [0, RAMP_MARGIN] {
-            let estimated = est + added + extra;
-            assert!(
-                in_force_band(estimated, WINDOW),
-                "from {est}: estimated tokens {estimated}"
-            );
+    // `(est_tokens, last_usage input)` from the notices of a live run, whose usage turn
+    // aimed est_tokens at 88% and sent a 12,989-token request into the 12,000 window.
+    let notices: Vec<Usage> = [
+        (10, None),
+        (18, Some(2_351)),
+        (25, Some(2_351)),
+        (2_201, Some(4_552)),
+        (2_209, Some(4_788)),
+        (2_418, Some(4_788)),
+        (2_426, Some(5_025)),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(seq, (est_tokens, measured))| Usage {
+        seq: seq as u64,
+        est_tokens,
+        window: WINDOW,
+        measured,
+    })
+    .collect();
+    let overhead = measured_overhead(&notices).unwrap();
+    assert_eq!(overhead, 5_025 - 2_426);
+    assert_eq!(measured_overhead(&notices[..1]), None);
+    assert_eq!(last_usage_request("5025:10:20:9"), Some(5_055));
+    assert_eq!(last_usage_request("5025:0:0"), None);
+    // With little overhead the target is the force band; with the run's it is lower.
+    for (overhead, in_band) in [(100, true), (overhead, false)] {
+        let target = ramp_target(WINDOW, overhead);
+        for est in [2_000, 2_426, 6_000] {
+            let added = mc_model::tokens(ramp_filler(12, est, target).len());
+            // A turn that adds nothing beyond its prompt, and one that adds the margin.
+            for extra in [0, RAMP_MARGIN] {
+                let estimated = est + added + extra;
+                assert!(
+                    estimated * 100 >= WINDOW * DEFAULT_EXECUTE_PERCENT,
+                    "from {est}: {estimated} is below the execute threshold"
+                );
+                assert!(
+                    estimated + overhead < WINDOW,
+                    "from {est}: a {} token request overflows",
+                    estimated + overhead
+                );
+                assert_eq!(in_force_band(estimated, WINDOW), in_band, "from {est}");
+            }
         }
     }
 }
@@ -408,24 +474,40 @@ fn ride_evidence(rig: &mc_rig::Rig, session_ref: &str) -> Value {
 }
 
 /// The usage one advance notice reported: Magic Context's async lane compares
-/// `est_tokens` with its thresholds as a share of `window`.
+/// `est_tokens` with its thresholds as a share of `window`. `measured` is the whole
+/// request of the newest response, from `last_usage` (`input:read:write:output`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Usage {
     seq: u64,
     est_tokens: u64,
     window: u64,
+    measured: Option<u64>,
 }
 
 impl std::fmt::Display for Usage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "seq {} est_tokens {} of window {} ({:.2}%)",
+            "seq {} est_tokens {} of window {} ({:.2}%), last_usage request {:?}",
             self.seq,
             self.est_tokens,
             self.window,
-            self.est_tokens as f64 * 100.0 / self.window.max(1) as f64
+            self.est_tokens as f64 * 100.0 / self.window.max(1) as f64,
+            self.measured
         )
+    }
+}
+
+/// The request a `last_usage` header measured: input plus cache reads and writes.
+fn last_usage_request(header: &str) -> Option<u64> {
+    let counts: Vec<u64> = header
+        .split(':')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    match counts[..] {
+        [input, read, write, _output] => Some(input + read + write),
+        _ => None,
     }
 }
 
@@ -442,6 +524,10 @@ fn notices_since(rig: &mc_rig::Rig, session_ref: &str, after: Option<u64>) -> Ve
                 seq: number("seq")?,
                 est_tokens: number("est_tokens")?,
                 window: number("window").unwrap_or(WINDOW),
+                measured: event
+                    .headers
+                    .get("last_usage")
+                    .and_then(|header| last_usage_request(header)),
             })
         })
         .filter(|usage| Some(usage.seq) > after)
@@ -955,8 +1041,10 @@ async fn fold(
 
     // Raise the usage the runner reports with real content: each turn's filler is in the
     // message the model reads, and the next notice's `est_tokens` is the runner's own
-    // estimate over the stored messages. A turn that lands short of the band is followed
-    // by another sized from the new reading.
+    // estimate over the stored messages. The estimate leaves out what else the provider
+    // request carries (system text, tool definitions), so the target is lowered until
+    // the estimate plus that measured overhead stays inside the window. A turn that
+    // lands short of the target is followed by another sized from the new reading.
     //
     // A view can apply at a step boundary inside one of these turns already, so the read
     // and the marker before each driving turn are kept for the cut checks below.
@@ -972,8 +1060,17 @@ async fn fold(
     ));
     let mut ramp_turns = 0;
     while let Some(current) = usage {
+        let overhead = measured_overhead(&notices_since(rig, &session_ref, None));
+        let Some(overhead) = overhead else {
+            report.note(
+                7,
+                "no advance notice carries a measured request, so a usage turn cannot be sized to stay inside the window",
+            );
+            break;
+        };
+        let target = ramp_target(current.window, overhead);
         if ramp_turns == RAMP_TURNS
-            || in_force_band(current.est_tokens, current.window)
+            || current.est_tokens + 2 * RAMP_MARGIN >= target
             || current.est_tokens * 100 > current.window * 94
         {
             break;
@@ -981,7 +1078,7 @@ async fn fold(
         let before_step = read_all(route).await.ok();
         let before_marker = compaction_state(rig, &session_ref)["marker"].clone();
         let request_start = model.seen().len();
-        let prompt = ramp_filler(*n, current.est_tokens, current.window);
+        let prompt = ramp_filler(*n, current.est_tokens, target);
         let (_, _, status) = turn(route, &prompt, &format!("t{n}"), false).await;
         ramp_turns += 1;
         usage = settled_usage(rig, &session_ref, Some(current.seq)).await;
@@ -992,7 +1089,7 @@ async fn fold(
             .collect();
         let opening = format!("Turn {n} filler for the live compaction probe.");
         report.step(format!(
-            "usage turn {n} ({ramp_turns} of {RAMP_TURNS}): run={}; filler_bytes={}; notice {current} -> {}; model measured input_tokens {:?}",
+            "usage turn {n} ({ramp_turns} of {RAMP_TURNS}): run={}; filler_bytes={}; target est_tokens {target} (measured overhead {overhead}); notice {current} -> {}; model measured input_tokens {:?}",
             state_of(&status),
             prompt.len(),
             usage.map_or("none".into(), |u| u.to_string()),
@@ -1040,11 +1137,12 @@ async fn fold(
     let peak = peak_usage(rig, &session_ref, ramp_from);
     report.check(
         7,
-        "usage_in_86_94_percent",
-        peak.is_some_and(|u| in_force_band(u.est_tokens, u.window)),
+        "usage_past_default_execute",
+        peak.is_some_and(|u| u.est_tokens * 100 >= u.window * DEFAULT_EXECUTE_PERCENT),
         format!(
-            "highest advance notice after {ramp_turns} usage turns: {}; newest: {}",
+            "highest advance notice after {ramp_turns} usage turns: {} (force band 86-94%: {}); newest: {}",
             peak.map_or("none".into(), |u| u.to_string()),
+            peak.is_some_and(|u| in_force_band(u.est_tokens, u.window)),
             usage.map_or("none".into(), |u| u.to_string())
         ),
     );
