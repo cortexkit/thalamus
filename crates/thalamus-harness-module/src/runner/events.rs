@@ -101,6 +101,23 @@ fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row], files: &[V
 }
 
 impl Runner {
+    /// Whether the module may read this session's messages from the host on its own.
+    /// Ordinals follow OpenCode's order, but a point read names one message without the
+    /// host messages before it. A head carries on history OpenCode held before this
+    /// module served it, so until its plugin's first step batch has reported that
+    /// history, the module waits for that batch instead of numbering a later message
+    /// ahead of it. Every other session's history began with this module. An unreadable
+    /// store answers no: skipping a read only defers the message to the plugin's batch.
+    fn host_captured(&self, session_ref: &str, session: &SessionRecord) -> bool {
+        !session.head
+            || self
+                .store
+                .snapshot(session_ref, |tx| {
+                    Ok(tx.transport()?.1["host_captured"] == true)
+                })
+                .unwrap_or(false)
+    }
+
     /// A send can beat the plugin's final-message batch after OpenCode goes idle.
     /// Resolve only that bounded tail before classifying a new legacy steer; the
     /// model hook and ordinary batch observations never perform this fallback.
@@ -112,6 +129,9 @@ impl Runner {
         let Some(session) = self.session(session_ref)? else {
             return Ok(());
         };
+        if !self.host_captured(session_ref, &session) {
+            return Ok(());
+        }
         let active: bool = self.store.snapshot(session_ref, |tx| {
             Ok(tx
                 .live_runs::<RunRecord>()?
@@ -285,6 +305,9 @@ impl Runner {
         let Some(host) = &session.host else {
             return Ok(());
         };
+        if !self.host_captured(session_ref, &session) {
+            return Ok(());
+        }
         let (pending, has_input) = self.store.snapshot(session_ref, |tx| {
             let mut pending = Vec::new();
             for mid in tx.pending_call_mids()? {

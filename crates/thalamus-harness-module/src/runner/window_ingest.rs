@@ -387,6 +387,17 @@ impl Runner {
                     }
                 }
                 let assigned = tx.ingest_window(&session, &inputs, None)?;
+                // A head's plugin sends messages only after a step has captured OpenCode's
+                // array, so its first non-empty batch reports the history OpenCode held
+                // before this module served the head. From then on the module may also
+                // read its own pending messages from the host (`host_captured`).
+                if observe && session.head && !inputs.is_empty() {
+                    let (_, mut state) = tx.transport()?;
+                    if state["host_captured"] != true {
+                        state["host_captured"] = json!(true);
+                        tx.put_transport(&state)?;
+                    }
+                }
                 let mut fresh = fresh;
                 for (at, message) in batch.messages.iter().enumerate() {
                     if !assigned.iter().any(|entry| entry.mid == message.mid) {
