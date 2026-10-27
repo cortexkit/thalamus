@@ -691,7 +691,7 @@ for (const uploadedMessage of [false, true]) test(uploadedMessage
   try {
     await connection.open();
     connection.enqueue({ lineage: "l", messages: [final], steps: [step] });
-    // Until the change this drain retried a refused request forever; bound the wait
+    // A drain that keeps retrying a refused request never finishes; bound the wait
     // so that failure reads as an assertion rather than a hung test.
     const until = Date.now() + 5000;
     while (connection.pendingRenders || !fixture.batches.some((batch) => batch.steps.length)) {
