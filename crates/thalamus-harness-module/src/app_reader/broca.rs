@@ -1136,10 +1136,18 @@ impl BrocaSource {
         let mut entries = Vec::new();
         let mut pruned_reasoning = Vec::new();
         let mut older = from > head.first_ordinal.unwrap_or(0);
+        // A runner declaring `rich_ui_stamp` adds each stamped assistant entry's stamp
+        // to the same read when asked; any other runner refuses the field, so it is
+        // asked for only where declared.
+        let stamped = self
+            .describe()
+            .await
+            .is_some_and(|describe| describe.declares("rich_ui_stamp"));
         while next < end {
             let request = ReadRequest::range(next)
                 .with_limit((end - next).min(u64::from(SOURCE_PAGE_LIMIT)))
-                .with_max_bytes(2_097_152);
+                .with_max_bytes(2_097_152)
+                .with_include_rich_ui(stamped);
             let value = self
                 .remote_read(
                     ReadOp::Read,
@@ -1724,6 +1732,7 @@ mod tests {
     mod held;
     mod live_frames;
     mod pruned_reasoning;
+    mod rich_ui;
     mod tool_outage_1027;
 
     use super::super::resolve::{Entorhinal, Network, NetworkChange};
@@ -1760,6 +1769,9 @@ mod tests {
         served.push(ops::SESSION_HEAD.into());
         if groups.contains(&"history_display") {
             served.push(ops::SESSION_HISTORY.into());
+        }
+        if groups.contains(&"rich_ui_stamp") && !served.iter().any(|op| op == ops::SESSION_READ) {
+            served.push(ops::SESSION_READ.into());
         }
         serde_json::to_value(
             RoleDescribe::new(vec![Major::new(PROVIDES, served, "alpha")], "fake-broca")

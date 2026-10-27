@@ -58,6 +58,11 @@ struct Entry {
     completed_at_ms: Option<i64>,
     #[serde(default)]
     client_message_id: Option<String>,
+    /// The run's rich UI stamp, which a runner declaring `rich_ui_stamp` adds to an
+    /// assistant entry when the read asks for it. Kept raw so a malformed stamp drops
+    /// only itself, never the page.
+    #[serde(default)]
+    rich_ui: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -477,6 +482,13 @@ fn project(
     {
         display["clientMessageId"] = json!(id);
     }
+    // Only assistant rows carry the stamp (llm-runner §9.17); the phone draws rich UI
+    // only for a stamped row and plain Markdown otherwise.
+    if message.entry.message.role == "assistant" {
+        if let Some(stamp) = message.entry.rich_ui.as_ref().and_then(rich_ui) {
+            display["richUi"] = stamp;
+        }
+    }
     Row {
         mid: message.entry.mid,
         ordinal: message.entry.ordinal,
@@ -487,6 +499,18 @@ fn project(
             .or(message.entry.written_at),
         display,
     }
+}
+
+/// A runner's rich UI stamp as the phone reads it, or `None` when the stamp is
+/// malformed (the contract's own validation), so the row is drawn without one.
+fn rich_ui(raw: &Value) -> Option<Value> {
+    let stamp =
+        serde_json::from_value::<cortexkit_role_llm_runner::rich_ui::RichUiStamp>(raw.clone())
+            .ok()?;
+    Some(json!({
+        "dialect": stamp.dialect(),
+        "catalogDigest": stamp.catalog_digest(),
+    }))
 }
 
 fn file_part(index: usize, raw: &Value) -> Value {
