@@ -1388,3 +1388,333 @@ async fn real_opencode1_re_encoded_image_attachment_completes_and_stays_readable
     manager.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// A head instance carries on a person's own session: the session is seeded into the
+/// head's folder from the person's OpenCode database, `harness.host_start` launches
+/// OpenCode 1.18.35 on that database in the session's own project folder with the plan's
+/// system text, `session.adopt` confirms the plan, and the owner's next turn reaches the
+/// model with the seeded history behind it. The head writes its attach file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs pinned OpenCode 1.18.35 in THALAMUS_OPENCODE_BIN; loopback fake model, no quota"]
+async fn real_opencode1_head_instance_resumes_a_seeded_session() {
+    let executable = std::env::var_os("THALAMUS_OPENCODE_BIN").expect("set THALAMUS_OPENCODE_BIN");
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut child = std::process::Command::new("python3")
+        .arg(repo.join("probes/opencode/mock_provider.py"))
+        .current_dir(repo.join("probes/opencode"))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port: u16 = line.trim().parse().unwrap();
+    assert_ne!(port, 9999);
+    let _model = Kill(child);
+    let url = format!("http://127.0.0.1:{port}/");
+    let provider = json!({"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":1_000_000,"output":8_000}}}}});
+    let root = crate::tests::scratch::scratch("real-head-instance");
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    // A head's project is a repository, as a person's projects are.
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&project)
+        .status()
+        .unwrap()
+        .success());
+
+    // The person's own OpenCode: one session in the project, with one finished turn.
+    let person = root.join("person");
+    for dir in ["home", "config/opencode", "data", "state", "cache"] {
+        std::fs::create_dir_all(person.join(dir)).unwrap();
+    }
+    std::fs::write(
+        person.join("config/opencode/opencode.json"),
+        json!({"model":"probe/probe","enabled_providers":["probe"],"provider":provider,
+            "autoupdate":false,"compaction":{"auto":false,"prune":false}})
+        .to_string(),
+    )
+    .unwrap();
+    // OpenCode 1.x installs its plugin package into each configuration directory before
+    // it serves, from the npm registry, unless the directory is already in the installed
+    // state the module seeds for its own hosts (host/config_dirs.rs). Seed it the same way.
+    let dependencies = json!({"@opencode-ai/plugin": "1.18.35"});
+    std::fs::create_dir_all(person.join("config/opencode/node_modules")).unwrap();
+    std::fs::write(
+        person.join("config/opencode/package.json"),
+        json!({"dependencies": dependencies}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        person.join("config/opencode/package-lock.json"),
+        json!({"lockfileVersion": 3, "requires": true,
+            "packages": {"": {"dependencies": dependencies}}})
+        .to_string(),
+    )
+    .unwrap();
+    let seed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let server = std::process::Command::new(&executable)
+        .args([
+            "serve",
+            "--port",
+            &seed_port.to_string(),
+            "--hostname",
+            "127.0.0.1",
+        ])
+        .current_dir(&project)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", person.join("home"))
+        .env("XDG_CONFIG_HOME", person.join("config"))
+        .env("XDG_DATA_HOME", person.join("data"))
+        .env("XDG_STATE_HOME", person.join("state"))
+        .env("XDG_CACHE_HOME", person.join("cache"))
+        .env("OPENCODE_SERVER_PASSWORD", "pw")
+        .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
+        .env("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true")
+        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+        .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true")
+        .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
+        .stdout(std::fs::File::create(root.join("seed.out")).unwrap())
+        .stderr(std::fs::File::create(root.join("seed.err")).unwrap())
+        .spawn()
+        .unwrap();
+    let server = Kill(server);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::net::TcpStream::connect(("127.0.0.1", seed_port)).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "seed OpenCode never listened"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("opencode:pw")
+    );
+    let base = format!("http://127.0.0.1:{seed_port}");
+    let directory = project.to_string_lossy().into_owned();
+    let query = format!("directory={directory}");
+    // Each step is bounded, and a timeout prints the seed server's own log, so a stall
+    // names itself instead of hanging the test.
+    async fn bounded<T>(what: &str, call: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(120), call)
+            .await
+            .unwrap_or_else(|_| panic!("{what} did not answer within 120 s"))
+    }
+    // OpenCode writes its own log under its data folder; the newest one says what a stalled
+    // server was waiting on.
+    let logs = person.join("data/opencode/log");
+    let seed_log = move || {
+        let newest = std::fs::read_dir(&logs)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .max();
+        let text = newest
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        text.lines()
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    eprintln!("head test: seed OpenCode listening");
+    let created = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        http(
+            &format!("{base}/session?{query}"),
+            Some(&auth),
+            "POST",
+            json!({}),
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("seed session create hung; seed stderr:\n{}", seed_log()));
+    let native = created["id"].as_str().expect("seed session id").to_owned();
+    eprintln!("head test: seed session {native}");
+    bounded(
+        "seed turn",
+        http(
+            &format!("{base}/session/{native}/message?{query}"),
+            Some(&auth),
+            "POST",
+            json!({"parts":[{"type":"text","text":"SEED_TURN say hi"}],
+                "model":{"providerID":"probe","modelID":"probe"}}),
+        ),
+    )
+    .await;
+    eprintln!("head test: seed turn finished");
+    drop(server);
+
+    // The head's folder holds a copy of that database, as the seeding step leaves it.
+    let head = root.join(crate::opencode::head_folder(
+        &thalamus_harness::contract::NativeSessionId(native.clone()),
+    ));
+    let data = head.join("data/opencode");
+    std::fs::create_dir_all(&data).unwrap();
+    for dir in [&head, &head.join("data"), &data] {
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    }
+    let source = std::fs::read_dir(person.join("data/opencode"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("opencode") && name.ends_with(".db")
+        })
+        .expect("seed database");
+    rusqlite::Connection::open(&source)
+        .unwrap()
+        .execute(
+            "VACUUM INTO ?1",
+            [data.join("opencode.db").to_string_lossy().as_ref()],
+        )
+        .unwrap();
+
+    let (store, ledger) = crate::tests::open(&root.join("store.db"));
+    let config = crate::opencode::Config {
+        allowed_roots: vec![root.clone()],
+        session_events: false,
+        executable: executable.clone().into(),
+        plugin: repo.join("opencode-plugin/thalamus/index.mjs"),
+        providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":provider}),
+        native_tools: Default::default(),
+        mc_ui: Default::default(),
+        heads: Default::default(),
+    };
+    let manager = Arc::new(
+        crate::opencode::Manager::new_with_store(
+            config,
+            root.clone(),
+            ledger.clone(),
+            Arc::new(crate::health::Health::default()),
+            Some(store.clone()),
+        )
+        .unwrap(),
+    );
+    let plans = super::tests::fakes::FakeProvider::with_modules(&["prefrontal-core"]);
+    plans
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "HEAD_PERSONA_TEXT".into());
+    let runner = Runner::new(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger,
+        manager.clone(),
+        Some(Arc::new(super::tests::fakes::ProviderHandle(plans))),
+    )
+    .unwrap();
+    manager.set_runner(&runner);
+    let mut binding = owner();
+    binding.identity = BindIdentity::new(&project, "opencode", &native);
+    let composition = json!({"providers": [{"provider":"prefrontal-core","tools":[]}],
+        "step_transform_items": []});
+    let plan = json!({
+        "tool_items": [],
+        "system_text_items": [{"provider":"prefrontal-core","preset":"head","params":{}}],
+        "step_transform_items": [],
+        "composition_digest":
+            cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap(),
+        "composition": composition,
+    });
+    let dispatch = |method: &'static str, params: Value| {
+        let runner = runner.clone();
+        let binding = binding.clone();
+        async move {
+            runner
+                .dispatch(
+                    &binding,
+                    json!({"method":method,"params":params})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .await
+                .map(|text| serde_json::from_str::<Value>(&text).unwrap())
+        }
+    };
+    let started = bounded(
+        "host start",
+        dispatch(
+            HOST_START_EXTENSION,
+            json!({"send_id":"start","plan":plan,"model":{"provider":"probe","model":"probe"}}),
+        ),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("host start refused: {refusal:?}"));
+    eprintln!("head test: host started {started}");
+    assert_eq!(started["started"], true, "{started}");
+    let adopted = dispatch("session.adopt", json!({"send_id":"adopt","plan":plan}))
+        .await
+        .unwrap_or_else(|refusal| panic!("adopt refused: {refusal:?}"));
+    assert_eq!(adopted["owner_bound"], true, "{adopted}");
+    assert_eq!(
+        adopted["applied_plan_digest"],
+        started["applied_plan_digest"]
+    );
+    eprintln!("head test: adopted");
+
+    let (_, status) = run_to_end(
+        &runner,
+        &binding,
+        json!({"prompt":"HEAD_TURN say hello","send_id":"turn"}),
+    )
+    .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let sent = requests_with(&http(&url, None, "GET", Value::Null).await, "HEAD_TURN");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let request = sent[0].to_string();
+    assert!(
+        request.contains("SEED_TURN"),
+        "the head's turn went out without the seeded history"
+    );
+    assert!(
+        request.contains("HEAD_PERSONA_TEXT"),
+        "the head's turn went out without the plan's system text"
+    );
+    assert_eq!(
+        env_line(&env_block(&sent[0]), "Working directory")
+            .map(|dir| std::fs::canonicalize(dir).unwrap()),
+        Some(std::fs::canonicalize(&project).unwrap()),
+        "the head did not run in its own project folder"
+    );
+    // The runner numbered the seeded history before the head's own turn, in OpenCode's
+    // order, rather than starting the head's history at its first new prompt.
+    let read = call(&runner, &binding, "session.read", json!({}))
+        .await
+        .to_string();
+    let (seeded, own) = (read.find("SEED_TURN"), read.find("HEAD_TURN"));
+    assert!(
+        seeded.is_some() && own.is_some() && seeded < own,
+        "session.read does not list the seeded turn before the head's own: {read}"
+    );
+    let attach: Value =
+        serde_json::from_slice(&std::fs::read(head.join("attach.json")).unwrap()).unwrap();
+    assert_eq!(attach["session"], native.as_str());
+    assert!(attach["url"]
+        .as_str()
+        .is_some_and(|u| u.starts_with("http")));
+    drop(runner);
+    manager.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}

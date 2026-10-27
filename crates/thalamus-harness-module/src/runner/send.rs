@@ -1344,7 +1344,7 @@ impl Runner {
         Ok(self.reply_for(&session, &send, run.as_ref()))
     }
 
-    /// `harness.host_start {send_id, plan, model, variant?}`: start the head instance for
+    /// `harness.host_start {send_id, plan, model}`: start the head instance for
     /// the native OpenCode session the route is bound to, from the database seeded into
     /// its head folder, and apply `plan` there exactly as first-send admission applies
     /// one. It records the caller as owner, writes no message and starts no run;
@@ -1363,7 +1363,7 @@ impl Runner {
             .clone();
         if let Some(name) = object
             .keys()
-            .find(|k| !matches!(k.as_str(), "send_id" | "plan" | "model" | "variant"))
+            .find(|k| !matches!(k.as_str(), "send_id" | "plan" | "model"))
         {
             return Err(Refusal::invalid(name.clone()));
         }
