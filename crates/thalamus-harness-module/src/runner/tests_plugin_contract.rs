@@ -62,12 +62,12 @@ import { connect } from './opencode-plugin/thalamus/shim/transport.mjs';
 import { CAPABILITIES, PLUGIN_VERSION } from './opencode-plugin/thalamus/transport.mjs';
 const [origin,token,sessionID,encoded]=process.argv.slice(1),raw=JSON.parse(encoded),settings={origin,token};
 const input=createInterface({input:process.stdin,terminal:false})[Symbol.asyncIterator]();
-const ack=[Promise.withResolvers(),Promise.withResolvers(),Promise.withResolvers()],ready=Promise.withResolvers();let count=0,cut;
+const ack=[Promise.withResolvers(),Promise.withResolvers()],ready=Promise.withResolvers(),nextAssigned=Promise.withResolvers();let count=0,cut;
 setTimeout(()=>{console.error('normal cut flow did not finish');process.exit(1)},15000).unref();
 const response=await fetch(origin+'/bridge/v2/admit',{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({protocol_version:2,request_id:randomUUID(),session_id:sessionID,plugin_version:PLUGIN_VERSION,opencode_version:'1.18.35',capabilities:CAPABILITIES})});
 assert.equal((await response.json()).decision,'allow');
 const fetchOriginal=globalThis.fetch;globalThis.fetch=async(...args)=>{const response=await fetchOriginal(...args);if(new URL(args[0]).pathname.endsWith('/cut'))cut=await response.clone().json();return response;};
-const shim=createShim({connect:(options,id,callbacks)=>connect(options,id,{...callbacks,push(change){callbacks.push(change);if(change.cut_ready)ready.resolve();},acknowledge(reply){callbacks.acknowledge(reply);ack[count++]?.resolve();}})});
+const shim=createShim({connect:(options,id,callbacks)=>connect(options,id,{...callbacks,push(change){callbacks.push(change);if(change.cut_ready)ready.resolve();},acknowledge(reply){callbacks.acknowledge(reply);if(reply.assigned?.some(({mid})=>mid==='msg_new_after_cut'))nextAssigned.resolve();ack[count++]?.resolve();}})});
 function labels(messages){const result={};for(const message of messages)for(const [part,p] of message.parts.entries()){const text=p.type==='tool'?p.state?.output:p.text;const tag=typeof text==='string'?text.match(/^§\d+§/):null;if(tag)result[`${message.info.id}/${part}`]=tag[0];}return result;}
 try {
  const first=structuredClone(raw);await shim.step(settings,sessionID,first);await ack[0].promise;
@@ -75,7 +75,9 @@ try {
  await ready.promise;const after=structuredClone(raw);await shim.step(settings,sessionID,after);await ack[1].promise;
  assert.ok(cut?.lineage);console.log(JSON.stringify({phase:'after',tags:labels(after),cut}));
  const next=JSON.parse((await input.next()).value);const messages=[...structuredClone(cut.native_pair),...structuredClone(raw.slice(1)),next];
- await shim.step(settings,sessionID,messages);await ack[2].promise;
+  // Cuts can enqueue control batches. Wait for this message's durable assignment,
+  // not an unrelated acknowledgement from the same transport.
+  await shim.step(settings,sessionID,messages);await nextAssigned.promise;
  console.log(JSON.stringify({phase:'next',tags:labels(messages)}));
 } finally {shim.forget(sessionID);process.stdin.destroy();}
 "#]).args([&bridge.url,&launch.token,&h.f.host.only(),&serde_json::to_string(&raw).unwrap()])
