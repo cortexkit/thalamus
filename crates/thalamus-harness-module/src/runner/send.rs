@@ -360,7 +360,7 @@ impl Runner {
 
     /// Whether the send's prompt has left the ledger for the host: handed over, landed
     /// or in doubt. A send the ledger still holds (behind a running turn) has not.
-    fn handed(&self, send: &SendRecord) -> bool {
+    pub(super) fn handed(&self, send: &SendRecord) -> bool {
         self.ledger
             .lock()
             .ok()

@@ -181,6 +181,9 @@ pub(super) struct RunMeta {
     #[serde(default)]
     pub held_calls: Vec<cortexkit_role_llm_runner::run::HeldCall>,
     pub run_id: String,
+    /// The send that started the run.
+    #[serde(default)]
+    pub send_id: String,
     /// Native input that owns the run's pushed step checkpoint.
     #[serde(default)]
     pub start_message: Option<String>,
@@ -927,17 +930,37 @@ impl Runner {
             meta = meta.with_head(head.to_head());
         }
         let runs: Vec<RunMeta> = self.store.read(&session_ref, |tx| tx.run_summaries())?;
-        if let Some(run) = runs.iter().rev().find(|r| {
-            r.lineage == session.lineage && !matches!(r.state.as_str(), "pending" | "retracted")
-        }) {
+        // The most recent run is the newest one that has started. A run whose own send
+        // the host already has (handed over, landed or in doubt) has started even while
+        // its record still says `pending`, as its send's reply and `run.status` answer:
+        // `active`. Only a run still waiting in the ledger behind another is skipped.
+        // Without this, a run whose landing observation has not caught up (a window
+        // session's head does not observe the host) would let an earlier, finished run
+        // stand for it, so a turn waiting on a held call would read as completed.
+        for run in runs
+            .iter()
+            .rev()
+            .filter(|r| r.lineage == session.lineage && r.state != "retracted")
+        {
+            let state = if run.state == "pending" {
+                let send: Option<SendRecord> =
+                    self.store.read(&session_ref, |tx| tx.send(&run.send_id))?;
+                if !send.is_some_and(|send| self.handed(&send)) {
+                    continue;
+                }
+                cortexkit_role_llm_runner::run::states::ACTIVE.to_owned()
+            } else {
+                run.state.clone()
+            };
             meta = meta.with_last_run_state(LastRunState {
                 run_id: run.run_id.clone(),
-                state: run.state.clone(),
+                state,
                 reason: run.reason.clone(),
             });
             if let Some(error) = last_run_error(run) {
                 meta = meta.with_last_run_error(error);
             }
+            break;
         }
         Ok(serde_json::to_value(meta).expect("head is JSON"))
     }

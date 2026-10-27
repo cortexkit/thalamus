@@ -1416,3 +1416,39 @@ async fn open_batch_and_oversize_refusal_answer_store_busy_when_the_writer_stays
     assert!(refusal.is_null(), "{refusal}");
     f.runner.open(&key()).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_run_waiting_on_a_held_call_is_the_heads_active_run_while_the_window_is_open() {
+    // The opening run finishes, and the shim's window is open: session.head then
+    // answers from the stored records without observing the host.
+    let f = fixture();
+    let opening = call(&f, "session.send", send("opening", "opening")).await;
+    f.host.answer(&f.host.only(), "opening answer", None);
+    f.observe(&key()).await;
+    let head = call(&f, "session.head", json!({})).await;
+    assert_eq!(head["last_run_state"]["run_id"], opening["run_id"], "{head}");
+    assert_eq!(head["last_run_state"]["state"], "completed", "{head}");
+    f.runner.open(&key()).await.unwrap();
+    // The owner's next turn reaches the host, whose model step asks for a tool call the
+    // host holds. The landing has not been confirmed yet, as while OpenCode's prompt
+    // POST is still being checked against its history.
+    *f.host.hold_next_handoff.lock().unwrap() = true;
+    let held_turn = call(&f, "session.send", send("held turn", "held-turn")).await;
+    assert_eq!(held_turn["state"], "active", "{held_turn}");
+    *f.host.held.lock().unwrap() = vec![cortexkit_role_llm_runner::run::HeldCall::new(
+        "held-call",
+        "read",
+        "aft",
+        "consent",
+        123,
+    )];
+    let status = call(&f, "run.status", json!({"run_id": held_turn["run_id"]})).await;
+    assert_eq!(status["state"], "active", "{status}");
+    // The session's most recent run is the held one, and it is not finished.
+    let head = call(&f, "session.head", json!({})).await;
+    assert_eq!(
+        head["last_run_state"]["run_id"], held_turn["run_id"],
+        "session.head names an earlier run while the held turn runs: {head}"
+    );
+    assert_eq!(head["last_run_state"]["state"], "active", "{head}");
+}
