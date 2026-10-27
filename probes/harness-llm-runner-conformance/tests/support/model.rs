@@ -13,6 +13,10 @@ pub use user_commands::UserCommandScript;
 #[path = "held.rs"]
 pub mod held;
 
+/// Placeholder for a Setup checkpoint's `cut` in a scripted answer: replaced with the
+/// `newest` message the Setup request names when it arrives.
+pub const NEWEST_CUT: &str = "@setup-newest@";
+
 #[derive(Default)]
 pub struct State {
     pub held: BTreeMap<String, held::HeldScript>,
@@ -382,6 +386,16 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                     Some(answer) => {
                         let mut answer = answer.clone();
                         answer["request_id"] = json!(request_id);
+                        if answer["checkpoint"]["cut"] == NEWEST_CUT {
+                            match setup["newest"]["mid"].as_str() {
+                                Some(mid) => answer["checkpoint"]["cut"] = json!(mid),
+                                // A checkpoint needs a cut; a Setup naming no newest
+                                // message gets none, as the fixture describes.
+                                None => {
+                                    return Err("a checkpoint Setup named no newest message".into())
+                                }
+                            }
+                        }
                         Ok((answer.to_string(), "application/json"))
                     }
                 }

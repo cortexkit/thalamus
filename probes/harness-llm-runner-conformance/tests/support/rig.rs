@@ -184,7 +184,12 @@ async fn wait_file(path: &Path) -> Result<(), HarnessError> {
         }
     })
     .await
-    .map_err(|timeout| error(format!("timed out waiting for {}: {timeout}", path.display())))
+    .map_err(|timeout| {
+        error(format!(
+            "timed out waiting for {}: {timeout}",
+            path.display()
+        ))
+    })
 }
 
 pub struct Instance {
@@ -276,10 +281,9 @@ const ANTHROPIC_PROVIDER: &str = "conformance-anthropic";
 /// The kit's scripted Setup answer as compaction-provider/v1 JSON, its replacement
 /// texts translated to OpenCode user messages; `None` fails the call.
 fn setup_answer(setup: &cortexkit_role_llm_runner_conformance::CompactionSetup) -> Option<Value> {
-    use cortexkit_role_llm_runner_conformance::CompactionSetup;
-    match setup {
-        CompactionSetup::Unavailable => None,
-        CompactionSetup::Ready(message) => Some(json!({
+    use cortexkit_role_llm_runner_conformance::{CompactionMessage, CompactionSetup};
+    let ready = |message: &CompactionMessage| {
+        json!({
             "answer": "ready",
             "initial": {
                 "compaction_id": message.compaction_id,
@@ -290,7 +294,23 @@ fn setup_answer(setup: &cortexkit_role_llm_runner_conformance::CompactionSetup) 
                     "parts": [{"type": "text", "text": text}]
                 })).collect::<Vec<_>>()
             }
-        })),
+        })
+    };
+    match setup {
+        CompactionSetup::Unavailable => None,
+        CompactionSetup::Ready(message) => Some(ready(message)),
+        // The checkpoint's cut is the message the Setup request names as `newest`, which
+        // is known only when that request arrives: the scripted model fills it in then
+        // (`model::NEWEST_CUT`).
+        CompactionSetup::ReadyWithCheckpoint {
+            initial,
+            tag_checkpoint,
+        } => {
+            let mut answer = ready(initial);
+            answer["checkpoint"] =
+                json!({"tag_checkpoint": tag_checkpoint, "cut": model::NEWEST_CUT});
+            Some(answer)
+        }
         CompactionSetup::Refuse {
             code,
             reason,
@@ -303,7 +323,7 @@ fn setup_answer(setup: &cortexkit_role_llm_runner_conformance::CompactionSetup) 
             Some(answer)
         }
         // Unsupported Setup fixtures fail the provider call rather than inventing
-        // an answer. Checkpoint and cache-lifetime handling need their own hooks.
+        // an answer. Cache-lifetime handling needs its own hook.
         _ => None,
     }
 }

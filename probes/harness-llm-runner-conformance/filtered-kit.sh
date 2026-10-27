@@ -21,7 +21,7 @@ cp "$probe/Cargo.lock" "$work/original.lock"
 cleanup() {
     cp "$work/original.lock" "$probe/Cargo.lock"
     python3 - "$work/scratch" "$evidence" <<'PY'
-import json, pathlib, re, sys
+import json, os, pathlib, re, sys
 root, evidence = map(pathlib.Path, sys.argv[1:])
 selected = []
 holds = {}
@@ -44,6 +44,16 @@ for path in root.rglob('*'):
         selected.append(f'cut trace unavailable for {path.relative_to(root)}: {error}')
 text = '\n'.join(selected).replace(str(root), '<scratch>') + '\n'
 (evidence / 'cut-trace.log').write_text(text)
+# KIT_KEEP_LOGS=1 keeps every log file the case scratch held (the harness module's
+# included), since the scratch is removed below.
+if os.environ.get('KIT_KEEP_LOGS') == '1':
+    import shutil
+    kept = evidence / 'logs'
+    for path in root.rglob('*'):
+        if path.is_file() and not path.is_symlink() and ('.log' in path.name or 'stderr' in path.name or 'logs' in path.parts):
+            target = kept / path.relative_to(root)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
 print('FILTERED_KIT_CUT_TRACE ' + text, flush=True)
 print('FILTERED_KIT_LONGEST_LOCK_HOLDS_US ' + json.dumps(holds, sort_keys=True), flush=True)
 PY
