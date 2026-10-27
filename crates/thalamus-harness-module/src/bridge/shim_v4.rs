@@ -707,7 +707,13 @@ pub(super) async fn exchange(
     let result = serve.await;
     let mut reply = match result {
         Ok(value) => value,
-        Err(reason) => json!({"accepted":false,"reason":reason}),
+        Err(reason) => {
+            // The plugin retries most refusals quietly, so this is the one place a
+            // stalled session shows which request the module keeps refusing, and why.
+            tracing::info!(target: "thalamus-harness.window", session = %session_ref, path,
+                refusal = reason, "bridge request refused");
+            json!({"accepted":false,"reason":reason})
+        }
     };
     // Every successful open and watch reply carries the full tool gate record, built
     // after the reply's state was read, so the plugin always holds the newest facts.
