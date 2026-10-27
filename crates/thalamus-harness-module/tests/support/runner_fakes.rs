@@ -239,7 +239,8 @@ impl Route for FakeRoute {
                 .cloned()
                 .unwrap_or_default();
             // A real provider serves its tools in the same reply, and the text's
-            // `tool_names` are exactly those tools (prefrontal-core's `answer_body`).
+            // `tool_names` are exactly those tools; prefrontal-core builds its answer
+            // that way.
             let mut names: Vec<String> = tools.iter().map(|(n, _)| n.clone()).collect();
             names.sort();
             answer["system_text"] = json!({

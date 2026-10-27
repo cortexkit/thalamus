@@ -1469,10 +1469,11 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
             "path": {"cwd": directory, "root": directory}, "cost": 0,
             "tokens": {"input": 10, "output": 2, "reasoning": 0,
                 "cache": {"read": 0, "write": 0}}, "finish": "stop"});
-        // Standalone Magic Context records a fold as a user message with a `compaction`
-        // part followed by this `summary` reply from provider `magic-context`. Its
-        // `offline move-session` command, which moves a session to mode 3, accepts only
-        // that shape as the boundary.
+        // Standalone Magic Context (the OpenCode plugin, before a session is served by a
+        // runner) records a fold as a user message with a `compaction` part followed by
+        // this `summary` reply from provider `magic-context`. ck-mc's
+        // `offline move-session` command, which hands such a session over to compaction
+        // through a runner, accepts only that shape as the boundary.
         if summary {
             info["summary"] = json!(true);
             info["providerID"] = json!("magic-context");

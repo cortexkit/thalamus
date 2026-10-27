@@ -2541,8 +2541,9 @@ fn print_head_diagnostics(rig: &mc_rig::Rig, head: &Path) {
     }
 }
 
-/// A head that standalone Magic Context already compacted moves to mode 3 and starts on
-/// this runner, end to end. Magic Context's fixture holds standalone state for one
+/// A head that standalone Magic Context (its OpenCode plugin) already compacted moves to
+/// compaction through this runner (ck-mc's `offline move-session`) and starts on it,
+/// end to end. Magic Context's fixture holds standalone state for one
 /// session (40 tags, one summary through its marker). OpenCode's own `opencode import`
 /// writes that session, Magic Context's real `offline move-session` moves it, and the
 /// runner then starts the head from its copied database, as `harness.host_start` does
