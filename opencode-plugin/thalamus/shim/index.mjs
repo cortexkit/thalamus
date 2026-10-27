@@ -464,7 +464,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
           const replay = () => {
             const input = state.window.replay();
             const messages = new Map(input.messages.map((m) => [m.mid, m]));
-            const queued = [...state.pendingMessages.values()].filter((message) => !messages.has(message.mid)).sort(hostOrder);
+            const queued = state.window.started ? [...state.pendingMessages.values()].filter((message) => !messages.has(message.mid)).sort(hostOrder) : [];
             for (const message of queued) messages.set(message.mid, message);
             return { lineage: state.window.lineage,
               messages: [...messages.values()].filter((message) => !uncommittedNative.has(message.mid)).concat(live()),
@@ -473,13 +473,20 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
           const messages = [...(batch.messages ?? [])];
           // Enqueue only newly finished events. The asynchronous retry drain can
           // inspect unacknowledged entries without making each event scan them.
+          // Ordinals follow OpenCode's order, and an event names one message without the
+          // host messages before it. Until a model hook has captured OpenCode's array in this
+          // process (a head's or relaunched host's first step), the window cannot tell
+          // whether older host history precedes the event's message, so event-learned
+          // messages wait; that first step reports them in order with everything before them.
           const fresh = [];
-          for (const [mid, entry] of state.newEvents) {
-            cost?.eventCandidates?.increment();
-            if (!state.queuedEvents.has(mid)) { fresh.push(entry); state.queuedEvents.add(mid); }
+          if (state.window.started) {
+            for (const [mid, entry] of state.newEvents) {
+              cost?.eventCandidates?.increment();
+              if (!state.queuedEvents.has(mid)) { fresh.push(entry); state.queuedEvents.add(mid); }
+            }
+            state.newEvents.clear();
           }
           for (const entry of fresh.sort(hostOrder)) messages.push(entry);
-          state.newEvents.clear();
           state.connection.enqueue({ lineage: state.window.lineage, messages: messages.filter((message) => !uncommittedNative.has(message.mid)).concat(live()),
             steps: [...evidence(batch.steps ?? []), ...extra], ...(refusal ? { refusal } : {}), replay });
         };

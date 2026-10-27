@@ -499,6 +499,9 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
   }
 
   return {
+    // Whether a model hook has captured OpenCode's message array since this window opened.
+    // Until then the window cannot know which host messages precede one an event reports.
+    get started() { return started; },
     resynced() { started = false; prepared = null; },
     installCut(messages, state) {
       const first = state.cut.first_mid ? messages.findIndex((message) => midOf(message) === state.cut.first_mid) : messages.findIndex((message) => midOf(message) === state.cut.head?.mid) + 1;
