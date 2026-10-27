@@ -136,6 +136,28 @@ async fn an_old_line_step_does_not_acknowledge_an_unactivated_cut() {
 }
 
 #[tokio::test]
+async fn a_partial_native_suffix_snapshot_cannot_commit_a_gapped_window() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    h.read().await;
+    cut(&h, 1, 0).await;
+    h.f.call(&owner(), "session.send", send("later input", "later" )).await.unwrap();
+    h.f.host.answer(&h.f.host.only(), "later answer", None);
+    let page = h.read().await;
+    let last = page["messages"].as_array().unwrap().last().unwrap()["message"].clone();
+    let pair = h.f.host.session(|host| host.markers[0].clone());
+    let key = h.session_ref();
+    let session = h.f.runner.session(&key).unwrap().unwrap();
+    let result = h.f.runner.batch(&key, Batch {
+        lineage: session.lineage.clone(), base: None, messages: vec![], steps: vec![], refusal: None,
+        resync: Some(json!({"reason":"removed","messages":[pair[0],pair[1],last]})),
+    }).await;
+    assert!(result.is_err() || result.as_ref().is_ok_and(|ack| ack.staged), "partial suffix snapshot was committed: {result:?}");
+    assert_eq!(h.f.runner.session(&key).unwrap().unwrap().lineage, session.lineage);
+    assert_eq!(h.read().await["messages"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn an_empty_reverted_window_keeps_descent_for_its_first_notice() {
     let h = compaction_tests::hosted();
     h.admit().await;
@@ -161,7 +183,7 @@ async fn an_empty_reverted_window_keeps_descent_for_its_first_notice() {
 
 #[tokio::test]
 async fn native_order_two_cut_revert_keeps_the_previous_cut() {
-    let h = compaction_tests::hosted();
+    let mut h = compaction_tests::hosted();
     h.admit().await;
     let key = h.session_ref();
     h.read().await;
@@ -172,7 +194,7 @@ async fn native_order_two_cut_revert_keeps_the_previous_cut() {
     h.f.runner.open(&key).await.unwrap();
     let original = h.read().await;
     let previous_head = original["messages"][1]["mid"].clone();
-    let revert_mid = original["messages"][3]["mid"].as_str().unwrap().to_owned();
+    let revert_mid = original["messages"][2]["mid"].as_str().unwrap().to_owned();
     for (version, through) in [(1, 1), (2, 3)] {
         let page = h.read().await;
         let entries = page["messages"].as_array().unwrap();
@@ -211,6 +233,11 @@ async fn native_order_two_cut_revert_keeps_the_previous_cut() {
     let head = h.f.runner.head(&owner(), &json!({})).await.unwrap();
     assert_eq!(head["first_ordinal"], 2, "{head}");
     assert_eq!(head["cut"]["mid"], previous_head);
+    assert!(h.read().await["messages"].as_array().unwrap().is_empty());
+    h.restart();
+    let reopened = h.f.runner.head(&owner(), &json!({})).await.unwrap();
+    assert_eq!(reopened["first_ordinal"], 2);
+    assert_eq!(reopened["cut"]["mid"], previous_head);
 }
 
 #[tokio::test]
