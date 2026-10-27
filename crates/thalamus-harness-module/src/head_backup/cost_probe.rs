@@ -153,6 +153,7 @@ impl Probe {
                 heads: self.heads.clone(),
                 local_identities: identities.values().cloned().collect(),
                 identities,
+                skipped: Vec::new(),
             },
             crate::now().0 / 1000,
         )?;

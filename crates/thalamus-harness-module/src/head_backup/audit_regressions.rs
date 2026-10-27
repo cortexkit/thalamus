@@ -1228,6 +1228,7 @@ fn former_head_prunes_only_after_authoritative_absence_and_full_durability() {
         heads: Vec::new(),
         identities: HashMap::new(),
         local_identities: HashSet::new(),
+        skipped: Vec::new(),
     };
     f.backup
         .upload(&reference, &mut f.state(), &f.door())
@@ -1321,6 +1322,7 @@ fn a_pruned_stream_stays_pruned_in_a_copy_taken_before_the_prune() {
         heads: Vec::new(),
         identities: HashMap::new(),
         local_identities: HashSet::new(),
+        skipped: Vec::new(),
     };
     f.backup
         .upload(&reference, &mut f.state(), &f.door())

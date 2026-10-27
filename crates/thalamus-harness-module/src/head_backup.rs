@@ -110,6 +110,7 @@ pub trait HeadSource: Send + Sync {
             heads,
             identities,
             local_identities,
+            skipped: Vec::new(),
         })
     }
     fn move_heads(&self) -> Result<Vec<MoveHead>> {
@@ -127,6 +128,17 @@ pub struct HeadListing {
     pub heads: Vec<Head>,
     pub identities: HashMap<String, String>,
     pub local_identities: HashSet<String>,
+    /// Local registry heads the source could not turn into a [`Head`]. A pass
+    /// reports those it backed up before as no longer listed.
+    pub skipped: Vec<SkippedHead>,
+}
+/// A local registry head left out of a listing, and why.
+pub struct SkippedHead {
+    /// The head's registry identity (core's agent id), the same value a listed
+    /// head has in `identities` and `local_identities`.
+    pub identity: String,
+    pub name: String,
+    pub reason: String,
 }
 pub struct UnavailableHeadSource;
 impl HeadSource for UnavailableHeadSource {
@@ -164,6 +176,8 @@ struct Runtime {
     /// Engram's last answer to the trimming probe and when it was asked.
     trimming: Option<(u64, checkpoints::Trimming)>,
     trimming_unavailable_logged: bool,
+    /// Heads backed up before that the last listing left out, for status.
+    unlisted: Vec<Value>,
 }
 pub(crate) struct Backup {
     store: Arc<SqliteStore>,
@@ -252,6 +266,7 @@ impl Backup {
                 notices: notices::Notices::default(),
                 trimming: None,
                 trimming_unavailable_logged: false,
+                unlisted: Vec::new(),
             }),
             reference_locks,
         };
@@ -663,7 +678,13 @@ impl Backup {
     ) -> std::result::Result<Value, ErrorBody> {
         if request.op() == Op::Status {
             let mut status = run(ledger, door)?;
-            status["head_backup"] = serde_json::json!({"paused":self.pause_status().map_err(unavailable)?,"retrying":self.retry_status().map_err(unavailable)?,"recovering":self.recovery_status().map_err(unavailable)?});
+            let unlisted = self
+                .runtime
+                .lock()
+                .map_err(|_| unavailable("head_backup_mutex_poisoned"))?
+                .unlisted
+                .clone();
+            status["head_backup"] = serde_json::json!({"paused":self.pause_status().map_err(unavailable)?,"retrying":self.retry_status().map_err(unavailable)?,"recovering":self.recovery_status().map_err(unavailable)?,"unlisted":unlisted});
             return Ok(status);
         }
         let mut refs: Vec<_> = request

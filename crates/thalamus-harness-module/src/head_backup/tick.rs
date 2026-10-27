@@ -29,6 +29,7 @@ impl Backup {
         };
         let listing = source.listing()?;
         self.retain_heads(&listing, now)?;
+        self.record_unlisted(&listing)?;
         let heads = listing.heads;
         let native: Vec<_> = heads
             .iter()

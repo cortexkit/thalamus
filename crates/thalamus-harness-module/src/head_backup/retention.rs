@@ -46,6 +46,30 @@ impl Backup {
         }
         Ok(())
     }
+    /// Records, for status, each head this store has backed up whose registry
+    /// row the listing could no longer read as a head: a residence that changed
+    /// harness, address or state stops its backup, and that must be visible by
+    /// name rather than only in a log line. The stream itself is kept.
+    pub(super) fn record_unlisted(&self, listing: &HeadListing) -> Result<()> {
+        let mut unlisted = Vec::new();
+        for skipped in &listing.skipped {
+            let references: Vec<String> = self.store.with_conn(|c| {
+                let mut q =
+                    c.prepare("SELECT ref FROM hb_retention WHERE identity=?1 ORDER BY ref")?;
+                let rows = q.query_map([&skipped.identity], |r| r.get(0))?;
+                rows.collect()
+            })?;
+            for reference in references {
+                unlisted.push(serde_json::json!({"name":skipped.name,"ref":reference,"reason":skipped.reason}));
+            }
+        }
+        unlisted.sort_by(|a, b| a["ref"].as_str().cmp(&b["ref"].as_str()));
+        self.runtime
+            .lock()
+            .map_err(|_| "head_backup_mutex_poisoned")?
+            .unlisted = unlisted;
+        Ok(())
+    }
     fn prune_head(&self, reference: &str) -> Result<()> {
         let fences: Vec<(String,String)> = self.store.with_conn(|c| {
             let mut q = c.prepare("SELECT s.record,COALESCE(m.step,'unknown') FROM harness_agent_session s JOIN harness_agent_fence f ON f.session=s.session LEFT JOIN harness_agent_move m ON m.cut=f.cut")?;

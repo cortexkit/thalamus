@@ -318,7 +318,19 @@ impl<Q: Queries, R: RootResolver> CoreHeads<Q, R> {
                         }
                         heads.push(head);
                     }
-                    Err(e) => self.skip(&agent, &e.to_string()),
+                    Err(e) => {
+                        let reason = e.to_string();
+                        if let Some(listing) = listing.as_deref_mut() {
+                            if listing.local_identities.contains(&agent.agent_id) {
+                                listing.skipped.push(SkippedHead {
+                                    identity: agent.agent_id.clone(),
+                                    name: agent.name.clone(),
+                                    reason: reason.clone(),
+                                });
+                            }
+                        }
+                        self.skip(&agent, &reason);
+                    }
                 }
             }
             match page.next_cursor {
@@ -349,6 +361,7 @@ impl<Q: Queries, R: RootResolver> HeadSource for CoreHeads<Q, R> {
             heads: Vec::new(),
             identities: HashMap::new(),
             local_identities: HashSet::new(),
+            skipped: Vec::new(),
         };
         listing.heads = self
             .load_heads(false, Some(&mut listing))?
