@@ -252,9 +252,42 @@ impl HostApi {
     }
 }
 
-pub async fn commands(root: &Path, name: &str) -> Result<Vec<String>, HarnessError> {
+/// The names in the private host's native command menu that the runner registered.
+///
+/// The kit asks for the commands a runner listed in its host's menu. OpenCode's
+/// `GET /command` answers with the whole menu, which also holds the host's own
+/// built-ins (`init`, `review`) and its installed skills; no runner registered
+/// those. llm-runner CONTRACT §9.10 allows a runner exactly two menu forms for a
+/// command frozen in the session's baseline: its own `name`, or
+/// `<module>-<name>` when that name is already taken. A menu entry is therefore
+/// counted as the runner's when it is a frozen name, or ends in `-<name>` for
+/// one. Any prefix counts, not only the declaring provider's, so a runner that
+/// qualified a command with the wrong module is still caught.
+pub async fn runner_commands(
+    root: &Path,
+    name: &str,
+    frozen: &[cortexkit_role_llm_runner::user_commands::FrozenUserCommand],
+) -> Result<Vec<String>, HarnessError> {
     let api = HostApi::open(root, name)?;
-    command_names(&api.request_path("GET", "/command", "").await?)
+    runner_command_names(&api.request_path("GET", "/command", "").await?, frozen)
+}
+
+fn runner_command_names(
+    menu: &Value,
+    frozen: &[cortexkit_role_llm_runner::user_commands::FrozenUserCommand],
+) -> Result<Vec<String>, HarnessError> {
+    let registered = |name: &str| {
+        frozen.iter().any(|command| {
+            name == command.command.name
+                || name
+                    .strip_suffix(&command.command.name)
+                    .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('-'))
+        })
+    };
+    Ok(command_names(menu)?
+        .into_iter()
+        .filter(|name| registered(name))
+        .collect())
 }
 
 fn command_names(value: &Value) -> Result<Vec<String>, HarnessError> {
@@ -284,6 +317,40 @@ fn native_command_observation_rejects_missing_or_malformed_menus() {
         ["init", "ctx-status", "conformance-tools-ctx-wrapup"]
     );
     assert!(command_names(&json!([])).unwrap().is_empty());
+}
+
+/// OpenCode 1.18.35's menu as a fresh private host serves it: two built-in
+/// commands and one bundled skill, none registered by the runner.
+#[test]
+fn native_command_observation_reports_only_runner_registered_names() {
+    let frozen: Vec<cortexkit_role_llm_runner::user_commands::FrozenUserCommand> =
+        serde_json::from_value(json!([
+            {"provider":"conformance-tools","name":"ctx-status","description":"status"},
+            {"provider":"conformance-tools","name":"ctx-wrapup","description":"wrap up"}
+        ]))
+        .unwrap();
+    let host = json!([
+        {"name":"init","source":"command"},
+        {"name":"review","source":"command","subtask":true},
+        {"name":"customize-opencode","source":"skill"}
+    ]);
+    assert!(runner_command_names(&host, &frozen).unwrap().is_empty());
+    // A frozen name and any module-qualified alias of one are the runner's;
+    // the host's own entries around them are still left out.
+    let mut leaked = host.as_array().unwrap().clone();
+    leaked.push(json!({"name":"ctx-status"}));
+    leaked.push(json!({"name":"conformance-tools-ctx-wrapup"}));
+    leaked.push(json!({"name":"other-module-ctx-wrapup"}));
+    leaked.push(json!({"name":"-ctx-wrapup"}));
+    leaked.push(json!({"name":"ctx-statusx"}));
+    assert_eq!(
+        runner_command_names(&Value::Array(leaked), &frozen).unwrap(),
+        ["ctx-status", "conformance-tools-ctx-wrapup", "other-module-ctx-wrapup"]
+    );
+    // Without frozen commands nothing in the menu can be the runner's, but a
+    // malformed menu is still an error rather than an empty observation.
+    assert!(runner_command_names(&host, &[]).unwrap().is_empty());
+    assert!(runner_command_names(&json!([{}]), &frozen).is_err());
 }
 
 /// Ask the private native host to undo, without editing either history store.

@@ -614,8 +614,12 @@ renderer to write a separate canonical-input capture: the rebuilt step path's
 requests reach the same loopback provider directly. Host-menu observations are
 real, not an assumed empty list: after a fresh `session.head`, the adapter queries
 the private OpenCode server's authenticated `GET /command` endpoint directly.
-It preserves every returned command name, without filtering out unfamiliar
-provider-qualified aliases. The endpoint is pinned in OpenCode v1.18.35's
+That endpoint returns the whole menu, including OpenCode's own `init` and
+`review` commands and its bundled `customize-opencode` skill, which no runner
+registered. The kit's observation is the commands the runner listed, so the
+adapter reports a menu name only when it is a command frozen in the session's
+`session.baseline`, or ends in `-<name>` for one (§9.10's `<module>-<name>`
+alias, under any module prefix). The endpoint is pinned in OpenCode v1.18.35's
 `packages/opencode/src/server/routes/instance/httpapi/groups/instance.ts`;
 its response is an array of `Command.Info` objects. Observations contain names
 only, never server credentials. Missing, malformed, or failed API observations

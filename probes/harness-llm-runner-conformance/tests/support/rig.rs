@@ -728,7 +728,19 @@ impl LlmRunnerSubject for Subject {
             Ok(cortexkit_role_llm_runner_conformance::Reply::Response(_)) => {}
             other => return Err(error(format!("host observation read failed: {other:?}"))),
         }
-        let host_commands = native::commands(&root, session).await?;
+        // The frozen commands name what the runner could have put in the menu;
+        // the host's own built-ins and skills are not the runner's registrations.
+        let frozen = match route.request("session.baseline", json!({})).await {
+            Ok(cortexkit_role_llm_runner_conformance::Reply::Response(value)) => {
+                serde_json::from_value::<cortexkit_role_llm_runner::baseline::BaselineReply>(value)
+                    .map_err(|e| error(format!("baseline for the menu observation: {e}")))?
+                    .baseline
+                    .ok_or_else(|| error("no frozen baseline for the menu observation"))?
+                    .user_commands
+            }
+            other => return Err(error(format!("baseline read failed: {other:?}"))),
+        };
+        let host_commands = native::runner_commands(&root, session, &frozen).await?;
         let (calls, requests) = {
             let state = self.model.shared.0.lock().unwrap();
             let calls = state
