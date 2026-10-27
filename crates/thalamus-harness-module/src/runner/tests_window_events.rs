@@ -1322,3 +1322,97 @@ async fn a_body_limit_refusal_batch_ends_the_waiting_run_by_name() {
         "body_limit"
     );
 }
+
+/// An empty batch on the session's current lineage, as the shim sends one.
+fn empty_batch(f: &Fixture) -> Batch {
+    Batch {
+        lineage: f.runner.session(&key()).unwrap().unwrap().lineage,
+        base: None,
+        messages: vec![],
+        steps: vec![],
+        refusal: None,
+        resync: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_and_batch_refuse_session_busy_when_the_lock_stays_held() {
+    use crate::bridge::shim_v4::{SESSION_BUSY, SESSION_LOCK_WAIT};
+    let f = fixture();
+    active(&f).await;
+    let rows = f.host.session(|s| s.rows.len());
+    let held = f.runner.lock(&key()).await;
+    let started = tokio::time::Instant::now();
+    // A request without a deadline would wait for the held lock forever; this bound
+    // turns that into a failure instead of a hung test.
+    assert_eq!(
+        tokio::time::timeout(SESSION_LOCK_WAIT * 3, f.runner.open(&key()))
+            .await
+            .expect("OPEN waited past its deadline")
+            .err(),
+        Some(SESSION_BUSY)
+    );
+    assert_eq!(started.elapsed(), SESSION_LOCK_WAIT);
+    let batch = empty_batch(&f);
+    assert_eq!(
+        tokio::time::timeout(SESSION_LOCK_WAIT * 3, f.runner.batch(&key(), batch))
+            .await
+            .expect("BATCH waited past its deadline")
+            .err(),
+        Some(SESSION_BUSY)
+    );
+    assert_eq!(started.elapsed(), SESSION_LOCK_WAIT * 2);
+    drop(held);
+    // Once the lock is free both are served again.
+    f.runner.open(&key()).await.unwrap();
+    f.runner.batch(&key(), empty_batch(&f)).await.unwrap();
+    assert_eq!(f.host.session(|s| s.rows.len()), rows);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_batch_and_oversize_refusal_answer_store_busy_when_the_writer_stays_held() {
+    use crate::bridge::shim_v4::{STORE_BUSY, STORE_WAIT};
+    let f = fixture();
+    active(&f).await;
+    let pending_batch = empty_batch(&f);
+    // Another writer holds the store's single connection past the bridge's wait.
+    let (holding, held) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let store = f.store.clone();
+    let holder = std::thread::spawn(move || {
+        store
+            .with_conn(|_| {
+                holding.send(()).unwrap();
+                released.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    held.recv().unwrap();
+    let started = std::time::Instant::now();
+    let session = key();
+    let (opened, batched, refused) = tokio::join!(
+        f.runner.open(&session),
+        f.runner.batch(&session, pending_batch),
+        f.runner.refuse_message(&session, "m", "message_too_large"),
+    );
+    let waited = started.elapsed();
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert_eq!(opened.err(), Some(STORE_BUSY));
+    assert_eq!(batched.err(), Some(STORE_BUSY));
+    assert_eq!(refused.err(), Some(STORE_BUSY));
+    // OPEN and BATCH share the session lock, so the second waits behind the first.
+    assert!(
+        waited >= STORE_WAIT && waited < STORE_WAIT * 2 + std::time::Duration::from_secs(3),
+        "{waited:?}"
+    );
+    // The oversize refusal was never recorded.
+    let refusal = f
+        .runner
+        .store
+        .snapshot(&key(), |tx| Ok(tx.transport()?.1["refusal"].clone()))
+        .unwrap();
+    assert!(refusal.is_null(), "{refusal}");
+    f.runner.open(&key()).await.unwrap();
+}

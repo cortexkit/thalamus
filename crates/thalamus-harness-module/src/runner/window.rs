@@ -95,6 +95,41 @@ impl WindowIngest for std::sync::Weak<Runner> {
 }
 
 impl Runner {
+    /// The session lock for a bridge OPEN or BATCH, then the store's writer, each
+    /// within its bridge deadline ([`crate::bridge::shim_v4::SESSION_LOCK_WAIT`],
+    /// [`crate::bridge::shim_v4::STORE_WAIT`]), or the named retryable refusal. The lock
+    /// comes first so the writer is checked right before the request's own writes.
+    async fn bridge_lock(
+        &self,
+        session_ref: &str,
+    ) -> Result<super::session_lock::SessionGuard, &'static str> {
+        use crate::bridge::shim_v4::{SESSION_BUSY, SESSION_LOCK_WAIT};
+        let guard = tokio::time::timeout(SESSION_LOCK_WAIT, self.lock(session_ref))
+            .await
+            .map_err(|_| {
+                tracing::warn!(target: "thalamus-harness.window", session = session_ref,
+                    refusal = SESSION_BUSY, "bridge request refused: session lock not free in time");
+                SESSION_BUSY
+            })?;
+        self.store_writer_ready().await?;
+        Ok(guard)
+    }
+
+    /// Waits up to [`crate::bridge::shim_v4::STORE_WAIT`] for the store's single writer
+    /// to be free, refusing [`crate::bridge::shim_v4::STORE_BUSY`] otherwise. Store
+    /// calls are synchronous and cannot be abandoned midway, so this checks the writer
+    /// once before a bridge request starts writing; it bounds a wait behind a writer
+    /// that is stuck, not each later write of the request.
+    async fn store_writer_ready(&self) -> Result<(), &'static str> {
+        use crate::bridge::shim_v4::{STORE_BUSY, STORE_WAIT};
+        if self.store.writer_free_within(STORE_WAIT).await {
+            return Ok(());
+        }
+        tracing::warn!(target: "thalamus-harness.window", refusal = STORE_BUSY,
+            "bridge request refused: store writer not free in time");
+        Err(STORE_BUSY)
+    }
+
     /// A hold or ride can apply a cut after the delivery-time render deferred it.
     /// Wake the window watcher to prepare its lineage off the transform hook;
     /// applying the view must not wait for the next lineage's provider Setup.
@@ -158,7 +193,17 @@ impl Runner {
     /// Prepare a replacement render when a view is committed or a lineage moves.
     /// Batches do not call this: ordinary appends reuse the shim's rendered prefix.
     pub(super) async fn prepare_window(&self, session_ref: &str) -> Result<(), &'static str> {
-        let mut _guard = Some(self.lock(session_ref).await);
+        let guard = self.lock(session_ref).await;
+        self.prepare_window_guarded(session_ref, guard).await
+    }
+
+    /// [`Runner::prepare_window`] under a session lock the caller already holds.
+    async fn prepare_window_guarded(
+        &self,
+        session_ref: &str,
+        guard: super::session_lock::SessionGuard,
+    ) -> Result<(), &'static str> {
+        let mut _guard = Some(guard);
         let mut session = self
             .session(session_ref)
             .map_err(|_| UNREADABLE)?
@@ -574,13 +619,15 @@ impl WindowIngest for Runner {
         }
     }
     async fn open(&self, session: &str) -> Result<OpenState, &'static str> {
-        self.prepare_window(session).await?;
+        let guard = self.bridge_lock(session).await?;
+        self.prepare_window_guarded(session, guard).await?;
         self.window_state(session, Some(None))
             .map(|(_, state)| state)
     }
 
     async fn batch(&self, session_ref: &str, batch: Batch) -> Result<BatchAck, &'static str> {
-        let mut guard = Some(self.lock(session_ref).await);
+        let guard = self.bridge_lock(session_ref).await?;
+        let mut guard = Some(guard);
         self.batch_locked(session_ref, batch, true, &mut guard)
             .await
     }
@@ -591,6 +638,7 @@ impl WindowIngest for Runner {
         mid: &str,
         reason: &'static str,
     ) -> Result<(), &'static str> {
+        self.store_writer_ready().await?;
         self.store
             .write(session, |tx| {
                 let (_, mut state) = tx.transport()?;

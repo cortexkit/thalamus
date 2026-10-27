@@ -34,6 +34,76 @@ const MAX_UPLOADS: usize = 128;
 const UPLOAD_TTL: Duration = Duration::from_secs(300);
 pub const WATCH_TIMEOUT: Duration = Duration::from_secs(25);
 
+// OPEN, BATCH and CHUNK are posted by the plugin with a 30 s deadline each
+// (`post` in opencode-plugin/thalamus/shim/transport.mjs). Every wait they make for
+// a shared resource is bounded below that, so a request that cannot get what it
+// waits for answers with a named, retryable refusal while the plugin is still
+// listening, instead of running into the plugin's own deadline. The plugin retries
+// both refusals on its usual backoff; nothing was written when either is answered.
+//
+// The longest any request waits before doing its work is a BATCH that stages an
+// upload: STORE_WAIT for the staging map, SESSION_LOCK_WAIT for the session, then
+// STORE_WAIT for the store's writer, 20 s in all, which leaves 10 s of the plugin's
+// 30 s for the work itself.
+
+/// How long OPEN and BATCH wait for the runner's per-session lock. The lock is held
+/// across one session operation at a time (a send, an observation pass, another
+/// batch), and those release it around their own slow I/O, so a wait this long means
+/// the session is wedged rather than merely busy.
+pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(10);
+/// How long a request waits for storage: the chunk staging map (CHUNK, and BATCH
+/// when it reads a staged upload) and the runner store's single writer (OPEN, BATCH,
+/// and the oversize refusal a CHUNK or BATCH writes). Matches the store's own SQLite
+/// busy timeout, the bound it already puts on waiting for the database file.
+pub const STORE_WAIT: Duration = Duration::from_secs(5);
+/// The refusal for a request that could not get the session lock within
+/// [`SESSION_LOCK_WAIT`]. Retryable.
+pub const SESSION_BUSY: &str = "session_busy";
+/// The refusal for a request that could not get storage within [`STORE_WAIT`].
+/// Retryable.
+pub const STORE_BUSY: &str = "store_busy";
+
+/// Hands a blocking wait to a waiter with a deadline. The blocking task calls
+/// [`WaitGate::start`] once it holds what it waited for and does its work only if
+/// that succeeds; a waiter whose deadline passed first calls [`WaitGate::abandon`],
+/// so a late acquisition does nothing. Only one of the two can win.
+#[derive(Default)]
+struct WaitGate(std::sync::atomic::AtomicU8);
+impl WaitGate {
+    const WAITING: u8 = 0;
+    const STARTED: u8 = 1;
+    const ABANDONED: u8 = 2;
+    fn start(&self) -> bool {
+        self.claim(Self::STARTED)
+    }
+    fn abandon(&self) -> bool {
+        self.claim(Self::ABANDONED)
+    }
+    fn claim(&self, state: u8) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0
+            .compare_exchange(Self::WAITING, state, SeqCst, SeqCst)
+            .is_ok()
+    }
+}
+
+/// Runs `work` on a blocking thread, refusing [`STORE_BUSY`] if it has not started
+/// within `wait`. Work that started before the deadline is waited for to the end:
+/// the deadline bounds the wait for the resource, never the work holding it.
+async fn within_wait<T: Send + 'static>(
+    wait: Duration,
+    work: impl FnOnce(&WaitGate) -> Result<T, &'static str> + Send + 'static,
+) -> Result<T, &'static str> {
+    let gate = Arc::new(WaitGate::default());
+    let held = gate.clone();
+    let mut task = tokio::task::spawn_blocking(move || work(&held));
+    match tokio::time::timeout(wait, &mut task).await {
+        Ok(joined) => joined.map_err(|_| "shim_unavailable")?,
+        Err(_) if gate.abandon() => Err(STORE_BUSY),
+        Err(_) => task.await.map_err(|_| "shim_unavailable")?,
+    }
+}
+
 mod drain;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -262,7 +332,7 @@ impl Transport {
     pub(super) fn lifetime(&self, session: &str) -> Result<Option<Lifetime>, &'static str> {
         self.ingest()?.lifetime(session)
     }
-    fn chunk(&self, session: &str, value: &Value) -> Result<(), &'static str> {
+    fn chunk(&self, session: &str, value: &Value, gate: &WaitGate) -> Result<(), &'static str> {
         let id = value["upload_id"]
             .as_str()
             .filter(|_| uuid(&value["upload_id"]))
@@ -293,6 +363,9 @@ impl Transport {
             return Err("message_too_large");
         }
         let mut uploads = self.uploads.lock().map_err(|_| "shim_unavailable")?;
+        if !gate.start() {
+            return Err(STORE_BUSY);
+        }
         uploads.retain(|_, upload| upload.touched.elapsed() < UPLOAD_TTL);
         if !uploads.contains_key(id) {
             if offset != 0 {
@@ -376,13 +449,21 @@ impl Transport {
         }
         Ok(())
     }
-    fn resolve_batch(&self, session: &str, value: &Value) -> Result<Batch, &'static str> {
+    fn resolve_batch(
+        &self,
+        session: &str,
+        value: &Value,
+        gate: &WaitGate,
+    ) -> Result<Batch, &'static str> {
         let mut value = value.clone();
         let messages = value["messages"]
             .as_array_mut()
             .filter(|m| m.len() <= 1024)
             .ok_or("invalid_request")?;
         let mut uploads = self.uploads.lock().map_err(|_| "shim_unavailable")?;
+        if !gate.start() {
+            return Err(STORE_BUSY);
+        }
         for message in messages {
             if let Some(id) = message["upload_id"].as_str() {
                 if !message["message"].is_null() {
@@ -469,11 +550,10 @@ impl Transport {
                 }
                 let transport = self.clone();
                 let session_owned = session.to_owned();
-                let batch = tokio::task::spawn_blocking(move || {
-                    transport.resolve_batch(&session_owned, &value)
+                let batch = within_wait(STORE_WAIT, move |gate| {
+                    transport.resolve_batch(&session_owned, &value, gate)
                 })
-                .await
-                .map_err(|_| "shim_unavailable")??;
+                .await?;
                 let ack = ingest.batch(session, batch).await?;
                 let mut reply = serde_json::to_value(ack).map_err(|_| "shim_unavailable")?;
                 reply["accepted"] = json!(true);
@@ -496,10 +576,10 @@ impl Transport {
                     .to_owned();
                 let transport = self.clone();
                 let session_owned = session.to_owned();
-                let result =
-                    tokio::task::spawn_blocking(move || transport.chunk(&session_owned, &value))
-                        .await
-                        .map_err(|_| "shim_unavailable")?;
+                let result = within_wait(STORE_WAIT, move |gate| {
+                    transport.chunk(&session_owned, &value, gate)
+                })
+                .await;
                 if result == Err("message_too_large") {
                     ingest
                         .refuse_message(session, &mid, "message_too_large")
@@ -958,6 +1038,52 @@ mod tests {
         );
         assert!(fake.rows.lock().unwrap().is_empty());
         assert!(transport.uploads.lock().unwrap().is_empty());
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chunk_and_batch_refuse_store_busy_when_staging_stays_held_and_write_nothing() {
+        let (transport, fake) = fixture();
+        let raw = br#"{"info":{"id":"m"},"parts":[]}"#;
+        let hash = format!("{:x}", Sha256::digest(raw));
+        let id = uuid::Uuid::new_v4().to_string();
+        // Another request holds the staging map for longer than the bridge waits.
+        let (holding, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let transport = transport.clone();
+            std::thread::spawn(move || {
+                let _uploads = transport.uploads.lock().unwrap();
+                holding.send(()).unwrap();
+                released.recv().unwrap();
+            })
+        };
+        held.recv().unwrap();
+        let started = Instant::now();
+        let chunked = transport
+            .request("s", CHUNK, chunk(&id, "m", 0, raw, true, &hash))
+            .await;
+        let mut staged =
+            batch(json!([{"mid":"m","digest":"d","tags":[],"upload_id":id,"message":null}]));
+        staged["steps"] = json!([]);
+        let batched = transport.request("s", BATCH, staged).await;
+        let waited = started.elapsed();
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(chunked, Err(STORE_BUSY));
+        assert_eq!(batched, Err(STORE_BUSY));
+        assert!(
+            waited >= STORE_WAIT * 2 && waited < STORE_WAIT * 2 + Duration::from_secs(3),
+            "each request waits its deadline, then answers: {waited:?}"
+        );
+        // The abandoned chunk never stages after the map frees, and nothing reached ingest.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(transport.uploads.lock().unwrap().is_empty());
+        assert!(fake.rows.lock().unwrap().is_empty());
+        assert!(!fake.committed.load(Ordering::SeqCst));
+        // With the map free the same chunk is accepted.
+        transport
+            .request("s", CHUNK, chunk(&id, "m", 0, raw, true, &hash))
+            .await
+            .unwrap();
     }
     #[tokio::test]
     async fn dropped_ack_replays_without_duplicate_ordinals() {

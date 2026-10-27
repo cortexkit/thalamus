@@ -188,6 +188,27 @@ test("a_200_mib_message_is_sent_alone_in_bounded_chunks_with_a_sha256", async ()
   queue.close();
 });
 
+test("a_busy_module_refusing_a_chunk_is_retried_never_kept_as_a_refusal", async () => {
+  for (const reason of ["session_busy", "store_busy"]) {
+    let refusedOnce = false;
+    const uploads = [];
+    const { queue, calls, pushes } = fixture({ chunk: async (chunk) => {
+      if (!refusedOnce) { refusedOnce = true; return { accepted: false, reason }; }
+      uploads.push(chunk.upload_id);
+      return { accepted: true };
+    } });
+    const messages = [message("large", "x".repeat(2 * 1024 * 1024)), message("after")];
+    queue.enqueue({ messages, replay: replayOf(messages) });
+    await queue.idle();
+    assert.ok(!queue.refusal, `${reason} must not stop the queue`);
+    assert.ok(pushes.some((state) => state.error === reason), `${reason} is reported while retrying`);
+    assert.ok(uploads.length > 0, "the upload restarted after the refusal");
+    assert.deepEqual(calls.flatMap((batch) => batch.messages.map((m) => m.mid)), ["large", "after"]);
+    assert.ok(calls[0].messages[0].upload_id);
+    queue.close();
+  }
+});
+
 test("a_300_mib_message_is_refused_at_ingest_by_name", async () => {
   let refused;
   const queue = createQueue({ push: (state) => { refused = state; }, client: {

@@ -697,6 +697,15 @@ impl Store {
         }
         Ok(value)
     }
+    /// Whether the store's single writer becomes free within `wait`. The check runs on a
+    /// blocking thread because the writer is a synchronous mutex; a check that outlives
+    /// `wait` finishes later on that thread, taking and releasing the writer without
+    /// doing anything.
+    pub async fn writer_free_within(&self, wait: std::time::Duration) -> bool {
+        let db = self.db.clone();
+        let check = tokio::task::spawn_blocking(move || db.with_conn(|_| Ok(())).is_ok());
+        matches!(tokio::time::timeout(wait, check).await, Ok(Ok(true)))
+    }
     /// A read in one transaction, so the records it sees come from one snapshot.
     pub fn read<T>(
         &self,

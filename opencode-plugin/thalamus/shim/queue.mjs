@@ -9,6 +9,10 @@ export const CHUNK_BYTES = 1024 * 1024 - 4096;
 export const STEPS_UPLOAD_MID = "steps";
 // The transport's own refusal of a request over its body limit (transport.mjs).
 const BODY_LIMIT = "body_limit";
+// Refusals the module answers when a request could not get the session lock or its
+// storage within the module's own deadline. Nothing was written, so the request is
+// retried on the queue's backoff like an unreachable module, never kept as a refusal.
+export const RETRYABLE_REFUSALS = new Set(["session_busy", "store_busy"]);
 
 // Evidence filtering copies Steps. Keep their identity out of the payload while
 // retaining it across those copies, so a replay is not another model render.
@@ -186,6 +190,9 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
               if (size + 4096 > bounds.chunk_bytes) {
                 if (messages.length) break;
                 const uploaded = await upload(item, raw);
+                if (uploaded.accepted === false && RETRYABLE_REFUSALS.has(uploaded.reason)) {
+                  throw Object.assign(new Error(uploaded.reason), { code: uploaded.reason });
+                }
                 if (uploaded.accepted === false) {
                   refusal = uploaded.reason;
                   push(uploaded);
