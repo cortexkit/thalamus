@@ -761,6 +761,7 @@ impl Runner {
             retention,
             last_activity: now,
             parked: false,
+            parked_recovery: false,
             launches: 1,
             expired_at: None,
             compaction: compaction_item.map(|item| crate::compaction::service::SessionCompaction {

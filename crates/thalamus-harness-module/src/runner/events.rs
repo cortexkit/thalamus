@@ -209,6 +209,15 @@ impl Runner {
                 }
                 Ok(())
             })?;
+            if let Some(mut session) = self
+                .store
+                .snapshot(&session_ref, |tx| tx.session::<SessionRecord>())?
+            {
+                if session.ended_reason.is_none() && !session.parked {
+                    self.park_quiescent(&session_ref, &mut session, &mut _guard, false)
+                        .await?;
+                }
+            }
         }
         Ok(())
     }
@@ -711,6 +720,12 @@ impl Runner {
                     "redoes":{"host_admission":session.launch.native_id, "unhanded_sends":unhanded}, "indeterminate":indeterminate}));
                 Ok(())
             })?;
+        if self
+            .park_quiescent(session_ref, &mut session, &mut _guard, true)
+            .await?
+        {
+            return Ok(());
+        }
         if let Err(failure) = self
             .session_io(
                 session_ref,
@@ -770,6 +785,12 @@ impl Runner {
             Err(thalamus_harness::read_surface::ReadError::NotAdmitted)
         ) && session.ended_reason.is_none()
         {
+            if self
+                .park_quiescent(session_ref, &mut session, guard, true)
+                .await?
+            {
+                return Ok(host::HostState::Unknown);
+            }
             match self
                 .session_io(session_ref, guard, self.relaunch(session_ref, &mut session))
                 .await?
@@ -805,6 +826,8 @@ impl Runner {
             Err(thalamus_harness::read_surface::ReadError::NotAdmitted) => host::HostState::Ended,
             Err(_) => host::HostState::Unknown,
         };
+        self.finish_parked_recovery(session_ref, &mut session, guard)
+            .await?;
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
         // Confirm handed-off inputs before choosing modes for older queued sends.
         // A newly landed owner input can open the run those sends must join.

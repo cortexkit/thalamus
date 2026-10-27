@@ -436,6 +436,9 @@ pub(crate) struct SessionRecord {
     /// The private process was stopped without ending its retained native session.
     #[serde(default)]
     pub parked: bool,
+    /// A crash-tail reconciliation deferred until this parked host is needed.
+    #[serde(default)]
+    pub parked_recovery: bool,
     #[serde(default)]
     pub registrations: Vec<Registration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -818,7 +821,6 @@ impl Runner {
         }
         if matches!(method, ops::SESSION_SEND | ops::SESSION_USER_COMMAND) {
             let reference = binding.session_ref()?;
-            let _guard = self.lock(&reference).await;
             self.awaken(&reference).await?;
         }
         match method {

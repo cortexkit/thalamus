@@ -20,6 +20,225 @@ async fn finished() -> compaction_tests::Hosted {
 }
 
 #[tokio::test]
+async fn missing_quiescent_host_is_parked_without_an_observation_relaunch() {
+    let h = finished().await;
+    let before = h.read().await;
+    let original = h.f.runner.session(&key()).unwrap().unwrap();
+    let attempts = h.f.host.relaunch_order.lock().unwrap().len();
+    forget_hosts(&h.f.host);
+    h.f.runner.observe(&key()).await;
+    let parked = h.f.runner.session(&key()).unwrap().unwrap();
+    assert!(parked.parked);
+    assert!(parked.parked_recovery);
+    assert_eq!(h.f.host.relaunch_order.lock().unwrap().len(), attempts);
+    assert_eq!(h.read().await["messages"], before["messages"]);
+    h.f.call(&owner(), "session.send", send("next", "observation-next"))
+        .await
+        .unwrap();
+    let resumed = h.f.runner.session(&key()).unwrap().unwrap();
+    assert!(!resumed.parked_recovery);
+    assert_eq!(
+        resumed.host.unwrap().native_id,
+        original.host.unwrap().native_id
+    );
+    assert_eq!(h.f.host.launches.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn orderly_shutdown_parks_quiescent_history_without_deleting_it() {
+    let mut h = finished().await;
+    let before = h.read().await;
+    let original = h.f.runner.session(&key()).unwrap().unwrap();
+    h.f.runner.shutdown().await.unwrap();
+    let parked = h.f.runner.session(&key()).unwrap().unwrap();
+    assert!(parked.parked);
+    assert!(!parked.parked_recovery);
+    let host = original.host.unwrap();
+    assert!(h.f.host.sessions.lock().unwrap()[&host.id.0].ended);
+    assert!(!h.f.host.sessions.lock().unwrap()[&host.id.0].deleted);
+    h.restart();
+    h.f.runner.recover().await.unwrap();
+    assert_eq!(h.read().await["messages"], before["messages"]);
+    assert_eq!(h.f.host.launches.lock().unwrap().len(), 1);
+    h.f.call(&owner(), "session.send", send("next", "shutdown-next"))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.f.runner
+            .session(&key())
+            .unwrap()
+            .unwrap()
+            .host
+            .unwrap()
+            .native_id,
+        host.native_id
+    );
+    assert_eq!(h.f.host.launches.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn quiescence_requires_complete_and_settled_window_evidence() {
+    for obstruction in [
+        "run",
+        "held_call",
+        "reconciliation",
+        "retired_lineage_reconciliation",
+        "native_pending",
+        "settled_native",
+        "prepared_cut",
+        "preparing_cut",
+        "live_control",
+        "pending_command",
+        "missing_window",
+        "unreadable_window",
+    ] {
+        let h = finished().await;
+        let reference = key();
+        assert!(
+            h.f.runner.quiescent(&reference),
+            "{obstruction}: fixture was not idle"
+        );
+        match obstruction {
+            "preparing_cut" => {
+                h.f.runner
+                    .preparing_cuts
+                    .lock()
+                    .unwrap()
+                    .insert(reference.clone());
+            }
+            "pending_command" | "missing_window" | "unreadable_window" => {
+                h.f.store.with_conn_fenced(|conn| {
+                    match obstruction {
+                        "pending_command" => conn.execute("INSERT INTO harness_runner_user_command VALUES (?1,'held','held','{\"next_pull_ms\":999999999}',NULL)", [&reference])?,
+                        "missing_window" => conn.execute("DELETE FROM harness_runner_window_transport WHERE session_ref=?1", [&reference])?,
+                        _ => conn.execute("UPDATE harness_runner_window_transport SET record='unreadable' WHERE session_ref=?1", [&reference])?,
+                    };
+                    Ok(())
+                }).unwrap();
+            }
+            _ => h
+                .f
+                .runner
+                .store
+                .write(&reference, |tx| {
+                    match obstruction {
+                        "run" | "held_call" => {
+                            let mut run: RunRecord = tx.runs()?.remove(0);
+                            if obstruction == "run" {
+                                run.state = "pending".into();
+                            } else {
+                                run.held_calls
+                                    .push(cortexkit_role_llm_runner::run::HeldCall::new(
+                                        "call", "read", "tools", "approval", 1,
+                                    ));
+                            }
+                            tx.put_run(&run.run_id, &run)?;
+                        }
+                        "reconciliation" | "retired_lineage_reconciliation" => {
+                            let mut send: SendRecord = tx.sends()?.remove(0);
+                            if obstruction == "retired_lineage_reconciliation" {
+                                send.lineage = "retired-lineage".into();
+                            }
+                            send.delivered =
+                                Some(cortexkit_role_llm_runner::send::Delivered::new("unknown"));
+                            send.reconcile_deadline_ms = Some(999999999);
+                            tx.put_send(&send.send_id, &send)?;
+                        }
+                        "native_pending" | "settled_native" => {
+                            tx.defer_native_input(
+                                "deferred",
+                                &json!({"info":{"id":"deferred","role":"assistant"},"parts":[]}),
+                                obstruction == "settled_native",
+                            )?;
+                        }
+                        "prepared_cut" => tx.put_prepared_cut(&json!({"ready":false}))?,
+                        "live_control" => {
+                            let (_, mut transport) = tx.transport()?;
+                            transport["live_controls"] = json!({"control":{}});
+                            tx.put_transport(&transport)?;
+                        }
+                        _ => unreachable!(),
+                    }
+                    Ok(())
+                })
+                .unwrap(),
+        }
+        assert!(
+            !h.f.runner.quiescent(&reference),
+            "{obstruction} authorized parking"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_native_held_call_blocks_parking_even_after_the_run_ended() {
+    let h = finished().await;
+    let reference = key();
+    assert!(h.f.runner.quiescent(&reference));
+    h.f.host
+        .held
+        .lock()
+        .unwrap()
+        .push(cortexkit_role_llm_runner::run::HeldCall::new(
+            "call", "read", "tools", "approval", 1,
+        ));
+    let mut guard = Some(h.f.runner.lock(&reference).await);
+    let mut session = h.f.runner.session(&reference).unwrap().unwrap();
+    assert!(!h
+        .f
+        .runner
+        .park_quiescent(&reference, &mut session, &mut guard, false)
+        .await
+        .unwrap());
+    assert!(!h.f.host.session(|host| host.ended));
+    assert!(!h.f.runner.session(&reference).unwrap().unwrap().parked);
+}
+
+#[tokio::test]
+async fn new_recovery_work_during_host_stop_cannot_be_parked() {
+    for obstruction in ["native_pending", "preparing_cut"] {
+        let h = finished().await;
+        let reference = key();
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        *h.f.host.pause_next_stop.lock().unwrap() = Some((entered_tx, released));
+        let runner = h.f.runner.clone();
+        let key = reference.clone();
+        let parking = tokio::spawn(async move {
+            let mut guard = Some(runner.lock(&key).await);
+            let mut session = runner.session(&key).unwrap().unwrap();
+            runner
+                .park_quiescent(&key, &mut session, &mut guard, false)
+                .await
+        });
+        entered.await.unwrap();
+        if obstruction == "preparing_cut" {
+            h.f.runner
+                .preparing_cuts
+                .lock()
+                .unwrap()
+                .insert(reference.clone());
+        } else {
+            let _guard = h.f.runner.lock(&reference).await;
+            h.f.runner
+                .store
+                .write(&reference, |tx| {
+                    tx.defer_native_input(
+                        "during-stop",
+                        &json!({"info":{"id":"during-stop","role":"assistant"},"parts":[]}),
+                        false,
+                    )
+                })
+                .unwrap();
+        }
+        release.send(()).unwrap();
+        assert!(!matches!(parking.await.unwrap(), Ok(true)), "{obstruction}");
+        assert!(!h.f.runner.session(&reference).unwrap().unwrap().parked);
+        assert!(!h.f.runner.quiescent(&reference));
+    }
+}
+
+#[tokio::test]
 async fn parked_send_continues_the_same_history_and_tags() {
     let mut h = finished().await;
     let before = h.read().await;
@@ -118,10 +337,7 @@ async fn parked_batch_is_unacknowledged_until_relaunch_and_replayed_once() {
         .snapshot(&reference, |tx| tx.message_assignment("delayed-finish"))
         .unwrap()
         .is_none());
-    {
-        let _guard = h.f.runner.lock(&reference).await;
-        h.f.runner.awaken(&reference).await.unwrap();
-    }
+    h.f.runner.awaken(&reference).await.unwrap();
     h.f.runner.open(&reference).await.unwrap();
     let first = h.f.runner.batch(&reference, retry()).await.unwrap();
     let count =

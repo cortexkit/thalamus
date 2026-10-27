@@ -429,6 +429,10 @@ impl Tx<'_> {
     pub(crate) fn live_sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
         self.record_rows("SELECT record FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(record,'$.state')='accepted' AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL) ORDER BY seq",Kind::Send)
     }
+    /// Parking must not hide unresolved deliveries retained across a lineage move.
+    pub(crate) fn has_unsettled_sends(&self) -> rusqlite::Result<bool> {
+        self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.state')='accepted' AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL))", [self.session_ref], |row| row.get(0))
+    }
     pub(crate) fn send_by_proof<T: DeserializeOwned>(
         &self,
         proof: &str,

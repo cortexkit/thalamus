@@ -122,24 +122,38 @@ async fn admitted_and_send_recorded_sends_are_recovered() {
 }
 
 #[tokio::test]
-async fn startup_resumes_idle_sessions_before_any_read() {
+async fn startup_parks_quiescent_sessions_until_a_send_needs_the_host() {
+    // A restart must not launch one server per retained idle session. Native
+    // state is reconciled on first need, while cached history stays readable.
     let mut f = fixture();
     f.call(&owner(), "session.send", send("hello", "idle"))
         .await
         .unwrap();
     f.host.answer(&f.host.only(), "done", None);
-    f.call(&owner(), "session.read", json!({})).await.unwrap();
+    let before = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert_eq!(
+        f.call(&owner(), "session.head", json!({})).await.unwrap()["last_run_state"]["state"],
+        "completed"
+    );
+    let reference = owner().session_ref().unwrap();
+    let original = f.runner.session(&reference).unwrap().unwrap();
     forget_hosts(&f.host);
     f.restart();
     f.runner.recover().await.unwrap();
-    assert_eq!(f.host.launches.lock().unwrap().len(), 2);
+    assert_eq!(f.host.launches.lock().unwrap().len(), 1);
     let session = f
         .runner
         .session(&owner().session_ref().unwrap())
         .unwrap()
         .unwrap();
-    assert_eq!(session.launches, 2);
+    assert_eq!(session.launches, 1);
+    assert!(session.parked);
     assert_eq!(f.history().len(), 2);
+    assert_eq!(
+        f.call(&owner(), "session.read", json!({})).await.unwrap()["messages"],
+        before["messages"]
+    );
+    assert_eq!(f.host.launches.lock().unwrap().len(), 1);
     let mut stream = f
         .runner
         .subscribe(&owner(), &json!({"from":"start"}))
@@ -154,6 +168,41 @@ async fn startup_resumes_idle_sessions_before_any_read() {
             .count(),
         1
     );
+    f.call(&owner(), "session.send", send("next", "after-restart"))
+        .await
+        .unwrap();
+    let resumed = f.runner.session(&reference).unwrap().unwrap();
+    assert!(!resumed.parked);
+    assert_eq!(resumed.lineage, original.lineage);
+    assert_eq!(
+        resumed.host.unwrap().native_id,
+        original.host.unwrap().native_id
+    );
+    assert_eq!(f.host.launches.lock().unwrap().len(), 2);
+    f.host.answer(&f.host.only(), "second answer", None);
+    let after = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    let old = before["messages"].as_array().unwrap();
+    assert_eq!(&after["messages"].as_array().unwrap()[..old.len()], old);
+    assert_eq!(after["messages"].as_array().unwrap().len(), old.len() + 2);
+}
+
+#[tokio::test]
+async fn startup_still_eagerly_recovers_a_nonterminal_run() {
+    let mut f = fixture();
+    let sent = f
+        .call(&owner(), "session.send", send("unfinished", "active-crash"))
+        .await
+        .unwrap();
+    forget_hosts(&f.host);
+    f.restart();
+    f.runner.recover().await.unwrap();
+    assert_eq!(f.host.launches.lock().unwrap().len(), 2);
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id":sent["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "interrupted");
+    assert_eq!(result["reason"], "runner_crash");
 }
 
 #[tokio::test]
@@ -1066,6 +1115,10 @@ async fn unmappable_tool_call_positions_refuse_lineage_changed_instead_of_an_emp
     forget_hosts(&f.host);
     f.restart();
     f.runner.recover().await.unwrap();
+    assert!(f.runner.session(&key).unwrap().unwrap().parked_recovery);
+    // The pending call was never observed before the crash. Reconcile the
+    // native tail on first need before checking its retained call positions.
+    f.call(&owner(), "session.head", json!({})).await.unwrap();
     let refusal = f
         .call(
             &owner(),
@@ -1092,6 +1145,18 @@ async fn recovery_backoff_doubles_caps_and_never_prevents_idle_expiry() {
     f.call(&owner(), "session.send", params).await.unwrap();
     f.host.answer(&f.host.only(), "done", None);
     f.call(&owner(), "session.read", json!({})).await.unwrap();
+    // Keep recovery work pending without an active run, so the idle lineage
+    // can still expire while host admission follows its retry backoff.
+    f.runner
+        .store
+        .write(&owner().session_ref().unwrap(), |tx| {
+            tx.defer_native_input(
+                "unfinished-recovery",
+                &json!({"info":{"id":"unfinished-recovery","role":"assistant"},"parts":[]}),
+                false,
+            )
+        })
+        .unwrap();
     forget_hosts(&f.host);
     f.restart();
     let mut previous = 0;

@@ -153,33 +153,11 @@ impl Runner {
         Ok(true)
     }
 
-    /// Callers hold the session lock. Relaunch alone is intentional: crash recovery
-    /// seals unfinished work, whereas a parked session has lost no runner records.
+    /// Acquire the mutation lock so first-need crash reconciliation uses the same
+    /// guarded I/O path as watcher and native-history awakening.
     pub(super) async fn awaken(&self, reference: &str) -> Result<Option<SessionRecord>, Refusal> {
-        let Some(mut session) = self.session(reference)? else {
-            return Ok(None);
-        };
-        if session.parked
-            && session.ended_reason.is_none()
-            && session.expired_at.is_none()
-            && self.expiry(reference, &session).is_none()
-        {
-            if let Err(failure) = self.relaunch(reference, &mut session).await {
-                if failure.permanent {
-                    session.ended_reason = Some(failure.reason.clone());
-                    self.store
-                        .write(reference, |tx| tx.put_session(&session, self.now()))?;
-                    return Err(Refusal::new("session_ended", &failure.reason, None));
-                }
-                return Err(Refusal::transient("parked host could not be resumed"));
-            }
-            session.parked = false;
-            session.last_activity = self.now();
-            self.store
-                .write(reference, |tx| tx.put_session(&session, self.now()))?;
-        }
-        self.host_activity(reference);
-        Ok(Some(session))
+        let mut guard = Some(self.lock(reference).await);
+        self.awaken_guarded(reference, &mut guard).await
     }
 
     /// Resume the host without discarding its result for unrelated window or transport updates.
@@ -227,6 +205,8 @@ impl Runner {
                 .write(reference, |tx| tx.put_session(&current, self.now()))?;
             session = current;
         }
+        self.finish_parked_recovery(reference, &mut session, guard)
+            .await?;
         self.host_activity(reference);
         Ok(Some(session))
     }
@@ -261,28 +241,114 @@ impl Runner {
             self.store
                 .write(reference, |tx| tx.put_session(&session, self.now()))?;
         }
+        self.finish_parked_recovery(reference, &mut session, guard)
+            .await?;
         self.host_activity(reference);
         Ok(Some(session))
     }
 
-    /// Only the manager's owned launch is stopped; native data and runner records
-    /// stay intact. A failed supervisor stop leaves the session eligible for retry.
-    pub(super) async fn park(
+    pub(super) async fn finish_parked_recovery(
         &self,
         reference: &str,
         session: &mut SessionRecord,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<(), Error> {
-        let Some(host) = session.host.as_ref() else {
-            return Ok(());
+        if session.parked_recovery && !session.parked && session.ended_reason.is_none() {
+            self.seal_cut(reference, session, guard).await?;
+            session.parked_recovery = false;
+            self.store
+                .write(reference, |tx| tx.put_session(session, self.now()))?;
+        }
+        Ok(())
+    }
+
+    /// Only durable window and run metadata can authorize skipping a relaunch.
+    /// Missing or unreadable evidence keeps the ordinary eager recovery path.
+    pub(super) fn quiescent(&self, reference: &str) -> bool {
+        let proven = || -> Result<bool, Error> {
+            if self
+                .preparing_cuts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(reference)
+            {
+                return Ok(false);
+            }
+            if let Some(compaction) = self.compaction() {
+                if compaction.marker_due(reference)?.is_some()
+                    || compaction
+                        .engine(reference)?
+                        .pending()
+                        .is_some_and(|(_, cut)| cut.is_some())
+                {
+                    return Ok(false);
+                }
+            }
+            self.store.snapshot(reference, |tx| {
+                let no_entries = |value: &Value| {
+                    value.is_null() || value.as_object().is_some_and(|entries| entries.is_empty())
+                };
+                let (_, transport) = tx.transport()?;
+                let runs: Vec<super::read::RunMeta> = tx.run_summaries()?;
+                Ok(tx.window_is_open()?
+                    && !tx.window_session_is_legacy()?
+                    && runs
+                        .iter()
+                        .all(|run| run.terminal() && run.held_calls.is_empty())
+                    && !tx.has_unsettled_sends()?
+                    && !tx.commands_pending()?
+                    && tx.live_source_mids()?.is_empty()
+                    && tx.pending_call_mids()?.is_empty()
+                    && tx.prepared_cut::<Value>()?.is_none()
+                    && no_entries(&transport["native_pending"])
+                    && no_entries(&transport["live_controls"])
+                    && transport["cut_ready"] != true)
+            })
         };
+        proven().unwrap_or(false)
+    }
+
+    /// Stop only the manager's owned launch, keeping native data and runner
+    /// records intact. A failed stop leaves the session eligible for recovery.
+    pub(super) async fn park_quiescent(
+        &self,
+        reference: &str,
+        session: &mut SessionRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        recovering: bool,
+    ) -> Result<bool, Error> {
+        if session.parked || session.host.is_none() || !self.quiescent(reference) {
+            return Ok(false);
+        }
+        if !self
+            .session_io(reference, guard, self.host.held_calls(&session.key))
+            .await?
+            .is_empty()
+            || !self.quiescent(reference)
+        {
+            return Ok(false);
+        }
+        let host = session.host.as_ref().expect("host checked above");
         self.session_io(reference, guard, self.host.stop(&session.key, &host.id))
             .await??;
+        // Stopping releases the mutation lock. New work or a cut preparation
+        // that arrived during I/O must retain eager recovery, not be parked.
+        if !self.quiescent(reference) {
+            return Ok(false);
+        }
+        let preparing = self
+            .preparing_cuts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if preparing.contains(reference) {
+            return Ok(false);
+        }
         session.parked = true;
+        session.parked_recovery |= recovering;
         self.store
             .write(reference, |tx| tx.put_session(session, self.now()))?;
         self.forget_host_activity(reference);
-        Ok(())
+        Ok(true)
     }
 
     /// A watcher-only check over indexed live records and the bounded transport
@@ -345,7 +411,8 @@ impl Runner {
                 Ok((host::HostState::Idle, _))
             )
         {
-            self.park(reference, &mut session, guard).await?;
+            self.park_quiescent(reference, &mut session, guard, false)
+                .await?;
         }
         Ok(())
     }
