@@ -345,7 +345,11 @@ fn native_command_observation_reports_only_runner_registered_names() {
     leaked.push(json!({"name":"ctx-statusx"}));
     assert_eq!(
         runner_command_names(&Value::Array(leaked), &frozen).unwrap(),
-        ["ctx-status", "conformance-tools-ctx-wrapup", "other-module-ctx-wrapup"]
+        [
+            "ctx-status",
+            "conformance-tools-ctx-wrapup",
+            "other-module-ctx-wrapup"
+        ]
     );
     // Without frozen commands nothing in the menu can be the runner's, but a
     // malformed menu is still an error rather than an empty observation.

@@ -28,6 +28,8 @@ pub const RIDE: &str = "/bridge/v4/shim/ride";
 pub const EVENTS: &str = "/bridge/v4/shim/events";
 pub const MAX_MESSAGE_BYTES: u64 = 256 * 1024 * 1024;
 pub const CHUNK_BYTES: usize = 1024 * 1024 - 4096;
+/// The message id the plugin binds an uploaded `steps` array to on the chunk route.
+const STEPS_UPLOAD_MID: &str = "steps";
 const MAX_UPLOADS: usize = 128;
 const UPLOAD_TTL: Duration = Duration::from_secs(300);
 pub const WATCH_TIMEOUT: Duration = Duration::from_secs(25);
@@ -402,6 +404,30 @@ impl Transport {
             }
             if !valid_id(&message["mid"]) || message["message"]["info"]["id"] != message["mid"] {
                 return Err("invalid_message");
+            }
+        }
+        // Step confirmations too large for one request arrive as one upload
+        // holding the whole `steps` array; the batch itself carries none.
+        if let Some(id) = value.get("steps_upload_id").cloned() {
+            let id = id.as_str().filter(|_| uuid(&id)).ok_or("invalid_request")?;
+            if value["steps"]
+                .as_array()
+                .is_none_or(|steps| !steps.is_empty())
+            {
+                return Err("invalid_request");
+            }
+            let upload = uploads.get_mut(id).ok_or("unknown_upload")?;
+            if upload.session != session || upload.mid != STEPS_UPLOAD_MID || !upload.complete {
+                return Err("upload_incomplete");
+            }
+            upload
+                .file
+                .seek(SeekFrom::Start(0))
+                .map_err(|_| "upload_unavailable")?;
+            value["steps"] = serde_json::from_reader(std::io::BufReader::new(&mut upload.file))
+                .map_err(|_| "invalid_request")?;
+            if let Some(fields) = value.as_object_mut() {
+                fields.remove("steps_upload_id");
             }
         }
         serde_json::from_value(value).map_err(|_| "invalid_request")
@@ -1042,6 +1068,58 @@ mod tests {
         assert_eq!(output.len(), 200 * 1024 * 1024);
         assert!(output.bytes().all(|b| b == b'x'));
         assert_eq!(rows.len(), 1);
+    }
+    #[tokio::test]
+    async fn an_uploaded_steps_array_is_resolved_into_the_batch() {
+        let (transport, fake) = fixture();
+        let steps = serde_json::to_vec(&json!([
+            {"included_through_mid":"m","passed":["x".repeat(2 * 1024 * 1024)]}
+        ]))
+        .unwrap();
+        let hash = format!("{:x}", Sha256::digest(&steps));
+        let id = uuid::Uuid::new_v4().to_string();
+        let size = CHUNK_BYTES / 4 * 3;
+        for (index, piece) in steps.chunks(size).enumerate() {
+            let offset = (index * size) as u64;
+            let last = offset as usize + piece.len() == steps.len();
+            transport
+                .request(
+                    "s",
+                    CHUNK,
+                    chunk(&id, STEPS_UPLOAD_MID, offset, piece, last, &hash),
+                )
+                .await
+                .unwrap();
+        }
+        let message =
+            json!([{"mid":"m","digest":"d","tags":[],"message":{"info":{"id":"m"},"parts":[]}}]);
+        let mut request = batch(message.clone());
+        request["steps"] = json!([]);
+        request["steps_upload_id"] = json!(id);
+        transport.request("s", BATCH, request).await.unwrap();
+        assert_eq!(*fake.steps.lock().unwrap(), [Some("m".to_owned())]);
+        // The upload replaces the batch's steps; it never adds to steps sent inline,
+        // and an upload bound to a message id is not a steps array.
+        let mut both = batch(message.clone());
+        both["steps_upload_id"] = json!(id);
+        assert_eq!(
+            transport.request("s", BATCH, both).await,
+            Err("invalid_request")
+        );
+        let other = uuid::Uuid::new_v4().to_string();
+        let body = b"[]";
+        let body_hash = format!("{:x}", Sha256::digest(body));
+        transport
+            .request("s", CHUNK, chunk(&other, "m", 0, body, true, &body_hash))
+            .await
+            .unwrap();
+        let mut misbound = batch(message);
+        misbound["steps"] = json!([]);
+        misbound["steps_upload_id"] = json!(other);
+        assert_eq!(
+            transport.request("s", BATCH, misbound).await,
+            Err("upload_incomplete")
+        );
     }
     #[tokio::test]
     async fn open_and_watch_carry_the_committed_render_tags_setting() {

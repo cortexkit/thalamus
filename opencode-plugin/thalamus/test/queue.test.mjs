@@ -638,3 +638,74 @@ test("a_resync_ack_does_not_strand_its_unconfirmed_render_report", async () => {
   assert.deepEqual(calls[1].steps, [{ included_through_mid: "u" }]);
   queue.close();
 });
+
+// A module-shaped server behind the real shim transport, so its 1 MiB request
+// check applies. Like the module, it keeps one upload per session: starting a new
+// upload discards any other, and a batch naming a discarded upload is refused.
+async function uploadServer() {
+  const uploads = new Map();
+  const batches = [];
+  const server = createServer(async (request, response) => {
+    const url = new URL(request.url, "http://localhost");
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const value = request.method === "GET" ? Object.fromEntries(url.searchParams) : JSON.parse(Buffer.concat(chunks));
+    const reply = { protocol_version: 4, request_id: value.request_id };
+    if (url.pathname.endsWith("open")) Object.assign(reply, { lineage: "l", acked: null, render_tags: false });
+    else if (url.pathname.endsWith("watch")) return;
+    else if (url.pathname.endsWith("chunk")) {
+      if (!uploads.has(value.upload_id)) { uploads.clear(); uploads.set(value.upload_id, { mid: value.mid, data: [] }); }
+      uploads.get(value.upload_id).data.push(Buffer.from(value.data, "base64"));
+      Object.assign(reply, { accepted: true });
+    } else {
+      const resolved = (id, mid) => {
+        const upload = uploads.get(id);
+        return upload?.mid === mid ? JSON.parse(Buffer.concat(upload.data)) : undefined;
+      };
+      const messages = value.messages.map((m) => m.upload_id ? { ...m, message: resolved(m.upload_id, m.mid) } : m);
+      const steps = value.steps_upload_id ? resolved(value.steps_upload_id, "steps") : value.steps;
+      if (messages.some((m) => !m.message) || !steps) Object.assign(reply, { accepted: false, reason: "unknown_upload" });
+      else {
+        batches.push({ messages, steps });
+        Object.assign(reply, { accepted: true, assigned: messages.map((m, i) => ({ mid: m.mid, ordinal: batches.length * 100 + i })) });
+      }
+    }
+    response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(reply));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return { server, batches, async close() { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); } };
+}
+
+// A conformance build's step confirmation carries the whole rendered window as its
+// model-input capture. Sent inline, that request failed the transport's 1 MiB
+// check on every retry and the final message never reached the module.
+for (const uploadedMessage of [false, true]) test(uploadedMessage
+  ? "oversized_steps_follow_an_uploaded_last_message_in_their_own_upload"
+  : "oversized_steps_travel_as_a_chunked_upload_beside_the_final_message", async () => {
+  const fixture = await uploadServer();
+  const connection = connect({ origin: `http://127.0.0.1:${fixture.server.address().port}`, token: "secret" }, "session/a");
+  const window = [message("tool", "x".repeat(3 * 1024 * 1024))];
+  const step = { included_through_mid: "final", model_input: { id: "capture", messages: window } };
+  const final = message("final", uploadedMessage ? "y".repeat(2 * 1024 * 1024) : "answer");
+  try {
+    await connection.open();
+    connection.enqueue({ lineage: "l", messages: [final], steps: [step] });
+    // Until the change this drain retried a refused request forever; bound the wait
+    // so that failure reads as an assertion rather than a hung test.
+    const until = Date.now() + 5000;
+    while (connection.pendingRenders || !fixture.batches.some((batch) => batch.steps.length)) {
+      assert.ok(Date.now() < until, "the final message and its step confirmation never reached the module");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const delivered = fixture.batches.flatMap((batch) => batch.steps);
+    assert.deepEqual(delivered, [step], "the capture arrives whole, exactly once");
+    assert.equal(fixture.batches.find((batch) => batch.messages.length).messages[0].message.parts[0].state.output.length,
+      uploadedMessage ? 2 * 1024 * 1024 : "answer".length);
+    if (uploadedMessage) assert.equal(fixture.batches.at(-1).messages.length, 0, "steps follow the uploaded message");
+  } finally {
+    connection.close();
+    await fixture.close();
+  }
+  await immediate();
+});

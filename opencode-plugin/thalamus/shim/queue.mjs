@@ -4,6 +4,9 @@ export const QUEUE_BYTES = 64 * 1024 * 1024;
 export const QUEUE_MESSAGES = 1024;
 export const MAX_MESSAGE_BYTES = 256 * 1024 * 1024;
 export const CHUNK_BYTES = 1024 * 1024 - 4096;
+// The chunk route binds every upload to a message id. An uploaded steps array is
+// bound to this fixed id, which the module requires when it resolves the batch.
+export const STEPS_UPLOAD_MID = "steps";
 
 // Evidence filtering copies Steps. Keep their identity out of the payload while
 // retaining it across those copies, so a replay is not another model render.
@@ -151,11 +154,16 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
           }
           peakBytes = Math.max(peakBytes, queuedBytes);
           peakMessages = Math.max(peakMessages, queuedMessages);
-          while (bounded.length || !source.length) {
+          // Set when the last messages went out without their step confirmations,
+          // which then follow in a batch of their own (see the steps upload below).
+          let stepsAfter = false;
+          while (bounded.length || !source.length || stepsAfter) {
             const messages = [];
             const encoded = [];
             let bytes = 4096;
-            while (bounded.length) {
+            const stepsOnly = stepsAfter;
+            stepsAfter = false;
+            while (bounded.length && !stepsOnly) {
               const { item, raw } = bounded[0];
               const metadataBytes = Buffer.byteLength(JSON.stringify({ ...item, message: undefined }));
               const size = (raw?.length ?? 0) + metadataBytes + 16;
@@ -181,14 +189,37 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
             // An open/reopen may supersede a batch while its chunks or reply
             // are in flight. Its old cursor must not overwrite the new lineage.
             if (generation !== startedGeneration) { overflow = true; break; }
-            const last = !bounded.length && position === source.length;
+            let last = !bounded.length && position === source.length;
+            let rendered = last ? [...renderReports.values()].filter(({ generation }) => generation <= (pending.renderThrough ?? 0)).map(({ step }) => step) : [];
+            let steps = last ? [...(pending.steps ?? []).filter((step) => !step.included_through_mid), ...rendered] : [];
+            // Step confirmations ride the last batch, but their size is not bounded:
+            // a conformance build's model-input capture holds the whole rendered
+            // window. Steps that would push the request past the chunk bound are
+            // uploaded through the chunk route and named by the batch instead. The
+            // module keeps one upload per session, so when this batch already names
+            // an uploaded message the steps follow in a batch of their own.
+            let stepsRaw = steps.length ? Buffer.from(JSON.stringify(steps)) : null;
+            let stepsUpload = null;
+            if (stepsRaw && bytes + stepsRaw.length > bounds.chunk_bytes) {
+              if (messages.some((message) => message.upload_id)) {
+                stepsAfter = true;
+                last = false; rendered = []; steps = []; stepsRaw = null;
+              } else {
+                const uploaded = await upload({ mid: STEPS_UPLOAD_MID }, stepsRaw);
+                if (uploaded.accepted === false) {
+                  refusal = uploaded.reason;
+                  push(uploaded);
+                  return;
+                }
+                if (generation !== startedGeneration) { overflow = true; break; }
+                stepsUpload = uploaded.upload_id;
+              }
+            }
             const resync = snapshot ? { id: snapshot.id, reason: snapshot.reason, offset: sent, final: last,
               ...(snapshot.native ? { native: true } : {}) } : null;
             const sentRefusal = last ? stepRefusal ?? pending.refusal : null;
-            const rendered = last ? [...renderReports.values()].filter(({ generation }) => generation <= (pending.renderThrough ?? 0)).map(({ step }) => step) : [];
-            const steps = last ? [...(pending.steps ?? []).filter((step) => !step.included_through_mid), ...rendered] : [];
             const reply = await client.batch({ lineage: pending.lineage ?? lineage, base: cursor,
-              messages, steps,
+              messages, steps: stepsUpload ? [] : steps, ...(stepsUpload ? { steps_upload_id: stepsUpload } : {}),
               ...(sentRefusal ? { refusal: sentRefusal } : {}), ...(resync ? { resync } : {}) }, encoded);
             if (generation !== startedGeneration) { overflow = true; break; }
             if (reply.accepted !== true) {
