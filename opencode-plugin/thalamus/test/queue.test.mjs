@@ -266,6 +266,63 @@ test("a_reopen_fences_an_old_in_flight_ack_from_the_new_lineage", async () => {
   queue.close();
 });
 
+for (const staleHasView of [true, false]) test(staleHasView
+  ? "an_ack_does_not_skip_an_undelivered_full_view"
+  : "an_ack_does_not_skip_a_view_created_after_its_stale_watch_reply", async () => {
+  const entered = deferred(), release = deferred(), acked = deferred(), next = deferred(), received = deferred();
+  const newest = staleHasView ? 3 : 4;
+  const viewVersion = staleHasView ? 2 : 3;
+  const states = [];
+  let opens = 0, watches = 0;
+  const server = createServer(async (request, response) => {
+    const url = new URL(request.url, "http://localhost");
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const value = request.method === "GET" ? Object.fromEntries(url.searchParams) : JSON.parse(Buffer.concat(chunks));
+    const reply = { protocol_version: 4, request_id: value.request_id };
+    if (url.pathname.endsWith("open")) {
+      opens++;
+      Object.assign(reply, { seq: 1, lineage: "l", acked: null, render_tags: false, view: { view_version: 1, edits: [] } });
+    } else if (url.pathname.endsWith("batch")) {
+      Object.assign(reply, { accepted: true, seq: newest, cut_ready: false, assigned: [{ mid: "m", ordinal: 0 }] });
+    } else {
+      watches++;
+      if (watches === 1) {
+        entered.resolve();
+        await release.promise;
+        Object.assign(reply, { seq: 2, ...(staleHasView ? { view: { view_version: 2, edits: [] } } : {}) });
+      } else {
+        next.resolve(+value.after_seq);
+        if (+value.after_seq >= newest) return;
+        Object.assign(reply, { seq: newest, view: { view_version: viewVersion, edits: [] } });
+      }
+    }
+    response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(reply));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const connection = connect({ origin: `http://127.0.0.1:${server.address().port}`, token: "secret" }, "view-race", {
+    push(state) { states.push(state); if (state.view?.view_version === viewVersion) received.resolve(state); },
+    acknowledge: () => acked.resolve(),
+  });
+  try {
+    await connection.open();
+    await entered.promise;
+    connection.enqueue({ lineage: "l", messages: [message("m")], steps: [] });
+    await acked.promise;
+    release.resolve();
+    assert.equal(await next.promise, 1);
+    assert.equal((await received.promise).seq, newest);
+    assert.equal(states.some((state) => state.seq === 2), false);
+    assert.equal(opens, 1);
+  } finally {
+    release.resolve();
+    connection.close();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test("unreachable_drain_backs_off_without_serializing_replay", async (context) => {
   context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
   const attempts = [];
@@ -400,7 +457,7 @@ test("a_batch_ack_fences_an_older_in_flight_watch_before_retiring_proofs", async
     held.response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ ...held.reply, seq: 2, pending_landings: [{ id: "stale" }] }));
     await fresh.promise;
     assert.deepEqual(states.map((state) => state.seq), [1, 4]);
-    assert.deepEqual(after.slice(0, 2), [1, 3]);
+    assert.deepEqual(after.slice(0, 2), [1, 1]);
   } finally {
     connection.close(); server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
@@ -451,7 +508,7 @@ test("a_batch_ack_keeps_cut_readiness_when_it_fences_an_in_flight_watch", async 
     assert.equal(cuts, 1, "the next step must attempt the prepared cut handshake");
     assert.equal(states.find((state) => state.seq === 3)?.cut_ready, true);
     assert.equal(states.some((state) => state.seq === 2), false);
-    assert.deepEqual(after.slice(0, 2), [1, 3]);
+    assert.deepEqual(after.slice(0, 2), [1, 1]);
   } finally {
     shim.forget("s"); server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));

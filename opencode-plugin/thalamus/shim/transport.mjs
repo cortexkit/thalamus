@@ -95,6 +95,9 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
   let opening;
   let watching = false;
   let seq = 0;
+  // ACKs fence stale controls, but do not prove that a full view was delivered.
+  // Keep the watch cursor at the latest snapshot actually pushed to the shim.
+  let watchedSeq = 0;
   let retry;
   let resumeRetry;
   let watchRetryDelay = 100;
@@ -117,6 +120,9 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
     // ACK's cut_ready bit so the next model hook can request the native cut marker.
     if (!reply.lineage && typeof reply.cut_ready === "boolean") push({ seq: reply.seq, cut_ready: reply.cut_ready });
   }
+  function snapshotDelivered(reply) {
+    if (Number.isSafeInteger(reply.seq) && reply.seq >= seq) watchedSeq = Math.max(watchedSeq, reply.seq);
+  }
   async function post(route, fields, encoded) {
     const request = { ...envelope(), ...fields };
     const body = encoded ? `${JSON.stringify({ ...request, messages: undefined }).slice(0, -1)},"messages":[${encoded.join(",")}]}`
@@ -131,7 +137,7 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
       const state = await post("open", { session_id: sessionID });
       if (state.accepted !== false) {
         if (issued === generation) gate.install(state.tool_gate, { open: true });
-        advance(state); queue.configure(state); push(state);
+        advance(state); queue.configure(state); push(state); snapshotDelivered(state);
       }
       return state;
     },
@@ -145,7 +151,7 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
       while (!closed) {
         try {
           const issued = generation;
-          const request = { ...envelope(), after_seq: seq };
+          const request = { ...envelope(), after_seq: watchedSeq };
           const query = new URLSearchParams({ ...request, session: sessionID });
           const reply = await shimExchange(settings, `/bridge/v4/shim/watch?${query}`, request,
             undefined, performance.now() + 27_000, undefined, { method: "GET", signal: lifetime.signal });
@@ -154,8 +160,9 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
           if (!Number.isSafeInteger(reply.seq) || reply.seq < 0) throw failure("invalid_reply");
           // Before the sequence check: a revocation arrives on an unchanged-state reply.
           if (issued === generation) gate.install(reply.tool_gate);
-          if (reply.seq <= seq) continue;
-          seq = reply.seq;
+          if (reply.seq < seq || reply.seq <= watchedSeq) continue;
+          seq = Math.max(seq, reply.seq);
+          watchedSeq = reply.seq;
           watchRetryDelay = 100;
           queue.available();
           push(reply);
@@ -230,6 +237,7 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
         queue.configure(state);
         watchRetryDelay = 100;
         push(state);
+        snapshotDelivered(state);
         void watch();
         return state;
       }).catch((error) => { opening = null; throw error; });
@@ -242,7 +250,7 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
       const request = envelope();
       try {
         const state = await shimExchange(settings, "/bridge/v4/shim/cut", request, JSON.stringify(request), performance.now() + 2100, undefined, { signal: lifetime.signal });
-        if (state.lineage) { advance(state); queue.configure(state); push(state); }
+        if (state.lineage) { advance(state); queue.configure(state); push(state); snapshotDelivered(state); }
         return state;
       } catch { return { nothing: true }; }
     },
@@ -263,7 +271,7 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
       const state = await post("open", { session_id: sessionID });
       if (state.accepted === false) throw failure(state.reason ?? "resync_failed");
       if (issued === generation) gate.install(state.tool_gate, { open: true });
-      advance(state); queue.configure(state); push(state);
+      advance(state); queue.configure(state); push(state); snapshotDelivered(state);
       return state;
     },
     close() {
