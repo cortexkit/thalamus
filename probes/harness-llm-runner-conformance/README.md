@@ -691,17 +691,22 @@ The fold: the rig writes Magic Context's user config with the historian model
 model answers ck-mc's historian prompt with the scripted historian
 (`tests/support/mc_historian.rs`, a port of the responder Magic Context supplied with its
 build at revision 67e09b9a, checked against its recorded pairs in `tests/support/historian_pairs/`).
-After a new `view_ready` and stored view follow the historian's answer, the probe applies
-that delta with a small calibration turn, then sizes a filler prompt using the
-calibration request's serialized byte count. It targets 90% of the 12,000-token window
-and requires the fake provider's measured input usage to fall in 86–94%, below Magic
-Context's emergency band at 95%. A calibration turn already in 86–94% serves as the
-forcing step itself. A model-change request cannot be used here: plan-driven sessions
-freeze the model at admission and reject a different model on later `session.send`s.
+A successful historian firing only stores its summary; no view is expected from it
+alone. The summary reaches a view on the next pass that rebuilds the history's opening:
+an execute pass (usage at or above the execute threshold), a `ttl_expired`,
+`model_change` or `surface_change` ride, the force band, the ceiling, or a flush. So
+once the historian has completed, the probe keeps driving the same session (no second
+Setup, no second firing of its own making). Usage on this lane is the `est_tokens` the
+runner reports on its advance notices, as a share of the notice's `window`. The probe
+reads the newest notice, sends a filler prompt sized to take `est_tokens` to just
+under 90% of the window (the filler really is in the message; the usage report is never
+changed), and repeats from the new reading, up to four turns, until a notice is in
+86–94%: above the execute threshold and in the force band, below Magic Context's
+emergency band at 95%. A model-change request cannot be used here: plan-driven
+sessions freeze the model at admission and reject a different model on later
+`session.send`s.
 
-A historian publish adds a summary without rebuilding Magic Context's history head.
-The high-usage step asks Magic Context to rebuild that head (a hard fold), taking the
-summary into its baseline. Baseline
+The rebuilt history head takes the summary into its baseline. Baseline
 coverage is the last message ordinal included in that rebuilt history head; a cut
 can advance only as far as a safe restart point within that coverage. The probe drives up to ten
 ordinary turns (or 300 seconds) until a view with a cut is applied, rather than stopping
@@ -721,7 +726,10 @@ requested by this scenario.
 
 Named checks cover the cut, the new lineage (the identity of the retained history)
 and window start, `before_lineage_start`
-refusal, native marker in OpenCode's database but not `session.read`, and no dropped
+refusal for a read from 0 and for a read at the cut's last ordinal on the new lineage,
+native marker in OpenCode's database but not `session.read`, the marker pair's place in
+OpenCode's load order (`time_created`, then `id`: directly after the cut's last message
+and directly before the first retained one), and no dropped
 prompt or tag at the model, with retained tags unchanged. For exact post-cut tag
 comparison (including duplicates), the fake provider holds its response while the probe
 reads the session with the lineage ID from `session.head`, so a concurrent cut refuses
@@ -730,6 +738,18 @@ This excludes the new assistant response by timing, not by filtering read entrie
 The probe then releases the response and compares the rendered tag prefixes to the read
 tags. It stops on a failed fold check, preserving evidence rather than proceeding to
 overflow and restart scenarios after a missing cut or other failure.
+
+Whatever the outcome, before the rig stops the test writes `<label>-runtime-rows.json`
+into the evidence folder: Magic Context's `mc_pass_trace` row and
+`mc_pass_trace_history` rows (`kind, seq, entry`, ordered by kind and seq) for every
+engine session id (`mc-provider:<hex>:async:<generation>`) its log names, the harness
+store's `harness_compaction_setup` rows (Setup request and receipt) for the probe's
+session, and the full headers of every advance notice and `view_ready` announcement the
+observer saw. The Linux driver prints those rows (`LIVE_MC_PASS_TRACE`,
+`LIVE_MC_PASS_TRACE_HISTORY`, `LIVE_MC_HARNESS_SETUP`, `LIVE_MC_ADVANCE_NOTICE`,
+`LIVE_MC_VIEW_READY`) and then the report's steps and named checks
+(`LIVE_MC_KEY_RESULTS`) as the job's last output, since the job deletes its private
+folder when it ends.
 
 The Linux driver builds Magic Context at `7d33f2de9277ca60be9bd93856a276e8a986a55d`
 (`ck-mc 0.49.19`, with llm-runner 0.7.0) in a job-private checkout, stamps

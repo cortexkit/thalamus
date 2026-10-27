@@ -5,9 +5,11 @@
 //! bytes per input token. See this workspace's README for the inputs.
 //!
 //! It drives Setup, several tagged turns with advance notices, a fold by Magic Context's
-//! historian (answered by the scripted historian in the fake model), a view applied at a
-//! step boundary, a ceiling wait pushed past the window with filler, one provider
-//! overflow, and a harness module restart mid-session whose unpublished notice is
+//! historian (answered by the scripted historian in the fake model), real turns that take
+//! the runner's reported usage into Magic Context's force band once the historian has
+//! stored its summary, a view applied at a step boundary, a ceiling wait pushed past the
+//! window with filler, one provider overflow, and a harness module restart mid-session
+//! whose unpublished notice is
 //! republished under the same sequence number. It reports each point of the live
 //! attach checklist as passed, failed or not exercised, with the evidence the run
 //! observed, into a scrubbed evidence folder (`MC_LIVE_EVIDENCE`).
@@ -48,6 +50,9 @@ use std::{
 const WINDOW: u64 = 12_000;
 const OUTPUT: u64 = 1_000;
 const SESSION: &str = "mc-live";
+/// The subject suffixes of the runner's advance notice and Magic Context's announcement.
+const ADVANCED: &str = ".thalamus-harness.compaction.advanced.v1";
+const VIEW_READY: &str = ".magic-context.compaction.view_ready.v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
@@ -252,33 +257,50 @@ fn filler(turn: usize, bytes: usize) -> String {
 /// this much filler.
 const FOLD_TURNS: usize = 24;
 const FOLD_FILLER: usize = 800;
+/// How long the historian may take to finish once its held response is released.
+const HISTORIAN_LIMIT: Duration = Duration::from_secs(120);
 
-fn in_force_band(tokens: u64) -> bool {
-    (WINDOW * 86..=WINDOW * 94).contains(&(tokens * 100))
+/// Usage between 86% and 94% of the window: above Magic Context's execute threshold
+/// (65% by default) and in its force band, below its emergency band at 95%, where its
+/// emergency behaviour would muddy the cut.
+fn in_force_band(tokens: u64, window: u64) -> bool {
+    (window * 86..=window * 94).contains(&(tokens * 100))
 }
 
-fn force_filler(turn: usize, previous_request_bytes: usize) -> String {
-    // Aim at 90%, allowing 128 tokens for the previous assistant reply, the new
-    // message's JSON framing and its tag prefix. The measured request must still
-    // land in 86–94%; at 95% Magic Context's emergency behavior would muddy the cut.
-    let bytes = (WINDOW * 90 / 100 * 4) as usize;
-    filler(turn, bytes.saturating_sub(previous_request_bytes + 512))
+/// Tokens left below the target for what a turn adds besides its prompt text: the fake
+/// model's short reply, the prompt's tag prefix, and a change in the step overhead the
+/// runner learns from the provider's measured input.
+const RAMP_MARGIN: u64 = 150;
+
+/// A prompt that takes a notice's `est_tokens` from `est` to just under 90% of `window`.
+/// The runner's estimate counts message text at four characters per token, so the
+/// filler itself carries the added usage; nothing about the usage report is changed.
+fn ramp_filler(turn: usize, est: u64, window: u64) -> String {
+    let tokens = (window * 90 / 100)
+        .saturating_sub(est)
+        .saturating_sub(RAMP_MARGIN);
+    filler(turn, (tokens * 4) as usize)
 }
 
 #[test]
 fn force_band_excludes_emergency_usage_and_filler_targets_its_middle() {
-    assert!(!in_force_band(10_319));
-    assert!(in_force_band(10_320));
-    assert!(in_force_band(11_280));
-    assert!(!in_force_band(11_281));
-    assert!(!in_force_band(11_400));
-    let previous_bytes = 8_000;
-    let prompt = force_filler(12, previous_bytes);
-    let estimated = mc_model::tokens(previous_bytes + 512 + prompt.len());
-    assert!(
-        in_force_band(estimated),
-        "estimated input tokens: {estimated}"
-    );
+    assert!(!in_force_band(10_319, WINDOW));
+    assert!(in_force_band(10_320, WINDOW));
+    assert!(in_force_band(11_280, WINDOW));
+    assert!(!in_force_band(11_281, WINDOW));
+    assert!(!in_force_band(11_400, WINDOW));
+    for est in [2_000, 6_000, 9_000] {
+        let prompt = ramp_filler(12, est, WINDOW);
+        let added = mc_model::tokens(prompt.len());
+        // A turn that adds nothing beyond its prompt, and one that adds the whole margin.
+        for extra in [0, RAMP_MARGIN] {
+            let estimated = est + added + extra;
+            assert!(
+                in_force_band(estimated, WINDOW),
+                "from {est}: estimated tokens {estimated}"
+            );
+        }
+    }
 }
 
 /// Every runner session record in the harness store: `(session_ref, record)`.
@@ -383,6 +405,102 @@ fn ride_evidence(rig: &mc_rig::Rig, session_ref: &str) -> Value {
         .filter(|r| r[0] == session_ref)
         .collect();
     json!({"harness": compaction_state(rig, session_ref), "engine_state": state, "queued_events": events})
+}
+
+/// The usage one advance notice reported: Magic Context's async lane compares
+/// `est_tokens` with its thresholds as a share of `window`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Usage {
+    seq: u64,
+    est_tokens: u64,
+    window: u64,
+}
+
+impl std::fmt::Display for Usage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "seq {} est_tokens {} of window {} ({:.2}%)",
+            self.seq,
+            self.est_tokens,
+            self.window,
+            self.est_tokens as f64 * 100.0 / self.window.max(1) as f64
+        )
+    }
+}
+
+/// The advance notices the runner published for `session_ref` with a sequence number
+/// above `after`, in sequence order.
+fn notices_since(rig: &mc_rig::Rig, session_ref: &str, after: Option<u64>) -> Vec<Usage> {
+    let mut notices: Vec<Usage> = rig
+        .events_ending(ADVANCED)
+        .iter()
+        .filter(|event| event.headers.get("session_ref").map(String::as_str) == Some(session_ref))
+        .filter_map(|event| {
+            let number = |name: &str| event.headers.get(name)?.parse::<u64>().ok();
+            Some(Usage {
+                seq: number("seq")?,
+                est_tokens: number("est_tokens")?,
+                window: number("window").unwrap_or(WINDOW),
+            })
+        })
+        .filter(|usage| Some(usage.seq) > after)
+        .collect();
+    notices.sort_by_key(|usage| usage.seq);
+    notices.dedup_by_key(|usage| usage.seq);
+    notices
+}
+
+/// The newest advance notice the runner published for `session_ref`.
+fn newest_usage(rig: &mc_rig::Rig, session_ref: &str) -> Option<Usage> {
+    notices_since(rig, session_ref, None).pop()
+}
+
+/// The notice with the highest usage among those after `after`.
+fn peak_usage(rig: &mc_rig::Rig, session_ref: &str, after: Option<u64>) -> Option<Usage> {
+    notices_since(rig, session_ref, after)
+        .into_iter()
+        .max_by_key(|usage| usage.est_tokens * 1_000_000 / usage.window.max(1))
+}
+
+/// The applied view's version when that view carries a cut.
+fn applied_cut(rig: &mc_rig::Rig, session_ref: &str) -> Option<u64> {
+    let applied = applied_version(rig, session_ref)?;
+    stored_views(rig, session_ref)
+        .into_iter()
+        .find(|(version, view)| *version == applied && !view["cut"].is_null())
+        .map(|(version, _)| version)
+}
+
+/// The session's durable Setup rows in the harness store, as `(lineage, request_id)`.
+fn setup_rows(rig: &mc_rig::Rig, session_ref: &str) -> Vec<(String, String)> {
+    rig.query("SELECT session_ref, lineage, request_id FROM harness_compaction_setup ORDER BY rowid")
+        .iter()
+        .filter(|row| row[0] == session_ref)
+        .filter_map(|row| Some((row[1].as_str()?.to_owned(), row[2].as_str()?.to_owned())))
+        .collect()
+}
+
+/// The newest notice once the runner has published one after `after` and then nothing
+/// newer for a moment: a turn's notices follow the run's end, one per stored entry.
+async fn settled_usage(rig: &mc_rig::Rig, session_ref: &str, after: Option<u64>) -> Option<Usage> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut last = newest_usage(rig, session_ref);
+    let mut since = tokio::time::Instant::now();
+    loop {
+        let now = newest_usage(rig, session_ref);
+        if now != last {
+            last = now;
+            since = tokio::time::Instant::now();
+        }
+        let newer = last.is_some_and(|usage| Some(usage.seq) > after);
+        if (newer && since.elapsed() >= Duration::from_millis(1_500))
+            || tokio::time::Instant::now() >= deadline
+        {
+            return last;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 fn fold_logs(rig: &mc_rig::Rig, report: &mut Report) {
@@ -609,9 +727,10 @@ fn historian_diagnostics_read_the_async_namespace_without_a_legacy_mapping() {
 }
 
 /// Drive turns until Magic Context's historian fires, then follow its fold through the
-/// runner: the historian request at the scripted model, the view that cuts the
-/// session, its application at a step boundary, the native marker after it, and the
-/// request OpenCode builds once the marker stands.
+/// runner: the historian request at the scripted model, the turns that raise usage until
+/// Magic Context rebuilds the history's opening with the stored summary, the view that
+/// cuts the session, its application at a step boundary, the native marker after it, and
+/// the request OpenCode builds once the marker stands.
 ///
 /// When Magic Context's firing fails, or no view follows the historian's answer, the
 /// fold stops there and reports Magic Context's own failure lines and the historian
@@ -734,6 +853,16 @@ async fn fold(
 
     let firing_before = read_all(route).await.ok();
     let mc_before = mc_firing_snapshot(rig, &session_ref);
+    // Magic Context logs `historian firing finished for <engine sid>: <outcome>` once a
+    // firing ends, after a successful one has stored its summary; `Completed(` is the
+    // successful outcome.
+    let finished_before = rig.mc_log_lines("historian firing finished for").len();
+    let finished = || -> Vec<String> {
+        rig.mc_log_lines("historian firing finished for")
+            .into_iter()
+            .skip(finished_before)
+            .collect()
+    };
     eprintln!(
         "HISTORIAN_RESPONSE_RELEASE_REQUESTED unix_ms={}",
         std::time::SystemTime::now()
@@ -743,11 +872,13 @@ async fn fold(
     );
     drop(historian_response);
 
-    // A historian publish adds a summary without rebuilding the history head.
-    // A request in the force band asks Magic Context to rebuild the head with
-    // that summary included, advancing the covered ordinal and permitting a cut.
-    // Plan-driven sessions freeze their model at admission, so changing the model
-    // on a later session.send is not a legal way to request that rebuild.
+    // A successful historian firing only stores its summary. The summary reaches a view
+    // on the next pass that rebuilds the history's opening: an execute pass (usage at or
+    // above the execute threshold), a ride, the force band, the ceiling or a flush. So
+    // once the historian is done, the same session keeps sending real turns until its
+    // usage is in the force band, then ordinary turns until a cutting view applies.
+    // Plan-driven sessions freeze their model at admission, so changing the model on a
+    // later session.send is not a legal way to request that rebuild.
     let applied_before = applied_version(rig, &session_ref);
     let newer = || {
         stored_views(rig, &session_ref)
@@ -756,10 +887,12 @@ async fn fold(
             .filter(|v| Some(*v) > applied_before)
             .max()
     };
-    let published = until(Duration::from_secs(90), || {
-        rig.events_ending(view_ready).len() > announcements_before && newer().is_some()
+    let historian_started = std::time::Instant::now();
+    let completed = until(HISTORIAN_LIMIT, || {
+        !finished().is_empty() || firing_failed()
     })
-    .await;
+    .await
+        && finished().iter().any(|line| line.contains("Completed("));
     if let (Some(before), Ok(after)) = (firing_before, read_all(route).await) {
         let rows: Vec<Value> = before["messages"].as_array().into_iter().flatten().map(|entry| {
             let next = after["messages"].as_array().into_iter().flatten().find(|next|next["mid"]==entry["mid"]);
@@ -785,143 +918,135 @@ async fn fold(
     }
     report.check(
         7,
-        "historian_view_published",
-        published,
+        "historian_completed",
+        completed,
         format!(
-            "view_ready count {} -> {}; stored version {:?}; advance notices {}",
+            "after {}s (limit {HISTORIAN_LIMIT:?}): Magic Context's log: {:?}",
+            historian_started.elapsed().as_secs(),
+            finished()
+        ),
+    );
+    // Not a requirement: the summary alone is not expected to produce a view.
+    report.note(
+        7,
+        format!(
+            "after the historian: view_ready count {} -> {}; stored version newer than applied {:?}: {:?}; advance notices {}",
             announcements_before,
             rig.events_ending(view_ready).len(),
+            applied_before,
             newer(),
             rig.events_ending(advanced).len()
         ),
     );
-    if !published {
+    if !completed {
         trace.report(rig, &session_ref, report);
         fold_logs(rig, report);
         return;
     }
-
-    // First apply the published delta with a small turn. Its provider request is
-    // the size baseline for the filler; using the pre-publish request would count
-    // messages that the summary may have already replaced.
-    let calibration_start = model.seen().len();
-    let (_, _, status) = turn(route, &filler(*n, 200), &format!("t{n}"), false).await;
-    report.step(format!(
-        "post-publish calibration turn {n}: run={}",
-        state_of(&status)
-    ));
-    *n += 1;
-    let calibration = model.seen()[calibration_start..]
-        .iter()
-        .find(|s| s.historian.is_none())
-        .cloned();
-    report.check(
-        7,
-        "calibration_turn_completed",
-        state_of(&status) == "completed",
-        format!("{status:?}"),
-    );
-    let Some(calibration) = calibration else {
-        report.check(
-            7,
-            "calibration_request_observed",
-            false,
-            "no ordinary provider request",
-        );
-        trace.report(rig, &session_ref, report);
-        fold_logs(rig, report);
-        return;
-    };
+    let setups_before = setup_rows(rig, &session_ref);
+    let historians_before = model.seen().iter().filter(|s| s.historian.is_some()).count();
     report.note(
         7,
         format!(
-            "calibration measured input_tokens={} of {WINDOW}; model={}",
-            calibration.input_tokens, calibration.model
-        ),
-    );
-    report.note(
-        7,
-        format!(
-            "durable compaction state before force-band step: {}",
+            "durable compaction state before raising usage: {}",
             ride_evidence(rig, &session_ref)
         ),
     );
-    let forcing = if in_force_band(calibration.input_tokens) {
-        calibration
-    } else {
-        if state_of(&status) != "completed"
-            || calibration.overflowed
-            || calibration.input_tokens > WINDOW * 94 / 100
+
+    // Raise the usage the runner reports with real content: each turn's filler is in the
+    // message the model reads, and the next notice's `est_tokens` is the runner's own
+    // estimate over the stored messages. A turn that lands short of the band is followed
+    // by another sized from the new reading.
+    //
+    // A view can apply at a step boundary inside one of these turns already, so the read
+    // and the marker before each driving turn are kept for the cut checks below.
+    const RAMP_TURNS: usize = 4;
+    let mut version = None;
+    let mut page_before = None;
+    let mut marker_before = Value::Null;
+    let mut usage = settled_usage(rig, &session_ref, None).await;
+    let ramp_from = usage.map(|u| u.seq);
+    report.step(format!(
+        "after the historian: newest notice {}",
+        usage.map_or("none".into(), |u| u.to_string())
+    ));
+    let mut ramp_turns = 0;
+    while let Some(current) = usage {
+        if ramp_turns == RAMP_TURNS
+            || in_force_band(current.est_tokens, current.window)
+            || current.est_tokens * 100 > current.window * 94
         {
-            report.check(
-                7,
-                "calibration_below_emergency_band",
-                false,
-                format!(
-                    "input_tokens={}, overflowed={}",
-                    calibration.input_tokens, calibration.overflowed
-                ),
-            );
-            trace.report(rig, &session_ref, report);
-            fold_logs(rig, report);
-            return;
+            break;
         }
+        let before_step = read_all(route).await.ok();
+        let before_marker = compaction_state(rig, &session_ref)["marker"].clone();
         let request_start = model.seen().len();
-        let prompt = force_filler(*n, calibration.messages.len());
+        let prompt = ramp_filler(*n, current.est_tokens, current.window);
         let (_, _, status) = turn(route, &prompt, &format!("t{n}"), false).await;
-        report.step(format!(
-            "force-band turn {n}: run={}; filler_bytes={}",
-            state_of(&status),
-            prompt.len()
-        ));
-        *n += 1;
-        report.check(
-            7,
-            "force_turn_completed",
-            state_of(&status) == "completed",
-            format!("{status:?}"),
-        );
+        ramp_turns += 1;
+        usage = settled_usage(rig, &session_ref, Some(current.seq)).await;
         let requests: Vec<_> = model.seen()[request_start..]
             .iter()
             .filter(|s| s.historian.is_none())
             .cloned()
             .collect();
+        let opening = format!("Turn {n} filler for the live compaction probe.");
+        report.step(format!(
+            "usage turn {n} ({ramp_turns} of {RAMP_TURNS}): run={}; filler_bytes={}; notice {current} -> {}; model measured input_tokens {:?}",
+            state_of(&status),
+            prompt.len(),
+            usage.map_or("none".into(), |u| u.to_string()),
+            requests.iter().map(|s| s.input_tokens).collect::<Vec<_>>()
+        ));
         report.check(
             7,
-            "force_request_count",
-            requests.len() == 1,
-            format!("{} ordinary requests", requests.len()),
+            "usage_turn_completed",
+            state_of(&status) == "completed",
+            format!("turn {n}: {status:?}"),
         );
-        let Some(request) = requests.into_iter().next() else {
-            trace.report(rig, &session_ref, report);
-            fold_logs(rig, report);
-            return;
-        };
-        request
-    };
+        report.check(
+            7,
+            "usage_content_reached_model",
+            requests.iter().any(|s| s.messages.contains(&opening)),
+            format!("turn {n}'s {} filler bytes were in a provider request", prompt.len()),
+        );
+        report.check(
+            7,
+            "usage_request_not_overflowed",
+            requests.iter().all(|s| !s.overflowed),
+            format!("turn {n}"),
+        );
+        *n += 1;
+        if state_of(&status) != "completed" {
+            break;
+        }
+        if let Some(v) = applied_cut(rig, &session_ref) {
+            report.step(format!("cutting view {v} applied during usage turn {}", *n - 1));
+            version = Some(v);
+            page_before = before_step;
+            marker_before = before_marker;
+            break;
+        }
+    }
     report.note(
         7,
         format!(
-            "durable compaction state after force-band step: {}",
+            "durable compaction state after raising usage: {}",
             ride_evidence(rig, &session_ref)
         ),
     );
+    // The highest reading since the historian finished: a turn's last notice can come
+    // after a cut already shrank the history, so the newest reading alone may be lower.
+    let peak = peak_usage(rig, &session_ref, ramp_from);
     report.check(
         7,
-        "force_usage_in_86_94_percent",
-        in_force_band(forcing.input_tokens),
+        "usage_in_86_94_percent",
+        peak.is_some_and(|u| in_force_band(u.est_tokens, u.window)),
         format!(
-            "measured input_tokens={} of {WINDOW} ({:.2}%); model={}",
-            forcing.input_tokens,
-            forcing.input_tokens as f64 * 100.0 / WINDOW as f64,
-            forcing.model
+            "highest advance notice after {ramp_turns} usage turns: {}; newest: {}",
+            peak.map_or("none".into(), |u| u.to_string()),
+            usage.map_or("none".into(), |u| u.to_string())
         ),
-    );
-    report.check(
-        7,
-        "force_request_not_overflowed",
-        !forcing.overflowed,
-        format!("measured input_tokens={}", forcing.input_tokens),
     );
     if report.failed() {
         trace.report(rig, &session_ref, report);
@@ -935,11 +1060,8 @@ async fn fold(
     const APPLY_TURNS: usize = 10;
     const APPLY_LIMIT: Duration = Duration::from_secs(300);
     let started = std::time::Instant::now();
-    let mut version = None;
-    let mut page_before = None;
-    let mut marker_before = Value::Null;
     let mut apply_turns = 0;
-    while started.elapsed() < APPLY_LIMIT && apply_turns < APPLY_TURNS {
+    while version.is_none() && started.elapsed() < APPLY_LIMIT && apply_turns < APPLY_TURNS {
         let before_step = read_all(route).await.ok();
         let before_marker = compaction_state(rig, &session_ref)["marker"].clone();
         let (_, _, status) = turn(
@@ -952,12 +1074,13 @@ async fn fold(
         let completed = state_of(&status) == "completed";
         apply_turns += 1;
         report.step(format!(
-            "apply turn {n} ({apply_turns} of {APPLY_TURNS}): run={} after {}s; stored {:?}, applied {:?}, head {:?}",
+            "apply turn {n} ({apply_turns} of {APPLY_TURNS}): run={} after {}s; stored {:?}, applied {:?}, head {:?}; newest notice {}",
             state_of(&status),
             started.elapsed().as_secs(),
             newer(),
             applied_version(rig, &session_ref),
-            head(route).await
+            head(route).await,
+            settled_usage(rig, &session_ref, None).await.map_or("none".into(), |u| u.to_string())
         ));
         *n += 1;
         if !completed {
@@ -966,11 +1089,7 @@ async fn fold(
             fold_logs(rig, report);
             return;
         }
-        let applied = applied_version(rig, &session_ref);
-        if let Some((v, _)) = stored_views(rig, &session_ref)
-            .into_iter()
-            .find(|(v, view)| Some(*v) == applied && !view["cut"].is_null())
-        {
+        if let Some(v) = applied_cut(rig, &session_ref) {
             version = Some(v);
             page_before = before_step;
             marker_before = before_marker;
@@ -978,6 +1097,41 @@ async fn fold(
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    // The driver kept to one history line: no second Setup and no second historian
+    // request of its own making. Magic Context may still fire again on its schedule; the
+    // count is reported, not required. A Setup row for the lineage a cut starts is the
+    // runner's own doing and is listed, not refused.
+    let setups_after = setup_rows(rig, &session_ref);
+    report.check(
+        7,
+        "no_second_setup",
+        setups_before.len() == 1
+            && setups_after
+                .iter()
+                .filter(|(lineage, _)| *lineage == setups_before[0].0)
+                .eq(setups_before.iter()),
+        format!(
+            "harness_compaction_setup rows for the session (lineage, request_id): before raising usage {setups_before:?}, after {setups_after:?}"
+        ),
+    );
+    report.note(
+        7,
+        format!(
+            "historian requests at the model: {historians_before} before raising usage, {} at the end",
+            model.seen().iter().filter(|s| s.historian.is_some()).count()
+        ),
+    );
+    let emergency: Vec<String> = notices_since(rig, &session_ref, ramp_from)
+        .into_iter()
+        .filter(|u| u.est_tokens * 100 > u.window * 94)
+        .map(|u| u.to_string())
+        .collect();
+    report.check(
+        7,
+        "no_notice_above_94_percent",
+        emergency.is_empty(),
+        format!("notices since the historian above 94%: {emergency:?}"),
+    );
     trace.report(rig, &session_ref, report);
     for event in rig.events_ending(view_ready) {
         report.note(
@@ -986,7 +1140,7 @@ async fn fold(
         );
     }
     fold_logs(rig, report);
-    report.check(7, "cutting_view_applied", version.is_some(), format!("applied cut version={version:?} after force-band step and {apply_turns} ordinary turns (limit {APPLY_TURNS}, {APPLY_LIMIT:?})"));
+    report.check(7, "cutting_view_applied", version.is_some(), format!("applied cut version={version:?} after {ramp_turns} usage turns and {apply_turns} ordinary turns (limit {APPLY_TURNS}, {APPLY_LIMIT:?})"));
     let Some(version) = version else {
         return;
     };
@@ -1171,8 +1325,34 @@ async fn fold(
         call(route, "session.read", json!({"from_ordinal": 0, "limit": 10})).await,
         Err(error) if error["code"] == "before_lineage_start"
     );
+    // The same refusal one ordinal below the window, on the new lineage itself: the
+    // cut's last entry is no longer served there either.
+    let below_cut = call(
+        route,
+        "session.read",
+        json!({"from_ordinal": through, "limit": 10, "lineage_id": lineage_after}),
+    )
+    .await;
+    let refused_at_cut =
+        matches!(&below_cut, Err(error) if error["code"] == "before_lineage_start");
     let native = rig.native_marker();
     let native_written = native.is_some();
+    // The marker's place in OpenCode's own load order (time_created, id): directly after
+    // the cut's last message and directly before the first retained one.
+    let mid_at = |page: &Value, ordinal: u64| {
+        page["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["ordinal"].as_u64() == Some(ordinal))
+            .and_then(|entry| entry["message"]["info"]["id"].as_str().map(str::to_owned))
+    };
+    let cut_mid = mid_at(&before, through);
+    let tail_mid = mid_at(&before, through + 1).or_else(|| mid_at(&after_page, through + 1));
+    let (marker_placed, placement) = match (&native, &cut_mid) {
+        (Some(native), Some(cut_mid)) => marker_position(native, cut_mid, tail_mid.as_deref()),
+        _ => (false, json!({"cut_mid": cut_mid, "native": native})),
+    };
     report.check(7, "head_cut_present", cut_present, format!("{head_now:?}"));
     report.check(
         7,
@@ -1194,9 +1374,21 @@ async fn fold(
     );
     report.check(
         7,
+        "read_at_cut_refused_on_new_lineage",
+        refused_at_cut,
+        format!("read from {through} on lineage {lineage_after:?}: {below_cut:?}"),
+    );
+    report.check(
+        7,
         "native_marker_in_opencode",
         native_written,
         format!("{native:?}"),
+    );
+    report.check(
+        7,
+        "native_marker_at_cut_position",
+        marker_placed,
+        placement.to_string(),
     );
     let no_native_in_read = after_page["messages"].as_array().is_some_and(|messages| {
         messages.iter().all(|e| {
@@ -1291,8 +1483,8 @@ async fn scenario(rig: &Arc<mc_rig::Rig>, model: &mc_model::Model, report: &mut 
         "the observer obtained its bus credential from ck-bus's `ckbus.credential`; the module's own credential is checked by its effect (a published notice)",
     );
     let route = rig.route(SESSION).await;
-    let advanced = ".thalamus-harness.compaction.advanced.v1";
-    let view_ready = ".magic-context.compaction.view_ready.v1";
+    let advanced = ADVANCED;
+    let view_ready = VIEW_READY;
 
     // Magic Context connects its compaction bus in the background after it registers,
     // and its Setup is refused until that link attaches. The link's state is in its
@@ -1823,6 +2015,269 @@ fn check_reads_and_notices(
     }
 }
 
+/// The engine session ids (`mc-provider:<hex>:async:<generation>`) that Magic Context's
+/// log names, in first-seen order. Magic Context keys its pass trace by this id, not by
+/// the runner's `session_ref`.
+fn engine_sids<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    const PREFIX: &str = "mc-provider:";
+    let mut out = Vec::new();
+    for line in lines {
+        let mut rest = line;
+        while let Some(at) = rest.find(PREFIX) {
+            rest = &rest[at + PREFIX.len()..];
+            let hex = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_hexdigit()).len();
+            let Some(generation) = rest[hex..].strip_prefix(":async:") else {
+                continue;
+            };
+            let digits =
+                generation.len() - generation.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            if hex > 0 && digits > 0 {
+                let sid = format!("{PREFIX}{}:async:{}", &rest[..hex], &generation[..digits]);
+                if !out.contains(&sid) {
+                    out.push(sid);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn engine_sids_are_read_from_log_text_once_each() {
+    let lines = [
+        "DEBUG pass session=mc-provider:ab12:async:0 kind=defer",
+        "DEBUG pass session=mc-provider:ab12:async:0 again, then mc-provider:cd:async:17.",
+        "mc-provider:zz:async:1 mc-provider:ef:async: mc-provider::async:3",
+    ];
+    assert_eq!(
+        engine_sids(lines),
+        ["mc-provider:ab12:async:0", "mc-provider:cd:async:17"]
+    );
+}
+
+/// One SQLite cell as JSON. Blobs are decoded as UTF-8 text when they are text (the
+/// harness stores its Setup request and receipt as JSON bytes), and base64 otherwise.
+fn cell(value: rusqlite::types::ValueRef<'_>) -> Value {
+    use base64::Engine as _;
+    match value {
+        rusqlite::types::ValueRef::Null => Value::Null,
+        rusqlite::types::ValueRef::Integer(n) => json!(n),
+        rusqlite::types::ValueRef::Real(n) => json!(n),
+        rusqlite::types::ValueRef::Text(t) => json!(String::from_utf8_lossy(t)),
+        rusqlite::types::ValueRef::Blob(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => json!({"blob_utf8": text}),
+            Err(_) => json!({"blob_base64": base64::engine::general_purpose::STANDARD.encode(bytes)}),
+        },
+    }
+}
+
+/// Every row `sql` selects from the store at `path`, each as an object keyed by column
+/// name. A missing table or column is returned as the error text, so an export never
+/// stops at the first store that lacks it.
+fn sql_rows(path: &Path, sql: &str, params: &[&str]) -> Value {
+    let rows = (|| -> rusqlite::Result<Vec<Value>> {
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let mut statement = conn.prepare(sql)?;
+        let names: Vec<String> = statement
+            .column_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let rows = statement.query_map(rusqlite::params_from_iter(params), |row| {
+            let mut object = serde_json::Map::new();
+            for (index, name) in names.iter().enumerate() {
+                object.insert(name.clone(), cell(row.get_ref(index)?));
+            }
+            Ok(Value::Object(object))
+        })?;
+        rows.collect()
+    })();
+    match rows {
+        Ok(rows) => Value::Array(rows),
+        Err(error) => json!({"error": error.to_string()}),
+    }
+}
+
+/// The rows that explain Magic Context's decisions and the runner's notices, read while
+/// the private run folder still exists (the Linux driver deletes it when the job ends):
+/// Magic Context's pass trace for every engine session id its log names, the harness
+/// store's Setup request and receipt rows for the probe's session, and the full headers
+/// of every advance notice and `view_ready` announcement the observer saw on the bus.
+fn export_runtime_rows(rig: &mc_rig::Rig) -> Value {
+    let session_ref = runner_sessions(rig)
+        .into_iter()
+        .find(|(_, record)| record["session"] == SESSION)
+        .map(|(session_ref, _)| session_ref);
+    let log = rig.mc_log_lines("mc-provider:");
+    let sids = engine_sids(log.iter().map(String::as_str));
+    // The namespace Magic Context derives for the probe's session from its async record,
+    // so the log's ids can be told apart (a historian child has ids of its own).
+    let derived: Vec<Value> = session_ref
+        .as_deref()
+        .map(|session_ref| {
+            mc_firing_snapshot(rig, session_ref)["stores"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|store| store["snapshots"].as_array().cloned().unwrap_or_default())
+                .map(|snapshot| snapshot["namespace"].clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let relative = |path: &Path| {
+        path.strip_prefix(&rig.root)
+            .unwrap_or(path)
+            .display()
+            .to_string()
+    };
+    let trace: Vec<Value> = rig
+        .stores_with("mc_pass_trace")
+        .iter()
+        .map(|store| {
+            let sessions: Vec<Value> = sids
+                .iter()
+                .map(|sid| {
+                    json!({
+                        "engine_sid": sid,
+                        "mc_pass_trace": sql_rows(store, "SELECT * FROM mc_pass_trace WHERE session_id = ?1", &[sid]),
+                        "mc_pass_trace_history": sql_rows(store, "SELECT kind, seq, entry FROM mc_pass_trace_history WHERE session_id = ?1 ORDER BY kind, seq", &[sid]),
+                    })
+                })
+                .collect();
+            json!({"store": relative(store), "sessions": sessions})
+        })
+        .collect();
+    let setup: Vec<Value> = rig
+        .stores_with("harness_compaction_setup")
+        .iter()
+        .map(|store| {
+            let rows = match &session_ref {
+                Some(session_ref) => sql_rows(
+                    store,
+                    "SELECT * FROM harness_compaction_setup WHERE session_ref = ?1 ORDER BY rowid",
+                    &[session_ref],
+                ),
+                None => sql_rows(store, "SELECT * FROM harness_compaction_setup ORDER BY rowid", &[]),
+            };
+            json!({"store": relative(store), "rows": rows})
+        })
+        .collect();
+    let events = |suffix: &str| -> Vec<Value> {
+        rig.events_ending(suffix)
+            .iter()
+            .map(|event| json!({"subject": event.subject, "headers": event.headers, "body_bytes": event.payload.len()}))
+            .collect()
+    };
+    json!({
+        "session_ref": session_ref,
+        "engine_sids_from_mc_log": sids,
+        "engine_sid_derived_for_session": derived,
+        "mc_log_lines_naming_an_engine_sid": log.len(),
+        "mc_pass_trace": trace,
+        "harness_compaction_setup": setup,
+        "advance_notices": events(ADVANCED),
+        "view_ready": events(VIEW_READY),
+    })
+}
+
+/// Whether OpenCode's native marker pair for a cut sits at the cut's logical position:
+/// the compaction message and its summary directly after the cut's last message and,
+/// when a retained message follows, directly before it, in the order OpenCode 1.18.35
+/// loads a session (`time_created`, then `id`). `native` is [`mc_rig::Rig::native_marker`].
+fn marker_position(native: &Value, cut_mid: &str, tail_mid: Option<&str>) -> (bool, Value) {
+    let named_after_cut = format!("{cut_mid}!");
+    let summary = native["markers"].as_array().into_iter().flatten().find(|marker| {
+        marker["data"]["parentID"]
+            .as_str()
+            .is_some_and(|parent| parent.starts_with(&named_after_cut))
+    });
+    let (Some(summary), Some(database)) = (summary, native["database"].as_str()) else {
+        return (
+            false,
+            json!({"cut_mid": cut_mid, "reason": "no summary answers a compaction message named after the cut", "native": native}),
+        );
+    };
+    let summary_id = summary["id"].as_str().unwrap_or_default();
+    let compaction_id = summary["data"]["parentID"].as_str().unwrap_or_default();
+    let order = sql_rows(
+        Path::new(database),
+        "SELECT id, time_created FROM message WHERE session_id = (SELECT session_id FROM message WHERE id = ?1) ORDER BY time_created, id",
+        &[summary_id],
+    );
+    let ids: Vec<&str> = order
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    let at = |id: &str| ids.iter().position(|candidate| *candidate == id);
+    let (cut, compaction, summary_at) = (at(cut_mid), at(compaction_id), at(summary_id));
+    let tail = tail_mid.map(at);
+    let placed = matches!((cut, compaction, summary_at), (Some(c), Some(m), Some(s)) if m == c + 1 && s == m + 1)
+        && tail.is_none_or(|tail| tail.is_some() && tail == summary_at.map(|s| s + 1));
+    let around: Vec<&Value> = cut
+        .map(|c| {
+            order
+                .as_array()
+                .into_iter()
+                .flatten()
+                .skip(c.saturating_sub(2))
+                .take(7)
+                .collect()
+        })
+        .unwrap_or_default();
+    (
+        placed,
+        json!({"cut_mid": cut_mid, "compaction_mid": compaction_id, "summary_mid": summary_id, "tail_mid": tail_mid,
+               "load_order_positions": {"cut": cut, "compaction": compaction, "summary": summary_at, "tail": tail},
+               "session_messages": ids.len(), "around_cut": around}),
+    )
+}
+
+#[test]
+fn marker_position_requires_the_pair_between_the_cut_and_its_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("opencode.db");
+    let write = |rows: &[(&str, i64)]| {
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        conn.execute_batch("DROP TABLE IF EXISTS message; CREATE TABLE message(id TEXT, session_id TEXT, time_created INTEGER, data TEXT);").unwrap();
+        for (id, created) in rows {
+            conn.execute(
+                "INSERT INTO message VALUES(?1,'ses',?2,'{}')",
+                rusqlite::params![id, created],
+            )
+            .unwrap();
+        }
+    };
+    let native = json!({"database": database.display().to_string(), "markers": [
+        {"id": "msg_b!thalamus-cut-lin-1", "data": {"parentID": "msg_b!thalamus-cut-lin-0", "summary": true}}
+    ]});
+    let placed = [
+        ("msg_a", 5),
+        ("msg_b", 10),
+        ("msg_b!thalamus-cut-lin-0", 10),
+        ("msg_b!thalamus-cut-lin-1", 10),
+        ("msg_c", 11),
+    ];
+    write(&placed);
+    assert!(marker_position(&native, "msg_b", Some("msg_c")).0);
+    assert!(marker_position(&native, "msg_b", None).0);
+    // The marker written at its write time, after the retained tail.
+    let mut late = placed;
+    late[2].1 = 12;
+    late[3].1 = 12;
+    write(&late);
+    assert!(!marker_position(&native, "msg_b", Some("msg_c")).0);
+    // A pair named after another message.
+    write(&placed);
+    assert!(!marker_position(&native, "msg_a", Some("msg_b")).0);
+    // A tail the session does not hold.
+    assert!(!marker_position(&native, "msg_b", Some("msg_x")).0);
+}
+
 /// Copy the run's evidence with private paths and account keys replaced.
 fn write_evidence(
     out: &Path,
@@ -1925,6 +2380,14 @@ async fn live_compaction_with_magic_context() {
         if outcome.is_err() {
             report.step("the scenario timed out");
         }
+        // Read the stores before the rig stops: the Linux driver prints this file at
+        // the end of the job, after which the private run folder is deleted.
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(
+            out.join(format!("{label}-runtime-rows.json")),
+            serde_json::to_vec_pretty(&export_runtime_rows(&rig)).unwrap(),
+        )
+        .unwrap();
         write_evidence(&out, &label, &rig, &model, &report);
         rig.stop();
         // The private run folder (logs, stores) is kept for diagnosis; it is never

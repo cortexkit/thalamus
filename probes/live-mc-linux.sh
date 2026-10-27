@@ -224,6 +224,49 @@ print(text, end='')
 # by the warning filter and final log tail.
 print('LIVE_MC_COMPLETE_LOG_GZIP_BASE64 ' + base64.b64encode(gzip.compress(mc_text.encode())).decode())
 PY
+
+# Last, so they survive the job: the rows the test exported before teardown (Magic
+# Context's pass trace, the harness's Setup rows and every notice header), then the
+# report's steps and named checks.
+python3 - "$evidence" <<'PY' || echo 'LIVE_MC_EXPORT_PRINT_FAILED'
+import json, pathlib, re, sys
+evidence = pathlib.Path(sys.argv[1])
+exports = sorted(evidence.glob('*-runtime-rows.json'))
+if not exports:
+    print('LIVE_MC_EXPORT_UNAVAILABLE the live test wrote no runtime rows')
+for path in exports:
+    label = path.name[:-len('-runtime-rows.json')]
+    rows = json.loads(path.read_text())
+    def emit(kind, value):
+        print(f'{kind} {label} ' + json.dumps(value, sort_keys=True))
+    emit('LIVE_MC_ENGINE_SIDS', {key: rows.get(key) for key in (
+        'session_ref', 'engine_sids_from_mc_log', 'engine_sid_derived_for_session',
+        'mc_log_lines_naming_an_engine_sid')})
+    for store in rows.get('mc_pass_trace', []):
+        for session in store['sessions']:
+            for table in ('mc_pass_trace', 'mc_pass_trace_history'):
+                emit('LIVE_MC_' + table.upper(), {'store': store['store'],
+                     'engine_sid': session['engine_sid'], 'rows': session[table]})
+    for store in rows.get('harness_compaction_setup', []):
+        emit('LIVE_MC_HARNESS_SETUP', store)
+    for notice in rows.get('advance_notices', []):
+        emit('LIVE_MC_ADVANCE_NOTICE', notice)
+    for ready in rows.get('view_ready', []):
+        emit('LIVE_MC_VIEW_READY', ready)
+for path in sorted(evidence.glob('*-report.md')):
+    print(f'LIVE_MC_KEY_RESULTS {path.name}')
+    section = None
+    for line in path.read_text().splitlines():
+        if line.startswith('## '):
+            section = line
+        if line.startswith('### Point '):
+            print(line)
+        elif section == '## Steps' and line.startswith('- '):
+            print('  step ' + line[2:][:600])
+        elif re.match(r'- \w+=(true|false): ', line):
+            print('  check ' + line[2:][:600])
+PY
+cat "$evidence/status.txt"
 if [[ $status != 0 ]]; then
     exit "$status"
 fi
