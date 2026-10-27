@@ -997,10 +997,11 @@ impl Runner {
             })
             .map(|raw| raw.get().to_owned())
             .collect();
-        // A surviving cut keeps its original lower bound. A snapshot starting
-        // at a later numbered message omits retained rows and would fail the
-        // store's lower-bound check on restart.
-        if let (Some(cut), Some(first)) = (&cut, raws.first()) {
+        // A surviving cut keeps its lower bound; without a cut the line starts
+        // at zero. Native deletion can expose an intermediate suffix snapshot,
+        // which must not become a lineage with a missing prefix.
+        let first_ordinal = cut.as_ref().map_or(0, |cut| cut.first_ordinal);
+        if let Some(first) = raws.first() {
             let first: Value = serde_json::from_str(first).expect("batch JSON");
             let assigned = self
                 .store
@@ -1008,7 +1009,7 @@ impl Runner {
                     tx.message_assignment(first["info"]["id"].as_str().unwrap_or_default())
                 })
                 .map_err(|_| UNREADABLE)?;
-            if assigned.is_some_and(|assigned| assigned.ordinal != cut.first_ordinal) {
+            if assigned.is_some_and(|assigned| assigned.ordinal != first_ordinal) {
                 return Err("native_window_incomplete");
             }
         }

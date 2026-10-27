@@ -258,7 +258,15 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
         for (const id of renderReports.keys()) acknowledgedRenders.add(id);
         renderReports.clear();
       }
-      if (report && report.lineage !== state.lineage) { report = null; latest = null; overflow = false; }
+      if (report && report.lineage !== state.lineage) {
+        // Native reports invalidate current host state, not an old-line snapshot.
+        // Keep a later removal when an earlier repair opens its new lineage.
+        if (report.native) {
+          report = { ...report, lineage: state.lineage };
+          latest = { messages: [], steps: [] };
+        } else { report = null; latest = null; }
+        overflow = false;
+      }
       if (lineage && replay) overflow = true;
       generation++;
       lineage = state.lineage;

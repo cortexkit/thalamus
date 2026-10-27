@@ -339,6 +339,28 @@ test("event_driven_final_message_is_queued_without_another_transform", async () 
   assert.ok(!queued.at(-1).replay().messages.some((m) => m.mid === "final"));
 });
 
+test("a_terminal_answer_removal_is_relevant_after_a_lineage_reopen", async () => {
+  const reports = [];
+  let observers;
+  const shim = createShim({ connect: (_settings, _session, hooks) => {
+    observers = hooks;
+    return { open: async () => initial(), enqueue() {},
+      resync: (report) => reports.push(report),
+      synchronize: async () => ({ ...initial(), lineage: "repaired" }), close() {} };
+  } });
+  try {
+    await shim.step({}, "session", [user()]);
+    const info = { id: "final", sessionID: "session", role: "assistant", parentID: "u1",
+      finish: "stop", time: { created: 2, completed: 3 } };
+    shim.event({ type: "message.updated", properties: { info } }, "session");
+    observers.acknowledge({ accepted: true, assigned: [{ mid: "final", ordinal: 1 }] });
+    observers.push({ ...initial(), lineage: "repaired" });
+    shim.event({ type: "message.removed", properties: { sessionID: "session", messageID: "final" } }, "session");
+    assert.equal(reports.length, 1, "reopening must not forget the final answer's native identity");
+    assert.equal(reports[0].native, true);
+  } finally { shim.forget("session"); }
+});
+
 test("held_call_is_reported_when_its_info_event_precedes_the_connection", async () => {
   const queued = [];
   const shim = createShim({ connect: () => ({ open: async () => initial(), enqueue: (batch) => queued.push(batch), resync() {}, close() {} }) });

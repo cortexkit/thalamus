@@ -730,12 +730,13 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         // Keep repair on the ordered window queue, outside this event callback.
         const state = sessions.get(sessionID);
         const mid = event?.properties?.messageID;
-        const relevant = typeof mid === "string" && (state?.window?.remove(mid) || state?.pendingMessages?.has(mid) || state?.observed?.info?.id === mid || state?.users?.has(mid));
+        const relevant = typeof mid === "string" && (state?.window?.remove(mid) || state?.pendingMessages?.has(mid) || state?.observed?.info?.id === mid || state?.lastObservedMid === mid || state?.users?.has(mid));
         if (managed && state?.window && relevant && state.connection?.synchronize) {
           state.removalEpoch = (state.removalEpoch ?? 0) + 1;
           state.connection.resync({ lineage: state.window.lineage, reason: "native_removed", native: true, messages: [] });
           synchronizeRemoval(state);
         }
+        if (type === "message.removed" && state?.lastObservedMid === mid) state.lastObservedMid = null;
       }
       const info = event?.properties?.info;
       const part = event?.properties?.part;
@@ -772,6 +773,9 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         state.events.push(event);
       }
       if (type === "message.updated" && info?.role === "assistant") {
+        // A terminal answer may never enter a transform array. Keep only its ID
+        // across a lineage reopen so its later deletion still repairs history.
+        state.lastObservedMid = info.id;
         if (state.observed?.info.id !== info.id) { state.observed = { info, parts: [] }; state.live = null; }
         else state.observed.info = info;
         if ((typeof info.time?.completed === "number" || info.error) && state.window) {

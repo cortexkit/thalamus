@@ -140,17 +140,33 @@ async fn an_old_line_step_does_not_acknowledge_an_unactivated_cut() {
 
 #[tokio::test]
 async fn a_partial_native_suffix_snapshot_cannot_commit_a_gapped_window() {
+    partial_native_snapshot(true).await;
+}
+
+#[tokio::test]
+async fn an_uncut_native_snapshot_cannot_start_above_zero() {
+    partial_native_snapshot(false).await;
+}
+
+async fn partial_native_snapshot(has_cut: bool) {
     let mut h = compaction_tests::hosted();
     h.admit().await;
     h.read().await;
-    cut(&h, 1, 0).await;
+    if has_cut {
+        cut(&h, 1, 0).await;
+    }
     h.f.call(&owner(), "session.send", send("later input", "later"))
         .await
         .unwrap();
     h.f.host.answer(&h.f.host.only(), "later answer", None);
     let page = h.read().await;
     let last = page["messages"].as_array().unwrap().last().unwrap()["message"].clone();
-    let pair = h.f.host.session(|host| host.markers[0].clone());
+    let values = if has_cut {
+        let pair = h.f.host.session(|host| host.markers[0].clone());
+        vec![pair[0].clone(), pair[1].clone(), last]
+    } else {
+        vec![last]
+    };
     let key = h.session_ref();
     let session = h.f.runner.session(&key).unwrap().unwrap();
     let result =
@@ -163,7 +179,7 @@ async fn a_partial_native_suffix_snapshot_cannot_commit_a_gapped_window() {
                     messages: vec![],
                     steps: vec![],
                     refusal: None,
-                    resync: Some(json!({"reason":"removed","messages":[pair[0],pair[1],last]})),
+                    resync: Some(json!({"reason":"removed","messages":values})),
                 },
             )
             .await;
@@ -173,7 +189,10 @@ async fn a_partial_native_suffix_snapshot_cannot_commit_a_gapped_window() {
         session.lineage
     );
     h.restart();
-    assert_eq!(h.read().await["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        h.read().await["messages"].as_array().unwrap().len(),
+        if has_cut { 3 } else { 4 }
+    );
 }
 
 #[tokio::test]

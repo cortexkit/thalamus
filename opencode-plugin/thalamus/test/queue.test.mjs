@@ -35,6 +35,37 @@ function replayOf(messages, steps = []) {
   return (cursor) => ({ messages: messages.slice(cursor ? messages.findIndex((m) => m.mid === cursor.mid) + 1 : 0), steps });
 }
 
+test("a_new_native_removal_survives_an_earlier_resync_reopening_the_lineage", async () => {
+  const entered = deferred(), release = deferred();
+  const calls = [];
+  const queue = createQueue({ client: {
+    async batch(batch) {
+      calls.push(batch);
+      if (calls.length === 1) { entered.resolve(); await release.promise; }
+      return { accepted: true, staged: true, reopen: true };
+    },
+    async probe() {
+      const state = { accepted: true, lineage: `repaired-${calls.length}`, acked: null };
+      queue.configure(state);
+      return state;
+    },
+  } });
+  try {
+    queue.configure({ lineage: "old", acked: null });
+    queue.resync({ lineage: "old", reason: "native_removed", native: true, messages: [] });
+    await entered.promise;
+    // The final native deletion happens after the first snapshot was read,
+    // but before its replacement-lineage response reaches the shim.
+    queue.resync({ lineage: "old", reason: "native_removed", native: true, messages: [] });
+    release.resolve();
+    await queue.idle();
+    assert.equal(calls.length, 2, "the final deletion must trigger another native read");
+    assert.equal(calls[1].lineage, "repaired-1");
+    assert.equal(calls[1].resync.native, true);
+    assert.notEqual(calls[0].resync.id, calls[1].resync.id);
+  } finally { queue.close(); }
+});
+
 test("step_serializes_nothing", async () => {
   // This counter records serialization in the hook and drain separately.
   const cost = createCost();
