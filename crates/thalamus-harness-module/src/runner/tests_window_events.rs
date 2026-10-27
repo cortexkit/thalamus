@@ -1426,7 +1426,10 @@ async fn a_run_waiting_on_a_held_call_is_the_heads_active_run_while_the_window_i
     f.host.answer(&f.host.only(), "opening answer", None);
     f.observe(&key()).await;
     let head = call(&f, "session.head", json!({})).await;
-    assert_eq!(head["last_run_state"]["run_id"], opening["run_id"], "{head}");
+    assert_eq!(
+        head["last_run_state"]["run_id"], opening["run_id"],
+        "{head}"
+    );
     assert_eq!(head["last_run_state"]["state"], "completed", "{head}");
     f.runner.open(&key()).await.unwrap();
     // The owner's next turn reaches the host, whose model step asks for a tool call the

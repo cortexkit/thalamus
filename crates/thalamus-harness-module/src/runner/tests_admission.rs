@@ -448,9 +448,8 @@ async fn a_template_part_tag_renders_the_shown_number_and_a_part_not_shown_is_go
     };
     let before = h.read().await;
     let history = h.f.host.history_reads.load(Ordering::SeqCst);
-    let error = h
-        .f
-        .call(
+    let error =
+        h.f.call(
             &binding,
             "session.send",
             template_send("gone", json!({"mid": "msg_no_such_message", "part": "0"})),
@@ -459,7 +458,11 @@ async fn a_template_part_tag_renders_the_shown_number_and_a_part_not_shown_is_go
         .unwrap_err();
     assert_eq!(error.code, errors::TEMPLATE_PART_GONE, "{error:?}");
     assert_eq!(error.detail, Some(json!({"slot": "part"})));
-    assert_eq!(h.read().await, before, "a refused template send changed the transcript");
+    assert_eq!(
+        h.read().await,
+        before,
+        "a refused template send changed the transcript"
+    );
     assert_eq!(
         h.f.host.history_reads.load(Ordering::SeqCst),
         history,
