@@ -743,6 +743,11 @@ impl Runner {
             .write(session_ref, |tx| tx.put_session(&session, self.now()))?;
         self.seal_cut(session_ref, &mut session, &mut _guard)
             .await?;
+        if session.parked_recovery {
+            session.parked_recovery = false;
+            self.store
+                .write(session_ref, |tx| tx.put_session(&session, self.now()))?;
+        }
         let host_state = self.observe_inner(session_ref, true, &mut _guard).await?;
         self.compaction_observed(
             session_ref,
@@ -826,8 +831,6 @@ impl Runner {
             Err(thalamus_harness::read_surface::ReadError::NotAdmitted) => host::HostState::Ended,
             Err(_) => host::HostState::Unknown,
         };
-        self.finish_parked_recovery(session_ref, &mut session, guard)
-            .await?;
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
         // Confirm handed-off inputs before choosing modes for older queued sends.
         // A newly landed owner input can open the run those sends must join.

@@ -239,6 +239,53 @@ async fn new_recovery_work_during_host_stop_cannot_be_parked() {
 }
 
 #[tokio::test]
+async fn window_batches_leave_deferred_crash_tail_reads_to_first_need() {
+    let h = finished().await;
+    let reference = key();
+    let lineage = h.f.runner.session(&reference).unwrap().unwrap().lineage;
+    h.f.runner
+        .store
+        .write(&reference, |tx| {
+            let mut session: SessionRecord = tx.session()?.unwrap();
+            session.parked_recovery = true;
+            tx.put_session(&session, h.f.runner.now())
+        })
+        .unwrap();
+    let reads = h.f.host.history_reads.load(Ordering::SeqCst);
+    h.f.runner
+        .batch(
+            &reference,
+            Batch {
+                lineage,
+                base: None,
+                messages: vec![],
+                steps: vec![],
+                refusal: None,
+                resync: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.f.host.history_reads.load(Ordering::SeqCst), reads);
+    assert!(
+        h.f.runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .parked_recovery
+    );
+    h.f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert!(
+        !h.f.runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .parked_recovery
+    );
+    assert!(h.f.host.history_reads.load(Ordering::SeqCst) > reads);
+}
+
+#[tokio::test]
 async fn parked_send_continues_the_same_history_and_tags() {
     let mut h = finished().await;
     let before = h.read().await;
