@@ -84,6 +84,25 @@ pub struct HostConfig {
     /// A dedicated directory for this launch, including HOME, XDG roots and working directory.
     pub state_dir: PathBuf,
     pub inventory_dir: PathBuf,
+    /// Set only for a head instance; `None` for every sealed private host.
+    pub head: Option<HeadLaunch>,
+}
+
+/// A head instance: the private host that serves one person-driven head session, seeded
+/// from the person's own OpenCode database. It keeps the private HOME, XDG roots and
+/// sealing of every launch, with three differences.
+#[derive(Clone, Debug)]
+pub struct HeadLaunch {
+    /// The head's project directory, used as the host's working directory instead of the
+    /// private session folder, so the seeded session stays in the project it was created
+    /// in and OpenCode resolves the same project for it.
+    pub project_root: PathBuf,
+    /// OpenCode plugin entry points loaded after the bridge, such as the person's auth
+    /// plugins.
+    pub plugins: Vec<PathBuf>,
+    /// Variables set in the host's environment after the private roots, for plugins that
+    /// need them, such as an auth plugin's connection and enrollment files.
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -1006,14 +1025,23 @@ fn prepare_spawn_mode(
             private_dir(&state_dir.join(name))?;
         }
         // Every session is served from this folder, never from the caller's project; it is
-        // also the host's working directory.
-        let session_folder = session_dir::prepare(&state_dir)?;
+        // also the host's working directory. A head instance serves its head from the
+        // head's own project instead.
+        let session_folder = match &config.head {
+            Some(head) => fs::canonicalize(&head.project_root)?,
+            None => session_dir::prepare(&state_dir)?,
+        };
         if lane == HostLane::V2 {
             private_dir(&state_dir.join("tmp"))?;
         }
         let config_path = state_dir.join("opencode.json");
         let mut file = private_file(&config_path)?;
         let mut settings = launch_settings(lane, bridge.as_ref())?;
+        if let (Some(head), Some(list)) = (&config.head, settings["plugin"].as_array_mut()) {
+            for plugin in &head.plugins {
+                list.push(serde_json::json!(file_uri(&fs::canonicalize(plugin)?)?));
+            }
+        }
         if let Some(system) = bridge.as_ref().and_then(|b| b.system.as_ref()) {
             let path = state_dir.join("bootstrap-system.md");
             let mut file = private_file(&path)?;
@@ -1179,6 +1207,9 @@ fn prepare_spawn_mode(
             if launch.native_tools {
                 command.env("THALAMUS_NATIVE_TOOLS", "true");
             }
+        }
+        for (name, value) in config.head.iter().flat_map(|head| &head.env) {
+            command.env(name, value);
         }
         if lane == HostLane::V1 {
             // OpenCode 1.x holds plugin loading until a dependency install in each of its

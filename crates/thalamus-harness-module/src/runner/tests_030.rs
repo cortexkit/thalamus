@@ -637,31 +637,71 @@ async fn unassigned_template_tag_slots_are_refused() {
     assert_eq!(f.sessions_written(), before);
 }
 
+/// A head is started with its plan by `harness.host_start`, and `session.adopt` then
+/// confirms exactly that plan: host start writes no message and starts no run, an exact
+/// repeat replays, and adopt refuses any other plan.
 #[tokio::test]
-async fn adoption_is_undeclared_and_refused_until_the_host_start_plan_is_wired() {
+async fn host_start_applies_the_plan_and_adopt_confirms_only_that_plan() {
     let f = fixture();
     let description = describe();
-    assert!(!description["capabilities"]
+    assert!(description["capabilities"]
         .as_array()
         .unwrap()
         .contains(&json!("adopt")));
-    assert!(!description["majors"][0]["ops"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("session.adopt")));
-    assert!(serves("session.adopt", Some(&json!({}))));
-    let before = f.sessions_written();
+    let adopt = |plan: Value| json!({"send_id":"adopt", "plan":plan});
+    // Before host start there is no applied plan to confirm.
     let error = f
+        .call(&owner(), "session.adopt", adopt(worker_plan()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "plan_drift");
+    let start = json!({"send_id":"start", "plan":worker_plan(),
+        "model":{"provider":"anthropic","model":"claude-opus-5-5"}});
+    let started = f
+        .call(&owner(), HOST_START_EXTENSION, start.clone())
+        .await
+        .unwrap();
+    assert_eq!(started["started"], true);
+    let written = f.sessions_written();
+    assert_eq!(
+        f.call(&owner(), HOST_START_EXTENSION, start.clone())
+            .await
+            .unwrap(),
+        started
+    );
+    assert_eq!(f.sessions_written(), written);
+    let mut changed = start.clone();
+    changed["model"]["model"] = json!("claude-sonnet-5-5");
+    let reused = f
+        .call(&owner(), HOST_START_EXTENSION, changed)
+        .await
+        .unwrap_err();
+    assert_eq!(reused.code, "send_id_reuse");
+    let head = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert!(
+        head.get("last_ordinal").is_none(),
+        "host start wrote a message"
+    );
+    let adopted = f
+        .call(&owner(), "session.adopt", adopt(worker_plan()))
+        .await
+        .unwrap();
+    assert_eq!(adopted["owner_bound"], true);
+    assert_eq!(
+        adopted["applied_plan_digest"],
+        started["applied_plan_digest"]
+    );
+    let mut other = worker_plan();
+    other["render_tags"] = json!(!other["render_tags"].as_bool().unwrap_or(false));
+    let drift = f
         .call(
             &owner(),
             "session.adopt",
-            json!({"send_id":"adopt", "plan":worker_plan()}),
+            json!({"send_id":"adopt-other", "plan":other}),
         )
         .await
         .unwrap_err();
-    assert_eq!(error.code, "invalid_params");
-    assert_eq!(error.detail.unwrap()["field"], "method");
-    assert_eq!(f.sessions_written(), before);
+    assert_eq!(drift.code, "plan_drift");
 }
 
 #[tokio::test]

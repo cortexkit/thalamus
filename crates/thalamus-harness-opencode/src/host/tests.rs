@@ -131,6 +131,7 @@ impl Fixture {
             executable,
             state_dir: scratch.path().join("launch"),
             inventory_dir: scratch.path().join("inventory"),
+            head: None,
         };
         Self { scratch, config }
     }

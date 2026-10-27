@@ -340,7 +340,8 @@ impl Runner {
         guard: &mut Option<super::session_lock::SessionGuard>,
         recovering: bool,
     ) -> Result<bool, Error> {
-        if session.parked || session.host.is_none() || !self.quiescent(reference) {
+        // A head's host is the one a person attaches to; it is never stopped for idling.
+        if session.parked || session.head || session.host.is_none() || !self.quiescent(reference) {
             return Ok(false);
         }
         if !self
@@ -442,7 +443,11 @@ impl Runner {
         else {
             return Ok(());
         };
-        if session.parked || session.ended_reason.is_some() || session.host.is_none() {
+        if session.parked
+            || session.head
+            || session.ended_reason.is_some()
+            || session.host.is_none()
+        {
             return Ok(());
         }
         let event_at = self

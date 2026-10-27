@@ -172,6 +172,7 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
         native_tools: Default::default(),
         mc_ui: Default::default(),
+        heads: Default::default(),
     };
     let mut manager = Arc::new(
         crate::opencode::Manager::new_with_store(
@@ -481,6 +482,7 @@ async fn real_opencode1_run_limits_reach_the_provider_request() {
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
         native_tools: Default::default(),
         mc_ui: Default::default(),
+        heads: Default::default(),
     };
     // A plan's tool items are a session's whole tool surface: OpenCode's own built-ins are
     // switched off. The tool-call step below therefore runs under a plan whose tools a fake
@@ -672,6 +674,7 @@ async fn real_opencode1_asks_for_the_catalog_output_limit_up_to_128000() {
             providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":1_000_000,"output":catalog_output}}}}}}),
             native_tools: Default::default(),
             mc_ui: Default::default(),
+            heads: Default::default(),
         };
         let manager = Arc::new(
             crate::opencode::Manager::new_with_store(
@@ -901,6 +904,7 @@ async fn real_opencode1_session_is_sealed_from_its_repository() {
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
         native_tools: Default::default(),
         mc_ui: Default::default(),
+        heads: Default::default(),
     };
     let plans = super::tests::fakes::FakeProvider::with_modules(&[
         "aft",
@@ -1137,6 +1141,7 @@ async fn real_opencode1_large_module_tool_result_is_not_truncated() {
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
         native_tools: Default::default(),
         mc_ui: Default::default(),
+        heads: Default::default(),
     };
     let plans = super::tests::fakes::FakeProvider::with_modules(&["aft", "prefrontal-core"]);
     let large_result = (0..5_000)
@@ -1276,6 +1281,7 @@ async fn real_opencode1_re_encoded_image_attachment_completes_and_stays_readable
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","attachment":true,"modalities":{"input":["text","image"],"output":["text"]},"limit":{"context":32768,"output":1024}}}}}}),
         native_tools: Default::default(),
         mc_ui: Default::default(),
+        heads: Default::default(),
     };
     let manager = Arc::new(
         crate::opencode::Manager::new_with_store(

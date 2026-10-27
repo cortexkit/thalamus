@@ -376,6 +376,7 @@ async fn start(repo: &Path, params: &Params, n: u64, root: PathBuf) -> Live {
             "models":{"probe":{"name":"Scaling probe","limit":{"context":2_000_000,"output":4096}}}}}}),
         native_tools: Default::default(),
         mc_ui: Default::default(),
+        heads: Default::default(),
     };
     let manager = Arc::new(
         crate::opencode::Manager::new_with_store(

@@ -24,14 +24,13 @@ impl Manager {
         let rows = ledger
             .managed_sessions::<Option<delete::StoredSession>>(caller)
             .map_err(|_| Refusal::TransportUnavailable)?;
-        let row = rows
-            .into_iter()
-            .find(|row| {
-                row.metadata
-                    .as_ref()
-                    .is_some_and(|stored| stored.session.native_id == *native)
-            })
-            .ok_or(Refusal::SessionGone)?;
+        let Some(row) = rows.into_iter().find(|row| {
+            row.metadata
+                .as_ref()
+                .is_some_and(|stored| stored.session.native_id == *native)
+        }) else {
+            return self.seeded_head(native).ok_or(Refusal::SessionGone);
+        };
         let opens = ledger
             .open_records::<Recorded>(Some(caller))
             .map_err(|_| Refusal::TransportUnavailable)?;
@@ -54,6 +53,45 @@ impl Manager {
             return Err(Refusal::SessionGone);
         }
         Ok(stored)
+    }
+
+    /// A head instance's folder that was seeded with its OpenCode database but never
+    /// started: the first start resumes the seeded session in it. The database must
+    /// already hold the session, so a missing or wrong seed is refused as a gone
+    /// session rather than started empty.
+    fn seeded_head(&self, native: &NativeSessionId) -> Option<delete::StoredSession> {
+        let name = head_folder(native);
+        let path = self.root.join(&name);
+        let database = path.join("data/opencode/opencode.db");
+        if !database.is_file() {
+            return None;
+        }
+        // No host has run on the seed yet, so nothing writes it: an immutable read needs
+        // no -shm file beside a WAL-mode database.
+        let uri = format!("file:{}?mode=ro&immutable=1", database.display());
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+        let holds = rusqlite::Connection::open_with_flags(uri, flags)
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)",
+                    [&native.0],
+                    |row| row.get::<_, bool>(0),
+                )
+            })
+            .unwrap_or(false);
+        holds.then(|| delete::StoredSession {
+            session: SessionHandle {
+                id: SessionId(format!("session:{name}")),
+                host: HostHandle {
+                    id: HostId(name),
+                    harness: HarnessIdentity::Opencode,
+                },
+                native_id: native.clone(),
+            },
+            lane: LANE_NAME.into(),
+            path,
+        })
     }
 
     pub(super) async fn open_guard(&self, caller: &str) -> tokio::sync::OwnedMutexGuard<()> {

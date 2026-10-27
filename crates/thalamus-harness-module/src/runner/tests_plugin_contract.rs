@@ -265,6 +265,7 @@ async fn dropping_the_runner_releases_its_manager_with_the_bridge_installed() {
                 providers: json!({}),
                 native_tools: Default::default(),
                 mc_ui: Default::default(),
+                heads: Default::default(),
             },
             dir.path().to_path_buf(),
             ledger.clone(),

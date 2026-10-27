@@ -39,6 +39,55 @@ pub struct Config {
     pub native_tools: crate::native_tools::Config,
     #[serde(default)]
     pub mc_ui: crate::mc_ui::Config,
+    /// The head instances' extra settings: plugins loaded beside the bridge (the
+    /// person's auth plugins), the variables those plugins read, and the provider
+    /// entries OpenCode needs in its own `auth.json` before it loads them.
+    #[serde(default)]
+    pub heads: Heads,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Heads {
+    #[serde(default)]
+    pub plugins: Vec<PathBuf>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+/// The state folder name of the head instance that serves native session `native`. Its
+/// OpenCode database is seeded before the first start, so the host resumes that session
+/// instead of creating one. The `launch-` prefix keeps it inside the folders the resume
+/// check admits.
+pub(crate) fn head_folder(native: &NativeSessionId) -> String {
+    format!("launch-head-{}", native.0)
+}
+
+fn write_attach(
+    folder: &std::path::Path,
+    endpoint: &runner::ServerEndpoint,
+    session: Option<&str>,
+    directory: Option<&std::path::Path>,
+) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let body = json!({
+        "url": endpoint.base_url,
+        "password": endpoint.password,
+        "session": session,
+        "directory": directory,
+    });
+    let path = folder.join("attach.json");
+    let _ = std::fs::remove_file(&path);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut file| file.write_all(body.to_string().as_bytes()));
+    if let Err(error) = written {
+        tracing::warn!(target: "host", reason = "head_attach_unwritten", error = %error, "head attach file was not written");
+    }
 }
 
 fn check_plugin(path: &std::path::Path) -> Result<(), Error> {
@@ -121,6 +170,9 @@ impl Config {
             return Err("no harness configured".into());
         }
         check_plugin(&self.plugin)?;
+        if self.heads.plugins.iter().any(|p| !p.is_absolute()) {
+            return Err("head plugins must be absolute".into());
+        }
         Ok(())
     }
 }
@@ -704,10 +756,21 @@ impl Manager {
                 &self.config.plugin,
                 &self.config.providers,
             );
+            let head = name
+                .starts_with("launch-head-")
+                .then(|| {
+                    project_root.map(|root| host::HeadLaunch {
+                        project_root: root.to_path_buf(),
+                        plugins: self.config.heads.plugins.clone(),
+                        env: self.config.heads.env.clone(),
+                    })
+                })
+                .flatten();
             let host_config = host::HostConfig {
                 executable: executable.clone(),
                 state_dir: self.root.join(&name),
                 inventory_dir: self.root.join("hosts"),
+                head,
             };
             let bridge_config = host::BridgeLaunch {
                 resume_session: native.map(|native| native.0.clone()),
@@ -813,6 +876,16 @@ impl Manager {
                 base_url: host.endpoint().base_url.clone(),
                 password: host.endpoint().password.clone(),
             };
+            if name.starts_with("launch-head-") {
+                // The person drives a head with `opencode attach`, which needs this
+                // launch's address and password. Owner-only, beside the head's state.
+                write_attach(
+                    &self.root.join(&name),
+                    &endpoint,
+                    native.map(|n| n.0.as_str()),
+                    project_root,
+                );
+            }
             if let (Some(folder), Some(root)) = (host.session_directory(), project_root) {
                 // Two short `git rev-parse` runs, once per launch.
                 launch.set_session_paths(runner::host_text::SessionPaths::new(&folder, root));

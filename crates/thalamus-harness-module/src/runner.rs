@@ -91,6 +91,10 @@ pub const RETENTION_DELETE_WITHIN_MS: u64 = 5 * 60 * 1000;
 /// The runner extension this module serves beside the role's ops: delete the bound
 /// session and its private host history. It is not part of `llm-runner/v1`.
 pub const DELETE_EXTENSION: &str = "harness.delete";
+/// The runner extension that starts a head instance for an existing native OpenCode
+/// session seeded into the module's head folder, applying the head's plan at host start.
+/// `session.adopt` then confirms that plan. It is not part of `llm-runner/v1`.
+pub const HOST_START_EXTENSION: &str = "harness.host_start";
 
 use cortexkit_role_llm_runner::run::interrupt_reasons::{
     HOST_EXITED, RUNNER_CRASH, RUNNER_SHUTDOWN,
@@ -165,6 +169,7 @@ pub const GROUPS: &[&str] = &[
     groups::COMPACTION,
     groups::USER_COMMANDS,
     groups::ATTACHMENTS,
+    groups::ADOPT,
 ];
 
 /// The role ops served, which are exactly the ops of [`GROUPS`] plus the required ones.
@@ -190,6 +195,7 @@ pub const OPS: &[&str] = &[
     ops::SESSION_UPLOAD_STATUS,
     ops::SESSION_UPLOAD_COMMIT,
     ops::SESSION_MEDIA_READ,
+    ops::SESSION_ADOPT,
 ];
 
 /// Recognized role methods that must get a role refusal, not another management
@@ -197,7 +203,6 @@ pub const OPS: &[&str] = &[
 const UNSERVED_OPS: &[&str] = &[
     ops::SESSION_OUTPUT_REFS,
     ops::SESSION_OUTPUT_REF_READ,
-    ops::SESSION_ADOPT,
     ops::SESSION_REFRESH,
     ops::SESSION_REFRESH_POLICY,
     ops::SESSION_FLUSH_PREFIX,
@@ -209,6 +214,7 @@ const UNSERVED_OPS: &[&str] = &[
 pub fn serves(method: &str, params: Option<&Value>) -> bool {
     OPS.contains(&method)
         || UNSERVED_OPS.contains(&method)
+        || method == HOST_START_EXTENSION
         || (method == DELETE_EXTENSION
             && params.is_none_or(|p| p.as_object().is_some_and(|p| !p.contains_key("session"))))
 }
@@ -487,6 +493,10 @@ pub(crate) struct SessionRecord {
     /// transient failure such as a startup timeout leaves it unset, and recovery retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_reason: Option<String>,
+    /// A head started by `harness.host_start`: a person drives it through `opencode
+    /// attach`, so its host is never parked for being idle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub head: bool,
 }
 impl SessionRecord {
     fn project_id(&self) -> Option<&str> {
@@ -850,6 +860,7 @@ impl Runner {
             ops::SESSION_HISTORY => self.history(binding, &params).await,
             ops::SESSION_RESOLVE => text(self.resolve(binding, &params).await?),
             DELETE_EXTENSION => text(self.delete(binding).await?),
+            HOST_START_EXTENSION => text(self.host_start(binding, &params).await?),
             // Subscriptions stream; the wire serves them through `subscribe`.
             ops::SESSION_SUBSCRIBE => Err(Refusal::invalid("method")),
             _ => Err(Refusal::invalid("method")),

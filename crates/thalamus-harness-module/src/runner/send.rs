@@ -12,7 +12,7 @@ use cortexkit_role_llm_runner::{
 use cortexkit_role_tool_provider::catalog::composition_digest;
 use sha2::{Digest, Sha256};
 use thalamus_harness::{
-    contract::{DeliveryClass, DeliveryId, DeliveryOrigin},
+    contract::{DeliveryClass, DeliveryId, DeliveryOrigin, NativeSessionId},
     ledger::{
         DeliveryCaller, DeliveryRequest, HoldLimit, LedgerError, LedgerRefusal, NotSentReason,
         ReceiptState,
@@ -525,6 +525,7 @@ impl Runner {
                     retention,
                     fields,
                     ordered,
+                    None,
                     &mut _guard,
                 )
                 .await
@@ -560,6 +561,7 @@ impl Runner {
         retention: Option<u64>,
         fields: BTreeMap<String, String>,
         ordered: Option<delivery::OrderedSend>,
+        head: Option<NativeSessionId>,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Value, Refusal> {
         if binding.identity.harness != "opencode" {
@@ -661,7 +663,7 @@ impl Runner {
                 .map(|a| a.selections.clone())
                 .unwrap_or_default(),
             scope,
-            native_id: None,
+            native_id: head.clone(),
             open_id: launch_id(session_ref, lineage_no, 0),
             no_tools: limits.no_tools,
         };
@@ -783,7 +785,28 @@ impl Runner {
             host_model: launched.model,
             render_tags,
             ended_reason: None,
+            head: head.is_some(),
         };
+        if head.is_some() {
+            // Host start applies the plan and starts the host; it writes no message and
+            // starts no run. Setup runs now, so the head's first model call finds it.
+            let mut session = session;
+            let now = self.now();
+            self.store.write(session_ref, |tx| {
+                tx.activate_setup_lifetime(&session.lineage)?;
+                tx.put_session(&session, now)?;
+                tx.reset_user_commands(interactive)?;
+                tx.event(json!({"event": "host_started", "lineage_id": session.lineage}));
+                Ok(())
+            })?;
+            if let Err(failure) = self
+                .ensure_setup_guarded(session_ref, &mut session, guard)
+                .await?
+            {
+                tracing::warn!(target: "runner", reason = "head_setup_failed", code = %failure.code, "head Setup failed at host start; the next step retries it");
+            }
+            return Ok(json!({"started": true}));
+        }
         self.accept(
             session_ref,
             session,
@@ -1215,7 +1238,106 @@ impl Runner {
         Ok(self.reply_for(&session, &send, run.as_ref()))
     }
 
-    // Future adopted-session admission must write its user-command interactive marker from the adopted plan in this transaction.
+    /// `harness.host_start {send_id, plan, model, variant?}`: start the head instance for
+    /// the native OpenCode session the route is bound to, from the database seeded into
+    /// its head folder, and apply `plan` there exactly as first-send admission applies
+    /// one. It records the caller as owner, writes no message and starts no run;
+    /// `session.adopt` then confirms the same plan. An exact repeat replays the first
+    /// reply; the same `send_id` with another request is refused `send_id_reuse`; a new
+    /// `send_id` after the head started answers `plan_drift` unless its plan is the one
+    /// already applied.
+    pub(super) async fn host_start(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let object = params
+            .as_object()
+            .ok_or_else(|| Refusal::invalid("params"))?
+            .clone();
+        if let Some(name) = object
+            .keys()
+            .find(|k| !matches!(k.as_str(), "send_id" | "plan" | "model" | "variant"))
+        {
+            return Err(Refusal::invalid(name.clone()));
+        }
+        let send_id = object
+            .get("send_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Refusal::invalid("send_id"))?
+            .to_owned();
+        let plan = object
+            .get("plan")
+            .and_then(Value::as_object)
+            .cloned()
+            .ok_or_else(|| Refusal::invalid("plan"))?;
+        if !object.get("model").is_some_and(Value::is_object) {
+            return Err(Refusal::invalid("model"));
+        }
+        let sent = plan::identity(&plan)?;
+        let request = digest("params", &Value::Object(object.clone()))?;
+        let session_ref = binding.session_ref()?;
+        let mut guard = Some(self.lock(&session_ref).await);
+        if binding.attested().is_none() || binding.stamp.is_none() {
+            return Err(Refusal::not_owner(None));
+        }
+        let key = format!("host_start:{send_id}");
+        #[derive(Serialize, Deserialize)]
+        struct Started {
+            request: String,
+            reply: Value,
+        }
+        if let Some(record) = self.session(&session_ref)? {
+            if !record.owner.admits(binding) {
+                return Err(Refusal::not_owner(Some(&record.owner)));
+            }
+            let earlier: Option<Started> = self.store.read(&session_ref, |tx| tx.adopt(&key))?;
+            if let Some(earlier) = earlier {
+                return if earlier.request == request {
+                    Ok(earlier.reply)
+                } else {
+                    Err(Refusal::new(
+                        errors::SEND_ID_REUSE,
+                        "send_id was used to start this head with another request",
+                        Some(json!({"field": "plan"})),
+                    ))
+                };
+            }
+            check_drift(record.plan_identity.as_deref(), &sent).map_err(|detail| {
+                Refusal::new(
+                    errors::PLAN_DRIFT,
+                    "the head already started with another plan",
+                    Some(json!(detail)),
+                )
+            })?;
+            return Ok(json!({"started": true, "applied_plan_digest": sent}));
+        }
+        let native = NativeSessionId(binding.identity.session.clone());
+        self.admit(
+            binding,
+            &session_ref,
+            object,
+            String::new(),
+            send_id.clone(),
+            String::new(),
+            None,
+            BTreeMap::new(),
+            None,
+            Some(native),
+            &mut guard,
+        )
+        .await?;
+        let reply = json!({"started": true, "applied_plan_digest": sent});
+        let started = Started {
+            request,
+            reply: reply.clone(),
+        };
+        self.store
+            .write(&session_ref, |tx| tx.put_adopt(&key, &started))?;
+        Ok(reply)
+    }
+
     pub(super) async fn adopt(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
         let request: AdoptRequest = decode_strict(params, &["send_id", "plan"])?;
         let session_ref = binding.session_ref()?;
