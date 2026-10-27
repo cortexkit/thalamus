@@ -38,7 +38,7 @@ async fn real_opencode1_subscribe_streams_reasoning_and_a_tool() {
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
         native_tools: Default::default(),
         mc_ui: Default::default(),
-        heads: Default::default(),
+        hosts: Default::default(),
     };
     let plans = FakeProvider::with_modules(&["aft", "prefrontal-core"]);
     plans.tool_replies.lock().unwrap().insert(

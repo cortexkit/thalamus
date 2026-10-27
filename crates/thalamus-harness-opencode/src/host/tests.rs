@@ -132,6 +132,9 @@ impl Fixture {
             state_dir: scratch.path().join("launch"),
             inventory_dir: scratch.path().join("inventory"),
             head: None,
+            plugins: Vec::new(),
+            env: Default::default(),
+            auth: Default::default(),
         };
         Self { scratch, config }
     }

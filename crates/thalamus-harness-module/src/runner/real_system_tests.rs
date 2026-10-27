@@ -163,6 +163,21 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
     // as soon as the launch has seeded that directory, well before the first model request.
     let global_writer =
         write_global_instructions_on_launch(root.clone(), "Original host instructions");
+    // Every launched host, workers included, loads the configured host plugins (the
+    // person's auth plugins) and gets the configured login entries. This one adds a
+    // system block, which the host text must freeze like any other host text.
+    let host_plugin = root.join("host-plugin.mjs");
+    std::fs::write(
+        &host_plugin,
+        "export const HostPlugin = async () => ({\n\
+         \x20 \"experimental.chat.system.transform\": async (_input, output) => {\n\
+         \x20   if (!output.system.some((text) => text.includes(\"HOST_PLUGIN_SYSTEM\")))\n\
+         \x20     output.system.push(\"HOST_PLUGIN_SYSTEM\");\n\
+         \x20 },\n\
+         });\n",
+    )
+    .unwrap();
+    let login = json!({"probe-login": {"type": "api", "key": "not-a-secret"}});
     let (store, ledger) = crate::tests::open(&root.join("store.db"));
     let config = crate::opencode::Config {
         allowed_roots: vec![root.clone()],
@@ -172,7 +187,11 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
         native_tools: Default::default(),
         mc_ui: Default::default(),
-        heads: Default::default(),
+        hosts: crate::opencode::Hosts {
+            plugins: vec![host_plugin],
+            env: Default::default(),
+            auth: login.as_object().unwrap().clone(),
+        },
     };
     let mut manager = Arc::new(
         crate::opencode::Manager::new_with_store(
@@ -213,6 +232,15 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
     assert!(
         !host_record.state_dir.join("bootstrap-system.md").exists(),
         "runner wrote an instructions file"
+    );
+    let written: Value = serde_json::from_slice(
+        &std::fs::read(host_record.state_dir.join("data/opencode/auth.json"))
+            .expect("the worker host got no login file"),
+    )
+    .unwrap();
+    assert_eq!(
+        written, login,
+        "the worker host's login file is not the configured one"
     );
     let first = http(
         &format!("http://127.0.0.1:{port}/"),
@@ -257,6 +285,11 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
     assert!(
         expected.contains("Today's date:"),
         "host omitted environment date"
+    );
+    assert_eq!(
+        expected.matches("HOST_PLUGIN_SYSTEM").count(),
+        1,
+        "the worker host did not load the host plugin before the bridge"
     );
     let frozen: String = store
         .with_conn(|c| {
@@ -482,7 +515,7 @@ async fn real_opencode1_run_limits_reach_the_provider_request() {
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
         native_tools: Default::default(),
         mc_ui: Default::default(),
-        heads: Default::default(),
+        hosts: Default::default(),
     };
     // A plan's tool items are a session's whole tool surface: OpenCode's own built-ins are
     // switched off. The tool-call step below therefore runs under a plan whose tools a fake
@@ -674,7 +707,7 @@ async fn real_opencode1_asks_for_the_catalog_output_limit_up_to_128000() {
             providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":1_000_000,"output":catalog_output}}}}}}),
             native_tools: Default::default(),
             mc_ui: Default::default(),
-            heads: Default::default(),
+            hosts: Default::default(),
         };
         let manager = Arc::new(
             crate::opencode::Manager::new_with_store(
@@ -904,7 +937,7 @@ async fn real_opencode1_session_is_sealed_from_its_repository() {
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
         native_tools: Default::default(),
         mc_ui: Default::default(),
-        heads: Default::default(),
+        hosts: Default::default(),
     };
     let plans = super::tests::fakes::FakeProvider::with_modules(&[
         "aft",
@@ -1141,7 +1174,7 @@ async fn real_opencode1_large_module_tool_result_is_not_truncated() {
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
         native_tools: Default::default(),
         mc_ui: Default::default(),
-        heads: Default::default(),
+        hosts: Default::default(),
     };
     let plans = super::tests::fakes::FakeProvider::with_modules(&["aft", "prefrontal-core"]);
     let large_result = (0..5_000)
@@ -1281,7 +1314,7 @@ async fn real_opencode1_re_encoded_image_attachment_completes_and_stays_readable
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","attachment":true,"modalities":{"input":["text","image"],"output":["text"]},"limit":{"context":32768,"output":1024}}}}}}),
         native_tools: Default::default(),
         mc_ui: Default::default(),
-        heads: Default::default(),
+        hosts: Default::default(),
     };
     let manager = Arc::new(
         crate::opencode::Manager::new_with_store(
@@ -1622,9 +1655,10 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":provider}),
         native_tools: Default::default(),
         mc_ui: Default::default(),
-        heads: crate::opencode::Heads {
+        hosts: crate::opencode::Hosts {
             plugins: vec![appender],
             env: Default::default(),
+            auth: Default::default(),
         },
     };
     let manager = Arc::new(

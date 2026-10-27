@@ -137,7 +137,7 @@ pub(crate) fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
         providers: json!({}),
         native_tools: Default::default(),
         mc_ui: Default::default(),
-        heads: Default::default(),
+        hosts: Default::default(),
     }
 }
 
@@ -683,7 +683,7 @@ fn real_config(executable: PathBuf, plugin: PathBuf, port: u16) -> Config {
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
         native_tools: Default::default(),
         mc_ui: Default::default(),
-        heads: Default::default(),
+        hosts: Default::default(),
     }
 }
 async fn native_fixture(

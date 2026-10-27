@@ -86,6 +86,16 @@ pub struct HostConfig {
     pub inventory_dir: PathBuf,
     /// Set only for a head instance; `None` for every sealed private host.
     pub head: Option<HeadLaunch>,
+    /// OpenCode plugin entry points loaded before the bridge in every host, such as the
+    /// person's auth plugins, so the bridge's hooks see what they add. They supply
+    /// credentials, never tools: a host's tools still come only from its plan.
+    pub plugins: Vec<PathBuf>,
+    /// Variables set in the host's environment after the private roots, for those
+    /// plugins, such as an auth plugin's connection and enrollment files.
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Entries written into a fresh host's own `auth.json` (OpenCode's login file), so
+    /// a provider an auth plugin serves counts as logged in. An existing file is kept.
+    pub auth: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A head instance: the private host that serves one person-driven head session, seeded
@@ -97,12 +107,6 @@ pub struct HeadLaunch {
     /// private session folder, so the seeded session stays in the project it was created
     /// in and OpenCode resolves the same project for it.
     pub project_root: PathBuf,
-    /// OpenCode plugin entry points loaded before the bridge, such as the person's auth
-    /// plugins, so the bridge's hooks see what they add.
-    pub plugins: Vec<PathBuf>,
-    /// Variables set in the host's environment after the private roots, for plugins that
-    /// need them, such as an auth plugin's connection and enrollment files.
-    pub env: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -1044,16 +1048,26 @@ fn prepare_spawn_mode(
         let config_path = state_dir.join("opencode.json");
         let mut file = private_file(&config_path)?;
         let mut settings = launch_settings(lane, bridge.as_ref())?;
-        if let (Some(head), Some(list)) = (&config.head, settings["plugin"].as_array_mut()) {
+        if let Some(list) = settings["plugin"].as_array_mut() {
             // OpenCode runs each hook in plugin order. The bridge freezes the system text
             // a model step sends, so it must run after every plugin that adds to it (an
             // auth plugin's system prompt, say), or the step it composed is not the one sent.
-            let head_plugins = head
+            let host_plugins = config
                 .plugins
                 .iter()
                 .map(|plugin| Ok(serde_json::json!(file_uri(&fs::canonicalize(plugin)?)?)))
                 .collect::<Result<Vec<_>, HostError>>()?;
-            list.splice(0..0, head_plugins);
+            list.splice(0..0, host_plugins);
+        }
+        if !config.auth.is_empty() {
+            let path = state_dir.join("data/opencode/auth.json");
+            if !path.exists() {
+                private_dir(path.parent().expect("auth file has a folder"))?;
+                let mut file = private_file(&path)?;
+                serde_json::to_writer(&mut file, &config.auth)
+                    .map_err(|e| HostError::Health(e.to_string()))?;
+                file.sync_all()?;
+            }
         }
         if let Some(system) = bridge.as_ref().and_then(|b| b.system.as_ref()) {
             let path = state_dir.join("bootstrap-system.md");
@@ -1221,7 +1235,7 @@ fn prepare_spawn_mode(
                 command.env("THALAMUS_NATIVE_TOOLS", "true");
             }
         }
-        for (name, value) in config.head.iter().flat_map(|head| &head.env) {
+        for (name, value) in &config.env {
             command.env(name, value);
         }
         if lane == HostLane::V1 {

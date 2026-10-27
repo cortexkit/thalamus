@@ -39,20 +39,23 @@ pub struct Config {
     pub native_tools: crate::native_tools::Config,
     #[serde(default)]
     pub mc_ui: crate::mc_ui::Config,
-    /// The head instances' extra settings: plugins loaded beside the bridge (the
-    /// person's auth plugins), the variables those plugins read, and the provider
-    /// entries OpenCode needs in its own `auth.json` before it loads them.
+    /// Settings for every host the module launches, heads and workers alike: plugins
+    /// loaded before the bridge (the person's auth plugins), the variables those plugins
+    /// read, and the provider entries OpenCode needs in its own `auth.json` before it
+    /// loads them.
     #[serde(default)]
-    pub heads: Heads,
+    pub hosts: Hosts,
 }
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Heads {
+pub struct Hosts {
     #[serde(default)]
     pub plugins: Vec<PathBuf>,
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub auth: serde_json::Map<String, Value>,
 }
 
 /// The state folder name of the head instance that serves native session `native`. Its
@@ -170,8 +173,8 @@ impl Config {
             return Err("no harness configured".into());
         }
         check_plugin(&self.plugin)?;
-        if self.heads.plugins.iter().any(|p| !p.is_absolute()) {
-            return Err("head plugins must be absolute".into());
+        if self.hosts.plugins.iter().any(|p| !p.is_absolute()) {
+            return Err("host plugins must be absolute".into());
         }
         Ok(())
     }
@@ -761,8 +764,6 @@ impl Manager {
                 .then(|| {
                     project_root.map(|root| host::HeadLaunch {
                         project_root: root.to_path_buf(),
-                        plugins: self.config.heads.plugins.clone(),
-                        env: self.config.heads.env.clone(),
                     })
                 })
                 .flatten();
@@ -771,6 +772,9 @@ impl Manager {
                 state_dir: self.root.join(&name),
                 inventory_dir: self.root.join("hosts"),
                 head,
+                plugins: self.config.hosts.plugins.clone(),
+                env: self.config.hosts.env.clone(),
+                auth: self.config.hosts.auth.clone(),
             };
             let bridge_config = host::BridgeLaunch {
                 resume_session: native.map(|native| native.0.clone()),
