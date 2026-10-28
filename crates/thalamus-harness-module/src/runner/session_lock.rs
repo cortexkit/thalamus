@@ -35,6 +35,8 @@ impl SessionMutex {
     }
 
     pub(super) async fn lock(self: Arc<Self>, caller: &'static Location<'static>) -> SessionGuard {
+        // One pinned wait across the warning intervals, so timing out to log never
+        // restarts the acquisition or loses its place in the lock's queue.
         let wait = self.inner.clone().lock_owned();
         tokio::pin!(wait);
         let started = Instant::now();

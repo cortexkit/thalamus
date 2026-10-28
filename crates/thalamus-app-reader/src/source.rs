@@ -257,8 +257,9 @@ pub trait TranscriptSource: Send + Sync {
     async fn older(&self, anchor: &Anchor, limit: u32) -> Result<HistoryPage, ReadError>;
     async fn newer(&self, from_mid: &str, limit: u32) -> Result<HistoryPage, ReadError>;
     /// The numbered message `mid` with up to `limit` numbered messages before and after
-    /// it. `None` when the current history line holds no numbered message `mid`.
-    /// Bounded: one lookup of the message and one read of the range.
+    /// it. `None` when the current history line holds no numbered message `mid`. The work
+    /// is bounded by that window: the message is looked up once, then only its range is
+    /// read.
     async fn around(&self, _mid: &str, _limit: u32) -> Result<Option<Positioned>, ReadError> {
         Err(unsupported("aroundMessageId"))
     }
@@ -628,8 +629,10 @@ impl TranscriptReader {
     }
 
     /// A page around a message (`aroundMessageId`) or after an ordinal (`afterOrdinal`).
-    /// Both carry `nextBeforeOrdinal` for older pages, and `nextAfterOrdinal` for newer
-    /// ones until a page ends at the newest message, which says `reachedNewest`.
+    /// Older pages continue as on any page: `nextBeforeOrdinal`, or `nextBeforeCursor` at
+    /// the first numbered message when older unnumbered history remains. Newer pages
+    /// continue with `nextAfterOrdinal` until a page ends at the newest message, which
+    /// says `reachedNewest`.
     async fn read_positioned(
         &self,
         source: &dyn TranscriptSource,
