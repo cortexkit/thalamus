@@ -448,6 +448,9 @@ impl Runner {
                         tx.defer_native_input(&message.mid, &message.message, settled)?;
                     }
                 }
+                if let Some(first) = inputs.first() {
+                    adopt_from_marker_key(tx, &session, first.entry.raw)?;
+                }
                 let assigned = tx.ingest_window(&session, &inputs, None)?;
                 // A head's plugin sends messages only after a step has captured OpenCode's
                 // array, so its first non-empty batch reports the history OpenCode held
@@ -741,5 +744,88 @@ impl Runner {
             seq: Some(commit_seq),
             cut_ready,
         })
+    }
+}
+
+/// A moved session's first window message is the standalone marker its move keyed
+/// (llm-runner §4.3, §9.6): before the lineage's first message is stored, the key's
+/// `message_count` becomes the lineage's first ordinal and its `head_cut` the cut
+/// `session.head` reports. Only a key written for this session and carrying both
+/// counters anchors; anything else stores the window as it always did.
+fn adopt_from_marker_key(
+    tx: &store::Tx<'_>,
+    session: &super::SessionRecord,
+    raw: &str,
+) -> rusqlite::Result<()> {
+    let Some(native) = session.host.as_ref().map(|host| host.native_id.0.as_str()) else {
+        return Ok(());
+    };
+    if tx.adoption(&session.lineage)?.is_some() {
+        return Ok(());
+    }
+    tx.create_lineage(&session.lineage)?;
+    if tx.window_len(&session.lineage)? > 0 || tx.window_first(&session.lineage)? > 0 {
+        return Ok(());
+    }
+    let Ok(message) = serde_json::from_str::<Value>(raw) else {
+        return Ok(());
+    };
+    let Some(adoption) = marker_key_adoption(&message, native) else {
+        return Ok(());
+    };
+    tx.anchor_window(&session.lineage, adoption.message_count)?;
+    tx.set_adoption(&session.lineage, &adoption)
+}
+
+pub(super) fn marker_key_adoption(
+    message: &Value,
+    native_session: &str,
+) -> Option<crate::compaction::service::Adoption> {
+    message["parts"]
+        .as_array()?
+        .iter()
+        .filter(|part| part["type"] == "compaction")
+        .find_map(|part| {
+            let key: cortexkit_role_llm_runner::tags::MarkerCheckpoint =
+                serde_json::from_value(part["cortexkit"].clone()).ok()?;
+            if key.session != native_session {
+                return None;
+            }
+            Some(crate::compaction::service::Adoption {
+                message_count: key.message_count?,
+                head_cut: key.head_cut?,
+            })
+        })
+}
+
+#[cfg(test)]
+mod adoption_tests {
+    use super::marker_key_adoption;
+    use serde_json::json;
+
+    fn marker(key: serde_json::Value) -> serde_json::Value {
+        json!({"info":{"id":"msg_marker","role":"user"},"parts":[
+            {"id":"prt_t","type":"text","text":"summary of earlier work"},
+            {"id":"prt_c","type":"compaction","auto":false,"cortexkit":key}]})
+    }
+
+    /// Only a key written for this session with both counters is an adoption cut: a
+    /// fork's copied key names its parent, and a key missing either counter never
+    /// reads as 0 (llm-runner §9.6).
+    #[test]
+    fn a_marker_key_is_an_adoption_cut_only_for_this_session_with_both_counters() {
+        let head_cut = json!({"mid":"folded","digest":"d".repeat(64),"written_at":7});
+        let full =
+            json!({"tag_checkpoint":40,"session":"ses_me","message_count":12,"head_cut":head_cut});
+        let adoption = marker_key_adoption(&marker(full.clone()), "ses_me").unwrap();
+        assert_eq!(adoption.message_count, 12);
+        assert_eq!(serde_json::to_value(&adoption.head_cut).unwrap(), head_cut);
+        assert!(marker_key_adoption(&marker(full), "ses_fork").is_none());
+        let no_count = json!({"tag_checkpoint":40,"session":"ses_me","head_cut":head_cut});
+        assert!(marker_key_adoption(&marker(no_count), "ses_me").is_none());
+        let no_cut = json!({"tag_checkpoint":40,"session":"ses_me","message_count":12});
+        assert!(marker_key_adoption(&marker(no_cut), "ses_me").is_none());
+        let plain = json!({"info":{"id":"m","role":"user"},"parts":[{"type":"text","text":"hi"}]});
+        assert!(marker_key_adoption(&plain, "ses_me").is_none());
     }
 }

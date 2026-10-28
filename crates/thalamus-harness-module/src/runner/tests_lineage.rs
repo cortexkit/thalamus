@@ -2009,3 +2009,71 @@ async fn checkpoint_on_descent_and_unknown_cut_do_not_retry_the_lineage() {
         );
     }
 }
+
+/// A moved session's Setup checkpoint carries its adoption cut: the lineage starts at
+/// `message_count`, its first counted message takes that ordinal, and `session.head`
+/// reports the certified `head_cut` (llm-runner §4.3, §9.6).
+#[tokio::test]
+async fn a_moved_sessions_lineage_starts_at_its_certified_message_count() {
+    let h = compaction_tests::hosted();
+    let head_cut = json!({"mid":"folded","digest":"d".repeat(64),"written_at":7});
+    *h.mc.setup.lock().unwrap() = Some(json!({"answer":"ready",
+        "initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},"replacement":[]},
+        "checkpoint":{"tag_checkpoint":500,"cut":"moved-cut","message_count":42,"head_cut":head_cut}}));
+    h.admit().await;
+    let head = h.f.call(&owner(), "session.head", json!({})).await.unwrap();
+    let failure =
+        h.f.runner
+            .session(&h.session_ref())
+            .unwrap()
+            .unwrap()
+            .setup_failure;
+    if let Some(failure) = &failure {
+        panic!("Setup failed: {} / {}", failure.code, failure.reason);
+    }
+    assert_eq!(head["first_ordinal"], 42, "{head}");
+    assert_eq!(head["cut"], head_cut, "{head}");
+    // The first counted message is stored at the adoption cut's ordinal. (Reading it
+    // back waits for the tag anchor, whose cut this fixture's history doesn't hold.)
+    let key = h.session_ref();
+    let session = h.f.runner.session(&key).unwrap().unwrap();
+    let (first, at_cut) =
+        h.f.runner
+            .store
+            .snapshot(&key, |tx| {
+                Ok((
+                    tx.entry_catalog(&session.lineage)?.first_ordinal,
+                    tx.entry_mid(&session.lineage, 42)?,
+                ))
+            })
+            .unwrap();
+    assert_eq!(first, 42);
+    assert!(at_cut.is_some(), "no message stored at ordinal 42");
+}
+
+/// A checkpoint missing `message_count` or `head_cut` never reads as 0: its Setup fails
+/// by name, and the lineage keeps no adoption cut (llm-runner §9.6).
+#[tokio::test]
+async fn an_incomplete_message_checkpoint_fails_setup_by_name() {
+    for checkpoint in [
+        json!({"tag_checkpoint":500,"cut":"moved-cut","message_count":42}),
+        json!({"tag_checkpoint":500,"cut":"moved-cut","head_cut":{"mid":"folded","digest":"d".repeat(64),"written_at":7}}),
+    ] {
+        let h = compaction_tests::hosted();
+        *h.mc.setup.lock().unwrap() = Some(json!({"answer":"ready",
+            "initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},"replacement":[]},
+            "checkpoint":checkpoint}));
+        h.admit().await;
+        let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
+        assert_eq!(
+            session
+                .setup_failure
+                .as_ref()
+                .map(|failure| failure.reason.as_str()),
+            Some(crate::compaction::service::MESSAGE_CHECKPOINT_INCOMPLETE),
+            "{checkpoint}"
+        );
+        let head = h.f.call(&owner(), "session.head", json!({})).await.unwrap();
+        assert!(head.get("cut").is_none(), "{head}");
+    }
+}

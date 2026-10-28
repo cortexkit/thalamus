@@ -162,6 +162,21 @@ pub(crate) const APP_READER_OPS: [&str; 6] = [
     ops::SESSION_SUBSCRIBE,
 ];
 
+/// The Setup failure reason for an adoption cut whose `message_count` disagrees with
+/// where the lineage's stored messages already start.
+pub(crate) const ADOPTION_MISMATCH: &str = "adoption_cut_mismatch";
+
+/// Setup failure reasons no retry fixes: the lineage stays on its Setup, refusing its
+/// model calls, rather than calling the provider again.
+pub(crate) fn terminal_setup_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "checkpoint_on_descent"
+            | ADOPTION_MISMATCH
+            | crate::compaction::service::MESSAGE_CHECKPOINT_INCOMPLETE
+    )
+}
+
 impl Runner {
     /// The session's current lineage as compaction reads it: pinned at its present
     /// entry count, reading bodies only where a question needs them.
@@ -432,6 +447,46 @@ impl Runner {
         (limits, answer)
     }
 
+    /// Start the lineage at a moved session's adoption cut, the `message_count` its
+    /// Setup checkpoint certified (llm-runner §4.3). A lineage already holding
+    /// messages that start elsewhere disagrees with the certificate, and its Setup fails
+    /// by name rather than renumbering them.
+    fn anchor_adoption(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        setup: crate::compaction::service::Setup,
+    ) -> Result<crate::compaction::service::Setup, SetupFailure> {
+        let Some(adoption) = setup.adoption.as_ref() else {
+            return Ok(setup);
+        };
+        let fail = |reason: &str| SetupFailure {
+            code: errors::provider_codes::COMPACTION_UNAVAILABLE.into(),
+            reason: reason.into(),
+            provider_code: None,
+        };
+        // The move's marker key normally anchored the lineage at its first batch; the
+        // Setup checkpoint certifies the same boundary, and any difference fails by name.
+        let anchored = self
+            .store
+            .write(reference, |tx| match tx.adoption(&session.lineage)? {
+                Some(recorded) => Ok(recorded == *adoption),
+                None => {
+                    let anchored = tx.anchor_window(&session.lineage, adoption.message_count)?;
+                    if anchored {
+                        tx.set_adoption(&session.lineage, adoption)?;
+                    }
+                    Ok(anchored)
+                }
+            })
+            .map_err(|error| fail(&error.to_string()))?;
+        if !anchored {
+            return Err(fail(ADOPTION_MISMATCH));
+        }
+        self.store.window_changed(reference);
+        Ok(setup)
+    }
+
     fn install_setup_data(
         &self,
         reference: &str,
@@ -444,7 +499,11 @@ impl Runner {
         if let Some((window, output)) = fetched.0 {
             service.limits(reference, Some(window), output);
         }
-        match fetched.1.and_then(|answer| service.apply_setup(answer)) {
+        match fetched
+            .1
+            .and_then(|answer| service.apply_setup(answer))
+            .and_then(|setup| self.anchor_adoption(reference, session, setup))
+        {
             Ok(setup) => {
                 session.setup_lineage = Some(session.lineage.clone());
                 session.setup_failure = None;
@@ -454,7 +513,7 @@ impl Runner {
                 Ok(())
             }
             Err(failure) => {
-                if failure.code == "unknown_cut" || failure.reason == "checkpoint_on_descent" {
+                if failure.code == "unknown_cut" || terminal_setup_reason(&failure.reason) {
                     session.setup_lineage = Some(session.lineage.clone());
                 }
                 session.setup_failure = Some(failure.clone());

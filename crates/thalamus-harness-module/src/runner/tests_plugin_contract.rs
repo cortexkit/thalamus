@@ -122,6 +122,16 @@ try {
         &model_after["cut"]["native_pair"][0]["parts"][0]["checkpoint"],
         checkpoint
     );
+    // The marker key carries both counters (llm-runner §9.6): the tag checkpoint, and
+    // the lineage's start with the cut session.head reports for it.
+    let key_value = &model_after["cut"]["native_pair"][0]["parts"][0]["cortexkit"];
+    let head = h.f.runner.head(&owner(), &json!({})).await.unwrap();
+    assert_eq!(&key_value["tag_checkpoint"], checkpoint);
+    assert_eq!(
+        key_value["message_count"], head["first_ordinal"],
+        "{key_value}"
+    );
+    assert_eq!(key_value["head_cut"], head["cut"], "{key_value}");
     assert_eq!(
         &h.f.runner.open(&key).await.unwrap().fields["checkpoint"],
         checkpoint

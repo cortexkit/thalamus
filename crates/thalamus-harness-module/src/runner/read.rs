@@ -949,6 +949,13 @@ impl Runner {
                     cut.mid, cut.digest, written_at,
                 ));
             }
+        } else if let Some(adoption) = self
+            .store
+            .snapshot(&session_ref, |tx| tx.adoption(&session.lineage))?
+        {
+            // A moved session's lineage starts at its adoption cut, which reports the
+            // last message the move folded (llm-runner §4.3).
+            meta = meta.with_cut(adoption.head_cut.clone());
         }
         if catalog.entry_count > catalog.first_ordinal {
             meta = meta.with_last_ordinal(catalog.entry_count - 1);

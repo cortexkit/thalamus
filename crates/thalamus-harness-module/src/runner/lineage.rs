@@ -302,6 +302,23 @@ impl Runner {
             )
             .map_err(|_| UNREADABLE)?;
         marker["parts"][0]["checkpoint"] = json!(checkpoint);
+        let head_cut = cortexkit_role_llm_runner::read::HeadCut::new(
+            entry.mid.clone(),
+            {
+                let raw: Value = serde_json::from_str(&entry.raw).map_err(|_| UNREADABLE)?;
+                let exposed =
+                    crate::compaction::opencode::exposed(&raw, entry.tag_rendered).unwrap_or(raw);
+                thalamus_runner_core::compaction::notice::message_digest(&exposed)
+            },
+            entry.written_at,
+        );
+        // The marker key (llm-runner §9.6): written with the marker, never sent to the
+        // model, so a restart or reload restores the lineage's start and cut from the
+        // newest in-effect marker without reading history below it.
+        marker["parts"][0]["cortexkit"] = json!(
+            cortexkit_role_llm_runner::tags::MarkerCheckpoint::new(checkpoint, &host.native_id.0)
+                .with_message_checkpoint(first, head_cut.clone())
+        );
         let mut cut = WindowCut {
             marker_written_at: Some(super::read::written_at(&marker["info"]["time"], self.now())),
             fold_seed: self
@@ -323,12 +340,7 @@ impl Runner {
             digest: store::transcript::digest(&marker),
             head: Some(CutHead {
                 mid: entry.mid,
-                digest: {
-                    let raw: Value = serde_json::from_str(&entry.raw).map_err(|_| UNREADABLE)?;
-                    let exposed = crate::compaction::opencode::exposed(&raw, entry.tag_rendered)
-                        .unwrap_or(raw);
-                    thalamus_runner_core::compaction::notice::message_digest(&exposed)
-                },
+                digest: head_cut.digest.clone(),
                 written_at: entry.written_at,
                 lineage: session.lineage.clone(),
                 through_ordinal: through,

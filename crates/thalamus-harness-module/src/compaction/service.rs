@@ -84,6 +84,9 @@ pub struct Item {
     pub render_tags: bool,
 }
 
+/// The Setup failure reason for a checkpoint that lacks `message_count` or `head_cut`.
+pub const MESSAGE_CHECKPOINT_INCOMPLETE: &str = "message_checkpoint_incomplete";
+
 /// Setup's recorded answer: frozen for the session once recorded.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Setup {
@@ -92,6 +95,18 @@ pub struct Setup {
     pub cache_ttl: Option<super::contract::cache_ttl::CacheTtl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ceiling: Option<CeilingPolicy>,
+    /// For a session moved from standalone Magic Context: the adoption cut its Setup
+    /// checkpoint certified (llm-runner §4.3, §9.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adoption: Option<Adoption>,
+}
+
+/// A moved session's adoption cut: its lineage starts at `message_count`, and
+/// `session.head.cut` reports `head_cut`, the last message the move folded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Adoption {
+    pub message_count: u64,
+    pub head_cut: cortexkit_role_llm_runner::read::HeadCut,
 }
 
 /// What the runner's own session record keeps about compaction. It lives beside the
@@ -1403,7 +1418,20 @@ impl Compaction {
             had_setup,
             ttl_view_version,
         } = prepared;
+        let mut adoption = None;
         if let Some(checkpoint) = answer.checkpoint() {
+            // A runner declaring `message_checkpoint` takes the message boundary from the
+            // same checkpoint, and never reads a missing counter as 0: an incomplete
+            // checkpoint fails Setup by name (llm-runner §9.6).
+            cortexkit_role_llm_runner::tags::message_checkpoint_anchors(checkpoint, true, true)
+                .map_err(|_| unavailable(MESSAGE_CHECKPOINT_INCOMPLETE.into()))?;
+            adoption = checkpoint
+                .message_count
+                .zip(checkpoint.head_cut.clone())
+                .map(|(message_count, head_cut)| Adoption {
+                    message_count,
+                    head_cut,
+                });
             if had_setup {
                 self.tags
                     .lineage_checkpoint(&session_ref, checkpoint.tag_checkpoint)
@@ -1439,6 +1467,7 @@ impl Compaction {
             initial: answer.initial().expect("validated Setup answer").clone(),
             cache_ttl: answer.cache_ttl().cloned(),
             ceiling: answer.ceiling().cloned(),
+            adoption,
         })
     }
 }

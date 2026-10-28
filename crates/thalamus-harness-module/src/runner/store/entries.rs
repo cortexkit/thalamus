@@ -217,13 +217,16 @@ pub(super) fn extract(row: &Row<'_>) -> rusqlite::Result<Entry> {
 }
 
 impl Tx<'_> {
+    /// Create a lineage's catalog and window rows. Lineage ids are never reused, so rows
+    /// already present were made for this same lineage, by a moved session's adoption
+    /// cut anchoring it before its first message, and are kept as they are.
     pub(crate) fn create_lineage(&self, lineage: &str) -> rusqlite::Result<()> {
         self.tx.execute(
-            "INSERT INTO harness_runner_lineage(session_ref,lineage) VALUES (?1,?2)",
+            "INSERT OR IGNORE INTO harness_runner_lineage(session_ref,lineage) VALUES (?1,?2)",
             params![self.session_ref, lineage],
         )?;
         self.tx.execute(
-            "INSERT INTO harness_runner_window(session_ref,lineage) VALUES (?1,?2)",
+            "INSERT OR IGNORE INTO harness_runner_window(session_ref,lineage) VALUES (?1,?2)",
             params![self.session_ref, lineage],
         )?;
         Ok(())
