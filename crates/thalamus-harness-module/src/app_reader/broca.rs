@@ -1841,6 +1841,7 @@ mod tests {
     mod provider_fallback_1028;
     mod pruned_reasoning;
     mod rich_ui;
+    mod rich_ui_stamp_1028;
     mod tool_outage_1027;
 
     use super::super::resolve::{Entorhinal, Network, NetworkChange};
