@@ -124,87 +124,6 @@ function editParts(message, changes, reuse = false) {
   return { ...message, parts };
 }
 
-// Applies a compiled view to `messages` in place. The result depends only on the
-// messages' content and the view, so the same input gives byte-identical output on
-// every call.
-//
-// A range whose `through_mid` is absent is skipped. A range whose `from_mid` is
-// absent but whose `through_mid` is present starts at the array's first message:
-// the host has moved the array's start (a compaction marker) into the range.
-// Ranges that overlap an earlier-starting range are skipped.
-export function apply(messages, view, ordinals = new Map()) {
-  applyRanges(messages, view, ordinals);
-  let end = 0;
-  for (const message of messages) {
-    if (view.removedMessages.has(message?.info?.id)) continue;
-    const changes = view.parts.get(message?.info?.id);
-    messages[end++] = changes ? editParts(message, changes) : message;
-  }
-  messages.length = end;
-  return messages;
-}
-
-function applyRanges(messages, view, ordinals) {
-  // Validate anchors before changing anything. An insertion cannot be safely
-  // replayed against a host array that no longer contains its finished anchor.
-  for (const insert of view.inserts) {
-    if (!messages.some((message) => message?.info?.id === insert.anchor)) throw invalid();
-  }
-  insertMessages(messages, view.inserts);
-  if (!view.ranges.length) return messages;
-  // Only the ranges' endpoint ids are indexed, not the whole history.
-  const positions = new Map();
-  for (const range of view.ranges) {
-    positions.set(range.from, undefined);
-    positions.set(range.through, undefined);
-  }
-  for (let index = 0; index < messages.length; index++) {
-    const mid = messages[index]?.info?.id;
-    for (const key of [mid, ordinals.get(mid)]) {
-      if (positions.has(key) && positions.get(key) === undefined) positions.set(key, index);
-    }
-  }
-  const spans = [];
-  view.ranges.forEach((range, order) => {
-    const through = positions.get(range.through);
-    if (through === undefined) return;
-    const from = positions.get(range.from) ?? 0;
-    if (from <= through) spans.push({ from, through, order, messages: range.messages });
-  });
-  spans.sort((a, b) => a.from - b.from || a.order - b.order);
-  const kept = [];
-  let next = 0;
-  for (const span of spans) {
-    if (span.from < next) continue;
-    kept.push(span);
-    next = span.through + 1;
-  }
-  // OpenCode serializes this array object itself, so it is changed in place. A few
-  // ranges are spliced out from the last one back; many are rebuilt in one pass.
-  // Never splice(...all): a long history exceeds the argument limit.
-  if (kept.length <= SPLICE_LIMIT && kept.every((span) => (span.messages?.length ?? 0) <= SPLICE_LIMIT)) {
-    for (let index = kept.length - 1; index >= 0; index--) {
-      const span = kept[index];
-      // A fresh copy each time: the host may change the objects it is given, and
-      // that must not reach the next step's replacement.
-      const replacement = span.messages === null ? [] : structuredClone(span.messages);
-      messages.splice(span.from, span.through - span.from + 1, ...replacement);
-    }
-    return messages;
-  }
-  const result = [];
-  next = 0;
-  for (const span of kept) {
-    for (let index = next; index < span.from; index++) result.push(messages[index]);
-    if (span.messages !== null) for (const message of structuredClone(span.messages)) result.push(message);
-    next = span.through + 1;
-  }
-  for (let index = next; index < messages.length; index++) result.push(messages[index]);
-  messages.length = 0;
-  for (const message of result) messages.push(message);
-  return messages;
-}
-
 // Only window rebuilds call this; normal steps reuse the resulting objects and
 // append newly tagged messages without applying the view again.
 export function render(messages, view, ordinals) {
@@ -247,28 +166,4 @@ export function render(messages, view, ordinals) {
     const changes = view.parts.get(message.info.id);
     return changes ? editParts(message, changes, true) : message;
   });
-}
-
-function insertMessages(messages, inserts) {
-  if (!inserts.length) return;
-  const byAnchor = new Map();
-  for (const insert of inserts) {
-    if (!byAnchor.has(insert.anchor)) byAnchor.set(insert.anchor, []);
-    byAnchor.get(insert.anchor).push(insert);
-  }
-  const result = [];
-  for (const message of messages) {
-    const changes = byAnchor.get(message?.info?.id) ?? [];
-    for (const insert of changes.filter((change) => change.position === "before")) {
-      const replacement = structuredClone(insert.messages);
-      for (const value of replacement) result.push(value);
-    }
-    result.push(message);
-    for (const insert of changes.filter((change) => change.position === "after")) {
-      const replacement = structuredClone(insert.messages);
-      for (const value of replacement) result.push(value);
-    }
-  }
-  messages.length = 0;
-  for (const value of result) messages.push(value);
 }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { cleanModelText, exposeModelText, numberParts } from "../shim/tags.mjs";
-import { apply, compile } from "../shim/view.mjs";
+import { compile, render } from "../shim/view.mjs";
 
 const vectors = JSON.parse(readFileSync(new URL("./vectors/opencode-tags.json", import.meta.url), "utf8"));
 const marker = (message) => message.info.summary === true || message.parts.some((part) => part.type === "compaction");
@@ -34,9 +34,7 @@ test("opencode_tag_vectors_match", () => {
     const numbers = numberParts(vector.checkpoint, vector.cut_mid, descriptors(vector));
     const actual = { numbers, exposed };
     if (vector.tag_edits) {
-      const rendered = structuredClone(vector.messages);
-      apply(rendered, compile(0, vector.tag_edits));
-      actual.rendered = rendered;
+      actual.rendered = render(structuredClone(vector.messages), compile(0, vector.tag_edits), new Map());
     }
     assert.deepEqual(bytes(actual), bytes(vector.expected), vector.name);
   }

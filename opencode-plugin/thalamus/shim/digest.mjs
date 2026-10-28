@@ -21,12 +21,6 @@ export function canonical(value) {
   return `{${fields.join(",")}}`;
 }
 
-// What the shim sends for a message: its info and parts, nothing else the host
-// may hang on the object. The module stores this whole.
-export function wireMessage(message) {
-  return { info: message.info, parts: message.parts };
-}
-
 function pick(object, keys) {
   const out = {};
   if (!object || typeof object !== "object") return out;

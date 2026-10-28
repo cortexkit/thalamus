@@ -1,10 +1,8 @@
-// The bridge supplies the window transport for every runner-managed session.
-// The legacy protocol remains available for its compatibility tests; both paths
-// pair a system prompt with its model request using the same tracker.
+// The plugin side of the OpenCode runner. The bridge supplies the window transport
+// (`connect`) for every runner-managed session: finished messages go to the module
+// in batches off the model step, and each step renders the cached window.
 import { failure, within } from "../transport.mjs";
-import { digest, wireMessage } from "./digest.mjs";
 import { shimEnvelope, shimExchange } from "./transport.mjs";
-import { apply, compile } from "./view.mjs";
 import { stockTitleSystem } from "../opencode-title.mjs";
 import { createWindow } from "./window.mjs";
 import { createPersistence } from "./persist.mjs";
@@ -25,18 +23,13 @@ export function windowMarker(messages) {
   return null;
 }
 
-export const HANDSHAKE = "/bridge/v3/shim/handshake";
-export const STEP = "/bridge/v3/shim/step";
 export const SYSTEM = "/bridge/v3/shim/system";
-// A full resync of a long session is many requests; one model step may spend this
-// long on them before it is refused.
+// How long one model step may wait on the module before it is refused.
 export const STEP_BUDGET_MS = 30_000;
 // The module may hold a step at the context ceiling while its compaction provider
-// builds a smaller view; its handshake names the budget that covers that hold. Never
-// more than this: the ceiling wait is at most 300 s, plus a ride and the step itself.
+// builds a smaller view; the open names the budget that covers that hold. Never more
+// than this: the ceiling wait is at most 300 s, plus a ride and the step itself.
 export const MAX_STEP_BUDGET_MS = 340_000;
-// Room left in each request for the envelope around its messages.
-export const PAGE_RESERVE_BYTES = 4096;
 // Every shim refusal carries this one reason; the cause stays in `detail`.
 export const REFUSAL_REASON = "runner_view_unavailable";
 const MARKER = "THALAMUS_MODEL_SEND_REFUSED";
@@ -49,8 +42,6 @@ export const NOT_EXECUTED = "THALAMUS_TOOL_NOT_EXECUTED";
 // reason, and the run's next model step is refused, so the run ends after that step.
 const SUBMIT_RESULT_TOOL = "submit_result";
 const SKIPPED_AFTER_SUBMIT = "skipped_after_submit";
-const NO_BASE = Object.freeze({ last_mid: null, last_digest: null });
-const DIGEST = /^[0-9a-f]{64}$/;
 // The model's context window and output limit as OpenCode resolved them, for the
 // module's ceiling; absent when OpenCode did not say.
 const limitsOf = (model) => {
@@ -178,14 +169,6 @@ function systemTracker() {
   };
 }
 
-// A message the host will not change any more. Only a prefix of these moves the
-// cursor; the first message still in progress, and everything after it, is sent
-// on every step and never acknowledged.
-export function complete(message) {
-  const info = message?.info;
-  return info?.role === "user" || typeof info?.time?.completed === "number" || (info?.error !== undefined && info?.error !== null);
-}
-
 // The run limits a step reply carries: the output cap for this step's model request,
 // and whether this is the run's last allowed step. Absent means no limits. The module
 // always sends both members on open, as `max_output_tokens: null` when there is no cap
@@ -257,59 +240,10 @@ function stepBudget(state, frame) {
   } else state.stepFinal = limits?.finalStep === true;
 }
 
-function cursorOf(value) {
-  if (!value || typeof value !== "object") throw failure("invalid_reply");
-  const { last_mid: mid, last_digest: hash, view_version: version } = value;
-  const empty = mid === null && hash === null;
-  const named = typeof mid === "string" && mid.length > 0 && mid.length <= 512 && typeof hash === "string" && DIGEST.test(hash);
-  if (!(empty || named) || !Number.isSafeInteger(version) || version < 0) throw failure("invalid_reply");
-  return { last_mid: mid, last_digest: hash, view_version: version };
-}
-
-// Where the unacknowledged messages start. The cursor's message is searched for by
-// id from the end, so it is found wherever the array now starts. A missing id or a
-// changed digest means the stored history no longer matches the host's: resync all.
-export function locate(completed, cursor, cost) {
-  if (cursor.last_mid === null) return { start: 0, reset: true };
-  for (let index = completed.length - 1; index >= 0; index--) {
-    if (completed[index].info.id === cursor.last_mid) {
-      cost?.digested?.increment();
-      return digest(completed[index]) === cursor.last_digest ? { start: index + 1, reset: false } : { start: 0, reset: true };
-    }
-  }
-  return { start: 0, reset: true };
-}
-
-// Splits encoded message entries into request pages under `cap` bytes. The final
-// page also carries the in-progress messages, so it leaves room for them.
-function paginate(entries, pendingBytes, cap) {
-  if (pendingBytes > cap) throw failure("message_too_large");
-  const pages = [];
-  let page = [];
-  let bytes = 0;
-  for (const entry of entries) {
-    const size = Buffer.byteLength(entry.text, "utf8") + 1;
-    if (size > cap) throw failure("message_too_large");
-    if (bytes + size > cap) {
-      pages.push(page);
-      page = [];
-      bytes = 0;
-    }
-    page.push(entry);
-    bytes += size;
-  }
-  if (bytes + pendingBytes > cap) {
-    pages.push(page);
-    page = [];
-  }
-  pages.push(page);
-  return pages;
-}
-
 export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDGET_MS, report = () => {},
   connect, numberParts, cleanModelText, exposeModelText, cost, postEvents, stateDirectory, persistence = createPersistence } = {}) {
-  // Per session: the module's cursor as last confirmed (null until a handshake), the
-  // module's request cap, the compiled view, and the tail of its serialized steps.
+  if (typeof connect !== "function") throw new TypeError("createShim needs the window transport (connect)");
+  // Per session: the window, its connection and the tail of its serialized steps.
   const sessions = new Map();
   // Tools the runner itself defines on this host, from the native-tool catalog.
   const runnerTools = new Set();
@@ -377,115 +311,6 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
     error.detail = typeof cause?.code === "string" ? cause.code : "threw";
     report({ code: "THALAMUS_SHIM_REFUSED", reason: REFUSAL_REASON, detail: error.detail });
     return error;
-  }
-
-  async function handshake(settings, sessionID, deadline) {
-    const request = shimEnvelope(sessionID);
-    cost?.awaitedInHook?.increment();
-    const reply = await shimExchange(settings, HANDSHAKE, request, JSON.stringify(request), deadline, now);
-    const cursor = cursorOf(reply.cursor);
-    if (!Number.isSafeInteger(reply.max_body_bytes) || reply.max_body_bytes < 2 * PAGE_RESERVE_BYTES) throw failure("invalid_reply");
-    const stepBudget = reply.step_budget_ms;
-    if (stepBudget !== undefined && (!Number.isSafeInteger(stepBudget) || stepBudget <= 0)) throw failure("invalid_reply");
-    return { cursor, maxBody: reply.max_body_bytes, stepBudget: Math.min(stepBudget ?? budgetMs, MAX_STEP_BUDGET_MS) };
-  }
-
-  // Sends the pages, moving the cursor after each acknowledged page. Returns the
-  // final page's reply, or null when the module's cursor is not the base sent.
-  async function upload(settings, sessionID, state, completed, pending, deadline) {
-    const { start, reset } = locate(completed, state.cursor, cost);
-    const entries = [];
-    for (let index = start; index < completed.length; index++) {
-      const message = completed[index];
-      cost?.digested?.increment();
-      const hash = digest(message);
-      cost?.serialized?.increment();
-      entries.push({ id: message.info.id, digest: hash, text: JSON.stringify({ id: message.info.id, digest: hash, message: wireMessage(message) }) });
-    }
-    cost?.serialized?.increment(pending.length);
-    const pendingText = JSON.stringify(pending);
-    const pages = paginate(entries, Buffer.byteLength(pendingText, "utf8"), state.maxBody - PAGE_RESERVE_BYTES);
-    let base = reset ? NO_BASE : { last_mid: state.cursor.last_mid, last_digest: state.cursor.last_digest };
-    let reply;
-    for (let index = 0; index < pages.length; index++) {
-      const page = pages[index];
-      const final = index === pages.length - 1;
-      const request = {
-        ...shimEnvelope(sessionID), base, reset: reset && index === 0, final,
-        view_version: final ? (state.view?.version ?? null) : null,
-      };
-      // The entries are already encoded; splice them into the envelope's text.
-      const body = `${JSON.stringify(request).slice(0, -1)},"messages":[${page.map((e) => e.text).join(",")}],"pending":${final ? pendingText : "[]"}}`;
-      cost?.awaitedInHook?.increment();
-      reply = await shimExchange(settings, STEP, request, body, deadline, now);
-      if (reply.accepted === false && reply.reason === "cursor_mismatch") {
-        cursorOf(reply.cursor);
-        return null;
-      }
-      if (reply.accepted !== true) throw failure("invalid_reply");
-      const cursor = cursorOf(reply.cursor);
-      const last = page.at(-1);
-      const expected = last ? { last_mid: last.id, last_digest: last.digest } : base;
-      if (cursor.last_mid !== expected.last_mid || cursor.last_digest !== expected.last_digest) throw failure("invalid_reply");
-      state.cursor = cursor;
-      base = { last_mid: cursor.last_mid, last_digest: cursor.last_digest };
-    }
-    return reply;
-  }
-
-  async function run(settings, sessionID, messages, state, refusal) {
-    const start = now();
-    // Normal model steps learn their budget from the first handshake.
-    let deadline = start + Math.max(budgetMs, state.stepBudget ?? 0);
-    try {
-      if (!settings || !Array.isArray(messages) || !messages.every((m) => typeof m?.info?.id === "string")) throw failure("invalid_messages");
-      // A host-side compaction override makes its current message window unsafe to ingest.
-      // Tell the module to close the waiting run without sending any of those messages.
-      if (refusal) {
-        const request = {
-          ...shimEnvelope(sessionID), base: NO_BASE, reset: false, final: true,
-          view_version: state.view?.version ?? null, refusal, messages: [], pending: [],
-        };
-        const reply = await shimExchange(settings, STEP, request, JSON.stringify(request), deadline, now);
-        if (reply.accepted !== true || reply.refusal?.reason !== refusal.reason ||
-            reply.refusal?.detail !== refusal.detail) throw failure("refusal_unconfirmed");
-        throw failure(refusal.detail);
-      }
-      let split = messages.findIndex((message) => !complete(message));
-      if (split < 0) split = messages.length;
-      const completed = messages.slice(0, split);
-      const pending = messages.slice(split).map(wireMessage);
-      for (let attempt = 0; ; attempt++) {
-        if (!state.cursor) {
-          Object.assign(state, await handshake(settings, sessionID, deadline));
-          deadline = start + Math.max(budgetMs, state.stepBudget);
-        }
-        const reply = await upload(settings, sessionID, state, completed, pending, deadline);
-        if (reply === null) {
-          // Another writer moved the cursor (or the module lost it): start over once.
-          if (attempt > 0) throw failure("cursor_mismatch");
-          state.cursor = null;
-          continue;
-        }
-        const view = reply.view;
-        if (!view || typeof view !== "object" || !Number.isSafeInteger(view.view_version)) throw failure("invalid_reply");
-        const limits = runLimitsOf(reply.limits);
-        if (Object.hasOwn(view, "edits")) state.view = compile(view.view_version, view.edits);
-        else if (state.view?.version !== view.view_version) throw failure("invalid_reply");
-        cost?.prefixRenders?.increment();
-        apply(messages, state.view);
-        state.limits = limits;
-        return;
-      }
-    } catch (cause) {
-      // After an exchange failure, the next normal model step starts with a handshake
-      // instead of trusting the cursor this plugin last saw. Config refusals send no cursor.
-      state.cursor = null;
-      state.limits = null;
-      // Without a fresh reply nothing may be sent: not the host's raw array, and
-      // not an earlier view, since only the module can tag the new parts.
-      throw refuse(refusal ? failure(refusal.detail) : cause);
-    }
   }
 
   async function windowRun(settings, sessionID, messages, state, refusal) {
@@ -726,7 +551,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       if (typeof sessionID !== "string" || info?.role !== "user" || !Array.isArray(output?.parts)) return;
       let state = sessions.get(sessionID);
       if (!state) {
-        state = { cursor: null, maxBody: 0, view: null, limits: null, tail: Promise.resolve() };
+        state = { view: null, limits: null, tail: Promise.resolve() };
         sessions.set(sessionID, state);
       }
       state.pendingMessages ??= new Map();
@@ -788,7 +613,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       material.claim(sessionID, taken, messages);
       let state = sessions.get(sessionID);
       if (!state) {
-        state = { cursor: null, maxBody: 0, view: null, limits: null, tail: Promise.resolve() };
+        state = { view: null, limits: null, tail: Promise.resolve() };
         sessions.set(sessionID, state);
       }
       const result = state.tail.then(async () => {
@@ -800,8 +625,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
           if (last?.role === "assistant" || nativeRunKind(last?.id) === "join") throw refuse(failure("submitted"));
           state.submitted = false;
         }
-        if (connect) await windowRun(settings, sessionID, messages, state, refusal);
-        else await run(settings, sessionID, messages, state, refusal);
+        await windowRun(settings, sessionID, messages, state, refusal);
         const request = material.deferred(sessionID, taken);
         if (request) {
           if (!composed.has(request.system)) await compose(settings, sessionID, request, true);
@@ -850,7 +674,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       if (!state && managed && type === "message.updated" && info?.role === "assistant") {
         // The assistant's first info event precedes the transform, whose input
         // contains only older history. Keep that one active message for tool events.
-        state = { cursor: null, maxBody: 0, view: null, limits: null, tail: Promise.resolve() };
+        state = { view: null, limits: null, tail: Promise.resolve() };
         sessions.set(sessionID, state);
       }
       if (!state || state.deleted) return;
