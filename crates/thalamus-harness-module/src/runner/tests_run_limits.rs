@@ -106,7 +106,7 @@ async fn max_steps_ends_the_run_at_the_step_past_its_limit_with_the_calls_never_
     // blocks its tool calls.
     assert_eq!(
         f.step_limits(&session_ref).await,
-        Ok(crate::bridge::shim::StepLimits {
+        Ok(super::tests::StepLimits {
             max_output_tokens: Some(300),
             final_step: true
         })

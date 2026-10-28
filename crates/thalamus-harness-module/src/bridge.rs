@@ -464,11 +464,6 @@ impl Bridge {
             .insert(token.clone(), state.clone());
         Ok(Launch { state, token })
     }
-    /// Replaces the source of the views the shim's step replies carry; the identity
-    /// view until a source is set.
-    pub fn set_view_source(&self, views: Arc<dyn shim::ViewSource>) {
-        self.state.shim.set_views(views);
-    }
     /// Route every runner-managed model step through the runner's step boundary.
     pub fn set_step_hook(&self, steps: Arc<dyn shim::StepHook>) {
         self.state.shim.set_steps(steps);
@@ -590,16 +585,9 @@ async fn dispatch(
         Limited::new(request.into_body().take(), body_limit(&path)).collect(),
     )
     .await;
-    // Test builds keep the body's size for the scaling benchmark's per-step record.
-    #[cfg(test)]
-    let request_bytes: usize;
     let value: Value = match body {
         Ok(Ok(body)) => {
             let body = body.to_bytes();
-            #[cfg(test)]
-            {
-                request_bytes = body.len();
-            }
             match serde_json::from_slice(&body) {
                 Ok(value) => value,
                 Err(_) => {
@@ -614,23 +602,6 @@ async fn dispatch(
         }
     };
     if path.starts_with("/bridge/v3/shim/") {
-        // Test builds time each model-step request and the module work it caused, for the
-        // scaling benchmark; this records nothing unless that test started recording.
-        #[cfg(test)]
-        if path == shim::STEP {
-            let last = value["final"].as_bool().unwrap_or(false);
-            return crate::step_cost::record_step(
-                request_bytes,
-                last,
-                shim::exchange(&state.shim, &launch, &path, value),
-                |reply| {
-                    let size = hyper::body::Body::size_hint(reply.body()).exact();
-                    (reply.status().as_u16(), size.unwrap_or(0))
-                },
-            )
-            .await
-            .map(BodyExt::boxed);
-        }
         return shim::exchange(&state.shim, &launch, &path, value)
             .await
             .map(BodyExt::boxed);

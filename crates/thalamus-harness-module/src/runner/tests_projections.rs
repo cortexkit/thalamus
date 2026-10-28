@@ -1513,16 +1513,19 @@ async fn step_limits_count_steps_from_the_run_summary() {
     f.observe(&key()).await;
     let observe = take_visits();
     // 998 finished steps: the next one is not yet the last allowed.
-    assert!(!f.runner.step_limits(&key()).await.unwrap().final_step);
+    assert!(!f.step_limits(&key()).await.unwrap().final_step);
     let visits = take_visits();
-    assert_eq!(
-        (visits.body_rows, visits.rebuild_rows, visits.written_rows),
-        (observe.body_rows, observe.rebuild_rows, 0),
-        "step limits read transcript bodies of their own"
+    // The window state names the limits from the run summary: no more transcript
+    // bodies than an observe reads, and nothing written.
+    assert!(
+        visits.body_rows <= observe.body_rows
+            && visits.rebuild_rows <= observe.rebuild_rows
+            && visits.written_rows == 0,
+        "step limits read transcript bodies of their own: {visits:?} against {observe:?}"
     );
     seed(&f, 1000, &run, &[]);
     assert!(
-        f.runner.step_limits(&key()).await.unwrap().final_step,
+        f.step_limits(&key()).await.unwrap().final_step,
         "the 1000th step must be the last allowed"
     );
 }

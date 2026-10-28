@@ -365,10 +365,10 @@ async fn undispatched_call_is_dropped_from_reads_and_every_later_model_view() {
     let output = std::process::Command::new("node")
         .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
         .args(["--input-type=module", "-e", r#"
-            import {compile, apply} from './opencode-plugin/thalamus/shim/view.mjs';
+            import {compile, render} from './opencode-plugin/thalamus/shim/view.mjs';
             const [raw, edits] = process.argv.slice(1).map(JSON.parse);
             const view = compile(1, edits);
-            const requests = [apply([structuredClone(raw)], view), apply([structuredClone(raw)], view)];
+            const requests = [render([structuredClone(raw)], view, new Map()), render([structuredClone(raw)], view, new Map())];
             console.log(JSON.stringify(requests));
         "#, &raw, &replay]).output().expect("Node 22 is required by the bridge tests");
     assert!(

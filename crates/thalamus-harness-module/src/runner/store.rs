@@ -562,7 +562,7 @@ impl Store {
             })?;
         }
         retention::enable(&store)?;
-        crate::bridge::shim::Journal::open(store.clone())?;
+        crate::bridge::shim::migrate(&store)?;
         user_commands::enable(&store)?;
         media::enable_index(&store)?;
         uploads::enable(&store)?;

@@ -1810,9 +1810,6 @@ impl crate::bridge::shim::StepHook for NoLimitsHook {
         Ok((0, Arc::new(vec![])))
     }
     fn limits(&self, _: &str, _: Option<u64>, _: Option<u64>) {}
-    fn budget_ms(&self, _: &str) -> u64 {
-        30_000
-    }
 }
 
 /// A step hook like `NoLimitsHook` that also declares it enforces run limits (the
@@ -1827,9 +1824,6 @@ impl crate::bridge::shim::StepHook for LimitsHook {
         true
     }
     fn limits(&self, _: &str, _: Option<u64>, _: Option<u64>) {}
-    fn budget_ms(&self, _: &str) -> u64 {
-        30_000
-    }
 }
 
 #[tokio::test]

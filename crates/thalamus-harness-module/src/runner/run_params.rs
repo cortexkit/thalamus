@@ -199,84 +199,13 @@ pub(super) fn reached(max_steps: Option<u64>, rows: &[&Row]) -> bool {
 /// step asked for no tool call: the run ends `completed` with that step as its final
 /// message, whatever finish reason OpenCode recorded for it. OpenCode keeps looping
 /// after a step it reports as `unknown`, so the run has to end here rather than wait
-/// for the host to go idle; the step OpenCode starts next is refused by
-/// [`Runner::step_limits`].
+/// for the host to go idle; the plugin refuses the step OpenCode starts next, because
+/// the window's limits name the run's step limit as reached.
 pub(super) fn answered_at_limit(max_steps: Option<u64>, rows: &[&Row]) -> bool {
     let Some(max) = max_steps else {
         return false;
     };
     completed_steps(rows) >= max && last_good_step(rows).is_some_and(|r| !requested_tool_call(r))
-}
-
-/// How long the runner waits for OpenCode to abort a run held at its step limit before
-/// it answers the held step anyway. The refused step sends nothing either way.
-const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
-impl Runner {
-    /// The limits for the model step OpenCode is about to send in `session_ref`.
-    ///
-    /// The step belongs to the run of the newest message OpenCode holds: its user
-    /// message, or that run's latest answer. If that run already ended at its step limit
-    /// (`max_steps`, or `completed` on its last allowed step), the
-    /// step is the one past its limit: the runner aborts the host's run while the step
-    /// is held and refuses it, so nothing is sent. Otherwise the step carries the
-    /// session's output cap, and is marked final when it is the run's last allowed
-    /// step, so the plugin blocks the step's tool calls before they execute.
-    pub(super) async fn step_limits(
-        &self,
-        session_ref: &str,
-    ) -> Result<crate::bridge::shim::StepLimits, &'static str> {
-        let (session, run, steps) = {
-            let mut _guard = Some(self.lock(session_ref).await);
-            self.observe_locked(session_ref, &mut _guard).await;
-            self.observed(session_ref)
-                .map_err(|_| "transcript_unreadable")?;
-            let session = match self.session(session_ref) {
-                Ok(Some(session)) => session,
-                Ok(None) => return Err("session_missing"),
-                Err(_) => return Err("session_unreadable"),
-            };
-            // The run of the newest stored entry, and its completed steps, come from the
-            // entry index and the run's stored summary, not from the transcript.
-            let (run, steps) = self
-                .store
-                .snapshot(session_ref, |tx| {
-                    let Some(run_id) = tx.newest_entry_run(&session.lineage)?.flatten() else {
-                        return Ok((None, 0));
-                    };
-                    let run: Option<super::read::RunMeta> = tx.run_state(&run_id)?;
-                    let steps = tx
-                        .run_facts(&session.lineage, &run_id)?
-                        .map_or(0, |facts| facts.completed_steps);
-                    Ok((run, steps))
-                })
-                .map_err(|_| "runs_unreadable")?;
-            (session, run, steps)
-        };
-        let limits = of_session(&session.frozen);
-        // A run that ended at its step limit takes no further step: one that ended
-        // `max_steps`, and one that completed on its last allowed step while OpenCode
-        // went on to start another (it does after a step it records as `unknown`).
-        if run.as_ref().is_some_and(|r| {
-            r.lineage == session.lineage
-                && (r.state == cortexkit_role_llm_runner::run::states::MAX_STEPS
-                    || (r.state == "completed" && limits.max_steps.is_some_and(|max| steps >= max)))
-        }) {
-            tracing::info!(target: "runner", reason = "max_steps", "model step past the run's step limit refused; aborting the host run");
-            if let Some(host) = &session.host {
-                let _ =
-                    tokio::time::timeout(STOP_WAIT, self.host.interrupt(&session.key, &host.id))
-                        .await;
-            }
-            return Err("max_steps");
-        }
-        let final_step = run.is_some_and(|r| matches!(r.state.as_str(), "active" | "pending"))
-            && limits.max_steps.is_some_and(|max| steps + 1 >= max);
-        Ok(crate::bridge::shim::StepLimits {
-            max_output_tokens: limits.max_output_tokens,
-            final_step,
-        })
-    }
 }
 
 #[cfg(test)]

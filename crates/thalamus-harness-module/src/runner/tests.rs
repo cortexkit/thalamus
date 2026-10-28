@@ -125,16 +125,21 @@ fn runner_on(
     .unwrap()
 }
 
+/// The limits the plugin applies to the next model step, as the window state tells it:
+/// the output cap, and whether the step is the run's last allowed one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepLimits {
+    pub max_output_tokens: Option<u64>,
+    pub final_step: bool,
+}
+
 impl Fixture {
     pub async fn observe(&self, session_ref: &str) {
         if !self.batch_for(session_ref, vec![]).await {
             self.runner.observe(session_ref).await;
         }
     }
-    pub async fn step_limits(
-        &self,
-        session_ref: &str,
-    ) -> Result<crate::bridge::shim::StepLimits, &'static str> {
+    pub async fn step_limits(&self, session_ref: &str) -> Result<StepLimits, &'static str> {
         self.batch_for(session_ref, vec![]).await;
         let (_, state) = self.runner.window_state(session_ref, None)?;
         let limits = &state.fields["limits"];
@@ -150,7 +155,7 @@ impl Fixture {
             }
             return Err("max_steps");
         }
-        Ok(crate::bridge::shim::StepLimits {
+        Ok(StepLimits {
             max_output_tokens: state.fields["limits"]["max_output_tokens"].as_u64(),
             final_step: state.fields["limits"]["final_step"] == true,
         })

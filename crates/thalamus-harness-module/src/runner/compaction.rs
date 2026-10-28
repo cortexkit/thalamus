@@ -1303,13 +1303,6 @@ pub struct Steps(pub std::sync::Weak<Runner>);
 
 #[async_trait::async_trait]
 impl crate::bridge::shim::StepHook for Steps {
-    async fn run_limits(
-        &self,
-        session_ref: &str,
-    ) -> Result<crate::bridge::shim::StepLimits, &'static str> {
-        let runner = self.0.upgrade().ok_or("runner_gone")?;
-        runner.step_limits(session_ref).await
-    }
     fn enforces_run_limits(&self) -> bool {
         self.0.strong_count() > 0
     }
@@ -1322,37 +1315,9 @@ impl crate::bridge::shim::StepHook for Steps {
         }
     }
 
-    async fn refuse_step(
-        &self,
-        session_ref: &str,
-        reason: &'static str,
-    ) -> Result<(), &'static str> {
-        self.0
-            .upgrade()
-            .ok_or("runner_stopped")?
-            .refuse_compaction_step(session_ref, reason)
-            .await
-    }
     fn limits(&self, session_ref: &str, window: Option<u64>, output: Option<u64>) {
         if let Some(runner) = self.0.upgrade() {
             runner.compaction_limits(session_ref, window, output);
         }
-    }
-    fn budget_ms(&self, session_ref: &str) -> u64 {
-        // A session the runner cannot read gets the longest hold the contract allows:
-        // a budget shorter than the hold would end the step before the hold does.
-        let wait = match self.0.upgrade().map(|runner| runner.session(session_ref)) {
-            Some(Ok(session)) => session
-                .and_then(|session| session.compaction)
-                .and_then(|c| c.setup)
-                .and_then(|setup| setup.ceiling)
-                .map_or(0, |ceiling| ceiling.wait_ms),
-            Some(Err(_)) => crate::compaction::contract::ceiling::MAX_CEILING_WAIT_MS,
-            None => 0,
-        };
-        // A model-change ride may precede the hold; both fit inside the budget.
-        crate::compaction::service::STEP_BASE_MS
-            + crate::compaction::contract::ride::MAX_REWRITE_RIDE_DEADLINE_MS
-            + wait
     }
 }
