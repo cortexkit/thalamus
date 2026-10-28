@@ -531,6 +531,8 @@ impl Transport {
     ) -> Result<Value, &'static str> {
         let _request = self.activity.enter()?;
         let ingest = self.ingest()?;
+        #[cfg(test)]
+        crate::step_cost::tally(|| format!("request {path}"));
         match path {
             OPEN => {
                 if let Some(marker) = value.get("window_marker") {
@@ -578,6 +580,12 @@ impl Transport {
                     serde_json::from_value(value).map_err(|_| "invalid_request")?;
                 if batch.batch.len() > 256 {
                     return Err("invalid_request");
+                }
+                #[cfg(test)]
+                for event in &batch.batch {
+                    crate::step_cost::tally(|| {
+                        format!("event {}", event["type"].as_str().unwrap_or("?"))
+                    });
                 }
                 ingest.events(session, batch).await?;
                 Ok(json!({"accepted":true}))

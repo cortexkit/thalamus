@@ -167,6 +167,27 @@ const ZERO: Totals = Totals {
 
 static GLOBAL: Recorder = Recorder::new();
 
+/// Bridge requests by path and plugin events by type, counted while recording: work the
+/// module does outside a step, which the per-step totals don't attribute.
+static TALLY: Mutex<std::collections::BTreeMap<String, u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// Count one occurrence of `key` while recording; nothing otherwise.
+pub(crate) fn tally(key: impl FnOnce() -> String) {
+    if GLOBAL.recording.load(Ordering::Relaxed) {
+        *TALLY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key())
+            .or_insert(0) += 1;
+    }
+}
+
+/// The counts since the last call, which clears them.
+pub(crate) fn take_tally() -> std::collections::BTreeMap<String, u64> {
+    std::mem::take(&mut *TALLY.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Held by every test that records with the module's process-wide recorder, so two of them
 /// never start or finish each other's recording.
 pub(crate) static EXCLUSIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

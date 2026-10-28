@@ -403,6 +403,63 @@ fn cpu_ms(pid: u32) -> Option<u64> {
     Some(ticks * 10)
 }
 
+/// CPU of this process's threads, summed by thread name, to show where the module's
+/// time goes during the measured turns.
+fn thread_cpu_ms() -> std::collections::BTreeMap<String, u64> {
+    let mut by_name = std::collections::BTreeMap::new();
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return by_name;
+    };
+    for task in tasks.flatten() {
+        let path = task.path();
+        let name = std::fs::read_to_string(path.join("comm")).unwrap_or_default();
+        let Ok(stat) = std::fs::read_to_string(path.join("stat")) else {
+            continue;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let ticks = fields
+            .get(11)
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+            + fields
+                .get(12)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+        *by_name.entry(name.trim().to_owned()).or_insert(0) += ticks * 10;
+    }
+    by_name
+}
+
+/// CPU of every live process in a process group, summed: the host's group holds its
+/// supervisor and OpenCode itself. Reads `/proc` only.
+fn group_cpu_ms(group: u32) -> Option<u64> {
+    let mut total = 0;
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        // pgrp is field 5 of the stat line, so 2 here.
+        if fields.get(2).and_then(|value| value.parse::<u32>().ok()) == Some(group) {
+            total += cpu_ms(pid).unwrap_or(0);
+        }
+    }
+    Some(total)
+}
+
 /// seed.py's own root, `<repo>/target/opencode-scaling`, where its cached sessions live.
 fn seed_root(repo: &Path) -> PathBuf {
     std::fs::canonicalize(repo)
@@ -1152,7 +1209,10 @@ async fn measure(
     )
     .await;
     crate::step_cost::start();
-    let cpu_before = (cpu_ms(std::process::id()), cpu_ms(host.process.pid));
+    let group = host.process.group;
+    let cpu_before = (cpu_ms(std::process::id()), group_cpu_ms(group));
+    let threads_before = thread_cpu_ms();
+    crate::step_cost::take_tally();
     evidence.meta["measure_started_ns"] = json!(unix_ns());
     evidence.meta["prompts"] = json!([]);
     for index in 0..params.turns {
@@ -1186,12 +1246,76 @@ async fn measure(
     }
     // Batches the shim sends after the last step still belong to the measured turns.
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let cpu_after = (cpu_ms(std::process::id()), cpu_ms(host.process.pid));
+    let cpu_after = (cpu_ms(std::process::id()), group_cpu_ms(group));
     let spent = |before: Option<u64>, after: Option<u64>| {
         after.zip(before).map(|(a, b)| a.saturating_sub(b))
     };
     evidence.meta["measured_cpu_ms"] = json!({"module": spent(cpu_before.0, cpu_after.0),
         "opencode": spent(cpu_before.1, cpu_after.1)});
+    // Threads that ended during the turns are missing from the second sample, so a
+    // name's delta can undercount; a thread that started counts from zero.
+    let threads: std::collections::BTreeMap<String, u64> = thread_cpu_ms()
+        .into_iter()
+        .map(|(name, after)| {
+            let before = threads_before.get(&name).copied().unwrap_or(0);
+            (name, after.saturating_sub(before))
+        })
+        .filter(|(_, spent)| *spent > 0)
+        .collect();
+    evidence.meta["measured_thread_cpu_ms"] = json!(threads);
+    evidence.meta["measured_tally"] = json!(crate::step_cost::take_tally());
+    // The module's CPU while nothing runs, over a fixed span: background work that accrues
+    // with time, against which the turns' CPU is compared.
+    let idle_ms = env_number("THALAMUS_SCALING_IDLE_MS", 0);
+    if idle_ms > 0 {
+        let before = (cpu_ms(std::process::id()), thread_cpu_ms());
+        tokio::time::sleep(Duration::from_millis(idle_ms)).await;
+        let after = (cpu_ms(std::process::id()), thread_cpu_ms());
+        let threads: std::collections::BTreeMap<String, u64> = after
+            .1
+            .into_iter()
+            .map(|(name, spent)| {
+                let was = before.1.get(&name).copied().unwrap_or(0);
+                (name, spent.saturating_sub(was))
+            })
+            .filter(|(_, spent)| *spent > 0)
+            .collect();
+        evidence.meta["idle_cpu_ms"] = json!({"span_ms": idle_ms,
+            "module": spent(before.0, after.0), "threads": threads,
+            "tally": crate::step_cost::take_tally()});
+    }
+    // The cost of the run.status call the rig polls with while a turn runs, measured
+    // back to back on the last run: the polls scale with the host's turn time, so their
+    // per-call cost separates the rig's polling from the runner's own work.
+    let probes = env_number("THALAMUS_SCALING_STATUS_PROBES", 0);
+    let last_run = evidence.meta["prompts"]
+        .as_array()
+        .and_then(|prompts| prompts.last())
+        .and_then(|prompt| prompt["run_id"].as_str())
+        .map(str::to_owned);
+    if let (true, Some(run_id)) = (probes > 0, last_run) {
+        let before = cpu_ms(std::process::id());
+        let started = Instant::now();
+        let mut answered = 0u64;
+        for _ in 0..probes {
+            if call(
+                &live.runner,
+                &live.binding,
+                "run.status",
+                json!({"run_id": run_id}),
+                Instant::now() + limit(),
+            )
+            .await
+            .is_ok()
+            {
+                answered += 1;
+            }
+        }
+        let after = cpu_ms(std::process::id());
+        evidence.meta["status_probe"] = json!({"calls": probes, "answered": answered,
+            "module_cpu_ms": spent(before, after),
+            "wall_ms": started.elapsed().as_millis() as u64});
+    }
     let steps = crate::step_cost::finish();
     evidence.end("completed", "");
     steps
@@ -1293,10 +1417,19 @@ async fn real_opencode1_scaling_step_cost() {
         Ok("info") => tracing::Level::INFO,
         _ => tracing::Level::WARN,
     };
-    let _ = tracing_subscriber::fmt()
-        .with_test_writer()
-        .with_max_level(level)
-        .try_init();
+    // A passing test's captured output is discarded, so a diagnostic level writes to the
+    // process's stderr directly, where the driver's log keeps it.
+    let _ = if level == tracing::Level::WARN {
+        tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_max_level(level)
+            .try_init()
+    } else {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_max_level(level)
+            .try_init()
+    };
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     // Read when the runner is built: the run waits for the idle host to be parked before
     // seeding it. Nothing else in this test process reads it.
