@@ -149,6 +149,15 @@ impl Tx<'_> {
         )?;
         Ok(host.to_owned())
     }
+    /// Forget the frozen host system prefix, so the next model request freezes it
+    /// afresh: a flush or an applied plan change rebuilds the prefix.
+    pub(crate) fn drop_system_prefix(&self) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "DELETE FROM harness_runner_system WHERE session_ref=?1",
+            [self.session_ref],
+        )?;
+        Ok(())
+    }
     pub fn session<T: DeserializeOwned>(&self) -> rusqlite::Result<Option<T>> {
         self.tx
             .query_row(
@@ -355,15 +364,20 @@ impl Tx<'_> {
                                     AND t.lineage=json_extract(s.record,'$.lineage')),
                         json_extract(s.record,'$.ended_reason') IS NOT NULL,
                         COALESCE(json_extract(s.record,'$.parked'),0),
-                        json_extract(s.record,'$.host.native_id')
+                        json_extract(s.record,'$.host.native_id'),
+                        json_extract(s.record,'$.change.pending.failure.withheld')
                  FROM harness_runner_session s WHERE s.session_ref=?1",
                 [self.session_ref],
                 |r| {
+                    let withheld: Option<String> = r.get(4)?;
                     Ok(crate::bridge::shim_v4::Lifetime {
                         retired: r.get(0)?,
                         ended: r.get(1)?,
                         parked: r.get(2)?,
                         native: r.get(3)?,
+                        withheld: withheld
+                            .and_then(|text| serde_json::from_str(&text).ok())
+                            .unwrap_or_default(),
                     })
                 },
             )

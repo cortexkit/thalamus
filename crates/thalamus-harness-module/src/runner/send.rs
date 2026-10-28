@@ -883,7 +883,7 @@ impl Runner {
                 ));
             }
         }
-        let baseline = match admitted {
+        let mut baseline = match admitted {
             Some(admitted) => admitted.baseline,
             None => Baseline::plan_less(
                 launched
@@ -893,6 +893,8 @@ impl Runner {
                     .collect(),
             ),
         };
+        // The change rungs this session supports, stated from admission on.
+        baseline.rungs = Some(super::session_change::supported_rungs());
         let now = self.now();
         let owner = Owner {
             principal: binding
@@ -969,6 +971,7 @@ impl Runner {
             ended_reason: None,
             head: head.is_some(),
             awaiting_adopt: head.is_some(),
+            change: Default::default(),
         };
         if head.is_some() {
             // Host start applies the plan and starts the host; it writes no message and
@@ -1029,16 +1032,34 @@ impl Runner {
         if let Some(plan) = object.get("plan").filter(|p| !p.is_null()) {
             let plan = plan.as_object().ok_or_else(|| Refusal::invalid("plan"))?;
             let sent = plan::identity(plan)?;
-            if session.plan_identity.as_deref() != Some(sent.as_str()) {
+            // While a change is pending, the plan in effect and the latest accepted one
+            // are both current (llm-runner §10.2).
+            let accepted = session
+                .change
+                .pending
+                .as_ref()
+                .map(|p| p.plan_identity.as_str());
+            if let Err(detail) = cortexkit_role_llm_runner::session_change::check_send_drift(
+                session.plan_identity.as_deref(),
+                accepted,
+                &sent,
+            ) {
                 return Err(Refusal::new(
                     errors::PLAN_DRIFT,
                     "the plan differs from the one the session froze",
-                    Some(json!(errors::PlanDriftDetail::new(
-                        session.plan_identity.clone(),
-                        sent
-                    ))),
+                    Some(json!(detail)),
                 ));
             }
+        }
+        // A change waiting for a run boundary applies before this send starts a run. Boxed,
+        // so its restart path doesn't enlarge every send's future; skipped without a read
+        // when nothing is pending.
+        if (session.change.pending.is_some() || session.change.flush_requested)
+            && Box::pin(self.apply_change(session_ref, guard)).await?
+        {
+            session = self
+                .session(session_ref)?
+                .ok_or_else(|| Refusal::transient("session vanished while applying a change"))?;
         }
         // A send never runs under settings other than the ones it named: anything it
         // names must be what the session froze.

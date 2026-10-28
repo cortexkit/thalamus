@@ -766,6 +766,24 @@ async fn native_exchange(
                             json!({"error":"session_not_served"}),
                         );
                     }
+                    // A tool the owner's pending plan drops is refused even while the
+                    // host, after a failed restart, still registers it.
+                    let tool = value["tool"].as_str().expect("validated tool");
+                    if lifetime.as_ref().is_ok_and(|lifetime| {
+                        lifetime
+                            .as_ref()
+                            .is_some_and(|lifetime| lifetime.withheld.iter().any(|t| t == tool))
+                    }) {
+                        reply["result"] =
+                            serde_json::to_value(crate::native_tools::Outcome::ProviderError {
+                                code: "tool_not_selected".into(),
+                                message: "the session's pending plan no longer offers this tool"
+                                    .into(),
+                                detail: Value::Null,
+                            })
+                            .expect("typed outcome");
+                        return response(StatusCode::OK, reply);
+                    }
                     // Take the lane and sink the launch holds now, after the lifetime
                     // read, so a revocation or rebind that landed during it is honoured.
                     match native_admission(launch, path, &value) {

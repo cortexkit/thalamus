@@ -55,6 +55,10 @@ export function createRides({ now = () => performance.now(), cost, deadlineMs = 
   function observe(id, change) {
     const state = stateOf(id);
     if (change.surface) state.surface = surfaceDigest(change.surface);
+    // The owner's plan change was applied by restarting this host, so this process
+    // never saw the surface it replaced: its first request rides `surface_change`.
+    // The module clears the flag once that ride reaches it.
+    if (change.surface_changed === true) state.lastSurface = "";
     const ttl = ttlEntry(change.cache_ttl ?? change.view?.cache_ttl);
     if (ttl) {
       if (ttl.model === state.model) state.providerTtl = ttl;

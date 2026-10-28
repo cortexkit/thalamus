@@ -284,10 +284,10 @@ fn role_describe_reply_is_pinned() {
                 "run.result", "run.status", "run.cancel", "session.retract", "session.subscribe", "run.tool_calls",
                 "session.resolve", "session.user_command", "session.user_command_status",
                 "session.upload_begin", "session.upload_append", "session.upload_status", "session.upload_commit", "session.media_read",
-                "session.adopt"
+                "session.adopt", "session.refresh", "session.refresh_policy", "session.flush_prefix"
             ], "stability": "alpha"}],
             "implementation_version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["transcript_reads", "host_history", "history_display", "client_message_id", "run_ops", "run_status", "held_calls", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "live_events", "plans", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "tags", "compaction", "tag_checkpoint", "message_checkpoint", "user_commands", "attachments", "adopt", "structured_output", "submit_streamed_siblings", "structured_output_per_session", "session_usage", "head_sender"],
+            "capabilities": ["transcript_reads", "host_history", "history_display", "client_message_id", "run_ops", "run_status", "held_calls", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "live_events", "plans", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "tags", "compaction", "tag_checkpoint", "message_checkpoint", "user_commands", "attachments", "adopt", "structured_output", "submit_streamed_siblings", "structured_output_per_session", "session_usage", "head_sender", "session_change"],
             "delivery_order_modes": ["tool_result", "steer", "idle_start"],
             "session_capabilities_from": "admission",
             "max_bytes": {"default": 1048576, "maximum": 3145728},
@@ -362,7 +362,7 @@ async fn request_and_reply_vectors_are_pinned() {
     let run_id = first["run_id"].as_str().unwrap().to_owned();
     assert_eq!(
         first,
-        json!({"state": "active", "run_id": run_id, "delivered": {"as": "turn", "ref": run_id}, "baseline": {"items": [], "tool_names": [], "accepted_generation": 0, "applied_generation": 0}})
+        json!({"state": "active", "run_id": run_id, "delivered": {"as": "turn", "ref": run_id}, "baseline": {"items": [], "tool_names": [], "accepted_generation": 0, "applied_generation": 0, "rungs": {"tools": ["on_prefix_rebuild", "on_system_rebuild", "on_history_rebuild", "immediately"], "system_text": ["on_prefix_rebuild", "on_system_rebuild", "on_history_rebuild", "immediately"]}}})
     );
     s.host
         .answer(&s.host.only(), "Read it.", Some("call_read_1"));

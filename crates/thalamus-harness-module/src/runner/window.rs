@@ -485,6 +485,7 @@ impl Runner {
             state["ceiling"] = json!(setup.and_then(|s| s.ceiling.as_ref()));
             state["cache_ttl"] = json!(cache_ttl.clone().unwrap_or_else(|| setup.and_then(|s| s.cache_ttl.clone())));
             state["system_digest"] = json!(crate::compaction::service::system_digest(session.launch.bootstrap.system.as_deref()));
+            state["surface_changed"] = json!(session.change.ride_due);
             state["step_budget_ms"] = json!(crate::compaction::service::STEP_BASE_MS + crate::compaction::contract::ride::MAX_REWRITE_RIDE_DEADLINE_MS + wait);
             let seq = tx.put_transport(&state)?;
             let mut fields = state.as_object().cloned().ok_or(rusqlite::Error::InvalidQuery)?;
@@ -522,6 +523,20 @@ impl WindowIngest for Runner {
             .session(session_ref)
             .map_err(|_| UNREADABLE)?
             .ok_or("session_missing")?;
+        // The ride an applied plan change asked for has arrived.
+        if session.change.ride_due
+            && matches!(
+                request.cause,
+                crate::compaction::contract::ride::RideCause::SurfaceChange
+            )
+        {
+            session.change.ride_due = false;
+            let now = self.now();
+            self.store
+                .write(session_ref, |tx| tx.put_session(&session, now))
+                .map_err(|_| UNREADABLE)?;
+            self.store.window_changed(session_ref);
+        }
         let (Some(compaction), Some(mut record)) = (self.compaction(), session.compaction.clone())
         else {
             return Ok(json!({"nothing":true}));

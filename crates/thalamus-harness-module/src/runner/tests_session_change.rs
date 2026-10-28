@@ -1,0 +1,430 @@
+//! The owner's mid-session plan changes (llm-runner §10.2): refresh, its policy and the
+//! prefix flush, applied only at a run boundary.
+use super::*;
+
+/// A session admitted with the worker plan whose first run has ended, so it sits at a
+/// run boundary.
+async fn idle_session() -> (Fixture, String) {
+    let f = fixture();
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "You are a mason.".into());
+    let mut params = send("hello", "first");
+    params["plan"] = worker_plan();
+    f.call(&owner(), "session.send", params).await.unwrap();
+    f.host.answer(&f.host.only(), "answer", None);
+    let reference = owner().session_ref().unwrap();
+    f.observe(&reference).await;
+    (f, reference)
+}
+
+/// The worker plan with its persona item asking for another role: a change to the
+/// system text alone.
+fn persona_plan() -> Value {
+    let mut plan = worker_plan();
+    plan["system_text_items"][0]["params"]["role"] = json!("reviewer");
+    plan
+}
+
+/// The worker plan with AFT's tools selected differently: a change to the tools.
+fn tools_plan() -> Value {
+    let mut plan = worker_plan();
+    plan["tool_items"][0]["params"]["scope"] = json!("read");
+    plan
+}
+
+fn refresh(plan: Value, policy: &str, generation: u64) -> Value {
+    json!({"plan": plan, "policy": policy, "generation": generation})
+}
+
+async fn baseline(f: &Fixture) -> Value {
+    f.call(&owner(), "session.baseline", json!({}))
+        .await
+        .unwrap()["baseline"]
+        .clone()
+}
+
+/// A change to the system text applies at once on an idle session, without restarting
+/// its host, and the next request's system text is the new plan's.
+#[tokio::test]
+async fn an_immediate_persona_change_applies_at_the_boundary_without_a_restart() {
+    let (f, reference) = idle_session().await;
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "You are a reviewer.".into());
+    let reply = f
+        .call(
+            &owner(),
+            "session.refresh",
+            refresh(persona_plan(), "immediately", 1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["accepted_generation"], 1, "{reply}");
+    assert_eq!(reply["applies_from_next_run"], true, "{reply}");
+    assert_eq!(reply["run_in_progress"], false, "{reply}");
+    let baseline = baseline(&f).await;
+    assert_eq!(baseline["applied_generation"], 1, "{baseline}");
+    assert_eq!(baseline["effective"]["generation"], 1, "{baseline}");
+    assert!(baseline.get("pending").is_none(), "{baseline}");
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    assert!(
+        session
+            .launch
+            .bootstrap
+            .system
+            .as_deref()
+            .is_some_and(|text| text.contains("You are a reviewer.")),
+        "{:?}",
+        session.launch.bootstrap.system
+    );
+    assert_eq!(f.host.launches.lock().unwrap().len(), 1, "no restart");
+    // The new plan is current; the original no longer is.
+    let mut next = send("more", "second");
+    next["plan"] = persona_plan();
+    f.call(&owner(), "session.send", next).await.unwrap();
+}
+
+/// A deferred change waits for its rung, while both plans count as current; a flush
+/// applies it at the next boundary.
+#[tokio::test]
+async fn a_deferred_change_waits_for_a_flush() {
+    let (f, _) = idle_session().await;
+    let reply = f
+        .call(
+            &owner(),
+            "session.refresh",
+            refresh(persona_plan(), "on_prefix_rebuild", 1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["applies_from_next_run"], false, "{reply}");
+    let pending = baseline(&f).await;
+    assert_eq!(
+        pending["pending"],
+        json!({"generation": 1, "policy": "on_prefix_rebuild"})
+    );
+    assert_eq!(pending["applied_generation"], 0);
+    let flush = f
+        .call(
+            &owner(),
+            "session.flush_prefix",
+            json!({"send_id": "flush-1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(flush["pending_generation"], 1, "{flush}");
+    let applied = baseline(&f).await;
+    assert_eq!(applied["applied_generation"], 1, "{applied}");
+    // A repeated flush gets the same answer.
+    let again = f
+        .call(
+            &owner(),
+            "session.flush_prefix",
+            json!({"send_id": "flush-1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again, flush);
+}
+
+/// While a change is pending, a send under the plan in effect or the accepted one is
+/// not drift; any other plan is, naming the accepted plan.
+#[tokio::test]
+async fn while_pending_both_plans_are_current() {
+    let (f, _) = idle_session().await;
+    f.call(
+        &owner(),
+        "session.refresh",
+        refresh(persona_plan(), "on_prefix_rebuild", 1),
+    )
+    .await
+    .unwrap();
+    let mut other = worker_plan();
+    other["system_text_items"][0]["params"]["role"] = json!("auditor");
+    let mut drifted = send("more", "drift");
+    drifted["plan"] = other;
+    let error = f.call(&owner(), "session.send", drifted).await.unwrap_err();
+    assert_eq!(error.code, "plan_drift");
+    assert_eq!(
+        error.detail.unwrap()["frozen"],
+        json!(super::super::plan::identity(persona_plan().as_object().unwrap()).unwrap())
+    );
+    for (plan, send_id) in [(worker_plan(), "effective"), (persona_plan(), "accepted")] {
+        let mut params = send("more", send_id);
+        params["plan"] = plan;
+        f.call(&owner(), "session.send", params)
+            .await
+            .unwrap_or_else(|error| panic!("{send_id}: {error:?}"));
+        f.host.answer(&f.host.only(), "answer", None);
+        f.observe(&owner().session_ref().unwrap()).await;
+    }
+}
+
+/// An identical repeat gets the first answer and changes nothing; another request at
+/// or below the accepted generation is stale.
+#[tokio::test]
+async fn refresh_generations_are_ordered() {
+    let (f, _) = idle_session().await;
+    let request = refresh(persona_plan(), "on_prefix_rebuild", 4);
+    let first = f
+        .call(&owner(), "session.refresh", request.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        f.call(&owner(), "session.refresh", request).await.unwrap(),
+        first
+    );
+    for stale in [
+        refresh(worker_plan(), "on_prefix_rebuild", 4),
+        refresh(persona_plan(), "immediately", 4),
+        refresh(persona_plan(), "on_prefix_rebuild", 3),
+    ] {
+        let error = f
+            .call(&owner(), "session.refresh", stale)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "generation_stale", "{error:?}");
+        assert_eq!(error.detail.unwrap()["accepted"], 4);
+    }
+    let error = f
+        .call(
+            &owner(),
+            "session.refresh",
+            refresh(persona_plan(), "eventually", 5),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    assert_eq!(error.detail.unwrap()["field"], "policy");
+}
+
+/// `session.refresh_policy` moves the pending change's rung, idempotently on its
+/// `send_id`, and names a superseded or applied generation.
+#[tokio::test]
+async fn refresh_policy_escalates_the_pending_change() {
+    let (f, _) = idle_session().await;
+    f.call(
+        &owner(),
+        "session.refresh",
+        refresh(persona_plan(), "on_prefix_rebuild", 1),
+    )
+    .await
+    .unwrap();
+    let mut later = persona_plan();
+    later["system_text_items"][0]["params"]["role"] = json!("auditor");
+    f.call(
+        &owner(),
+        "session.refresh",
+        refresh(later, "on_prefix_rebuild", 2),
+    )
+    .await
+    .unwrap();
+    let superseded = f
+        .call(
+            &owner(),
+            "session.refresh_policy",
+            json!({"generation": 1, "policy": "immediately", "send_id": "p1"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(superseded.code, "pending_superseded");
+    assert_eq!(
+        superseded.detail.unwrap(),
+        json!({"generation": 1, "pending": 2})
+    );
+    let escalated = f
+        .call(
+            &owner(),
+            "session.refresh_policy",
+            json!({"generation": 2, "policy": "immediately", "send_id": "p2"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        escalated["pending"],
+        json!({"generation": 2, "policy": "immediately"})
+    );
+    // Escalated on an idle session, it applied.
+    assert_eq!(baseline(&f).await["applied_generation"], 2);
+    let reused = f
+        .call(
+            &owner(),
+            "session.refresh_policy",
+            json!({"generation": 2, "policy": "on_prefix_rebuild", "send_id": "p2"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reused.code, "send_id_reuse");
+    let applied = f
+        .call(
+            &owner(),
+            "session.refresh_policy",
+            json!({"generation": 2, "policy": "immediately", "send_id": "p3"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(applied.code, "already_applied", "{applied:?}");
+}
+
+/// A change never applies inside a run: during one it stays pending, and it applies at
+/// the boundary after the run ends.
+#[tokio::test]
+async fn a_change_waits_for_the_running_run() {
+    let (f, reference) = idle_session().await;
+    let mut running = send("more", "running");
+    running["plan"] = worker_plan();
+    f.call(&owner(), "session.send", running).await.unwrap();
+    let reply = f
+        .call(
+            &owner(),
+            "session.refresh",
+            refresh(persona_plan(), "immediately", 1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["run_in_progress"], true, "{reply}");
+    assert_eq!(baseline(&f).await["applied_generation"], 0);
+    f.host.answer(&f.host.only(), "answer", None);
+    f.observe(&reference).await;
+    let mut guard = Some(f.runner.lock(&reference).await);
+    assert!(f.runner.apply_change(&reference, &mut guard).await.unwrap());
+    drop(guard);
+    assert_eq!(baseline(&f).await["applied_generation"], 1);
+}
+
+/// A change to the tools restarts the session's host on the new plan, keeping its
+/// native session.
+#[tokio::test]
+async fn a_tool_change_restarts_the_host_on_the_new_plan() {
+    let (f, reference) = idle_session().await;
+    let before = f.runner.session(&reference).unwrap().unwrap();
+    f.call(
+        &owner(),
+        "session.refresh",
+        refresh(tools_plan(), "immediately", 1),
+    )
+    .await
+    .unwrap();
+    let launches = f.host.launches.lock().unwrap().clone();
+    assert_eq!(launches.len(), 2, "one restart");
+    assert_eq!(
+        launches[1].selections[0].params.as_ref().unwrap()["scope"],
+        "read"
+    );
+    assert_eq!(
+        launches[1].native_id, before.launch.native_id,
+        "same native session"
+    );
+    let after = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(after.baseline.applied_generation, 1);
+    assert_eq!(
+        after.lineage, before.lineage,
+        "the restart keeps the lineage"
+    );
+    // The restarted host's plugin is told to ride before its first request, and the
+    // ride clears that.
+    assert!(after.change.ride_due);
+    surface_ride(&f, &reference).await;
+    assert!(
+        !f.runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .change
+            .ride_due
+    );
+}
+
+async fn surface_ride(f: &Fixture, reference: &str) {
+    let ride = crate::bridge::shim_v4::RewriteRide {
+        cause: crate::compaction::contract::ride::RideCause::SurfaceChange,
+        model: "p/m".into(),
+        surface_digest: None,
+        sent_ttl_ms: None,
+        deadline_ms: 10_000,
+    };
+    crate::bridge::shim_v4::WindowIngest::ride(f.runner.as_ref(), reference, ride)
+        .await
+        .unwrap();
+}
+
+/// A restart that fails brings the host back on the plan in effect, keeps the change
+/// pending with its failure recorded, and retries at the next boundary.
+#[tokio::test]
+async fn a_failed_restart_falls_back_and_keeps_the_change_pending() {
+    let (f, reference) = idle_session().await;
+    *f.host.refuse.lock().unwrap() = Some(json!({"error": "startup_timeout"}));
+    f.call(
+        &owner(),
+        "session.refresh",
+        refresh(tools_plan(), "immediately", 1),
+    )
+    .await
+    .unwrap();
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    let pending = session.change.pending.as_ref().expect("still pending");
+    let failure = pending.failure.as_ref().expect("failure recorded");
+    assert_eq!(failure.attempts, 1);
+    assert!(failure.reason.contains("startup_timeout"), "{failure:?}");
+    assert_eq!(session.baseline.applied_generation, 0);
+    assert!(
+        session.host.is_some(),
+        "the host came back on the plan in effect"
+    );
+    let launches = f.host.launches.lock().unwrap().clone();
+    assert!(
+        launches.last().unwrap().selections[0]
+            .params
+            .as_ref()
+            .unwrap()["scope"]
+            == "readwrite",
+        "the fallback runs the plan in effect"
+    );
+    // The provider still sees the old tools, so no ride is asked for.
+    assert!(!session.change.ride_due);
+    let failed = baseline(&f).await;
+    assert_eq!(failed["pending_failure"]["generation"], 1, "{failed}");
+    assert_eq!(failed["pending_failure"]["attempts"], 1, "{failed}");
+    assert!(failed["pending_failure"]["reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("startup_timeout")));
+    // The next boundary retries, and this time the restart succeeds.
+    let mut guard = Some(f.runner.lock(&reference).await);
+    assert!(f.runner.apply_change(&reference, &mut guard).await.unwrap());
+    drop(guard);
+    let applied = baseline(&f).await;
+    assert_eq!(applied["applied_generation"], 1);
+    assert!(applied.get("pending_failure").is_none(), "{applied}");
+    assert!(
+        f.runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .change
+            .ride_due
+    );
+}
+
+/// The baseline states the rungs every session supports, for tools and system text.
+#[tokio::test]
+async fn the_baseline_states_its_rungs() {
+    let (f, _) = idle_session().await;
+    let baseline = baseline(&f).await;
+    for surface in ["tools", "system_text"] {
+        assert_eq!(
+            baseline["rungs"][surface],
+            json!([
+                "on_prefix_rebuild",
+                "on_system_rebuild",
+                "on_history_rebuild",
+                "immediately"
+            ]),
+            "{baseline}"
+        );
+    }
+}

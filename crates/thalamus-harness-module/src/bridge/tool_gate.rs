@@ -63,6 +63,10 @@ pub struct Lifetime {
     pub parked: bool,
     /// The native session the record's host is bound to.
     pub native: Option<String>,
+    /// Tools the host still registers but the owner's pending plan no longer offers,
+    /// after restarting the host on that plan failed: each call is refused until the
+    /// change applies.
+    pub withheld: Vec<String>,
 }
 
 /// The launch's side of the record. `revision` rises whenever the published facts

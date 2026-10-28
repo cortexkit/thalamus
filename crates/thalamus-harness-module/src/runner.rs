@@ -36,6 +36,7 @@ mod run_params;
 #[cfg(test)]
 mod scaling_tests;
 mod send;
+mod session_change;
 mod session_lock;
 pub(crate) mod store;
 mod structured;
@@ -190,6 +191,10 @@ pub const GROUPS: &[&str] = &[
     groups::SESSION_USAGE,
     // The caller's own send grant, from the session's plan.
     groups::HEAD_SENDER,
+    // Mid-session plan changes. Each session has its own OpenCode server, so a change to
+    // its tools restarts that server on the new plan at a run boundary
+    // (`session_change`).
+    groups::SESSION_CHANGE,
 ];
 
 /// The role ops served, which are exactly the ops of [`GROUPS`] plus the required ones.
@@ -216,17 +221,14 @@ pub const OPS: &[&str] = &[
     ops::SESSION_UPLOAD_COMMIT,
     ops::SESSION_MEDIA_READ,
     ops::SESSION_ADOPT,
-];
-
-/// Recognized role methods that must get a role refusal, not another management
-/// dialect's unknown-method reply. None is advertised until its group works.
-const UNSERVED_OPS: &[&str] = &[
-    ops::SESSION_OUTPUT_REFS,
-    ops::SESSION_OUTPUT_REF_READ,
     ops::SESSION_REFRESH,
     ops::SESSION_REFRESH_POLICY,
     ops::SESSION_FLUSH_PREFIX,
 ];
+
+/// Recognized role methods that must get a role refusal, not another management
+/// dialect's unknown-method reply. None is advertised until its group works.
+const UNSERVED_OPS: &[&str] = &[ops::SESSION_OUTPUT_REFS, ops::SESSION_OUTPUT_REF_READ];
 
 /// Whether `method` belongs to this surface. `harness.delete` with no `session` param is
 /// the runner extension acting on the bound session; with a `session` param it names
@@ -530,6 +532,12 @@ pub(crate) struct SessionRecord {
     /// attach`, so its host is never parked for being idle.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub head: bool,
+    /// The owner's pending mid-session change and recent change requests
+    /// (`session_change`), absent on a session that never received one. Boxed: session
+    /// records are held by value across many nested async calls, and the pending plan
+    /// inline would grow each of those futures.
+    #[serde(default, skip_serializing_if = "session_change::ChangeState::is_empty")]
+    pub change: Box<session_change::ChangeState>,
 }
 impl SessionRecord {
     fn project_id(&self) -> Option<&str> {
@@ -903,6 +911,9 @@ impl Runner {
             ops::SESSION_RESOLVE => text(self.resolve(binding, &params).await?),
             DELETE_EXTENSION => text(self.delete(binding).await?),
             HOST_START_EXTENSION => text(self.host_start(binding, &params).await?),
+            ops::SESSION_REFRESH => text(self.refresh(binding, &params).await?),
+            ops::SESSION_REFRESH_POLICY => text(self.refresh_policy(binding, &params).await?),
+            ops::SESSION_FLUSH_PREFIX => text(self.flush_prefix(binding, &params).await?),
             // Subscriptions stream; the wire serves them through `subscribe`.
             ops::SESSION_SUBSCRIBE => Err(Refusal::invalid("method")),
             _ => Err(Refusal::invalid("method")),
@@ -959,10 +970,23 @@ impl Runner {
     async fn baseline(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
         strict_empty(params)?;
         Ok(match self.owned(binding)? {
-            Some(record) => serde_json::to_value(
-                cortexkit_role_llm_runner::baseline::BaselineReply::ready(record.baseline),
-            )
-            .expect("baseline is JSON"),
+            Some(mut record) => {
+                // Sessions admitted before this runner served `session_change` stored
+                // no rungs; every session supports the same ones.
+                record
+                    .baseline
+                    .rungs
+                    .get_or_insert_with(session_change::supported_rungs);
+                let failure = session_change::pending_failure(&record);
+                let mut reply = serde_json::to_value(
+                    cortexkit_role_llm_runner::baseline::BaselineReply::ready(record.baseline),
+                )
+                .expect("baseline is JSON");
+                if let Some(failure) = failure {
+                    reply["baseline"]["pending_failure"] = failure;
+                }
+                reply
+            }
             None => {
                 serde_json::to_value(cortexkit_role_llm_runner::baseline::BaselineReply::not_yet())
                     .expect("baseline is JSON")

@@ -41,6 +41,8 @@ mod retention_tests;
 mod run_limits;
 #[path = "tests_send_status.rs"]
 mod send_status;
+#[path = "tests_session_change.rs"]
+mod session_change_tests;
 #[cfg(all(feature = "runner-crash-hooks", target_os = "linux"))]
 #[path = "tests_setup_crash.rs"]
 mod setup_crash;
@@ -801,12 +803,8 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
     // Compaction is hosted with its required `tags` group: both are declared.
     assert!(decoded.declares("compaction") && decoded.declares("tags"));
     assert!(decoded.declares("structured_output"));
-    for absent in [
-        "session_change",
-        "input_token_cap",
-        "model_view",
-        "dispatch_attribution",
-    ] {
+    assert!(decoded.declares("session_change"));
+    for absent in ["input_token_cap", "model_view", "dispatch_attribution"] {
         assert!(!decoded.declares(absent), "{absent} declared");
     }
     assert_eq!(
@@ -840,7 +838,7 @@ async fn first_send_admits_the_session_and_answers_with_the_baseline_hint() {
     assert!(reply["run_id"].as_str().is_some());
     assert_eq!(
         reply["baseline"],
-        json!({"items": [], "tool_names": [], "accepted_generation": 0, "applied_generation": 0})
+        json!({"items": [], "tool_names": [], "accepted_generation": 0, "applied_generation": 0, "rungs": {"tools": ["on_prefix_rebuild", "on_system_rebuild", "on_history_rebuild", "immediately"], "system_text": ["on_prefix_rebuild", "on_system_rebuild", "on_history_rebuild", "immediately"]}})
     );
     let launch = f.host.launches.lock().unwrap()[0].clone();
     assert_eq!(launch.model, Some(model()));

@@ -447,6 +447,19 @@ impl Runner {
         else {
             return Ok(());
         };
+        // An owner's change waiting for a run boundary applies at the first idle check,
+        // heads included, and before this session could be parked. Boxed, so its restart
+        // path doesn't enlarge every idle check's future.
+        if session.change.pending.is_some() || session.change.flush_requested {
+            Box::pin(self.apply_change(reference, guard)).await?;
+            let Some(current) = self
+                .store
+                .snapshot(reference, |tx| tx.session::<SessionRecord>())?
+            else {
+                return Ok(());
+            };
+            session = current;
+        }
         if session.parked
             || session.head
             || session.ended_reason.is_some()

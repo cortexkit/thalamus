@@ -28,8 +28,8 @@ management dialect is gone, and any method not listed here or in the
 | Member | Value |
 |---|---|
 | major | `llm-runner/v1`, stability `alpha` |
-| ops | `role.describe`, `session.baseline`, `session.send`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls`, `session.resolve`, `session.user_command`, `session.user_command_status`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.adopt` |
-| base capabilities | `transcript_reads`, `host_history`, `history_display`, `client_message_id`, `run_ops`, `run_status`, `held_calls`, `run_cancel`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `live_events`, `plans`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `tags`, `compaction`, `tag_checkpoint`, `message_checkpoint`, `user_commands`, `attachments`, `adopt`, `structured_output`, `submit_streamed_siblings`, `structured_output_per_session`, `session_usage`, `head_sender` |
+| ops | `role.describe`, `session.baseline`, `session.send`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls`, `session.resolve`, `session.user_command`, `session.user_command_status`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix` |
+| base capabilities | `transcript_reads`, `host_history`, `history_display`, `client_message_id`, `run_ops`, `run_status`, `held_calls`, `run_cancel`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `live_events`, `plans`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `tags`, `compaction`, `tag_checkpoint`, `message_checkpoint`, `user_commands`, `attachments`, `adopt`, `structured_output`, `submit_streamed_siblings`, `structured_output_per_session`, `session_usage`, `head_sender`, `session_change` |
 | conditional capabilities | `max_steps`, `max_output_tokens`, `no_tools`, each added only when the host reports that it enforces that limit |
 | `session_capabilities_from` | `admission` |
 | `max_bytes` | default 1 MiB, maximum 3 MiB |
@@ -342,6 +342,33 @@ A plan has the shape core's `PlanSpec` produces: `tool_items`, `system_text_item
 
 The plan's identity is the SHA-256 of its JCS bytes. A later send that repeats the plan
 is a no-op; a different plan is drift.
+
+### Changing the plan (`session_change`)
+
+The owner changes a session's plan with `session.refresh {plan, policy, generation}`.
+The runner fetches the new plan's items as admission does and holds them as the pending
+change. While it's pending, a send may carry either the plan in effect or the accepted
+one. `session.refresh_policy` moves the pending change to another rung, and
+`session.flush_prefix` applies it at the next run boundary.
+
+A change never applies inside a run. It applies once its rung's point is reached and the
+session is at a run boundary: no run in progress, no held call, and the host idle. That
+is checked when the change arrives, when the session goes idle, and before a send starts
+a run. `immediately` applies at the next boundary. `on_prefix_rebuild` and
+`on_history_rebuild` apply after a cut or revert starts a new history line. Nothing
+rebuilds the system text alone, so `on_system_rebuild` applies only on a flush.
+
+A change to the system text alone needs no restart, because the module composes each
+request's system text from the stored plan text. A change to the tools restarts the
+session's private OpenCode server on the new plan, keeping its native session, history
+line and ordinals. If that restart fails, the server comes back on the plan in effect,
+the change stays pending, and `session.baseline` reports `pending_failure`
+`{generation, reason, attempts, last_attempt_ms}`. The tools the pending plan drops are
+refused at once with `tool_not_selected`, and the next boundary retries the restart.
+
+After a successful restart, the new server's plugin is told the surface changed, so
+its first model request sends a `surface_change` ride to the compaction provider. A
+failed restart sends none, because the provider still sees the old tools.
 
 ## Refusals
 

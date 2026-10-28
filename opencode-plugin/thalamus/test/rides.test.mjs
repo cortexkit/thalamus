@@ -52,6 +52,20 @@ test("tool_list_change_rides_surface_change", async () => {
   assert.equal(f.calls[0].surface_digest, surfaceDigest(surface([{ name: "read", input_schema: { type: "object" } }])));
 });
 
+test("a host restarted for a plan change rides surface_change before its first request", async () => {
+  // A fresh process has no earlier surface; the module's flag says one was replaced.
+  const fresh = fixture();
+  fresh.rides.observe("s", { surface: surface(), surface_changed: true });
+  await fresh.step();
+  await fresh.step();
+  assert.deepEqual(fresh.calls.map((c) => c.cause), ["surface_change"]);
+  // Without the flag, a fresh process's first request does not ride.
+  const plain = fixture();
+  plain.rides.observe("s", { surface: surface(), surface_changed: false });
+  await plain.step();
+  assert.deepEqual(plain.calls, []);
+});
+
 test("frozen system and input schema changes each ride once", async () => {
   const f = fixture();
   await f.step();

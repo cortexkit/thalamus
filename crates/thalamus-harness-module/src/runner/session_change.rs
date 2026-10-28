@@ -1,0 +1,715 @@
+//! The owner's mid-session plan changes (llm-runner §10.2, `session_change`):
+//! `session.refresh`, `session.refresh_policy` and `session.flush_prefix`.
+//!
+//! A refresh fetches the new plan's items exactly as admission does and holds them as
+//! the session's pending change. A change never applies inside a run: it applies at a
+//! run boundary once its rung's point is reached, with no run in progress and the host
+//! idle, so the next run starts on it. That boundary is checked when a change arrives,
+//! when the session goes idle (the same watcher that parks idle workers), and before an
+//! owner or sender send starts a run.
+//!
+//! OpenCode fixes a server's tools when it starts, and each session here has its own
+//! private server, so a change to the tools restarts that server with the new plan
+//! (`refresh_relaunch`). History, lineage and ordinals live in the runner's store and
+//! OpenCode's database, so the restart keeps them. A change to the system text alone
+//! needs no restart: the module composes each request's system text from the stored
+//! plan text. If the restart fails, the server comes back on the plan already in
+//! effect, the change stays pending with its failure recorded, and the tools the new
+//! plan drops are refused at once at the module's per-call check, so a removal never
+//! waits for a restart to succeed.
+
+use super::{
+    errors, host, plan, session_lock::SessionGuard, Binding, Refusal, Runner, SessionRecord,
+};
+use crate::native_tools::{Registration, Selection};
+use cortexkit_role_llm_runner::{
+    baseline::{applied_by, Baseline, EffectiveBaseline, PendingChange, Rungs},
+    delivery_order::PlanSender,
+    rungs,
+    session_change::{
+        refresh_order, AlreadyAppliedDetail, FlushPrefixReply, FlushPrefixRequest,
+        GenerationStaleDetail, PendingSupersededDetail, RefreshOrder, RefreshPolicyReply,
+        RefreshPolicyRequest, RefreshReply, RefreshRequest,
+    },
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+/// How many accepted refreshes, policy changes and flushes are remembered, so a repeat
+/// of a recent one gets the same answer. Owners repeat a request after a lost reply,
+/// within seconds; an older repeat is answered as a new request would be.
+const REMEMBERED: usize = 16;
+
+/// The rungs this runner supports, for tools and system text alike. A cut rebuilds the
+/// history and the prefix with it; nothing rebuilds the system text alone, since a
+/// session's model is fixed, so `on_system_rebuild` is reached only by a flush.
+pub(super) fn supported_rungs() -> Rungs {
+    let all: Vec<String> = rungs::ALL.iter().map(|rung| (*rung).to_owned()).collect();
+    Rungs {
+        tools: all.clone(),
+        system_text: all,
+    }
+}
+
+/// A session's mid-session change state. Empty, and absent from the stored record, on a
+/// session that never received a change, so a build without this group reads it as
+/// before.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ChangeState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<PendingPlan>,
+    /// Recent accepted refreshes, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refreshes: Vec<AcceptedRefresh>,
+    /// Recent `session.refresh_policy` requests and their answers, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policy_sends: Vec<PolicySend>,
+    /// Recent `session.flush_prefix` requests and their answers, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flush_sends: Vec<FlushSend>,
+    /// A flush is waiting for the next run boundary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flush_requested: bool,
+    /// An applied change replaced the surface and no `surface_change` ride has reached
+    /// the module since. The plugin is told, so a restarted host, which never saw the
+    /// old surface, still rides before its first request. Never set by a failed
+    /// restart: the provider then still sees the old tools, and a ride would make the
+    /// compaction provider fold for a rebuild that doesn't happen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ride_due: bool,
+}
+
+impl ChangeState {
+    pub(crate) fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// The accepted change waiting for its rung's point, with everything its fetch
+/// answered, so applying it fetches nothing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PendingPlan {
+    pub generation: u64,
+    pub policy: String,
+    pub plan_identity: String,
+    /// The lineage the change was accepted on: a later lineage means a cut or a revert
+    /// rebuilt the history, and with it the prefix.
+    pub accepted_lineage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    pub selections: Vec<Selection>,
+    /// Tool names per provider, in model-facing order, as the fetch answered them.
+    pub tools: Vec<(String, Vec<String>)>,
+    pub baseline: Baseline,
+    #[serde(default)]
+    pub senders: Vec<PlanSender>,
+    /// Whether applying it changes the host's tools, and so restarts the host.
+    pub tools_changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ApplyFailure>,
+}
+
+/// A failed restart for the pending change: the host came back on the plan in effect.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ApplyFailure {
+    pub reason: String,
+    pub attempts: u64,
+    pub last_attempt_ms: u64,
+    /// The tools in effect that the pending plan no longer offers: refused at the
+    /// module's per-call check until the change applies.
+    #[serde(default)]
+    pub withheld: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AcceptedRefresh {
+    pub generation: u64,
+    pub plan_identity: String,
+    pub policy: String,
+    pub answer: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PolicySend {
+    pub request: RefreshPolicyRequest,
+    pub answer: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct FlushSend {
+    pub send_id: String,
+    pub answer: Value,
+}
+
+fn remember<T>(list: &mut Vec<T>, item: T) {
+    list.push(item);
+    if list.len() > REMEMBERED {
+        list.remove(0);
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, Refusal> {
+    serde_json::from_value(params.clone()).map_err(|error| {
+        let text = error.to_string();
+        let field = text
+            .split('`')
+            .nth(1)
+            .filter(|_| text.starts_with("unknown field") || text.starts_with("missing field"))
+            .unwrap_or("params");
+        Refusal::invalid(field)
+    })
+}
+
+/// Whether the pending change's rung point is reached on `session`.
+fn ready(session: &SessionRecord, pending: &PendingPlan) -> bool {
+    session.change.flush_requested
+        || match pending.policy.as_str() {
+            rungs::IMMEDIATELY => true,
+            rungs::ON_PREFIX_REBUILD | rungs::ON_HISTORY_REBUILD => {
+                session.lineage != pending.accepted_lineage
+            }
+            _ => false,
+        }
+}
+
+/// The surfaces a fetched plan changes against the plan in effect.
+fn changes(session: &SessionRecord, admitted: &plan::Admitted) -> (bool, bool) {
+    // A tool item's frozen digest is its provider's catalog digest, so a changed
+    // definition under a kept name changes it.
+    let tool_digests = |baseline: &Baseline| -> Vec<(String, String)> {
+        baseline
+            .items
+            .iter()
+            .filter(|item| item.item.as_deref() == Some("tools"))
+            .map(|item| (item.provider.clone(), item.item_digest.clone()))
+            .collect()
+    };
+    let tools = session.launch.selections != admitted.selections
+        || session.baseline.tool_names != admitted.baseline.tool_names
+        || tool_digests(&session.baseline) != tool_digests(&admitted.baseline);
+    let system = session.launch.bootstrap.system != admitted.system;
+    (tools, system)
+}
+
+impl Runner {
+    pub(super) async fn refresh(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let request: RefreshRequest = decode(params)?;
+        request.check_policy().map_err(Refusal::invalid)?;
+        let session_ref = binding.session_ref()?;
+        let mut guard = Some(self.lock(&session_ref).await);
+        let Some(session) = self.owned(binding)? else {
+            return Err(Refusal::not_owner(None));
+        };
+        self.live_session(&session_ref, &session)?;
+        let identity = plan::identity(&request.plan)?;
+        let earlier = session
+            .change
+            .refreshes
+            .iter()
+            .find(|refresh| refresh.generation == request.generation);
+        let accepted = session.baseline.accepted_generation;
+        match refresh_order(
+            accepted,
+            request.generation,
+            &identity,
+            &request.policy,
+            earlier.map(|e| (e.plan_identity.as_str(), e.policy.as_str())),
+        ) {
+            RefreshOrder::Repeat => {
+                return Ok(earlier.expect("a repeat has its refresh").answer.clone())
+            }
+            RefreshOrder::Stale => {
+                return Err(Refusal::new(
+                    errors::GENERATION_STALE,
+                    "the generation is at or below one already accepted",
+                    Some(json!(GenerationStaleDetail::new(accepted))),
+                ))
+            }
+            RefreshOrder::New => {}
+        }
+        let spec = plan::PlanSpec::decode(&request.plan, self.compaction().is_some())?;
+        // The compaction provider, tag rendering and interactivity are fixed for a
+        // session's life; a change carries only tools and system text.
+        let current_compaction = session.compaction.as_ref().map(|c| &c.item);
+        if spec.compaction.as_ref() != current_compaction || spec.render_tags != session.render_tags
+        {
+            return Err(Refusal::new(
+                errors::INVALID_PARAMS,
+                "a change may not alter the session's compaction provider or tag rendering",
+                Some(json!({"field": "plan", "problem": "fixed_member_changed"})),
+            ));
+        }
+        let scope = session.launch.scope.clone().ok_or_else(|| {
+            Refusal::new(
+                errors::INVALID_PARAMS,
+                "a plan is fetched under the session's scope, and this session has none",
+                Some(json!({"field": "plan", "problem": "scope_required"})),
+            )
+        })?;
+        let provider = self.plans.clone().ok_or_else(|| {
+            Refusal::new(
+                errors::FETCH_UNAVAILABLE,
+                "plan providers are not reachable from this module",
+                Some(json!({"provider": "", "reason": "unknown_module"})),
+            )
+        })?;
+        let provider = provider
+            .for_root(std::path::Path::new(&session.project_root))
+            .unwrap_or(provider);
+        let admitted = self
+            .session_io_host(
+                &session_ref,
+                &mut guard,
+                plan::fetch(&spec, &provider, &scope),
+            )
+            .await??;
+        let senders = super::delivery::validate_senders(&request.plan)?;
+        // The fetch ran without the session's guard: start again from its record.
+        let Some(mut session) = self.owned(binding)? else {
+            return Err(Refusal::not_owner(None));
+        };
+        if let Some(structured) = session
+            .frozen
+            .get(cortexkit_role_llm_runner::structured_output::FIELD)
+        {
+            let mut object = Map::new();
+            object.insert(
+                cortexkit_role_llm_runner::structured_output::FIELD.to_owned(),
+                structured.clone(),
+            );
+            if let Some(request) = super::structured::parse(&object)? {
+                let tools: Vec<String> = admitted
+                    .tools
+                    .iter()
+                    .flat_map(|(_, names)| names.clone())
+                    .collect();
+                super::structured::admit(&request, &tools)?;
+            }
+        }
+        let (tools_changed, _) = changes(&session, &admitted);
+        let pending = PendingPlan {
+            generation: request.generation,
+            policy: request.policy.clone(),
+            plan_identity: identity.clone(),
+            accepted_lineage: session.lineage.clone(),
+            system: admitted.system.clone(),
+            selections: admitted.selections.clone(),
+            tools: admitted.tools.clone(),
+            baseline: admitted.baseline.clone(),
+            senders,
+            tools_changed,
+            failure: None,
+        };
+        let run_in_progress = !self.quiescent(&session_ref);
+        let applies_from_next_run = ready(&session, &pending);
+        let answer = json!(RefreshReply::new(
+            PendingChange {
+                generation: request.generation,
+                policy: request.policy.clone(),
+            },
+            run_in_progress,
+            applies_from_next_run,
+        ));
+        session.baseline.accepted_generation = request.generation;
+        session.baseline.pending = Some(PendingChange {
+            generation: request.generation,
+            policy: request.policy.clone(),
+        });
+        session.change.pending = Some(pending);
+        remember(
+            &mut session.change.refreshes,
+            AcceptedRefresh {
+                generation: request.generation,
+                plan_identity: identity,
+                policy: request.policy,
+                answer: answer.clone(),
+            },
+        );
+        let now = self.now();
+        self.store
+            .write(&session_ref, |tx| tx.put_session(&session, now))?;
+        Box::pin(self.apply_change(&session_ref, &mut guard)).await?;
+        Ok(answer)
+    }
+
+    pub(super) async fn refresh_policy(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let request: RefreshPolicyRequest = decode(params)?;
+        request.check_policy().map_err(Refusal::invalid)?;
+        let session_ref = binding.session_ref()?;
+        let mut guard = Some(self.lock(&session_ref).await);
+        let Some(mut session) = self.owned(binding)? else {
+            return Err(Refusal::not_owner(None));
+        };
+        self.live_session(&session_ref, &session)?;
+        if let Some(earlier) = session
+            .change
+            .policy_sends
+            .iter()
+            .find(|send| send.request.send_id == request.send_id)
+        {
+            return match request.reused_field(&earlier.request) {
+                None => Ok(earlier.answer.clone()),
+                Some(field) => Err(Refusal::new(
+                    errors::SEND_ID_REUSE,
+                    "the send_id was used for another request",
+                    Some(json!({"field": field})),
+                )),
+            };
+        }
+        let Some(pending) = session.change.pending.as_mut() else {
+            return Err(self.not_pending(&session, request.generation));
+        };
+        if request.generation != pending.generation {
+            if request.generation < pending.generation {
+                return Err(Refusal::new(
+                    errors::PENDING_SUPERSEDED,
+                    "a later refresh superseded the generation named",
+                    Some(json!(PendingSupersededDetail::new(
+                        request.generation,
+                        pending.generation
+                    ))),
+                ));
+            }
+            return Err(Refusal::invalid("generation"));
+        }
+        pending.policy = request.policy.clone();
+        let changed = PendingChange {
+            generation: pending.generation,
+            policy: request.policy.clone(),
+        };
+        session.baseline.pending = Some(changed.clone());
+        let answer = json!(RefreshPolicyReply::new(changed));
+        remember(
+            &mut session.change.policy_sends,
+            PolicySend {
+                request,
+                answer: answer.clone(),
+            },
+        );
+        let now = self.now();
+        self.store
+            .write(&session_ref, |tx| tx.put_session(&session, now))?;
+        Box::pin(self.apply_change(&session_ref, &mut guard)).await?;
+        Ok(answer)
+    }
+
+    /// The refusal for a policy change naming a generation that is no longer pending.
+    fn not_pending(&self, session: &SessionRecord, generation: u64) -> Refusal {
+        if generation != 0 && generation <= session.baseline.applied_generation {
+            return Refusal::new(
+                errors::ALREADY_APPLIED,
+                "the change was already applied",
+                Some(json!(AlreadyAppliedDetail::new(
+                    generation,
+                    applied_by::FOLD
+                ))),
+            );
+        }
+        Refusal::invalid("generation")
+    }
+
+    pub(super) async fn flush_prefix(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let request: FlushPrefixRequest = decode(params)?;
+        let session_ref = binding.session_ref()?;
+        let mut guard = Some(self.lock(&session_ref).await);
+        let Some(mut session) = self.owned(binding)? else {
+            return Err(Refusal::not_owner(None));
+        };
+        self.live_session(&session_ref, &session)?;
+        if let Some(earlier) = session
+            .change
+            .flush_sends
+            .iter()
+            .find(|send| send.send_id == request.send_id)
+        {
+            return Ok(earlier.answer.clone());
+        }
+        let answer = json!(FlushPrefixReply::new(
+            session.change.pending.as_ref().map(|p| p.generation)
+        ));
+        session.change.flush_requested = true;
+        remember(
+            &mut session.change.flush_sends,
+            FlushSend {
+                send_id: request.send_id,
+                answer: answer.clone(),
+            },
+        );
+        let now = self.now();
+        self.store
+            .write(&session_ref, |tx| tx.put_session(&session, now))?;
+        Box::pin(self.apply_change(&session_ref, &mut guard)).await?;
+        Ok(answer)
+    }
+
+    /// Refuse a change to a session that has expired or ended for good.
+    fn live_session(&self, session_ref: &str, session: &SessionRecord) -> Result<(), Refusal> {
+        if let Some(at) = session
+            .expired_at
+            .or_else(|| self.expiry(session_ref, session))
+        {
+            return Err(Refusal::expired(at));
+        }
+        if let Some(reason) = &session.ended_reason {
+            return Err(Refusal::new("session_ended", reason, None));
+        }
+        Ok(())
+    }
+
+    /// Apply the pending change, or a requested flush, if its point is reached and the
+    /// session is at a run boundary: no run in progress, nothing pending, no held call,
+    /// and the host idle. Otherwise it waits for the next boundary. Answers whether it
+    /// applied.
+    pub(super) async fn apply_change(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<SessionGuard>,
+    ) -> Result<bool, crate::Error> {
+        let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
+            return Ok(false);
+        };
+        let due = match &session.change.pending {
+            Some(pending) => ready(&session, pending),
+            None => session.change.flush_requested,
+        };
+        // A parked host is relaunched by the next send, which applies the change then.
+        if !due
+            || session.parked
+            || session.host.is_none()
+            || session.ended_reason.is_some()
+            || session.expired_at.is_some()
+            || !self.quiescent(session_ref)
+        {
+            return Ok(false);
+        }
+        let host = session.host.clone().expect("host checked above");
+        let held = self
+            .session_io_host(session_ref, guard, self.host.held_calls(&session.key))
+            .await?;
+        let state = self
+            .session_io_host(session_ref, guard, self.host.state(&session.key, &host.id))
+            .await?;
+        if !held.is_empty()
+            || !matches!(state, Ok((host::HostState::Idle, _)))
+            || !self.quiescent(session_ref)
+        {
+            return Ok(false);
+        }
+        // Re-read under the guard: the host reads above ran without it.
+        let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
+            return Ok(false);
+        };
+        let Some(pending) = session.change.pending.clone() else {
+            // A flush with nothing pending: the next request freezes the host's
+            // system prefix afresh.
+            session.change.flush_requested = false;
+            let now = self.now();
+            self.store.write(session_ref, |tx| {
+                tx.drop_system_prefix()?;
+                tx.put_session(&session, now)
+            })?;
+            return Ok(true);
+        };
+        if pending.tools_changed {
+            match self.restart_with(session_ref, &mut session, &pending).await {
+                Ok(registrations) => {
+                    session.registrations = registrations;
+                }
+                Err(reason) => {
+                    self.record_apply_failure(session_ref, &mut session, &pending, &reason)
+                        .await?;
+                    return Ok(false);
+                }
+            }
+        }
+        session.launch.bootstrap.system = pending.system.clone();
+        session.launch.selections = pending.selections.clone();
+        session.plan_identity = Some(pending.plan_identity.clone());
+        session.senders = pending.senders.clone();
+        let generations = (session.baseline.accepted_generation, pending.generation);
+        let rungs = session.baseline.rungs.clone();
+        let capabilities = session.baseline.session_capabilities.clone();
+        session.baseline = pending.baseline.clone();
+        session.baseline.accepted_generation = generations.0;
+        session.baseline.applied_generation = generations.1;
+        session.baseline.effective = Some(EffectiveBaseline {
+            generation: pending.generation,
+            applied_by: applied_by::FOLD.into(),
+            manifest_digest: pending.plan_identity.clone(),
+        });
+        session.baseline.pending = None;
+        session.baseline.rungs = rungs;
+        session.baseline.session_capabilities = capabilities;
+        session.change.pending = None;
+        session.change.flush_requested = false;
+        session.change.ride_due = true;
+        let now = self.now();
+        self.store.write(session_ref, |tx| {
+            tx.drop_system_prefix()?;
+            tx.put_session(&session, now)?;
+            tx.event(
+                json!({"event": "plan_applied", "generation": pending.generation,
+                "restarted": pending.tools_changed}),
+            );
+            Ok(())
+        })?;
+        // A plugin that stays up learns the new surface from this push before the next
+        // request.
+        self.store.window_changed(session_ref);
+        tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
+            restarted = pending.tools_changed, "applied a mid-session plan change");
+        Ok(true)
+    }
+
+    /// Restart the session's host on the pending plan, keeping its native session.
+    /// Answers the new registrations, or the reason the restart failed after the host
+    /// was brought back on the plan in effect.
+    async fn restart_with(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+        pending: &PendingPlan,
+    ) -> Result<Vec<Registration>, String> {
+        let host = session.host.clone().expect("checked by the caller");
+        self.host
+            .stop(&session.key, &host.id)
+            .await
+            .map_err(|error| format!("host_stop_failed: {error}"))?;
+        session.host = None;
+        let mut launch = session.launch.clone();
+        launch.selections = pending.selections.clone();
+        launch.bootstrap.system = pending.system.clone();
+        launch.open_id = restart_open_id(session_ref, session);
+        session.launches += 1;
+        let failure = match self.host.launch(&session.key, &launch, None).await {
+            Ok(launched) => {
+                match registration_difference(&pending.tools, &launched.registrations) {
+                    None => {
+                        session.host = Some(launched.session);
+                        session.host_model = launched.model;
+                        return Ok(launched.registrations);
+                    }
+                    Some(difference) => {
+                        let _ = self.host.stop(&session.key, &launched.session.id).await;
+                        format!("plan_stale: {difference}")
+                    }
+                }
+            }
+            Err(reply) => format!(
+                "launch_refused: {}",
+                reply["error"].as_str().unwrap_or("unknown")
+            ),
+        };
+        // Bring the host back on the plan in effect, so the session keeps working.
+        match self.relaunch(session_ref, session).await {
+            Ok(()) => Err(failure),
+            Err(fallback) => Err(format!("{failure}; fallback failed: {}", fallback.reason)),
+        }
+    }
+
+    async fn record_apply_failure(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+        pending: &PendingPlan,
+        reason: &str,
+    ) -> Result<(), crate::Error> {
+        let offered: std::collections::BTreeSet<&String> = pending
+            .tools
+            .iter()
+            .flat_map(|(_, names)| names.iter())
+            .collect();
+        let withheld: Vec<String> = session
+            .baseline
+            .tool_names
+            .iter()
+            .filter(|name| !offered.contains(name))
+            .cloned()
+            .collect();
+        let attempts = pending.failure.as_ref().map_or(0, |f| f.attempts) + 1;
+        let failure = ApplyFailure {
+            reason: reason.to_owned(),
+            attempts,
+            last_attempt_ms: self.now(),
+            withheld,
+        };
+        if let Some(stored) = session.change.pending.as_mut() {
+            stored.failure = Some(failure);
+        }
+        // If the host could not even be brought back on the plan in effect, the session
+        // is parked: the next send relaunches it, and recovery retries until then.
+        if session.host.is_none() {
+            session.parked = true;
+        }
+        tracing::warn!(target: "runner", session = %session_ref, generation = pending.generation,
+            attempts, reason, "a plan change could not restart the host; it stays pending");
+        let now = self.now();
+        let generation = pending.generation;
+        self.store.write(session_ref, |tx| {
+            tx.put_session(session, now)?;
+            tx.event(
+                json!({"event": "plan_apply_failed", "generation": generation,
+                "reason": reason, "attempts": attempts}),
+            );
+            Ok(())
+        })?;
+        Ok(())
+    }
+}
+
+/// The `pending_failure` member of a `session.baseline` answer: present only while the
+/// pending change's restart has failed, naming that change's generation.
+pub(super) fn pending_failure(session: &SessionRecord) -> Option<Value> {
+    let pending = session.change.pending.as_ref()?;
+    let failure = pending.failure.as_ref()?;
+    Some(
+        json!({"generation": pending.generation, "reason": failure.reason,
+        "attempts": failure.attempts, "last_attempt_ms": failure.last_attempt_ms}),
+    )
+}
+
+/// A fresh launch id for a change's restart, distinct from every earlier launch.
+fn restart_open_id(session_ref: &str, session: &SessionRecord) -> uuid::Uuid {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!(
+        "{session_ref}:{}:{}:change",
+        session.lineage_no, session.launches
+    ));
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_random_bytes(bytes).into_uuid()
+}
+
+/// How the host's registrations differ from the tools a fetch answered, per provider,
+/// or `None` when they match.
+pub(super) fn registration_difference(
+    offered: &[(String, Vec<String>)],
+    registrations: &[Registration],
+) -> Option<String> {
+    for (provider, names) in offered {
+        let registered: std::collections::BTreeSet<&str> = registrations
+            .iter()
+            .filter(|r| &r.module_id == provider)
+            .flat_map(|r| r.names.iter().map(String::as_str))
+            .collect();
+        let expected: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
+        if registered != expected {
+            return Some(format!(
+                "{provider} registered {registered:?}, expected {expected:?}"
+            ));
+        }
+    }
+    None
+}
