@@ -256,7 +256,10 @@ export function createBridge({ env = process.env, now = () => performance.now(),
       if (state && !state.admitted && event?.type === "message.updated" && event.properties?.info?.role === "assistant") state.assistantInfo = event;
       shim.event(event, sessionID, state?.runnerManaged === true);
       if (event?.type === "session.created") startAdmission(sessionID);
-      observe("event", sessionID, { event });
+      // Most of OpenCode's bus events (file watching, language servers, installation)
+      // belong to no session, so there is nothing to observe and nothing is lost. An
+      // event that names a session the plugin can't use is still reported as loss.
+      if (sessionID !== undefined && sessionID !== null) observe("event", sessionID, { event });
       if (event?.type === "session.deleted") sessions.delete(sessionID);
     },
     "chat.message"(input, output) {

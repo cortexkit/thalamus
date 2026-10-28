@@ -435,7 +435,12 @@ test("observe timeout and malformed acknowledgement are reported, not silent", a
 test("unscoped and unserializable observations report explicit loss without leaking payloads", async (t) => {
   const module = await moduleFor(t);
   const b = bridge(module.url);
+  // A bus event that belongs to no session isn't an observation: nothing is lost.
   b.hooks.event({ event: { type: "global.event", properties: {} } });
+  assert.equal(b.stats().failed, 0);
+  assert.deepEqual(b.reports, []);
+  // One that names a session the plugin can't use is reported as loss.
+  b.hooks.event({ event: { type: "message.updated", properties: { sessionID: "" } } });
   const cyclic = { secret: "private-test-token" };
   cyclic.self = cyclic;
   b.hooks["tool.execute.after"](tool()[0], cyclic);
