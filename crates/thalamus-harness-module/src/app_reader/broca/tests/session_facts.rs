@@ -181,7 +181,11 @@ struct ChangingNetwork;
 
 #[async_trait]
 impl Entorhinal for ChangingNetwork {
-    async fn request(&self, _: &str, _: Value) -> Result<Value, ReadError> {
+    async fn request(&self, method: &str, _: Value) -> Result<Value, ReadError> {
+        // A session named under another harness: Entorhinal knows none here.
+        if method == "agent.session_for_harness" {
+            return Ok(json!({"code":"not_found", "detail":null, "message":"no agent session"}));
+        }
         Ok(
             json!({"result":{"agent_id":"agent-test", "ref_kind":"alfonso", "ref":"test-ref", "incarnation":"entorhinal-test", "ended_at_ms":null,
             "runner":"broca", "session":"alfonso:s1", "harness":"broca", "project_root":"/workspace/resolved-project",

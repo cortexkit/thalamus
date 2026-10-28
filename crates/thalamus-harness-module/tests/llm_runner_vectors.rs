@@ -286,7 +286,7 @@ fn role_describe_reply_is_pinned() {
                 "session.adopt"
             ], "stability": "alpha"}],
             "implementation_version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["transcript_reads", "host_history", "history_display", "run_ops", "run_status", "held_calls", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "live_events", "plans", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "tags", "compaction", "tag_checkpoint", "user_commands", "attachments", "adopt", "structured_output"],
+            "capabilities": ["transcript_reads", "host_history", "history_display", "run_ops", "run_status", "held_calls", "run_cancel", "queue", "steer", "interrupt", "retract", "streaming", "live_events", "plans", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "tags", "compaction", "tag_checkpoint", "user_commands", "attachments", "adopt", "structured_output", "submit_streamed_siblings", "structured_output_per_session"],
             "delivery_order_modes": ["tool_result", "steer", "idle_start"],
             "session_capabilities_from": "admission",
             "max_bytes": {"default": 1048576, "maximum": 3145728},

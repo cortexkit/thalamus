@@ -572,6 +572,11 @@ async fn run_inner(
                 launch_nonce: nonce.value().into(),
             }),
         app_root,
+        runner.as_ref().map(|runner| {
+            Arc::new(crate::app_reader::local::LocalRoutes::new(Arc::downgrade(
+                runner,
+            ))) as Arc<dyn crate::app_reader::broca::BrocaRoutes>
+        }),
     ));
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);

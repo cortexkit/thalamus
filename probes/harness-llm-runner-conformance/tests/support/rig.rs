@@ -1129,6 +1129,22 @@ impl LlmRunnerSubject for Subject {
     ) -> Result<cortexkit_role_llm_runner_conformance::AttributionFixture, HarnessError> {
         native::install_unattributed(&handle.root, session).await
     }
+    /// The runner reads no model catalog, so a route's stated support changes nothing
+    /// and `Some(false)` or `None` needs no arrangement. Enforcement can't be arranged:
+    /// OpenCode gives a plugin no way to send a schema in a constrained form, so the
+    /// runner answers `best_effort` with `host_unsupported` whatever the route says.
+    async fn set_structured_output_support(
+        &self,
+        _session: &str,
+        supported: Option<bool>,
+    ) -> Result<(), HarnessError> {
+        match supported {
+            Some(true) => Err(error(
+                "OpenCode can't send a schema in a constrained form, so enforcement can't be arranged",
+            )),
+            Some(false) | None => Ok(()),
+        }
+    }
     async fn model_requests(
         &self,
         session: &str,

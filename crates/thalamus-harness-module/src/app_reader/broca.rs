@@ -73,15 +73,19 @@ impl LazyBrocaSources {
         }
     }
 
+    /// `local` serves sessions this module's own runner hosts; `None` when the module
+    /// runs no runner.
     pub fn live(
         connection: std::path::PathBuf,
         principal: Option<ConsumerIdentity>,
         root: Result<std::path::PathBuf, ReadError>,
+        local: Option<Arc<dyn BrocaRoutes>>,
     ) -> Self {
         Self::new(Arc::new(LiveConnector {
             connection,
             principal,
             root,
+            local,
         }))
     }
 
@@ -128,6 +132,7 @@ struct LiveConnector {
     connection: std::path::PathBuf,
     principal: Option<ConsumerIdentity>,
     root: Result<std::path::PathBuf, ReadError>,
+    local: Option<Arc<dyn BrocaRoutes>>,
 }
 
 #[async_trait]
@@ -146,7 +151,7 @@ impl SourceConnector for LiveConnector {
             subc_protocol::BindIdentity::new(root, crate::MODULE_ID, "app-reader"),
         )
         .await
-        .map(Arc::new)
+        .map(|sources| Arc::new(sources.with_local(self.local.clone())))
     }
 }
 
@@ -161,14 +166,15 @@ impl SourceResolver for LazyBrocaSources {
         session: &str,
         harness: Option<&str>,
     ) -> Result<Option<Arc<dyn TranscriptSource>>, ReadError> {
-        if harness.is_some_and(|harness| harness != "broca") {
-            return Ok(None);
-        }
         SourceResolver::resolve(self.connected().await?.as_ref(), session, harness).await
     }
 
-    async fn project_root(&self, session: &str) -> Result<std::path::PathBuf, ReadError> {
-        self.connected().await?.project_root(session).await
+    async fn project_root(
+        &self,
+        session: &str,
+        harness: Option<&str>,
+    ) -> Result<std::path::PathBuf, ReadError> {
+        self.connected().await?.project_root(session, harness).await
     }
 
     async fn watch(
@@ -177,9 +183,6 @@ impl SourceResolver for LazyBrocaSources {
         harness: Option<&str>,
         hub: Arc<DisplayHub>,
     ) -> Result<SourceWatch, ReadError> {
-        if harness.is_some_and(|harness| harness != "broca") {
-            return Ok(SourceWatch::default());
-        }
         self.connected().await?.watch(session, harness, hub).await
     }
 }
@@ -212,7 +215,7 @@ pub enum ReadOp {
 }
 
 impl ReadOp {
-    fn method(self) -> &'static str {
+    pub(super) fn method(self) -> &'static str {
         match self {
             Self::Head => "session.head",
             Self::Read => "session.read",
@@ -454,6 +457,14 @@ impl EventStream for DaemonEvents {
     }
 }
 
+/// A session this module's own runner hosts, when the module runs no runner.
+fn local_unavailable() -> ReadError {
+    ReadError::new(
+        "provider_unavailable",
+        "Thalamus's OpenCode runner isn't running on this machine",
+    )
+}
+
 fn decode_subscription_frame(bytes: &[u8]) -> Result<Value, ReadError> {
     serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))
 }
@@ -463,6 +474,8 @@ fn decode_subscription_frame(bytes: &[u8]) -> Result<Value, ReadError> {
 pub struct BrocaSources {
     resolver: Arc<Resolver>,
     routes: Arc<dyn BrocaRoutes>,
+    /// Routes to sessions this module's own runner hosts, when it runs one.
+    local: Option<Arc<dyn BrocaRoutes>>,
     sources: tokio::sync::Mutex<HashMap<SessionRef, SourceSlot>>,
     describes: Mutex<HashMap<SessionRef, DescribeSlot>>,
 }
@@ -480,9 +493,16 @@ impl BrocaSources {
         Self {
             resolver,
             routes,
+            local: None,
             sources: tokio::sync::Mutex::new(HashMap::new()),
             describes: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Serve sessions this module's own runner hosts through `local`.
+    pub fn with_local(mut self, local: Option<Arc<dyn BrocaRoutes>>) -> Self {
+        self.local = local;
+        self
     }
 
     pub async fn live(
@@ -567,8 +587,13 @@ impl BrocaSources {
             }
         }
         let resolved = self.resolver.resolve(reference).await?;
-        let route = self.routes.open(&resolved).await?;
-        let sendable = self.routes.sender(&resolved).is_some();
+        let routes = if reference.runner == crate::MODULE_ID {
+            self.local.as_ref().ok_or_else(local_unavailable)?
+        } else {
+            &self.routes
+        };
+        let route = routes.open(&resolved).await?;
+        let sendable = routes.sender(&resolved).is_some();
         let describe = self
             .describes
             .lock()
@@ -580,6 +605,42 @@ impl BrocaSources {
         *source.resolver.lock().expect("Broca resolver") = Some(self.resolver.clone());
         *slot = Arc::downgrade(&source);
         Ok(source)
+    }
+}
+
+impl BrocaSources {
+    /// The session the phone named, under the runner that serves it. A session named
+    /// without a harness, or as Broca's, is a Broca session. Any other harness is routed
+    /// by the runner Entorhinal records for the session: this module's own runner is
+    /// served in process, and any other runner, or none, is refused `session_unknown`
+    /// naming it (null for none), so the phone reads the runner again.
+    async fn reference(
+        &self,
+        session: &str,
+        harness: Option<&str>,
+    ) -> Result<SessionRef, ReadError> {
+        let Some(harness) = harness.filter(|harness| *harness != "broca") else {
+            return Ok(SessionRef {
+                runner: BROCA_RUNNER_MODULE_ID.into(),
+                session: session.into(),
+            });
+        };
+        match self.resolver.runner_by_harness(harness, session).await? {
+            Some(runner) if runner == crate::MODULE_ID => {
+                self.local.as_ref().ok_or_else(local_unavailable)?;
+                Ok(SessionRef {
+                    runner,
+                    session: session.into(),
+                })
+            }
+            runner => Err(ReadError::new(
+                "session_unknown",
+                format!(
+                    "session {session} ({harness}) is not hosted by a runner this reader serves"
+                ),
+            )
+            .with_detail(json!({"runner": runner}))),
+        }
     }
 }
 
@@ -595,7 +656,17 @@ impl SourceResolver for BrocaSources {
         Ok(())
     }
 
-    async fn project_root(&self, session: &str) -> Result<std::path::PathBuf, ReadError> {
+    async fn project_root(
+        &self,
+        session: &str,
+        harness: Option<&str>,
+    ) -> Result<std::path::PathBuf, ReadError> {
+        if let Some(harness) = harness.filter(|harness| *harness != "broca") {
+            return self
+                .resolver
+                .project_root_by_harness(harness, session)
+                .await;
+        }
         Ok(self
             .resolver
             .resolve(&SessionRef {
@@ -611,16 +682,8 @@ impl SourceResolver for BrocaSources {
         session: &str,
         harness: Option<&str>,
     ) -> Result<Option<Arc<dyn TranscriptSource>>, ReadError> {
-        if harness.is_some_and(|harness| harness != "broca") {
-            return Ok(None);
-        }
-        let source = self
-            .source(&SessionRef {
-                runner: BROCA_RUNNER_MODULE_ID.into(),
-                session: session.into(),
-            })
-            .await?;
-        Ok(Some(source))
+        let reference = self.reference(session, harness).await?;
+        Ok(Some(self.source(&reference).await?))
     }
 
     async fn watch(
@@ -629,15 +692,8 @@ impl SourceResolver for BrocaSources {
         harness: Option<&str>,
         hub: Arc<DisplayHub>,
     ) -> Result<SourceWatch, ReadError> {
-        if harness.is_some_and(|harness| harness != "broca") {
-            return Ok(SourceWatch::default());
-        }
-        let source = self
-            .source(&SessionRef {
-                runner: BROCA_RUNNER_MODULE_ID.into(),
-                session: session.into(),
-            })
-            .await?;
+        let reference = self.reference(session, harness).await?;
+        let source = self.source(&reference).await?;
         let lease = source.acquire_inner(Some((session, &hub))).await?;
         let live = Some(source.feed_state());
         Ok(SourceWatch {
@@ -674,6 +730,26 @@ pub struct BrocaSource {
 }
 
 impl BrocaSource {
+    /// Whether this source reads an OpenCode session this module's own runner hosts,
+    /// whose entries are OpenCode's `{info, parts}` messages rather than Broca's.
+    fn opencode(&self) -> bool {
+        self.resolved.lock().expect("Broca binding").harness == "opencode"
+    }
+
+    /// The phone's rows for stored entries, by the session's message shape.
+    fn rows(
+        &self,
+        entries: &[Value],
+        full: bool,
+        pruned_reasoning: &[cortexkit_role_llm_runner::archive_prunes_reasoning::PrunedReasoning],
+    ) -> Result<Vec<Row>, ReadError> {
+        if self.opencode() {
+            thalamus_app_reader::opencode_entries::rows(entries, full)
+        } else {
+            broca_entries::rows_with_pruned_reasoning(entries, full, pruned_reasoning)
+        }
+    }
+
     /// Construct a session-bound source; route implementations must use this resolved
     /// identity rather than accepting a second session in request bodies.
     pub fn new(resolved: Resolved, route: Arc<dyn BrocaRoute>) -> Arc<Self> {
@@ -1090,7 +1166,7 @@ impl BrocaSource {
             return Err(unstable());
         }
         let mut rows = super::observe::synchronous("projection", || {
-            broca_entries::rows_with_pruned_reasoning(&page.messages, false, &page.pruned_reasoning)
+            self.rows(&page.messages, false, &page.pruned_reasoning)
         })?;
         let mut seen = HashSet::new();
         let mut last = None;
@@ -1452,7 +1528,11 @@ impl Snapshot {
 #[async_trait]
 impl TranscriptSource for BrocaSource {
     fn harness(&self) -> &'static str {
-        "broca"
+        if self.opencode() {
+            "opencode"
+        } else {
+            "broca"
+        }
     }
     async fn head(&self) -> Result<Head, ReadError> {
         self.refresh_binding().await?;
@@ -1594,11 +1674,7 @@ impl TranscriptSource for BrocaSource {
         }
         // Start result pairing at the selected message, as the full-message read
         // does, so an older unanswered call cannot consume an id-less result.
-        let mut rows = broca_entries::rows_with_pruned_reasoning(
-            &snapshot.entries,
-            true,
-            &snapshot.pruned_reasoning,
-        )?;
+        let mut rows = self.rows(&snapshot.entries, true, &snapshot.pruned_reasoning)?;
         let mut row = rows.remove(0);
         if let Some(reason) = row
             .display
@@ -2419,6 +2495,12 @@ mod tests {
     #[async_trait]
     impl Entorhinal for Lookup {
         async fn request(&self, method: &str, params: Value) -> Result<Value, ReadError> {
+            // A session named under another harness: Entorhinal knows none here.
+            if method == "agent.session_for_harness" {
+                return Ok(
+                    json!({"code":"not_found", "detail":null, "message":"no agent session"}),
+                );
+            }
             assert_eq!(method, "agent.session_for_runner");
             assert_eq!(params, json!({"runner":"broca", "session":"alfonso:s1"}));
             Ok(
@@ -2442,6 +2524,71 @@ mod tests {
         assert_eq!(
             source.newest(1).await.unwrap().rows[0].display["network"],
             "yes"
+        );
+    }
+
+    /// Entorhinal's `agent.session_for_harness` answer for one head, with the runner
+    /// it records.
+    struct ByHarness(Option<&'static str>);
+    #[async_trait]
+    impl Entorhinal for ByHarness {
+        async fn request(&self, method: &str, params: Value) -> Result<Value, ReadError> {
+            assert_eq!(method, "agent.session_for_harness");
+            assert_eq!(params, json!({"harness":"opencode", "session":"ses_head"}));
+            Ok(match self.0 {
+                Some("missing") => {
+                    json!({"code":"not_found", "detail":null, "message":"no agent session"})
+                }
+                runner => {
+                    json!({"result":{"agent_id":"agent-test", "ref_kind":"alfonso", "ref":"test-ref",
+                    "incarnation":"entorhinal-test", "ended_at_ms":null, "runner":runner, "session":"ses_head",
+                    "harness":"opencode", "project_root":"/workspace/head", "network":"unknown", "network_history":[]}})
+                }
+            })
+        }
+    }
+
+    /// A session the phone names under another harness is routed by the runner
+    /// Entorhinal records for it: one this reader doesn't serve, or none, is refused
+    /// `session_unknown` naming that runner, so the phone routes again; reads and watches
+    /// open no Broca route for it.
+    #[tokio::test]
+    async fn a_session_of_a_runner_this_reader_does_not_serve_is_refused_naming_it() {
+        let opened = FakeRoute::new();
+        for (recorded, code, runner) in [
+            (None, "session_unknown", json!(null)),
+            (Some("missing"), "session_unknown", json!(null)),
+            (Some("elsewhere"), "session_unknown", json!("elsewhere")),
+            (Some(crate::MODULE_ID), "provider_unavailable", Value::Null),
+        ] {
+            let sources = BrocaSources::new(
+                Arc::new(Resolver::new(Arc::new(ByHarness(recorded)))),
+                Arc::new(Routes(opened.clone())),
+            );
+            let read = match SourceResolver::resolve(&sources, "ses_head", Some("opencode")).await {
+                Err(error) => error,
+                Ok(_) => panic!("{recorded:?}: a source was opened"),
+            };
+            assert_eq!(read.code, code, "{recorded:?}: {read:?}");
+            if code == "session_unknown" {
+                assert_eq!(read.detail, Some(json!({"runner": runner})), "{recorded:?}");
+            }
+            let watch = match sources
+                .watch(
+                    "ses_head",
+                    Some("opencode"),
+                    Arc::new(DisplayHub::default()),
+                )
+                .await
+            {
+                Err(error) => error,
+                Ok(_) => panic!("{recorded:?}: a watch was opened"),
+            };
+            assert_eq!(watch.code, read.code);
+        }
+        assert!(
+            opened.calls.lock().unwrap().is_empty(),
+            "no Broca call was made"
         );
     }
 
@@ -2508,7 +2655,6 @@ mod tests {
             sources,
         });
         let lazy = Arc::new(LazyBrocaSources::new(connector.clone()));
-        assert!(lazy.resolve("pi", Some("pi")).await.unwrap().is_none());
         assert_eq!(connector.calls.load(Ordering::Relaxed), 0);
         let first = {
             let lazy = lazy.clone();
@@ -2665,18 +2811,18 @@ mod tests {
         assert_eq!(page["messages"].as_array().unwrap().len(), 3);
         assert_eq!(route.attaches.load(Ordering::Relaxed), 0);
         assert!(app.display.projection("alfonso:s1").is_none());
-        assert!(
-            SourceResolver::resolve(sources.as_ref(), "not-broca", Some("opencode"))
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            SourceResolver::resolve(sources.as_ref(), "not-broca", Some("pi"))
-                .await
-                .unwrap()
-                .is_none()
-        );
+        // A session named under another harness opens no Broca route either: one
+        // Entorhinal doesn't know is refused naming no runner.
+        for harness in ["opencode", "pi"] {
+            let refused =
+                match SourceResolver::resolve(sources.as_ref(), "not-broca", Some(harness)).await {
+                    Err(error) => error,
+                    Ok(_) => panic!("{harness}: a source was opened"),
+                };
+            assert_eq!(refused.code, "session_unknown", "{harness}");
+            assert_eq!(refused.detail, Some(json!({"runner": null})), "{harness}");
+        }
+        assert_eq!(route.attaches.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

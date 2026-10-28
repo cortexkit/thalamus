@@ -227,9 +227,9 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "cortexkit-agent-identity"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6559f0fe8a15c29d3ec8cb6ea90106054ee74c23e38d9e4725a50411ec599d9"
+checksum = "1b8e264072301bd39c01c066b7c2b8c1cffd11981ef20aeb1861b3fb3549417e"
 dependencies = [
  "cortexkit-project-identity",
  "serde",
@@ -361,9 +361,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.7.15"
+version = "0.7.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5ecdd4837a6b187c3630feabc0a291ce70ec3210085f9bfbb6d2431f55c39ad"
+checksum = "d9514c45149851e0bbb5c1a022fa4f6f68774ae93c6b6356c2be7b76b02f7add"
 dependencies = [
  "cortexkit-rich-ui-syntax",
  "serde",

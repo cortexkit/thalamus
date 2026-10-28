@@ -4,8 +4,9 @@ use std::{path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use cortexkit_agent_identity::{
-    AgentSessionForRefParams, AgentSessionForRefReply, AgentSessionForRunnerParams,
-    AgentSessionForRunnerReply, SessionNetwork,
+    AgentSessionForHarnessParams, AgentSessionForHarnessReply, AgentSessionForRefParams,
+    AgentSessionForRefReply, AgentSessionForRunnerParams, AgentSessionForRunnerReply,
+    SessionNetwork, AGENT_SESSION_FOR_HARNESS,
 };
 use cortexkit_project_identity::{Outcome, Presence, Refusal, RefusalCode};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -165,6 +166,42 @@ impl TryFrom<AgentSessionForRunnerReply> for RunnerBinding {
     }
 }
 
+/// `agent.session_for_harness`'s row: the runner Entorhinal records (`None` for a
+/// session no runner hosts) and the session's binding.
+#[derive(Deserialize)]
+#[serde(try_from = "AgentSessionForHarnessReply")]
+struct HarnessBinding {
+    runner: Option<String>,
+    binding: RunnerBinding,
+}
+
+impl TryFrom<AgentSessionForHarnessReply> for HarnessBinding {
+    type Error = &'static str;
+
+    fn try_from(reply: AgentSessionForHarnessReply) -> Result<Self, Self::Error> {
+        let runner = reply.runner.filter(|runner| !runner.is_empty());
+        Ok(Self {
+            binding: RunnerBinding {
+                runner: runner.clone().unwrap_or_default(),
+                session: reply.session,
+                harness: reply.harness.ok_or("session binding has no harness")?,
+                project_root: reply.project_root.map(PathBuf::from),
+                network: reply.network.into(),
+                network_history: reply
+                    .network_history
+                    .into_iter()
+                    .map(|entry| NetworkChange {
+                        network: entry.network.into(),
+                        since_ms: entry.since_ms,
+                    })
+                    .collect(),
+                held_on: present(reply.held_on),
+            },
+            runner,
+        })
+    }
+}
+
 impl From<SessionNetwork> for Network {
     fn from(network: SessionNetwork) -> Self {
         match network {
@@ -313,6 +350,92 @@ impl Resolver {
         }
         Err(unknown(reference))
     }
+
+    /// The project folder of a session found by its harness and session id, whatever
+    /// runner hosts it or none (Entorhinal's `agent.session_for_harness`), for placing
+    /// uploads into a head no runner Thalamus reaches hosts. A session held on another
+    /// machine is refused `session_on_other_machine`, and one Entorhinal doesn't know is
+    /// `session_unknown` naming no runner.
+    pub async fn project_root_by_harness(
+        &self,
+        harness: &str,
+        session: &str,
+    ) -> Result<PathBuf, ReadError> {
+        let Some((_, binding)) = self.by_harness(harness, session).await? else {
+            return Err(unknown_by_harness(harness, session));
+        };
+        placement(
+            binding.held_on,
+            binding.project_root,
+            format_args!("session {session} under harness {harness}"),
+        )
+    }
+
+    /// The runner Entorhinal records for a session found by harness and session id:
+    /// `None` for a session no runner hosts, and `session_unknown` naming no runner for
+    /// one Entorhinal doesn't know.
+    pub async fn runner_by_harness(
+        &self,
+        harness: &str,
+        session: &str,
+    ) -> Result<Option<String>, ReadError> {
+        match self.by_harness(harness, session).await? {
+            Some((runner, _)) => Ok(runner),
+            None => Err(unknown_by_harness(harness, session)),
+        }
+    }
+
+    async fn by_harness(
+        &self,
+        harness: &str,
+        session: &str,
+    ) -> Result<Option<(Option<String>, RunnerBinding)>, ReadError> {
+        if harness.is_empty() || session.is_empty() {
+            return Ok(None);
+        }
+        let params = AgentSessionForHarnessParams::new(harness.into(), session.into());
+        let reply = self
+            .request(
+                AGENT_SESSION_FOR_HARNESS,
+                serde_json::to_value(params).expect("params are JSON"),
+            )
+            .await?;
+        let Some(HarnessBinding { runner, binding }) = decode::<HarnessBinding>(reply)? else {
+            return Ok(None);
+        };
+        if binding.harness != harness || binding.session != session {
+            return Err(invalid("entorhinal returned a different harness/session"));
+        }
+        Ok(Some((runner, binding)))
+    }
+}
+
+/// A session Entorhinal doesn't know under this harness: `detail.runner` is null, since
+/// no runner records it.
+fn unknown_by_harness(harness: &str, session: &str) -> ReadError {
+    ReadError::new(
+        "session_unknown",
+        format!("no session {session} under harness {harness}"),
+    )
+    .with_detail(json!({"runner": null}))
+}
+
+/// A session's project folder, unless its data is held on another machine.
+fn placement(
+    held_on: Option<String>,
+    root: Option<PathBuf>,
+    what: std::fmt::Arguments<'_>,
+) -> Result<PathBuf, ReadError> {
+    // Opening the same name locally would expose an empty history or start a new conversation.
+    if let Some(machine_id) = held_on {
+        return Err(ReadError::new(
+            "session_on_other_machine",
+            "session data is held on another machine",
+        )
+        .with_detail(json!({"machine_id": machine_id})));
+    }
+    root.filter(|root| root.is_absolute())
+        .ok_or_else(|| ReadError::new("session_unknown", format!("{what} has no project_root")))
 }
 
 fn resolved(
@@ -323,27 +446,24 @@ fn resolved(
     network_history: Vec<NetworkChange>,
     held_on: Option<String>,
 ) -> Result<Resolved, ReadError> {
-    // Opening the same name locally would expose an empty history or start a new conversation.
-    if let Some(machine_id) = held_on {
-        return Err(ReadError::new(
-            "session_on_other_machine",
-            "session data is held on another machine",
-        )
-        .with_detail(json!({"machine_id": machine_id})));
-    }
-    let project_root = root.filter(|root| root.is_absolute()).ok_or_else(|| {
-        ReadError::new(
-            "session_unknown",
-            format!(
-                "session {} on runner {} has no project_root",
-                reference.session, reference.runner
-            ),
-        )
-    })?;
-    if harness != "broca" {
+    let project_root = placement(
+        held_on,
+        root,
+        format_args!(
+            "session {} on runner {}",
+            reference.session, reference.runner
+        ),
+    )?;
+    // Broca sessions are Broca's; this module's own runner hosts OpenCode ones.
+    let expected = if reference.runner == crate::MODULE_ID {
+        "opencode"
+    } else {
+        "broca"
+    };
+    if harness != expected {
         return Err(invalid(format!(
-            "session {} is not a Broca session",
-            reference.session
+            "session {} on runner {} is not a {expected} session",
+            reference.session, reference.runner
         )));
     }
     Ok(Resolved {
@@ -355,6 +475,8 @@ fn resolved(
     })
 }
 
+/// A session Entorhinal doesn't know under the runner the phone named. Broca sessions
+/// never change runner, so `detail.runner` is null: no runner records it.
 fn unknown(reference: &SessionRef) -> ReadError {
     ReadError::new(
         "session_unknown",
@@ -363,6 +485,7 @@ fn unknown(reference: &SessionRef) -> ReadError {
             reference.session, reference.runner
         ),
     )
+    .with_detail(json!({"runner": null}))
 }
 
 fn invalid(message: impl Into<String>) -> ReadError {
@@ -412,6 +535,61 @@ mod tests {
         include_str!("../../tests/fixtures/entorhinal-agent-sessions-v1/for-session.json");
     const REFERENCE: &str =
         include_str!("../../tests/fixtures/entorhinal-agent-sessions-v1/session-for-ref.json");
+    const HARNESS: &str =
+        include_str!("../../tests/fixtures/entorhinal-agent-sessions-v1/session-for-harness.json");
+
+    /// Entorhinal 0.1.49's `agent.session_for_harness` sample, served as published: a
+    /// head no runner hosts places its upload in its project folder, a session held
+    /// elsewhere is refused by name, and an unknown one is `session_unknown` naming no
+    /// runner.
+    #[tokio::test]
+    async fn uploads_find_a_session_by_harness_whatever_runner_hosts_it() {
+        assert_eq!(
+            format!("{:x}", Sha256::digest(HARNESS.as_bytes())),
+            "32ec4b73a8571b8d534b76c4858d4d0190063c8343fe5aea5f2630e50a2c9544"
+        );
+        let records: Vec<Value> = serde_json::from_str(HARNESS).unwrap();
+        let resolver = |record: &Value| {
+            Resolver::new(FakeEntorhinal::new(vec![(
+                "agent.session_for_harness",
+                record["request"]["params"].clone(),
+                record["reply"].clone(),
+            )]))
+        };
+        let params = |record: &Value| {
+            let p = &record["request"]["params"];
+            (
+                p["harness"].as_str().unwrap().to_owned(),
+                p["session"].as_str().unwrap().to_owned(),
+            )
+        };
+        // A Broca worker, then a head with `runner: null`: both place into the project.
+        for record in &records[..2] {
+            let (harness, session) = params(record);
+            assert_eq!(
+                resolver(record)
+                    .project_root_by_harness(&harness, &session)
+                    .await
+                    .unwrap(),
+                PathBuf::from("/fixture/project")
+            );
+        }
+        assert!(records[1]["reply"]["result"]["runner"].is_null());
+        let (harness, session) = params(&records[2]);
+        let held = resolver(&records[2])
+            .project_root_by_harness(&harness, &session)
+            .await
+            .unwrap_err();
+        assert_eq!(held.code, "session_on_other_machine");
+        assert_eq!(held.detail.unwrap()["machine_id"], "source-machine");
+        let (harness, session) = params(&records[3]);
+        let unknown = resolver(&records[3])
+            .project_root_by_harness(&harness, &session)
+            .await
+            .unwrap_err();
+        assert_eq!(unknown.code, "session_unknown");
+        assert_eq!(unknown.detail.unwrap(), json!({"runner": null}));
+    }
 
     #[test]
     fn published_placement_samples_keep_their_checksums() {

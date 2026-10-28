@@ -1342,7 +1342,7 @@ async fn real_opencode1_submit_result_ends_the_run_with_the_validated_value() {
     request["plan"] = super::tests::worker_plan();
     let (run_id, status) = run_to_end(&runner, &binding, request).await;
     assert_eq!(status["state"], "completed", "{status}");
-    let expected = json!({"mode":"submit_tool","enforcement":"best_effort","reason":"catalog_unknown",
+    let expected = json!({"mode":"submit_tool","enforcement":"best_effort","reason":"host_unsupported",
         "validation":"passed","value":{"verdict":"pass"},
         "skipped_siblings":[{"tool_call_id":"call_after","tool":"bash"}]});
     assert_eq!(status["structured_output"], expected, "{status}");

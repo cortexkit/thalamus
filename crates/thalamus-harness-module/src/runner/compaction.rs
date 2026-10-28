@@ -152,6 +152,16 @@ pub(super) fn lineage_of<'a>(
     }
 }
 
+/// What the in-process app reader may call on a session it doesn't own.
+pub(crate) const APP_READER_OPS: [&str; 6] = [
+    ops::ROLE_DESCRIBE,
+    ops::SESSION_HEAD,
+    ops::SESSION_READ,
+    ops::SESSION_HISTORY,
+    ops::RUN_STATUS,
+    ops::SESSION_SUBSCRIBE,
+];
+
 impl Runner {
     /// The session's current lineage as compaction reads it: pinned at its present
     /// entry count, reading bodies only where a question needs them.
@@ -226,6 +236,12 @@ impl Runner {
             Ok(())
         };
         if session.owner.admits(binding) {
+            return window();
+        }
+        // Thalamus's own app reader observes a session this runner hosts, in process and
+        // under this module's own principal, for the apps the reader already admitted.
+        // It may only observe: no send, upload, cancel or owner operation.
+        if module == crate::MODULE_ID && APP_READER_OPS.contains(&method) {
             return window();
         }
         // Person-only command replies belong to the owner, never a plan sender or provider.

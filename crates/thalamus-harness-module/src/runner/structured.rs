@@ -20,8 +20,9 @@
 //! `final_text`: only on a run offered no tools, which the contract's own check
 //! enforces. The run's final text is parsed and validated.
 //!
-//! Enforcement is `best_effort` with `catalog_unknown` for both modes: this runner
-//! reads no model catalog, so it never claims the route constrains output to the schema.
+//! Enforcement is `best_effort` with `host_unsupported` for both modes: OpenCode gives
+//! a plugin no way to send the schema in a constrained form (no strict tool or response
+//! format), whatever the route supports, so this runner never claims enforcement.
 use serde_json::{json, Map, Value};
 
 use cortexkit_role_llm_runner::structured_output::{
@@ -139,7 +140,7 @@ pub(super) fn result(
 ) -> StructuredOutputResult {
     let base = |state: &str| {
         StructuredOutputResult::new(request.mode.as_str(), enforcement::BEST_EFFORT, state)
-            .with_reason(reasons::CATALOG_UNKNOWN)
+            .with_reason(reasons::HOST_UNSUPPORTED)
     };
     let finish = |result: StructuredOutputResult, skipped: Vec<SkippedSibling>| {
         if request.mode == Mode::SubmitTool {
@@ -312,7 +313,7 @@ mod tests {
         let passed = result(&request, Produced::Submitted(&json!({"n":3})), Vec::new());
         assert_eq!(passed.validation, validation::PASSED);
         assert_eq!(passed.skipped_siblings, Some(vec![]));
-        assert_eq!(passed.reason.as_deref(), Some(reasons::CATALOG_UNKNOWN));
+        assert_eq!(passed.reason.as_deref(), Some(reasons::HOST_UNSUPPORTED));
         assert_eq!(passed.well_formed(), Ok(()));
     }
 

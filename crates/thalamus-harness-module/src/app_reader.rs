@@ -2,6 +2,7 @@
 
 pub mod broca;
 pub mod display_hub;
+pub mod local;
 mod observe;
 pub mod resolve;
 mod route;
@@ -141,9 +142,14 @@ pub trait SourceResolver: Send + Sync {
     ) -> Result<Option<Arc<dyn TranscriptSource>>, ReadError>;
 
     /// The session's project root, from its Entorhinal binding and never from the
-    /// caller, for placing uploads. A session held on another machine is refused
-    /// `session_on_other_machine`.
-    async fn project_root(&self, _session: &str) -> Result<PathBuf, ReadError> {
+    /// caller, for placing uploads. `harness` names a session of that harness, whatever
+    /// runner hosts it; without it the session is a Broca one. A session held on another
+    /// machine is refused `session_on_other_machine`.
+    async fn project_root(
+        &self,
+        _session: &str,
+        _harness: Option<&str>,
+    ) -> Result<PathBuf, ReadError> {
         Err(ReadError::new(
             "provider_unavailable",
             "no session resolver is configured for uploads",

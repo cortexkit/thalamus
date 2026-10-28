@@ -386,17 +386,17 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                     Some(answer) => {
                         let mut answer = answer.clone();
                         answer["request_id"] = json!(request_id);
-                        if answer["checkpoint"]["cut"] == NEWEST_CUT {
-                            match setup["newest"]["mid"].as_str() {
-                                Some(mid) => answer["checkpoint"]["cut"] = json!(mid),
-                                // A checkpoint needs a cut; a Setup naming no newest
-                                // message gets none, as the fixture describes.
-                                None => {
-                                    return Err("a checkpoint Setup named no newest message".into())
-                                }
+                        // A checkpoint's cut is the Setup request's newest message; a
+                        // Setup naming none gets no answer, as the fixture describes.
+                        let newest = setup["newest"]["mid"].as_str();
+                        if answer["checkpoint"]["cut"] == NEWEST_CUT && newest.is_none() {
+                            Err("a checkpoint Setup named no newest message".into())
+                        } else {
+                            if answer["checkpoint"]["cut"] == NEWEST_CUT {
+                                answer["checkpoint"]["cut"] = json!(newest);
                             }
+                            Ok((answer.to_string(), "application/json"))
                         }
-                        Ok((answer.to_string(), "application/json"))
                     }
                 }
             }

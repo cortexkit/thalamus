@@ -141,6 +141,10 @@ fn storage(error: impl std::fmt::Display) -> ReadError {
 #[derive(Deserialize)]
 struct BeginParams {
     session: String,
+    /// The session's harness when it isn't a Broca session: a head's `opencode` or
+    /// `pi`, found whatever runner hosts it. Omitted for a Broca session, as before.
+    #[serde(default)]
+    harness: Option<String>,
     name: String,
     mime: String,
     size: u64,
@@ -302,7 +306,9 @@ impl Uploads {
                 )
                 .with_detail(json!({"max_bytes": MAX_FILE_BYTES})));
             }
-            let project_root = resolver.project_root(&request.session).await?;
+            let project_root = resolver
+                .project_root(&request.session, request.harness.as_deref())
+                .await?;
             return blocking(move || this.begin(device, request, project_root)).await;
         }
         let device = device.unwrap_or_default();

@@ -176,6 +176,10 @@ pub const GROUPS: &[&str] = &[
     groups::ADOPT,
     // `submit_tool` and `final_text`, frozen per session (`structured`).
     groups::STRUCTURED_OUTPUT,
+    // OpenCode dispatches each call as its part finishes streaming, so a call the model
+    // emitted before `submit_result` may already have run; only later calls are skipped.
+    groups::SUBMIT_STREAMED_SIBLINGS,
+    groups::STRUCTURED_OUTPUT_PER_SESSION,
 ];
 
 /// The role ops served, which are exactly the ops of [`GROUPS`] plus the required ones.
@@ -906,6 +910,17 @@ impl Runner {
             }
         }
         Ok(record)
+    }
+
+    /// The bound session's record for its owner or for this module's own app reader,
+    /// which `admit_session` lets observe it.
+    fn owned_or_app_reader(&self, binding: &Binding) -> Result<Option<SessionRecord>, Refusal> {
+        match binding.attested() {
+            Some(Principal::Reserved { module_id }) if module_id == crate::MODULE_ID => {
+                self.session(&binding.session_ref()?)
+            }
+            _ => self.owned(binding),
+        }
     }
 
     /// The bound session's record, after the caller passed the owner check.
