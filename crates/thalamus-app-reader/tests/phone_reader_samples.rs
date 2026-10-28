@@ -314,6 +314,43 @@ fn the_recorded_opencode_reads_echo_the_send_and_stream_its_reply() {
     assert_eq!(details["lastRun"]["state"], "completed");
 }
 
+/// The session facts of an OpenCode head Thalamus hosts, recorded through the
+/// production module. Its README lists what each case shows.
+#[test]
+fn the_opencode_session_fact_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-session-facts-opencode-v1", 53);
+}
+
+/// Before a counted run the head reports its model and the phone's grant but no spend;
+/// after one turn its spend counts that run, starting from it.
+#[test]
+fn the_recorded_opencode_head_reports_model_grant_and_spend_from_its_first_counted_run() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/phone-session-facts-opencode-v1");
+    let read = |name: &str| -> serde_json::Value {
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap();
+        value.get("result").cloned().unwrap_or(value)
+    };
+    let model =
+        serde_json::json!({"provider": "anthropic", "model": "claude-opus-5-5", "variant": "high"});
+    let before = read("06-session-details.json");
+    assert_eq!(before["model"], model);
+    assert_eq!(
+        before["sender"],
+        serde_json::json!({"modes": ["tool_result", "steer", "idle_start"], "interrupt": true})
+    );
+    assert!(before.get("usage").is_none(), "nothing counted yet");
+    assert!(before.get("senderUnknown").is_none());
+    assert_eq!(read("01-newest-page.json")["model"], model);
+    let after = read("11-session-details-after-send.json");
+    let usage = &after["usage"];
+    assert_eq!(usage["steps"], 1);
+    assert_eq!(usage["since"], after["lastRun"]["runId"]);
+    assert_eq!(usage["by_model"][0]["variant"], "high");
+    assert_eq!(usage["input_tokens"], usage["by_model"][0]["input_tokens"]);
+}
+
 /// The phone's project uploads, recorded through the production module. Its README
 /// lists what each case shows.
 #[test]
