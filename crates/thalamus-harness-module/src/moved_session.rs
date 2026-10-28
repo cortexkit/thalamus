@@ -9,10 +9,12 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use serde_json::{json, Map, Value};
 
 use crate::Error;
+
+pub(crate) mod pages;
 
 pub const SUBCOMMAND: &str = "export-moved-session";
 
@@ -83,13 +85,26 @@ fn parse(args: Vec<OsString>) -> Result<Args, Error> {
 
 /// Run the subcommand: 0 on success, 2 on a refusal (printed on stderr, nothing written).
 pub fn run(args: Vec<OsString>) -> i32 {
-    match parse(args).and_then(|args| {
-        let certificate = certificate(&args.db, &args.session, &args.cut)?;
-        write_new(&args.out.join("certificate.json"), &certificate.to_json())?;
-        Ok(certificate)
-    }) {
-        Ok(certificate) => {
-            println!("{}", certificate.to_json());
+    let outcome = if args.first().is_some_and(|step| step == "pages") {
+        pages::parse(args.into_iter().skip(1)).and_then(|parsed| {
+            let out = parsed.out().to_path_buf();
+            let exported = pages::run(parsed)?;
+            let mut lines = exported.pages.join("\n");
+            lines.push('\n');
+            write_new_bytes(&out.join("pages.jsonl"), lines.as_bytes())?;
+            write_new(&out.join("setup.json"), &exported.setup)?;
+            Ok(json!({"pages": exported.pages.len(), "setup": exported.setup["request"]["lineage_id"]}))
+        })
+    } else {
+        parse(args).and_then(|args| {
+            let certificate = certificate(&args.db, &args.session, &args.cut)?;
+            write_new(&args.out.join("certificate.json"), &certificate.to_json())?;
+            Ok(certificate.to_json())
+        })
+    };
+    match outcome {
+        Ok(summary) => {
+            println!("{summary}");
             0
         }
         Err(error) => {
@@ -103,10 +118,11 @@ pub fn run(args: Vec<OsString>) -> i32 {
 /// stopped copy of its OpenCode database.
 pub fn certificate(db: &Path, session: &str, cut: &str) -> Result<Certificate, Error> {
     let reader = crate::opencode_rows::readonly_database(db)?;
-    let rows = reader.read(|conn| messages_before(conn, session, cut))?;
+    let messages = reader.read(|conn| session_messages(conn, session))?;
+    let at = cut_position(&messages, cut)?;
     let mut count = 0u64;
     let mut last = None;
-    for message in rows {
+    for message in messages.into_iter().take(at) {
         if crate::compaction::opencode::counted(&message) {
             count = count.checked_add(1).ok_or("message count overflow")?;
             last = Some(message);
@@ -131,35 +147,24 @@ pub fn certificate(db: &Path, session: &str, cut: &str) -> Result<Certificate, E
     })
 }
 
-/// Every message of `session` before `cut`, in OpenCode's order `(time_created, id)`,
-/// as OpenCode's own reader builds them (`message-v2.ts`): `info` is the row's data with
-/// `id` and `sessionID`, and each part's data gains `id`, `sessionID` and `messageID`,
-/// parts in id order. Refused when `cut` isn't in the session or any message in the
-/// session is unfinished: a move copies a stopped, settled session.
-fn messages_before(
+/// Every message of `session` in OpenCode's order `(time_created, id)`, as OpenCode's
+/// own reader builds them (`message-v2.ts`): `info` is the row's data with `id` and
+/// `sessionID`, and each part's data gains `id`, `sessionID` and `messageID`, parts in
+/// id order. Refused when any message is unfinished: a move copies a stopped, settled
+/// session.
+pub(crate) fn session_messages(
     conn: &rusqlite::Connection,
     session: &str,
-    cut: &str,
 ) -> crate::opencode_rows::Result<Vec<Value>> {
-    let at: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT time_created, id FROM message WHERE session_id=?1 AND id=?2",
-            params![session, cut],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let (cut_time, cut_id) = at.ok_or("the cut message is not in the session")?;
-    let mut statement = conn.prepare(
-        "SELECT id, data, time_created FROM message WHERE session_id=?1 ORDER BY time_created, id",
-    )?;
+    let mut statement =
+        conn.prepare("SELECT id, data FROM message WHERE session_id=?1 ORDER BY time_created, id")?;
     let mut rows = statement.query(params![session])?;
     let mut parts = conn
         .prepare("SELECT id, data FROM part WHERE message_id=?1 AND session_id=?2 ORDER BY id")?;
-    let mut before = Vec::new();
+    let mut messages = Vec::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let data: String = row.get(1)?;
-        let created: i64 = row.get(2)?;
         let mut info: Map<String, Value> =
             serde_json::from_str(&data).map_err(|_| format!("message {id} is not JSON"))?;
         if info.get("role") == Some(&json!("assistant"))
@@ -167,9 +172,6 @@ fn messages_before(
             && !info.get("error").is_some_and(Value::is_object)
         {
             return Err(format!("message {id} is unfinished").into());
-        }
-        if (created, id.as_str()) >= (cut_time, cut_id.as_str()) {
-            continue;
         }
         info.insert("id".into(), json!(id));
         info.insert("sessionID".into(), json!(session));
@@ -185,22 +187,34 @@ fn messages_before(
             value.insert("messageID".into(), json!(id));
             message_parts.push(Value::Object(value));
         }
-        before.push(json!({"info": info, "parts": message_parts}));
+        messages.push(json!({"info": info, "parts": message_parts}));
     }
-    Ok(before)
+    Ok(messages)
+}
+
+/// The position of `cut` in `messages`, or a refusal naming it.
+pub(crate) fn cut_position(messages: &[Value], cut: &str) -> Result<usize, Error> {
+    messages
+        .iter()
+        .position(|message| message["info"]["id"] == cut)
+        .ok_or_else(|| "the cut message is not in the session".into())
 }
 
 /// Write `value` to `path`, never over an existing file, through a temporary file
 /// renamed into place without overwriting.
 fn write_new(path: &Path, value: &Value) -> Result<(), Error> {
+    write_new_bytes(path, &serde_json::to_vec_pretty(value)?)
+}
+
+fn write_new_bytes(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     if path.exists() {
         return Err(format!("{} already exists", path.display()).into());
     }
-    let staged = path.with_extension("json.partial");
-    std::fs::write(&staged, serde_json::to_vec_pretty(value)?)?;
+    let staged = path.with_extension("partial");
+    std::fs::write(&staged, bytes)?;
     std::fs::File::open(&staged)?.sync_all()?;
     let placed = std::fs::hard_link(&staged, path);
     let _ = std::fs::remove_file(&staged);

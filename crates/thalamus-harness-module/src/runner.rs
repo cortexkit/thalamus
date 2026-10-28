@@ -891,7 +891,7 @@ impl Runner {
         }
     }
 
-    fn session(&self, session_ref: &str) -> Result<Option<SessionRecord>, Refusal> {
+    pub(crate) fn session(&self, session_ref: &str) -> Result<Option<SessionRecord>, Refusal> {
         let mut record = self
             .store
             .snapshot(session_ref, |tx| tx.session::<SessionRecord>())?;
