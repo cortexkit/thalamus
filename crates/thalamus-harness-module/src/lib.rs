@@ -16,6 +16,7 @@ pub fn supervisor_entry() -> Option<i32> {
 }
 
 pub mod logging;
+pub mod moved_session;
 
 #[cfg(test)]
 #[path = "../../../tests/support/tracing.rs"]

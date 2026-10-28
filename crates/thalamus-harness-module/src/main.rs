@@ -18,8 +18,12 @@ fn main() -> Result<(), Error> {
         }
         Command::Help => println!(
             "ck-thalamus-harness --subc <connection-file> | --version | --migration-chains\n\
-             ck-thalamus-harness restore-install <restored-db> [--into <dir>]"
+             ck-thalamus-harness restore-install <restored-db> [--into <dir>]\n\
+             ck-thalamus-harness export-moved-session certificate --db <opencode.db> --session <id> --cut <mid> --out <dir>"
         ),
+        Command::ExportMovedSession(args) => {
+            std::process::exit(thalamus_harness_module::moved_session::run(args))
+        }
         Command::RestoreInstall(args) => {
             std::process::exit(thalamus_harness_module::restore_install::run(args))
         }

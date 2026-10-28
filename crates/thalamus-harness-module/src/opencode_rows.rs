@@ -104,6 +104,16 @@ fn busy_timeout() -> u64 {
     1000
 }
 
+/// A stopped copy of an OpenCode database, opened read-only by the same rules as every
+/// native reader: no live log file is half present, and the file is checked unchanged.
+pub(crate) fn readonly_database(path: &std::path::Path) -> Result<native::Reader> {
+    scan::readonly_connection(&Config {
+        database: path.to_path_buf(),
+        server_url: String::new(),
+        busy_timeout_ms: busy_timeout(),
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cut {
