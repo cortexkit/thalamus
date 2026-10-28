@@ -482,6 +482,63 @@ fn the_recorded_queued_sends_are_listed_until_delivered() {
     );
 }
 
+/// A send referring to an uploaded file by path, on a Broca worker and an OpenCode head.
+/// Its README lists what each half shows.
+#[test]
+fn the_upload_reference_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-upload-reference-v1", 32);
+}
+
+/// For each half: `upload.begin` names the session's harness, the file lands under the
+/// project's `.cortexkit/uploads/`, the send's text carries that path on an
+/// `Uploaded file:` line, and the stored user row echoes the send's `clientMessageId`
+/// with the agent's reply after it.
+#[test]
+fn the_recorded_sends_refer_to_their_upload_by_path() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/phone-reader-upload-reference-v1");
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap()
+    };
+    for (prefix, half, harness) in [("0", "broca", "broca"), ("1", "head", "opencode")] {
+        let begin = read(&format!("{prefix}0-{half}-upload-begin.request.json"));
+        assert_eq!(begin["harness"], harness);
+        let path = read(&format!("{prefix}2-{half}-upload-finish.json"))["result"]["path"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            path.ends_with("/.cortexkit/uploads/2026-10-28/probe-image.png"),
+            "{path}"
+        );
+        let send = read(&format!("{prefix}3-{half}-send.request.json"));
+        assert!(send.get("parts").is_none());
+        let text = send["text"].as_str().unwrap();
+        assert!(
+            text.ends_with(&format!("\n\nUploaded file: {path}")),
+            "{text}"
+        );
+        let page = read(&format!("{prefix}4-{half}-newest-page-after-send.json"));
+        let rows = page["result"]["messages"].as_array().unwrap();
+        let index = rows
+            .iter()
+            .position(|row| row["clientMessageId"] == send["clientMessageId"])
+            .unwrap_or_else(|| panic!("{half}: no row echoes the send"));
+        assert!(
+            rows[index]["text"].as_str().unwrap().contains(&path),
+            "{half}"
+        );
+        assert_eq!(rows[index + 1]["role"], "assistant", "{half}");
+        assert!(
+            rows[index + 1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("probe-image.png"),
+            "{half}"
+        );
+    }
+}
+
 /// The phone's project uploads, recorded through the production module. Its README
 /// lists what each case shows.
 #[test]
