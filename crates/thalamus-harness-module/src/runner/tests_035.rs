@@ -256,6 +256,34 @@ async fn planned_shutdown_reason_survives_restart_on_all_surfaces() {
     surfaces(&f, &run, "interrupted", "runner_shutdown").await;
 }
 
+/// A run whose prompt the host hasn't stored yet isn't cut by a planned shutdown: the
+/// prompt stays queued for the host across the restart, and the run starts when it
+/// lands. Sealing it would report a run interrupted that then runs anyway.
+#[tokio::test]
+async fn a_queued_run_is_not_sealed_by_a_planned_shutdown() {
+    let f = fixture();
+    let first = start(&f, None).await;
+    // A second send queues behind the running turn: its run waits for its prompt.
+    let queued = f
+        .call(&owner(), "session.send", send("then", "queued"))
+        .await
+        .unwrap();
+    assert_eq!(queued["state"], "pending", "{queued}");
+    f.runner.shutdown().await.unwrap();
+    // The running turn is sealed; the queued send still waits for its prompt (a
+    // pending send names no run, so its own retry reports it).
+    let sealed = f
+        .call(&owner(), "run.status", json!({"run_id": first}))
+        .await
+        .unwrap();
+    assert_eq!(sealed["state"], "interrupted", "{sealed}");
+    let after = f
+        .call(&owner(), "session.send", send("then", "queued"))
+        .await
+        .unwrap();
+    assert_eq!(after, queued, "the queued send was ended by the shutdown");
+}
+
 #[tokio::test]
 async fn module_death_is_sealed_as_crash_at_next_start() {
     let mut f = fixture();

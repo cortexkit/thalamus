@@ -207,6 +207,9 @@ impl Runner {
     }
     /// Seal unfinished runs before the module tears down its hosts. If teardown is
     /// killed before the shutdown write commits, startup recovery records a crash instead.
+    /// A run still waiting for its prompt to reach the host is left pending: the host's
+    /// delivery ledger keeps that prompt queued across the restart, and the run starts
+    /// when it lands, or ends when the host gives the prompt up.
     pub(crate) async fn shutdown(&self) -> Result<(), Error> {
         let sealing = self.seal_shutdown_runs();
         tokio::time::timeout(SHUTDOWN_SEAL_BUDGET, sealing).await?
@@ -220,7 +223,7 @@ impl Runner {
             self.store.write(&session_ref, |tx| {
                 let Some(session) = tx.session::<SessionRecord>()? else { return Ok(()); };
                 for mut run in tx.runs::<RunRecord>()? {
-                    if run.lineage == session.lineage && !run.terminal() {
+                    if run.lineage == session.lineage && !run.terminal() && run.state != "pending" {
                         run.state = "interrupted".into();
                         run.reason = Some(RUNNER_SHUTDOWN.into());
                         run.ended_at = Some(now);
