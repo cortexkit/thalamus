@@ -146,6 +146,7 @@ pub const GROUPS: &[&str] = &[
     groups::TRANSCRIPT_READS,
     groups::HOST_HISTORY,
     groups::HISTORY_DISPLAY,
+    groups::CLIENT_MESSAGE_ID,
     groups::RUN_OPS,
     groups::RUN_STATUS,
     groups::HELD_CALLS,
@@ -563,6 +564,10 @@ pub(crate) struct SendRecord {
     /// between this record and the handoff can still hand it over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// The caller's own id for the user message this send writes, shown on that
+    /// message's display row (the `client_message_id` group).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<String>,
 }
 
 /// One run: started by a queue or interrupt send (or a steer with no run active), and

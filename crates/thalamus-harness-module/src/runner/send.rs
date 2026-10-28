@@ -62,6 +62,22 @@ fn digest(name: &str, value: &Value) -> Result<String, Refusal> {
 
 /// The digest of every member that makes up a send's identity. `delivery` is part of it,
 /// with an absent value meaning `queue`.
+/// The send's `client_message_id`, checked against the contract's grammar: 1 to 64
+/// characters of `[A-Za-z0-9_-]`, or the send is refused naming the member.
+pub(super) fn client_message_id(object: &Map<String, Value>) -> Result<Option<String>, Refusal> {
+    use cortexkit_role_llm_runner::send::CLIENT_MESSAGE_ID_FIELD;
+    let mut request = cortexkit_role_llm_runner::send::SendRequest::new("", "");
+    if let Some(value) = object.get(CLIENT_MESSAGE_ID_FIELD).filter(|v| !v.is_null()) {
+        request
+            .runner_params
+            .insert(CLIENT_MESSAGE_ID_FIELD.to_owned(), value.clone());
+    }
+    request
+        .client_message_id(&[groups::CLIENT_MESSAGE_ID])
+        .map(|id| id.map(str::to_owned))
+        .map_err(Refusal::invalid)
+}
+
 fn field_digests(object: &Map<String, Value>) -> Result<BTreeMap<String, String>, Refusal> {
     let mut fields = BTreeMap::new();
     for (name, value) in object
@@ -474,6 +490,7 @@ impl Runner {
         }
         let (prompt, delivery, ordered) = prepared;
         super::directives::requested(&object)?;
+        client_message_id(&object)?;
         // The namespace includes the attested sender, not just the caller's key.
         let caller = delivery::sender(binding)?;
         let send_id = json!([caller, wire_send_id]).to_string();
@@ -952,6 +969,7 @@ impl Runner {
             true,
             ordered,
             super::directives::requested(&object)?,
+            client_message_id(&object)?,
             Some(interactive),
             super::attachments::upload_ids(&object)?,
             guard,
@@ -1030,6 +1048,7 @@ impl Runner {
             false,
             ordered,
             super::directives::requested(&object)?,
+            client_message_id(&object)?,
             None,
             super::attachments::upload_ids(&object)?,
             guard,
@@ -1052,6 +1071,7 @@ impl Runner {
         first: bool,
         ordered: Option<delivery::OrderedSend>,
         directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
+        client_message_id: Option<String>,
         interactive: Option<bool>,
         uploads: Vec<String>,
         guard: &mut Option<super::session_lock::SessionGuard>,
@@ -1192,6 +1212,7 @@ impl Runner {
             accepted_at: self.now(),
             reconcile_deadline_ms: None,
             prompt: Some(prompt.clone()),
+            client_message_id,
         };
         let interrupting = delivery == "interrupt" && active.is_some();
         // Setup runs before the session's first model call, and again on every send

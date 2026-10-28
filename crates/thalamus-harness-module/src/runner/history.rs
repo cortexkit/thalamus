@@ -691,7 +691,7 @@ impl Runner {
                 entries
                     .iter()
                     .filter(|entry| entry.message["info"]["role"] == "user")
-                    .map(|entry| Ok((entry.mid.clone(), tx.message_sender(&entry.mid)?)))
+                    .map(|entry| Ok((entry.mid.clone(), tx.message_send_facts(&entry.mid)?)))
                     .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()
             })?
         } else {
@@ -702,7 +702,10 @@ impl Runner {
                 let display = DisplayPage::from_history(page, |entry| {
                     display::opencode_aisdk(&entry.message, request.limits.as_ref()).map(
                         |mut row| {
-                            row.sender = senders.get(&entry.mid).cloned().flatten();
+                            let (sender, client_message_id) =
+                                senders.get(&entry.mid).cloned().unwrap_or_default();
+                            row.sender = sender;
+                            row.client_message_id = client_message_id;
                             row
                         },
                     )
@@ -1101,6 +1104,62 @@ mod tests {
                 "{raw}"
             );
         }
+    }
+
+    /// A send's `client_message_id` is shown on the display row of the user message it
+    /// wrote, and only there: the assistant reply carries none, raw reads stay the host's
+    /// own bytes, and a send without one shows none (the `client_message_id` group).
+    #[tokio::test]
+    async fn a_sends_client_message_id_is_on_its_user_display_row_only() {
+        let f = fixture();
+        f.call(
+            &owner(),
+            "session.send",
+            json!({"prompt":"from the phone","send_id":"first","client_message_id":"phone-1_A"}),
+        )
+        .await
+        .unwrap();
+        f.confirm_step().await;
+        f.host.answer(&f.host.only(), "answer", None);
+        f.call(
+            &owner(),
+            "session.send",
+            json!({"prompt":"no id","send_id":"second"}),
+        )
+        .await
+        .unwrap();
+        let display = f
+            .call(
+                &owner(),
+                "session.history",
+                json!({"form":"display","limit":20}),
+            )
+            .await
+            .unwrap();
+        let rows = display["messages"].as_array().unwrap();
+        let row = |text: &str| {
+            rows.iter()
+                .find(|entry| entry["row"]["text"] == text)
+                .unwrap_or_else(|| panic!("no row {text}: {display}"))["row"]
+                .clone()
+        };
+        assert_eq!(row("from the phone")["client_message_id"], "phone-1_A");
+        assert!(rows
+            .iter()
+            .filter(|entry| entry["row"]["text"] != "from the phone")
+            .all(|entry| entry["row"].get("client_message_id").is_none()));
+        let raw = f.call(&owner(), "session.read", json!({})).await.unwrap();
+        assert!(!raw.to_string().contains("phone-1_A"), "{raw}");
+        // An id outside the contract's grammar is refused naming the member.
+        let refused = f
+            .call(
+                &owner(),
+                "session.send",
+                json!({"prompt":"bad","send_id":"third","client_message_id":"has space"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.detail, Some(json!({"field":"client_message_id"})));
     }
 
     struct PagedHost {
