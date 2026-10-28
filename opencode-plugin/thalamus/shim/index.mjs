@@ -640,6 +640,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
           });
         };
         if (saved) initialize(saved);
+        state.markerSent = Array.isArray(messages);
         state.opening = Promise.resolve(state.connection.open(windowMarker(messages))).then((reply) => {
           if (state.deleted) return;
           if (!state.window) initialize(reply);
@@ -653,6 +654,13 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         // replacement messages to the provider response that supplied them.
         // Production snapshots still render without waiting for an open reply.
         if (!saved || saved.capture_steps === true || saved.limits == null || runLimitsOf(saved.limits)?.maxSteps !== undefined) await state.opening;
+      }
+      // An open from the chat hook had no window to name its marker. The first transform
+      // sends it with a second open, before any model step: a head's Setup waits for it.
+      if (Array.isArray(messages) && !state.markerSent) {
+        state.markerSent = true;
+        await state.opening;
+        await state.connection.open(windowMarker(messages), true).then((reply) => state.window.push(reply));
       }
       if (state.reopen) {
         state.reopen = false;

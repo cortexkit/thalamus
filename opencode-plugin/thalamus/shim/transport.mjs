@@ -229,9 +229,13 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
       }
     })();
   }
-  function open(marker) {
+  // `fresh` posts a new open even when one already succeeded: the first open can come
+  // from the chat hook before any transform has the window, so its marker is sent by a
+  // second open once it's known.
+  function open(marker, fresh = false) {
     if (marker !== undefined) openMarker = { window_marker: marker };
     if (closed) return Promise.reject(failure("closed"));
+    if (fresh) opening = null;
     if (!opening) {
       fence();
       const issued = generation;

@@ -70,6 +70,28 @@ test("a_head_reports_its_first_prompt_only_behind_the_history_opencode_already_h
   shim.forget("session");
 });
 
+test("a_connection_opened_by_the_chat_hook_names_the_window_marker_before_the_first_step", async () => {
+  // The chat hook opens before any transform, with no window to name a marker. A head's
+  // Setup waits for that marker, so the first transform must send it with a second open
+  // before it renders, or the head never gets a view.
+  const opens = [];
+  const shim = createShim({ connect: () => ({
+    open: async (marker, fresh) => { opens.push({ marker, fresh }); return { ...initial(), capture_first: true }; },
+    enqueue() {}, resync() {}, close() {},
+  }) });
+  const prompt = { info: { id: "u2", role: "user", sessionID: "session", time: { created: 9 } }, parts: [{ id: "p9", type: "text", text: "next" }] };
+  shim.message({}, { sessionID: "session" }, { message: prompt.info, parts: prompt.parts });
+  await shim.settled("session");
+  assert.deepEqual(opens, [{ marker: undefined, fresh: undefined }]);
+  const key = { session: "session", message_count: 40, head_cut: { mid: "m", digest: "d", written_at: 1 } };
+  const marker = { info: { id: "c", role: "user", sessionID: "session", time: { created: 1 } }, parts: [{ id: "pc", type: "compaction", cortexkit: key }] };
+  await shim.step({}, "session", [marker, prompt]);
+  assert.deepEqual(opens[1], { marker: key, fresh: true }, "the first transform didn't send the window's marker");
+  await shim.step({}, "session", [marker, prompt]);
+  assert.equal(opens.length, 2, "a later step opened again");
+  shim.forget("session");
+});
+
 test("stalled_user_ingest_inspects_only_new_finished_events", async () => {
   let inspected = 0;
   let latest;

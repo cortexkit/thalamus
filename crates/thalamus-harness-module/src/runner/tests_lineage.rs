@@ -2108,6 +2108,20 @@ async fn a_moved_head_reports_its_adoption_cut_before_setup_runs() {
             "Setup ran before the window start was known"
         );
         let key = h.session_ref();
+        // The chat hook opens before any transform, with no marker: that open answers
+        // without a view rather than failing, since Setup is still held.
+        h.f.runner
+            .open(&key)
+            .await
+            .unwrap_or_else(|refusal| panic!("an open before the marker was refused: {refusal}"));
+        assert!(
+            h.mc.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| call["method"] != "compaction.setup"),
+            "an open without a marker ran Setup"
+        );
         let session = h.f.runner.session(&key).unwrap().unwrap();
         let native = session.host.as_ref().unwrap().native_id.0.clone();
         let marker_key =

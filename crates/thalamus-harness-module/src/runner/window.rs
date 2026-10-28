@@ -232,8 +232,14 @@ impl Runner {
             version: 0,
             edits: Vec::new(),
         };
-        if let (Some(compaction), Some(mut record)) =
-            (self.compaction(), session.compaction.clone())
+        // A head's Setup waits until its plugin names where its window starts, which
+        // an open from the chat hook (before the first transform) can't do. Until then
+        // there's no view to render: the open answers without one, and the plugin's
+        // next open, carrying the window's marker, runs Setup and renders it.
+        let setup_held = session.compaction.is_some()
+            && session.setup_lineage.as_ref() != Some(&session.lineage);
+        if let (Some(compaction), Some(mut record), false) =
+            (self.compaction(), session.compaction.clone(), setup_held)
         {
             let source = self
                 .compaction_source(session_ref, &session)
