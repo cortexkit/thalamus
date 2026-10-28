@@ -1056,6 +1056,41 @@ async fn a_prompt_refused_before_its_first_step_ends_its_turn_and_releases_the_q
         "the queued prompt is posted once the turn ends"
     );
 }
+/// A busy report that no turn follows (the host went idle again and stored nothing
+/// after the last turn it finished) starts an epoch no prompt of ours owns. Once the
+/// host is idle with nothing new in its history, that epoch ends, so a queued prompt
+/// isn't held behind it forever.
+#[tokio::test]
+async fn a_busy_report_no_turn_follows_does_not_hold_the_queue() {
+    let f = Fixture::new().await;
+    let generation = f.runner.begin_stream(&f.handle).await.unwrap();
+    f.runner
+        .ingest(
+            &f.handle,
+            EventStamp {
+                generation,
+                sequence: 1,
+            },
+            json!({"type":"session.status", "properties":{"sessionID":"ses_mock", "status":{"type":"busy"}}}),
+        )
+        .await
+        .unwrap();
+    let lock = f.runner.session(&f.handle).unwrap();
+    assert!(lock.lock().await.checkpoint.active);
+    let mut events = lock.lock().await.events.subscribe();
+    f.mock.state.lock().unwrap().busy = false;
+    f.idle(generation, 2).await;
+    let mut ended = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let AdapterEventKind::TurnEnded { outcome, .. } = event.unwrap().kind {
+            ended.push(outcome);
+        }
+    }
+    assert_eq!(ended, vec![TurnOutcome::Interrupted]);
+    assert!(!lock.lock().await.checkpoint.active);
+    f.send("queued", DeliveryClass::Queue).await;
+    assert_eq!(f.writes(), 1, "the queued prompt is posted");
+}
 #[tokio::test]
 async fn stale_stream_frames_and_nonmonotonic_reports_are_dropped() {
     let f = Fixture::new().await;

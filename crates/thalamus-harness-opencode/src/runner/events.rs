@@ -368,10 +368,28 @@ impl Runner {
                         row["info"]["role"] == "assistant" && row["info"]["parentID"] == *parent
                     })
                 });
+            // An epoch a busy report started, with no prompt of ours behind it, that
+            // ends with the host idle and nothing stored after the last turn it finished:
+            // no turn ran, so no row will come to end it. A person's turn stores its
+            // own message before the host reports busy, so it is never mistaken for this.
+            let no_turn = state.checkpoint.epoch_parent.is_none() && {
+                let last_finished = history.iter().rposition(|row| {
+                    state
+                        .checkpoint
+                        .assistant_baseline
+                        .iter()
+                        .any(|id| row["info"]["id"] == *id)
+                });
+                match last_finished {
+                    Some(index) => index + 1 == history.len(),
+                    None => history.is_empty(),
+                }
+            };
             let outcome = match (state.checkpoint.error, outcome) {
                 (Some(earlier), Some(later)) if earlier == later => Some(later),
-                (None, later) => later,
+                (None, later @ Some(_)) => later,
                 (Some(TurnOutcome::Failed), None) if never_stepped => Some(TurnOutcome::Failed),
+                (None, None) if no_turn => Some(TurnOutcome::Interrupted),
                 _ => None,
             };
             if let Some(outcome) = outcome {
