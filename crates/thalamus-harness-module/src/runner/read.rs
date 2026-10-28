@@ -217,6 +217,32 @@ impl RunMeta {
 /// to retry. A retry delay that is negative or not finite is dropped rather than
 /// clamped. A run in `error` without a decodable record reports nothing, which
 /// readers take as "not reported", not as a permanent failure.
+/// The attested caller's grant on its next send (the `head_sender` group): every mode
+/// with interruption for the owner, the plan's grant for a sender the plan names, and
+/// none for anyone else.
+fn head_sender(
+    binding: &Binding,
+    session: &SessionRecord,
+) -> Option<cortexkit_role_llm_runner::read::HeadSender> {
+    use cortexkit_role_llm_runner::read::HeadSender;
+    let modes = |idle_start: bool| {
+        let mut modes = vec!["tool_result".to_owned(), "steer".to_owned()];
+        if idle_start {
+            modes.push("idle_start".to_owned());
+        }
+        modes
+    };
+    if session.owner.admits(binding) {
+        return Some(HeadSender::for_owner(modes(true)));
+    }
+    let caller = super::delivery::sender(binding).ok()?;
+    session
+        .senders
+        .iter()
+        .find(|sender| sender.module == caller)
+        .map(|sender| HeadSender::new(modes(sender.idle_start), sender.interrupt))
+}
+
 fn last_run_error(run: &RunMeta) -> Option<cortexkit_role_llm_runner::read::LastRunError> {
     use cortexkit_role_llm_runner::read::{LastRunError, RetryAfterSecs};
     if run.state != "error" {
@@ -876,6 +902,9 @@ impl Runner {
         encoded(&entry)
     }
 
+    /// `session.head` for the attested caller: lineage, cut, last run, the session's
+    /// spend (`session_usage`), the next turn's model, and the caller's own send grant
+    /// (`head_sender`).
     pub(super) async fn head(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
         strict_empty(params)?;
         let session_ref = binding.session_ref()?;
@@ -996,7 +1025,65 @@ impl Runner {
             }
             break;
         }
+        if let Some(usage) = self.store.snapshot(&session_ref, |tx| tx.session_usage())? {
+            meta = meta.with_usage(usage);
+        }
+        if let Some(model) = self.head_model(&session_ref, &session)? {
+            meta = meta.with_model(model);
+        }
+        if let Some(sender) = head_sender(binding, &session) {
+            meta = meta.with_sender(sender);
+        }
         Ok(serde_json::to_value(meta).expect("head is JSON"))
+    }
+
+    /// The model the session's next turn uses (`session.head.model`): the one its newest
+    /// user message names, since the person may switch models in their own client, or
+    /// the model the session froze when no user message is in the window. Read from one
+    /// stored row, never from history.
+    fn head_model(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<Option<cortexkit_role_llm_runner::read::HeadModel>, Refusal> {
+        use cortexkit_role_llm_runner::read::HeadModel;
+        let newest = self
+            .store
+            .snapshot(session_ref, |tx| tx.newest_user_raw(&session.lineage))?;
+        let text = |value: &Value| {
+            value
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        if let Some(raw) = newest {
+            let message: Value = serde_json::from_str(&raw)
+                .map_err(|_| Refusal::transient("stored message unreadable"))?;
+            let info = &message["info"];
+            if let (Some(provider), Some(model)) = (
+                text(&info["model"]["providerID"]),
+                text(&info["model"]["modelID"]),
+            ) {
+                let mut head = HeadModel::new(provider, model);
+                if let Some(variant) =
+                    text(&info["variant"]).or_else(|| text(&info["model"]["variant"]))
+                {
+                    head = head.with_variant(variant);
+                }
+                return Ok(Some(head));
+            }
+        }
+        let frozen = session.frozen.get("model").unwrap_or(&Value::Null);
+        Ok(match (text(&frozen["provider"]), text(&frozen["model"])) {
+            (Some(provider), Some(model)) => {
+                let mut head = HeadModel::new(provider, model);
+                if let Some(variant) = text(&frozen["variant"]) {
+                    head = head.with_variant(variant);
+                }
+                Some(head)
+            }
+            _ => None,
+        })
     }
 
     fn run_in(

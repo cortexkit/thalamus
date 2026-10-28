@@ -103,6 +103,7 @@ impl Tx<'_> {
             .is_some_and(|through| entries[0].ordinal <= through);
         for entry in &entries {
             self.tx.execute("UPDATE harness_runner_entry SET run_id=?4,delivered_as=CASE WHEN mid=?3 THEN ?5 ELSE delivered_as END WHERE session_ref=?1 AND lineage=?2 AND ordinal=?6", params![self.session_ref,lineage,mid,run,delivered,entry.ordinal])?;
+            self.count_step(&entry.mid, run, &entry.raw)?;
             summary.fold(entry.ordinal, facts(&parse(&entry.raw)?));
         }
         if rebuild {

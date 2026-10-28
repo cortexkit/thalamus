@@ -1,0 +1,93 @@
+//! A session's durable spend for `session.head`'s `usage` (the `session_usage` group).
+//!
+//! Each finished model step a run owns is counted once, the first time the runner
+//! stores it under a run, in the same transaction as that store, so a head read never
+//! walks history. A step is counted by its message id: entries a later lineage keeps
+//! (after a cut) carry the same id and are never counted twice, and a revert never
+//! takes spend back. History the runner took in without a run, such as an adopted head's
+//! window, was never this runner's spend, so the totals start at the first counted run
+//! (`since`).
+//!
+//! Its own namespace, so an older build that doesn't know these tables still opens the
+//! store.
+use super::*;
+use cortexkit_role_llm_runner::usage::SessionUsage;
+
+pub(crate) const NAMESPACE: &str = "runner_session_usage";
+pub(crate) const VERSION: u32 = 1;
+
+pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
+    if db
+        .migrate(
+            NAMESPACE,
+            &[cortexkit_store::Migration {
+                version: VERSION,
+                statements: "CREATE TABLE harness_runner_usage_step (session_ref TEXT NOT NULL, mid TEXT NOT NULL, PRIMARY KEY(session_ref,mid)) WITHOUT ROWID;
+        CREATE TABLE harness_runner_session_usage (session_ref TEXT PRIMARY KEY, usage TEXT NOT NULL);",
+            }],
+        )?
+        .store_ahead()
+    {
+        return Err("runner session usage schema ahead".into());
+    }
+    Ok(())
+}
+
+impl Tx<'_> {
+    /// Count the step `raw` records, if it is one, under run `run_id`: once per message
+    /// id for the session's lifetime.
+    pub(crate) fn count_step(&self, mid: &str, run_id: &str, raw: &str) -> rusqlite::Result<()> {
+        let value: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let facts = crate::runner::usage::facts(&value);
+        if !facts.step {
+            return Ok(());
+        }
+        self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_usage_step(session_ref,mid) VALUES (?1,?2)",
+            params![self.session_ref, mid],
+        )?;
+        if self.tx.changes() == 0 {
+            return Ok(());
+        }
+        let mut usage = self
+            .session_usage()?
+            .unwrap_or_else(|| SessionUsage::new(run_id));
+        usage.record_step(
+            &facts.provider,
+            &facts.model,
+            facts.variant.as_deref(),
+            facts.usage,
+        );
+        self.tx.execute(
+            "INSERT INTO harness_runner_session_usage(session_ref,usage) VALUES (?1,?2)
+             ON CONFLICT(session_ref) DO UPDATE SET usage=excluded.usage",
+            params![self.session_ref, super::encode(&usage)?],
+        )?;
+        Ok(())
+    }
+
+    /// The newest user message the lineage holds, as stored: one row, never history.
+    pub(crate) fn newest_user_raw(&self, lineage: &str) -> rusqlite::Result<Option<String>> {
+        self.tx
+            .query_row(
+                "SELECT raw FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND role='user' ORDER BY ordinal DESC LIMIT 1",
+                params![self.session_ref, lineage],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    /// The session's spend so far, or `None` before its first counted step.
+    pub(crate) fn session_usage(&self) -> rusqlite::Result<Option<SessionUsage>> {
+        self.tx
+            .query_row(
+                "SELECT usage FROM harness_runner_session_usage WHERE session_ref=?1",
+                params![self.session_ref],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|raw| super::decode(&raw))
+            .transpose()
+    }
+}

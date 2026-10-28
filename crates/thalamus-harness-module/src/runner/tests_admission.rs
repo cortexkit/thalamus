@@ -505,12 +505,18 @@ async fn a_plan_named_sender_reads_the_head_and_no_history() {
     first["plan"]["senders"] = json!([{"module": "magic-context"}]);
     let reply = f.call(&owner(), "session.send", first).await.unwrap();
     let sender = binding_as("magic-context");
-    let head = f.call(&sender, "session.head", json!({})).await.unwrap();
+    let mut head = f.call(&sender, "session.head", json!({})).await.unwrap();
     assert!(head["lineage_id"].is_string(), "{head}");
+    // Each caller is told its own grant: the plan's for the named sender.
     assert_eq!(
-        head,
-        f.call(&owner(), "session.head", json!({})).await.unwrap()
+        head["sender"],
+        json!({"modes": ["tool_result", "steer"], "interrupt": false})
     );
+    let mut owners = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_eq!(owners["sender"]["owner"], true, "{owners}");
+    head.as_object_mut().unwrap().remove("sender");
+    owners.as_object_mut().unwrap().remove("sender");
+    assert_eq!(head, owners);
     for (method, params) in [
         ("session.read", json!({})),
         ("session.resolve", json!({"tag": "§1§"})),

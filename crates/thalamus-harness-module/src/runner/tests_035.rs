@@ -450,7 +450,12 @@ async fn head_reports_the_failed_runs_own_error_class_and_timing_without_its_mes
             "{field}"
         );
     }
-    let wire = head.to_string();
+    // The head's own model and spend name the provider by design; the error must not.
+    let mut public = head.clone();
+    for member in ["model", "usage"] {
+        public.as_object_mut().unwrap().remove(member);
+    }
+    let wire = public.to_string();
     for private in [
         "secret detail",
         "rate_limited",

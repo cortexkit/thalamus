@@ -29,6 +29,7 @@ pub(crate) mod entries;
 pub(crate) mod media;
 pub(crate) mod projections;
 pub(crate) mod records;
+pub(crate) mod session_usage;
 pub(crate) mod transcript;
 pub(crate) mod uploads;
 pub(crate) mod window;
@@ -565,6 +566,7 @@ impl Store {
         user_commands::enable(&store)?;
         media::enable_index(&store)?;
         uploads::enable(&store)?;
+        session_usage::enable(&store)?;
         Ok(Self {
             db: store,
             high_water: None,

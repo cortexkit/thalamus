@@ -676,6 +676,99 @@ async fn many_sends_parentless_and_personal_rows_match_the_full_readers() {
     );
 }
 
+/// `session.head` carries the session's spend (every finished step its runs own, counted
+/// once as it is stored, across runs, `since` naming the first counted run), the model
+/// the newest user message names, and the caller's own send grant.
+#[tokio::test]
+async fn session_head_carries_spend_model_and_the_callers_grant() {
+    let f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let first = first["run_id"].as_str().unwrap().to_owned();
+    let parent = |f: &Fixture, index: usize| {
+        f.host.session(|s| {
+            serde_json::from_str::<Value>(&s.rows[index]).unwrap()["info"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+    };
+    let opus = ("anthropic", "claude-opus-5", None);
+    let first_parent = parent(&f, 0);
+    let one = assistant(
+        "one",
+        Some(&first_parent),
+        "tool-calls",
+        Some(tokens(3, 4, 0, 10, 2)),
+        opus,
+        "a",
+    );
+    f.host.push_raw(&one);
+    f.host.push_raw(&assistant(
+        "two",
+        Some(&first_parent),
+        "stop",
+        Some(tokens(1, 2, 0, 0, 0)),
+        opus,
+        "done",
+    ));
+    let id = f.host.only();
+    f.host.sessions.lock().unwrap().get_mut(&id).unwrap().busy = false;
+    assert_parity(&f, "first run").await;
+    let head = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_eq!(head["usage"]["since"], first, "{head}");
+    assert_eq!(head["usage"]["steps"], 2, "{head}");
+    assert_eq!(head["usage"]["input_tokens"], 4, "{head}");
+    assert_eq!(head["usage"]["cached_input_tokens"], 10, "{head}");
+    assert_eq!(head["usage"]["output_tokens"], 6, "{head}");
+    assert_eq!(
+        head["model"],
+        json!({"provider": "anthropic", "model": "claude-opus-5"})
+    );
+    assert_eq!(
+        head["sender"],
+        json!({"modes": ["tool_result", "steer", "idle_start"], "interrupt": true, "owner": true})
+    );
+    // Reading again counts nothing twice, and neither does storing the same step
+    // again, as a lineage that keeps it after a cut does.
+    assert_eq!(
+        f.call(&owner(), "session.head", json!({})).await.unwrap()["usage"],
+        head["usage"]
+    );
+    f.runner
+        .store
+        .write(&owner().session_ref().unwrap(), |tx| {
+            tx.count_step("one", &first, &one)
+        })
+        .unwrap();
+    assert_eq!(
+        f.call(&owner(), "session.head", json!({})).await.unwrap()["usage"],
+        head["usage"]
+    );
+    // A second run's step adds to the same totals; `since` stays the first run.
+    f.call(&owner(), "session.send", send("again", "second"))
+        .await
+        .unwrap();
+    let second_parent = parent(&f, 3);
+    f.host.push_raw(&assistant(
+        "three",
+        Some(&second_parent),
+        "stop",
+        Some(tokens(5, 1, 0, 0, 0)),
+        opus,
+        "again",
+    ));
+    f.host.sessions.lock().unwrap().get_mut(&id).unwrap().busy = false;
+    assert_parity(&f, "second run").await;
+    let head = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_eq!(head["usage"]["since"], first, "{head}");
+    assert_eq!(head["usage"]["steps"], 3, "{head}");
+    assert_eq!(head["usage"]["input_tokens"], 9, "{head}");
+    assert_eq!(head["usage"]["output_tokens"], 7, "{head}");
+}
+
 #[tokio::test]
 async fn usage_zero_absent_and_by_model_agree_on_status_and_result() {
     let f = fixture();

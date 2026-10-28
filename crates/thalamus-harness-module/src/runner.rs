@@ -186,6 +186,10 @@ pub const GROUPS: &[&str] = &[
     // emitted before `submit_result` may already have run; only later calls are skipped.
     groups::SUBMIT_STREAMED_SIBLINGS,
     groups::STRUCTURED_OUTPUT_PER_SESSION,
+    // The session's spend, counted once per step as it is stored (`store::session_usage`).
+    groups::SESSION_USAGE,
+    // The caller's own send grant, from the session's plan.
+    groups::HEAD_SENDER,
 ];
 
 /// The role ops served, which are exactly the ops of [`GROUPS`] plus the required ones.

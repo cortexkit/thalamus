@@ -321,6 +321,9 @@ impl Tx<'_> {
                 ],
             )?;
             self.tx.execute("INSERT OR IGNORE INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4)", params![self.session_ref,input.mid,ordinal,input.written_at])?;
+            if let Some(run) = input.run_id {
+                self.count_step(input.mid, run, input.raw)?;
+            }
             #[cfg(test)]
             visit(|v| {
                 v.written_rows += 1;
