@@ -18,6 +18,11 @@ pub struct PageRequest {
     pub limit: i64,
     pub claim: Option<TranscriptClaim>,
     pub accepts_outside_window: bool,
+    /// A page around this message: it and up to `limit` numbered messages before and
+    /// after it.
+    pub around_message_id: Option<String>,
+    /// A page of up to `limit` numbered messages after this ordinal, oldest first.
+    pub after_ordinal: Option<i64>,
 }
 
 impl PageRequest {
@@ -82,6 +87,39 @@ impl PageRequest {
                 "messageOrdinal cannot be combined with beforeOrdinal, beforeCursor or claim",
             ));
         }
+        let around_message_id = match params.get("aroundMessageId") {
+            None => None,
+            Some(Value::String(mid)) if !mid.is_empty() => Some(mid.clone()),
+            Some(_) => return Err(invalid("aroundMessageId must be a non-empty string")),
+        };
+        let after_ordinal = match params.get("afterOrdinal") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_i64()
+                    .filter(|ordinal| *ordinal >= 0 && *ordinal < i64::MAX)
+                    .ok_or_else(|| {
+                        invalid("afterOrdinal must be an integer >= 0 and < i64::MAX")
+                    })?,
+            ),
+        };
+        // Each position form names one page: a read around a message or after an ordinal
+        // takes no other position, no claim and no activity token.
+        let others = message_ordinal.is_some()
+            || requested_before_ordinal.is_some()
+            || before_cursor.is_some()
+            || claim.is_some()
+            || activity_token.is_some();
+        if around_message_id.is_some() && (others || after_ordinal.is_some()) {
+            return Err(invalid(
+                "aroundMessageId cannot be combined with messageOrdinal, beforeOrdinal, beforeCursor, afterOrdinal, claim or activityToken",
+            ));
+        }
+        if after_ordinal.is_some() && others {
+            return Err(invalid(
+                "afterOrdinal cannot be combined with messageOrdinal, beforeOrdinal, beforeCursor, claim or activityToken",
+            ));
+        }
         let before_ordinal =
             transcript_page_before_ordinal(message_ordinal, requested_before_ordinal);
         let limit = if message_ordinal.is_some() {
@@ -116,6 +154,8 @@ impl PageRequest {
             limit,
             claim,
             accepts_outside_window,
+            around_message_id,
+            after_ordinal,
         })
     }
 }

@@ -256,6 +256,16 @@ pub trait TranscriptSource: Send + Sync {
     /// unnumbered history; ordinary newest app pages filter it out themselves.
     async fn older(&self, anchor: &Anchor, limit: u32) -> Result<HistoryPage, ReadError>;
     async fn newer(&self, from_mid: &str, limit: u32) -> Result<HistoryPage, ReadError>;
+    /// The numbered message `mid` with up to `limit` numbered messages before and after
+    /// it. `None` when the current history line holds no numbered message `mid`.
+    /// Bounded: one lookup of the message and one read of the range.
+    async fn around(&self, _mid: &str, _limit: u32) -> Result<Option<Positioned>, ReadError> {
+        Err(unsupported("aroundMessageId"))
+    }
+    /// Up to `limit` numbered messages after `ordinal`, oldest first.
+    async fn after(&self, _ordinal: u64, _limit: u32) -> Result<Positioned, ReadError> {
+        Err(unsupported("afterOrdinal"))
+    }
     /// Exact reads use full content, with none of the display summary budgets.
     async fn exact(&self, anchor: &Anchor) -> Result<Option<Row>, ReadError>;
     /// Prove that the held message ID still names a row with an ordinal.
@@ -273,6 +283,26 @@ pub trait TranscriptSource: Send + Sync {
     fn activity_feed_live(&self) -> bool {
         true
     }
+}
+
+/// A page read from a position: around a message, or after an ordinal.
+#[derive(Debug, Clone)]
+pub struct Positioned {
+    pub page: HistoryPage,
+    /// The ordinal of the message a page around a message was read around.
+    pub anchor: Option<u64>,
+    /// The ordinal of the history line's newest numbered message when the page was read;
+    /// `None` when it has none.
+    pub newest: Option<u64>,
+}
+
+/// The refusal for a page form this session's source can't serve, naming the field.
+pub fn unsupported(field: &str) -> ReadError {
+    ReadError::new(
+        "unsupported",
+        format!("this session's runner can't serve {field} pages"),
+    )
+    .with_detail(json!({"field": field}))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -387,6 +417,9 @@ impl TranscriptReader {
                 decorate(&mut reply, &head, source);
                 return Ok(reply);
             }
+        }
+        if request.around_message_id.is_some() || request.after_ordinal.is_some() {
+            return self.read_positioned(source, &request).await;
         }
         if let Some(ordinal) = request.message_ordinal {
             let head = source.head().await.unwrap_or_default();
@@ -590,6 +623,55 @@ impl TranscriptReader {
             self.activity
                 .attach_unstable_transcript_activity_discard(&request.session_id, &mut reply);
         }
+        decorate(&mut reply, &head, source);
+        Ok(reply)
+    }
+
+    /// A page around a message (`aroundMessageId`) or after an ordinal (`afterOrdinal`).
+    /// Both carry `nextBeforeOrdinal` for older pages, and `nextAfterOrdinal` for newer
+    /// ones until a page ends at the newest message, which says `reachedNewest`.
+    async fn read_positioned(
+        &self,
+        source: &dyn TranscriptSource,
+        request: &PageRequest,
+    ) -> Result<Value, ReadError> {
+        let head = source.head().await?;
+        let limit = request.limit as u32;
+        let version = head
+            .claim_version()
+            .unwrap_or_else(|| self.activity.ensure_transcript_version(&request.session_id));
+        let positioned = if let Some(mid) = request.around_message_id.as_deref() {
+            match source.around(mid, limit).await? {
+                Some(positioned) => positioned,
+                None => {
+                    return Err(ReadError::new(
+                        "message_not_found",
+                        format!("message {mid} is not in this version of the transcript"),
+                    )
+                    .with_detail(json!({"version": version})))
+                }
+            }
+        } else {
+            let ordinal = request.after_ordinal.expect("checked by the caller") as u64;
+            source.after(ordinal, limit).await?
+        };
+        // The page ends at its last message; an empty page (limit 0) ends where it began.
+        let end = positioned
+            .page
+            .rows
+            .last()
+            .and_then(|row| row.ordinal)
+            .or(positioned.anchor)
+            .or(request.after_ordinal.map(|after| after as u64));
+        let mut reply = map_page(positioned.page, &head, false, None)?;
+        if let Some(ordinal) = positioned.anchor {
+            reply["anchorOrdinal"] = json!(ordinal);
+        }
+        match (end, positioned.newest) {
+            (Some(end), Some(newest)) if end < newest => reply["nextAfterOrdinal"] = json!(end),
+            _ => reply["reachedNewest"] = json!(true),
+        }
+        reply["version"] = json!(version);
         decorate(&mut reply, &head, source);
         Ok(reply)
     }

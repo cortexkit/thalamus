@@ -30,8 +30,8 @@ use thalamus_app_reader::{
     broca_entries,
     display_events::{self, DisplayInput},
     source::{
-        Anchor, Attachments, Head, HistoryPage, InputCapability, ReadError, Row, SendGrant,
-        TranscriptSource,
+        Anchor, Attachments, Head, HistoryPage, InputCapability, Positioned, ReadError, Row,
+        SendGrant, TranscriptSource,
     },
 };
 use tokio::sync::{broadcast, watch};
@@ -1670,6 +1670,73 @@ impl TranscriptSource for BrocaSource {
         .expect("Broca cursor serializes");
         self.older(&Anchor::Cursor(cursor), limit).await
     }
+    async fn around(&self, mid: &str, limit: u32) -> Result<Option<Positioned>, ReadError> {
+        // The message is found by its id through the runner's history, one row.
+        if self.describe().await.is_some_and(|describe| {
+            !describe.declares("host_history") && !describe.declares("history_display")
+        }) {
+            return Err(thalamus_app_reader::source::unsupported("aroundMessageId"));
+        }
+        let head = self.window_head().await?;
+        let entry = match self.anchor_entry(&head, &Anchor::Mid(mid.into())).await {
+            Ok(entry) => entry,
+            // The runner knows no such message, or the one it found isn't this one.
+            Err(error) if matches!(error.code, "unknown_mid" | "cursor_expired") => None,
+            Err(error) => return Err(error),
+        };
+        let first = head.first_ordinal.unwrap_or(0);
+        let (Some(ordinal), Some(last)) = (
+            entry.and_then(|entry| entry["ordinal"].as_u64()),
+            head.last_ordinal,
+        ) else {
+            return Ok(None);
+        };
+        // A message below this history line's first ordinal, or not yet numbered, is not
+        // in this version of the transcript.
+        if ordinal < first || ordinal > last {
+            return Ok(None);
+        }
+        let from = ordinal.saturating_sub(u64::from(limit)).max(first);
+        let end = ordinal
+            .saturating_add(u64::from(limit))
+            .saturating_add(1)
+            .min(last.saturating_add(1));
+        let snapshot = self.numbered_window(head, from, end).await?;
+        Ok(Some(Positioned {
+            page: snapshot.page(0, snapshot.rows.len()),
+            anchor: Some(ordinal),
+            newest: Some(last),
+        }))
+    }
+    async fn after(&self, ordinal: u64, limit: u32) -> Result<Positioned, ReadError> {
+        let head = self.window_head().await?;
+        let newest = head.last_ordinal;
+        let from = ordinal
+            .saturating_add(1)
+            .max(head.first_ordinal.unwrap_or(0));
+        let Some(last) = newest.filter(|last| from <= *last && limit > 0) else {
+            return Ok(Positioned {
+                page: HistoryPage {
+                    rows: Vec::new(),
+                    older: None,
+                    newer: None,
+                    history_version: head.history_version,
+                    lineage_id: head.lineage_id.clone(),
+                },
+                anchor: None,
+                newest,
+            });
+        };
+        let end = from
+            .saturating_add(u64::from(limit))
+            .min(last.saturating_add(1));
+        let snapshot = self.numbered_window(head, from, end).await?;
+        Ok(Positioned {
+            page: snapshot.page(0, snapshot.rows.len()),
+            anchor: None,
+            newest,
+        })
+    }
     async fn exact(&self, anchor: &Anchor) -> Result<Option<Row>, ReadError> {
         let head = self.window_head().await?;
         let entry = self.anchor_entry(&head, anchor).await?;
@@ -2243,6 +2310,107 @@ mod tests {
                 .code,
             "cursor_expired"
         );
+    }
+
+    /// A page around a message reads it and its numbered neighbours in one bounded read;
+    /// pages after an ordinal walk forward to the newest message. A message the runner
+    /// doesn't know, or one outside the numbered history, is not in this version.
+    #[tokio::test]
+    async fn pages_open_around_a_message_and_walk_forward() {
+        let route = FakeRoute::new();
+        *route.describe.lock().unwrap() = Some(describe_with(&["history_display"]));
+        let source = BrocaSource::new(resolved(), route.clone());
+        let mids = |page: &HistoryPage| {
+            page.rows
+                .iter()
+                .map(|row| row.mid.clone())
+                .collect::<Vec<_>>()
+        };
+        let around = source.around("m21", 1).await.unwrap().unwrap();
+        assert_eq!((around.anchor, around.newest), (Some(21), Some(22)));
+        assert_eq!(mids(&around.page), ["m20", "m21", "m22"]);
+        let alone = source.around("m22", 0).await.unwrap().unwrap();
+        assert_eq!(mids(&alone.page), ["m22"]);
+        assert!(source.around("never-written", 1).await.unwrap().is_none());
+        assert!(
+            source.around("old-a", 1).await.unwrap().is_none(),
+            "unnumbered"
+        );
+        route.anchor_replies.lock().unwrap().insert(
+            "gone".into(),
+            Err(ReadError::new("unknown_mid", "no such message")),
+        );
+        assert!(source.around("gone", 1).await.unwrap().is_none());
+        assert_eq!(mids(&source.after(20, 1).await.unwrap().page), ["m21"]);
+        assert_eq!(
+            mids(&source.after(20, 5).await.unwrap().page),
+            ["m21", "m22"]
+        );
+        assert!(source.after(22, 5).await.unwrap().page.rows.is_empty());
+
+        // On the wire: the anchor's ordinal, both directions' next positions, the end.
+        let reader = TranscriptReader::default();
+        let around = reader
+            .read(
+                Some(source.as_ref()),
+                json!({"session":"s1", "aroundMessageId":"m21", "limit":0}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(around["anchorOrdinal"], 21, "{around}");
+        assert_eq!(around["messages"][0]["messageId"], "m21");
+        assert_eq!(around["nextBeforeOrdinal"], 21, "{around}");
+        assert_eq!(around["nextAfterOrdinal"], 21, "{around}");
+        assert_eq!(around["version"], "history:7:lineage:cut-a");
+        let newer = reader
+            .read(
+                Some(source.as_ref()),
+                json!({"session":"s1", "afterOrdinal":21, "limit":10}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(newer["messages"][0]["messageId"], "m22");
+        assert_eq!(newer["reachedNewest"], true, "{newer}");
+        assert!(newer.get("nextAfterOrdinal").is_none());
+        let missing = reader
+            .read(
+                Some(source.as_ref()),
+                json!({"session":"s1", "aroundMessageId":"never-written", "limit":3}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, "message_not_found");
+        assert_eq!(
+            missing.detail,
+            Some(json!({"version": "history:7:lineage:cut-a"}))
+        );
+        for mixed in [
+            json!({"session":"s1", "aroundMessageId":"m21", "beforeOrdinal":21}),
+            json!({"session":"s1", "aroundMessageId":"m21", "afterOrdinal":20}),
+            json!({"session":"s1", "afterOrdinal":20, "messageOrdinal":21}),
+        ] {
+            let refused = reader
+                .read(Some(source.as_ref()), mixed.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, "invalid_request", "{mixed}");
+        }
+    }
+
+    /// A runner whose description declares no history (the fake's default) can't find a
+    /// message by its id.
+    #[tokio::test]
+    async fn a_runner_without_history_refuses_a_page_around_a_message() {
+        let source = BrocaSource::new(resolved(), FakeRoute::new());
+        let refused = TranscriptReader::default()
+            .read(
+                Some(source.as_ref()),
+                json!({"session":"s1", "aroundMessageId":"m21", "limit":1}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "unsupported");
+        assert_eq!(refused.detail, Some(json!({"field": "aroundMessageId"})));
     }
 
     #[tokio::test]
