@@ -618,7 +618,7 @@ impl Subject {
             serde_json::from_slice(&std::fs::read(root.join(format!("{id}.json"))).map_err(error)?)
                 .map_err(error)?;
         // The principal and scope in the bind are produced by the daemon, not injected into the runner.
-        let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":root.join("project"),"harness":"opencode","session":session},"consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":id},"ref":"conformance","scope_epoch":1}});
+        let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":root.join("project"),"harness":"opencode","session":native::bound_name(session)},"consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":id},"ref":"conformance","scope_epoch":1}});
         let route = route::Route::open(&root.join("runtime/subc-connection.json"), request).await?;
         self.captures.lock().unwrap().routed(session, root)?;
         Ok(route)
@@ -913,6 +913,71 @@ impl LlmRunnerSubject for Subject {
         stamp: &RouteStamp,
     ) -> Result<route::Route, HarnessError> {
         self.bound(handle, session, stamp).await
+    }
+    /// A head's plan is the plan a first send carries; the alternate one asks the tool
+    /// provider for its tools with other params, which gives it another identity.
+    fn host_plan(&self, _session: &str, alternate: bool) -> Option<Map<String, Value>> {
+        let mut plan = self.plan();
+        if alternate {
+            plan["tool_items"][0]["params"] = json!({"plan_variant": "alternate"});
+        }
+        plan.as_object().cloned()
+    }
+    /// Starts the session the way a person's own OpenCode does: OpenCode's import seeds
+    /// an empty session into the head folder, `harness.host_start` starts the head with
+    /// `plan` (as core starts a head), and the person's turn, if any, goes straight to the
+    /// head's OpenCode, not through the role.
+    async fn start_host_session(
+        &self,
+        handle: &Instance,
+        session: &str,
+        plan: &Map<String, Value>,
+        prompt: Option<&str>,
+    ) -> Result<(), HarnessError> {
+        use cortexkit_role_llm_runner_conformance::RunnerRoute as _;
+        let native = native::bound_name(session);
+        native::seed_head(&handle.root, &self.opencode, &native)?;
+        let model = self.model(session);
+        let route = self.bound(handle, session, &self.owner_stamp()).await?;
+        let started = route
+            .request(
+                "harness.host_start",
+                json!({"send_id": format!("host-start-{native}"), "plan": plan,
+                    "model": {"provider": "conformance", "model": model}}),
+            )
+            .await
+            .map_err(|failure| error(failure.message))?;
+        if let cortexkit_role_llm_runner_conformance::Reply::Error(body) = started {
+            return Err(error(format!("harness.host_start refused: {body:?}")));
+        }
+        if let Some(prompt) = prompt {
+            native::person_turn(
+                &handle.root,
+                session,
+                prompt,
+                &json!({"providerID": "conformance", "modelID": model}),
+            )
+            .await?;
+            // The turn has started once the runner holds it as a run: OpenCode stores the
+            // message first, and the plugin reports it to the runner afterwards.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                let head = route
+                    .request("session.head", json!({}))
+                    .await
+                    .map_err(|failure| error(failure.message))?;
+                if let cortexkit_role_llm_runner_conformance::Reply::Response(head) = head {
+                    if head["last_run_state"]["run_id"].is_string() {
+                        break;
+                    }
+                }
+                if tokio::time::Instant::now() > deadline {
+                    return Err(error("the runner never started the person's turn as a run"));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        Ok(())
     }
     fn send_fields(&self, session: &str, first: bool) -> Map<String, Value> {
         if first {
@@ -1326,9 +1391,9 @@ fn declared_groups_are_exactly_the_runner_advertised_ones() {
     );
     assert_eq!(declared.len(), groups.len() - 2);
     // Unadvertised groups stay undeclared, so their cases skip by name.
-    for absent in [Capability::Adopt, Capability::ModelView] {
-        assert!(!advertised(groups).contains(&absent));
-    }
+    assert!(!advertised(groups).contains(&Capability::ModelView));
+    // The runner serves adopt for heads, and the adapter starts host sessions for it.
+    assert!(advertised(groups).contains(&Capability::Adopt));
     // The runner hosts a compaction provider, so the compaction group is declared.
     assert!(advertised(groups).contains(&Capability::Compaction));
     assert!(advertised(groups).contains(&Capability::UserCommands));

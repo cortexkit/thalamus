@@ -7,9 +7,22 @@ use std::path::{Path, PathBuf};
 fn error(e: impl std::fmt::Display) -> HarnessError {
     HarnessError::new(e.to_string())
 }
+/// The session a kit session's route is bound to. The adopt cases start their sessions
+/// the way a person's own OpenCode does, and a head's route is bound to its native
+/// OpenCode session id, which OpenCode requires to start with `ses`. Those sessions are
+/// bound as `ses_<kit name>`; every other session keeps the kit's name.
+pub fn bound_name(session: &str) -> String {
+    if session.starts_with("cf-adopt-") {
+        format!("ses_{session}")
+    } else {
+        session.to_owned()
+    }
+}
+
 pub fn session(root: &Path, name: &str) -> Result<Value, HarnessError> {
+    let name = bound_name(name);
     let binding = thalamus_harness_module::runner::Binding {
-        identity: subc_protocol::BindIdentity::new(root.join("project"), "opencode", name),
+        identity: subc_protocol::BindIdentity::new(root.join("project"), "opencode", &name),
         principal: None,
         stamp: None,
         role_versions: None,
@@ -173,10 +186,11 @@ impl HostApi {
         let native = record["host"]["native_id"]
             .as_str()
             .ok_or_else(|| error("session has no native id"))?;
+        // A head's folder carries its native session id, which has an underscore.
         if !launch.starts_with("launch-")
             || !launch
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
             return Err(error("invalid private host directory"));
         }
@@ -215,6 +229,36 @@ impl HostApi {
     async fn request(&self, method: &str, suffix: &str, body: &str) -> Result<Value, HarnessError> {
         self.request_path(method, &format!("/session/{}/{suffix}", self.native), body)
             .await
+    }
+
+    /// A request whose answer is only its status, such as `prompt_async`'s 204.
+    async fn request_status(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> Result<(), HarnessError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", self.port))
+            .await
+            .map_err(error)?;
+        stream.write_all(format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic {}\r\nx-opencode-directory: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", self.authorization, self.project.display(), body.len()).as_bytes()).await.map_err(error)?;
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            stream.read_to_end(&mut response),
+        )
+        .await
+        .map_err(|_| error(format!("private OpenCode {method} {path} timed out")))?
+        .map_err(error)?;
+        if response.starts_with(b"HTTP/1.1 200") || response.starts_with(b"HTTP/1.1 204") {
+            Ok(())
+        } else {
+            let status = String::from_utf8_lossy(&response[..response.len().min(200)]).into_owned();
+            Err(error(format!(
+                "private OpenCode {method} {path} answered {status}"
+            )))
+        }
     }
 
     async fn request_path(
@@ -856,6 +900,123 @@ async fn attribution_fixture_uses_native_no_reply_and_observes_append() {
     assert_eq!(ordinal, 1);
     assert_eq!(messages[1]["parts"][0]["text"], marker);
     assert!(marker.starts_with("UNATTRIBUTED_NATIVE_IMPORT_"));
+}
+
+/// Seeds the database a head instance resumes: OpenCode's own `import` writes an empty
+/// session with id `native`, in the scratch project, into a person's data folder, and the
+/// database is copied into the module's head folder for that session, as a head's seeding
+/// step leaves it before `harness.host_start`.
+pub fn seed_head(root: &Path, opencode: &Path, native: &str) -> Result<(), HarnessError> {
+    let person = root.join(format!("person-{native}"));
+    for dir in ["", "home", "config", "data", "state", "cache", "tmp"] {
+        crate::crash::private_dir(&person.join(dir))?;
+    }
+    let project = root.join("project");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(error)?
+        .as_millis() as u64;
+    let export = json!({
+        "info": {"id": native, "slug": "conformance-host", "projectID": "global",
+            "directory": project, "title": "conformance host session", "version": "1.18.35",
+            "time": {"created": now, "updated": now}},
+        "messages": [],
+    });
+    let file = person.join("export.json");
+    std::fs::write(&file, export.to_string()).map_err(error)?;
+    let imported = std::process::Command::new(opencode)
+        .arg("import")
+        .arg(&file)
+        .current_dir(&project)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", person.join("home"))
+        .env("XDG_CONFIG_HOME", person.join("config"))
+        .env("XDG_DATA_HOME", person.join("data"))
+        .env("XDG_STATE_HOME", person.join("state"))
+        .env("XDG_CACHE_HOME", person.join("cache"))
+        .env("TMPDIR", person.join("tmp"))
+        .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
+        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+        .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true")
+        .env("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true")
+        .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .map_err(error)?;
+    let stdout = String::from_utf8_lossy(&imported.stdout);
+    if !imported.status.success() || !stdout.contains(&format!("Imported session: {native}")) {
+        return Err(error(format!(
+            "opencode import of {native} failed ({}): {stdout} {}",
+            imported.status,
+            String::from_utf8_lossy(&imported.stderr)
+        )));
+    }
+    let source = std::fs::read_dir(person.join("data/opencode"))
+        .map_err(error)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            name.starts_with("opencode") && name.ends_with(".db")
+        })
+        .ok_or_else(|| error("opencode import wrote no database"))?;
+    let head = root
+        .join("data/cortexkit/thalamus-harness")
+        .join(format!("launch-head-{native}"));
+    for dir in [head.clone(), head.join("data"), head.join("data/opencode")] {
+        crate::crash::private_dir(&dir)?;
+    }
+    Connection::open(&source)
+        .map_err(error)?
+        .execute(
+            "VACUUM INTO ?1",
+            [head
+                .join("data/opencode/opencode.db")
+                .to_string_lossy()
+                .as_ref()],
+        )
+        .map_err(error)?;
+    Ok(())
+}
+
+/// The person types `prompt` into the head's own OpenCode, as their attached app would:
+/// OpenCode starts the turn itself, through `prompt_async`, which answers before the turn
+/// ends. Returns once OpenCode holds the person's message.
+pub async fn person_turn(
+    root: &Path,
+    name: &str,
+    prompt: &str,
+    model: &Value,
+) -> Result<(), HarnessError> {
+    let api = HostApi::open(root, name)?;
+    let body = json!({"parts": [{"type": "text", "text": prompt}], "model": model}).to_string();
+    api.request_status(
+        "POST",
+        &format!("/session/{}/prompt_async", api.native),
+        &body,
+    )
+    .await?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let messages = api.request("GET", "message", "").await?;
+        let held = messages.as_array().is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message["info"]["role"] == "user"
+                    && message["parts"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(|part| part["text"] == prompt))
+            })
+        });
+        if held {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() > deadline {
+            return Err(error("the head never stored the person's message"));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 #[cfg(test)]
