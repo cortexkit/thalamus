@@ -187,7 +187,7 @@ const [origin, token, sessionID, raw] = process.argv.slice(1);
 const settings = { origin, token };
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 const held = deferred(), release = deferred(), acked = deferred(), resumed = deferred(), warm = deferred();
-let watches = 0, acknowledgements = 0, racing = false, holding = false, ack, cut, connection;
+let watches = 0, acknowledgements = 0, racing = false, holding = false, released = false, ack, cut, connection;
 setTimeout(() => { console.error('cut ACK race did not finish'); process.exit(1); }, 10000).unref();
 const admission = await fetch(origin + '/bridge/v2/admit', {
   method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -198,7 +198,7 @@ assert.equal((await admission.json()).decision, 'allow');
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (...args) => {
   const path = new URL(args[0]).pathname;
-  if (path.endsWith('/batch') && racing) await held.promise;
+  if (path.endsWith('/batch') && racing) { await held.promise; released = true; }
   if (path.endsWith('/watch')) {
     watches++;
     if (holding) resumed.resolve(Number(new URL(args[0]).searchParams.get('after_seq')));
@@ -217,7 +217,10 @@ globalThis.fetch = async (...args) => {
 const shim = createShim({ connect: (options, id, callbacks) => {
   connection = connect(options, id, { ...callbacks, acknowledge: reply => {
     callbacks.acknowledge(reply);
-    if (++acknowledgements === 1) warm.resolve(); else { ack = reply; acked.resolve(); }
+    // The warm-up step can be acknowledged more than once (its render report goes in a
+    // later batch), so the raced acknowledgement is the first after the held batch went.
+    if (++acknowledgements === 1) warm.resolve();
+    else if (released && !ack) { ack = reply; acked.resolve(); }
   } });
   return connection;
 } });
