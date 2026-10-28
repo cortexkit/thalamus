@@ -273,4 +273,45 @@ mod tests {
         attach(&mut reply, None);
         assert!(reply.get("queuedSends").is_none() && reply.get("queuedSendsTruncated").is_none());
     }
+
+    /// The published sample set's synthetic `unsent` file is exactly what this list
+    /// produces for the same three sends, so the phone pins the module's own shape.
+    #[test]
+    fn the_published_unsent_sample_is_what_the_list_produces() {
+        let q = queue();
+        let send = |id: &str, effect: &str, at: i64| Queued {
+            session: "ses".into(),
+            client_message_id: id.into(),
+            harness: Some("opencode".into()),
+            send_id: effect.into(),
+            accepted_at: at,
+            steer_until: None,
+        };
+        let (a, b, c) = (
+            "00000000-0000-4000-8000-00000000000a",
+            "00000000-0000-4000-8000-00000000000b",
+            "00000000-0000-4000-8000-00000000000c",
+        );
+        q.queue(&send(a, "app-synthetic-a", 1_792_522_200_000))
+            .unwrap();
+        q.queue(&send(b, "app-synthetic-b", 1_793_213_401_000))
+            .unwrap();
+        q.queue(&send(c, "app-synthetic-c", 1_793_213_402_000))
+            .unwrap();
+        assert!(q
+            .unsent("ses", a, "hold_expired", 1_793_213_400_000)
+            .unwrap());
+        assert!(q.unsent("ses", b, "not_sent", 1_793_213_460_000).unwrap());
+        let mut notice = json!({});
+        attach(&mut notice, q.list("ses", 1_793_213_500_000).unwrap());
+        let published: Value = serde_json::from_slice(
+            &std::fs::read(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../thalamus-app-reader/test-vectors/phone-reader-queued-sends-v1/10-unsent-entries.synthetic.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(notice, published);
+    }
 }

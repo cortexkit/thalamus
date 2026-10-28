@@ -6,8 +6,8 @@
 //! `to_model` and the provider's own block as `raw`, which Broca echoes back to the
 //! provider. It has no text for the model or the person and no runner tag. The
 //! samples under `thalamus-app-reader/tests/fixtures/broca/provider-fallback-1028/`
-//! are Broca's real serve-path replies on a synthetic session; every check below
-//! goes through the production decode functions.
+//! are Broca's real serve-path replies on a synthetic session; the decoding checks
+//! below go through the production decode functions.
 //!
 //! Covered paths: raw `session.read` entry decoding in both media modes
 //! (`broca_entries::rows`), and the served newest page, claim and exact read

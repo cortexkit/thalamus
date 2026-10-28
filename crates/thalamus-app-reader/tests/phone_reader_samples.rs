@@ -399,6 +399,89 @@ fn the_recorded_no_runner_refusals_name_no_runner_and_the_upload_lands() {
         .ends_with("/.cortexkit/uploads/2026-10-28/probe-head-note.txt"));
 }
 
+/// Queued and unsent app sends, recorded through the production module plus one
+/// synthetic file. Its README lists what each case shows.
+#[test]
+fn the_queued_send_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-queued-sends-v1", 55);
+}
+
+/// The properties the queued-send recording shows: both sends listed `queued` while
+/// waiting and gone once delivered; an opted-in watch gets bare list notices ending in
+/// `[]`, a plain watch gets none but its claim answers carry the list; and both stored
+/// user rows echo their `clientMessageId`.
+#[test]
+fn the_recorded_queued_sends_are_listed_until_delivered() {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/phone-reader-queued-sends-v1");
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap()
+    };
+    let states = |value: &serde_json::Value| -> Vec<String> {
+        value["queuedSends"]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| entry["state"].as_str().unwrap().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let first = read("04-send-first.request.json")["clientMessageId"].clone();
+    let second = read("05-send-second.request.json")["clientMessageId"].clone();
+    for name in [
+        "06-newest-page-while-queued.json",
+        "07-details-while-queued.json",
+    ] {
+        let result = &read(name)["result"];
+        assert_eq!(states(result), ["queued", "queued"], "{name}");
+        assert_eq!(result["queuedSends"][0]["clientMessageId"], first, "{name}");
+        assert_eq!(
+            result["queuedSends"][1]["clientMessageId"], second,
+            "{name}"
+        );
+    }
+    for name in [
+        "08-newest-page-after-delivery.json",
+        "09-details-after-delivery.json",
+    ] {
+        assert!(read(name)["result"].get("queuedSends").is_none(), "{name}");
+    }
+    let echoed: Vec<serde_json::Value> = read("08-newest-page-after-delivery.json")["result"]
+        ["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row.get("clientMessageId").cloned())
+        .collect();
+    assert_eq!(echoed, [first, second]);
+    let bare = |prefix: &str, count: usize| -> Vec<serde_json::Value> {
+        (1..=count)
+            .map(|index| read(&format!("{prefix}.notice-{index}.json")))
+            .filter(|notice| {
+                notice
+                    .as_object()
+                    .is_some_and(|o| o.len() == 1 && o.contains_key("queuedSends"))
+            })
+            .collect()
+    };
+    let opted = bare("02-transcript-watch-opted-in", 8);
+    assert_eq!(
+        opted
+            .iter()
+            .map(|notice| states(notice).len())
+            .collect::<Vec<_>>(),
+        [1, 2, 1, 0]
+    );
+    assert_eq!(opted.last().unwrap()["queuedSends"], serde_json::json!([]));
+    assert!(bare("03-transcript-watch-plain", 4).is_empty());
+    assert_eq!(
+        states(&read("03-transcript-watch-plain.notice-2.json")),
+        ["queued"]
+    );
+}
+
 /// The phone's project uploads, recorded through the production module. Its README
 /// lists what each case shows.
 #[test]
