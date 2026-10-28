@@ -31,7 +31,7 @@ use thalamus_harness::contract::{
 use thalamus_harness::ledger::{DeliveryRequest, Receipt};
 use thalamus_harness::read_surface::{ReadError, Usage};
 
-/// The parameters ck-mc's live first pass sends to `session.read`, which these pages
+/// The parameters Magic Context's live first pass sends to `session.read`, which these pages
 /// repeat so the offline and live pages carry the same bytes.
 const READ_MAX_BYTES: u64 = 1_048_576;
 
