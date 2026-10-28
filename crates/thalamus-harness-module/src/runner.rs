@@ -172,7 +172,8 @@ pub const GROUPS: &[&str] = &[
     // session moved in from standalone Magic Context keeps its tag numbers.
     groups::TAG_CHECKPOINT,
     // A moved session's lineage starts at its certified message count, from the move's
-    // marker key or its Setup checkpoint; native marker keys carry both counters, and
+    // marker key or its Setup checkpoint; native marker keys carry `message_count` and
+    // `head_cut` beside the tag checkpoint, and
     // uncounted rows (llm-runner §4.8) are never served.
     groups::MESSAGE_CHECKPOINT,
     groups::USER_COMMANDS,

@@ -798,8 +798,9 @@ pub(super) fn marker_key_adoption(
         .find_map(|part| key_adoption(&part["cortexkit"], native_session))
 }
 
-/// Only a key written for this session and carrying both counters is an adoption cut: a
-/// fork's copied key names its parent, and a missing counter never reads as 0.
+/// Only a key written for this session and carrying both `message_count` and `head_cut`
+/// is an adoption cut: a fork's copied key names its parent, and a key missing either
+/// is no adoption cut, never a count of 0.
 pub(super) fn key_adoption(
     key: &Value,
     native_session: &str,
@@ -826,9 +827,9 @@ mod adoption_tests {
             {"id":"prt_c","type":"compaction","auto":false,"cortexkit":key}]})
     }
 
-    /// Only a key written for this session with both counters is an adoption cut: a
-    /// fork's copied key names its parent, and a key missing either counter never
-    /// reads as 0 (llm-runner §9.6).
+    /// Only a key written for this session and carrying both `message_count` and
+    /// `head_cut` is an adoption cut: a fork's copied key names its parent, and a key
+    /// missing either never reads as 0 (llm-runner §9.6).
     #[test]
     fn a_marker_key_is_an_adoption_cut_only_for_this_session_with_both_counters() {
         let head_cut = json!({"mid":"folded","digest":"d".repeat(64),"written_at":7});
