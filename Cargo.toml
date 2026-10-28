@@ -88,7 +88,7 @@ cortexkit-role-tool-provider = "=0.13.2"
 cortexkit-role-agent-data = "0.1"
 cortexkit-agent-identity = "=0.1.2"
 cortexkit-project-identity = "=0.1.4"
-cortexkit-role-llm-runner = "=0.7.18"
+cortexkit-role-llm-runner = "=0.7.19"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.
 cortexkit-paths = "=0.1.2"
 
