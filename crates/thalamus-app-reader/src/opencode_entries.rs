@@ -220,7 +220,9 @@ fn display_parts(parts: &[Value], files: &[Value], full: bool) -> Vec<Value> {
 }
 
 /// A tool call part with the host's own state for it. An errored call has no output,
-/// so without `isError` and `error` it would read as one still waiting.
+/// so without `isError` and `error` it would read as one still waiting. A list page
+/// shows only the error's first line, as a page does for every tool output it doesn't
+/// carry; an exact message read carries the whole error text.
 fn tool_part(part: &Value, full: bool) -> Value {
     let call = tool_call(part, full);
     let mut value = json!({

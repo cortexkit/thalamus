@@ -62,9 +62,9 @@ impl LocalRoute {
     }
 }
 
-/// The reader's code for a runner refusal, as for a Broca one: a stale anchor is a
-/// cursor that expired, an unknown session is `session_unknown`, anything else may
-/// pass.
+/// The reader's code for a runner refusal, as for a Broca one: an unknown message or
+/// ordinal is `cursor_expired`, an unknown session is `session_unknown`, and every other
+/// refusal is `provider_unavailable`, which the phone retries.
 fn refused(refusal: Refusal) -> ReadError {
     let code = match refusal.code.as_str() {
         "unknown_mid" | "unknown_ordinal" | "cursor_expired" => "cursor_expired",
