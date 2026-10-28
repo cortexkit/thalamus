@@ -1288,33 +1288,55 @@ async fn measure(
     // back to back on the last run: the polls scale with the host's turn time, so their
     // per-call cost separates the rig's polling from the runner's own work.
     let probes = env_number("THALAMUS_SCALING_STATUS_PROBES", 0);
+    let rounds = env_number("THALAMUS_SCALING_STATUS_ROUNDS", 1).max(1);
     let last_run = evidence.meta["prompts"]
         .as_array()
         .and_then(|prompts| prompts.last())
         .and_then(|prompt| prompt["run_id"].as_str())
         .map(str::to_owned);
-    if let (true, Some(run_id)) = (probes > 0, last_run) {
-        let before = cpu_ms(std::process::id());
-        let started = Instant::now();
-        let mut answered = 0u64;
-        for _ in 0..probes {
-            if call(
-                &live.runner,
-                &live.binding,
-                "run.status",
-                json!({"run_id": run_id}),
-                Instant::now() + limit(),
-            )
-            .await
-            .is_ok()
-            {
-                answered += 1;
+    let reference = live.binding.session_ref().unwrap();
+    let session = live.runner.session(&reference).ok().flatten();
+    if let (true, Some(run_id), Some(session)) = (probes > 0, last_run, session) {
+        // Module CPU per call, in microseconds, for each round: run.status as a caller
+        // polls it, then its two parts on their own (the host's status read, and the
+        // observe pass every read runs). Rounds alternate so host load drifts evenly.
+        let host = session.host.clone();
+        let mut status = Vec::new();
+        let mut host_state = Vec::new();
+        let mut observe = Vec::new();
+        let per_call = |before: Option<u64>| {
+            cpu_ms(std::process::id())
+                .zip(before)
+                .map(|(after, before)| after.saturating_sub(before) * 1000 / probes)
+        };
+        for _ in 0..rounds {
+            let before = cpu_ms(std::process::id());
+            for _ in 0..probes {
+                let _ = call(
+                    &live.runner,
+                    &live.binding,
+                    "run.status",
+                    json!({"run_id": run_id}),
+                    Instant::now() + limit(),
+                )
+                .await;
             }
+            status.push(per_call(before));
+            if let Some(host) = &host {
+                let before = cpu_ms(std::process::id());
+                for _ in 0..probes {
+                    let _ = live.runner.host.state(&session.key, &host.id).await;
+                }
+                host_state.push(per_call(before));
+            }
+            let before = cpu_ms(std::process::id());
+            for _ in 0..probes {
+                live.runner.observe(&reference).await;
+            }
+            observe.push(per_call(before));
         }
-        let after = cpu_ms(std::process::id());
-        evidence.meta["status_probe"] = json!({"calls": probes, "answered": answered,
-            "module_cpu_ms": spent(before, after),
-            "wall_ms": started.elapsed().as_millis() as u64});
+        evidence.meta["status_probe"] = json!({"calls_per_round": probes,
+            "run_status_us": status, "host_state_us": host_state, "observe_us": observe});
     }
     let steps = crate::step_cost::finish();
     evidence.end("completed", "");
