@@ -811,6 +811,65 @@ async fn a_turn_typed_on_a_head_is_a_run_without_a_send() {
     assert_eq!(result["state"], "completed", "{result}");
 }
 
+/// Typed turns that reach the runner together are runs as OpenCode's loop ran them: a
+/// turn typed after the previous answer completed starts its own run, and a turn typed
+/// while that answer was still running joins it.
+#[tokio::test]
+async fn typed_turns_in_one_batch_split_where_the_loop_ended() {
+    for (second_typed_at, separate) in [(20, true), (12, false)] {
+        let f = fixture();
+        let start = json!({"send_id":"start", "plan":worker_plan(),
+            "model":{"provider":"anthropic","model":"claude-opus-5-5"}});
+        f.call(&owner(), HOST_START_EXTENSION, start).await.unwrap();
+        f.call(
+            &owner(),
+            "session.adopt",
+            json!({"send_id":"adopt", "plan":worker_plan()}),
+        )
+        .await
+        .unwrap();
+        let user = |id: &str, at: i64| {
+            json!({"info":{"id":id,"role":"user","time":{"created":at}},
+                "parts":[{"id":format!("prt_{id}"),"type":"text","text":id}]})
+            .to_string()
+        };
+        // Each answer takes 5 ms, so the first completes at 16: a turn typed at 12 was
+        // typed while it ran, one typed at 20 after it completed.
+        let answer = |id: &str, parent: &str, at: i64| {
+            json!({"info":{"id":id,"role":"assistant","parentID":parent,"finish":"stop",
+                "time":{"created":at,"completed":at + 5}},
+                "parts":[{"id":format!("prt_{id}"),"type":"text","text":"answer"}]})
+            .to_string()
+        };
+        f.host.push_raw(&user("msg_first", 10));
+        f.host.push_raw(&answer("msg_first_reply", "msg_first", 11));
+        f.host.push_raw(&user("msg_second", second_typed_at));
+        f.host.push_raw(&answer(
+            "msg_second_reply",
+            "msg_second",
+            second_typed_at + 2,
+        ));
+        f.observe(&owner().session_ref().unwrap()).await;
+        let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
+        let run = |mid: &str| {
+            page["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["mid"] == mid)
+                .unwrap_or_else(|| panic!("no {mid}: {page}"))["run"]["run_id"]
+                .clone()
+        };
+        assert_eq!(run("msg_first_reply"), run("msg_first"), "{page}");
+        assert_eq!(run("msg_second_reply"), run("msg_second"), "{page}");
+        assert_eq!(
+            run("msg_second") != run("msg_first"),
+            separate,
+            "second typed at {second_typed_at}: {page}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn undeclared_role_methods_get_named_role_refusals() {
     let f = fixture();

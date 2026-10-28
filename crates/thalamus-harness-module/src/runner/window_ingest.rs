@@ -289,8 +289,34 @@ impl Runner {
         // message typed mid-turn into its running loop.
         let mut person_runs: Vec<(String, String)> = Vec::new();
         let mut owners = Vec::with_capacity(batch.messages.len());
+        // Several typed turns can arrive in one batch, for example after the plugin was
+        // cut off for a while. OpenCode's loop ends when an answer finishes without a
+        // newer user message waiting (`read::outcome`), so a turn typed after that answer
+        // completed is a new loop, and so a new run, not part of the active one. A turn
+        // typed before it completed was folded into the running loop and joins it.
+        let mut latest_user: Option<String> = None;
+        let mut loop_ended_at: Option<i64> = None;
         for m in &batch.messages {
             let info = &m.message["info"];
+            if info["role"] == "user" {
+                let created = info["time"]["created"].as_i64();
+                if session.head
+                    && loop_ended_at.is_some_and(|ended| created.is_some_and(|at| at >= ended))
+                {
+                    active_run = None;
+                }
+                loop_ended_at = None;
+                latest_user = Some(m.mid.clone());
+            } else if session.head && info["role"] == "assistant" {
+                let rows = super::read::parse_rows(vec![serde_json::value::RawValue::from_string(
+                    m.message.to_string(),
+                )
+                .map_err(|_| UNREADABLE)?]);
+                let rows: Vec<&super::read::Row> = rows.iter().collect();
+                if super::read::outcome(&rows, false, latest_user.as_deref()).is_some() {
+                    loop_ended_at = info["time"]["completed"].as_i64();
+                }
+            }
             let owner = if info["role"] == "user" {
                 let native = thalamus_harness_opencode::runner::native_run_start(&m.mid);
                 let mut owner = messages
