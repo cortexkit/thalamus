@@ -255,6 +255,65 @@ fn the_recorded_gap_claim_resyncs_to_the_newest_page_and_pages_back_to_the_held_
     assert_eq!(ordinals(&back[1]), held);
 }
 
+/// The phone reading and sending to an OpenCode session Thalamus's own runner hosts,
+/// recorded through the production module. Its README lists what each case shows.
+#[test]
+fn the_opencode_reader_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-opencode-v1", 52);
+}
+
+/// The properties the OpenCode set was recorded to show: a send's `clientMessageId` is
+/// echoed onto its user row, claims answer `matched`, the display watch carries the
+/// reply's live text, and session details name the send's completed run.
+#[test]
+fn the_recorded_opencode_reads_echo_the_send_and_stream_its_reply() {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/phone-reader-opencode-v1");
+    let read = |name: &str| -> serde_json::Value {
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap();
+        value.get("result").cloned().unwrap_or(value)
+    };
+
+    let sent = read("08-send.json");
+    let id = sent["clientMessageId"].as_str().unwrap();
+    let after = read("09-newest-page-after-send.json");
+    let echoed: Vec<_> = after["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["clientMessageId"] == id)
+        .collect();
+    assert_eq!(echoed.len(), 1, "exactly one row carries the sent id");
+    assert_eq!(echoed[0]["role"], "user");
+    assert_eq!(echoed[0]["ordinal"], 20);
+
+    for (name, turns) in [("03-claim-current.json", 0), ("04-claim-behind.json", 1)] {
+        let claim = read(name);
+        assert_eq!(claim["claim"], "matched", "{name}");
+        assert_eq!(claim["newTurns"].as_array().unwrap().len(), turns, "{name}");
+    }
+
+    let live: Vec<serde_json::Value> = (1..=7)
+        .flat_map(|n| {
+            let notice = read(&format!("07-display-watch.notice-{n}.json"));
+            match notice.get("frames") {
+                Some(frames) => frames.as_array().unwrap().clone(),
+                None => vec![notice],
+            }
+        })
+        .map(|framed| framed["frame"].clone())
+        .filter(|frame| frame["kind"] == "display")
+        .collect();
+    assert_eq!(live.len(), 4, "one reasoning and three text frames");
+    assert!(live
+        .iter()
+        .all(|frame| frame["messageID"] == live[0]["messageID"]));
+
+    let details = read("11-session-details-after-send.json");
+    assert_eq!(details["lastRun"]["state"], "completed");
+}
+
 /// The phone's project uploads, recorded through the production module. Its README
 /// lists what each case shows.
 #[test]
