@@ -351,6 +351,54 @@ fn the_recorded_opencode_head_reports_model_grant_and_spend_from_its_first_count
     assert_eq!(usage["input_tokens"], usage["by_model"][0]["input_tokens"]);
 }
 
+/// OpenCode sessions Thalamus doesn't host, recorded through the production module. Its
+/// README lists what each case shows.
+#[test]
+fn the_no_runner_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-no-runner-v1", 34);
+}
+
+/// Reads and sends for a session no runner hosts name that runner as null; an upload
+/// into a head no runner hosts still lands in its project.
+#[test]
+fn the_recorded_no_runner_refusals_name_no_runner_and_the_upload_lands() {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/phone-reader-no-runner-v1");
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap()
+    };
+    for name in [
+        "00-warmup-details.refusal.json",
+        "01-unknown-page.refusal.json",
+        "02-head-page.refusal.json",
+        "08-unknown-upload-begin.refusal.json",
+    ] {
+        let refusal = read(name);
+        assert_eq!(refusal["code"], "session_unknown", "{name}");
+        assert_eq!(
+            refusal["detail"],
+            serde_json::json!({"runner": null}),
+            "{name}"
+        );
+    }
+    let send = read("04-head-send.refusal.json");
+    assert_eq!(send["code"], "not_found");
+    assert_eq!(send["detail"], serde_json::json!({"runner": null}));
+    let watch = std::fs::read_to_string(root.join("03-head-display-watch.end.txt")).unwrap();
+    assert!(watch.contains("code: \"session_unknown\""), "{watch}");
+    assert_eq!(
+        read("05-head-upload-begin.request.json")["harness"],
+        "opencode"
+    );
+    assert_eq!(read("06-head-upload-chunk.json")["result"]["committed"], 74);
+    let finished = &read("07-head-upload-finish.json")["result"];
+    assert_eq!(finished["size"], 74);
+    assert!(finished["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("/.cortexkit/uploads/2026-10-28/probe-head-note.txt"));
+}
+
 /// The phone's project uploads, recorded through the production module. Its README
 /// lists what each case shows.
 #[test]
