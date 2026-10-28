@@ -2091,7 +2091,7 @@ async fn a_moved_head_reports_its_adoption_cut_before_setup_runs() {
         let h = compaction_tests::hosted();
         let head_cut = json!({"mid":"folded","digest":"d".repeat(64),"written_at":7});
         *h.mc.setup.lock().unwrap() = Some(json!({"answer":"ready",
-            "initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},"replacement":[]},
+            "initial":{"compaction_id":"head","version":1,"range":{"from":certified,"to":certified},"replacement":[]},
             "checkpoint":{"tag_checkpoint":500,"cut":"marker","message_count":certified,"head_cut":head_cut}}));
         let start = json!({"send_id":"start", "plan":compaction_tests::plan(),
             "model":{"provider":"p","model":"m"}});
@@ -2119,7 +2119,13 @@ async fn a_moved_head_reports_its_adoption_cut_before_setup_runs() {
         let head = h.f.call(&owner(), "session.head", json!({})).await.unwrap();
         assert_eq!(head["first_ordinal"], 42, "{head}");
         assert_eq!(head["cut"], head_cut, "{head}");
-        h.f.runner.open(&key).await.ok();
+        let opened = h.f.runner.open(&key).await;
+        assert_eq!(
+            opened.is_ok(),
+            failure.is_none(),
+            "certified {certified}: {:?}",
+            opened.err()
+        );
         let session = h.f.runner.session(&key).unwrap().unwrap();
         assert_eq!(
             session

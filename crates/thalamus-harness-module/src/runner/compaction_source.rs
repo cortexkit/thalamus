@@ -71,7 +71,14 @@ impl<'r> StoredLineage<'r> {
         let (count, first, base_chars, last_mid, facts, len) =
             store.snapshot(session_ref, |tx| {
                 let catalog = tx.entry_catalog(lineage)?;
-                let facts = tx.compaction_facts(lineage, catalog.entry_count)?;
+                // A lineage that starts above 0 and stores nothing yet (a moved session's
+                // adoption cut before its first batch) has no facts: the rows before its
+                // first ordinal belong to no lineage.
+                let facts = if catalog.entry_count > catalog.first_ordinal {
+                    tx.compaction_facts(lineage, catalog.entry_count)?
+                } else {
+                    Default::default()
+                };
                 let base_chars = match catalog.first_ordinal.checked_sub(1) {
                     Some(at) => tx.chars_through(lineage, at)?.unwrap_or(0),
                     None => 0,
