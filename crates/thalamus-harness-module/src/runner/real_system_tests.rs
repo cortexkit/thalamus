@@ -1638,49 +1638,109 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
             "messageID": id, "type": "text", "text": text,
             "time": {"start": created, "end": created}}]})
     };
+    // `THALAMUS_HEAD_SEED_TURNS` adds that many finished turns between the summary and
+    // the seeded turn, each message carrying `THALAMUS_HEAD_SEED_BYTES` of text, so the
+    // head's first window can be as long as a real head's after its marker.
+    let env_count = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let (fill_turns, fill_bytes) = (
+        env_count("THALAMUS_HEAD_SEED_TURNS"),
+        env_count("THALAMUS_HEAD_SEED_BYTES"),
+    );
+    let mut fill = Vec::new();
+    // OpenCode orders messages by creation time, then id, so the fill sits between the
+    // summary (1_699_999_996_000) and the seeded turn (1_700_000_000_000): one
+    // millisecond per turn, the reply's id sorting after its prompt's. That leaves room
+    // for 3,899 turns.
+    assert!(
+        fill_turns < 3_900,
+        "THALAMUS_HEAD_SEED_TURNS must be under 3,900"
+    );
+    for turn in 0..fill_turns {
+        let created = 1_699_999_996_100 + turn;
+        let (asked, answered) = (
+            format!("msg_0a1b2c3d4100Fill{:010}", 2 * turn),
+            format!("msg_0a1b2c3d4100Fill{:010}", 2 * turn + 1),
+        );
+        let text = format!("FILL_{turn} {}", "x".repeat(fill_bytes as usize));
+        fill.push(
+            json!({"info": {"id": asked, "sessionID": native, "role": "user",
+                "time": {"created": created}, "agent": "build",
+                "model": {"providerID": "probe", "modelID": "probe"}},
+            "parts": [{"id": format!("prt_{}", &asked[4..]), "sessionID": native,
+                "messageID": asked, "type": "text", "text": text,
+                "time": {"start": created, "end": created}}]}),
+        );
+        fill.push(finished_reply(&answered, &asked, created, &text, false));
+    }
+    let mut messages = vec![
+        json!({"info": {"id": old_user, "sessionID": native, "role": "user",
+            "time": {"created": 1_699_999_990_000u64}, "agent": "build",
+            "model": {"providerID": "probe", "modelID": "probe"}},
+         "parts": [{"id": "prt_0a1b2c3d1001HeadOldPart001", "sessionID": native,
+            "messageID": old_user, "type": "text", "text": "OLD_TURN before the compaction",
+            "time": {"start": 1_699_999_990_000u64, "end": 1_699_999_990_000u64}}]}),
+        finished_reply(
+            old_reply,
+            old_user,
+            1_699_999_991_000,
+            "OLD_REPLY ok",
+            false,
+        ),
+        json!({"info": {"id": marker, "sessionID": native, "role": "user",
+            "time": {"created": 1_699_999_995_000u64}, "agent": "build",
+            "model": {"providerID": "probe", "modelID": "probe"}},
+         "parts": [{"id": "prt_0a1b2c3d3001HeadMarkPart01", "sessionID": native,
+            "messageID": marker, "type": "compaction", "auto": true}]}),
+        finished_reply(
+            summary,
+            marker,
+            1_699_999_996_000,
+            "SEED_SUMMARY [Compacted by magic-context]",
+            true,
+        ),
+    ];
+    let filled: Vec<String> = fill
+        .iter()
+        .map(|message| message["info"]["id"].as_str().unwrap().to_owned())
+        .collect();
+    messages.extend(fill);
+    messages.push(
+        json!({"info": {"id": user, "sessionID": native, "role": "user",
+            "time": {"created": 1_700_000_000_000u64}, "agent": "build",
+            "model": {"providerID": "probe", "modelID": "probe"}},
+         "parts": [{"id": "prt_0a1b2c3d5001HeadSeedPart01", "sessionID": native,
+            "messageID": user, "type": "text", "text": "SEED_TURN say hi",
+            "time": {"start": 1_700_000_000_000u64, "end": 1_700_000_000_000u64}}]}),
+    );
+    messages.push(
+        json!({"info": {"id": assistant, "sessionID": native, "role": "assistant",
+            "time": {"created": 1_700_000_001_000u64, "completed": 1_700_000_002_000u64},
+            "parentID": user, "modelID": "probe", "providerID": "probe",
+            "mode": "build", "agent": "build",
+            "path": {"cwd": directory, "root": directory}, "cost": 0,
+            "tokens": {"input": 10, "output": 2, "reasoning": 0,
+                "cache": {"read": 0, "write": 0}}, "finish": "stop"},
+         "parts": [
+            {"id": "prt_0a1b2c3d6001HeadSeedPart02", "sessionID": native,
+                "messageID": assistant, "type": "step-start"},
+            {"id": "prt_0a1b2c3d6002HeadSeedPart03", "sessionID": native,
+                "messageID": assistant, "type": "text", "text": "SEED_REPLY hi",
+                "time": {"start": 1_700_000_001_500u64, "end": 1_700_000_001_500u64}},
+            {"id": "prt_0a1b2c3d6003HeadSeedPart04", "sessionID": native,
+                "messageID": assistant, "type": "step-finish", "reason": "stop", "cost": 0,
+                "tokens": {"input": 10, "output": 2, "reasoning": 0,
+                    "cache": {"read": 0, "write": 0}}}]}),
+    );
     let export = json!({
         "info": {"id": native, "slug": "head-seed", "projectID": "global",
             "directory": directory, "title": "head seed", "version": "1.18.35",
             "time": {"created": 1_699_999_990_000u64, "updated": 1_700_000_002_000u64}},
-        "messages": [
-            {"info": {"id": old_user, "sessionID": native, "role": "user",
-                "time": {"created": 1_699_999_990_000u64}, "agent": "build",
-                "model": {"providerID": "probe", "modelID": "probe"}},
-             "parts": [{"id": "prt_0a1b2c3d1001HeadOldPart001", "sessionID": native,
-                "messageID": old_user, "type": "text", "text": "OLD_TURN before the compaction",
-                "time": {"start": 1_699_999_990_000u64, "end": 1_699_999_990_000u64}}]},
-            finished_reply(old_reply, old_user, 1_699_999_991_000, "OLD_REPLY ok", false),
-            {"info": {"id": marker, "sessionID": native, "role": "user",
-                "time": {"created": 1_699_999_995_000u64}, "agent": "build",
-                "model": {"providerID": "probe", "modelID": "probe"}},
-             "parts": [{"id": "prt_0a1b2c3d3001HeadMarkPart01", "sessionID": native,
-                "messageID": marker, "type": "compaction", "auto": true}]},
-            finished_reply(summary, marker, 1_699_999_996_000,
-                "SEED_SUMMARY [Compacted by magic-context]", true),
-            {"info": {"id": user, "sessionID": native, "role": "user",
-                "time": {"created": 1_700_000_000_000u64}, "agent": "build",
-                "model": {"providerID": "probe", "modelID": "probe"}},
-             "parts": [{"id": "prt_0a1b2c3d5001HeadSeedPart01", "sessionID": native,
-                "messageID": user, "type": "text", "text": "SEED_TURN say hi",
-                "time": {"start": 1_700_000_000_000u64, "end": 1_700_000_000_000u64}}]},
-            {"info": {"id": assistant, "sessionID": native, "role": "assistant",
-                "time": {"created": 1_700_000_001_000u64, "completed": 1_700_000_002_000u64},
-                "parentID": user, "modelID": "probe", "providerID": "probe",
-                "mode": "build", "agent": "build",
-                "path": {"cwd": directory, "root": directory}, "cost": 0,
-                "tokens": {"input": 10, "output": 2, "reasoning": 0,
-                    "cache": {"read": 0, "write": 0}}, "finish": "stop"},
-             "parts": [
-                {"id": "prt_0a1b2c3d6001HeadSeedPart02", "sessionID": native,
-                    "messageID": assistant, "type": "step-start"},
-                {"id": "prt_0a1b2c3d6002HeadSeedPart03", "sessionID": native,
-                    "messageID": assistant, "type": "text", "text": "SEED_REPLY hi",
-                    "time": {"start": 1_700_000_001_500u64, "end": 1_700_000_001_500u64}},
-                {"id": "prt_0a1b2c3d6003HeadSeedPart04", "sessionID": native,
-                    "messageID": assistant, "type": "step-finish", "reason": "stop", "cost": 0,
-                    "tokens": {"input": 10, "output": 2, "reasoning": 0,
-                        "cache": {"read": 0, "write": 0}}}]}
-        ]
+        "messages": messages,
     });
     let export_file = root.join("export.json");
     std::fs::write(&export_file, export.to_string()).unwrap();
@@ -1923,6 +1983,57 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
         !page.to_string().contains("HEAD_PLUGIN_STEP_PART"),
         "a part added for one step alone was stored as history"
     );
+    // Every seeded message after the marker was taken in, in OpenCode's order, with no
+    // gap and none missing, however long the window.
+    if !filled.is_empty() {
+        let mut read = Vec::new();
+        let mut next = page["first_ordinal"].as_u64().unwrap_or(0);
+        loop {
+            let chunk = call(
+                &runner,
+                &binding,
+                "session.read",
+                json!({"from_ordinal": next, "limit": 500}),
+            )
+            .await;
+            let entries = chunk["messages"].as_array().cloned().unwrap_or_default();
+            if entries.is_empty() {
+                break;
+            }
+            for entry in &entries {
+                assert_eq!(
+                    entry["ordinal"].as_u64(),
+                    Some(next),
+                    "ordinals have a gap at {}",
+                    entry["mid"]
+                );
+                read.push(entry["mid"].as_str().unwrap_or_default().to_owned());
+                next += 1;
+            }
+        }
+        let seeded: Vec<&String> = read.iter().filter(|mid| mid.contains("Fill")).collect();
+        let other: Vec<(usize, &String)> = read
+            .iter()
+            .enumerate()
+            .filter(|(_, mid)| !mid.contains("Fill"))
+            .collect();
+        eprintln!(
+            "head test: {} of {} seeded fill messages numbered, {} entries from first_ordinal {}; other rows at {other:?}",
+            seeded.len(),
+            filled.len(),
+            read.len(),
+            page["first_ordinal"]
+        );
+        assert_eq!(
+            seeded.len(),
+            filled.len(),
+            "the runner did not take in every seeded message"
+        );
+        assert!(
+            seeded.iter().zip(&filled).all(|(got, want)| *got == want),
+            "seeded messages were numbered out of OpenCode's order"
+        );
+    }
     let at = |marker: &str| listed.iter().position(|item| item.ends_with(marker));
     assert!(
         at(":OLD_TURN").is_none() && at(":OLD_REPLY").is_none(),
