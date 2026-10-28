@@ -407,3 +407,49 @@ async fn native_steer_releases_after_removal() {
 async fn native_steer_releases_when_run_ends_without_another_turn() {
     held_native_steer("ended").await;
 }
+
+/// A step whose loop died before the model call leaves its assistant message stored with
+/// no parts and no completion time. While the host is busy it stays pending; once the
+/// host is idle it is retired, so the session can park and later messages are numbered.
+#[tokio::test]
+async fn an_assistant_message_a_dead_step_left_unfinished_is_retired_once_the_host_is_idle() {
+    const ORPHAN: &str = "msg_16d79893d001ZG0PAZqoi99Zz9";
+    let h = compaction_tests::hosted();
+    let mut opening = send("orphan-prompt", "orphan-opening");
+    opening["plan"] = compaction_tests::rendering_plan();
+    h.f.call(&owner(), "session.send", opening).await.unwrap();
+    let key = owner().session_ref().unwrap();
+    let parent: Value =
+        h.f.host
+            .session(|session| serde_json::from_str(&session.rows[0]).unwrap());
+    let orphan = json!({"info":{"id":ORPHAN,"role":"assistant","parentID":parent["info"]["id"],"time":{"created":parent["info"]["time"]["created"]}},"parts":[]});
+    h.f.host.push_raw(&orphan.to_string());
+    h.f.runner
+        .store
+        .write(&key, |tx| {
+            crate::runner::subscribe::record_message(tx, &orphan, false)
+        })
+        .unwrap();
+    let pending = || {
+        h.f.runner
+            .store
+            .snapshot(&key, |tx| {
+                Ok(tx.transport()?.1["native_pending"][ORPHAN].is_object())
+            })
+            .unwrap()
+    };
+    assert!(pending(), "the dead step's message is held as pending");
+    // Busy: a live step's message may still be filled in.
+    h.f.runner.observe(&key).await;
+    assert!(pending(), "retired while the host was busy");
+    // Idle: no loop can finish it any more.
+    h.f.host.answer(&h.f.host.only(), "done", None);
+    h.f.runner.observe(&key).await;
+    assert!(!pending(), "still pending once the host was idle");
+    assert!(h
+        .f
+        .runner
+        .store
+        .snapshot(&key, |tx| tx.source_retired(ORPHAN))
+        .unwrap());
+}

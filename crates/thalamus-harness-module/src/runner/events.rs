@@ -796,6 +796,58 @@ impl Runner {
     }
 
     /// Reconcile outstanding receipts and open runs from indexed window witnesses.
+    /// Retire the assistant messages a dead step left behind. OpenCode stores a step's
+    /// assistant message before the plugin's transform runs (OpenCode 1.18.35
+    /// `session/prompt.ts`, the step loop) and finalizes it only when the loop is
+    /// interrupted, so a step the plugin refuses, or any step whose loop fails before the
+    /// model call, leaves it with no parts and no completion time forever. Held as
+    /// pending, it would keep the session from parking and hold every later message's
+    /// ordinal. It never reaches the model (OpenCode skips part-less messages), so once
+    /// the host is idle, each such message is retired: the candidates were listed before
+    /// the host's state was read, and the host's own copy is checked to still have no
+    /// parts and no completion time. A late update can't revive a retired message.
+    async fn retire_abandoned(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        host: &thalamus_harness::contract::SessionId,
+        candidates: Vec<String>,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<(), Error> {
+        let mut dead = Vec::new();
+        for mid in candidates {
+            let Ok(Some(raw)) = self
+                .session_io(
+                    session_ref,
+                    guard,
+                    self.host.message(&session.key, host, &mid),
+                )
+                .await?
+            else {
+                continue;
+            };
+            let message: Value = serde_json::from_str(raw.get())?;
+            let info = &message["info"];
+            if info["role"] == "assistant"
+                && !info["time"]["completed"].is_number()
+                && !info["error"].is_object()
+                && message["parts"]
+                    .as_array()
+                    .is_none_or(|parts| parts.is_empty())
+            {
+                dead.push(mid);
+            }
+        }
+        if dead.is_empty() {
+            return Ok(());
+        }
+        tracing::info!(target: "runner", session_ref, messages = ?dead, "retired assistant messages a dead step left unfinished");
+        self.store
+            .write(session_ref, |tx| tx.retire_sources(&dead))?;
+        self.store.window_changed(session_ref);
+        Ok(())
+    }
+
     /// Answers the host state the observation found, or `Unknown` when it has no usable
     /// one: it did not ask the host, or the host's state could not be read.
     async fn observe_inner(
@@ -820,6 +872,18 @@ impl Runner {
         let Some(host) = session.host.clone() else {
             return Ok(host::HostState::Unknown);
         };
+        // Taken before the host's state, so a message a step creates after that read
+        // can't be mistaken for one left behind; see `retire_abandoned`.
+        let unfinished_assistants = self.store.read(session_ref, |tx| {
+            let (_, transport) = tx.transport()?;
+            Ok(transport["native_pending"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(_, fence)| fence["role"] == "assistant" && fence["settled"] != true)
+                .map(|(mid, _)| mid.clone())
+                .collect::<Vec<_>>())
+        })?;
         let mut state = self
             .session_io(session_ref, guard, self.host.state(&session.key, &host.id))
             .await?;
@@ -869,6 +933,16 @@ impl Runner {
             Err(thalamus_harness::read_surface::ReadError::NotAdmitted) => host::HostState::Ended,
             Err(_) => host::HostState::Unknown,
         };
+        if state == host::HostState::Idle && !unfinished_assistants.is_empty() {
+            self.retire_abandoned(
+                session_ref,
+                &session,
+                &host.id,
+                unfinished_assistants,
+                guard,
+            )
+            .await?;
+        }
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
         // Confirm handed-off inputs before choosing modes for older queued sends.
         // A newly landed owner input can open the run those sends must join.
