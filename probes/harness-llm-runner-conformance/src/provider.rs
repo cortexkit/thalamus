@@ -298,6 +298,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     catalog["tools"][0]["result_format"] = json!(
                         cortexkit_role_tool_provider::result::ResultFormat::ToolResultV1.as_str()
                     );
+                    // A tool item listing `tool_names` gets exactly those tools, in the
+                    // scripted tool's shape: the kit's structured output cases offer
+                    // `submit_result` beside it to see the runner refuse that name.
+                    if let Some(names) = body["arguments"]["params"]["tool_names"].as_array() {
+                        let template = catalog["tools"][0].clone();
+                        catalog["tools"] = Value::Array(
+                            names
+                                .iter()
+                                .map(|name| {
+                                    let mut tool = template.clone();
+                                    tool["name"] = name.clone();
+                                    tool
+                                })
+                                .collect(),
+                        );
+                    }
                 }
                 if let Some(session) = body["arguments"]["params"].get("user_command_fixture") {
                     match post(

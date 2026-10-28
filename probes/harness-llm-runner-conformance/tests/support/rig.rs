@@ -980,6 +980,37 @@ impl LlmRunnerSubject for Subject {
         }
         Ok(())
     }
+    /// The first send's fields with exactly `tools` offered: none for a tool-free
+    /// session, otherwise the scripted tool and, for the reserved-name case,
+    /// `submit_result`. The conformance provider serves the names its tool item lists.
+    fn send_fields_with_tools(
+        &self,
+        session: &str,
+        first: bool,
+        tools: &[&str],
+    ) -> Option<Map<String, Value>> {
+        if !first {
+            return Some(Map::new());
+        }
+        let mut fields = self.send_fields(session, true);
+        let plan = fields.get_mut("plan")?;
+        if tools.is_empty() {
+            plan["tool_items"] = json!([]);
+            plan["composition"]["providers"] = json!([]);
+        } else {
+            plan["tool_items"][0]["params"]["tool_names"] = json!(tools);
+            plan["composition"]["providers"][0]["tools"] = Value::Array(
+                tools
+                    .iter()
+                    .map(|name| json!({"name": name, "capabilities": []}))
+                    .collect(),
+            );
+        }
+        let digest =
+            cortexkit_role_tool_provider::catalog::composition_digest(&plan["composition"]).ok()?;
+        plan["composition_digest"] = json!(digest);
+        Some(fields)
+    }
     fn send_fields(&self, session: &str, first: bool) -> Map<String, Value> {
         if first {
             let mut plan = self.plan();
