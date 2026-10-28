@@ -1361,6 +1361,17 @@ impl BrocaSource {
         if self.retired.load(Ordering::Acquire) {
             return false;
         }
+        // A frame that carries no event at all, such as the OpenCode runner's send
+        // status (`runner_event: "send_accepted"`), is skipped and keeps the feed; a
+        // control one still wakes the transcript. A frame whose event is malformed
+        // still ends the feed.
+        if envelope.is_object() && envelope.get("event").is_none() && envelope.get("unit").is_none()
+        {
+            if envelope["kind"] == "control" {
+                self.bump();
+            }
+            return true;
+        }
         let Some(mut normalized) = normalize(envelope) else {
             return false;
         };

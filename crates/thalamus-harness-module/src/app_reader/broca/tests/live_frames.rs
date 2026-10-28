@@ -177,7 +177,7 @@ async fn replay_bytes(
             "{sample}:{line_number}: transcript change notification"
         );
 
-        let event = frame["event"]["type"].as_str().unwrap();
+        let event = frame["event"]["type"].as_str().unwrap_or_default();
         if matches!(
             event,
             "message_started" | "message_finished" | "tool_started" | "tool_finished"
@@ -244,6 +244,32 @@ async fn replay_bytes(
     }
     connection.end_route(1, 1);
     connection.shutdown().await;
+}
+
+/// The OpenCode runner also streams control frames that carry only a `runner_event`
+/// string, such as a send's `send_accepted`, with no `event` the display maps. One of
+/// those arriving as a run starts must not end the live feed: the reply's text that
+/// follows still reaches session.display_watch.
+#[tokio::test(start_paused = true)]
+async fn a_runner_status_frame_keeps_the_live_feed() {
+    let frames = [
+        r#"{"kind":"control","cursor":{"wal_seq":1,"sub_index":0},"runner_event":"send_accepted","seq":1}"#,
+        r#"{"kind":"control","cursor":{"wal_seq":1,"sub_index":1},"seq":2,"event":{"type":"run_started","run_id":"r1"}}"#,
+        r#"{"kind":"control","cursor":{"wal_seq":2,"sub_index":0},"seq":3,"event":{"type":"message_started","mid":"m1"}}"#,
+        r#"{"kind":"display","event":{"type":"display_reset"},"seq":4}"#,
+        r#"{"kind":"display","event":{"type":"text_delta","mid":"m1","part":"0","message_id":"m","delta":"answer"},"seq":5}"#,
+        r#"{"kind":"control","cursor":{"wal_seq":3,"sub_index":0},"runner_event":"delivered","seq":6}"#,
+        r#"{"kind":"control","cursor":{"wal_seq":3,"sub_index":1},"seq":7,"event":{"type":"message_finished","mid":"m1"}}"#,
+    ]
+    .join("\n");
+    replay_bytes(
+        "opencode-runner-status-frames",
+        frames.as_bytes(),
+        &[("text", "answer")],
+        &[7],
+        1,
+    )
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
