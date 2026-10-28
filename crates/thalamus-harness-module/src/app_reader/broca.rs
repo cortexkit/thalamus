@@ -2642,9 +2642,10 @@ mod tests {
         }
     }
 
-    /// A send names its session's harness as a read does: this module's own runner's
-    /// session gets the in-process send path, and another runner's, or none, is
-    /// refused `session_unknown` naming that runner, with no send path opened.
+    /// A send names its session's harness as a read does. A session this module's runner
+    /// hosts gets the in-process send path. Another recorded runner is refused
+    /// `session_unknown` with that runner in `detail.runner`, and no recorded runner with
+    /// `detail.runner` null. Neither opens a send path.
     #[tokio::test]
     async fn a_send_routes_by_the_runner_entorhinal_records() {
         let local = Arc::new(CountingSends::default());

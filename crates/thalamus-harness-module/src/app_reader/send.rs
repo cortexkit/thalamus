@@ -265,8 +265,8 @@ impl Sender {
                 });
             }
             Err(error) if error.code == "session_unknown" => {
-                // `detail.runner` names the runner Entorhinal records, as on reads, so
-                // the app sends through that runner's owner instead.
+                // Keep `detail.runner`, the runner Entorhinal records (null when none),
+                // as reads do, so the app can route the session to whoever serves it.
                 return Err(SendRefusal {
                     code: codes::NOT_FOUND,
                     message: format!(
