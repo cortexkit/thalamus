@@ -136,6 +136,35 @@ async fn display_history_echoes_only_matching_user_client_ids() {
     assert!(!requests(&route).is_empty());
 }
 
+/// An OpenCode entry carries its role inside `message.info`, not at the top of
+/// `message`: the echo still finds its user rows and takes the id from display history.
+#[tokio::test]
+async fn display_history_echoes_onto_opencode_shaped_user_entries() {
+    let route = FakeRoute::new();
+    *route.describe.lock().unwrap() = Some(describe_with(&["history_display"]));
+    let row = DisplayRow::new("user", vec![]).with_client_message_id("phone-18");
+    route.history_replies.lock().unwrap().insert(
+        18,
+        Ok(history_page(vec![
+            DisplayEntry::new("msg_u", 999_999, row).with_ordinal(18),
+            DisplayEntry::new("msg_a", 999_999, DisplayRow::new("assistant", vec![]))
+                .with_ordinal(19),
+        ])),
+    );
+    let (sources, _) = serving(route.clone());
+    let source = sources.source(&resolved().reference).await.unwrap();
+    let mut entries = vec![
+        json!({"mid":"msg_u", "ordinal":18, "written_at":1,
+            "message":{"info":{"id":"msg_u", "role":"user"}, "parts":[]}}),
+        json!({"mid":"msg_a", "ordinal":19, "written_at":2,
+            "message":{"info":{"id":"msg_a", "role":"assistant"}, "parts":[]}}),
+    ];
+    source.echo_client_message_ids(&mut entries).await;
+    assert_eq!(entries[0]["client_message_id"], "phone-18", "{entries:?}");
+    assert!(entries[1].get("client_message_id").is_none());
+    assert_eq!(requests(&route).len(), 1);
+}
+
 #[tokio::test]
 async fn display_history_is_not_called_without_the_capability() {
     let route = route();

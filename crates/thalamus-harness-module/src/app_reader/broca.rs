@@ -1078,7 +1078,12 @@ impl BrocaSource {
     }
 
     async fn echo_client_message_ids(&self, entries: &mut [Value]) {
-        if !entries.iter().any(|entry| entry["message"]["role"] == "user")
+        // A Broca entry's message carries its role at the top; an OpenCode one, inside
+        // its `info`.
+        let is_user = |entry: &Value| {
+            entry["message"]["role"] == "user" || entry["message"]["info"]["role"] == "user"
+        };
+        if !entries.iter().any(is_user)
             // Broca refuses the entire display range if even one write time is missing.
             || !entries.iter().all(|entry| entry["written_at"].as_u64().is_some())
         {
@@ -1131,7 +1136,7 @@ impl BrocaSource {
                     "Broca display history row does not match raw page");
                 continue;
             };
-            if entry["message"]["role"] == "user" {
+            if is_user(entry) {
                 if let Some(id) = history_entry.row.client_message_id {
                     // Reuse the raw projection's clientMessageId member without
                     // replacing any content, ordering or timestamps from session.read.

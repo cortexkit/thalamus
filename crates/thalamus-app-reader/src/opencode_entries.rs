@@ -103,6 +103,16 @@ fn row(entry: &Value, full: bool) -> Result<Row, ReadError> {
     if let Some(model) = model(info) {
         display["model"] = model;
     }
+    // The phone's own id for a user message it sent, echoed onto the entry from the
+    // runner's display history (`client_message_id` on that row).
+    if role == "user" {
+        if let Some(id) = entry["client_message_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+        {
+            display["clientMessageId"] = json!(id);
+        }
+    }
     Ok(Row {
         mid: mid.into(),
         ordinal,
@@ -542,6 +552,17 @@ mod tests {
                 part["text"] = json!(Value::Object(object).to_string());
             }
         }
+    }
+
+    #[test]
+    fn a_user_row_carries_the_echoed_client_message_id_and_an_assistant_row_never_does() {
+        let user = json!({"mid":"msg_u", "ordinal":4, "client_message_id":"phone-1",
+            "message":{"info":{"id":"msg_u", "role":"user", "time":{"created":1}}, "parts":[]}});
+        let assistant = json!({"mid":"msg_a", "ordinal":5, "client_message_id":"phone-1",
+            "message":{"info":{"id":"msg_a", "role":"assistant", "time":{"created":2}}, "parts":[]}});
+        let rows = rows(&[user, assistant], false).unwrap();
+        assert_eq!(rows[0].display["clientMessageId"], "phone-1");
+        assert!(rows[1].display.get("clientMessageId").is_none());
     }
 
     #[test]
