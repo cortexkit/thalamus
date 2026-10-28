@@ -1,13 +1,10 @@
-//! Model-boundary endpoints for the OpenCode thin shim of a runner-managed session.
+//! The v3 shim route of a runner-managed OpenCode session: the plugin asks it for the
+//! session's composed system text (`/bridge/v3/shim/system`). Model steps go through the
+//! window routes of the v4 shim (`shim_v4.rs`).
 //!
-//! The shim keeps no history logic of its own. On each model step it sends the module
-//! only the messages it has not acknowledged yet, and applies the edits the module
-//! returns to the host's message array. The module stores every acknowledged message
-//! and the cursor that names the newest one, both in the `harness_shim` namespace, so a
-//! restarted plugin or module resumes from the same point.
-//!
-//! The cursor and the messages it names are written in one fenced transaction: a
-//! reply that reports a cursor is sent only after that transaction has committed.
+//! The `harness_shim` namespace is the journal of an earlier step protocol. Nothing
+//! writes it any more; it is still migrated so retention erases the rows older builds
+//! wrote, and so a rollback to such a build still opens the store.
 use super::*;
 use cortexkit_store::{Migration, SqliteStore};
 #[cfg(test)]
@@ -23,9 +20,6 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 /// Shim requests and replies carry this `protocol_version`, separate from the v2 bridge.
 pub const PROTOCOL_VERSION: u64 = 3;
 pub const SYSTEM: &str = "/bridge/v3/shim/system";
-/// The largest request body the bridge reads. The handshake reports it so the plugin
-/// can split a full resync into pages that each fit.
-pub const MAX_BODY_BYTES: usize = LIMIT;
 
 /// Which string of a part a text edit changes: a text or reasoning part's `text`, or a
 /// tool part's result text: `state.output`, or for a failed call the string OpenCode

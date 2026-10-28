@@ -73,7 +73,9 @@ async fn shim_routes_are_fenced_to_the_bound_runner_managed_session() {
         StatusCode::UNAUTHORIZED,
         "wrong credential accepted"
     );
-    // The v3 handshake and step routes are gone.
+    // The v3 handshake and step routes were removed with the plugin's full-array step;
+    // only the system route remains, since the plugin still composes system text
+    // through it.
     for route in ["/bridge/v3/shim/handshake", "/bridge/v3/shim/step"] {
         assert_eq!(
             post(&bridge.url, &launch.token, route, envelope(SESSION))

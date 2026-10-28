@@ -31,7 +31,7 @@ function history(ids, options = {}) {
 }
 
 // A stand-in for the module's shim routes with the same contract as the Rust
-// endpoints: a durable message list and cursor per session, and a settable view.
+// endpoints: a durable message list per session, and a settable view.
 async function shimModule(t, { other } = {}) {
   const sessions = new Map();
   const requests = [];
@@ -438,8 +438,8 @@ test("runner restart applies the durable module prefix and a new lineage applies
   };
   assert.deepEqual(await step("Frozen host"), ["Frozen host\n\nPersona\n\nAFT\n\nMagic Context"]);
   assert.deepEqual(await step("Live host after plugin restart"), ["Frozen host\n\nPersona\n\nAFT\n\nMagic Context"]);
-  // The module answers the next system request from a fresh lineage's plan. A watch
-  // that arrives meanwhile is left waiting, as a long poll is.
+  // The module returns new system text on the next system request. A watch that
+  // arrives meanwhile is left waiting, as a long poll is.
   module.setFault((request, response, body) => {
     if (request.url !== SYSTEM) return;
     module.setFault(null);
