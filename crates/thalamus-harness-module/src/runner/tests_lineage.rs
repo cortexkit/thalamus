@@ -758,7 +758,7 @@ async fn pre_adoption_cut_runs_setup_again() {
         json!({"answer":"ready","initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},"replacement":[]},"checkpoint":{"tag_checkpoint":40,"cut":"external-tail"}}),
     );
     let marker = json!({"info":{"id":"external-cut","role":"user","time":{"created":11}},"parts":[{"type":"compaction","tail_start_id":"external-tail"}]});
-    let summary = json!({"info":{"id":"external-summary","role":"assistant","summary":true,"parentID":"external-cut","time":{"completed":1}},"parts":[{"type":"text","text":"old summary"}]});
+    let summary = json!({"info":{"id":"external-summary","role":"assistant","summary":true,"finish":"stop","parentID":"external-cut","time":{"completed":1}},"parts":[{"type":"text","text":"old summary"}]});
     let mut tail = row("external-tail");
     tail["info"]["time"] = json!({"created":22});
     resync(&h.f, vec![marker, summary, tail]).await;
@@ -929,7 +929,7 @@ async fn revert_read_stays_window_sized() {
                 })
                 .unwrap();
             let marker = json!({"info":{"id":"native-cut","role":"user"},"parts":[{"type":"compaction","tail_start_id":format!("seed-{first}")} ]});
-            let summary = json!({"info":{"id":"native-summary","role":"assistant","summary":true,"parentID":"native-cut","time":{"completed":1}},"parts":[{"type":"text","text":"head"}]});
+            let summary = json!({"info":{"id":"native-summary","role":"assistant","summary":true,"finish":"stop","parentID":"native-cut","time":{"completed":1}},"parts":[{"type":"text","text":"head"}]});
             let removed = row("removed-after-cut").to_string();
             f.host
                 .sessions

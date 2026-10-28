@@ -20,6 +20,25 @@ pub fn finished(message: &Value) -> bool {
             && message["info"]["time"]["completed"].is_number())
 }
 
+/// Whether a host row is a counted message (llm-runner §4.8, OpenCode 1): every row
+/// except a finished compaction summary (`summary` true or 1 with `finish: "stop"`) and
+/// a message whose every part is a `compaction` part, such as the marker a native cut
+/// writes. The runner never stores, orders or serves an uncounted row. A moved
+/// session's standalone marker is a real message that also carries a compaction part,
+/// so it counts: it sits at the adoption cut's `message_count`.
+pub fn counted(message: &Value) -> bool {
+    let info = &message["info"];
+    let summary = info["summary"] == true || info["summary"] == 1;
+    !(summary && info["finish"] == "stop") && !compaction_only(message)
+}
+
+/// A message whose every part is a `compaction` part: the marker a native cut writes.
+pub fn compaction_only(message: &Value) -> bool {
+    message["parts"].as_array().is_some_and(|parts| {
+        !parts.is_empty() && parts.iter().all(|part| part["type"] == "compaction")
+    })
+}
+
 /// OpenCode's native compaction records: the user message carrying a `compaction`
 /// part and the assistant summary answering it. The runner writes them as host
 /// bookkeeping; they are never transcript entries, read entries or tagged parts.

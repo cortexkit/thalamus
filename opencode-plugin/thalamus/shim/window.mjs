@@ -9,6 +9,16 @@ import { stampRender } from "./queue.mjs";
 
 const finished = (message) => message?.info?.role === "user" || typeof message?.info?.time?.completed === "number" || message?.info?.error != null;
 const midOf = (message) => message?.info?.id;
+// A counted message (llm-runner §4.8, OpenCode 1): every row except a finished
+// compaction summary (`summary` true or 1 with `finish: "stop"`) and a message whose
+// every part is a `compaction` part. The runner never stores, orders, numbers or
+// serves an uncounted row; the model still sees it, without tag numbers.
+export const counted = (message) => {
+  const info = message?.info ?? {};
+  if ((info.summary === true || info.summary === 1) && info.finish === "stop") return false;
+  const parts = message?.parts;
+  return !(Array.isArray(parts) && parts.length > 0 && parts.every((part) => part?.type === "compaction"));
+};
 const lastPart = (message) => message?.parts?.at(-1)?.id ?? null;
 const invalid = () => Object.assign(new Error("invalid_window"), { code: "invalid_window" });
 const bytes = (text) => Buffer.byteLength(text ?? "");
@@ -123,6 +133,11 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     for (const message of messages) {
       const mid = midOf(message), positions = [], fresh = [];
       let landingIndex = 0;
+      if (!counted(message)) {
+        slots.set(mid, message.parts.map(() => -1));
+        landingSlots.set(mid, fresh);
+        continue;
+      }
       for (const [index, part] of message.parts.entries()) {
         positions.push(parts.length);
         parts.push({ mid, role: message.info.role, part, tagRendered: bits.get(mid) ?? state.render_tags });
@@ -164,7 +179,8 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       const messageTags = [];
       const partNumbers = [];
       for (const [index, part] of message.parts.entries()) {
-        const n = numbers[slots.get(midOf(message))[index]];
+        const slot = slots.get(midOf(message))[index];
+        const n = slot < 0 ? null : numbers[slot];
         partNumbers.push(n);
         if (n !== null && (!Number.isSafeInteger(n) || n <= 0)) throw invalid();
         if (n !== null) {
@@ -238,7 +254,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       for (let index = through; index >= 0; index--) {
         while (owned >= 0 && ownedRanges[owned][0] > ordinal) owned--;
         while (owned >= 0 && ordinal >= ownedRanges[owned][0] && ordinal < ownedRanges[owned][1]) { ordinal = ownedRanges[owned--][0] - 1; }
-        if (!hiddenMarker(source[index], state) && !state.compiled.removedMessages.has(midOf(source[index])) && ordinal >= state.first_ordinal) {
+        if (!hiddenMarker(source[index], state) && counted(source[index]) && !state.compiled.removedMessages.has(midOf(source[index])) && ordinal >= state.first_ordinal) {
           const mid = midOf(source[index]);
           if (map.has(mid)) ordinal = map.get(mid);
           else map.set(mid, ordinal);
@@ -268,7 +284,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       if (!finished(message)) break;
       positions.set(midOf(message), raw.length);
       raw.push(message);
-      if (current.cut && !current.cut.first_mid && !hiddenMarker(message, current)) {
+      if (current.cut && !current.cut.first_mid && !hiddenMarker(message, current) && counted(message)) {
         current.cut = { ...current.cut, first_mid: midOf(message) };
         inferredCut = true;
       }
@@ -314,7 +330,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     const added = [];
     for (const message of messages) {
       const mid = midOf(message);
-      if (hiddenMarker(message, current) || current.compiled.removedMessages.has(mid) || ordinals.has(mid) || entries.has(mid)) continue;
+      if (hiddenMarker(message, current) || !counted(message) || current.compiled.removedMessages.has(mid) || ordinals.has(mid) || entries.has(mid)) continue;
       const entry = { mid, message, tag_rendered: tagRendered.get(mid), tags: tags.get(mid) ?? [] };
       entries.set(mid, entry);
       unacknowledged.push(entry);

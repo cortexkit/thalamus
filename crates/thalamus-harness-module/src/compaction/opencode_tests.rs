@@ -305,6 +305,66 @@ fn logical_marker_pair_is_unique_and_between_same_millisecond_messages() {
     assert_ne!(marker["info"]["id"], other["info"]["id"]);
     assert_ne!(summary["info"]["id"], other_summary["info"]["id"]);
     assert!(super::marker(&marker) && super::marker(&summary));
+    // The runner's own pair is never a counted message (llm-runner §4.8).
+    assert!(!super::counted(&marker) && !super::counted(&summary));
+}
+
+/// llm-runner §4.8 for OpenCode 1: only a finished compaction summary and a message whose
+/// every part is a compaction part are uncounted. A standalone marker, a real message
+/// that also carries a compaction part, counts; so does a summary not yet finished.
+#[test]
+fn counted_messages_follow_the_opencode_counting_rule() {
+    let row = |info: Value, parts: Value| json!({"info": info, "parts": parts});
+    let text = json!([{"type":"text","text":"hi"}]);
+    let compaction = json!([{"type":"compaction"}]);
+    for (case, value, counts) in [
+        ("user", row(json!({"role":"user"}), text.clone()), true),
+        (
+            "finished summary",
+            row(
+                json!({"role":"assistant","summary":true,"finish":"stop"}),
+                text.clone(),
+            ),
+            false,
+        ),
+        (
+            "summary as 1",
+            row(
+                json!({"role":"assistant","summary":1,"finish":"stop"}),
+                text.clone(),
+            ),
+            false,
+        ),
+        (
+            "unfinished summary",
+            row(json!({"role":"assistant","summary":true}), text.clone()),
+            true,
+        ),
+        (
+            "summary that stopped otherwise",
+            row(
+                json!({"role":"assistant","summary":true,"finish":"length"}),
+                text.clone(),
+            ),
+            true,
+        ),
+        (
+            "compaction only",
+            row(json!({"role":"user"}), compaction.clone()),
+            false,
+        ),
+        (
+            "standalone marker",
+            row(
+                json!({"role":"user"}),
+                json!([{"type":"text","text":"x"},{"type":"compaction"}]),
+            ),
+            true,
+        ),
+        ("no parts", row(json!({"role":"user"}), json!([])), true),
+    ] {
+        assert_eq!(super::counted(&value), counts, "{case}");
+    }
 }
 
 #[test]

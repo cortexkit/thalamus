@@ -997,8 +997,10 @@ impl Runner {
             &incoming
         };
         let mut cut = None;
+        // Only a compaction-only row is a native cut's marker. A moved session's
+        // standalone marker also carries real parts, so it is a counted message.
         for (at, value) in values.iter().enumerate() {
-            if !crate::compaction::opencode::marker(value) {
+            if !crate::compaction::opencode::compaction_only(value) {
                 continue;
             }
             let mid = value["info"]["id"].as_str().ok_or("invalid_message")?;
@@ -1059,7 +1061,7 @@ impl Runner {
                     || value["info"]["error"].is_object()
             })
             .filter(|raw| {
-                !crate::compaction::opencode::marker(
+                crate::compaction::opencode::counted(
                     &serde_json::from_str(raw.get()).expect("batch JSON"),
                 )
             })

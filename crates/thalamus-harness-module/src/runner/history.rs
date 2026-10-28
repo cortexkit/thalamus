@@ -117,7 +117,7 @@ fn value(raw: &RawValue) -> Result<Value, Refusal> {
 }
 
 fn history_message(row: &Value) -> bool {
-    !crate::compaction::opencode::marker(row)
+    crate::compaction::opencode::counted(row)
         && (row["info"]["role"] != "assistant" || row["info"]["time"]["completed"].is_number())
 }
 
