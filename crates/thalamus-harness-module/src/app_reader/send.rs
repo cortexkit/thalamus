@@ -55,8 +55,9 @@ pub const SETTLE_GRACE: Duration = Duration::from_secs(5);
 pub const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The longest a head send is followed. The runner's own hold on a queued prompt is
-/// 7 days; a day more covers a restart near its end. A send still waiting after
-/// this is listed as unsent with [`HOLD_EXPIRED`].
+/// 7 days; a day more covers a restart near its end. A send the runner still reports
+/// as waiting after this is listed as unsent with [`HOLD_EXPIRED`]; one the runner
+/// doesn't answer for stays queued, and the next recovery sweep asks again.
 pub const HEAD_HOLD: Duration = Duration::from_secs(8 * 24 * 60 * 60);
 
 /// Why a head send the runner still held after [`HEAD_HOLD`] is listed as unsent.
@@ -714,8 +715,9 @@ impl Sender {
                 },
             );
         }
-        // Then every queued head send no task follows: those queued when the module
-        // last stopped, and those whose runner didn't answer before giving up.
+        // Then the oldest queued head sends, up to [`RECOVERY_BATCH`], that no task
+        // here follows: those queued when the module last stopped, and those whose
+        // runner didn't answer before their follower gave up.
         let Some(receipts) = self.receipts.clone() else {
             return;
         };

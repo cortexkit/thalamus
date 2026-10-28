@@ -42,7 +42,9 @@ CREATE INDEX harness_app_send_queue_ended ON harness_app_send_queue(ended_at) WH
 pub const UNSENT_RETENTION_MS: i64 = 48 * 60 * 60 * 1000;
 
 /// At most this many entries ride on one reply, oldest first; the reply says when
-/// more exist.
+/// more exist. The phone shows each as its own pending bubble, and a watch notice must
+/// fit its 192 KiB bound beside the page it carries, so the list stays small: 20 is the
+/// cap agreed with the phone team.
 pub const LIST_CAP: usize = 20;
 
 pub const QUEUED: &str = "queued";

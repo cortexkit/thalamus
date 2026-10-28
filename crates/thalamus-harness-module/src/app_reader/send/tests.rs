@@ -678,7 +678,8 @@ async fn a_steer_the_run_never_takes_expires_and_the_app_is_told_late() {
 /// A head send the runner accepted is listed as queued until its message is stored,
 /// and one the runner ended undelivered stays listed as unsent, with the reason,
 /// so the phone never shows an undelivered message as delivered. Each change is
-/// announced for the session's watches.
+/// broadcast for the session; a transcript watch passes it on as a notice only when it
+/// opted in with `acceptQueuedSends`.
 #[tokio::test(start_paused = true)]
 async fn a_head_send_is_listed_until_delivered_or_listed_unsent() {
     let f = fixture(Kind::Head);
