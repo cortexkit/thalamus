@@ -1207,19 +1207,21 @@ async fn fold(
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    // The driver kept to one history line: no second Setup and no second historian
-    // request of its own making. Magic Context may still fire again on its schedule; the
-    // count is reported, not required. A Setup row for the lineage a cut starts is the
-    // runner's own doing and is listed, not refused.
+    // Raising usage ran no second Setup: every lineage has exactly one Setup row, and
+    // the rows from before are unchanged. A cut starts a lineage with its own Setup, so
+    // a cut Magic Context published before the driver raised usage leaves more than one
+    // row already; those rows are listed, not refused. Magic Context may still fire the
+    // historian again on its schedule; the count is reported, not required.
     let setups_after = setup_rows(rig, &session_ref);
+    let mut lineages = std::collections::BTreeSet::new();
     report.check(
         7,
         "no_second_setup",
-        setups_before.len() == 1
+        !setups_before.is_empty()
             && setups_after
                 .iter()
-                .filter(|(lineage, _)| *lineage == setups_before[0].0)
-                .eq(setups_before.iter()),
+                .all(|(lineage, _)| lineages.insert(lineage.clone()))
+            && setups_before.iter().all(|row| setups_after.contains(row)),
         format!(
             "harness_compaction_setup rows for the session (lineage, request_id): before raising usage {setups_before:?}, after {setups_after:?}"
         ),
