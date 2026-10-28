@@ -178,6 +178,7 @@ impl Runner {
             messages.push(crate::bridge::shim_v4::Message {
                 mid: mid.into(),
                 digest: store::transcript::digest(&message),
+                model_digest: None,
                 message,
                 live: false,
                 point_read: false,
@@ -367,6 +368,7 @@ impl Runner {
                 finished.push(Message {
                     mid,
                     digest: store::transcript::digest(&message),
+                    model_digest: None,
                     message,
                     tags: vec![],
                     tag_rendered: None,

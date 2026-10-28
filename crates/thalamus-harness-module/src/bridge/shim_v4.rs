@@ -158,6 +158,10 @@ pub struct Message {
     #[serde(default)]
     pub tag_rendered: Option<bool>,
     pub digest: String,
+    /// SHA-256 of what OpenCode sends to the model for this message, as the plugin
+    /// computed it (`shim/digest.mjs`). Absent from older plugins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_digest: Option<String>,
     pub tags: Vec<Tag>,
     pub message: Value,
 }

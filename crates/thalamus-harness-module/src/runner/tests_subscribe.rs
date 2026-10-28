@@ -42,6 +42,7 @@ async fn finished(f: &Fixture, message: Value) {
                 messages: vec![Message {
                     mid: message["info"]["id"].as_str().unwrap().into(),
                     digest: store::transcript::digest(&message),
+                    model_digest: None,
                     message,
                     tags: vec![],
                     live: false,

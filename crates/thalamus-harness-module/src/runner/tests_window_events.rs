@@ -44,6 +44,7 @@ async fn batch_impl(f: &Fixture, messages: Vec<Value>, steps: Vec<Step>, point_r
             point_read,
             mid: message["info"]["id"].as_str().unwrap().into(),
             digest: store::transcript::digest(&message),
+            model_digest: None,
             message,
             tags: vec![],
             tag_rendered: Some(false),
@@ -1454,4 +1455,106 @@ async fn a_run_waiting_on_a_held_call_is_the_heads_active_run_while_the_window_i
         "session.head names an earlier run while the held turn runs: {head}"
     );
     assert_eq!(head["last_run_state"]["state"], "active", "{head}");
+}
+
+/// The plugin reports what the model saw of each message with it; the runner keeps it
+/// for the message it stores, an open hands the window's digests back so the plugin
+/// can check them before its first model call (llm-runner 4.2), and a resync replaces
+/// them with the ones it reports.
+#[tokio::test]
+async fn stored_model_digests_come_back_on_open_and_a_resync_replaces_them() {
+    let f = fixture();
+    let (_, parent) = active(&f).await;
+    let reply = tool_message(&parent, true);
+    f.host.push_raw(&reply.to_string());
+    let message = |model_digest: &str| Message {
+        live: false,
+        point_read: false,
+        mid: "tool-step".into(),
+        digest: store::transcript::digest(&reply),
+        model_digest: Some(model_digest.into()),
+        message: reply.clone(),
+        tags: vec![],
+        tag_rendered: Some(false),
+    };
+    let (first, second) = ("a".repeat(64), "b".repeat(64));
+    let lineage = f.runner.session(&key()).unwrap().unwrap().lineage;
+    f.runner
+        .batch(
+            &key(),
+            Batch {
+                lineage: lineage.clone(),
+                base: None,
+                messages: vec![message(&first)],
+                steps: vec![],
+                refusal: None,
+                resync: None,
+            },
+        )
+        .await
+        .unwrap();
+    let open = f.runner.open(&key()).await.unwrap();
+    assert_eq!(open.fields["frozen_digests"]["tool-step"], json!(first));
+    // A message the runner already holds keeps the digest it was stored with.
+    f.runner
+        .batch(
+            &key(),
+            Batch {
+                lineage: lineage.clone(),
+                base: None,
+                messages: vec![message(&second)],
+                steps: vec![],
+                refusal: None,
+                resync: None,
+            },
+        )
+        .await
+        .unwrap();
+    let open = f.runner.open(&key()).await.unwrap();
+    assert_eq!(open.fields["frozen_digests"]["tool-step"], json!(first));
+    // The tool result was edited while the host was stopped: the resync replaces the
+    // window and its digests.
+    let mut window: Vec<Value> = f.host.session(|s| {
+        s.rows
+            .iter()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect()
+    });
+    for row in &mut window {
+        if row["info"]["id"] == "tool-step" {
+            row["parts"][0]["state"]["output"] = json!("edited while stopped");
+        }
+    }
+    let reported: Vec<Message> = window
+        .iter()
+        .map(|value| Message {
+            live: false,
+            point_read: false,
+            mid: value["info"]["id"].as_str().unwrap().into(),
+            digest: store::transcript::digest(value),
+            model_digest: Some(second.clone()),
+            message: value.clone(),
+            tags: vec![],
+            tag_rendered: Some(false),
+        })
+        .collect();
+    f.runner
+        .batch(
+            &key(),
+            Batch {
+                lineage: lineage.clone(),
+                base: None,
+                messages: reported,
+                steps: vec![],
+                refusal: None,
+                resync: Some(json!({"id": uuid::Uuid::new_v4().to_string(), "offset": 0,
+                    "final": true, "reason": "frozen_changed"})),
+            },
+        )
+        .await
+        .unwrap();
+    let after = f.runner.session(&key()).unwrap().unwrap().lineage;
+    assert_ne!(after, lineage, "a resync starts a new lineage");
+    let open = f.runner.open(&key()).await.unwrap();
+    assert_eq!(open.fields["frozen_digests"]["tool-step"], json!(second));
 }

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { frozenDigest } from "./digest.mjs";
 
 export const QUEUE_BYTES = 64 * 1024 * 1024;
 export const QUEUE_MESSAGES = 1024;
@@ -154,6 +155,7 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
               ...(entry.live === true ? { live: true } : {}),
               ...(entry.point_read === true ? { point_read: true } : {}),
               digest: entry.digest ?? createHash("sha256").update(raw).digest("hex"),
+              ...(entry.live === true ? {} : { model_digest: entry.model_digest ?? frozenDigest(message) }),
               tags: entry.tags ?? [],
               ...(typeof entry.tag_rendered === "boolean" ? { tag_rendered: entry.tag_rendered } : {}), message };
             if (raw.length > bounds.max_message_bytes) {

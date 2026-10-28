@@ -131,6 +131,7 @@ impl Runner {
                 point_read: false,
                 mid,
                 digest: store::transcript::digest(&message),
+                model_digest: None,
                 message,
                 tags: vec![],
                 tag_rendered: None,
@@ -452,6 +453,19 @@ impl Runner {
                     adopt_from_marker_key(tx, &session, first.entry.raw)?;
                 }
                 let assigned = tx.ingest_window(&session, &inputs, None)?;
+                // What the model saw of each message stored now, for the check at the
+                // next host start that none changed while the host was stopped. A
+                // message the runner already held keeps the digest it was stored with.
+                for (message, fresh) in batch.messages.iter().zip(&fresh) {
+                    if let Some(digest) = message.model_digest.as_deref() {
+                        if *fresh
+                            && store::model_digest::valid(digest)
+                            && assigned.iter().any(|entry| entry.mid == message.mid)
+                        {
+                            tx.put_model_digest(&message.mid, digest)?;
+                        }
+                    }
+                }
                 // A head's plugin sends messages only after a step has captured OpenCode's
                 // array, so its first non-empty batch reports the history OpenCode held
                 // before this module served the head. From then on the module may also

@@ -1,4 +1,4 @@
-import { digest } from "./digest.mjs";
+import { digest, frozenDigest } from "./digest.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { compile, render } from "./view.mjs";
 import { ordinalMap, ordinalRanges } from "./persist.mjs";
@@ -42,9 +42,21 @@ function changeText(part, expose, labelMedia = false) {
 
 // Counter storage is deliberately injected: the host can collect just the hook's
 // work separately from acknowledgement, watch rendering and transport draining.
+// The open reply's model-view digests by message id, or null when it carries none.
+function frozenMap(value) {
+  if (value == null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) throw invalid();
+  const map = new Map();
+  for (const [mid, digest] of Object.entries(value)) {
+    if (typeof digest !== "string") throw invalid();
+    map.set(mid, digest);
+  }
+  return map.size ? map : null;
+}
+
 export function createWindow({ initial, numberParts = defaultNumberParts, exposeModelText = defaultExposeModelText, cost = createCost(), persist = () => {}, resync = () => {}, synchronize } = {}) {
   if (typeof numberParts !== "function") throw invalid();
-  const hash = (message) => { cost.digested.increment(); return digest(message); };
+  const hash = (message, of = digest) => { cost.digested.increment(); return of(message); };
   let ordinals = ordinalMap(initial?.ordinals);
   let tagRendered = new Map();
   for (const [mid, bit] of initial?.tag_rendered ?? []) {
@@ -65,6 +77,11 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
   let removalBelowCursor = false;
   let started = false;
   let deleted = false;
+  // The model-view digests the runner holds for the window's messages, from the open
+  // reply. They are compared once, at the first step after the open, with OpenCode's
+  // current copies: a message changed while the host was stopped would otherwise
+  // reach the model on the same lineage (llm-runner 4.2).
+  let frozen = frozenMap(initial?.frozen_digests);
   let latestModel;
   let prepared;
 
@@ -298,6 +315,16 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     if (inferredCut) persist(snapshot(current));
   }
 
+  // Whether OpenCode's copy of a window message the runner already holds now shows the
+  // model something else than when it was stored.
+  function frozenChange() {
+    for (const message of raw) {
+      const expected = frozen.get(midOf(message));
+      if (expected !== undefined && hash(message, frozenDigest) !== expected) return "frozen_changed";
+    }
+    return null;
+  }
+
   function sentry(state, source = raw, indexes = positions) {
     state.head = midOf(source[0]) ?? null;
     state.end = source.length - 1;
@@ -354,6 +381,9 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
   }
   function push(change, { save = true, stage = true } = {}) {
     if (deleted) return;
+    // Only an open before the first step brings digests to compare; a later one would
+    // be compared against a window the first step already checked.
+    if (!started && Object.hasOwn(change, "frozen_digests")) frozen = frozenMap(change.frozen_digests);
     const prior = pending ?? current;
     if (Number.isSafeInteger(change.seq) && change.seq < (prior.seq ?? 0)) return;
     if (typeof change.capture_steps === "boolean") captureSteps = change.capture_steps;
@@ -490,13 +520,17 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
   function prepare(messages) {
     if (deleted || !Array.isArray(messages)) throw invalid();
     if (pending) swapPending();
-    const reason = started ? check(messages) : null;
+    let reason = started ? check(messages) : null;
     const rebuild = !started || !!reason;
     if (rebuild) {
       capture(messages);
       recoverCursor(current);
       removed.clear();
       removalBelowCursor = false;
+    }
+    if (!started && frozen) {
+      reason ??= frozenChange();
+      frozen = null;
     }
     const suffix = [];
     let split = rebuild ? raw.length : current.end + 1;

@@ -36,6 +36,7 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_media",
     "harness_runner_usage_step",
     "harness_runner_session_usage",
+    "harness_runner_model_digest",
 ];
 
 pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {

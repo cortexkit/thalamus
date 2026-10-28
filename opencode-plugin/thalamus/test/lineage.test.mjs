@@ -5,7 +5,7 @@ import { createWindow } from "../shim/window.mjs";
 import { createShim, windowMarker } from "../shim/index.mjs";
 import { createCost } from "../shim/cost.mjs";
 import { createQueue } from "../shim/queue.mjs";
-import { digest } from "../shim/digest.mjs";
+import { digest, frozenDigest } from "../shim/digest.mjs";
 
 const initial = { lineage: "root", first_ordinal: 0, cut: null, render_tags: true, checkpoint: 0,
   view: { view_version: 0, edits: [] } };
@@ -346,7 +346,8 @@ test("resync_snapshot_uses_bounded_batches_and_not_an_unbounded_report", async (
     assert.equal(batch.resync.messages, undefined);
     return { accepted: true, staged: true };
   } } });
-  queue.configure({ ...initial, bounds: { chunk_bytes: 6000, queue_messages: 5 } });
+  // Room for five messages a batch, each with its model-view digest.
+  queue.configure({ ...initial, bounds: { chunk_bytes: 7000, queue_messages: 5 } });
   queue.resync({ lineage: "root", reason: "removed", messages });
   await queue.idle();
   assert.equal(requests.length, 8);
@@ -455,4 +456,54 @@ test("the window marker is the first message's compaction key, or null", () => {
   assert.equal(windowMarker([{ info: { id: "c" }, parts: [{ type: "compaction" }] }]), null);
   assert.equal(windowMarker([]), null);
   assert.equal(windowMarker(null), undefined);
+});
+
+// A host start compares each window message the runner holds with OpenCode's current
+// copy before any model call (llm-runner 4.2): a model-visible change made while the
+// host was stopped resyncs, which starts a new lineage; a change OpenCode makes for
+// its own bookkeeping, or a part a plugin adds for one step, does not.
+test("a_message_changed_while_the_host_was_stopped_resyncs_at_the_first_step", () => {
+  const stored = [user("u1"), answer("a1"), user("u2")];
+  const frozen = Object.fromEntries(stored.map((message) => [message.info.id, frozenDigest(message)]));
+  const firstStep = (messages) => {
+    const resyncs = [];
+    const window = createWindow({ initial: { ...initial, frozen_digests: frozen }, resync: (value) => resyncs.push(value) });
+    window.step(messages);
+    const again = structuredClone(messages);
+    window.step(again);
+    return resyncs;
+  };
+  // Unchanged, then only bookkeeping: a user summary and an effort marker part.
+  assert.deepEqual(firstStep(structuredClone(stored)), []);
+  const bookkept = structuredClone(stored);
+  bookkept[0].info.summary = { diffs: [{ file: "a.txt" }] };
+  bookkept[2].parts.push({ type: "text", text: "effort: high", synthetic: true });
+  assert.deepEqual(firstStep(bookkept), []);
+  // The model would see an edited older message: one resync, naming the reason.
+  const edited = structuredClone(stored);
+  edited[0].parts[0].text = "rewritten while stopped";
+  const resyncs = firstStep(edited);
+  assert.equal(resyncs.length, 1);
+  assert.equal(resyncs[0].reason, "frozen_changed");
+  assert.equal(resyncs[0].messages.length, 3);
+});
+
+// The digests arrive with the open reply: one pushed before the first step is
+// compared, one after it is ignored.
+test("only_an_open_before_the_first_step_brings_digests_to_compare", () => {
+  const stored = [user("u1"), answer("a1")];
+  const edited = structuredClone(stored);
+  edited[0].parts[0].text = "rewritten";
+  const frozen = { frozen_digests: { u1: frozenDigest(stored[0]) } };
+  let resyncs = [];
+  let window = createWindow({ initial, resync: (value) => resyncs.push(value) });
+  window.push(frozen);
+  window.step(structuredClone(edited));
+  assert.equal(resyncs[0]?.reason, "frozen_changed");
+  resyncs = [];
+  window = createWindow({ initial, resync: (value) => resyncs.push(value) });
+  window.step(structuredClone(edited));
+  window.push(frozen);
+  window.step(structuredClone(edited));
+  assert.deepEqual(resyncs, []);
 });

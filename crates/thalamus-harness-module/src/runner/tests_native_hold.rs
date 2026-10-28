@@ -75,6 +75,7 @@ async fn held_native_steer(release: &str) {
                         messages: vec![Message {
                             mid: steer.clone(),
                             digest: store::transcript::digest(&user),
+                            model_digest: None,
                             message: user.clone(),
                             live: false,
                             point_read: false,
@@ -280,6 +281,7 @@ async fn held_steer_from_event_batches_numbers_parts_in_the_order_the_model_sees
     let message = |value: &Value, live: bool, point_read: bool| Message {
         mid: value["info"]["id"].as_str().unwrap().to_owned(),
         digest: store::transcript::digest(value),
+        model_digest: None,
         message: value.clone(),
         live,
         point_read,

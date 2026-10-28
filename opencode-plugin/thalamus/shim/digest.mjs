@@ -93,3 +93,13 @@ export function modelView(message) {
 export function digest(message) {
   return createHash("sha256").update(canonical(modelView(message)), "utf8").digest("hex");
 }
+
+// What the model saw of a stored message, as the runner keeps it to check at the next
+// host start that the message wasn't changed while the host was stopped. Parts without
+// an id are left out: OpenCode gives every stored part one, so a part without one is
+// added for a single model step by a plugin (an effort marker, for example) and is not
+// part of the stored message.
+export function frozenDigest(message) {
+  const parts = Array.isArray(message?.parts) ? message.parts.filter((part) => typeof part?.id === "string") : message?.parts;
+  return digest({ ...message, parts });
+}

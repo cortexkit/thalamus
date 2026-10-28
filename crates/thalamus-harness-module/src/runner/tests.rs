@@ -367,6 +367,7 @@ impl Fixture {
                     point_read: false,
                     mid: message["info"]["id"].as_str().unwrap_or_default().into(),
                     digest: store::transcript::digest(&message),
+                    model_digest: None,
                     message,
                     tags: vec![],
                     tag_rendered: None,

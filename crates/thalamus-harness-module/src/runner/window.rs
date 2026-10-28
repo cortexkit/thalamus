@@ -658,8 +658,22 @@ impl WindowIngest for Runner {
     async fn open(&self, session: &str) -> Result<OpenState, &'static str> {
         let guard = self.bridge_lock(session).await?;
         self.prepare_window_guarded(session, guard).await?;
-        self.window_state(session, Some(None))
-            .map(|(_, state)| state)
+        let (_, mut state) = self.window_state(session, Some(None))?;
+        // What the model saw of each message in the window, so the plugin can check
+        // before its first model call that none changed while the host was stopped
+        // (llm-runner 4.2). Read once per open.
+        if let Some(lineage) = state.fields.get("lineage").and_then(Value::as_str) {
+            let digests = self
+                .store
+                .snapshot(session, |tx| tx.window_model_digests(lineage))
+                .map_err(|_| UNREADABLE)?;
+            if !digests.is_empty() {
+                state
+                    .fields
+                    .insert("frozen_digests".into(), Value::Object(digests));
+            }
+        }
+        Ok(state)
     }
 
     async fn batch(&self, session_ref: &str, batch: Batch) -> Result<BatchAck, &'static str> {

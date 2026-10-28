@@ -473,12 +473,12 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
           for (const change of controls.splice(0)) push(change);
           if (!saved && state.persistence) return state.stageSaving ?? state.persistence.save(state.window.snapshot());
         }).catch((error) => { state.error = error; });
-        // A saved view is available before the connection finishes opening. A
-        // session with no persisted window waits for the initial open reply.
-        // Diagnostic captures need a fresh lookup key from open to attribute
-        // replacement messages to the provider response that supplied them.
-        // Production snapshots still render without waiting for an open reply.
-        if (!saved || saved.capture_steps === true || saved.limits == null || runLimitsOf(saved.limits)?.maxSteps !== undefined) await state.opening;
+        // The first step waits for the initial open reply, once per plugin process,
+        // saved view or not: it carries the runner's digests of what the model saw of
+        // each window message, which the first step compares with OpenCode's current
+        // copies before any model call (llm-runner 4.2). It also brings the limits and
+        // the diagnostic capture key a saved view may lack.
+        await state.opening;
       }
       // An open from the chat hook had no window to name its marker. The first transform
       // sends it with a second open, before any model step: a head's Setup waits for it.

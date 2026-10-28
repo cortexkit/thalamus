@@ -9,6 +9,8 @@ pub(super) struct ResyncWindow {
     id: String,
     lineage: String,
     messages: Vec<Value>,
+    /// The model-view digests the plugin reported with those messages, by message id.
+    digests: Vec<(String, String)>,
     touched: std::time::Instant,
 }
 
@@ -945,6 +947,10 @@ impl Runner {
         let staged = report.get("messages").is_none();
         let incoming;
         let native;
+        // What the model will see of each message the resync keeps, as the plugin
+        // reported it with the staged messages. A native or inline resync carries none,
+        // and the next host start then has nothing to compare for them.
+        let mut digests = Vec::new();
         let values = if report["native"] == true {
             native = self.session_io(session_ref, guard, self.native_window(&session)).await.map_err(|_|"reopen")?.map_err(|error| {
                 tracing::warn!(target: "thalamus-harness.compaction", error = %error.message, "native removal window unavailable");
@@ -981,6 +987,7 @@ impl Runner {
                         id: id.into(),
                         lineage: session.lineage.clone(),
                         messages: Vec::new(),
+                        digests: Vec::new(),
                         touched: std::time::Instant::now(),
                     },
                 );
@@ -997,6 +1004,13 @@ impl Runner {
                     }
                 } else {
                     window.messages.push(message.message.clone());
+                    if let Some(digest) = message
+                        .model_digest
+                        .as_deref()
+                        .filter(|digest| store::model_digest::valid(digest))
+                    {
+                        window.digests.push((message.mid.clone(), digest.into()));
+                    }
                 }
             }
             window.touched = std::time::Instant::now();
@@ -1006,10 +1020,9 @@ impl Runner {
                     ..Default::default()
                 });
             }
-            incoming = windows
-                .remove(session_ref)
-                .ok_or("resync_restart")?
-                .messages;
+            let window = windows.remove(session_ref).ok_or("resync_restart")?;
+            digests = window.digests;
+            incoming = window.messages;
             &incoming
         };
         let mut cut = None;
@@ -1151,6 +1164,19 @@ impl Runner {
             && retired.is_empty()
             && report["reason"] != "removed"
         {
+            // Nothing the runner keeps changed, but the plugin's digests describe the
+            // host's current copies; keep them, so the next start doesn't resync again.
+            if !digests.is_empty() {
+                self.store
+                    .write(session_ref, |tx| {
+                        tx.clear_model_digests()?;
+                        for (mid, digest) in &digests {
+                            tx.put_model_digest(mid, digest)?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|_| UNREADABLE)?;
+            }
             return Ok(BatchAck {
                 assigned: entries
                     .iter()
@@ -1285,6 +1311,12 @@ impl Runner {
                     tx.note_pending_native(mid, value)?;
                 }
                 tx.set_window_cut(&session.lineage, cut.as_ref())?;
+                // The resynced window replaces what the model saw: keep only the
+                // digests the plugin reported for it.
+                tx.clear_model_digests()?;
+                for (mid, digest) in &digests {
+                    tx.put_model_digest(mid, digest)?;
+                }
                 tx.put_session(&session, now)?;
                 if let Some(pending) = &abandoned {
                     tx.discard_prepared_lineage(&pending.session.lineage)?;

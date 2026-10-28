@@ -27,6 +27,7 @@ pub(crate) mod compaction_facts;
 #[allow(dead_code)]
 pub(crate) mod entries;
 pub(crate) mod media;
+pub(crate) mod model_digest;
 pub(crate) mod projections;
 pub(crate) mod records;
 pub(crate) mod session_usage;
@@ -571,6 +572,7 @@ impl Store {
         media::enable_index(&store)?;
         uploads::enable(&store)?;
         session_usage::enable(&store)?;
+        model_digest::enable(&store)?;
         Ok(Self {
             db: store,
             high_water: None,

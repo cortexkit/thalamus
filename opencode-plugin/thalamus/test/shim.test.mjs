@@ -889,7 +889,7 @@ test("replay after overflow returns only the current unacknowledged suffix by re
 });
 
 
-test("persisted view renders before open answers and writes only on control changes", async (t) => {
+test("persisted view renders once the open answers and writes only on control changes", async (t) => {
   const scratch = resolve("target/scratch");
   const { mkdir } = await import("node:fs/promises");
   await mkdir(scratch, { recursive: true });
@@ -919,11 +919,17 @@ test("persisted view renders before open answers and writes only on control chan
   const restartedModule = fakeWindowModule({ open: () => new Promise((resolve) => { answer = resolve; }) });
   const restarted = createShim({ connect: restartedModule.connect, numberParts: windowNumbers, exposeModelText: windowExposeModelText, stateDirectory: directory });
   const messages = windowHistory(["m0", "m1", "m2"]);
-  await restarted.step({}, SESSION, messages);
+  // The first step after a restart waits for the open's answer, which carries the
+  // digests it compares before any model call.
+  let stepped = false;
+  const step = restarted.step({}, SESSION, messages).then(() => { stepped = true; });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(stepped, false, "the first step rendered before the open answered");
+  answer(windowInitial({ view: JSON.parse(text).view }));
+  await step;
   assert.deepEqual(messages.map((message) => message.info.id), ["persisted-head", "m1", "m2"]);
   assert.equal(messages[0].parts[0].text, "body persisted-head");
   assert.deepEqual(restartedModule.batches.at(-1).messages.map(({ mid }) => mid), ["m2"]);
-  answer(windowInitial({ view: JSON.parse(text).view }));
   await restarted.settled(SESSION);
 });
 

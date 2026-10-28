@@ -659,9 +659,12 @@ test("local_gate_is_never_restored_from_disk", async (t) => {
     persistence: () => ({ load: async () => structuredClone(saved), save: async () => {}, saveLanding: async () => {},
       flush: async () => {}, remove: async () => {} }) });
   t.after(() => shim.forget(SESSION));
-  await shim.step(module.settings, SESSION, conversation(2));
+  // The first step waits for the open's answer; until then the gate stays closed.
+  const step = shim.step(module.settings, SESSION, conversation(2));
+  await settle();
   assert.equal(shim.toolGate(SESSION), false, "a saved window enabled the tool gate before a fresh open");
   await module.answer(OPEN, { ...windowState, seq: 1, tool_gate: record() });
+  await step;
   await settle();
   assert.equal(shim.toolGate(SESSION), true);
 });
