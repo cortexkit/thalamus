@@ -675,6 +675,45 @@ async fn a_steer_the_run_never_takes_expires_and_the_app_is_told_late() {
     );
 }
 
+/// A head send the runner accepted is listed as queued until its message is stored,
+/// and one the runner ended undelivered stays listed as unsent, with the reason,
+/// so the phone never shows an undelivered message as delivered. Each change is
+/// announced for the session's watches.
+#[tokio::test(start_paused = true)]
+async fn a_head_send_is_listed_until_delivered_or_listed_unsent() {
+    let f = fixture(Kind::Head);
+    let mut changes = f.sender.queue_changes();
+    let list = || f.receipts.queue().list("s", START).unwrap();
+    let first = f.sender.send(message("h1", "first")).await.unwrap();
+    assert_eq!(first["ok"], true);
+    let (queued, truncated) = list().expect("the accepted send is listed");
+    assert!(!truncated);
+    assert_eq!(
+        queued,
+        json!([{"clientMessageId":"h1", "effectId": first["effectId"],
+            "acceptedAtMs": START, "state":"queued"}])
+    );
+    assert_eq!(changes.recv().await.unwrap(), "s");
+    // Its message is stored: it leaves the list.
+    f.runner.set_state(&first["effectId"], "delivered");
+    eventually(|| list().is_none()).await;
+    assert_eq!(changes.recv().await.unwrap(), "s");
+    // The run that would have carried the next one ends without it.
+    let second = f.sender.send(message("h2", "second")).await.unwrap();
+    assert_eq!(changes.recv().await.unwrap(), "s");
+    f.runner.set_state(&second["effectId"], "finished");
+    eventually(|| list().is_some_and(|(entries, _)| entries[0]["state"] == "unsent")).await;
+    let (unsent, _) = list().unwrap();
+    assert_eq!(unsent[0]["clientMessageId"], "h2");
+    assert_eq!(unsent[0]["reason"], "not_sent");
+    assert!(unsent[0]["endedAtMs"].is_i64());
+    assert_eq!(changes.recv().await.unwrap(), "s");
+    // A page reply carries the list.
+    let mut reply = json!({"messages": []});
+    f.sender.attach_queued(&mut reply, "s").await;
+    assert_eq!(reply["queuedSends"], unsent);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_steer_a_step_takes_is_settled_without_a_late_signal() {
     let f = fixture(Kind::Worker);

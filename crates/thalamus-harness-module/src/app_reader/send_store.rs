@@ -64,14 +64,22 @@ pub struct Followed {
     pub follow_until: i64,
 }
 
-pub struct Receipts(Arc<SqliteStore>);
+pub struct Receipts(Arc<SqliteStore>, Arc<super::send_queue::SendQueue>);
 
 impl Receipts {
+    /// Opens the receipts and, beside them in the same store, the list of sends
+    /// not yet delivered.
     pub fn open(store: Arc<SqliteStore>) -> Result<Arc<Self>, crate::Error> {
         if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
             return Err("harness_app_send_schema_ahead".into());
         }
-        Ok(Arc::new(Self(store)))
+        let queue = super::send_queue::SendQueue::open(store.clone())?;
+        Ok(Arc::new(Self(store, queue)))
+    }
+
+    /// The sends accepted and not yet delivered, and those that ended unsent.
+    pub fn queue(&self) -> &Arc<super::send_queue::SendQueue> {
+        &self.1
     }
 
     /// The receipt for this message, unless it is older than [`RETENTION_MS`].

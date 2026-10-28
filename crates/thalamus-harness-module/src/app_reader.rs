@@ -7,6 +7,7 @@ mod observe;
 pub mod resolve;
 mod route;
 pub mod send;
+pub mod send_queue;
 pub mod send_store;
 pub mod uploads;
 
@@ -303,14 +304,22 @@ impl AppReader {
                     .resolve(&request.session, request.harness.as_deref()),
             )
             .await?;
-            return thalamus_app_reader::details::read(source.as_deref(), &request).await;
+            let mut reply = thalamus_app_reader::details::read(source.as_deref(), &request).await?;
+            self.sends.attach_queued(&mut reply, &request.session).await;
+            return Ok(reply);
         }
         // The reader owns typed claim refusals as well as malformed request errors.
-        if PageRequest::parse(&params).is_err() {
+        let Ok(request) = PageRequest::parse(&params) else {
             return self.reader.read(None, params).await;
-        }
+        };
+        let session = request.session_id.clone();
         let source = self.source(&params).await?;
-        self.reader.read(source.as_deref(), params).await
+        let mut reply = self.reader.read(source.as_deref(), params).await?;
+        // Every page reply carries the session's queued and unsent sends, whatever its
+        // verdict: a queued send changes nothing stored, so an `unchanged` claim is the
+        // only reply a polling phone gets while one waits.
+        self.sends.attach_queued(&mut reply, &session).await;
+        Ok(reply)
     }
 }
 

@@ -148,6 +148,26 @@ async fn source_lost(receiver: Option<watch::Receiver<bool>>) {
 }
 
 impl Watch {
+    /// A transcript watch notice with the session's queued and unsent sends on it, as
+    /// every page reply carries them. A notice the list would push past the notice
+    /// bound goes out without it; the next page read carries the list.
+    async fn with_queued(&self, body: Vec<u8>) -> Vec<u8> {
+        let Some(session) = self.params["session"].as_str() else {
+            return body;
+        };
+        let Ok(mut notice) = serde_json::from_slice::<Value>(&body) else {
+            return body;
+        };
+        if !notice.is_object() {
+            return body;
+        }
+        self.app.sends.attach_queued(&mut notice, session).await;
+        match serde_json::to_vec(&notice) {
+            Ok(enriched) if enriched.len() <= transcript_watch::NOTICE_BOUND => enriched,
+            _ => body,
+        }
+    }
+
     async fn stop(&self) {
         tokio::select! {
             _ = signalled(self.ended.clone()) => {},
@@ -175,20 +195,50 @@ impl Watch {
 async fn forward_late(
     host: &Watch,
     mut outcomes: tokio::sync::broadcast::Receiver<super::send::LateOutcome>,
+    mut queue: Option<tokio::sync::broadcast::Receiver<String>>,
     session: &str,
 ) -> std::convert::Infallible {
+    use tokio::sync::broadcast::error::RecvError;
     loop {
-        match outcomes.recv().await {
-            Ok(outcome) if outcome.session == session => {
-                let body = serde_json::to_vec(&outcome.notice).expect("a JSON value serializes");
-                if host.emit_body(body).await.is_err() {
-                    return std::future::pending().await;
+        let changed = async {
+            match queue.as_mut() {
+                Some(queue) => queue.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            outcome = outcomes.recv() => match outcome {
+                Ok(outcome) if outcome.session == session => {
+                    let body = serde_json::to_vec(&outcome.notice).expect("a JSON value serializes");
+                    if host.emit_body(body).await.is_err() {
+                        return std::future::pending().await;
+                    }
                 }
-            }
-            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                return std::future::pending().await
-            }
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return std::future::pending().await,
+            },
+            // A watch that opted in (`acceptQueuedSends`) is told when only the list
+            // changed: a send queued or settled while nothing stored changed. A missed
+            // change (`Lagged`) sends the current list too.
+            change = changed => match change {
+                Ok(changed) if changed != session => {}
+                Ok(_) | Err(RecvError::Lagged(_)) => {
+                    let list = host.app.sends.queued(session).await;
+                    let mut notice = serde_json::json!({});
+                    super::send_queue::attach(&mut notice, list);
+                    // An emptied list is said as an empty one, so the phone clears it.
+                    notice
+                        .as_object_mut()
+                        .expect("an object")
+                        .entry("queuedSends")
+                        .or_insert(serde_json::json!([]));
+                    let body = serde_json::to_vec(&notice).expect("a JSON value serializes");
+                    if host.emit_body(body).await.is_err() {
+                        return std::future::pending().await;
+                    }
+                }
+                Err(RecvError::Closed) => queue = None,
+            },
         }
     }
 }
@@ -221,6 +271,10 @@ pub(super) async fn serve(
     // Subscribed before the watch starts, so an outcome settled while the session
     // is still being resolved is not missed.
     let late = host.app.sends.late_outcomes();
+    // Only a watch that opted in gets a notice for a list change alone: a phone build
+    // that predates it ends a watch on a notice kind it doesn't know.
+    let queue_changes = (host.params["acceptQueuedSends"] == Value::Bool(true))
+        .then(|| host.app.sends.queue_changes());
     let work = async {
         let selection = if method == DISPLAY_WATCH {
             let request = DisplayReadRequest::parse(&host.params)
@@ -271,7 +325,7 @@ pub(super) async fn serve(
         };
         let forwarding = async {
             match (method == DISPLAY_WATCH, watched) {
-                (false, Some(session)) => forward_late(&host, late, &session).await,
+                (false, Some(session)) => forward_late(&host, late, queue_changes, &session).await,
                 _ => std::future::pending().await,
             }
         };
@@ -336,6 +390,7 @@ impl TranscriptWatchHost for Watch {
     }
 
     async fn emit(&self, body: Vec<u8>) -> Result<(), ()> {
+        let body = self.with_queued(body).await;
         self.emit_body(body).await
     }
     async fn stopped(&self) {

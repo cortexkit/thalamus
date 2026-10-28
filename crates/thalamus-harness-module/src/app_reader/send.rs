@@ -54,6 +54,18 @@ pub const SETTLE_GRACE: Duration = Duration::from_secs(5);
 /// How often stored worker steers that no task follows are picked up again.
 pub const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 
+/// The longest a head send is followed. The runner's own hold on a queued prompt is
+/// 7 days; a day more covers a restart near its end. A send still waiting after
+/// this is listed as unsent with [`HOLD_EXPIRED`].
+pub const HEAD_HOLD: Duration = Duration::from_secs(8 * 24 * 60 * 60);
+
+/// Why a head send the runner still held after [`HEAD_HOLD`] is listed as unsent.
+pub const HOLD_EXPIRED: &str = "hold_expired";
+/// A head send whose session the runner no longer has.
+pub const SESSION_ENDED: &str = "session_ended";
+/// A head send that ended undelivered for a reason the runner didn't name.
+pub const NOT_SENT_REASON: &str = "not_sent";
+
 /// Rows resumed per recovery sweep, oldest deadline first.
 pub const RECOVERY_BATCH: usize = 64;
 
@@ -134,6 +146,8 @@ pub struct Sender {
     clock: Clock,
     locks: Mutex<MessageLocks>,
     late: broadcast::Sender<LateOutcome>,
+    /// The session whose queued or unsent list just changed.
+    queue_changed: broadcast::Sender<String>,
     /// Sends a task here follows, by session and runner `send_id`.
     following: Arc<Mutex<HashSet<(String, String)>>>,
     /// The follow tasks; dropping the sender stops them.
@@ -162,6 +176,7 @@ impl Sender {
             clock,
             locks: Mutex::new(HashMap::new()),
             late: broadcast::channel(64).0,
+            queue_changed: broadcast::channel(64).0,
             following: Arc::default(),
             tasks: Mutex::default(),
         }
@@ -170,6 +185,31 @@ impl Sender {
     /// Late outcomes for every session; a transcript watch keeps those for its own.
     pub fn late_outcomes(&self) -> broadcast::Receiver<LateOutcome> {
         self.late.subscribe()
+    }
+
+    /// Each session whose queued or unsent list changed; a transcript watch keeps
+    /// those for its own.
+    pub fn queue_changes(&self) -> broadcast::Receiver<String> {
+        self.queue_changed.subscribe()
+    }
+
+    /// The session's sends not yet delivered, and those that ended unsent.
+    pub async fn queued(&self, session: &str) -> Option<(Value, bool)> {
+        let receipts = self.receipts.clone()?;
+        let (session, now) = (session.to_owned(), (self.clock)());
+        match tokio::task::spawn_blocking(move || receipts.queue().list(&session, now)).await {
+            Ok(Ok(list)) => list,
+            _ => {
+                tracing::warn!(target: "app_send", reason = "queued_sends_unreadable", "queued app sends could not be read");
+                None
+            }
+        }
+    }
+
+    /// Put the session's queued and unsent sends on an app reply (`queuedSends`).
+    pub async fn attach_queued(&self, reply: &mut Value, session: &str) {
+        let list = self.queued(session).await;
+        super::send_queue::attach(reply, list);
     }
 
     /// Remove expired receipts in bounded chunks, every [`PRUNE_INTERVAL`].
@@ -189,6 +229,16 @@ impl Sender {
                             Ok(_) => break,
                             Err(error) => {
                                 tracing::warn!(target: "app_send", reason = "receipt_prune_failed", %error, "app send receipt pruning failed");
+                                break;
+                            }
+                        }
+                    }
+                    for _ in 0..PRUNE_CHUNKS_PER_PASS {
+                        match receipts.queue().prune(now, super::send_store::PRUNE_CHUNK) {
+                            Ok(removed) if removed == super::send_store::PRUNE_CHUNK => {}
+                            Ok(_) => break,
+                            Err(error) => {
+                                tracing::warn!(target: "app_send", reason = "queue_prune_failed", %error, "unsent app send pruning failed");
                                 break;
                             }
                         }
@@ -405,26 +455,52 @@ impl Sender {
         // A steer the runner holds for its next boundary answers `pending`; one it
         // already rendered answers the run's state with `delivered`.
         let held = follow_until.filter(|_| reply.state == states::PENDING && !settled(&reply));
+        // What the follower watches until the message is stored: a held worker steer
+        // until its expiry, and a head send for as long as the runner holds it.
+        let follow = match follow_until {
+            Some(_) => held.map(|until| Follow::Steer { until }),
+            None => (head_reply_fate(&reply) == Fate::Waiting).then(|| Follow::Head {
+                give_up_at: (self.clock)().saturating_add(HEAD_HOLD.as_millis() as i64),
+            }),
+        };
         if let (Some(id), Some(receipts)) = (&request.client_message_id, &self.receipts) {
             let (session, id, row) = (request.session.clone(), id.clone(), receipt.clone());
             let receipts = receipts.clone();
             let mode = requested.as_str();
             let now = (self.clock)();
             let sid = send_id.clone();
+            let queued = follow.map(|_| super::send_queue::Queued {
+                session: session.clone(),
+                client_message_id: id.clone(),
+                harness: request.harness.clone(),
+                send_id: sid.clone(),
+                accepted_at: now,
+                steer_until: match follow {
+                    Some(Follow::Steer { until }) => Some(until),
+                    _ => None,
+                },
+            });
             tokio::task::spawn_blocking(move || {
-                receipts.record(&session, &id, &digest, mode, &sid, &row, held, now)
+                receipts.record(&session, &id, &digest, mode, &sid, &row, held, now)?;
+                if let Some(queued) = queued {
+                    receipts.queue().queue(&queued)?;
+                }
+                Ok::<_, crate::Error>(())
             })
             .await
             .map_err(|error| store_error(error.to_string()))?
             .map_err(|error| store_error(error.to_string()))?;
+            if follow.is_some() {
+                let _ = self.queue_changed.send(request.session.clone());
+            }
         }
-        if let Some(until) = held {
+        if let Some(follow) = follow {
             self.follow(
                 target,
                 request.session.clone(),
                 request.client_message_id.clone(),
                 send_id,
-                until,
+                follow,
             );
         }
         Ok(receipt)
@@ -500,13 +576,17 @@ impl Sender {
     /// expired or never landed (still pending, or unknown to the runner) becomes
     /// `steer_expired`. A runner that cannot be asked leaves the row followed, and
     /// the recovery sweep tries again; no outcome is ever assumed.
+    ///
+    /// A head send is followed the same way for as long as the runner holds it:
+    /// delivered removes it from the session's queued list, and any undelivered end
+    /// lists it as unsent with the runner's reason. Its receipt is left as accepted.
     fn follow(
         &self,
         target: Arc<dyn SendTarget>,
         session: String,
         client_message_id: Option<String>,
         send_id: String,
-        until: i64,
+        follow: Follow,
     ) {
         let key = (session.clone(), send_id.clone());
         if !self
@@ -520,11 +600,15 @@ impl Sender {
         let following = self.following.clone();
         let receipts = self.receipts.clone();
         let late = self.late.clone();
+        let changed = self.queue_changed.clone();
         let clock = self.clock.clone();
         let mut tasks = self.tasks.lock().expect("follow tasks");
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
-            let settle_after = until.saturating_add(SETTLE_GRACE.as_millis() as i64);
+            let settle_after = match follow {
+                Follow::Steer { until } => until.saturating_add(SETTLE_GRACE.as_millis() as i64),
+                Follow::Head { give_up_at } => give_up_at,
+            };
             // A row recovered after its deadline is settled at once.
             let mut wait = clock() <= settle_after;
             loop {
@@ -536,25 +620,14 @@ impl Sender {
                 let answer = target
                     .call("send.status", json!({"send_id": send_id}))
                     .await;
-                let fate = match answer {
-                    Ok(reply) => match serde_json::from_value::<SendReply>(reply) {
-                        Ok(reply) if reply.state == states::EXPIRED => Fate::Expired,
-                        Ok(reply) if reply.state != states::PENDING || settled(&reply) => {
-                            Fate::Delivered
-                        }
-                        Ok(_) if past => Fate::Expired,
-                        Ok(_) => Fate::Waiting,
-                        Err(_) => Fate::Unanswered,
+                let fate = match follow {
+                    Follow::Steer { .. } => steer_fate(answer, past),
+                    Follow::Head { .. } => match head_fate(answer.as_ref()) {
+                        Fate::Waiting if past => Fate::Unsent(HOLD_EXPIRED.into()),
+                        fate => fate,
                     },
-                    // The runner keeps no record of a send it never wrote.
-                    Err(RunnerError::Refused { code, .. })
-                        if code == cortexkit_role_llm_runner::errors::UNKNOWN_SEND && past =>
-                    {
-                        Fate::Expired
-                    }
-                    Err(_) => Fate::Unanswered,
                 };
-                match fate {
+                let ended = match &fate {
                     Fate::Expired => {
                         let mut receipt = steer_expired_for(&send_id, client_message_id.as_deref());
                         settle(
@@ -569,14 +642,31 @@ impl Sender {
                             session: session.clone(),
                             notice: json!({"sendOutcome": receipt}),
                         });
-                        break;
+                        Some(Some(codes::STEER_EXPIRED.to_owned()))
                     }
                     Fate::Delivered => {
-                        settle(&receipts, &session, client_message_id.as_deref(), None).await;
-                        break;
+                        if matches!(follow, Follow::Steer { .. }) {
+                            settle(&receipts, &session, client_message_id.as_deref(), None).await;
+                        }
+                        Some(None)
                     }
+                    Fate::Unsent(reason) => Some(Some(reason.clone())),
                     Fate::Unanswered if past => break,
-                    Fate::Waiting | Fate::Unanswered => {}
+                    Fate::Waiting | Fate::Unanswered => None,
+                };
+                if let Some(reason) = ended {
+                    if dequeue(
+                        &receipts,
+                        &session,
+                        client_message_id.as_deref(),
+                        reason.as_deref(),
+                        clock(),
+                    )
+                    .await
+                    {
+                        let _ = changed.send(session.clone());
+                    }
+                    break;
                 }
             }
             following.lock().expect("followed sends").remove(&key);
@@ -619,7 +709,52 @@ impl Sender {
                 row.session,
                 Some(row.client_message_id),
                 row.send_id,
-                row.follow_until,
+                Follow::Steer {
+                    until: row.follow_until,
+                },
+            );
+        }
+        // Then every queued head send no task follows: those queued when the module
+        // last stopped, and those whose runner didn't answer before giving up.
+        let Some(receipts) = self.receipts.clone() else {
+            return;
+        };
+        let queued = match tokio::task::spawn_blocking(move || {
+            receipts.queue().queued_heads(RECOVERY_BATCH)
+        })
+        .await
+        {
+            Ok(Ok(rows)) => rows,
+            _ => {
+                tracing::warn!(target: "app_send", reason = "queued_sends_unreadable", "queued app sends could not be read");
+                return;
+            }
+        };
+        for row in queued {
+            let key = (row.session.clone(), row.send_id.clone());
+            if self
+                .following
+                .lock()
+                .expect("followed sends")
+                .contains(&key)
+            {
+                continue;
+            }
+            let Ok(target) = self
+                .targets
+                .open(&row.session, row.harness.as_deref())
+                .await
+            else {
+                continue;
+            };
+            self.follow(
+                target,
+                row.session,
+                Some(row.client_message_id),
+                row.send_id,
+                Follow::Head {
+                    give_up_at: row.accepted_at.saturating_add(HEAD_HOLD.as_millis() as i64),
+                },
             );
         }
     }
@@ -645,11 +780,120 @@ impl Sender {
     }
 }
 
+/// What a follower watches a send for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Follow {
+    /// A held worker steer, until its expiry.
+    Steer { until: i64 },
+    /// A head send, for as long as the runner holds it, and at most until
+    /// `give_up_at`, after which a send still waiting is listed as unsent.
+    Head { give_up_at: i64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Fate {
     Delivered,
+    /// A worker steer that expired before a run took it.
     Expired,
+    /// A head send that ended undelivered, with the reason the phone shows.
+    Unsent(String),
     Waiting,
     Unanswered,
+}
+
+/// A held worker steer's fate from one `send.status` answer. Past its deadline, an
+/// answer of `pending` or an unknown send settles it as expired.
+fn steer_fate(answer: Result<Value, RunnerError>, past: bool) -> Fate {
+    match answer {
+        Ok(reply) => match serde_json::from_value::<SendReply>(reply) {
+            Ok(reply) if reply.state == states::EXPIRED => Fate::Expired,
+            Ok(reply) if reply.state != states::PENDING || settled(&reply) => Fate::Delivered,
+            Ok(_) if past => Fate::Expired,
+            Ok(_) => Fate::Waiting,
+            Err(_) => Fate::Unanswered,
+        },
+        // The runner keeps no record of a send it never wrote.
+        Err(RunnerError::Refused { code, .. })
+            if code == cortexkit_role_llm_runner::errors::UNKNOWN_SEND && past =>
+        {
+            Fate::Expired
+        }
+        Err(_) => Fate::Unanswered,
+    }
+}
+
+/// A head send's fate from one `send.status` answer (or the send's own reply).
+/// Delivered once its message is in a step or a turn, or handed to a run that can't
+/// confirm it; unsent when the runner ended it undelivered, naming why; waiting while
+/// it is queued or handed to the host without a confirmed landing.
+fn head_fate(answer: Result<&Value, &RunnerError>) -> Fate {
+    match answer {
+        Ok(reply) => match serde_json::from_value::<SendReply>(reply.clone()) {
+            Ok(reply) => head_reply_fate(&reply),
+            Err(_) => Fate::Unanswered,
+        },
+        // A session the runner no longer has can't take the send.
+        Err(RunnerError::Refused { code, .. })
+            if matches!(
+                code.as_str(),
+                "session_unknown" | "not_found" | "session_ended"
+            ) =>
+        {
+            Fate::Unsent(SESSION_ENDED.into())
+        }
+        Err(RunnerError::Refused { code, .. })
+            if code == cortexkit_role_llm_runner::errors::UNKNOWN_SEND =>
+        {
+            Fate::Unsent(NOT_SENT_REASON.into())
+        }
+        Err(_) => Fate::Unanswered,
+    }
+}
+
+fn head_reply_fate(reply: &SendReply) -> Fate {
+    if settled(reply) {
+        return Fate::Delivered;
+    }
+    match reply.state.as_str() {
+        states::EXPIRED | states::SUPERSEDED | states::TEMPLATE_PART_GONE => {
+            Fate::Unsent(reply.state.clone())
+        }
+        // The run that would have carried it ended without it.
+        states::FINISHED => Fate::Unsent(
+            reply
+                .reason
+                .clone()
+                .unwrap_or_else(|| NOT_SENT_REASON.into()),
+        ),
+        _ => Fate::Waiting,
+    }
+}
+
+/// Take a followed send off the queued list: delivered (`reason` none) removes it,
+/// and an undelivered end keeps it as unsent. Whether the list changed.
+async fn dequeue(
+    receipts: &Option<Arc<Receipts>>,
+    session: &str,
+    id: Option<&str>,
+    reason: Option<&str>,
+    now: i64,
+) -> bool {
+    let (Some(receipts), Some(id)) = (receipts.clone(), id) else {
+        return false;
+    };
+    let (session, id, reason) = (session.to_owned(), id.to_owned(), reason.map(str::to_owned));
+    let result = tokio::task::spawn_blocking(move || match reason {
+        None => receipts.queue().delivered(&session, &id),
+        Some(reason) => receipts.queue().unsent(&session, &id, &reason, now),
+    })
+    .await;
+    match result {
+        Ok(Ok(changed)) => changed,
+        _ => {
+            tracing::warn!(target: "app_send", reason = "queue_settle_failed", "an app send's queued entry was not updated");
+            false
+        }
+    }
 }
 
 /// Record a followed send's end: `receipt` replaces the first one when the outcome
