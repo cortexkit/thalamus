@@ -130,6 +130,15 @@ impl DisplayRing {
     }
 
     pub fn push(&mut self, frame: DisplayStreamFrame) {
+        // A gap tells a reader to drop the live text it shows. A second gap with nothing
+        // shown since tells it nothing more, so it isn't stored or numbered: a run's
+        // start, which resets the display several times before any text, reaches the
+        // reader as one gap.
+        if matches!(frame, DisplayStreamFrame::DisplayGap)
+            && matches!(self.current, Some(DisplayStreamFrame::DisplayGap))
+        {
+            return;
+        }
         self.current = Some(match (&mut self.current, &frame) {
             (
                 Some(DisplayStreamFrame::Display {
@@ -518,6 +527,35 @@ mod tests {
             delta_text: text.into(),
             part_type,
         }
+    }
+
+    /// Gaps in a row with nothing shown between them reach the reader as one; a gap after
+    /// shown text is still stored.
+    #[test]
+    fn consecutive_gaps_are_stored_once() {
+        let mut ring = DisplayRing::new(16);
+        for _ in 0..9 {
+            ring.push(DisplayStreamFrame::DisplayGap);
+        }
+        let DisplayReadReply::Incremental { seq, frames } = ring.read(Some(0)) else {
+            panic!("not incremental");
+        };
+        assert_eq!(seq, 1);
+        assert_eq!(frames.len(), 1);
+        ring.push(DisplayStreamFrame::Display {
+            session_id: "ses".into(),
+            message_id: "msg".into(),
+            chunk: "text".into(),
+            part_type: DisplayPartType::Text,
+        });
+        ring.push(DisplayStreamFrame::DisplayGap);
+        ring.push(DisplayStreamFrame::DisplayGap);
+        let DisplayReadReply::Incremental { seq, frames } = ring.read(Some(1)) else {
+            panic!("not incremental");
+        };
+        assert_eq!(seq, 3);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1].frame, DisplayStreamFrame::DisplayGap);
     }
 
     #[test]
