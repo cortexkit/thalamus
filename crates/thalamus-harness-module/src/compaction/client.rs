@@ -578,31 +578,47 @@ mod tests {
     }
 
     /// Every log line written while `run` executes on this thread, without colour codes.
+    /// Run `run` while collecting the log lines it writes, one per event: ` LEVEL
+    /// target: message field=value…`. It goes through the process-wide test collector,
+    /// which every callsite always sees, so a line is never lost to an interest another
+    /// test thread cached first.
     async fn logged<F: std::future::Future>(run: F) -> (F::Output, String) {
         #[derive(Clone, Default)]
-        struct Lines(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Lines {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
+        struct Lines(Arc<Mutex<String>>);
+        impl crate::test_tracing::Capture for Lines {
+            fn event(&self, event: &tracing::Event<'_>) {
+                struct Fields(String, String);
+                impl tracing::field::Visit for Fields {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        use std::fmt::Write;
+                        if field.name() == "message" {
+                            write!(self.0, "{value:?}").unwrap();
+                        } else {
+                            write!(self.1, " {}={value:?}", field.name()).unwrap();
+                        }
+                    }
+                }
+                let mut fields = Fields(String::new(), String::new());
+                event.record(&mut fields);
+                let metadata = event.metadata();
+                let line = format!(
+                    " {} {}: {}{}\n",
+                    metadata.level(),
+                    metadata.target(),
+                    fields.0,
+                    fields.1
+                );
+                self.0.lock().unwrap().push_str(&line);
             }
         }
         let lines = Lines::default();
-        let writer = lines.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _default = tracing::subscriber::set_default(subscriber);
-        // Another test thread may have met these callsites first with no subscriber of
-        // its own and cached that nobody listens; recompute with this one in place.
-        tracing::callsite::rebuild_interest_cache();
+        let _capture = crate::test_tracing::enter(lines.clone());
         let output = run.await;
-        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let text = lines.0.lock().unwrap().clone();
         (output, text)
     }
 
