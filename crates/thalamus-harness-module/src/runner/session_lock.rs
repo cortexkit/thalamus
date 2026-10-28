@@ -3,6 +3,10 @@ use std::panic::Location;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// How long a wait for a session's lock goes before it names the holder, then again at
+/// each further multiple.
+const LONG_WAIT: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Copy)]
 struct Held {
     started: Instant,
@@ -31,8 +35,30 @@ impl SessionMutex {
     }
 
     pub(super) async fn lock(self: Arc<Self>, caller: &'static Location<'static>) -> SessionGuard {
-        let guard = self.inner.clone().lock_owned().await;
-        self.acquired(guard, caller)
+        let wait = self.inner.clone().lock_owned();
+        tokio::pin!(wait);
+        let started = Instant::now();
+        loop {
+            match tokio::time::timeout(LONG_WAIT, &mut wait).await {
+                Ok(guard) => return self.acquired(guard, caller),
+                // A session's work holds its lock for milliseconds. A wait this long
+                // means a holder is stuck, so name it while the wait goes on.
+                Err(_) => {
+                    let current = self
+                        .measurements
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .current;
+                    tracing::warn!(target:"thalamus-harness.session-lock", session=%self.session,
+                        waiting_from=caller.file(), waiting_line=caller.line(),
+                        waited_ms=started.elapsed().as_millis() as u64,
+                        held_from=current.map(|held| held.caller.file()),
+                        held_line=current.map(|held| held.caller.line()),
+                        held_ms=current.map(|held| held.started.elapsed().as_millis() as u64),
+                        "SESSION_LOCK_WAIT");
+                }
+            }
+        }
     }
 
     pub(super) fn try_lock(
