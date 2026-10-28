@@ -414,8 +414,8 @@ async fn allowed_roots_reject_outside_and_symlink_escapes() {
     assert_eq!(hosts(&manager).await, 0);
 }
 
-/// A folder that no longer exists is refused by its own name, not as one outside the
-/// allowed roots, even when its path is under one.
+/// A path under an allowed root that no longer exists is refused `project_root_missing`,
+/// not `project_root_not_allowed`.
 #[tokio::test]
 async fn a_missing_project_folder_is_refused_as_missing() {
     let root = Scratch(scratch::scratch("core-missing-root"));
