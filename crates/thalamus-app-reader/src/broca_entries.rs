@@ -295,6 +295,11 @@ fn decode_part(value: Value) -> Option<Part> {
                         .unwrap_or(false),
                 },
                 Some("turn_end") => return None,
+                // The provider handing a reply from one model to another: bookkeeping
+                // Broca echoes back to the provider, with no text for the model or the
+                // person. Shown as an unknown part, its JSON (the provider's block
+                // included) would sit among the reply's text.
+                Some("provider_fallback") => return None,
                 Some(_) => Part::Unknown(Value::Object(map)),
             };
             Some(part)

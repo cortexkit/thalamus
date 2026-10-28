@@ -1838,6 +1838,7 @@ fn expired() -> ReadError {
 mod tests {
     mod held;
     mod live_frames;
+    mod provider_fallback_1028;
     mod pruned_reasoning;
     mod rich_ui;
     mod tool_outage_1027;
