@@ -12,6 +12,19 @@ import { createRides } from "./rides.mjs";
 import { createEvents } from "./events.mjs";
 import { stampRender } from "./queue.mjs";
 
+/**
+ * The compaction key on the first message of the window OpenCode gave the hook, or
+ * null when it has none. OpenCode starts the window at its newest in-effect
+ * compaction marker, so for a moved session this is the key its move wrote.
+ */
+export function windowMarker(messages) {
+  if (!Array.isArray(messages)) return undefined;
+  for (const part of messages[0]?.parts ?? []) {
+    if (part?.type === "compaction" && part.cortexkit && typeof part.cortexkit === "object") return part.cortexkit;
+  }
+  return null;
+}
+
 export const HANDSHAKE = "/bridge/v3/shim/handshake";
 export const STEP = "/bridge/v3/shim/step";
 export const SYSTEM = "/bridge/v3/shim/system";
@@ -627,7 +640,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
           });
         };
         if (saved) initialize(saved);
-        state.opening = Promise.resolve(state.connection.open()).then((reply) => {
+        state.opening = Promise.resolve(state.connection.open(windowMarker(messages))).then((reply) => {
           if (state.deleted) return;
           if (!state.window) initialize(reply);
           push({ ...reply, capture_steps: reply.capture_steps === true });

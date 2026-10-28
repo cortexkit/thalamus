@@ -205,9 +205,31 @@ impl Tx<'_> {
         lineage: &str,
         adoption: &crate::compaction::service::Adoption,
     ) -> rusqlite::Result<()> {
-        let (_, mut state) = self.transport()?;
+        let mut state = self.lineage_transport(lineage)?;
         state["adoption"] = serde_json::json!({"lineage": lineage, "cut": adoption});
         self.put_transport(&state).map(drop)
+    }
+
+    /// Whether the plugin has told the module where a head's window starts: the key on
+    /// its first window message, or that it has none (`window_marker` on open).
+    pub(crate) fn anchor_checked(&self, lineage: &str) -> rusqlite::Result<bool> {
+        Ok(self.transport()?.1["anchor_checked"] == lineage)
+    }
+
+    pub(crate) fn set_anchor_checked(&self, lineage: &str) -> rusqlite::Result<()> {
+        let mut state = self.lineage_transport(lineage)?;
+        state["anchor_checked"] = serde_json::json!(lineage);
+        self.put_transport(&state).map(drop)
+    }
+
+    /// The transport state for `lineage`, started fresh when it describes another
+    /// lineage, as preparing a window does, and marked for the window to be prepared.
+    fn lineage_transport(&self, lineage: &str) -> rusqlite::Result<serde_json::Value> {
+        let (_, mut state) = self.transport()?;
+        if state["lineage"] != lineage {
+            state = serde_json::json!({"lineage": lineage, "view_dirty": true});
+        }
+        Ok(state)
     }
 
     /// Start a lineage's window at `first_ordinal`, a moved session's adoption cut

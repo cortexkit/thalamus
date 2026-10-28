@@ -318,6 +318,13 @@ impl Runner {
         if session.compaction.is_none() {
             return Ok(Ok(()));
         }
+        if session.head && !self.head_window_known(reference, session) {
+            // Magic Context checks a moved head's `session.head` during Setup, and that
+            // head learns its adoption cut from the window its plugin reports. Until the
+            // plugin has said where its window starts, Setup waits: the plugin's open
+            // runs it before the head's first model call.
+            return Ok(Ok(()));
+        }
         let _setup = self
             .session_io_identity(reference, guard, self.setup_gate(reference))
             .await?;
@@ -445,6 +452,24 @@ impl Runner {
             )
             .await;
         (limits, answer)
+    }
+
+    /// Whether a head's window start is known: its plugin named the window's marker key
+    /// (or that it has none) on open, an adoption cut is recorded, or the lineage holds
+    /// messages already. An unreadable store answers yes, so Setup is never held by it.
+    fn head_window_known(&self, reference: &str, session: &SessionRecord) -> bool {
+        if session.descends_from.is_some() {
+            return true;
+        }
+        self.store
+            .snapshot(reference, |tx| {
+                Ok(tx.anchor_checked(&session.lineage)?
+                    || tx.adoption(&session.lineage)?.is_some()
+                    || tx
+                        .entry_catalog(&session.lineage)
+                        .is_ok_and(|catalog| catalog.entry_count > catalog.first_ordinal))
+            })
+            .unwrap_or(true)
     }
 
     /// Start the lineage at a moved session's adoption cut, the `message_count` its

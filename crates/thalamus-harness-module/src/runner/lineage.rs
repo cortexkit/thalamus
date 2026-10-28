@@ -317,7 +317,11 @@ impl Runner {
         // newest in-effect marker without reading history below it.
         marker["parts"][0]["cortexkit"] = json!(
             cortexkit_role_llm_runner::tags::MarkerCheckpoint::new(checkpoint, &host.native_id.0)
-                .with_message_checkpoint(first, head_cut.clone())
+                .with_message_checkpoint(
+                    cortexkit_role_llm_runner::tags::next_message_count(through)
+                        .ok_or("message_count_overflow")?,
+                    head_cut.clone()
+                )
         );
         let mut cut = WindowCut {
             marker_written_at: Some(super::read::written_at(&marker["info"]["time"], self.now())),

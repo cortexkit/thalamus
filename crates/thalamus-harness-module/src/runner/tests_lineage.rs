@@ -749,13 +749,17 @@ async fn revert_after_cut_descends_from_surviving_prefix_without_renumbering() {
     );
 }
 
+/// A host cut from before the runner adopted the session starts a lineage without
+/// `descends_from`, and Setup runs again for it, once. (A tag-only Setup checkpoint is
+/// incomplete for a `message_checkpoint` runner and fails by name; see
+/// `an_incomplete_message_checkpoint_fails_setup_by_name`.)
 #[tokio::test]
 async fn pre_adoption_cut_runs_setup_again() {
     let h = compaction_tests::hosted();
     h.admit().await;
     h.read().await;
     *h.mc.setup.lock().unwrap() = Some(
-        json!({"answer":"ready","initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},"replacement":[]},"checkpoint":{"tag_checkpoint":40,"cut":"external-tail"}}),
+        json!({"answer":"ready","initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},"replacement":[]}}),
     );
     let marker = json!({"info":{"id":"external-cut","role":"user","time":{"created":11}},"parts":[{"type":"compaction","tail_start_id":"external-tail"}]});
     let summary = json!({"info":{"id":"external-summary","role":"assistant","summary":true,"finish":"stop","parentID":"external-cut","time":{"completed":1}},"parts":[{"type":"text","text":"old summary"}]});
@@ -775,7 +779,6 @@ async fn pre_adoption_cut_runs_setup_again() {
             .collect();
     assert_eq!(setups.len(), 2);
     assert!(setups[1]["params"].get("descends_from").is_none());
-    assert_eq!(h.read().await["messages"][0]["tags"][0]["tag"], "§41§");
     h.read().await;
     h.step().await;
     assert_eq!(
@@ -2076,4 +2079,80 @@ async fn an_incomplete_message_checkpoint_fails_setup_by_name() {
         let head = h.f.call(&owner(), "session.head", json!({})).await.unwrap();
         assert!(head.get("cut").is_none(), "{head}");
     }
+}
+
+/// A moved head learns its adoption cut from the key on its window's first message,
+/// which its plugin sends on open: Setup waits for it, so when Magic Context reads
+/// `session.head` during Setup, the head already reports the certified start and cut.
+/// A Setup certifying a different boundary fails by name.
+#[tokio::test]
+async fn a_moved_head_reports_its_adoption_cut_before_setup_runs() {
+    for (certified, failure) in [(42, None), (41, Some(super::compaction::ADOPTION_MISMATCH))] {
+        let h = compaction_tests::hosted();
+        let head_cut = json!({"mid":"folded","digest":"d".repeat(64),"written_at":7});
+        *h.mc.setup.lock().unwrap() = Some(json!({"answer":"ready",
+            "initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},"replacement":[]},
+            "checkpoint":{"tag_checkpoint":500,"cut":"marker","message_count":certified,"head_cut":head_cut}}));
+        let start = json!({"send_id":"start", "plan":compaction_tests::plan(),
+            "model":{"provider":"p","model":"m"}});
+        h.f.call(&owner(), HOST_START_EXTENSION, start)
+            .await
+            .unwrap();
+        // Host start holds Setup until the plugin says where the head's window starts.
+        assert!(
+            h.mc.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| call["method"] != "compaction.setup"),
+            "Setup ran before the window start was known"
+        );
+        let key = h.session_ref();
+        let session = h.f.runner.session(&key).unwrap().unwrap();
+        let native = session.host.as_ref().unwrap().native_id.0.clone();
+        let marker_key =
+            json!({"tag_checkpoint":500,"session":native,"message_count":42,"head_cut":head_cut});
+        h.f.runner
+            .window_marker(&key, Some(marker_key))
+            .await
+            .unwrap();
+        let head = h.f.call(&owner(), "session.head", json!({})).await.unwrap();
+        assert_eq!(head["first_ordinal"], 42, "{head}");
+        assert_eq!(head["cut"], head_cut, "{head}");
+        h.f.runner.open(&key).await.ok();
+        let session = h.f.runner.session(&key).unwrap().unwrap();
+        assert_eq!(
+            session
+                .setup_failure
+                .as_ref()
+                .map(|failure| failure.reason.as_str()),
+            failure,
+            "certified {certified}"
+        );
+    }
+}
+
+/// Magic Context reads `session.head` and `session.read` while its own Setup is still
+/// outstanding (llm-runner §4.1): neither read waits on that Setup or on the session's
+/// lock, so the provider's reverse calls never deadlock with the runner's Setup call.
+#[tokio::test]
+async fn head_and_read_answer_while_setup_is_outstanding() {
+    let h = compaction_tests::hosted();
+    h.mc.hold_setup
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let reads = async {
+        h.mc.setup_started.notified().await;
+        let within = std::time::Duration::from_secs(5);
+        let head = tokio::time::timeout(within, h.f.call(&owner(), "session.head", json!({})))
+            .await
+            .expect("session.head waited on the outstanding Setup");
+        let read = tokio::time::timeout(within, h.f.call(&owner(), "session.read", json!({})))
+            .await
+            .expect("session.read waited on the outstanding Setup");
+        h.mc.setup_release.notify_one();
+        (head, read)
+    };
+    let (_, (head, read)) = tokio::join!(h.admit(), reads);
+    assert!(head.is_ok(), "{head:?}");
+    assert!(read.is_ok(), "{read:?}");
 }

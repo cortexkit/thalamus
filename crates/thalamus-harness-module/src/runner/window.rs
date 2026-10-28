@@ -30,6 +30,12 @@ impl WindowIngest for std::sync::Weak<Runner> {
             .open(session)
             .await
     }
+    async fn window_marker(&self, session: &str, key: Option<Value>) -> Result<(), &'static str> {
+        self.upgrade()
+            .ok_or("shim_unavailable")?
+            .window_marker(session, key)
+            .await
+    }
 
     async fn batch(&self, session: &str, batch: Batch) -> Result<BatchAck, &'static str> {
         self.upgrade()
@@ -621,6 +627,27 @@ impl WindowIngest for Runner {
             }
             crate::compaction::service::StepOutcome::Unavailable(reason) => Err(reason),
         }
+    }
+    async fn window_marker(&self, session: &str, key: Option<Value>) -> Result<(), &'static str> {
+        let _guard = self.bridge_lock(session).await?;
+        let record = self
+            .session(session)
+            .map_err(|_| UNREADABLE)?
+            .ok_or("session_missing")?;
+        let native = record.host.as_ref().map(|host| host.native_id.0.clone());
+        self.store
+            .write(session, |tx| {
+                if let Some(adoption) = key
+                    .as_ref()
+                    .zip(native.as_deref())
+                    .and_then(|(key, native)| super::window_ingest::key_adoption(key, native))
+                {
+                    super::window_ingest::adopt(tx, &record, &adoption)?;
+                }
+                tx.set_anchor_checked(&record.lineage)
+            })
+            .map_err(|_| UNREADABLE)?;
+        Ok(())
     }
     async fn open(&self, session: &str) -> Result<OpenState, &'static str> {
         let guard = self.bridge_lock(session).await?;

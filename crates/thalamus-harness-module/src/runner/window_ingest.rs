@@ -750,8 +750,7 @@ impl Runner {
 /// A moved session's first window message is the standalone marker its move keyed
 /// (llm-runner §4.3, §9.6): before the lineage's first message is stored, the key's
 /// `message_count` becomes the lineage's first ordinal and its `head_cut` the cut
-/// `session.head` reports. Only a key written for this session and carrying both
-/// counters anchors; anything else stores the window as it always did.
+/// `session.head` reports.
 fn adopt_from_marker_key(
     tx: &store::Tx<'_>,
     session: &super::SessionRecord,
@@ -760,6 +759,22 @@ fn adopt_from_marker_key(
     let Some(native) = session.host.as_ref().map(|host| host.native_id.0.as_str()) else {
         return Ok(());
     };
+    let Ok(message) = serde_json::from_str::<Value>(raw) else {
+        return Ok(());
+    };
+    match marker_key_adoption(&message, native) {
+        Some(adoption) => adopt(tx, session, &adoption),
+        None => Ok(()),
+    }
+}
+
+/// Anchor a lineage at a moved session's adoption cut, only while it has no adoption
+/// and no stored message: an adoption cut never renumbers what is already stored.
+pub(super) fn adopt(
+    tx: &store::Tx<'_>,
+    session: &super::SessionRecord,
+    adoption: &crate::compaction::service::Adoption,
+) -> rusqlite::Result<()> {
     if tx.adoption(&session.lineage)?.is_some() {
         return Ok(());
     }
@@ -767,16 +782,11 @@ fn adopt_from_marker_key(
     if tx.window_len(&session.lineage)? > 0 || tx.window_first(&session.lineage)? > 0 {
         return Ok(());
     }
-    let Ok(message) = serde_json::from_str::<Value>(raw) else {
-        return Ok(());
-    };
-    let Some(adoption) = marker_key_adoption(&message, native) else {
-        return Ok(());
-    };
     tx.anchor_window(&session.lineage, adoption.message_count)?;
-    tx.set_adoption(&session.lineage, &adoption)
+    tx.set_adoption(&session.lineage, adoption)
 }
 
+/// The adoption cut a message's compaction part keys for `native_session`.
 pub(super) fn marker_key_adoption(
     message: &Value,
     native_session: &str,
@@ -785,17 +795,24 @@ pub(super) fn marker_key_adoption(
         .as_array()?
         .iter()
         .filter(|part| part["type"] == "compaction")
-        .find_map(|part| {
-            let key: cortexkit_role_llm_runner::tags::MarkerCheckpoint =
-                serde_json::from_value(part["cortexkit"].clone()).ok()?;
-            if key.session != native_session {
-                return None;
-            }
-            Some(crate::compaction::service::Adoption {
-                message_count: key.message_count?,
-                head_cut: key.head_cut?,
-            })
-        })
+        .find_map(|part| key_adoption(&part["cortexkit"], native_session))
+}
+
+/// Only a key written for this session and carrying both counters is an adoption cut: a
+/// fork's copied key names its parent, and a missing counter never reads as 0.
+pub(super) fn key_adoption(
+    key: &Value,
+    native_session: &str,
+) -> Option<crate::compaction::service::Adoption> {
+    let key: cortexkit_role_llm_runner::tags::MarkerCheckpoint =
+        serde_json::from_value(key.clone()).ok()?;
+    if key.session != native_session {
+        return None;
+    }
+    Some(crate::compaction::service::Adoption {
+        message_count: key.message_count?,
+        head_cut: key.head_cut?,
+    })
 }
 
 #[cfg(test)]

@@ -91,6 +91,10 @@ export function postEvents(settings, sessionID, batch, now = () => performance.n
 // A connection is session-scoped. Neither enqueue nor resync performs I/O or
 // returns a promise to the model hook; open and watch run outside that hook.
 export function connect(settings, sessionID, { push = () => {}, acknowledge = () => {}, cost = null } = {}) {
+  // The compaction key on the first message of the window OpenCode gave a head, sent
+  // with every open once known: a moved session's key anchors its lineage before
+  // Setup reads the session head.
+  let openMarker = {};
   let closed = false;
   let opening;
   let watching = false;
@@ -134,7 +138,7 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
   const queue = createQueue({ client: {
     async probe() {
       const issued = generation;
-      const state = await post("open", { session_id: sessionID });
+      const state = await post("open", { session_id: sessionID, ...openMarker });
       if (state.accepted !== false) {
         if (issued === generation) gate.install(state.tool_gate, { open: true });
         advance(state); queue.configure(state); push(state); snapshotDelivered(state);
@@ -207,7 +211,7 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
         while (!closed && reinstallFor === generation) {
           const issued = generation;
           try {
-            const state = await post("open", { session_id: sessionID });
+            const state = await post("open", { session_id: sessionID, ...openMarker });
             if (state.accepted !== false && issued === generation) {
               gate.install(state.tool_gate, { open: true });
               reinstallFor = null;
@@ -225,12 +229,13 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
       }
     })();
   }
-  function open() {
+  function open(marker) {
+    if (marker !== undefined) openMarker = { window_marker: marker };
     if (closed) return Promise.reject(failure("closed"));
     if (!opening) {
       fence();
       const issued = generation;
-      opening = post("open", { session_id: sessionID }).then((state) => {
+      opening = post("open", { session_id: sessionID, ...openMarker }).then((state) => {
         if (state.accepted === false) throw failure(state.reason ?? "invalid_reply");
         if (issued === generation) gate.install(state.tool_gate, { open: true });
         advance(state);
@@ -268,7 +273,7 @@ export function connect(settings, sessionID, { push = () => {}, acknowledge = ()
     async synchronize() {
       const issued = generation;
       await queue.idle();
-      const state = await post("open", { session_id: sessionID });
+      const state = await post("open", { session_id: sessionID, ...openMarker });
       if (state.accepted === false) throw failure(state.reason ?? "resync_failed");
       if (issued === generation) gate.install(state.tool_gate, { open: true });
       advance(state); queue.configure(state); push(state); snapshotDelivered(state);

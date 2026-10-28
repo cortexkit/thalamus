@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { createWindow } from "../shim/window.mjs";
-import { createShim } from "../shim/index.mjs";
+import { createShim, windowMarker } from "../shim/index.mjs";
 import { createCost } from "../shim/cost.mjs";
 import { createQueue } from "../shim/queue.mjs";
 import { digest } from "../shim/digest.mjs";
@@ -443,4 +443,16 @@ test("uncounted_rows_are_neither_reported_nor_numbered_but_the_model_still_sees_
   // The marker's compaction part takes no number, so the next counted part is 2.
   assert.equal(input[0].parts[0].text, "§1§ earlier");
   assert.equal(input[3].parts[0].text, "§2§ next");
+});
+
+// A head's plugin sends the compaction key on its window's first message with its open:
+// a moved session's key anchors its lineage before Setup reads the session head.
+test("the window marker is the first message's compaction key, or null", () => {
+  const key = { tag_checkpoint: 40, session: "ses_me", message_count: 12 };
+  const marker = { info: { id: "m", role: "user" }, parts: [{ type: "text", text: "summary" }, { type: "compaction", cortexkit: key }] };
+  assert.deepEqual(windowMarker([marker, user("later")]), key);
+  assert.equal(windowMarker([user("first"), marker]), null);
+  assert.equal(windowMarker([{ info: { id: "c" }, parts: [{ type: "compaction" }] }]), null);
+  assert.equal(windowMarker([]), null);
+  assert.equal(windowMarker(null), undefined);
 });

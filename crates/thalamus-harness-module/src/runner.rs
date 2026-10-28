@@ -171,6 +171,10 @@ pub const GROUPS: &[&str] = &[
     // A Setup checkpoint anchors numbering at its cut message (`apply_setup`), so a
     // session moved in from standalone Magic Context keeps its tag numbers.
     groups::TAG_CHECKPOINT,
+    // A moved session's lineage starts at its certified message count, from the move's
+    // marker key or its Setup checkpoint; native marker keys carry both counters, and
+    // uncounted rows (llm-runner §4.8) are never served.
+    groups::MESSAGE_CHECKPOINT,
     groups::USER_COMMANDS,
     groups::ATTACHMENTS,
     groups::ADOPT,
