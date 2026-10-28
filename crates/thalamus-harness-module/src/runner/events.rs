@@ -207,7 +207,7 @@ impl Runner {
     }
     /// Seal unfinished runs before the module tears down its hosts. If teardown is
     /// killed before the shutdown write commits, startup recovery records a crash instead.
-    /// A run still waiting for its prompt to reach the host is left pending: the host's
+    /// A run still waiting for its prompt to reach the host stays pending: the module's
     /// delivery ledger keeps that prompt queued across the restart, and the run starts
     /// when it lands, or ends when the host gives the prompt up.
     pub(crate) async fn shutdown(&self) -> Result<(), Error> {
