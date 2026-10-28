@@ -210,13 +210,6 @@ impl RunMeta {
     }
 }
 
-/// The head's `last_run_error` for `run`: present only when the run ended in `error`
-/// and its own record holds an error `run.status` would serve. Class and timing are
-/// copied from that record, never derived; the message, provider codes and account
-/// are left out because the head is served to client apps that only decide whether
-/// to retry. A retry delay that is negative or not finite is dropped rather than
-/// clamped. A run in `error` without a decodable record reports nothing, which
-/// readers take as "not reported", not as a permanent failure.
 /// The attested caller's grant on its next send (the `head_sender` group): every mode
 /// with interruption for the owner, the plan's grant for a sender the plan names, and
 /// none for anyone else.
@@ -243,6 +236,13 @@ fn head_sender(
         .map(|sender| HeadSender::new(modes(sender.idle_start), sender.interrupt))
 }
 
+/// The head's `last_run_error` for `run`: present only when the run ended in `error`
+/// and its own record holds an error `run.status` would serve. Class and timing are
+/// copied from that record, never derived; the message, provider codes and account
+/// are left out because the head is served to client apps that only decide whether
+/// to retry. A retry delay that is negative or not finite is dropped rather than
+/// clamped. A run in `error` without a decodable record reports nothing, which
+/// readers take as "not reported", not as a permanent failure.
 fn last_run_error(run: &RunMeta) -> Option<cortexkit_role_llm_runner::read::LastRunError> {
     use cortexkit_role_llm_runner::read::{LastRunError, RetryAfterSecs};
     if run.state != "error" {
@@ -1037,10 +1037,10 @@ impl Runner {
         Ok(serde_json::to_value(meta).expect("head is JSON"))
     }
 
-    /// The model the session's next turn uses (`session.head.model`): the one its newest
-    /// user message names, since the person may switch models in their own client, or
-    /// the model the session froze when no user message is in the window. Read from one
-    /// stored row, never from history.
+    /// The model the session's next turn uses (`session.head.model`): the provider and
+    /// model the newest user message names when it names both, since the person may
+    /// switch models in their own client, and otherwise the model the session froze.
+    /// Read from that one stored row, never from history.
     fn head_model(
         &self,
         session_ref: &str,
