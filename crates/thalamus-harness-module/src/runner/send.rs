@@ -36,6 +36,31 @@ pub(crate) const REFUSED_FIELDS: &[&str] = &[
     "on_restart",
     "context_management",
 ];
+/// Every member a send may carry: the contract's own request fields, then the runner
+/// params this runner declares a group for (`model`, `template`, `expires_at_ms` and
+/// `dedupe_key` for ordered sends, `client_message_id`, `structured_output`,
+/// `directives`, and the run limits), then [`FROZEN_FIELDS`]. Any other member is
+/// refused naming it, before anything is written, rather than ignored.
+const ACCEPTED_FIELDS: &[&str] = &[
+    "send_id",
+    "prompt",
+    "content",
+    "delivery",
+    "delivery_order",
+    "plan",
+    "retention",
+    "retention_policy",
+    "model",
+    "template",
+    "expires_at_ms",
+    "dedupe_key",
+    "client_message_id",
+    "structured_output",
+    "directives",
+    "tools",
+    "generation",
+    "stop_when",
+];
 /// Members frozen at admission that a later send must repeat exactly or omit.
 const FROZEN_FIELDS: &[&str] = &[
     "model",
@@ -514,6 +539,11 @@ impl Runner {
         }
         if let Some(name) = REFUSED_FIELDS.iter().find(|f| object.contains_key(**f)) {
             return Err(Refusal::invalid(*name));
+        }
+        if let Some(name) = object.keys().find(|name| {
+            !ACCEPTED_FIELDS.contains(&name.as_str()) && !FROZEN_FIELDS.contains(&name.as_str())
+        }) {
+            return Err(Refusal::invalid(name.clone()));
         }
         self.session_io_host(
             &session_ref,

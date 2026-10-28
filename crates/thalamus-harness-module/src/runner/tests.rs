@@ -827,7 +827,7 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
 async fn first_send_admits_the_session_and_answers_with_the_baseline_hint() {
     let f = fixture();
     let reply = f
-        .call(&owner(), "session.send", json!({"prompt": "hello", "send_id": "a", "model": {"provider": "anthropic", "model": "claude-opus-5", "variant": "max"}, "system": "Be brief.", "work_class": "mason"}))
+        .call(&owner(), "session.send", json!({"prompt": "hello", "send_id": "a", "model": {"provider": "anthropic", "model": "claude-opus-5", "variant": "max"}, "system": "Be brief."}))
         .await
         .unwrap();
     assert_eq!(reply["state"], "active", "{reply}");
@@ -942,6 +942,24 @@ async fn unhonoured_per_send_fields_are_refused_by_name_and_write_nothing() {
             .detail,
         Some(json!({"field": "delivery"}))
     );
+    assert_eq!(f.sessions_written(), 0);
+    assert!(f.host.launches.lock().unwrap().is_empty());
+}
+
+/// A member this runner neither accepts nor names as refused, such as another runner's
+/// own param, is refused naming it and writes nothing, instead of being dropped.
+#[tokio::test]
+async fn an_unknown_send_member_is_refused_by_name_and_writes_nothing() {
+    let f = fixture();
+    for field in ["warm_cache_for", "temperature"] {
+        let mut params = send("hello", "a");
+        params[field] = json!(1);
+        let error = f.call(&owner(), "session.send", params).await.unwrap_err();
+        assert_eq!(
+            (error.code.as_str(), error.detail),
+            ("invalid_params", Some(json!({"field": field})))
+        );
+    }
     assert_eq!(f.sessions_written(), 0);
     assert!(f.host.launches.lock().unwrap().is_empty());
 }
