@@ -253,6 +253,12 @@ impl Runner {
         if session.owner.admits(binding) {
             return window();
         }
+        // A host-started head has no recorded owner for adopt until its first adoption
+        // (llm-runner 9.5): any attested caller reaches adopt, which checks the send_id and
+        // the plan, and binds the caller only when both pass.
+        if method == ops::SESSION_ADOPT && session.awaiting_adopt {
+            return window();
+        }
         // Thalamus's own app reader observes a session this runner hosts, in process and
         // under this module's own principal, for the apps the reader already admitted.
         // It may only observe: no send, upload, cancel or owner operation.

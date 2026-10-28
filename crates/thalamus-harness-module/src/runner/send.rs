@@ -968,6 +968,7 @@ impl Runner {
             render_tags,
             ended_reason: None,
             head: head.is_some(),
+            awaiting_adopt: head.is_some(),
         };
         if head.is_some() {
             // Host start applies the plan and starts the host; it writes no message and
@@ -1536,7 +1537,7 @@ impl Runner {
             return Err(Refusal::not_owner(record.as_ref().map(|r| &r.owner)));
         }
         if let Some(record) = &record {
-            if !record.owner.admits(binding) {
+            if !record.awaiting_adopt && !record.owner.admits(binding) {
                 return Err(Refusal::not_owner(Some(&record.owner)));
             }
         }
@@ -1567,7 +1568,7 @@ impl Runner {
                 Some(json!(detail)),
             )
         })?;
-        let record = record.expect("a plan was applied, so the session exists");
+        let mut record = record.expect("a plan was applied, so the session exists");
         let mut reply = AdoptReply::new(&sent);
         let count = self
             .store
@@ -1577,7 +1578,24 @@ impl Runner {
             reply = reply.with_last_ordinal(count - 1);
         }
         let adoption = Adoption { request, reply };
+        // The first adoption of a host-started head records its caller as the owner,
+        // in the same transaction as the adoption.
+        let bound = record.awaiting_adopt.then(|| {
+            record.awaiting_adopt = false;
+            record.owner = Owner {
+                principal: binding
+                    .attested()
+                    .cloned()
+                    .expect("adopt refuses a caller without an attested principal"),
+                scope_owner: binding.stamp.as_ref().map(|s| s.owner.clone()),
+            };
+            record
+        });
+        let now = self.now();
         self.store.write(&session_ref, |tx| {
+            if let Some(record) = &bound {
+                tx.put_session(record, now)?;
+            }
             tx.put_adopt(&adoption.request.send_id, &adoption)?;
             tx.event(json!({"event": "adopted", "send_id": adoption.request.send_id}));
             Ok(())

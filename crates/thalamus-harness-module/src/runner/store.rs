@@ -62,6 +62,8 @@ pub(crate) struct Admission {
     pub owner: super::Owner,
     pub senders: Vec<cortexkit_role_llm_runner::delivery_order::PlanSender>,
     pub provider: Option<String>,
+    /// A host-started head no adoption has taken over yet (`SessionRecord::awaiting_adopt`).
+    pub awaiting_adopt: bool,
 }
 
 fn encode<T: Serialize>(value: &T) -> rusqlite::Result<String> {
@@ -111,7 +113,8 @@ impl Tx<'_> {
             .query_row(
                 "SELECT json_extract(record, '$.owner'),
                         json_extract(record, '$.senders'),
-                        json_extract(record, '$.compaction.item.provider')
+                        json_extract(record, '$.compaction.item.provider'),
+                        json_extract(record, '$.awaiting_adopt')
                  FROM harness_runner_session WHERE session_ref=?1",
                 [self.session_ref],
                 |row| {
@@ -125,6 +128,7 @@ impl Tx<'_> {
                             .transpose()?
                             .unwrap_or_default(),
                         provider: row.get(2)?,
+                        awaiting_adopt: row.get::<_, Option<bool>>(3)?.unwrap_or(false),
                     })
                 },
             )

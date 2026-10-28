@@ -707,6 +707,55 @@ async fn host_start_applies_the_plan_and_adopt_confirms_only_that_plan() {
     assert_eq!(drift.code, "plan_drift");
 }
 
+/// Host start runs outside the role, so a host-started head has no recorded owner for
+/// adopt (llm-runner 9.5): another caller's adopt with a plan other than the applied one
+/// is refused `plan_drift` and binds nothing, the first adoption with the applied plan
+/// records its caller as the owner, and from then on any other caller is refused
+/// `scope_owner_mismatch`.
+#[tokio::test]
+async fn a_host_started_head_is_owned_by_its_first_adoption() {
+    let f = fixture();
+    let start = json!({"send_id":"start", "plan":worker_plan(),
+        "model":{"provider":"anthropic","model":"claude-opus-5-5"}});
+    f.call(&owner(), HOST_START_EXTENSION, start).await.unwrap();
+    let mut other = worker_plan();
+    other["render_tags"] = json!(!other["render_tags"].as_bool().unwrap_or(false));
+    let drift = f
+        .call(
+            &binding_as("aft"),
+            "session.adopt",
+            json!({"send_id":"stranger-drift", "plan":other}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(drift.code, "plan_drift", "{drift:?}");
+    // The refused caller was not bound: the owner's adoption goes through.
+    let adopted = f
+        .call(
+            &owner(),
+            "session.adopt",
+            json!({"send_id":"adopt", "plan":worker_plan()}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(adopted["owner_bound"], true);
+    let refused = f
+        .call(
+            &binding_as("aft"),
+            "session.adopt",
+            json!({"send_id":"stranger-same", "plan":worker_plan()}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, errors::SCOPE_OWNER_MISMATCH, "{refused:?}");
+    let session = f
+        .runner
+        .session(&owner().session_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(!session.awaiting_adopt);
+}
+
 /// A turn the person types in their own app on a head is a run (llm-runner, `adopt`):
 /// it gets a run id but no send, starts on `session.subscribe` and ends when OpenCode's
 /// loop stops, with the person's message and the reply both attributed to it.
