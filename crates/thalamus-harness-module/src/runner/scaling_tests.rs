@@ -389,6 +389,149 @@ async fn seed_host(
     serde_json::from_slice(&text).map_err(|e| format!("seed.py manifest unreadable: {e}"))
 }
 
+/// A process's CPU time so far (user plus system), in milliseconds, from `/proc/<pid>/stat`;
+/// `None` once the process is gone. The gate compares CPU, not wall time: a shared build
+/// server makes wall time noisy, and stock OpenCode's own step time dominates it.
+fn cpu_ms(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Fields after the command name, which is in parentheses and may contain spaces.
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    // utime and stime are fields 14 and 15 of the stat line, so 11 and 12 here.
+    let ticks: u64 = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
+    // The kernel reports these in USER_HZ clock ticks, which Linux fixes at 100 per
+    // second for user space (the rig runs only on Linux).
+    Some(ticks * 10)
+}
+
+/// seed.py's own root, `<repo>/target/opencode-scaling`, where its cached sessions live.
+fn seed_root(repo: &Path) -> PathBuf {
+    std::fs::canonicalize(repo)
+        .unwrap_or_else(|_| repo.to_path_buf())
+        .join("target/opencode-scaling")
+}
+
+/// History mode `head`: the session is a head the runner adopts, as a person's long
+/// session is. `seed.py build` makes (and caches) a session of N finished messages whose
+/// newest compaction marker leaves W after it, through OpenCode's own import. Its
+/// database is copied into the head's folder, and the head is started and adopted the way
+/// core starts one (`harness.host_start`, then `session.adopt`). The runner then holds only
+/// the window after the marker; the history before it never reaches the runner or the
+/// hook. Returns the seed manifest; the binding then names the seeded session.
+async fn start_head(
+    repo: &Path,
+    params: &Params,
+    live: &mut Live,
+    until: Instant,
+) -> Result<Value, String> {
+    let scratch = live.root.join("seed");
+    std::fs::create_dir_all(&scratch).map_err(|e| format!("seed scratch folder: {e}"))?;
+    let mut child = std::process::Command::new("python3")
+        .arg(repo.join("probes/opencode-scaling/seed.py"))
+        .arg("build")
+        .args(["--n", &params.n.to_string(), "--w", &params.w.to_string()])
+        .args(["--seed", &params.seed.to_string()])
+        .args(["--large-every", &params.large_every.to_string()])
+        .arg("--root")
+        .arg(seed_root(repo))
+        .env("THALAMUS_OPENCODE_BIN", &params.executable)
+        .stdout(std::fs::File::create(scratch.join("build.out")).map_err(|e| e.to_string())?)
+        .stderr(std::fs::File::create(scratch.join("build.err")).map_err(|e| e.to_string())?)
+        .spawn()
+        .map_err(|error| format!("python3 could not run seed.py: {error}"))?;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < until => {
+                tokio::time::sleep(Duration::from_millis(500)).await
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("seed.py build did not finish within the run's budget".into());
+            }
+        }
+    };
+    let out = std::fs::read_to_string(scratch.join("build.out")).unwrap_or_default();
+    if !status.success() {
+        let err = std::fs::read_to_string(scratch.join("build.err")).unwrap_or_default();
+        return Err(format!(
+            "seed.py build failed ({status}): {}",
+            &err[err.len().saturating_sub(4000)..]
+        ));
+    }
+    // The manifest is the JSON object seed.py prints; anything before it is the watchdog's.
+    let start = out.find("\n{").map_or(0, |at| at + 1);
+    let manifest: Value = serde_json::from_str(&out[start..])
+        .map_err(|e| format!("seed.py build printed no manifest: {e}"))?;
+    let native = manifest["session_id"]
+        .as_str()
+        .ok_or("manifest names no session")?
+        .to_owned();
+    let key = manifest["key"]
+        .as_str()
+        .ok_or("manifest names no cache key")?;
+    let database = seed_root(repo).join("cache").join(key).join("tree").join(
+        manifest["database"]
+            .as_str()
+            .ok_or("manifest names no database")?,
+    );
+    // build() empties the sandbox each run; the head runs in the session's project folder.
+    let project = PathBuf::from(
+        manifest["project"]
+            .as_str()
+            .ok_or("manifest names no project")?,
+    );
+    std::fs::create_dir_all(&project).map_err(|e| format!("project folder: {e}"))?;
+    let _ = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&project)
+        .status();
+    let head = live.root.join(crate::opencode::head_folder(
+        &thalamus_harness::contract::NativeSessionId(native.clone()),
+    ));
+    let data = head.join("data/opencode");
+    std::fs::create_dir_all(&data).map_err(|e| format!("head folder: {e}"))?;
+    for dir in [&head, &head.join("data"), &data] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("head folder permissions: {e}"))?;
+    }
+    let copied = Instant::now();
+    rusqlite::Connection::open(&database)
+        .and_then(|conn| {
+            conn.execute(
+                "VACUUM INTO ?1",
+                [data.join("opencode.db").to_string_lossy().as_ref()],
+            )
+        })
+        .map_err(|e| format!("copy the seeded database into the head folder: {e}"))?;
+    let mut manifest = manifest;
+    manifest["copy_seconds"] = json!(copied.elapsed().as_secs_f64());
+    live.binding.identity = BindIdentity::new(&project, "opencode", &native);
+    let start = call(
+        &live.runner,
+        &live.binding,
+        HOST_START_EXTENSION,
+        json!({"send_id":"host-start","plan":plan(),"model":{"provider":"probe","model":"probe"}}),
+        until,
+    )
+    .await
+    .map_err(|cause| format!("host_start refused: {cause}"))?;
+    if start["started"] != true {
+        return Err(format!("host_start answered {start}"));
+    }
+    call(
+        &live.runner,
+        &live.binding,
+        "session.adopt",
+        json!({"send_id":"adopt","plan":plan()}),
+        until,
+    )
+    .await
+    .map_err(|cause| format!("adopt refused: {cause}"))?;
+    Ok(manifest)
+}
+
 /// The run's evidence folder, written after every phase.
 struct Evidence {
     dir: PathBuf,
@@ -504,8 +647,13 @@ async fn start(repo: &Path, params: &Params, n: u64, root: PathBuf) -> Live {
     let model_url = format!("http://127.0.0.1:{port}");
 
     let (store, ledger) = crate::tests::open(&root.join("store.db"));
+    let mut allowed_roots = vec![root.clone()];
+    if params.history == "head" {
+        // A seeded head runs in the seeded session's own project folder, under seed.py's root.
+        allowed_roots.push(seed_root(repo));
+    }
     let config = crate::opencode::Config {
-        allowed_roots: vec![root.clone()],
+        allowed_roots,
         session_events: false,
         executable: owner_watched(repo, &root, &params.executable),
         plugin: repo.join("probes/opencode-scaling/timed-plugin.mjs"),
@@ -586,6 +734,23 @@ async fn measure(
             .turn_timeout
             .min(deadline.saturating_duration_since(Instant::now()))
     };
+    let head_mode = params.history == "head";
+    if head_mode {
+        match start_head(repo, params, live, deadline).await {
+            Ok(manifest) => {
+                evidence.meta["adopt"] = json!({"history": "head", "seed": {
+                    "messages": manifest["messages"], "parts": manifest["parts"],
+                    "history": manifest["history"], "window": manifest["window"],
+                    "cached": manifest["cached"], "import_seconds": manifest["import_seconds"],
+                    "copy_seconds": manifest["copy_seconds"]}});
+                evidence.save();
+            }
+            Err(cause) => {
+                evidence.end("head_failed", cause);
+                return Vec::new();
+            }
+        }
+    }
     let reference = live.binding.session_ref().unwrap();
     let plan = plan();
     let first = turn(
@@ -594,7 +759,7 @@ async fn measure(
         "warm-0",
         "SCALING_WARMUP 0",
         limit(),
-        Some(&plan),
+        (!head_mode).then_some(&plan),
     )
     .await;
     evidence.meta["warmups"] = json!([first.clone()]);
@@ -623,8 +788,13 @@ async fn measure(
     };
     live.host_group = Some(host.process.group);
     let state_dir = host.state_dir.clone();
-    evidence.meta["adopt"] = json!({"native_session": native, "state_dir": state_dir,
-                                   "history": params.history});
+    if head_mode {
+        evidence.meta["adopt"]["native_session"] = json!(native);
+        evidence.meta["adopt"]["state_dir"] = json!(state_dir);
+    } else {
+        evidence.meta["adopt"] = json!({"native_session": native, "state_dir": state_dir,
+                                       "history": params.history});
+    }
     evidence.save();
 
     let mut warm_index = 1;
@@ -654,6 +824,11 @@ async fn measure(
 
     // The ordinal the runner's cut goes through, when it places one.
     let through: Option<u64> = 'history: {
+        // A head's history before its marker never reaches the runner: nothing to take in
+        // and no cut to place; its window starts at the marker already.
+        if head_mode {
+            break 'history None;
+        }
         if params.history == "turns" {
             // The history is made of real turns through the runner, the same scripted turns
             // `drive.py stock --history turns` sends stock OpenCode: each is a user message
@@ -977,6 +1152,7 @@ async fn measure(
     )
     .await;
     crate::step_cost::start();
+    let cpu_before = (cpu_ms(std::process::id()), cpu_ms(host.process.pid));
     evidence.meta["measure_started_ns"] = json!(unix_ns());
     evidence.meta["prompts"] = json!([]);
     for index in 0..params.turns {
@@ -1010,6 +1186,12 @@ async fn measure(
     }
     // Batches the shim sends after the last step still belong to the measured turns.
     tokio::time::sleep(Duration::from_secs(2)).await;
+    let cpu_after = (cpu_ms(std::process::id()), cpu_ms(host.process.pid));
+    let spent = |before: Option<u64>, after: Option<u64>| {
+        after.zip(before).map(|(a, b)| a.saturating_sub(b))
+    };
+    evidence.meta["measured_cpu_ms"] = json!({"module": spent(cpu_before.0, cpu_after.0),
+        "opencode": spent(cpu_before.1, cpu_after.1)});
     let steps = crate::step_cost::finish();
     evidence.end("completed", "");
     steps
@@ -1105,9 +1287,15 @@ async fn run_one(repo: &Path, params: &Params) {
 #[ignore = "needs OpenCode 1.18.35 in THALAMUS_OPENCODE_BIN and THALAMUS_SCALING_OUT; run through probes/opencode-scaling/drive.py"]
 async fn real_opencode1_scaling_step_cost() {
     // The runner's warnings go to the test's output, which the driver keeps.
+    // THALAMUS_SCALING_LOG=debug (or info) shows more of the runner, to diagnose a run.
+    let level = match std::env::var("THALAMUS_SCALING_LOG").as_deref() {
+        Ok("debug") => tracing::Level::DEBUG,
+        Ok("info") => tracing::Level::INFO,
+        _ => tracing::Level::WARN,
+    };
     let _ = tracing_subscriber::fmt()
         .with_test_writer()
-        .with_max_level(tracing::Level::WARN)
+        .with_max_level(level)
         .try_init();
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     // Read when the runner is built: the run waits for the idle host to be parked before

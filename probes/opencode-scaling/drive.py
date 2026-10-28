@@ -453,9 +453,10 @@ def main(argv=None) -> int:
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--large-every", type=int, default=seed.Profile.large_every,
                         help="one tool output in this many is 128 KiB")
-    parser.add_argument("--history", choices=("import", "turns"), default="import",
+    parser.add_argument("--history", choices=("import", "turns", "head"), default="import",
                         help="seed the session through `opencode import` (and cut above W), "
-                             "or build it from real scripted turns")
+                             "build it from real scripted turns, or (runner only) adopt a "
+                             "seeded head whose own marker leaves W after it")
     parser.add_argument("--poll-ms", type=int, default=50,
                         help="how often the runner test reads a turn's run.status")
     parser.add_argument("--turn-timeout", type=float, default=DEFAULT_TURN_TIMEOUT,
