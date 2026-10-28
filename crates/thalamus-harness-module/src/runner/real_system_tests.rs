@@ -1348,6 +1348,25 @@ async fn real_opencode1_submit_result_ends_the_run_with_the_validated_value() {
     assert_eq!(status["structured_output"], expected, "{status}");
     let result = call(&runner, &binding, "run.result", json!({"run_id": run_id})).await;
     assert_eq!(result["structured_output"], expected, "{result}");
+    // Every assistant display row a run wrote names the model that wrote it, as OpenCode
+    // stores it (llm-runner 0.7.4 display rows).
+    let display = call(
+        &runner,
+        &binding,
+        "session.history",
+        json!({"form": "display", "limit": 50}),
+    )
+    .await;
+    let assistants: Vec<&Value> = display["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["row"]["role"] == "assistant")
+        .collect();
+    assert!(!assistants.is_empty(), "{display}");
+    for entry in assistants {
+        assert_eq!(entry["row"]["model"], "probe/probe", "{entry}");
+    }
 
     // Give a refused or stray step time to reach the model before reading captures.
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
