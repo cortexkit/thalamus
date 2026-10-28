@@ -1145,6 +1145,12 @@ impl LlmRunnerSubject for Subject {
             Some(false) | None => Ok(()),
         }
     }
+    /// The runner runs a fresh session's first Setup at send admission, before it writes
+    /// any message, so that Setup names no `newest`; a Setup checkpoint reaches only moved
+    /// sessions, which the `message_checkpoint` cases cover.
+    fn first_setup_names_newest(&self) -> bool {
+        false
+    }
     async fn model_requests(
         &self,
         session: &str,

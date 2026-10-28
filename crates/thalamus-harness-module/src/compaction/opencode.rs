@@ -20,16 +20,22 @@ pub fn finished(message: &Value) -> bool {
             && message["info"]["time"]["completed"].is_number())
 }
 
-/// Whether a host row is a counted message (llm-runner §4.8, OpenCode 1): every row
-/// except a finished compaction summary (`summary` true or 1 with `finish: "stop"`) and
-/// a message whose every part is a `compaction` part, such as the marker a native cut
-/// writes. The runner never stores, orders or serves an uncounted row. A moved
-/// session's standalone marker is a real message that also carries a compaction part,
-/// so it counts: it sits at the adoption cut's `message_count`.
+/// Whether a host message is a counted message (llm-runner §4.8, OpenCode 1): every
+/// message except a finished compaction summary and a message whose every part is a
+/// `compaction` part, such as the marker a native cut writes. The rule is the
+/// contract's own function, given the message's `info` (OpenCode's message row data)
+/// and its parts' types in order, so the runner and Magic Context's move count alike.
+/// The runner never stores, orders or serves an uncounted message. A moved session's
+/// standalone marker is a real message that also carries a compaction part, so it
+/// counts: it sits at the adoption cut's `message_count`.
 pub fn counted(message: &Value) -> bool {
-    let info = &message["info"];
-    let summary = info["summary"] == true || info["summary"] == 1;
-    !(summary && info["finish"] == "stop") && !compaction_only(message)
+    let parts = message["parts"].as_array().map_or(&[][..], Vec::as_slice);
+    cortexkit_role_llm_runner::tags::opencode1_message_counts_with_parts(
+        &message["info"].to_string(),
+        parts
+            .iter()
+            .map(|part| part["type"].as_str().unwrap_or_default()),
+    )
 }
 
 /// A message whose every part is a `compaction` part: the marker a native cut writes.
@@ -1353,4 +1359,43 @@ pub fn store_messages(database: &std::path::Path, messages: &[Value]) -> Result<
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod counting_vector {
+    use serde_json::{json, Value};
+
+    /// The contract's §4.8 row list (`message-checkpoint.json`, `opencode1`), each row
+    /// assembled as OpenCode's reader does (row data as `info`, its parts in order), is
+    /// counted exactly as the vector lists.
+    #[test]
+    fn counted_matches_the_contract_row_list() {
+        let vector: Value = serde_json::from_str(
+            cortexkit_role_llm_runner::vectors::file("message-checkpoint.json").unwrap(),
+        )
+        .unwrap();
+        let rows = vector["opencode1"]["rows"].as_array().unwrap();
+        let parts = vector["opencode1"]["parts"].as_array().unwrap();
+        let mut ordered: Vec<&Value> = rows.iter().collect();
+        ordered.sort_by_key(|row| (row["time_created"].as_u64(), row["id"].as_str()));
+        let counted: Vec<Value> = ordered
+            .into_iter()
+            .filter(|row| {
+                // A malformed row stays a string `info`, as the contract counts it.
+                let info = serde_json::from_str::<Value>(row["data"].as_str().unwrap())
+                    .unwrap_or_else(|_| json!(row["data"]));
+                let message = json!({"info": info, "parts": parts
+                    .iter()
+                    .filter(|part| part["message_id"] == row["id"])
+                    .map(|part| serde_json::from_str::<Value>(part["data"].as_str().unwrap()).unwrap())
+                    .collect::<Vec<_>>()});
+                super::counted(&message)
+            })
+            .map(|row| row["id"].clone())
+            .collect();
+        assert_eq!(
+            counted,
+            *vector["opencode1"]["counted_ids"].as_array().unwrap()
+        );
+    }
 }
