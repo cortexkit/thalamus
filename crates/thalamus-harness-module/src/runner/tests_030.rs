@@ -708,7 +708,7 @@ async fn host_start_applies_the_plan_and_adopt_confirms_only_that_plan() {
 }
 
 /// Host start runs outside the role, so a host-started head has no recorded owner for
-/// adopt (llm-runner 9.5): another caller's adopt with a plan other than the applied one
+/// adopt: another caller's adopt with a plan other than the applied one
 /// is refused `plan_drift` and binds nothing, the first adoption with the applied plan
 /// records its caller as the owner, and from then on any other caller is refused
 /// `scope_owner_mismatch`.

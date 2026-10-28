@@ -1,5 +1,5 @@
 //! What the model saw of each finished message, so a host start can tell whether one
-//! changed while the host was stopped (llm-runner 4.2).
+//! changed while the host was stopped.
 //!
 //! The plugin reports each message's model-view digest with it: SHA-256 of the
 //! canonical form of what OpenCode sends to the model for that message, leaving out

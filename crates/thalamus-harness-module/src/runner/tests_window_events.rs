@@ -1459,7 +1459,7 @@ async fn a_run_waiting_on_a_held_call_is_the_heads_active_run_while_the_window_i
 
 /// The plugin reports what the model saw of each message with it; the runner keeps it
 /// for the message it stores, an open hands the window's digests back so the plugin
-/// can check them before its first model call (llm-runner 4.2), and a resync replaces
+/// can check them before its first model call, and a resync replaces
 /// them with the ones it reports.
 #[tokio::test]
 async fn stored_model_digests_come_back_on_open_and_a_resync_replaces_them() {

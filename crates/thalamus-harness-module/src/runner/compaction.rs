@@ -254,7 +254,7 @@ impl Runner {
             return window();
         }
         // A host-started head has no recorded owner for adopt until its first adoption
-        // (llm-runner 9.5): any attested caller reaches adopt, which checks the send_id and
+        //: any attested caller reaches adopt, which checks the send_id and
         // the plan, and binds the caller only when both pass.
         if method == ops::SESSION_ADOPT && session.awaiting_adopt {
             return window();

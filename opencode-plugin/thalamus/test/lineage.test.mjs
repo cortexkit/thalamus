@@ -459,7 +459,7 @@ test("the window marker is the first message's compaction key, or null", () => {
 });
 
 // A host start compares each window message the runner holds with OpenCode's current
-// copy before any model call (llm-runner 4.2): a model-visible change made while the
+// copy before any model call: a model-visible change made while the
 // host was stopped resyncs, which starts a new lineage; a change OpenCode makes for
 // its own bookkeeping, or a part a plugin adds for one step, does not.
 test("a_message_changed_while_the_host_was_stopped_resyncs_at_the_first_step", () => {

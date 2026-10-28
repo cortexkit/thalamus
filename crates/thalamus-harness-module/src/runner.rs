@@ -515,7 +515,7 @@ pub(crate) struct SessionRecord {
     pub render_tags: bool,
     /// A head started by `harness.host_start` that no `session.adopt` has taken over
     /// yet. Host start runs outside the role, so the session has no recorded owner for
-    /// adopt (llm-runner 9.5): the first caller to adopt it with the applied plan is
+    /// adopt: the first caller to adopt it with the applied plan is
     /// recorded as its owner, and a plan other than the applied one is refused
     /// `plan_drift` whoever sends it. Until then `owner` holds host start's caller,
     /// which admits its reads.

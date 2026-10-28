@@ -661,7 +661,7 @@ impl WindowIngest for Runner {
         let (_, mut state) = self.window_state(session, Some(None))?;
         // What the model saw of each message in the window, so the plugin can check
         // before its first model call that none changed while the host was stopped
-        // (llm-runner 4.2). Read once per open.
+        //. Read once per open.
         if let Some(lineage) = state.fields.get("lineage").and_then(Value::as_str) {
             let digests = self
                 .store

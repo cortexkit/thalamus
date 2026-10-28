@@ -948,8 +948,9 @@ impl Runner {
         let incoming;
         let native;
         // What the model will see of each message the resync keeps, as the plugin
-        // reported it with the staged messages. A native or inline resync carries none,
-        // and the next host start then has nothing to compare for them.
+        // reported it with the staged messages. A native or inline resync supplies none;
+        // if it starts a new lineage, the next host start has nothing to compare for
+        // those messages.
         let mut digests = Vec::new();
         let values = if report["native"] == true {
             native = self.session_io(session_ref, guard, self.native_window(&session)).await.map_err(|_|"reopen")?.map_err(|error| {

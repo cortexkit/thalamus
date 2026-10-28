@@ -914,8 +914,9 @@ impl LlmRunnerSubject for Subject {
     ) -> Result<route::Route, HarnessError> {
         self.bound(handle, session, stamp).await
     }
-    /// A head's plan is the plan a first send carries; the alternate one asks the tool
-    /// provider for its tools with other params, which gives it another identity.
+    /// A head's plan is the plan a first send carries. The alternate plan asks the tool
+    /// provider for its tools with other params, which makes it a different plan from
+    /// the default one.
     fn host_plan(&self, _session: &str, alternate: bool) -> Option<Map<String, Value>> {
         let mut plan = self.plan();
         if alternate {

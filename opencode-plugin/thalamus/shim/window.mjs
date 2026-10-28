@@ -80,7 +80,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
   // The model-view digests the runner holds for the window's messages, from the open
   // reply. They are compared once, at the first step after the open, with OpenCode's
   // current copies: a message changed while the host was stopped would otherwise
-  // reach the model on the same lineage (llm-runner 4.2).
+  // reach the model on the same lineage.
   let frozen = frozenMap(initial?.frozen_digests);
   let latestModel;
   let prepared;
@@ -315,8 +315,8 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     if (inferredCut) persist(snapshot(current));
   }
 
-  // Whether OpenCode's copy of a window message the runner already holds now shows the
-  // model something else than when it was stored.
+  // Whether OpenCode's copy of a window message with a stored digest now shows the
+  // model something different from when it was stored.
   function frozenChange() {
     for (const message of raw) {
       const expected = frozen.get(midOf(message));

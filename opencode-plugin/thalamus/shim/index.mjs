@@ -476,7 +476,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         // The first step waits for the initial open reply, once per plugin process,
         // saved view or not: it carries the runner's digests of what the model saw of
         // each window message, which the first step compares with OpenCode's current
-        // copies before any model call (llm-runner 4.2). It also brings the limits and
+        // copies before any model call. It also brings the limits and
         // the diagnostic capture key a saved view may lack.
         await state.opening;
       }
