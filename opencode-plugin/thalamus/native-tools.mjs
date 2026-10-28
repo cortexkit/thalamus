@@ -120,6 +120,7 @@ export async function nativeTools({ settings, env, admit, refused = () => {}, no
         }
         if (bytes > NATIVE_CALL_MAX_BYTES) throw argumentsTooLarge(bytes);
         context.abort?.addEventListener("abort", cancel, { once: true });
+        let failed;
         try {
           const response = await exchange(settings, "/bridge/v2/native-tools/execute", request,
             // The module enforces the first-reply budget. After a held reply it
@@ -127,12 +128,11 @@ export async function nativeTools({ settings, env, admit, refused = () => {}, no
             catalog.held_calls === true ? null : now() + budget + catalog.relay_margin_ms, now,
             { maxBytes: NATIVE_REPLY_MAX_BYTES, bridgeErrors: local });
           const outcome = response.result;
-           if (outcome?.outcome === "provider_unavailable") return `provider_unavailable: ${moduleID}`;
-          if (outcome?.outcome !== "completed") {
-            if (!["provider_error", "deadline_exceeded", "cancelled", "outcome_unknown", "session_scope_missing"].includes(outcome?.outcome)) throw failure("invalid_reply");
-            return JSON.stringify(outcome);
-          }
-          return renderResult(outcome.result);
+          if (outcome?.outcome === "completed") return renderResult(outcome.result);
+          if (outcome?.outcome === "provider_unavailable") failed = `provider_unavailable: ${moduleID}`;
+          else if (["provider_error", "deadline_exceeded", "cancelled", "outcome_unknown", "session_scope_missing"].includes(outcome?.outcome)) {
+            failed = JSON.stringify(outcome);
+          } else throw failure("invalid_reply");
         } catch (error) {
           // The module refused to run the call because the session may not run tools:
           // nothing ran, so there is nothing to cancel, and the model reads the same
@@ -147,6 +147,10 @@ export async function nativeTools({ settings, env, admit, refused = () => {}, no
         } finally {
           context.abort?.removeEventListener("abort", cancel);
         }
+        // The call ended without a result, so it is a failed call: OpenCode records the
+        // part as an error with this text, and the model reads the same text as an error
+        // result. Thrown after the call settled, so nothing is cancelled.
+        throw new Error(failed);
       },
     };
   }

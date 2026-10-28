@@ -439,8 +439,11 @@ test("native_execution_outside_plan_preserves_tool_not_selected", async (t) => {
     result: { outcome: "provider_error", code: "tool_not_selected", message: "tool not selected at open", detail: null } }) });
   const b = await runnerBridge(t, module, { native: true });
   const outcome = await opencodeTool(b, input(), output(), () => b.hooks.tool.bash.execute({ command: "printf X" }, { sessionID: SESSION, callID: "call_gate" }));
-  assert.equal(outcome.error, undefined, `a tool outside the plan was refused as a session problem: ${outcome.error?.message}`);
-  assert.deepEqual(Buffer.from(outcome.result), Buffer.from(NOT_SELECTED_TEXT));
+  // A failed call whose error text is the provider's own answer, byte for byte, not a
+  // session refusal from the gate.
+  assert.equal(outcome.result, undefined);
+  assert.equal(outcome.error?.code, undefined, `a tool outside the plan was refused as a session problem: ${outcome.error?.code}`);
+  assert.deepEqual(Buffer.from(outcome.error.message), Buffer.from(NOT_SELECTED_TEXT));
 });
 
 test("native_execution_transport_errors_are_not_gate_errors", async (t) => {

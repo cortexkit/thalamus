@@ -46,7 +46,7 @@ test("native definitions remain owner-exact across model steps and outage", asyn
   });
   const before = JSON.stringify(snapshot());
   assert.deepEqual(snapshot(), tools.map((t) => ({ name: t.name, description: t.description, schema: t.input_schema })));
-  assert.equal(await bridge.hooks.tool.read.execute({ filePath: "absent" }, { sessionID: "ses_host", callID: "call_down" }), "provider_unavailable: aft");
+  await assert.rejects(bridge.hooks.tool.read.execute({ filePath: "absent" }, { sessionID: "ses_host", callID: "call_down" }), { message: "provider_unavailable: aft" });
   for (let i = 0; i < 3; i++) {
     await bridge.hooks["experimental.chat.messages.transform"]({}, history("ses_host"));
     assert.equal(JSON.stringify(snapshot()), before);
@@ -89,7 +89,7 @@ test("two providers keep exact definitions and name the selected owner on outage
     const output = {};
     bridge.hooks["tool.definition"]({ toolID: tool.name }, output);
     assert.deepEqual(output, { description: tool.description, jsonSchema: tool.input_schema });
-    assert.equal(await bridge.hooks.tool[tool.name].execute({}, { sessionID: "ses_host", callID: `call_${tool.name}` }), `provider_unavailable: ${tool.module_id}`);
+    await assert.rejects(bridge.hooks.tool[tool.name].execute({}, { sessionID: "ses_host", callID: `call_${tool.name}` }), { message: `provider_unavailable: ${tool.module_id}` });
   }
   assert.deepEqual(module.requests.filter((r) => r.path.endsWith("/execute")).map((r) => r.body.tool), ["bash", "read"]);
 });

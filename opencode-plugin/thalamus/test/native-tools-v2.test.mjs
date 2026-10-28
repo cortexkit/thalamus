@@ -78,9 +78,9 @@ test("native results map into OpenCode 2 content, with images as file parts", as
   assert.deepEqual(toolResultV2({ output: "plain" }), { content: [{ type: "text", text: "plain" }] });
 });
 
-test("an owner outage is a tool result, not a missing tool", async (t) => {
+test("an owner outage is a failed call, not a missing tool", async (t) => {
   const { host } = await fixture(t, () => ({ result: { outcome: "provider_unavailable", provider: "aft" } }));
-  assert.deepEqual(await host.editor().get("read").execute({ filePath: "absent" }, context("call_down")), { content: "provider_unavailable: aft" });
+  await assert.rejects(host.editor().get("read").execute({ filePath: "absent" }, context("call_down")), { message: "provider_unavailable: aft" });
 });
 
 test("two native providers register unchanged schemas and owner-specific outages", async (t) => {
@@ -90,7 +90,7 @@ test("two native providers register unchanged schemas and owner-specific outages
     const tool = host.editor().get(owner.name);
     assert.equal(tool.description, owner.description);
     assert.deepEqual(tool.input, owner.input_schema);
-    assert.deepEqual(await tool.execute({}, context(`call_${owner.name}`)), { content: `provider_unavailable: ${owner.module_id}` });
+    await assert.rejects(tool.execute({}, context(`call_${owner.name}`)), { message: `provider_unavailable: ${owner.module_id}` });
   }
 });
 
@@ -109,7 +109,7 @@ test("aborting the host's signal cancels the module call", async (t) => {
   const running = host.editor().get("bash").execute({ command: "sleep 100" }, context("call_cancel", controller.signal));
   await new Promise((resolve) => setTimeout(resolve, 25));
   controller.abort();
-  assert.deepEqual(await running, { content: JSON.stringify({ outcome: "cancelled" }) });
+  await assert.rejects(running, { message: JSON.stringify({ outcome: "cancelled" }) });
   const [request] = module.requests.filter((r) => r.path.endsWith("/cancel"));
   assert.equal(request.body.session_id, "ses_host");
   assert.equal(request.body.call_id, "call_cancel");
