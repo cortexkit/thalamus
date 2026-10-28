@@ -954,7 +954,8 @@ impl Runner {
                     "compaction",
                     format!("the model step was refused: {}", refusal.reason),
                     errors::provider_codes::COMPACTION_UNAVAILABLE,
-                ),
+                )
+                .with_reason(refusal.reason.clone()),
             )
         });
         let mut refusal_reported = false;

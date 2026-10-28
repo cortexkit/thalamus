@@ -496,6 +496,42 @@ impl Runner {
         if current.lineage != pending.parent {
             return Ok(());
         }
+        // A cut's Setup answered with a checkpoint, or naming a cut the provider doesn't
+        // know, is a failed Setup that no retry fixes (compaction-provider §4): no model
+        // call follows, and the run ends naming the reason, as a revert's failed Setup
+        // does. Staying on the old line would send it to the model all the same.
+        if let Some(failure) = pending.session.setup_failure.as_ref().filter(|failure| {
+            failure.code == "unknown_cut" || failure.reason == "checkpoint_on_descent"
+        }) {
+            // The plugin refuses the next model step, and the run waiting for it ends
+            // with the Setup's reason at the next observation, since OpenCode records
+            // nothing for a step the shim refused.
+            let run = self
+                .store
+                .write(session_ref, |tx| {
+                    let (_, mut state) = tx.transport()?;
+                    state["refusal"] = json!({"reason": failure.reason});
+                    tx.put_transport(&state)?;
+                    Ok(tx
+                        .live_runs::<super::RunRecord>()?
+                        .into_iter()
+                        .rev()
+                        .find(|run| run.state == "active" || run.state == "pending")
+                        .map(|run| run.run_id))
+                })
+                .map_err(|_| UNREADABLE)?;
+            if let (Some(run_id), Some(compaction)) = (run, self.compaction()) {
+                compaction.set_step_refusal(
+                    session_ref,
+                    Some(crate::compaction::service::StepRefusal {
+                        run_id,
+                        reason: failure.reason.clone(),
+                    }),
+                );
+            }
+            self.store.window_changed(session_ref);
+            return Ok(());
+        }
         if pending.render_seq
             != Some(
                 self.store

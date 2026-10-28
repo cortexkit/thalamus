@@ -1917,6 +1917,40 @@ async fn a_cut_carries_retained_media_indexes_and_reclaims_old_ones() {
         .unwrap();
 }
 
+/// A cut whose Setup is answered with a checkpoint (or names a cut the provider
+/// doesn't know) fails for good: the session stays on its line, and the plugin is told
+/// to refuse the next model step with the Setup's reason, so no model call follows.
+#[tokio::test]
+async fn a_cut_whose_setup_fails_for_good_refuses_the_next_step() {
+    for (answer, reason) in [
+        (
+            json!({"answer":"ready","initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},"replacement":[]},"checkpoint":{"tag_checkpoint":9,"cut":"old"}}),
+            "checkpoint_on_descent",
+        ),
+        (
+            json!({"answer":"refuse","code":"unknown_cut","reason":"unknown_cut"}),
+            "unknown_cut",
+        ),
+    ] {
+        let h = compaction_tests::hosted();
+        h.admit().await;
+        let before = h.read().await;
+        let key = h.session_ref();
+        let view = h.summary_view(1, 0, true).await;
+        *h.mc.setup.lock().unwrap() = Some(answer);
+        h.deliver(&view).await;
+        let session = h.f.runner.session(&key).unwrap().unwrap();
+        assert_eq!(json!(session.lineage), before["lineage_id"], "{reason}");
+        let (_, transport) =
+            h.f.runner
+                .store
+                .snapshot(&key, |tx| tx.transport())
+                .unwrap();
+        assert_eq!(transport["refusal"], json!({"reason": reason}), "{reason}");
+        assert_ne!(transport["cut_ready"], json!(true), "{reason}");
+    }
+}
+
 #[tokio::test]
 async fn checkpoint_on_descent_and_unknown_cut_do_not_retry_the_lineage() {
     for answer in [
