@@ -98,15 +98,21 @@ pub trait SendTarget: Send + Sync {
 #[async_trait]
 pub trait SendTargets: Send + Sync {
     /// Recheck placement before replaying a receipt without opening the runner.
-    async fn validate(&self, _session: &str) -> Result<(), thalamus_app_reader::source::ReadError> {
+    async fn validate(
+        &self,
+        _session: &str,
+        _harness: Option<&str>,
+    ) -> Result<(), thalamus_app_reader::source::ReadError> {
         Ok(())
     }
 
-    /// `Err` with `session_unknown` for a session no runner is registered for;
-    /// any other error means the lookup itself failed.
+    /// The runner session hosting the app's `session`, named with its `harness` when it
+    /// isn't a Broca session. `Err` with `session_unknown` for a session no runner this
+    /// module sends to is registered for; any other error means the lookup itself failed.
     async fn open(
         &self,
         session: &str,
+        harness: Option<&str>,
     ) -> Result<Arc<dyn SendTarget>, thalamus_app_reader::source::ReadError>;
 }
 
@@ -229,7 +235,7 @@ impl Sender {
         if let Some(id) = request.client_message_id.as_deref() {
             if let Some(stored) = self.stored(&request.session, id)? {
                 self.targets
-                    .validate(&request.session)
+                    .validate(&request.session, request.harness.as_deref())
                     .await
                     .map_err(|error| SendRefusal {
                         code: error.code,
@@ -245,7 +251,11 @@ impl Sender {
             }
         }
 
-        let target = match self.targets.open(&request.session).await {
+        let target = match self
+            .targets
+            .open(&request.session, request.harness.as_deref())
+            .await
+        {
             Ok(target) => target,
             Err(error) if error.code == "session_on_other_machine" => {
                 return Err(SendRefusal {
@@ -255,10 +265,16 @@ impl Sender {
                 });
             }
             Err(error) if error.code == "session_unknown" => {
-                return Err(SendRefusal::new(
-                    codes::NOT_FOUND,
-                    format!("no runner hosts session {}", request.session),
-                ))
+                // `detail.runner` names the runner Entorhinal records, as on reads, so
+                // the app sends through that runner's owner instead.
+                return Err(SendRefusal {
+                    code: codes::NOT_FOUND,
+                    message: format!(
+                        "no runner this module sends to hosts session {}",
+                        request.session
+                    ),
+                    detail: error.detail,
+                });
             }
             Err(error) if error.code == "invalid_provider_reply" => {
                 if error
@@ -272,8 +288,6 @@ impl Sender {
                         detail: error.detail,
                     });
                 }
-                // The reader answers a session another harness hosts this way:
-                // Thalamus does not send to it on this path yet.
                 return Err(SendRefusal::new("provider_unavailable", error.message));
             }
             Err(error) => return Ok(not_sent(None, &request, &error.message)),
@@ -440,6 +454,19 @@ impl Sender {
         request: &SendRequest,
         head: &Value,
     ) -> Result<Result<(String, Value, Option<i64>), String>, SendRefusal> {
+        // A held worker steer is followed across restarts from its stored row, which
+        // names the session but not its harness, so recovery could only reopen a Broca
+        // worker. Until the row carries the harness, other harnesses' workers refuse.
+        if request
+            .harness
+            .as_deref()
+            .is_some_and(|harness| harness != "broca")
+        {
+            return Err(SendRefusal::new(
+                "unsupported",
+                "steering a worker on this harness from the app is not served yet",
+            ));
+        }
         if head["last_run_state"]["state"].as_str()
             != Some(cortexkit_role_llm_runner::run::states::ACTIVE)
         {
@@ -582,8 +609,9 @@ impl Sender {
             {
                 continue;
             }
-            // An unreachable lookup leaves the row for the next sweep.
-            let Ok(target) = self.targets.open(&row.session).await else {
+            // An unreachable lookup leaves the row for the next sweep. Only Broca workers
+            // are followed (`worker_steer`), so the row's session is a Broca one.
+            let Ok(target) = self.targets.open(&row.session, None).await else {
                 continue;
             };
             self.follow(

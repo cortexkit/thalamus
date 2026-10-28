@@ -76,6 +76,9 @@ impl Mode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SendRequest {
     pub session: String,
+    /// The session's harness when it isn't a Broca session (`opencode`), as reads take
+    /// it: such a session is routed by the runner Entorhinal records for it.
+    pub harness: Option<String>,
     pub text: String,
     pub client_message_id: Option<String>,
     pub send_id: Option<String>,
@@ -91,6 +94,11 @@ impl SendRequest {
     pub fn parse(params: &Value) -> Result<Self, SendRefusal> {
         validate_client_message_id(params.get("clientMessageId"))?;
         let session = required_str(params, "session")?;
+        let harness = params
+            .get("harness")
+            .and_then(Value::as_str)
+            .filter(|harness| !harness.is_empty())
+            .map(str::to_owned);
         let text = required_str(params, "text")?;
         let client_message_id = validate_client_message_id(params.get("clientMessageId"))?;
         let send_id = validate_enqueue_send_id(params.get("send_id"))?;
@@ -127,6 +135,7 @@ impl SendRequest {
         }
         Ok(Self {
             session,
+            harness,
             text,
             client_message_id,
             send_id,

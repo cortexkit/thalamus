@@ -218,7 +218,7 @@ struct Targets {
 
 #[async_trait]
 impl SendTargets for Targets {
-    async fn open(&self, session: &str) -> Result<Arc<dyn SendTarget>, ReadError> {
+    async fn open(&self, session: &str, _: Option<&str>) -> Result<Arc<dyn SendTarget>, ReadError> {
         self.opened.fetch_add(1, Ordering::SeqCst);
         match session {
             "missing" => Err(ReadError::new(
@@ -368,6 +368,19 @@ async fn a_granted_idle_worker_is_paused_without_a_send() {
         "task_paused"
     );
     assert_eq!(call_counts(&f.runner), (1, 0, 0));
+}
+
+/// A held worker steer is followed across restarts from a row that names no harness,
+/// so a worker on another harness is refused before anything is sent or recorded.
+#[tokio::test]
+async fn a_worker_on_another_harness_is_refused_before_a_send() {
+    let f = granted_fixture(Kind::Worker);
+    let mut request = message("w1", "hello");
+    request["harness"] = json!("opencode");
+    let refusal = f.sender.send(request).await.unwrap_err();
+    assert_eq!(refusal.code, "unsupported");
+    assert_eq!(call_counts(&f.runner).1, 0, "nothing was sent");
+    assert!(f.receipts.get("worker", "w1", START).unwrap().is_none());
 }
 
 #[tokio::test]

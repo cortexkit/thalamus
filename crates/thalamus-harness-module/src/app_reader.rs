@@ -196,7 +196,7 @@ struct UnwiredTargets;
 
 #[async_trait]
 impl send::SendTargets for UnwiredTargets {
-    async fn open(&self, _: &str) -> Result<Arc<dyn send::SendTarget>, ReadError> {
+    async fn open(&self, _: &str, _: Option<&str>) -> Result<Arc<dyn send::SendTarget>, ReadError> {
         Err(ReadError::new(
             "provider_unavailable",
             "no runner connection is configured for app sends",

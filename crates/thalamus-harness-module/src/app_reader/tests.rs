@@ -292,7 +292,11 @@ struct SharedSends(Arc<FakeSends>);
 
 #[async_trait]
 impl send::SendTargets for SharedSends {
-    async fn open(&self, session: &str) -> Result<Arc<dyn send::SendTarget>, ReadError> {
+    async fn open(
+        &self,
+        session: &str,
+        _: Option<&str>,
+    ) -> Result<Arc<dyn send::SendTarget>, ReadError> {
         self.0.opened.fetch_add(1, Ordering::SeqCst);
         Ok(Arc::new(FakeSendTarget(
             self.0.clone(),

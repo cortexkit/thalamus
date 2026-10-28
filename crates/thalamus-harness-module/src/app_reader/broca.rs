@@ -189,12 +189,20 @@ impl SourceResolver for LazyBrocaSources {
 
 #[async_trait]
 impl SendTargets for LazyBrocaSources {
-    async fn validate(&self, session: &str) -> Result<(), ReadError> {
-        self.connected().await?.validate_session(session).await
+    async fn validate(&self, session: &str, harness: Option<&str>) -> Result<(), ReadError> {
+        let sources = self.connected().await?;
+        match harness.filter(|harness| *harness != "broca") {
+            None => sources.validate_session(session).await,
+            Some(_) => sources.reference(session, harness).await.map(|_| ()),
+        }
     }
 
-    async fn open(&self, session: &str) -> Result<Arc<dyn SendTarget>, ReadError> {
-        self.connected().await?.send_target(session).await
+    async fn open(
+        &self,
+        session: &str,
+        harness: Option<&str>,
+    ) -> Result<Arc<dyn SendTarget>, ReadError> {
+        self.connected().await?.send_target(session, harness).await
     }
 }
 
@@ -550,17 +558,24 @@ impl BrocaSources {
     }
 
     /// Resolve the app's session the way a read does, then open its send path.
-    pub async fn send_target(&self, session: &str) -> Result<Arc<dyn SendTarget>, ReadError> {
-        let resolved = self
-            .resolver
-            .resolve(&SessionRef {
-                runner: BROCA_RUNNER_MODULE_ID.into(),
-                session: session.into(),
-            })
-            .await?;
-        self.routes.sender(&resolved).ok_or_else(|| {
-            ReadError::new("provider_unavailable", "no Broca send path is connected")
-        })
+    /// The send path into the session the app named, routed as reads are: a Broca
+    /// session to Broca, a session this module's runner hosts in process, and any other
+    /// runner's session refused `session_unknown` naming that runner.
+    pub async fn send_target(
+        &self,
+        session: &str,
+        harness: Option<&str>,
+    ) -> Result<Arc<dyn SendTarget>, ReadError> {
+        let reference = self.reference(session, harness).await?;
+        let resolved = self.resolver.resolve(&reference).await?;
+        let routes = if reference.runner == crate::MODULE_ID {
+            self.local.as_ref().ok_or_else(local_unavailable)?
+        } else {
+            &self.routes
+        };
+        routes
+            .sender(&resolved)
+            .ok_or_else(|| ReadError::new("provider_unavailable", "no send path is connected"))
     }
 
     pub async fn source(&self, reference: &SessionRef) -> Result<Arc<BrocaSource>, ReadError> {
@@ -2527,14 +2542,21 @@ mod tests {
         );
     }
 
-    /// Entorhinal's `agent.session_for_harness` answer for one head, with the runner
-    /// it records.
+    /// Entorhinal's answers for one head, with the runner it records: found by harness,
+    /// and then, for a runner this reader serves, by that runner.
     struct ByHarness(Option<&'static str>);
     #[async_trait]
     impl Entorhinal for ByHarness {
         async fn request(&self, method: &str, params: Value) -> Result<Value, ReadError> {
-            assert_eq!(method, "agent.session_for_harness");
-            assert_eq!(params, json!({"harness":"opencode", "session":"ses_head"}));
+            match method {
+                "agent.session_for_harness" => {
+                    assert_eq!(params, json!({"harness":"opencode", "session":"ses_head"}))
+                }
+                "agent.session_for_runner" => {
+                    assert_eq!(params, json!({"runner": self.0, "session":"ses_head"}))
+                }
+                other => panic!("unexpected Entorhinal call {other}"),
+            }
             Ok(match self.0 {
                 Some("missing") => {
                     json!({"code":"not_found", "detail":null, "message":"no agent session"})
@@ -2590,6 +2612,67 @@ mod tests {
             opened.calls.lock().unwrap().is_empty(),
             "no Broca call was made"
         );
+    }
+
+    /// Local routes that only count the send paths handed out.
+    #[derive(Default)]
+    struct CountingSends(std::sync::atomic::AtomicUsize);
+    struct NoCalls(SessionRef);
+    #[async_trait]
+    impl SendTarget for NoCalls {
+        fn reference(&self) -> &SessionRef {
+            &self.0
+        }
+        async fn call(
+            &self,
+            _: &'static str,
+            _: Value,
+        ) -> Result<Value, super::super::send::RunnerError> {
+            unreachable!("routing only")
+        }
+    }
+    #[async_trait]
+    impl BrocaRoutes for CountingSends {
+        async fn open(&self, _: &Resolved) -> Result<Arc<dyn BrocaRoute>, ReadError> {
+            unreachable!("routing only")
+        }
+        fn sender(&self, resolved: &Resolved) -> Option<Arc<dyn SendTarget>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(Arc::new(NoCalls(resolved.reference.clone())))
+        }
+    }
+
+    /// A send names its session's harness as a read does: this module's own runner's
+    /// session gets the in-process send path, and another runner's, or none, is
+    /// refused `session_unknown` naming that runner, with no send path opened.
+    #[tokio::test]
+    async fn a_send_routes_by_the_runner_entorhinal_records() {
+        let local = Arc::new(CountingSends::default());
+        let ours = BrocaSources::new(
+            Arc::new(Resolver::new(Arc::new(ByHarness(Some(crate::MODULE_ID))))),
+            Arc::new(Routes(FakeRoute::new())),
+        )
+        .with_local(Some(local.clone() as Arc<dyn BrocaRoutes>));
+        let target = ours
+            .send_target("ses_head", Some("opencode"))
+            .await
+            .unwrap();
+        assert_eq!(target.reference().runner, crate::MODULE_ID);
+        assert_eq!(target.reference().session, "ses_head");
+        for (recorded, runner) in [(None, json!(null)), (Some("elsewhere"), json!("elsewhere"))] {
+            let sources = BrocaSources::new(
+                Arc::new(Resolver::new(Arc::new(ByHarness(recorded)))),
+                Arc::new(Routes(FakeRoute::new())),
+            )
+            .with_local(Some(local.clone() as Arc<dyn BrocaRoutes>));
+            let error = match sources.send_target("ses_head", Some("opencode")).await {
+                Err(error) => error,
+                Ok(_) => panic!("{recorded:?}: a send path was opened"),
+            };
+            assert_eq!(error.code, "session_unknown");
+            assert_eq!(error.detail, Some(json!({"runner": runner})));
+        }
+        assert_eq!(local.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     struct Routes(Arc<FakeRoute>);
