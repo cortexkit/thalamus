@@ -653,3 +653,40 @@ async fn optional_tool_times_decode_strictly_and_replay_without_substitutes() {
         assert_eq!(started["event"]["arguments"], "{\"path\":\"recorded\"}");
     }
 }
+
+/// A subscription to a session never written is accepted, as its reads answer an empty
+/// page, and carries the first run's events once a send creates the session. A `head`
+/// cursor, which such a session can't have handed out, is still refused.
+#[tokio::test]
+async fn a_subscription_to_a_never_written_session_follows_its_first_lineage() {
+    let f = fixture();
+    let refused = f
+        .runner
+        .subscribe(
+            &owner(),
+            &json!({"from": {"epoch": "e", "wal_seq": 1, "sub_index": 0}}),
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "a head cursor was accepted for a session never written"
+    );
+    let mut live = f
+        .runner
+        .subscribe(&owner(), &json!({"from": "live"}))
+        .await
+        .unwrap();
+    assert!(f.runner.poll(&mut live).unwrap().is_empty());
+    let run = f
+        .call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap()["run_id"]
+        .clone();
+    let frames = f.runner.poll(&mut live).unwrap();
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["event"]["type"] == "run_started" && frame["event"]["run_id"] == run),
+        "{frames:?}"
+    );
+}

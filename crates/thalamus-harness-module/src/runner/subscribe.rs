@@ -57,10 +57,17 @@ impl Runner {
             }
         }
         let _guard = self.lock(&session_ref).await;
-        let lineage = self
-            .session(&session_ref)?
-            .ok_or_else(|| Refusal::invalid("from"))?
-            .lineage;
+        // A session never written has no lineage and no events yet. As its reads answer
+        // an empty page (llm-runner §4.2), its subscription is accepted and waits: it
+        // follows the first lineage once a send creates it. Only a `head` cursor, which
+        // such a session can't have handed out, is refused.
+        let lineage = match self.session(&session_ref)? {
+            Some(session) => session.lineage,
+            None if matches!(from, SubscribeFrom::After(_)) => {
+                return Err(Refusal::invalid("from"))
+            }
+            None => String::new(),
+        };
         let first = self.store.lineage_cursor(&session_ref, &lineage)?;
         let before_first = first.as_ref().map(|first| Cursor {
             epoch: first.epoch.clone(),
@@ -140,15 +147,19 @@ impl Runner {
         if subscription.invalidated {
             return Err("subscription source changed; reattach".into());
         }
-        if self
-            .store
-            .snapshot(&subscription.session_ref, |tx| {
-                tx.session::<SessionRecord>()
-            })?
-            .is_some_and(|session| {
-                session.lineage != subscription.lineage || session.expired_at.is_some()
-            })
-        {
+        let session = self.store.snapshot(&subscription.session_ref, |tx| {
+            tx.session::<SessionRecord>()
+        })?;
+        // A subscription opened before the session was written follows its first
+        // lineage; any later change of lineage invalidates it as usual.
+        if let Some(session) = session.as_ref() {
+            if subscription.lineage.is_empty() && session.expired_at.is_none() {
+                subscription.lineage = session.lineage.clone();
+            }
+        }
+        if session.is_some_and(|session| {
+            session.lineage != subscription.lineage || session.expired_at.is_some()
+        }) {
             subscription.invalidated = true;
             subscription.seq += 1;
             return Ok(vec![
