@@ -1000,3 +1000,49 @@ async fn display_hub_reset_discards_pending_text_and_its_stale_timer() {
     assert!(hub.projection("s").is_none());
     assert!(changes.has_changed().unwrap());
 }
+
+/// A resolver that knows no session: every lookup is refused `session_unknown`, as for
+/// a session no runner this reader serves hosts.
+struct Unknown;
+
+#[async_trait]
+impl SourceResolver for Unknown {
+    async fn resolve(
+        &self,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<Option<Arc<dyn TranscriptSource>>, ReadError> {
+        Err(
+            ReadError::new("session_unknown", "no runner this reader serves hosts it")
+                .with_detail(json!({"runner": null})),
+        )
+    }
+}
+
+/// A watch on a session the reader refuses ends at once with that refusal, both kinds,
+/// and the opening is logged like a read, with its outcome.
+#[tokio::test]
+async fn a_watch_on_a_refused_session_ends_at_once_and_is_logged() {
+    let app = Arc::new(AppReader::new(Arc::new(Unknown)));
+    for method in [DISPLAY_WATCH, TRANSCRIPT_WATCH] {
+        let (log, _capture) = super::observe::tests::capture();
+        let mut request = params(method, "ses_gone");
+        request["harness"] = json!("opencode");
+        let frame = serve_frame(&app, method, &request, 1, Duration::from_secs(5)).await;
+        assert_eq!(
+            frame.header.ty,
+            FrameType::Error,
+            "{method}: {}",
+            String::from_utf8_lossy(&frame.body)
+        );
+        let error = String::from_utf8_lossy(&frame.body).into_owned();
+        assert!(error.contains("session_unknown"), "{method}: {error}");
+        let text = log.text();
+        assert!(
+            text.contains(&format!("method={method}"))
+                && text.contains("outcome=\"session_unknown\"")
+                && text.contains("level=WARN"),
+            "{method}: {text}"
+        );
+    }
+}

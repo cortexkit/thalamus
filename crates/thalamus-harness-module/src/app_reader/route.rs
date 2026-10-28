@@ -235,11 +235,23 @@ pub(super) async fn serve(
         };
         let watched = selection.as_ref().map(|(session, _)| session.clone());
         let source_watch = if let Some((session, harness)) = selection {
-            host.app
-                .resolver
-                .watch(&session, harness.as_deref(), host.app.display.clone())
-                .await
-                .map_err(|e| (e.code.to_owned(), e.message, e.detail))?
+            // A watch is logged once, for its opening: the session's resolution, which
+            // either starts the watch or ends it at once with the refusal.
+            let correlation = format!(
+                "{}:{}:{}",
+                host.request.header.channel, host.request.header.epoch, host.request.header.corr
+            );
+            let resolver = host.app.resolver.clone();
+            let display = host.app.display.clone();
+            super::observe::request(&method, &session, correlation, async {
+                let opened = resolver.watch(&session, harness.as_deref(), display).await;
+                if let Err(error) = &opened {
+                    super::observe::outcome(error.code);
+                }
+                opened
+            })
+            .await
+            .map_err(|e| (e.code.to_owned(), e.message, e.detail))?
         } else {
             super::SourceWatch::default()
         };
