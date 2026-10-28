@@ -1265,20 +1265,20 @@ impl LlmRunnerSubject for Subject {
         message: &Value,
         tool_call_id: &str,
     ) -> Option<ToolResultObservation> {
-        // OpenCode stores a call the plugin blocked at the step limit as an `error`
-        // tool part whose error text is the plugin's never-executed result.
+        // OpenCode stores a call the plugin blocked before it ran as an `error` tool
+        // part whose error text is the plugin's never-executed result,
+        // `THALAMUS_TOOL_NOT_EXECUTED: <reason>`: `max_steps` at the step limit,
+        // `skipped_after_submit` after the step's counted submit_result.
         let part = message["parts"]
             .as_array()?
             .iter()
             .find(|p| p["type"] == "tool" && p["callID"] == tool_call_id)?;
+        let reason = part["state"]["error"].as_str().and_then(|error| {
+            let (_, rest) = error.split_once("THALAMUS_TOOL_NOT_EXECUTED: ")?;
+            rest.split_whitespace().next()
+        });
         match part["state"]["status"].as_str()? {
-            "error"
-                if part["state"]["error"]
-                    .as_str()
-                    .is_some_and(|e| e.contains("THALAMUS_TOOL_NOT_EXECUTED")) =>
-            {
-                Some(ToolResultObservation::new(false, "max_steps"))
-            }
+            "error" if reason.is_some() => Some(ToolResultObservation::new(false, reason?)),
             "completed" | "error" => Some(ToolResultObservation::new(true, "")),
             _ => None,
         }
