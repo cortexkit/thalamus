@@ -60,10 +60,8 @@ fn digest(name: &str, value: &Value) -> Result<String, Refusal> {
     composition_digest(value).map_err(|_| Refusal::invalid(name.to_owned()))
 }
 
-/// The digest of every member that makes up a send's identity. `delivery` is part of it,
-/// with an absent value meaning `queue`.
-/// The send's `client_message_id`, checked against the contract's grammar: 1 to 64
-/// characters of `[A-Za-z0-9_-]`, or the send is refused naming the member.
+/// The send's optional `client_message_id`, checked against the contract's grammar: 1 to
+/// 64 characters of `[A-Za-z0-9_-]`. An invalid value refuses the send naming the member.
 pub(super) fn client_message_id(object: &Map<String, Value>) -> Result<Option<String>, Refusal> {
     use cortexkit_role_llm_runner::send::CLIENT_MESSAGE_ID_FIELD;
     let mut request = cortexkit_role_llm_runner::send::SendRequest::new("", "");
@@ -78,6 +76,8 @@ pub(super) fn client_message_id(object: &Map<String, Value>) -> Result<Option<St
         .map_err(Refusal::invalid)
 }
 
+/// The digest of every member that makes up a send's identity. `delivery` is part of it,
+/// with an absent value meaning `queue`.
 fn field_digests(object: &Map<String, Value>) -> Result<BTreeMap<String, String>, Refusal> {
     let mut fields = BTreeMap::new();
     for (name, value) in object
