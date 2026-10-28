@@ -13,10 +13,10 @@
 //! (`refresh_relaunch`). History, lineage and ordinals live in the runner's store and
 //! OpenCode's database, so the restart keeps them. A change to the system text alone
 //! needs no restart: the module composes each request's system text from the stored
-//! plan text. If the restart fails, the server comes back on the plan already in
-//! effect, the change stays pending with its failure recorded, and the tools the new
-//! plan drops are refused at once at the module's per-call check, so a removal never
-//! waits for a restart to succeed.
+//! plan text. If the restart fails, the runner relaunches the server on the plan already
+//! in effect (or parks the session, if even that fails), the change stays pending with its
+//! failure recorded, and the tools the new plan drops are refused at once at the module's
+//! per-call check, so a removal never waits for a restart to succeed.
 
 use super::{
     errors, host, plan, session_lock::SessionGuard, Binding, Refusal, Runner, SessionRecord,
@@ -109,7 +109,8 @@ pub(crate) struct PendingPlan {
     pub failure: Option<ApplyFailure>,
 }
 
-/// A failed restart for the pending change: the host came back on the plan in effect.
+/// A failed restart attempt for the pending change. The runner relaunches the host on the
+/// plan in effect, or parks the session if that fails too.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ApplyFailure {
     pub reason: String,
@@ -232,14 +233,20 @@ impl Runner {
             RefreshOrder::New => {}
         }
         let spec = plan::PlanSpec::decode(&request.plan, self.compaction().is_some())?;
-        // The compaction provider, tag rendering and interactivity are fixed for a
-        // session's life; a change carries only tools and system text.
+        // A change replaces the tools, the system text and the plan's senders. The
+        // compaction provider, tag rendering and whether the session is interactive are
+        // fixed for its life, so a plan that alters any of them is refused.
         let current_compaction = session.compaction.as_ref().map(|c| &c.item);
-        if spec.compaction.as_ref() != current_compaction || spec.render_tags != session.render_tags
+        let interactive = self
+            .store
+            .snapshot(&session_ref, |tx| tx.commands_interactive())?;
+        if spec.compaction.as_ref() != current_compaction
+            || spec.render_tags != session.render_tags
+            || interactive.is_some_and(|interactive| interactive != spec.interactive)
         {
             return Err(Refusal::new(
                 errors::INVALID_PARAMS,
-                "a change may not alter the session's compaction provider or tag rendering",
+                "a change may not alter the session's compaction provider, tag rendering or interactivity",
                 Some(json!({"field": "plan", "problem": "fixed_member_changed"})),
             ));
         }
@@ -574,8 +581,9 @@ impl Runner {
     }
 
     /// Restart the session's host on the pending plan, keeping its native session.
-    /// Answers the new registrations, or the reason the restart failed after the host
-    /// was brought back on the plan in effect.
+    /// Answers the new registrations, or why the restart failed. On failure the host has
+    /// been relaunched on the plan in effect, unless that failed too, which the reason
+    /// then names and the caller handles by parking the session.
     async fn restart_with(
         &self,
         session_ref: &str,
@@ -680,7 +688,11 @@ pub(super) fn pending_failure(session: &SessionRecord) -> Option<Value> {
     )
 }
 
-/// A fresh launch id for a change's restart, distinct from every earlier launch.
+/// The launch id for a change's restart. Derived, as a relaunch's is, rather than random:
+/// the host manager answers a repeated open id with the host it already started, so a
+/// restart retried after a crash reuses that host instead of starting a second one. The
+/// `change` suffix keeps it apart from a plain relaunch's id at the same launch count,
+/// which opens a different plan.
 fn restart_open_id(session_ref: &str, session: &SessionRecord) -> uuid::Uuid {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(format!(

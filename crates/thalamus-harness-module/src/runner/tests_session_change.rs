@@ -28,7 +28,7 @@ fn persona_plan() -> Value {
     plan
 }
 
-/// The worker plan with AFT's tools selected differently: a change to the tools.
+/// The worker plan with a different tool selection: a change to the tools.
 fn tools_plan() -> Value {
     let mut plan = worker_plan();
     plan["tool_items"][0]["params"]["scope"] = json!("read");
@@ -408,6 +408,26 @@ async fn a_failed_restart_falls_back_and_keeps_the_change_pending() {
             .change
             .ride_due
     );
+}
+
+/// A plan that changes whether the session is interactive is refused by name: that is
+/// fixed for the session's life, like its compaction provider and tag rendering.
+#[tokio::test]
+async fn a_change_may_not_alter_interactivity() {
+    let (f, _) = idle_session().await;
+    let mut plan = persona_plan();
+    let current = plan
+        .get("interactive")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    plan["interactive"] = json!(!current);
+    let error = f
+        .call(&owner(), "session.refresh", refresh(plan, "immediately", 1))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "invalid_params", "{error:?}");
+    assert_eq!(error.detail.unwrap()["problem"], "fixed_member_changed");
+    assert_eq!(baseline(&f).await["accepted_generation"], 0);
 }
 
 /// The baseline states the rungs every session supports, for tools and system text.

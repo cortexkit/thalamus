@@ -38,8 +38,8 @@ management dialect is gone, and any method not listed here or in the
 | `retention` | `max_seconds` 31,536,000 (one year), `delete_within_ms` 300,000 |
 | `extensions` | `["harness.delete", "harness.host_start"]`. These are not part of the role. On a session route, `harness.delete` with no `session` param deletes the bound session and its private host history, and only its owner may call it. |
 
-Not declared, and therefore refused: `session_change`, `input_token_cap`, `model_view`,
-`output_refs` and `dispatch_attribution`.
+Not declared, and therefore refused: `input_token_cap`, `model_view`, `output_refs` and
+`dispatch_attribution`.
 `compaction` is declared together with the `tags` group it requires (see
 [Hosting a compaction provider](#hosting-a-compaction-provider)).
 The base groups and ops above match `runner.rs::GROUPS` and `OPS`;
@@ -361,8 +361,9 @@ rebuilds the system text alone, so `on_system_rebuild` applies only on a flush.
 A change to the system text alone needs no restart, because the module composes each
 request's system text from the stored plan text. A change to the tools restarts the
 session's private OpenCode server on the new plan, keeping its native session, history
-line and ordinals. If that restart fails, the server comes back on the plan in effect,
-the change stays pending, and `session.baseline` reports `pending_failure`
+line and ordinals. If that restart fails, the runner relaunches the server on the plan in
+effect, or parks the session if that fails too. The change stays pending, and
+`session.baseline` reports `pending_failure`
 `{generation, reason, attempts, last_attempt_ms}`. The tools the pending plan drops are
 refused at once with `tool_not_selected`, and the next boundary retries the restart.
 
