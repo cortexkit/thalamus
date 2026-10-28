@@ -252,10 +252,16 @@ pub struct Manager {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
+    /// The session's folder exists but isn't under a configured allowed root.
     ProjectRootNotAllowed,
+    /// The session's folder no longer exists, for example a worker's worktree that
+    /// core removed when its task ended.
+    ProjectRootMissing,
     BootstrapUnsupported(String),
     BootstrapInvalid(String),
-    SessionMoving { holder: Option<String> },
+    SessionMoving {
+        holder: Option<String>,
+    },
     NoAdapter,
     ProjectRootNotApplied,
     NotAdmitted,
@@ -307,6 +313,7 @@ impl Refusal {
         !matches!(
             self,
             Self::ProjectRootNotAllowed
+                | Self::ProjectRootMissing
                 | Self::BootstrapUnsupported(_)
                 | Self::BootstrapInvalid(_)
                 | Self::NoAdapter
@@ -627,11 +634,11 @@ impl Manager {
         if let Some(bootstrap) = options.bootstrap {
             self.check_bootstrap(bootstrap)?;
         }
-        if options
+        if let Some(refusal) = options
             .project_root
-            .is_some_and(|root| !self.root_allowed(root))
+            .and_then(|root| self.root_refusal(root))
         {
-            return Err(Refusal::ProjectRootNotAllowed);
+            return Err(refusal);
         }
         let OpenOptions {
             session_id,

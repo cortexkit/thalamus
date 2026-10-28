@@ -39,6 +39,7 @@ impl Failure {
                 | "host_configuration_invalid"
                 | "host_version_unsupported"
                 | "project_root_not_allowed"
+                | "project_root_missing"
                 | "project_root_not_applied"
                 | "project_root_mismatch"
                 | "bootstrap_invalid"

@@ -206,8 +206,8 @@ impl Manager {
         if self.config.executable.as_os_str().is_empty() {
             return Ok(refusal_reply(Refusal::NoAdapter));
         }
-        if !self.root_allowed(&root) {
-            return Ok(refusal_reply(Refusal::ProjectRootNotAllowed));
+        if let Some(refusal) = self.root_refusal(&root) {
+            return Ok(refusal_reply(refusal));
         }
         let existing = self
             .slot(caller)
@@ -301,6 +301,16 @@ impl Manager {
                 live.scope = Some(new.clone());
             }
         }
+    }
+
+    /// Why a session can't run in `root`, if it can't: the folder no longer exists, or
+    /// it isn't under an allowed root. A missing folder is named apart, so a session
+    /// whose worktree was removed doesn't read as a configuration problem.
+    pub(super) fn root_refusal(&self, root: &std::path::Path) -> Option<Refusal> {
+        if !root.is_dir() {
+            return Some(Refusal::ProjectRootMissing);
+        }
+        (!self.root_allowed(root)).then_some(Refusal::ProjectRootNotAllowed)
     }
 
     pub(super) fn root_allowed(&self, root: &std::path::Path) -> bool {

@@ -414,6 +414,24 @@ async fn allowed_roots_reject_outside_and_symlink_escapes() {
     assert_eq!(hosts(&manager).await, 0);
 }
 
+/// A folder that no longer exists is refused by its own name, not as one outside the
+/// allowed roots, even when its path is under one.
+#[tokio::test]
+async fn a_missing_project_folder_is_refused_as_missing() {
+    let root = Scratch(scratch::scratch("core-missing-root"));
+    let allowed = root.0.join("allowed");
+    fs::create_dir(&allowed).unwrap();
+    let mut config = fake_config(&root.0, true);
+    config.allowed_roots = vec![allowed.clone()];
+    let (_, manager) = manager(&root.0, config);
+    let reply = manager
+        .open_managed(OWNER, &params(&allowed.join("removed-worktree")), None)
+        .await
+        .unwrap();
+    assert_eq!(reply, json!({"ok":false,"error":"project_root_missing"}));
+    assert_eq!(hosts(&manager).await, 0);
+}
+
 #[tokio::test]
 async fn no_configured_roots_refuses_every_project() {
     let root = Scratch(scratch::scratch("core-no-roots"));
