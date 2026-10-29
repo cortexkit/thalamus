@@ -62,9 +62,9 @@ pub(crate) fn manifest_declaring(
         .trust_tier(Some(TrustTier::FirstParty))
         .capabilities(Some(CapabilityDeclarations {
             provides: if declare_agent_data {
-                vec![cortexkit_role_agent_data::PROVIDES.into(), subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(), subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into()]
+                vec![cortexkit_role_agent_data::PROVIDES.into(), subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(), subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(), subc_protocol::peer::OPERATOR_APP_CAPABILITY.into()]
             } else {
-                vec![subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(), subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into()]
+                vec![subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(), subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(), subc_protocol::peer::OPERATOR_APP_CAPABILITY.into()]
             },
             requires: vec![],
             must_never_reach: vec![],
@@ -882,15 +882,8 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
         std::collections::HashMap::<(u16, u32, u64), tokio::task::AbortHandle>::new();
     let mut runner_jobs = tokio::task::JoinSet::new();
     let events = manager.as_ref().and_then(|m| m.session_events.clone());
-    let mut routes = std::collections::BTreeMap::<
-        (u16, u32),
-        (
-            Option<subc_protocol::Principal>,
-            subc_protocol::RouteTarget,
-            Option<subc_protocol::scope::ScopeStamp>,
-            Option<subc_protocol::BindIdentity>,
-        ),
-    >::new();
+    let mut routes =
+        std::collections::BTreeMap::<(u16, u32), crate::app_reader::RouteBinding>::new();
     // The role versions each route's consumer declared at route.bind, kept beside
     // `routes` under the same key.
     let mut role_versions =
@@ -945,7 +938,7 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
             }
             FrameType::Request if frame.header.channel == 0 => {
                 let response = control(&frame, &health).await;
-                if response.is_ok() {
+                if let Ok((_, peer)) = &response {
                     if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&frame.body) {
                         if body["op"] == "route.bind" {
                             if let Some(channel) = body["route_channel"]
@@ -985,6 +978,7 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
                                                 serde_json::from_value(body["scope"].clone()).ok(),
                                                 serde_json::from_value(body["identity"].clone())
                                                     .ok(),
+                                                peer.operator_app.clone(),
                                             ),
                                         );
                                     }
@@ -994,7 +988,7 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
                     }
                 }
                 let response =
-                    response.or_else(|e| error(&frame, "invalid_request", &e.to_string()));
+                    response.map(|(frame, _)| frame).or_else(|e| error(&frame, "invalid_request", &e.to_string()));
                 send(tx, response?).await?;
             }
             FrameType::Request => {
@@ -1019,8 +1013,8 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
                     }
                     continue;
                 }
-                if binding.as_ref().is_some_and(|(_, target, _, _)| matches!(target, subc_protocol::RouteTarget::InternalService { module_id, service_id } if module_id == MODULE_ID && service_id == cortexkit_role_agent_data::SERVICE_ID)) {
-                    let principal = binding.and_then(|(p, _, _, _)| p);
+                if binding.as_ref().is_some_and(|(_, target, _, _, _)| matches!(target, subc_protocol::RouteTarget::InternalService { module_id, service_id } if module_id == MODULE_ID && service_id == cortexkit_role_agent_data::SERVICE_ID)) {
+                    let principal = binding.and_then(|(p, _, _, _, _)| p);
                     if !crate::agent_data::admitted(principal.as_ref()) {
                         send(tx, error(&frame, "caller_forbidden", "only entorhinal may move agent data")?).await?;
                         continue;
@@ -1054,10 +1048,10 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
                         continue;
                     }
                     let events = events.clone();
-                    let stamp = binding.as_ref().and_then(|(_, _, stamp, _)| stamp.clone());
+                    let stamp = binding.as_ref().and_then(|(_, _, stamp, _, _)| stamp.clone());
                     let principal = binding
                         .as_ref()
-                        .and_then(|(principal, _, _, _)| principal.clone());
+                        .and_then(|(principal, _, _, _, _)| principal.clone());
                     let egress = tx.clone();
                     agent_jobs.spawn(async move {
                         let response = tokio::task::spawn_blocking(move || {
@@ -1101,7 +1095,7 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
                     };
                     let Some(identity) = binding
                         .as_ref()
-                        .and_then(|(_, _, _, identity)| identity.clone())
+                        .and_then(|(_, _, _, identity, _)| identity.clone())
                     else {
                         send(
                             tx,
@@ -1118,8 +1112,8 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
                         identity,
                         principal: binding
                             .as_ref()
-                            .and_then(|(principal, _, _, _)| principal.clone()),
-                        stamp: binding.as_ref().and_then(|(_, _, stamp, _)| stamp.clone()),
+                            .and_then(|(principal, _, _, _, _)| principal.clone()),
+                        stamp: binding.as_ref().and_then(|(_, _, stamp, _, _)| stamp.clone()),
                         role_versions: role_versions
                             .get(&(frame.header.channel, frame.header.epoch))
                             .cloned(),
@@ -1343,7 +1337,10 @@ pub(crate) fn event_request(
     }
 }
 
-async fn control(frame: &Frame, health: &Health) -> Result<Frame, Error> {
+async fn control(
+    frame: &Frame,
+    health: &Health,
+) -> Result<(Frame, subc_protocol::peer::RouteBindPeer), Error> {
     let mut body: serde_json::Value = serde_json::from_slice(&frame.body)?;
     if body.get("op").and_then(|op| op.as_str()) == Some("route.bind") {
         // The scope field is daemon-supplied caller metadata, retained by the dispatch router.
@@ -1354,8 +1351,13 @@ async fn control(frame: &Frame, health: &Health) -> Result<Frame, Error> {
         }
     }
     let request: ModuleControlRequest = serde_json::from_value(body)?;
+    let mut peer = subc_protocol::peer::RouteBindPeer::default();
     let response = match request {
-        ModuleControlRequest::RouteBind { .. } => ModuleControlResponse::RouteBindAck {},
+        ModuleControlRequest::RouteBind { .. } => {
+            // Peer facts accompany the control DTO in the same daemon-authored body.
+            peer = serde_json::from_slice(&frame.body)?;
+            ModuleControlResponse::RouteBindAck {}
+        }
         ModuleControlRequest::HealthCheck {} => {
             health.check_lease().await;
             let (status, detail, metrics) = health.report();
@@ -1367,7 +1369,10 @@ async fn control(frame: &Frame, health: &Health) -> Result<Frame, Error> {
             }
         }
     };
-    reply(frame, FrameType::Response, serde_json::to_value(response)?)
+    Ok((
+        reply(frame, FrameType::Response, serde_json::to_value(response)?)?,
+        peer,
+    ))
 }
 
 #[cfg(test)]

@@ -188,6 +188,7 @@ pub(super) fn binding(principal: &str, harness: &str) -> RouteBinding {
         },
         None,
         Some(BindIdentity::new("/project", harness, "caller")),
+        None,
     )
 }
 

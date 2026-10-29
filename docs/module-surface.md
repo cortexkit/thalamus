@@ -210,6 +210,32 @@ The module reads a JSON file named by `THALAMUS_HARNESS_CONFIG`. Top-level keys:
 | Operation | Kind |
 |---|---|
 | `events_get` | query |
+| `session.transcript_page`, `session.transcript_watch` | query |
+| `session.display_read`, `session.display_watch` | query |
+| `session.details` | query |
+| `session.enqueue_user_message`, `session.stop` | mutate |
+| `upload.status` | query |
+| `upload.begin`, `upload.chunk`, `upload.finish`, `upload.abort` | mutate |
+
+The five app-reader session queries above are admitted from daemon-authored `route.bind`
+metadata on the `thalamus-harness` management surface:
+
+| Caller | App-reader queries | Send and stop | Uploads |
+|---|---|---|---|
+| Verified `operator_app` with `app: "alfonso-desktop"` | Allowed, as a local operator | Refused | Refused |
+| Unscoped `callosum` principal | Allowed | Allowed | Requires a paired-device identity with a valid fingerprint |
+| Unscoped local `direct` principal (development admission) | Allowed | Allowed | Allowed with the shared development fingerprint |
+| Other callers | Refused | Refused | Refused |
+
+The module declares `operator-app/v1` to receive the daemon's verified desktop
+stamp. The desktop rule permits exactly those five reads, regardless of the
+route's principal or scope; it never falls through to the development or
+`callosum` rules for other operations. Refusals use `carrier_op_not_permitted`.
+An absent stamp, or one naming another app, leaves the existing principal-based
+rules unchanged. The desktop is classified as an operator, not a paired device:
+no device fingerprint or upload ownership is invented for its process id.
+The broad local `direct` admission remains enabled for development; adding the
+desktop stamp does not disable it.
 
 The `llm-runner/v1` role ops are served on session-bound routes beside these; see
 [the harness module as an llm-runner](harness-llm-runner.md), which also defines the
