@@ -198,8 +198,10 @@ pub const GROUPS: &[&str] = &[
     // its tools restarts that server on the new plan at a run boundary
     // (`session_change`).
     groups::SESSION_CHANGE,
-    // A tool change restarts the session's own OpenCode server between runs; a failed
-    // restart falls back to the old definitions unless the change is `required`.
+    // A tool change restarts the session's own OpenCode server between runs. If that
+    // restart fails, the runner relaunches on the plan in effect (or parks the session if
+    // that fails too); for a `required` change, a send at that boundary ends with
+    // `host_relaunch_failed` instead of running on the old definitions.
     groups::REFRESH_RELAUNCH,
 ];
 

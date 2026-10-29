@@ -368,8 +368,9 @@ effect, or parks the session if that fails too. The change stays pending, and
 refused at once with `tool_not_selected`, and the next boundary retries the restart.
 Each failure also puts a `session_refresh_failed` event on the owner's control lane.
 
-A refresh may carry `required: true`. Then a failed restart does not fall back: while that
-change is due, a send's run ends `error` with class `host_relaunch_failed` instead of
+A refresh may carry `required: true`. If restarting on the new plan fails, the runner still
+relaunches on the plan in effect (or parks the session if that fails too), but while the
+change is due a send's run ends `error` with class `host_relaunch_failed` instead of
 running on the old definitions, and the change stays pending. A repeat at the accepted
 generation with a different `required` marker is refused `generation_stale`.
 

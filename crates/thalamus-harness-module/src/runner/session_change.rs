@@ -237,8 +237,9 @@ impl Runner {
             &request.policy,
             earlier.map(|e| (e.plan_identity.as_str(), e.policy.as_str())),
         ) {
-            // An identical repeat also has the same `required` marker; changing it at the
-            // accepted generation is stale.
+            // An identical repeat also has the same `required` marker. The marker decides
+            // what a failed restart does to sends, so a repeat that changes it would reuse
+            // an accepted generation for different behaviour: that is stale.
             RefreshOrder::Repeat
                 if earlier.is_some_and(|earlier| earlier.required == request.required()) =>
             {
@@ -688,8 +689,9 @@ impl Runner {
             attempts, reason, "a plan change could not restart the host; it stays pending");
         let now = self.now();
         let generation = pending.generation;
-        // The owner's prompt notice on the durable control lane; the baseline's
-        // `pending_failure` is the record it recovers from if it misses this.
+        // Persist the owner's `session_refresh_failed` event on the control lane;
+        // `session.baseline`'s `pending_failure` lets the owner recover the failure if it
+        // misses this event.
         let notice = cortexkit_role_llm_runner::live::SessionRefreshFailed::new(
             &session.session,
             generation,
