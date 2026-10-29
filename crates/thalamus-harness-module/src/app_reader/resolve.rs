@@ -93,6 +93,18 @@ pub struct DaemonEntorhinal {
 #[async_trait]
 impl Entorhinal for DaemonEntorhinal {
     async fn request(&self, method: &str, params: Value) -> Result<Value, ReadError> {
+        self.request_with_timeout(method, params, CallOptions::default().timeout)
+            .await
+    }
+}
+
+impl DaemonEntorhinal {
+    pub(crate) async fn request_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, ReadError> {
         let bytes = self
             .consumer
             .call(
@@ -105,6 +117,7 @@ impl Entorhinal for DaemonEntorhinal {
                     .into_bytes(),
                 CallOptions {
                     consumer_identity: Some(self.principal.clone()),
+                    timeout,
                     ..Default::default()
                 },
             )

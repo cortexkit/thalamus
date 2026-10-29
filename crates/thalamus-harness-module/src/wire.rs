@@ -475,7 +475,8 @@ async fn run_inner(
             )
         });
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
-    let (ledger, manager, door, participant, runner, app_sends, uploads) = match boot {
+    let (ledger, manager, door, participant, runner, app_sends, uploads, agent_lookup) = match boot
+    {
         Ok((store, ledger, root)) => {
             let high_water = ledger
                 .lock()
@@ -545,6 +546,12 @@ async fn run_inner(
                 runner,
                 Some(app_sends),
                 Some(uploads),
+                Some(Arc::new(crate::agent_data::resolve::LiveLookup::new(
+                    connection_file_path.clone(),
+                    root,
+                    nonce.as_ref(),
+                ))
+                    as Arc<dyn crate::app_reader::resolve::Entorhinal>),
             )
         }
         Err(e) => {
@@ -554,6 +561,7 @@ async fn run_inner(
                 None,
                 Arc::new(thalamus_harness::agent_data::UnwiredDoor)
                     as Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
+                None,
                 None,
                 None,
                 None,
@@ -597,7 +605,7 @@ async fn run_inner(
         Ok::<_, Error>(())
     });
     let result = tokio::select! {
-        result = serve_with_app_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant, runner.clone(), AppReaderInit::Lazy(app_resolver, app_sends, uploads)) => result,
+        result = serve_with_app_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant, runner.clone(), AppReaderInit::Lazy(app_resolver, app_sends, uploads), agent_lookup) => result,
         result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
     };
     let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
@@ -768,6 +776,7 @@ async fn serve_with_participant<R: AsyncRead + Unpin>(
         participant,
         runner,
         AppReaderInit::Ready(Arc::new(crate::app_reader::AppReader::default())),
+        None,
     )
     .await
 }
@@ -801,6 +810,7 @@ pub(crate) async fn serve_with_lazy_app_reader<R: AsyncRead + Unpin>(
         None,
         None,
         AppReaderInit::Lazy(app_resolver, None, None),
+        None,
     )
     .await
 }
@@ -822,6 +832,7 @@ pub async fn serve_with_app_reader<R: AsyncRead + Unpin>(
         None,
         None,
         AppReaderInit::Ready(app),
+        None,
     )
     .await
 }
@@ -837,6 +848,7 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
     participant: Option<Arc<crate::agent_data::Participant>>,
     runner: Option<Arc<crate::runner::Runner>>,
     app: AppReaderInit,
+    agent_lookup: Option<Arc<dyn crate::app_reader::resolve::Entorhinal>>,
 ) -> Result<(), Error> {
     let (app, background) = match app {
         AppReaderInit::Ready(app) => (app, Vec::new()),
@@ -1021,9 +1033,10 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
                     let egress = tx.clone();
                     let door = door.clone();
                     let participant = participant.clone();
+                    let agent_lookup = agent_lookup.clone();
                     agent_jobs.spawn(async move {
                         let bytes = frame.body.clone();
-                        let result = tokio::task::spawn_blocking(move || crate::agent_data::dispatch_with_participant(shared.as_ref(), principal.as_ref(), &bytes, door.as_ref(), participant.as_deref())).await;
+                        let result = tokio::task::spawn_blocking(move || crate::agent_data::dispatch_with_lookup(shared.as_ref(), principal.as_ref(), &bytes, door.as_ref(), participant.as_deref(), &crate::agent_data_files::NativeFiles::from_home(), agent_lookup.as_deref())).await;
                         let result = result.unwrap_or_else(|e| Err(cortexkit_role_agent_data::errors::ErrorBody::new(cortexkit_role_agent_data::errors::RefusalCode::Unavailable, e.to_string())));
                         let response = match result {
                             Ok(value) => reply(&frame, FrameType::Response, serde_json::json!({"result":value})),
