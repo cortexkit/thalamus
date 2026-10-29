@@ -311,8 +311,8 @@ impl DisplayState {
                     return;
                 }
                 // A new event source (a restarted plugin or stream) makes any live parts
-                // the old one left stale. With nothing live there is nothing to drop, so
-                // no reset goes out: the phone would otherwise reset at every message.
+                // the old one left stale. If neither parts nor active messages are live,
+                // a source change has nothing to clear, so no reset goes out.
                 if prior != id {
                     let live = !self.parts.is_empty() || !self.active.is_empty();
                     self.parts.clear();
