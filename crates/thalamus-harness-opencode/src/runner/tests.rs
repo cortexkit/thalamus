@@ -1056,6 +1056,58 @@ async fn a_prompt_refused_before_its_first_step_ends_its_turn_and_releases_the_q
         "the queued prompt is posted once the turn ends"
     );
 }
+/// A step a plugin refused in a hook leaves an assistant row that is never written to:
+/// no part, no completion, no finish, no error. After the host reports that error and
+/// goes idle, the turn ends as failed, so the next queued prompt is posted.
+#[tokio::test]
+async fn a_step_refused_in_a_hook_ends_its_turn_and_releases_the_queue() {
+    let f = Fixture::new().await;
+    f.send("active", DeliveryClass::Steer).await;
+    f.send("queued", DeliveryClass::Queue).await;
+    let generation = f.runner.begin_stream(&f.handle).await.unwrap();
+    let lock = f.runner.session(&f.handle).unwrap();
+    let mut events = lock.lock().await.events.subscribe();
+    {
+        let mut state = f.mock.state.lock().unwrap();
+        state.busy = false;
+        let parent = state
+            .writes
+            .last()
+            .map(|(_, body)| body["messageID"].clone())
+            .unwrap_or(Value::Null);
+        state.created += 1;
+        let created = state.created;
+        state.rows.insert(
+            "dead_step".into(),
+            json!({"info": {"id": "dead_step", "sessionID": "ses_mock", "role": "assistant",
+                "parentID": parent, "time": {"created": created}}, "parts": []}),
+        );
+    }
+    f.runner
+        .ingest(
+            &f.handle,
+            EventStamp {
+                generation,
+                sequence: 1,
+            },
+            json!({"type":"session.error", "properties":{"sessionID":"ses_mock",
+                "error":{"name":"UnknownError", "data":{"message":"THALAMUS_MODEL_SEND_REFUSED"}}}}),
+        )
+        .await
+        .unwrap();
+    let mut ended = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let AdapterEventKind::TurnEnded { outcome, .. } = event.unwrap().kind {
+            ended.push(outcome);
+        }
+    }
+    assert_eq!(ended, vec![TurnOutcome::Failed]);
+    assert_eq!(
+        f.writes(),
+        2,
+        "the queued prompt is posted once the turn ends"
+    );
+}
 /// A busy report that no turn follows (the host went idle again and stored nothing
 /// after the last turn it finished) starts an epoch no prompt of ours owns. Once the
 /// host is idle with nothing new in its history, that epoch ends, so a queued prompt

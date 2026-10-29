@@ -368,6 +368,17 @@ impl Runner {
                         row["info"]["role"] == "assistant" && row["info"]["parentID"] == *parent
                     })
                 });
+            // A step a plugin refused in a hook (Thalamus refusing the step after a
+            // run's `submit_result`, say) leaves the row OpenCode created for it with no
+            // part, no completion, no finish and no error, and OpenCode never finalizes
+            // it after a throw: once the host has reported that error and is no longer
+            // busy, the turn is over, and its own row would never say so.
+            let dead_step = assistant.is_some_and(|row| {
+                row["info"].get("error").is_none_or(Value::is_null)
+                    && row["info"].get("finish").is_none_or(Value::is_null)
+                    && row["info"]["time"]["completed"].is_null()
+                    && row["parts"].as_array().is_none_or(Vec::is_empty)
+            });
             // An epoch a busy report started, with no prompt of ours behind it, that
             // ends with the host idle and nothing stored after the last turn it finished:
             // no turn ran, so no row will come to end it. A person's turn stores its
@@ -388,7 +399,9 @@ impl Runner {
             let outcome = match (state.checkpoint.error, outcome) {
                 (Some(earlier), Some(later)) if earlier == later => Some(later),
                 (None, later @ Some(_)) => later,
-                (Some(TurnOutcome::Failed), None) if never_stepped => Some(TurnOutcome::Failed),
+                (Some(TurnOutcome::Failed), None) if never_stepped || dead_step => {
+                    Some(TurnOutcome::Failed)
+                }
                 (None, None) if no_turn => Some(TurnOutcome::Interrupted),
                 _ => None,
             };

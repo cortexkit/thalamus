@@ -1377,6 +1377,21 @@ async fn real_opencode1_submit_result_ends_the_run_with_the_validated_value() {
         Value::Null,
     )
     .await;
+    // A later run on the same session, which repeats the session's structured output, is
+    // a fresh run: the post-submit refusal belonged to the run that submitted, so this
+    // run's model step goes through and the run ends with a plain answer and no value.
+    let (_, later) = run_to_end(
+        &runner,
+        &binding,
+        json!({"prompt":"PLAIN_TURN reply", "send_id":"plain",
+            "structured_output":{"mode":"submit_tool","schema":schema}}),
+    )
+    .await;
+    assert_eq!(later["state"], "completed", "{later}");
+    assert_eq!(
+        later["structured_output"]["validation"], "absent",
+        "{later}"
+    );
     manager.shutdown().await;
     let steps = requests_with(&captures, "SUBMIT_TURN");
     assert_eq!(
