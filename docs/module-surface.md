@@ -222,20 +222,21 @@ metadata on the `thalamus-harness` management surface:
 
 | Caller | App-reader queries | Send and stop | Uploads |
 |---|---|---|---|
-| Verified `operator_app` with `app: "alfonso-desktop"` | Allowed, as a local operator | Refused | Refused |
+| Verified `operator_app` with `app: "alfonso-desktop"` | Allowed, as a local operator | Only through its principal's own rule | Only through its principal's own rule |
 | Unscoped `callosum` principal | Allowed | Allowed | Requires a paired-device identity with a valid fingerprint |
 | Unscoped local `direct` principal (development admission) | Allowed | Allowed | Allowed with the shared development fingerprint |
 | Other callers | Refused | Refused | Refused |
 
 The module declares `operator-app/v1` to receive the daemon's verified desktop
-stamp. The desktop rule permits exactly those five reads, regardless of the
-route's principal or scope; it never falls through to the development or
-`callosum` rules for other operations. Refusals use `carrier_op_not_permitted`.
-An absent stamp, or one naming another app, leaves the existing principal-based
-rules unchanged. The desktop is classified as an operator, not a paired device:
-no device fingerprint or upload ownership is invented for its process id.
-The broad local `direct` admission remains enabled for development; adding the
-desktop stamp does not disable it.
+stamp. The stamp only adds: the principal-based rules are checked first, and a
+route they refuse is still admitted to exactly those five reads when it carries
+the desktop stamp, whatever its principal or scope. So while the local `direct`
+admission is on for development, a desktop connecting directly keeps everything
+it has today, and once that admission is off it can read and nothing else.
+Refusals use `carrier_op_not_permitted`. An absent stamp, or one naming another
+app, leaves the existing rules unchanged. The desktop is classified as an
+operator, not a paired device: no device fingerprint or upload ownership is
+invented for its process id.
 
 The `llm-runner/v1` role ops are served on session-bound routes beside these; see
 [the harness module as an llm-runner](harness-llm-runner.md), which also defines the

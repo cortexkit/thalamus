@@ -580,24 +580,36 @@ fn verified_desktop_admits_each_of_the_five_reads_as_operator() {
     }
 }
 
+/// The stamp alone admits only reads: a stamped route whose principal earns no admission
+/// of its own is refused everything else.
 fn assert_desktop_refuses(method: &str) {
-    for principal in [
-        Principal::Unverified,
-        Principal::Direct,
-        Principal::Reserved {
-            module_id: "callosum".into(),
-        },
-    ] {
-        let mut b = desktop_binding();
-        b.0 = Some(principal);
-        let refusal = admit(Some(&b), method).unwrap_err();
-        assert_eq!(refusal.code, "carrier_op_not_permitted", "{method}");
+    let b = desktop_binding();
+    let refusal = admit(Some(&b), method).unwrap_err();
+    assert_eq!(refusal.code, "carrier_op_not_permitted", "{method}");
+    assert_eq!(
+        refusal.message,
+        format!(
+            "principal {:?} is not permitted to call {method}",
+            b.0.as_ref()
+        )
+    );
+}
+
+/// While direct callers are admitted for development, the stamp changes nothing for a
+/// desktop that connects directly: its sends, Stop and uploads keep the development
+/// admission they have today.
+#[test]
+fn the_stamp_keeps_the_development_admission_of_a_direct_desktop() {
+    let mut b = desktop_binding();
+    b.0 = Some(Principal::Direct);
+    for method in [SEND, STOP].into_iter().chain(uploads::METHODS) {
         assert_eq!(
-            refusal.message,
-            format!(
-                "principal {:?} is not permitted to call {method}",
-                b.0.as_ref()
-            )
+            admit(Some(&b), method).unwrap(),
+            Caller::Device {
+                class: "direct".into(),
+                fingerprint: DEVELOPMENT_DIRECT_FINGERPRINT.into(),
+            },
+            "{method}"
         );
     }
 }

@@ -98,24 +98,31 @@ const DEVELOPMENT_DIRECT_ADMITTED: bool = true;
 pub(crate) const DEVELOPMENT_DIRECT_FINGERPRINT: &str = "00000000000000000000000000000000";
 
 pub fn admit(binding: Option<&RouteBinding>, method: &str) -> Result<Caller, ReadError> {
-    // A verified desktop gets only reads, even if its principal would otherwise
-    // qualify for the development or callosum admission below.
+    if let Some(caller) = admit_principal(binding) {
+        return Ok(caller);
+    }
+    // The daemon's operator-app stamp adds the five reads for the verified desktop app,
+    // and nothing else. It comes after the rules above so that, while direct callers
+    // are admitted for development, the stamp changes nothing for the desktop (its
+    // sends, Stop and uploads keep working); once that admission is off, the desktop
+    // reads and is refused everything else.
     let alfonso_desktop = binding.is_some_and(|(_, target, _, _, operator_app)| {
         matches!(target, RouteTarget::ManagementSurface { module_id } if module_id == crate::MODULE_ID)
             && operator_app.as_ref().is_some_and(|app| app.app == "alfonso-desktop")
     });
-    if alfonso_desktop {
-        return if METHODS.contains(&method) {
-            Ok(Caller::Operator)
-        } else {
-            Err(admission_refusal(binding, method))
-        };
+    if alfonso_desktop && METHODS.contains(&method) {
+        return Ok(Caller::Operator);
     }
+    Err(admission_refusal(binding, method))
+}
+
+/// The admission a route's principal earns on its own, whatever it calls.
+fn admit_principal(binding: Option<&RouteBinding>) -> Option<Caller> {
     if let Some((Some(Principal::Direct), target, None, _, _)) = binding {
         if DEVELOPMENT_DIRECT_ADMITTED
             && matches!(target, RouteTarget::ManagementSurface { module_id } if module_id == crate::MODULE_ID)
         {
-            return Ok(Caller::Device {
+            return Some(Caller::Device {
                 class: "direct".into(),
                 fingerprint: DEVELOPMENT_DIRECT_FINGERPRINT.into(),
             });
@@ -131,15 +138,15 @@ pub fn admit(binding: Option<&RouteBinding>, method: &str) -> Result<Caller, Rea
                 .and_then(|label| label.split_once(':'))
                 .filter(|(class, fingerprint)| !class.is_empty() && !fingerprint.is_empty())
             {
-                return Ok(Caller::Device {
+                return Some(Caller::Device {
                     class: class.into(),
                     fingerprint: fingerprint.into(),
                 });
             }
-            return Ok(Caller::Operator);
+            return Some(Caller::Operator);
         }
     }
-    Err(admission_refusal(binding, method))
+    None
 }
 
 fn admission_refusal(binding: Option<&RouteBinding>, method: &str) -> ReadError {
