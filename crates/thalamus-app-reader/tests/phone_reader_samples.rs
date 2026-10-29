@@ -399,6 +399,130 @@ fn the_recorded_no_runner_refusals_name_no_runner_and_the_upload_lands() {
         .ends_with("/.cortexkit/uploads/2026-10-28/probe-head-note.txt"));
 }
 
+/// A failed tool call per harness, and two calls that aren't failures. Its README lists
+/// what each case shows.
+#[test]
+fn the_tool_error_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-tool-error-v1", 21);
+}
+
+/// Each harness marks its failed call with `isError: true` on list and exact reads; a
+/// non-zero exit and a missing file reported as output are not failures.
+#[test]
+fn the_recorded_failed_calls_carry_is_error_and_the_others_do_not() {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/phone-reader-tool-error-v1");
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap()
+    };
+    let tool = |name: &str, ordinal: u64| -> serde_json::Value {
+        let page = read(name);
+        let message = page["result"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["ordinal"] == ordinal)
+            .unwrap_or_else(|| panic!("{name}: no ordinal {ordinal}"))
+            .clone();
+        message["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| part["type"] == "tool")
+            .unwrap_or_else(|| panic!("{name}: no tool part"))
+            .clone()
+    };
+    for name in ["04-head-newest-page.json", "05-head-exact-read.json"] {
+        let part = tool(name, 39);
+        assert_eq!(part["isError"], true, "{name}");
+        assert_eq!(part["status"], "error", "{name}");
+        assert!(
+            part["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "{name}"
+        );
+    }
+    for name in ["10-broca-newest-page.json", "11-broca-exact-read.json"] {
+        assert_eq!(tool(name, 6)["isError"], true, "{name}");
+    }
+    assert_eq!(tool("06-broca-exact-ord2.json", 2)["isError"], false);
+    let completed = tool("08-head-exact-ord25.json", 25);
+    assert_eq!(completed["status"], "completed");
+    assert_ne!(completed["isError"], true);
+}
+
+/// Reads around a message found by search, then older and newer pages from it. Its
+/// README lists what each case shows.
+#[test]
+fn the_search_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-search-v1", 29);
+}
+
+/// The anchor page holds `limit` messages either side of the anchor; older and newer
+/// pages continue from its edges without a gap, the last one reaching the newest message;
+/// every page shares one version, which the unknown-message refusal names.
+#[test]
+fn the_recorded_search_pages_join_without_a_gap() {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/phone-reader-search-v1");
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap()
+    };
+    let ordinals = |page: &serde_json::Value| -> Vec<u64> {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["ordinal"].as_u64().unwrap())
+            .collect()
+    };
+    let anchor = &read("33-anchor-page.json")["result"];
+    let version = anchor["version"].clone();
+    assert_eq!(read("33-anchor-page.request.json")["limit"], 3);
+    assert_eq!(anchor["anchorOrdinal"], 20);
+    assert_eq!(ordinals(anchor), (17..=23).collect::<Vec<_>>());
+    assert_eq!(anchor["nextBeforeOrdinal"], 17);
+    assert_eq!(anchor["nextAfterOrdinal"], 23);
+    assert!(anchor.get("reachedNewest").is_none());
+
+    let older = &read("34-anchor-older-page.json")["result"];
+    assert_eq!(
+        read("34-anchor-older-page.request.json")["beforeOrdinal"],
+        17
+    );
+    assert_eq!(ordinals(older), [14, 15, 16]);
+
+    let mut after = 23;
+    for name in ["35-anchor-newer-page-01", "35-anchor-newer-page-02"] {
+        assert_eq!(read(&format!("{name}.request.json"))["afterOrdinal"], after);
+        let page = &read(&format!("{name}.json"))["result"];
+        let got = ordinals(page);
+        assert_eq!(got[0], after + 1, "{name}");
+        assert!(got.windows(2).all(|pair| pair[1] == pair[0] + 1), "{name}");
+        after = *got.last().unwrap();
+        assert_eq!(page["version"], version, "{name}");
+    }
+    let last = &read("35-anchor-newer-page-02.json")["result"];
+    assert_eq!(last["reachedNewest"], true);
+    assert!(last.get("nextAfterOrdinal").is_none());
+    let newest = &read("31-search-newest-page.json")["result"];
+    assert_eq!(
+        ordinals(newest).last(),
+        Some(&after),
+        "the walk ends at the newest message"
+    );
+    assert_eq!(older["version"], version);
+
+    let missing = read("36-anchor-message-not-found.refusal.json");
+    assert_eq!(missing["code"], "message_not_found");
+    assert_eq!(missing["detail"], serde_json::json!({"version": version}));
+    assert_eq!(
+        read("37-anchor-form-mixing.refusal.json")["code"],
+        "invalid_request"
+    );
+}
+
 /// Queued and unsent app sends, recorded through the production module plus one
 /// synthetic file. Its README lists what each case shows.
 #[test]
