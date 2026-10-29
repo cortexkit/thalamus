@@ -61,10 +61,7 @@ pub(crate) async fn subscribe(
                     scope.clone(),
                     agent.clone(),
                     &event,
-                    &Observation {
-                        at_ms: crate::now().0,
-                        ..Observation::default()
-                    },
+                    &host_observation(&event, crate::now().0),
                 ),
                 Err(_) => {
                     tracing::warn!(target: "session_events", reason = "adapter_stream_failed", "session event unavailable")
@@ -72,6 +69,27 @@ pub(crate) async fn subscribe(
             }
         }
     }))
+}
+
+/// What the module knows about an OpenCode host event beyond the event itself. The
+/// OpenCode host driver reports every event as weak, and ends a turn only once it has
+/// read the turn's outcome from the host's stored messages (an assistant row's finish
+/// or error, or a prompt that never stepped), so a turn end's outcome is the reconciled
+/// one a weak turn end needs before it can publish. Without it no `turn_ended` would
+/// ever publish for an OpenCode session.
+pub(crate) fn host_observation(
+    event: &thalamus_harness::contract::AdapterEvent,
+    at_ms: u64,
+) -> Observation {
+    use thalamus_harness::contract::AdapterEventKind;
+    Observation {
+        at_ms,
+        reconciled_outcome: match &event.kind {
+            AdapterEventKind::TurnEnded { outcome, .. } => Some(*outcome),
+            _ => None,
+        },
+        ..Observation::default()
+    }
 }
 
 pub const EVENT_NAMES: [&str; 4] = ["turn_started", "turn_ended", "idle", "host_exited"];

@@ -602,6 +602,51 @@ async fn publication_failure_reports_reason_codes_never_a_body() {
     assert!(!output.contains("agent-a"), "session agent was logged");
 }
 
+/// The OpenCode host driver reports every event as weak, so a turn end publishes only
+/// with the outcome the driver read from the host's stored messages, which the module's
+/// observation carries.
+#[tokio::test]
+async fn an_opencode_hosts_weak_turn_end_publishes_with_its_reconciled_outcome() {
+    let (_root, _store, publisher) = fixture();
+    let bus = FakeBus::default();
+    let binding = SessionBinding::new(HarnessIdentity::Opencode, "ses_turns", None);
+    for (sequence, kind) in [
+        AdapterEventKind::TurnStarted {
+            turn_id: TurnId("turn".into()),
+        },
+        AdapterEventKind::TurnEnded {
+            turn_id: TurnId("turn".into()),
+            outcome: TurnOutcome::Succeeded,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let event = AdapterEvent {
+            session: SessionId("opencode-module-session".into()),
+            sequence: sequence as u64 + 1,
+            quality: Quality::Weak,
+            source: FactSource::Heuristic,
+            kind,
+        };
+        publisher.observe(
+            binding.as_ref(),
+            None,
+            None,
+            &event,
+            &super::host_observation(&event, 1_000),
+        );
+        publisher.flush_one(&bus).await;
+    }
+    let records = bus.records.lock().unwrap();
+    let names: Vec<String> = records.iter().map(|record| format!("{record:?}")).collect();
+    assert_eq!(records.len(), 2, "{names:?}");
+    assert!(
+        names.iter().any(|record| record.contains("turn_ended")),
+        "{names:?}"
+    );
+}
+
 #[tokio::test]
 async fn omp_binding_publishes_no_v1_event() {
     let (_root, _store, publisher) = fixture();
