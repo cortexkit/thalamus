@@ -29,7 +29,7 @@ use cortexkit_role_llm_runner::{
     session_change::{
         refresh_order, AlreadyAppliedDetail, FlushPrefixReply, FlushPrefixRequest,
         GenerationStaleDetail, PendingSupersededDetail, RefreshOrder, RefreshPolicyReply,
-        RefreshPolicyRequest, RefreshReply, RefreshRequest,
+        RefreshPolicyRequest, RefreshReply, RelaunchRefreshRequest,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -107,6 +107,10 @@ pub(crate) struct PendingPlan {
     pub tools_changed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<ApplyFailure>,
+    /// A required change: if its restart fails, a run ends `error` with
+    /// `host_relaunch_failed` instead of running on the old definitions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
 }
 
 /// A failed restart attempt for the pending change. The runner relaunches the host on the
@@ -128,6 +132,9 @@ pub(crate) struct AcceptedRefresh {
     pub plan_identity: String,
     pub policy: String,
     pub answer: Value,
+    /// Its `required` marker; absent and false are the same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -162,6 +169,15 @@ fn decode<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, Refusal> 
 }
 
 /// Whether the pending change's rung point is reached on `session`.
+/// The reason a required pending change's host restart failed, while that change is ready
+/// at this boundary: a send's run then ends `error` with `host_relaunch_failed` instead of
+/// running on the old definitions (`refresh_relaunch`).
+pub(super) fn required_relaunch_failure(session: &SessionRecord) -> Option<String> {
+    let pending = session.change.pending.as_ref()?;
+    let failure = pending.failure.as_ref()?;
+    (pending.required && ready(session, pending)).then(|| failure.reason.clone())
+}
+
 fn ready(session: &SessionRecord, pending: &PendingPlan) -> bool {
     session.change.flush_requested
         || match pending.policy.as_str() {
@@ -198,7 +214,8 @@ impl Runner {
         binding: &Binding,
         params: &Value,
     ) -> Result<Value, Refusal> {
-        let request: RefreshRequest = decode(params)?;
+        // A runner declaring `refresh_relaunch` takes the optional `required` marker.
+        let request: RelaunchRefreshRequest = decode(params)?;
         request.check_policy().map_err(Refusal::invalid)?;
         let session_ref = binding.session_ref()?;
         let mut guard = Some(self.lock(&session_ref).await);
@@ -220,10 +237,14 @@ impl Runner {
             &request.policy,
             earlier.map(|e| (e.plan_identity.as_str(), e.policy.as_str())),
         ) {
-            RefreshOrder::Repeat => {
+            // An identical repeat also has the same `required` marker; changing it at the
+            // accepted generation is stale.
+            RefreshOrder::Repeat
+                if earlier.is_some_and(|earlier| earlier.required == request.required()) =>
+            {
                 return Ok(earlier.expect("a repeat has its refresh").answer.clone())
             }
-            RefreshOrder::Stale => {
+            RefreshOrder::Repeat | RefreshOrder::Stale => {
                 return Err(Refusal::new(
                     errors::GENERATION_STALE,
                     "the generation is at or below one already accepted",
@@ -310,6 +331,7 @@ impl Runner {
             senders,
             tools_changed,
             failure: None,
+            required: request.required(),
         };
         let run_in_progress = !self.quiescent(&session_ref);
         let applies_from_next_run = ready(&session, &pending);
@@ -332,8 +354,9 @@ impl Runner {
             AcceptedRefresh {
                 generation: request.generation,
                 plan_identity: identity,
-                policy: request.policy,
+                policy: request.policy.clone(),
                 answer: answer.clone(),
+                required: request.required(),
             },
         );
         let now = self.now();
@@ -665,12 +688,18 @@ impl Runner {
             attempts, reason, "a plan change could not restart the host; it stays pending");
         let now = self.now();
         let generation = pending.generation;
+        // The owner's prompt notice on the durable control lane; the baseline's
+        // `pending_failure` is the record it recovers from if it misses this.
+        let notice = cortexkit_role_llm_runner::live::SessionRefreshFailed::new(
+            &session.session,
+            generation,
+            reason,
+        );
+        let mut event = json!(notice);
+        event["type"] = json!(cortexkit_role_llm_runner::live::event_types::SESSION_REFRESH_FAILED);
         self.store.write(session_ref, |tx| {
             tx.put_session(session, now)?;
-            tx.event(
-                json!({"event": "plan_apply_failed", "generation": generation,
-                "reason": reason, "attempts": attempts}),
-            );
+            tx.event(json!({"event": event, "attempts": attempts}));
             Ok(())
         })?;
         Ok(())

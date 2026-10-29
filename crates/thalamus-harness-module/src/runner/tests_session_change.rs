@@ -410,6 +410,90 @@ async fn a_failed_restart_falls_back_and_keeps_the_change_pending() {
     );
 }
 
+/// A `required` change whose restart fails never runs on the old definitions: while it
+/// is due, a send's run ends `error` with `host_relaunch_failed`, and each failure puts a
+/// `session_refresh_failed` notice on the owner's control lane. Repeating the refresh
+/// with a different `required` marker at the accepted generation is stale.
+#[tokio::test]
+async fn a_required_change_whose_restart_fails_ends_the_run() {
+    let (f, reference) = idle_session().await;
+    let mut live = f.runner.subscribe(&owner(), &json!({})).await.unwrap();
+    *f.host.refuse.lock().unwrap() = Some(json!({"error": "startup_timeout"}));
+    let mut required = refresh(tools_plan(), "immediately", 1);
+    required["required"] = json!(true);
+    let answer = f
+        .call(&owner(), "session.refresh", required.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        f.call(&owner(), "session.refresh", required.clone())
+            .await
+            .unwrap(),
+        answer,
+        "an identical repeat gets the same answer"
+    );
+    let mut unmarked = required.clone();
+    unmarked.as_object_mut().unwrap().remove("required");
+    let stale = f
+        .call(&owner(), "session.refresh", unmarked)
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code, "generation_stale");
+
+    let notices: Vec<Value> = f
+        .runner
+        .poll(&mut live)
+        .unwrap()
+        .into_iter()
+        .filter(|frame| frame["event"]["type"] == "session_refresh_failed")
+        .collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0]["event"]["generation"], 1);
+    assert!(notices[0]["event"]["reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("startup_timeout")));
+
+    // The next boundary's restart fails too: the send's run ends, nothing reaches the
+    // host, and the change stays pending.
+    *f.host.refuse.lock().unwrap() = Some(json!({"error": "startup_timeout"}));
+    // A delivered prompt would be written to the host's rows; a fallback relaunch copies
+    // the earlier rows, so the check is that no row carries this turn's text.
+    let reached = |f: &Fixture| -> bool {
+        f.host.sessions.lock().unwrap().values().any(|session| {
+            session
+                .rows
+                .iter()
+                .chain(&session.pending_user_rows)
+                .any(|row| row.contains("REQUIRED_TURN"))
+        })
+    };
+    let sent = f
+        .call(&owner(), "session.send", send("REQUIRED_TURN", "second"))
+        .await
+        .unwrap();
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id": sent["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "error", "{result}");
+    assert_eq!(result["error"]["class"], "host_relaunch_failed", "{result}");
+    assert!(!reached(&f), "the turn reached the host");
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(session.change.pending.as_ref().unwrap().generation, 1);
+    assert_eq!(
+        session
+            .change
+            .pending
+            .as_ref()
+            .unwrap()
+            .failure
+            .as_ref()
+            .unwrap()
+            .attempts,
+        2
+    );
+}
+
 /// A plan that changes whether the session is interactive is refused by name: that is
 /// fixed for the session's life, like its compaction provider and tag rendering.
 #[tokio::test]

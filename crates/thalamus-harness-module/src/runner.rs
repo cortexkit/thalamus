@@ -198,6 +198,9 @@ pub const GROUPS: &[&str] = &[
     // its tools restarts that server on the new plan at a run boundary
     // (`session_change`).
     groups::SESSION_CHANGE,
+    // A tool change restarts the session's own OpenCode server between runs; a failed
+    // restart falls back to the old definitions unless the change is `required`.
+    groups::REFRESH_RELAUNCH,
 ];
 
 /// The role ops served, which are exactly the ops of [`GROUPS`] plus the required ones.

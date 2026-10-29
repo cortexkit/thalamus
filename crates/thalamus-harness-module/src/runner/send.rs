@@ -1054,9 +1054,10 @@ impl Runner {
         // A change waiting for a run boundary applies before this send starts a run. Boxed,
         // so its restart path doesn't enlarge every send's future; skipped without a read
         // when nothing is pending.
-        if (session.change.pending.is_some() || session.change.flush_requested)
-            && Box::pin(self.apply_change(session_ref, guard)).await?
-        {
+        // Reloaded whether or not it applied: a failed restart records its failure, which
+        // decides below whether a required change ends this send's run.
+        if session.change.pending.is_some() || session.change.flush_requested {
+            Box::pin(self.apply_change(session_ref, guard)).await?;
             session = self
                 .session(session_ref)?
                 .ok_or_else(|| Refusal::transient("session vanished while applying a change"))?;
@@ -1154,6 +1155,10 @@ impl Runner {
             .ensure_setup_guarded(session_ref, &mut session, guard)
             .await?
             .err();
+        // A required plan change whose host restart failed at this boundary: nothing runs
+        // on the old definitions, so this send's run ends `error` with
+        // `host_relaunch_failed`, and the change stays pending for the next boundary.
+        let relaunch_failed = super::session_change::required_relaunch_failure(&session);
         if !first {
             let current = self
                 .session(session_ref)?
@@ -1271,7 +1276,8 @@ impl Runner {
         // until an answer is recorded. Without one no prompt reaches the host: the run
         // ends `error` with the provider's code.
         let mut send = send;
-        if setup_failed.is_some() {
+        let blocked = setup_failed.is_some() || relaunch_failed.is_some();
+        if blocked {
             send.prompt = None;
             send.delivery = if delivery.is_empty() {
                 "queue".into()
@@ -1280,8 +1286,8 @@ impl Runner {
             };
             send.delivered = Some(Delivered::new("not_sent"));
         }
-        let joins = joins && setup_failed.is_none();
-        let interrupting = interrupting && setup_failed.is_none();
+        let joins = joins && !blocked;
+        let interrupting = interrupting && !blocked;
         let now = self.now();
         self.store.write(session_ref, |tx| {
             tx.put_session(&session, now)?;
@@ -1328,6 +1334,35 @@ impl Runner {
                     .as_ref()
                     .map(|c| c.item.provider.clone());
                 error.reason = Some(failure.reason.clone());
+                tx.put_run(
+                    &run_id,
+                    &RunRecord {
+                        held_calls: Vec::new(),
+                        tag_rendered: session.render_tags,
+                        directives: directives.clone().unwrap_or_default(),
+                        run_id: run_id.clone(),
+                        lineage: session.lineage.clone(),
+                        send_id: send_id.clone(),
+                        state: "error".into(),
+                        reason: None,
+                        error: Some(serde_json::to_value(error).expect("run error is JSON")),
+                        end_detail: None,
+                        context_ceiling: None,
+                        calls: vec![],
+                        call_cursors: BTreeMap::new(),
+                        calls_lineage_changed: false,
+                        start_message: None,
+                        steers: vec![],
+                        cancel_requested: false,
+                        started_at: None,
+                        ended_at: Some(now),
+                        structured_output: None,
+                    },
+                )?;
+                tx.event(json!({"event": "run_ended", "run_id": run_id, "state": "error"}));
+            } else if let Some(reason) = &relaunch_failed {
+                let class = cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
+                let error = cortexkit_role_llm_runner::run::RunError::new(class, reason.clone(), class);
                 tx.put_run(
                     &run_id,
                     &RunRecord {
@@ -1415,7 +1450,7 @@ impl Runner {
                         })
                 }))
             })?;
-        if let Some(request) = (send.ordered.is_none() && setup_failed.is_none() && !queued_steers)
+        if let Some(request) = (send.ordered.is_none() && !blocked && !queued_steers)
             .then(|| Self::delivery_request(&session, &send, &prompt))
             .flatten()
         {
