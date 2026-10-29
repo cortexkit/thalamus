@@ -171,9 +171,9 @@ impl Runner {
         let mut bytes = 0;
         for call in run.calls.iter().skip(start).take(limit) {
             let mut call = call.clone();
-            // Calls stored by an older build did not keep the part id in their
-            // sidecar. Recover it from that call's own immutable entry, not its
-            // model id, which may name a different step as well.
+            // A run's call record from an older build has no part id. Recover it from
+            // the stored message entry that holds the call, never from the model's
+            // call id, which may also name a call in a different step.
             if call.call_key.is_none() {
                 call.call_key = self.store.snapshot(&session_ref, |tx| {
                     let Some(entry) = tx.entry_at(&session.lineage, call.ordinal)? else {
