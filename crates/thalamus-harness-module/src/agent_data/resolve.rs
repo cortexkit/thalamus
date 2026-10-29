@@ -193,9 +193,11 @@ impl References {
     }
 
     /// Echo the caller's reference pair, never messages, digests, or stream bytes.
-    /// `sessionRef` remains the frozen Engram source id: Entorhinal seals that
-    /// exact stream, independently of the echoed `(ref_kind, ref)` pair.
-    /// Cached replies are stored with frozen keys and re-echoed for each request.
+    /// `sessionRef` stays the Engram source id the bytes were admitted under: the
+    /// per-folder reference computed from the native session, which never changes once
+    /// the session's stream exists. Entorhinal seals that exact stream, independently of
+    /// the echoed `(ref_kind, ref)` pair. Cached replies are stored under that per-folder
+    /// reference and re-echoed for each request.
     pub(crate) fn echo(&self, value: &mut Value) {
         match value {
             Value::Array(values) => values.iter_mut().for_each(|v| self.echo(v)),
