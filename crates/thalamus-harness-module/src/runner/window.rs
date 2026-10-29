@@ -480,6 +480,9 @@ impl Runner {
             state["cut_ready"] = json!(state["cut_ready"] == true);
             state["cut"] = json!(head.cut);
             state["render_tags"] = json!(head.render_tags);
+            // A session answering its structured output as final text records its replies
+            // as never cleaned, so every exposure keeps that text as the model wrote it.
+            state["raw_replies"] = json!(super::structured::raw_final_text(&session.frozen));
             state["checkpoint"] = json!(checkpoint);
             state["acked"] = json!(acked);
             let newest = tx.newest_entry_run(&session.lineage)?.flatten();

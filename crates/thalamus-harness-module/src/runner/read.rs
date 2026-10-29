@@ -1292,8 +1292,13 @@ impl Runner {
         if let Some((index, row)) = final_row {
             let text = if row.role == "assistant" {
                 // The final text as every exposure shows it: cleaned of tag notation
-                // when this run rendered tags, as written otherwise.
-                let writer = thalamus_runner_core::computed::writer(run.tag_rendered);
+                // when this run rendered tags, as written otherwise, and never cleaned
+                // when it is a structured output's final text.
+                let writer = if super::structured::raw_final_text(&session.frozen) {
+                    cortexkit_role_llm_runner::tags::TextWriter::StructuredOutputFinal
+                } else {
+                    thalamus_runner_core::computed::writer(run.tag_rendered)
+                };
                 let parts: Vec<String> = row
                     .text
                     .iter()

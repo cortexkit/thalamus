@@ -139,7 +139,9 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     // OpenCode supplies fresh objects each step, so retain each message's cleaning
     // policy by message id rather than reading it from those objects again.
     const mid = midOf(message);
-    if (!tagRendered.has(mid)) tagRendered.set(mid, current.render_tags);
+    // A session answering its structured output as final text keeps every reply raw:
+    // that text is the output, so a tag-like string inside it is never cleaned.
+    if (!tagRendered.has(mid)) tagRendered.set(mid, current.render_tags && current.raw_replies !== true);
   }
 
   function tag(messages, checkpoint, cutMid = null, state = current, bits = tagRendered, paint = true, reservations = new Map()) {

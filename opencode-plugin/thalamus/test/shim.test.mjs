@@ -1167,6 +1167,18 @@ test("tag_bits_stay_frozen_when_session_policy_changes", () => {
   assert.deepEqual(afterRestart, next, "a saved view must retain the historical cleaning policy");
 });
 
+test("a session answering its structured output as final text keeps every reply raw", () => {
+  // The reply is the output: a tag-like string inside it is part of the value, so it is
+  // numbered like any reply but never cleaned, and its message records that.
+  const { window } = windowFixture(windowInitial({ raw_replies: true }), { exposeModelText: windowExposeModelText });
+  const messages = windowHistory(["reply"]);
+  messages[0].info.role = "assistant";
+  messages[0].parts[0].text = '{"answer":"\u00a712\u00a7 see \u00a75.1"}';
+  window.step(messages);
+  assert.equal(messages[0].parts[0].text, '\u00a71\u00a7 {"answer":"\u00a712\u00a7 see \u00a75.1"}');
+  assert.deepEqual(window.snapshot().tag_rendered, [["reply", false]]);
+});
+
 test("an unfinished message freezes its cleaning bit on first sight", () => {
   const { window } = windowFixture(windowInitial(), { exposeModelText: windowExposeModelText });
   const messages = () => {

@@ -368,6 +368,7 @@ impl Runner {
                 Ok(policy)
             })
             .map_err(unreadable!())?;
+        let raw_replies = super::structured::raw_final_text(&session.frozen);
         let inputs: Vec<_> = raw
             .iter()
             .zip(&tags)
@@ -380,13 +381,17 @@ impl Runner {
                         written_at: super::read::written_at(&message.message["info"]["time"], now),
                         run_id: owner.as_deref(),
                         delivered_as: deliveries.get(&message.mid).map(String::as_str),
-                        tag_rendered: message.tag_rendered.unwrap_or_else(|| {
-                            owner
-                                .as_ref()
-                                .and_then(|owner| policy.get(owner))
-                                .copied()
-                                .unwrap_or(session.render_tags)
-                        }),
+                        // A session answering its structured output as final text stores
+                        // every reply as never cleaned, whatever the plugin reported: that
+                        // text is the output, and a tag-like string inside it is the value.
+                        tag_rendered: !raw_replies
+                            && message.tag_rendered.unwrap_or_else(|| {
+                                owner
+                                    .as_ref()
+                                    .and_then(|owner| policy.get(owner))
+                                    .copied()
+                                    .unwrap_or(session.render_tags)
+                            }),
                     },
                     tags,
                 },
