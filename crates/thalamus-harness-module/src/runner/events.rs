@@ -879,6 +879,7 @@ impl Runner {
         tracing::info!(target: "runner", session_ref, messages = ?dead, "retired assistant messages a dead step left unfinished");
         self.store
             .write(session_ref, |tx| tx.retire_sources(&dead))?;
+        self.dead_step_retired(session_ref, session);
         self.store.window_changed(session_ref);
         Ok(())
     }

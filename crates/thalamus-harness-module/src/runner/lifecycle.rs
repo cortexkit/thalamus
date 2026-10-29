@@ -16,6 +16,10 @@ struct Activity {
     version: u64,
     entries: u64,
     idle_since: Option<u64>,
+    /// A dead step was retired with the host idle and nothing stored since: the host's
+    /// loop for the open run is over, so the run's stall is due now, not after the idle
+    /// backstop's wait.
+    dead_step: bool,
 }
 
 impl Lifecycle {
@@ -80,6 +84,7 @@ impl Runner {
             activity.entries = entries;
             activity.event_at = now;
             activity.idle_since = None;
+            activity.dead_step = false;
         }
         if state != host::HostState::Idle {
             activity.idle_since = None;
@@ -87,7 +92,28 @@ impl Runner {
         }
         let since = *activity.idle_since.get_or_insert(now);
         let stall_ms = now.saturating_sub(since.max(activity.event_at).max(session.last_activity));
-        (stall_ms >= self.lifecycle.run_idle_ms).then_some(stall_ms)
+        (activity.dead_step || stall_ms >= self.lifecycle.run_idle_ms).then_some(stall_ms)
+    }
+
+    /// A dead step was retired on an idle host: a still-open run will get no further step
+    /// from it, so the next stall check ends that run without the idle backstop's wait.
+    /// Recorded against the current history, so anything stored afterwards clears it.
+    pub(super) fn dead_step_retired(&self, reference: &str, session: &SessionRecord) {
+        let Ok(catalog) = self
+            .store
+            .snapshot(reference, |tx| tx.entry_catalog(&session.lineage))
+        else {
+            return;
+        };
+        let mut sessions = self
+            .lifecycle
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let activity = sessions.entry(reference.into()).or_default();
+        activity.version = session.history_version;
+        activity.entries = catalog.entry_count;
+        activity.dead_step = true;
     }
 
     pub(super) fn forget_host_activity(&self, reference: &str) {

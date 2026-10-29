@@ -453,3 +453,45 @@ async fn an_assistant_message_a_dead_step_left_unfinished_is_retired_once_the_ho
         .snapshot(&key, |tx| tx.source_retired(ORPHAN))
         .unwrap());
 }
+
+/// A run whose loop died (its last real step called a local tool, then the next step died
+/// before the model call) gets no further step once the host is idle. Retiring that dead
+/// step ends the run straight away, as the idle backstop would after its wait, so a send
+/// queued behind it is not held for minutes.
+#[tokio::test]
+async fn a_run_whose_next_step_died_ends_once_the_dead_step_is_retired() {
+    const ORPHAN: &str = "msg_16d79893d001ZG0PAZqoi99Zz9";
+    let h = compaction_tests::hosted();
+    let mut opening = send("dead-loop-prompt", "dead-loop-opening");
+    opening["plan"] = compaction_tests::rendering_plan();
+    let run = h.f.call(&owner(), "session.send", opening).await.unwrap()["run_id"].clone();
+    let key = owner().session_ref().unwrap();
+    let parent: Value =
+        h.f.host
+            .session(|session| serde_json::from_str(&session.rows[0]).unwrap());
+    let created = parent["info"]["time"]["created"].as_u64().unwrap_or(1);
+    // The run's last real step called a local tool: OpenCode would step again.
+    let tool_step = json!({"info":{"id":"msg_16d79893c001ToolStepAAAAAA","role":"assistant","parentID":parent["info"]["id"],
+        "finish":"tool-calls","time":{"created":created + 1,"completed":created + 2}},
+        "parts":[{"id":"prt_tool","type":"tool","callID":"call_local","tool":"read",
+            "state":{"status":"completed","input":{"filePath":"/x"},"output":"ok"}}]});
+    h.f.host.push_raw(&tool_step.to_string());
+    // That next step died before the model call.
+    let orphan = json!({"info":{"id":ORPHAN,"role":"assistant","parentID":parent["info"]["id"],"time":{"created":created + 3}},"parts":[]});
+    h.f.host.push_raw(&orphan.to_string());
+    h.f.runner
+        .store
+        .write(&key, |tx| {
+            crate::runner::subscribe::record_message(tx, &orphan, false)
+        })
+        .unwrap();
+    for session in h.f.host.sessions.lock().unwrap().values_mut() {
+        session.busy = false;
+    }
+    h.f.runner.observe(&key).await;
+    let status =
+        h.f.call(&owner(), "run.status", json!({"run_id": run}))
+            .await
+            .unwrap();
+    assert_eq!(status["state"], "interrupted", "{status}");
+}

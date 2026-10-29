@@ -156,7 +156,30 @@ pub fn observations(state: &State, session: &str) -> Vec<ModelRequestObservation
             let mut rendered = Vec::new();
             texts(&request["system"], &mut rendered);
             texts(&request["messages"], &mut rendered);
-            let observation = ModelRequestObservation::new(tools).with_rendered(rendered);
+            let mut observation = ModelRequestObservation::new(tools).with_rendered(rendered);
+            // The submit_result tool's input schema as the request sent it, in either the
+            // OpenAI-compatible (`function.parameters`) or Anthropic (`input_schema`) shape.
+            if let Some(schema) =
+                request["tools"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find_map(|tool| {
+                        let named = tool["function"]["name"]
+                            .as_str()
+                            .or_else(|| tool["name"].as_str());
+                        (named == Some("submit_result"))
+                            .then(|| {
+                                tool["function"]
+                                    .get("parameters")
+                                    .or_else(|| tool.get("input_schema"))
+                            })
+                            .flatten()
+                            .cloned()
+                    })
+            {
+                observation = observation.with_submit_result_schema(schema);
+            }
             match output_cap(request) {
                 Some(cap) => observation.with_max_output_tokens(cap),
                 None => observation,
