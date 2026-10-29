@@ -225,9 +225,26 @@ impl Publisher {
         health: &Health,
         failure_reporter: Arc<dyn FailureReporter>,
     ) -> Result<Arc<Self>, Error> {
+        let bodies = Bodies::open(store)?;
+        // Events saved but never confirmed by the bus before the last process stopped go
+        // out first, under their original keys, so a subscriber's dedupe drops any the bus
+        // did deliver. The pending queue itself lives only in memory.
+        let notices = match bodies
+            .prune(crate::now().0)
+            .and_then(|()| bodies.unpublished(BUFFER_CAPACITY))
+        {
+            Ok(notices) => notices.into(),
+            Err(_) => {
+                failure_reporter.report("body_replay_failed");
+                VecDeque::new()
+            }
+        };
         let publisher = Arc::new(Self {
-            bodies: Bodies::open(store)?,
-            buffer: Mutex::new(Buffer::default()),
+            bodies,
+            buffer: Mutex::new(Buffer {
+                notices,
+                ..Buffer::default()
+            }),
             notify: tokio::sync::Notify::new(),
             capacity: BUFFER_CAPACITY,
             failure_reporter,

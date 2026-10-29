@@ -73,6 +73,25 @@ impl Bodies {
         )
         .transpose()
     }
+    /// The oldest retained bodies the bus never confirmed, at most `limit`, oldest first.
+    /// A body is saved before its publish, so one whose module stopped between the two
+    /// (an event raised while the module shuts down its hosts, say) is found here.
+    pub(super) fn unpublished(&self, limit: usize) -> Result<Vec<Notice>, Error> {
+        let keys = self.0.with_conn(|conn| {
+            let mut statement = conn.prepare("SELECT event_key FROM harness_event_body WHERE published_at IS NULL ORDER BY retained_at, rowid LIMIT ?1")?;
+            let keys = statement
+                .query_map([limit], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(keys)
+        })?;
+        let mut notices = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some((notice, _)) = self.load(&key)? {
+                notices.push(notice);
+            }
+        }
+        Ok(notices)
+    }
     pub(super) fn published(&self, key: &str, now: u64) -> Result<(), Error> {
         self.0.with_conn(|conn| {
             conn.execute("UPDATE harness_event_body SET published_at=COALESCE(published_at,?2) WHERE event_key=?1", params![key, now])?;

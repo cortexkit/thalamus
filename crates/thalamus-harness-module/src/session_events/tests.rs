@@ -160,6 +160,44 @@ async fn fake_bus_publishes_v1_vectors_byte_for_byte() {
     assert!(published >= 10);
 }
 
+/// A body saved before the module stopped and never confirmed by the bus is published
+/// after the next start, under its original key; a confirmed one is not sent again.
+#[tokio::test]
+async fn a_body_saved_before_a_stop_publishes_after_restart() {
+    let (root, store, publisher) = fixture();
+    let confirmed = notice();
+    let bus = FakeBus::default();
+    publisher.enqueue(confirmed.clone());
+    publisher.flush_one(&bus).await;
+    assert_eq!(bus.records.lock().unwrap().len(), 1);
+    // Saved, then the process stops before the bus confirms it.
+    let mut lost = notice();
+    lost.event_key = format!("{}:host_exited:9", lost.session_ref);
+    lost.event_name = "host_exited".into();
+    publisher.bodies.save(&lost, crate::now().0).unwrap();
+    drop(publisher);
+
+    let restarted = Publisher::open(store, &Health::default()).unwrap();
+    // Nothing else enqueues here: the queue holds the replay already, or never will.
+    let pending = tokio::time::timeout(Duration::from_secs(1), restarted.pending_for_test(1))
+        .await
+        .expect("the unconfirmed body was not queued after restart");
+    assert_eq!(
+        pending
+            .iter()
+            .map(|n| n.event_key.as_str())
+            .collect::<Vec<_>>(),
+        [lost.event_key.as_str()]
+    );
+    let bus = FakeBus::default();
+    restarted.flush_one(&bus).await;
+    let records = bus.records.lock().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].1["Nats-Msg-Id"], lost.event_key);
+    drop(records);
+    drop(root);
+}
+
 #[tokio::test]
 async fn republish_preserves_key_body_and_digest_header() {
     let (_root, _store, publisher) = fixture();
