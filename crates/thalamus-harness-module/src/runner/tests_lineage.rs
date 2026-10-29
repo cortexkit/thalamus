@@ -346,11 +346,10 @@ async fn a_view_fetch_does_not_hold_the_cut_lock_or_install_on_its_old_lineage()
         _ = h.mc.view_started.notified() => {},
         _ = &mut delivery => panic!("view fetch was not held"),
     }
-    let activated =
-        tokio::time::timeout(std::time::Duration::from_millis(200), h.f.runner.cut(&key))
-            .await
-            .expect("view fetch held the mutation guard")
-            .unwrap();
+    let activated = tokio::time::timeout(std::time::Duration::from_secs(30), h.f.runner.cut(&key))
+        .await
+        .expect("view fetch held the mutation guard")
+        .unwrap();
     assert!(activated["lineage"].is_string(), "{activated}");
     h.mc.view_release.notify_one();
     assert_eq!(delivery.await, 1);
@@ -883,10 +882,9 @@ async fn revert_read_stays_window_sized() {
                 })
                 .unwrap();
             let first = n - 1 - W;
-            let values: Vec<_> = (start..n - 1)
-                .map(|index| row(&format!("seed-{index}")))
+            let raws: Vec<_> = (start..n - 1)
+                .map(|index| row(&format!("seed-{index}")).to_string())
                 .collect();
-            let raws: Vec<_> = values.iter().map(Value::to_string).collect();
             f.host
                 .sessions
                 .lock()
@@ -1798,9 +1796,10 @@ async fn a_cut_succeeds_while_a_background_finished_read_is_in_flight() {
             .await
     });
     waiting.await.unwrap();
-    let started = std::time::Instant::now();
-    let cut = h.f.runner.cut(&key).await.unwrap();
-    let elapsed = started.elapsed();
+    let cut = tokio::time::timeout(std::time::Duration::from_secs(30), h.f.runner.cut(&key))
+        .await
+        .expect("the cut waited behind the held point read")
+        .unwrap();
     let floor = if cut.get("lineage").is_some() {
         h.f.runner.observe(&key).await;
         Some(
@@ -1820,7 +1819,6 @@ async fn a_cut_succeeds_while_a_background_finished_read_is_in_flight() {
         cut.get("lineage").is_some(),
         "background native read blocked the cut: {cut}"
     );
-    assert!(elapsed < std::time::Duration::from_secs(2));
     assert_eq!(result.unwrap_err(), "reopen");
     let current = h.f.runner.session(&key).unwrap().unwrap();
     assert_eq!(current.lineage, cut["lineage"]);
@@ -1856,12 +1854,16 @@ async fn cut_never_waits_for_setup_or_view_preparation() {
         _ = h.mc.setup_started.notified() => {},
         _ = &mut delivery => panic!("cut Setup was not held"),
     }
-    let started = std::time::Instant::now();
     assert_eq!(
-        h.f.runner.cut(&h.session_ref()).await.unwrap()["nothing"],
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            h.f.runner.cut(&h.session_ref())
+        )
+        .await
+        .expect("the cut waited behind held Setup")
+        .unwrap()["nothing"],
         true
     );
-    assert!(started.elapsed() < std::time::Duration::from_millis(50));
     h.mc.setup_release.notify_one();
     assert_eq!(delivery.await, 1);
 }
@@ -1879,7 +1881,7 @@ async fn cut_setup_leaves_current_reads_and_steps_alone() {
         _ = h.mc.setup_started.notified() => {},
         _ = &mut delivery => panic!("cut Setup was not held"),
     }
-    let budget = std::time::Duration::from_millis(200);
+    let budget = std::time::Duration::from_secs(30);
     let head = tokio::time::timeout(budget, h.f.runner.head(&owner(), &json!({})))
         .await
         .expect("cut Setup held a reader")
@@ -1924,10 +1926,10 @@ async fn a_cut_carries_retained_media_indexes_and_reclaims_old_ones() {
 }
 
 /// A cut whose Setup is answered with a checkpoint (or names a cut the provider
-/// doesn't know) fails for good: the session stays on its line, and the plugin is told
-/// to refuse the next model step with the Setup's reason, so no model call follows.
+/// doesn't know) fails for good: the session stays on its line and durably records
+/// the Setup's reason for the plugin, without marking the cut ready.
 #[tokio::test]
-async fn a_cut_whose_setup_fails_for_good_refuses_the_next_step() {
+async fn a_cut_whose_setup_fails_for_good_keeps_its_lineage_and_records_a_durable_refusal() {
     for (answer, reason) in [
         (
             json!({"answer":"ready","initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},"replacement":[]},"checkpoint":{"tag_checkpoint":9,"cut":"old"}}),

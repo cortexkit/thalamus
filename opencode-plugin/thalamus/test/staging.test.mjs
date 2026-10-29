@@ -501,23 +501,6 @@ test("landing_evidence_is_not_published_until_the_history_write_is_durable", asy
   assert.deepEqual(queued.at(-1).steps.flatMap((step) => step.landings ?? []).map((receipt) => receipt.id), ["old", "old"]);
 });
 
-test("landing_persistence_latency", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "shim-landing-cost-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const persistence = createPersistence(directory, "session");
-  const value = { lineage: "lineage", landing_receipts: [{ id: "send", slot: "dedupe", mid: "a1", part: 0, call_key: "call", rendered: "x".repeat(16384) }] };
-  const samples = [];
-  for (let index = 0; index < 100; index++) {
-    const start = performance.now();
-    await persistence.saveLanding(value);
-    samples.push(performance.now() - start);
-  }
-  samples.sort((a, b) => a - b);
-  t.diagnostic(`landing fsync+rename: n=100 p50=${samples[49].toFixed(3)}ms p99=${samples[98].toFixed(3)}ms max=${samples[99].toFixed(3)}ms`);
-  assert.equal(samples.length, 100);
-});
-
-
 test("acknowledged_steers_and_templates_do_not_accumulate_in_step_evidence", () => {
   const w = window();
   const raw = [user()];

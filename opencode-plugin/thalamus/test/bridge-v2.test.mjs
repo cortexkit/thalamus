@@ -7,6 +7,7 @@ import { CAPABILITIES_V2, MODEL_SEND_REFUSED, TOOL_REFUSED, setupV2 } from "../b
 import { DEADLINE_MS, MAX_BYTES } from "../transport.mjs";
 import { fakeModule, json } from "./helpers.mjs";
 import { afterEvent, beforeEvent, contextEvent, envV2, fakeHostV2, promptEvent } from "./helpers-v2.mjs";
+import { deadlineControl } from "./deadline-control.mjs";
 
 async function moduleFor(t, decide) {
   const module = await fakeModule(decide);
@@ -150,15 +151,21 @@ const failureModes = [
 
 async function refusalCase(t, mode, fire, local) {
   let clock = 0;
+  const timed = mode.reason === "deadline" && !mode.budget;
+  const deadline = timed ? deadlineControl(t, mode.name === "partial hook body" ? "/bridge/v2/hook" : undefined) : null;
   const module = await fakeModule(mode.budget ? (req) => {
     if (req.url === "/bridge/v2/admit") clock = DEADLINE_MS;
     return {};
-  } : mode.decide);
+  } : (req, res, body) => {
+    const decision = mode.decide?.(req, res, body);
+    if (timed && req.url === (mode.noHook ? "/bridge/v2/admit" : "/bridge/v2/hook")) deadline.arrived();
+    return decision;
+  });
   // Closing twice would wait forever for a second close event.
   if (mode.down) await module.close();
   else t.after(() => module.close());
-  const { host, bridge } = await plugin(mode.env ?? envV2(module.url), mode.budget ? { now: () => clock, bootstrap: false } : {});
-  if (mode.budget) void bridge.created({ type: "session.created", data: { sessionID: "ses_v2" } });
+  const { host, bridge } = await plugin(mode.env ?? envV2(module.url), mode.budget ? { now: () => clock, bootstrap: false } : timed && mode.noHook ? { bootstrap: false } : {});
+  if (mode.budget || timed && mode.noHook) void bridge.created({ type: "session.created", data: { sessionID: "ses_v2" } });
   let sessionID = "ses_v2";
   if (mode.capacity) {
     for (let i = 0; i < SESSION_CAPACITY - 1; i++) {
@@ -168,8 +175,14 @@ async function refusalCase(t, mode, fire, local) {
     sessionID = "ses_overflow";
   }
   const before = paths(module, "/bridge/v2/hook").length;
-  const outcome = await fire(host, sessionID, mode.event ?? ((event) => event)).then(() => null, (error) => error);
+  const pending = fire(host, sessionID, mode.event ?? ((event) => event)).then(() => null, (error) => error);
+  if (deadline) {
+    await deadline.ready;
+    deadline.expire();
+  }
+  const outcome = await pending;
   await bridge.idle();
+  deadline?.restore();
   assert(outcome, `${mode.name}: the hook resolved, so the host would have proceeded`);
   assert.equal(outcome.message, local.message, mode.name);
   assert.equal(outcome.retryable, true, mode.name);

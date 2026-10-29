@@ -162,7 +162,7 @@ async fn events_before_first_window_open_keep_their_control_identity() {
 }
 
 #[tokio::test]
-async fn control_events_survive_queue_overflow() {
+async fn finished_batches_reconstruct_missing_hook_controls() {
     let f = active().await;
     let mut live = f.runner.subscribe(&owner(), &json!({})).await.unwrap();
     // All hook controls were lost. The finished batch is still authoritative.
@@ -296,7 +296,7 @@ async fn tool_times_limits_outcomes_and_retry_identity_are_preserved() {
 }
 
 #[tokio::test]
-async fn events_are_never_awaited_on_the_step() {
+async fn ingesting_events_reads_no_transcript_bodies() {
     let f = active().await;
     let key = owner().session_ref().unwrap();
     let lineage = f.runner.session(&key).unwrap().unwrap().lineage;

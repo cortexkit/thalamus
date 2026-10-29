@@ -887,6 +887,8 @@ mod tests {
     #[tokio::test]
     async fn run_fold_survives_dropping_entries_below_a_cut() {
         use thalamus_runner_core::compaction::source::Source;
+        let (f, template) = setup().await;
+        let mut trials = 0;
         for model in [
             "claude-opus-5-5",
             "claude-haiku-5-5",
@@ -943,7 +945,14 @@ mod tests {
                     ));
                 }
                 for start in 1..messages.len() {
-                    let (f, s) = setup().await;
+                    let mut s = template.clone();
+                    s.key = format!("run-fold-{trials}");
+                    s.lineage = format!("run-fold-lineage-{trials}");
+                    trials += 1;
+                    f.runner
+                        .store
+                        .write(&s.key, |tx| tx.put_session(&s, 1))
+                        .unwrap();
                     let a = ingest(&f.runner.store, &s, &messages, None);
                     let source = crate::runner::compaction_source::StoredLineage::open(
                         &f.runner.store,
@@ -991,6 +1000,7 @@ mod tests {
                 }
             }
         }
+        assert_eq!(trials, 96);
     }
 
     #[tokio::test]

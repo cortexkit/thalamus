@@ -4,6 +4,7 @@ import thalamus from "../index.mjs";
 import { createBridge, QUEUE_CAPACITY, SESSION_CAPACITY } from "../bridge.mjs";
 import { BRIDGE_PROTOCOLS, CAPABILITIES, DEADLINE_MS, MAX_BYTES, PLUGIN_VERSION, within } from "../transport.mjs";
 import { envFor, fakeModule, history, httpServer, json, tool } from "./helpers.mjs";
+import { deadlineControl } from "./deadline-control.mjs";
 
 function bridge(url, options = {}) {
   const reports = [];
@@ -236,12 +237,21 @@ test("real_tool_execution_gate_deadline_still_refuses_without_executing", async 
 
 for (const phase of ["admission", "model", "tool"]) {
   test(`${phase} timeout refuses with deadline before any hook is sent`, async (t) => {
-    const module = await moduleFor(t, (req) => req.url === "/bridge/v2/admit" ? null : {});
+    const deadline = deadlineControl(t);
+    const module = await moduleFor(t, (req) => {
+      if (req.url !== "/bridge/v2/admit") return {};
+      deadline.arrived();
+      return null;
+    });
     const b = bridge(module.url);
     if (phase === "admission") created(b);
     const expected = phase === "tool" ? toolRefusal : modelRefusal;
-    await assert.rejects(phase === "tool" ? execute(b) : send(b), { ...expected, reason: "deadline" });
+    const refused = assert.rejects(phase === "tool" ? execute(b) : send(b), { ...expected, reason: "deadline" });
+    await deadline.ready;
+    deadline.expire();
+    await refused;
     await b.idle();
+    deadline.restore();
     assert(module.requests.some((r) => r.path === "/bridge/v2/admit"));
     assert.equal(module.requests.filter((r) => r.path === "/bridge/v2/hook").length, 0);
   });
@@ -264,6 +274,7 @@ test("admission time and hook time share a budget rather than resetting it", asy
 });
 
 test("partial response body cannot bypass the hook deadline", async (t) => {
+  const deadline = deadlineControl(t, "/bridge/v2/hook");
   const module = await moduleFor(t, (req, res) => {
     if (req.url === "/bridge/v2/hook") {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -273,7 +284,11 @@ test("partial response body cannot bypass the hook deadline", async (t) => {
     return {};
   });
   const b = bridge(module.url);
-  await assert.rejects(send(b), modelRefusal);
+  const refused = assert.rejects(send(b), modelRefusal);
+  await deadline.ready;
+  deadline.expire();
+  await refused;
+  deadline.restore();
 });
 
 test("unreachable module refuses both gates and reports observe failure", async (t) => {
@@ -415,15 +430,20 @@ test("observe hooks are fire-and-forget, snapshot payloads and report overflow",
 });
 
 test("observe timeout and malformed acknowledgement are reported, not silent", async (t) => {
+  const deadline = deadlineControl(t);
   let mode = "timeout";
   const module = await moduleFor(t, (req) => {
     if (req.url !== "/bridge/v2/observe") return {};
+    deadline.arrived();
     return mode === "timeout" ? null : { accepted: false };
   });
   const b = bridge(module.url);
   await send(b);
   b.hooks["tool.execute.after"](...tool());
+  await deadline.ready;
+  deadline.expire();
   await b.idle();
+  deadline.restore();
   mode = "invalid";
   b.hooks["tool.execute.after"](...tool());
   await b.idle();

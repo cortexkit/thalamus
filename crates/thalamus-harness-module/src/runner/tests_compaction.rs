@@ -913,10 +913,17 @@ async fn a_cache_heavy_reading_counts_cached_tokens_and_a_later_empty_row_change
     h.f.host.push_raw(&assistant("msg_9001", 20, 880, false));
     let outcome = h.step().await;
     assert!(matches!(outcome, StepOutcome::Ceiling(_)), "{outcome:?}");
-    // An aborted step's all-zero row is no reading: the learned overhead stands.
+    // An aborted step with no input-side reading leaves the learned overhead alone.
+    let learned = h.compaction().state_for_test(&h.session_ref())["overhead"]
+        .as_u64()
+        .expect("the cache-heavy reading taught an overhead");
     h.f.host.push_raw(&assistant("msg_9002", 0, 0, true));
     let outcome = h.step().await;
     assert!(matches!(outcome, StepOutcome::Ceiling(_)), "{outcome:?}");
+    assert_eq!(
+        h.compaction().state_for_test(&h.session_ref())["overhead"].as_u64(),
+        Some(learned)
+    );
 }
 
 /// A finished answer whose provider measured its request at `input + read` tokens.

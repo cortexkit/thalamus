@@ -23,6 +23,7 @@ fn seed(f: &Fixture, count: usize) {
         .write(&key, |tx| {
             let start = tx.entry_catalog(&session.lineage)?.entry_count as usize;
             let owner = tx.newest_entry_run(&session.lineage)?.flatten();
+            let mut rows = Vec::with_capacity(100);
             for ordinal in start..count {
                 let mid = format!("seed-{ordinal}");
                 let text = "x".repeat(match ordinal % 100 {
@@ -32,12 +33,12 @@ fn seed(f: &Fixture, count: usize) {
                     _ => 600_000,
                 });
                 let raw = json!({"info":{"id":mid,"role":"assistant","time":{"created":ordinal,"completed":ordinal},"finish":"stop","providerID":"anthropic","modelID":"claude-opus-5","tokens":{"input":ordinal % 7,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}},"parts":[{"id":format!("part-{ordinal}"),"type":"text","text":text}]}).to_string();
-                tx.append_entries(
-                    &session.lineage,
-                    &[EntryInput {
-                        mid: &mid,
-                        raw: &raw,
-                        written_at: ordinal as u64,
+                rows.push((ordinal, mid, raw));
+                if rows.len() < 100 && ordinal + 1 < count { continue; }
+                let inputs: Vec<_> = rows.iter().map(|(ordinal, mid, raw)| EntryInput {
+                        mid,
+                        raw,
+                        written_at: *ordinal as u64,
                         role: "assistant",
                         parent_mid: None,
                         origin: "host",
@@ -47,11 +48,16 @@ fn seed(f: &Fixture, count: usize) {
                         delivered_as: None,
                         anchor_mid: None,
                         tag_rendered: false,
-                    }],
+                    }).collect();
+                tx.append_entries(
+                    &session.lineage,
+                    &inputs,
                     SourceCheckpoint::default(),
                 )?;
-                f.host.push_raw(&raw);
+                for (_, _, raw) in &rows { f.host.push_raw(raw); }
+                rows.clear();
             }
+            assert_eq!(tx.entry_catalog(&session.lineage)?.entry_count as usize, count);
             Ok(())
         })
         .unwrap();

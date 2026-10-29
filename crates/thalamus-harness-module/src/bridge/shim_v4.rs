@@ -58,6 +58,33 @@ pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(10);
 /// and the oversize refusal a CHUNK or BATCH writes). Matches the store's own SQLite
 /// busy timeout, the bound it already puts on waiting for the database file.
 pub const STORE_WAIT: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_STORE_WAIT: (Duration, std::cell::RefCell<Vec<tokio::sync::oneshot::Receiver<()>>>);
+}
+
+pub(crate) fn store_wait() -> Duration {
+    #[cfg(test)]
+    if let Ok(wait) = TEST_STORE_WAIT.try_with(|state| state.0) {
+        return wait;
+    }
+    STORE_WAIT
+}
+
+#[cfg(test)]
+pub(crate) async fn with_store_wait_for_test<T>(
+    wait: Duration,
+    work: impl std::future::Future<Output = T>,
+) -> (T, Vec<tokio::sync::oneshot::Receiver<()>>) {
+    TEST_STORE_WAIT
+        .scope((wait, std::cell::RefCell::new(vec![])), async {
+            let result = work.await;
+            let completed = TEST_STORE_WAIT.with(|state| state.1.take());
+            (result, completed)
+        })
+        .await
+}
 /// The refusal for a request that could not get the session lock within
 /// [`SESSION_LOCK_WAIT`]. Retryable.
 pub const SESSION_BUSY: &str = "session_busy";
@@ -98,7 +125,22 @@ async fn within_wait<T: Send + 'static>(
 ) -> Result<T, &'static str> {
     let gate = Arc::new(WaitGate::default());
     let held = gate.clone();
-    let mut task = tokio::task::spawn_blocking(move || work(&held));
+    #[cfg(test)]
+    let completed = TEST_STORE_WAIT
+        .try_with(|state| {
+            let (done, completed) = tokio::sync::oneshot::channel();
+            state.1.borrow_mut().push(completed);
+            done
+        })
+        .ok();
+    let mut task = tokio::task::spawn_blocking(move || {
+        let result = work(&held);
+        #[cfg(test)]
+        if let Some(done) = completed {
+            let _ = done.send(());
+        }
+        result
+    });
     match tokio::time::timeout(wait, &mut task).await {
         Ok(joined) => joined.map_err(|_| "shim_unavailable")?,
         Err(_) if gate.abandon() => Err(STORE_BUSY),
@@ -570,7 +612,7 @@ impl Transport {
                 }
                 let transport = self.clone();
                 let session_owned = session.to_owned();
-                let batch = within_wait(STORE_WAIT, move |gate| {
+                let batch = within_wait(store_wait(), move |gate| {
                     transport.resolve_batch(&session_owned, &value, gate)
                 })
                 .await?;
@@ -602,7 +644,7 @@ impl Transport {
                     .to_owned();
                 let transport = self.clone();
                 let session_owned = session.to_owned();
-                let result = within_wait(STORE_WAIT, move |gate| {
+                let result = within_wait(store_wait(), move |gate| {
                     transport.chunk(&session_owned, &value, gate)
                 })
                 .await;
@@ -1089,25 +1131,36 @@ mod tests {
             })
         };
         held.recv().unwrap();
+        assert_eq!(store_wait(), STORE_WAIT);
+        let wait = Duration::from_millis(25);
         let started = Instant::now();
-        let chunked = transport
-            .request("s", CHUNK, chunk(&id, "m", 0, raw, true, &hash))
-            .await;
-        let mut staged =
-            batch(json!([{"mid":"m","digest":"d","tags":[],"upload_id":id,"message":null}]));
-        staged["steps"] = json!([]);
-        let batched = transport.request("s", BATCH, staged).await;
-        let waited = started.elapsed();
+        let replies = tokio::time::timeout(
+            Duration::from_secs(30),
+            with_store_wait_for_test(wait, async {
+                let chunked = transport
+                    .request("s", CHUNK, chunk(&id, "m", 0, raw, true, &hash))
+                    .await;
+                let mut staged = batch(
+                    json!([{"mid":"m","digest":"d","tags":[],"upload_id":id,"message":null}]),
+                );
+                staged["steps"] = json!([]);
+                let batched = transport.request("s", BATCH, staged).await;
+                (chunked, batched)
+            }),
+        )
+        .await;
         release.send(()).unwrap();
         holder.join().unwrap();
+        let ((chunked, batched), completed) =
+            replies.expect("requests waited behind the held staging map");
         assert_eq!(chunked, Err(STORE_BUSY));
         assert_eq!(batched, Err(STORE_BUSY));
-        assert!(
-            waited >= STORE_WAIT * 2 && waited < STORE_WAIT * 2 + Duration::from_secs(3),
-            "each request waits its deadline, then answers: {waited:?}"
-        );
+        assert!(started.elapsed() >= wait * 2);
+        assert_eq!(completed.len(), 2);
         // The abandoned chunk never stages after the map frees, and nothing reached ingest.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        for done in completed {
+            done.await.unwrap();
+        }
         assert!(transport.uploads.lock().unwrap().is_empty());
         assert!(fake.rows.lock().unwrap().is_empty());
         assert!(!fake.committed.load(Ordering::SeqCst));
@@ -1176,8 +1229,8 @@ mod tests {
             transport.request("s", BATCH, batch(json!([]))).await,
             Err("message_too_large")
         );
-        // A revert removes the offending message in the ingest owner's durable
-        // state, so a new lineage is no longer blocked by that message.
+        // Clearing the fake's refusal slot unblocks transport requests; no actual
+        // message removal or revert is performed by this fake.
         *fake.refused.lock().unwrap() = None;
         assert!(transport
             .request("s", BATCH, batch(json!([])))

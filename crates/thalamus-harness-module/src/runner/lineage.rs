@@ -1276,6 +1276,7 @@ impl Runner {
         let assigned = self
             .store
             .write(session_ref, |tx| {
+                let (_, previous_transport) = tx.transport()?;
                 let fresh: Vec<_> = snapshot
                     .history
                     .iter()
@@ -1323,7 +1324,20 @@ impl Runner {
                     tx.discard_prepared_lineage(&pending.session.lineage)?;
                 }
                 tx.clear_prepared_cut()?;
-                tx.put_transport(&json!({"lineage":session.lineage,"view_dirty":true}))?;
+                let mut transport = json!({"lineage":session.lineage,"view_dirty":true});
+                let refusal = &previous_transport["refusal"];
+                let keep_refusal = match refusal["mid"].as_str() {
+                    Some(mid) if refusal["reason"] == "message_too_large" => {
+                        tx.entry_ordinal(&session.lineage, mid)?.is_some()
+                    }
+                    _ => false,
+                };
+                if keep_refusal {
+                    // Rewriting the lineage does not remove an oversized message
+                    // that is still present in the replacement transcript.
+                    transport["refusal"] = refusal.clone();
+                }
+                tx.put_transport(&transport)?;
                 tx.event(json!({"event":"lineage_changed","lineage_id":session.lineage}));
                 for (fresh, value) in &fresh {
                     if *fresh {

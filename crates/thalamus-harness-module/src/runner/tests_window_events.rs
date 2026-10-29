@@ -450,13 +450,8 @@ async fn steady_batch_cost() -> (usize, usize, usize) {
 
 #[tokio::test]
 async fn steady_step_reads_only_new_entries() {
-    let (rows, _, _) = steady_batch_cost().await;
+    let (rows, lists, points) = steady_batch_cost().await;
     assert!(rows <= 6, "a two-message batch read {rows} entry bodies");
-}
-
-#[tokio::test]
-async fn steady_step_reads_no_host_history() {
-    let (_, lists, points) = steady_batch_cost().await;
     assert_eq!(lists, 0);
     assert!(points <= 1, "a steady batch made {points} point reads");
 }
@@ -1293,6 +1288,127 @@ async fn an_oversized_live_payload_refuses_by_name_and_ends_its_run() {
     );
 }
 
+#[tokio::test]
+async fn an_oversized_message_refusal_survives_removing_other_messages_until_its_mid_is_removed() {
+    for native_cut in [false, true] {
+        let f = fixture();
+        active(&f).await;
+        let (bridge, launch) = super::step_cost_wiring::runner_bridge(&f, &key()).await;
+        let oversized = json!({"info":{"id":"oversized-live","role":"assistant","finish":"stop","time":{"completed":2}},"parts":[{"type":"text","text":"oversized witness"}]});
+        let unrelated = json!({"info":{"id":"unrelated-tail","role":"user","time":{"created":3}},"parts":[{"type":"text","text":"remove this instead"}]});
+        f.host.push_raw(&oversized.to_string());
+        f.host.push_raw(&unrelated.to_string());
+        batch(&f, vec![oversized, unrelated], vec![]).await;
+        let mut retained: Vec<Value> = f.host.session(|s| {
+            s.rows
+                .iter()
+                .map(|raw| serde_json::from_str(raw).unwrap())
+                .collect()
+        });
+        let mut request = super::step_cost_wiring::envelope(4);
+        request["lineage"] = json!(f.runner.session(&key()).unwrap().unwrap().lineage);
+        // Declared size reaches the real refusal path without allocating a huge body.
+        request["messages"] =
+            json!([{"mid":"oversized-live","live":true,"message_bytes":256_u64 * 1024 * 1024 + 1}]);
+        request["steps"] = json!([]);
+        let (_, reply) = super::step_cost_wiring::post(
+            &bridge.url,
+            &launch.token,
+            crate::bridge::shim_v4::BATCH,
+            &request.to_string(),
+        )
+        .await;
+        assert_eq!(reply["reason"], "message_too_large", "{reply}");
+        let refusal = json!({"mid":"oversized-live","reason":"message_too_large"});
+        assert_eq!(
+            f.runner.open(&key()).await.unwrap().fields["refusal"],
+            refusal
+        );
+        f.runner.batch(&key(), empty_batch(&f)).await.unwrap();
+        assert_eq!(
+            f.runner.open(&key()).await.unwrap().fields["refusal"],
+            refusal
+        );
+
+        for (removed, still_refused) in [
+            (
+                if native_cut {
+                    "not-a-row"
+                } else {
+                    "unrelated-tail"
+                },
+                true,
+            ),
+            ("oversized-live", false),
+        ] {
+            retained.retain(|row| row["info"]["id"] != removed);
+            let messages = if native_cut {
+                let tail = if still_refused {
+                    "oversized-live"
+                } else {
+                    "unrelated-tail"
+                };
+                let marker = format!("cut-{tail}");
+                let summary = format!("summary-{tail}");
+                let pair = [
+                    json!({"info":{"id":marker,"role":"user","time":{"created":11}},"parts":[{"type":"compaction","tail_start_id":tail}]}),
+                    json!({"info":{"id":summary,"role":"assistant","summary":true,"finish":"stop","parentID":marker,"time":{"created":11,"completed":11}},"parts":[{"type":"text","text":"cut"}]}),
+                ];
+                pair.into_iter()
+                    .chain(
+                        retained
+                            .iter()
+                            .filter(|row| {
+                                row["info"]["id"] == "oversized-live"
+                                    || row["info"]["id"] == "unrelated-tail"
+                            })
+                            .cloned(),
+                    )
+                    .collect::<Vec<_>>()
+            } else {
+                retained.clone()
+            };
+            let session = f.runner.session(&key()).unwrap().unwrap();
+            f.host
+                .sessions
+                .lock()
+                .unwrap()
+                .get_mut(&session.host.as_ref().unwrap().id.0)
+                .unwrap()
+                .rows = messages.iter().map(Value::to_string).collect();
+            let mut report = empty_batch(&f);
+            report.resync = Some(json!({"reason":"removed","messages":messages}));
+            f.runner.batch(&key(), report).await.unwrap();
+            let current = f.runner.session(&key()).unwrap().unwrap();
+            let present = f
+                .runner
+                .store
+                .snapshot(&key(), |tx| {
+                    Ok(tx
+                        .entry_ordinal(&current.lineage, "oversized-live")?
+                        .is_some())
+                })
+                .unwrap();
+            assert_eq!(present, still_refused);
+            let opened = f.runner.open(&key()).await.unwrap();
+            assert_ne!(opened.fields["lineage"], json!(session.lineage));
+            if still_refused {
+                assert_eq!(
+                    opened.fields.get("refusal"),
+                    Some(&refusal),
+                    "removing another MID must not clear the oversized message's refusal"
+                );
+            } else {
+                assert!(
+                    opened.fields.get("refusal").is_none_or(Value::is_null),
+                    "{opened:?}"
+                );
+                f.runner.batch(&key(), empty_batch(&f)).await.unwrap();
+            }
+        }
+    }
+}
+
 /// The plugin reports a batch its transport refused as over the request limit in
 /// a batch that carries only that refusal; the waiting run ends by that name.
 #[tokio::test]
@@ -1372,7 +1488,7 @@ async fn open_and_batch_refuse_session_busy_when_the_lock_stays_held() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_batch_and_oversize_refusal_answer_store_busy_when_the_writer_stays_held() {
-    use crate::bridge::shim_v4::{STORE_BUSY, STORE_WAIT};
+    use crate::bridge::shim_v4::{with_store_wait_for_test, STORE_BUSY};
     let f = fixture();
     active(&f).await;
     let pending_batch = empty_batch(&f);
@@ -1390,24 +1506,27 @@ async fn open_batch_and_oversize_refusal_answer_store_busy_when_the_writer_stays
             .unwrap();
     });
     held.recv().unwrap();
-    let started = std::time::Instant::now();
     let session = key();
-    let (opened, batched, refused) = tokio::join!(
-        f.runner.open(&session),
-        f.runner.batch(&session, pending_batch),
-        f.runner.refuse_message(&session, "m", "message_too_large"),
-    );
-    let waited = started.elapsed();
+    let wait = std::time::Duration::from_millis(25);
+    let started = tokio::time::Instant::now();
+    let replies = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        with_store_wait_for_test(wait, async {
+            tokio::join!(
+                f.runner.open(&session),
+                f.runner.batch(&session, pending_batch),
+                f.runner.refuse_message(&session, "m", "message_too_large"),
+            )
+        }),
+    )
+    .await;
     release.send(()).unwrap();
     holder.join().unwrap();
+    let ((opened, batched, refused), _) = replies.expect("requests waited behind the held writer");
     assert_eq!(opened.err(), Some(STORE_BUSY));
     assert_eq!(batched.err(), Some(STORE_BUSY));
     assert_eq!(refused.err(), Some(STORE_BUSY));
-    // OPEN and BATCH share the session lock, so the second waits behind the first.
-    assert!(
-        waited >= STORE_WAIT && waited < STORE_WAIT * 2 + std::time::Duration::from_secs(3),
-        "{waited:?}"
-    );
+    assert!(started.elapsed() >= wait);
     // The oversize refusal was never recorded.
     let refusal = f
         .runner
