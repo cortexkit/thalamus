@@ -1354,7 +1354,9 @@ async fn control(
     let mut peer = subc_protocol::peer::RouteBindPeer::default();
     let response = match request {
         ModuleControlRequest::RouteBind { .. } => {
-            // Peer facts accompany the control DTO in the same daemon-authored body.
+            // The daemon sends the route's peer facts, such as the operator-app stamp,
+            // in the same route.bind body as the control request, so they are read
+            // from that body.
             peer = serde_json::from_slice(&frame.body)?;
             ModuleControlResponse::RouteBindAck {}
         }

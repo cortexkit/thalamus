@@ -102,7 +102,7 @@ pub fn admit(binding: Option<&RouteBinding>, method: &str) -> Result<Caller, Rea
         return Ok(caller);
     }
     // The daemon's operator-app stamp adds the five reads for the verified desktop app,
-    // and nothing else. It comes after the rules above so that, while direct callers
+    // and nothing else. It is checked after `admit_principal` so that, while direct callers
     // are admitted for development, the stamp changes nothing for the desktop (its
     // sends, Stop and uploads keep working); once that admission is off, the desktop
     // reads and is refused everything else.
@@ -116,7 +116,7 @@ pub fn admit(binding: Option<&RouteBinding>, method: &str) -> Result<Caller, Rea
     Err(admission_refusal(binding, method))
 }
 
-/// The admission a route's principal earns on its own, whatever it calls.
+/// The admission a route's principal earns on its own, whichever method it calls.
 fn admit_principal(binding: Option<&RouteBinding>) -> Option<Caller> {
     if let Some((Some(Principal::Direct), target, None, _, _)) = binding {
         if DEVELOPMENT_DIRECT_ADMITTED
