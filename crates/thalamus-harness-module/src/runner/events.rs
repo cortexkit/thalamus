@@ -1179,7 +1179,9 @@ impl Runner {
                         started_at: None,
                         ended_at: None,
                         structured_output: None,
-                        // Provisional, as for a send's run: fixed when its prompt lands.
+                        // Provisional, as for a send's run: the head reports a run whose
+                        // prompt was handed to the host as active before it lands, and
+                        // its stamp then. Landing overwrites it from the plan in effect.
                         rich_ui: super::rich_ui::of_frozen(&session.frozen),
                     });
                     changed_runs.insert(send.run_id.clone());

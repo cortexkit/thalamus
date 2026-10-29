@@ -684,8 +684,8 @@ pub async fn fetch(
     if !differences.is_empty() {
         return Err(stale(differences));
     }
-    // A run carries one stamp, so answers declaring different stamps can't be frozen
-    // together: the plan is stale, and the starter composes a new one.
+    // A run carries one stamp, so admission refuses a plan whose fetched system-text
+    // answers declare different stamps as stale; the caller composes a new plan.
     let rich_ui = cortexkit_role_llm_runner::rich_ui::plan_stamp(
         stamps
             .iter()

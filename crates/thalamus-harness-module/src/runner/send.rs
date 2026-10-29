@@ -1419,8 +1419,9 @@ impl Runner {
                         started_at: None,
                         ended_at: None,
                         structured_output: None,
-                        // Provisional: the run fixes its stamp when its prompt lands,
-                        // from the plan in effect then.
+                        // Provisional: the head reports a run whose prompt was handed
+                        // to the host as active before it lands, and its stamp then.
+                        // Landing overwrites it from the plan in effect at that point.
                         rich_ui: super::rich_ui::of_frozen(&session.frozen),
                     },
                 )?;
