@@ -452,6 +452,62 @@ fn the_recorded_failed_calls_carry_is_error_and_the_others_do_not() {
     assert_ne!(completed["isError"], true);
 }
 
+/// A running turn stopped with `session.stop`. Its README lists what each case shows.
+#[test]
+fn the_stop_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-stop-v1", 28);
+}
+
+/// The grant offers Stop, the running run reads `active`, the stop answers `stopped` and
+/// its repeat the same, an unknown run is `not_active`, Broca is `unsupported`, and the
+/// run reads `cancelled` after, its partial reply kept as a finished row.
+#[test]
+fn the_recorded_stop_ends_the_named_run_and_keeps_its_reply() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/phone-reader-stop-v1");
+    let read = |name: &str| -> serde_json::Value {
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap();
+        value.get("result").cloned().unwrap_or(value)
+    };
+    assert_eq!(read("50-stop-details.json")["sender"]["interrupt"], true);
+    let running = read("52-stop-details-running.json")["lastRun"].clone();
+    assert_eq!(running["state"], "active");
+    let run = running["runId"].clone();
+    assert_eq!(read("53-stop.request.json")["runId"], run);
+    let stopped = read("53-stop.json");
+    assert_eq!(
+        stopped,
+        serde_json::json!({"state": "stopped", "runId": run})
+    );
+    assert_eq!(
+        read("54-stop-repeat.request.json")["clientRequestId"],
+        read("53-stop.request.json")["clientRequestId"]
+    );
+    assert_eq!(read("54-stop-repeat.json"), stopped);
+    assert_eq!(read("55-stop-unknown-run.json")["state"], "not_active");
+    let broca = read("56-stop-broca.refusal.json");
+    assert_eq!(broca["code"], "unsupported");
+    assert_eq!(broca["detail"]["field"], "session.stop");
+    let page = read("57-stop-newest-page-after.json");
+    assert_eq!(
+        page["lastRun"],
+        serde_json::json!({"runId": run, "state": "cancelled"})
+    );
+    let partial = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["ordinal"] == 45)
+        .expect("the partial reply is kept");
+    assert_eq!(partial["role"], "assistant");
+    assert!(partial["completedAtMs"].is_number());
+    assert!(!partial["text"].as_str().unwrap().is_empty());
+    assert_eq!(
+        read("58-stop-details-after.json")["lastRun"]["state"],
+        "cancelled"
+    );
+}
+
 /// Reads around a message found by search, then older and newer pages from it. Its
 /// README lists what each case shows.
 #[test]
