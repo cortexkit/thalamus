@@ -73,10 +73,11 @@ pub(crate) async fn subscribe(
 
 /// What the module knows about an OpenCode host event beyond the event itself. The
 /// OpenCode host driver reports every event as weak, and ends a turn only once it has
-/// read the turn's outcome from the host's stored messages (an assistant row's finish
-/// or error, or a prompt that never stepped), so a turn end's outcome is the reconciled
-/// one a weak turn end needs before it can publish. Without it no `turn_ended` would
-/// ever publish for an OpenCode session.
+/// reconciled the turn's outcome from the host's state: its status, its stored messages
+/// (an assistant row's finish or error) and any `session.error` it recorded, including
+/// a turn it ends as interrupted because the host went idle with nothing stored for it.
+/// So a turn end's outcome is the reconciled one a weak turn end needs before it can
+/// publish; without it no `turn_ended` would ever publish for an OpenCode session.
 pub(crate) fn host_observation(
     event: &thalamus_harness::contract::AdapterEvent,
     at_ms: u64,

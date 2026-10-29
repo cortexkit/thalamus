@@ -603,8 +603,8 @@ async fn publication_failure_reports_reason_codes_never_a_body() {
 }
 
 /// The OpenCode host driver reports every event as weak, so a turn end publishes only
-/// with the outcome the driver read from the host's stored messages, which the module's
-/// observation carries.
+/// with the outcome the driver reconciled before ending the turn, which
+/// `host_observation` carries.
 #[tokio::test]
 async fn an_opencode_hosts_weak_turn_end_publishes_with_its_reconciled_outcome() {
     let (_root, _store, publisher) = fixture();
