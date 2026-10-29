@@ -76,10 +76,10 @@ opt-level = 2
 # from a fresh clone. When re-pinning after such a rewrite, compare the `crates/`
 # tree hash at the old and new revs rather than the full tree, since the consumed
 # code can be identical while docs differ.
-subc-protocol = "=0.33.0"
-subc-transport = "=0.14.0"
-subc-client-rs = "=0.31.0"
-subc-os = "0.1.15"
+subc-protocol = "=0.33.5"
+subc-transport = "=0.14.1"
+subc-client-rs = "=0.32.17"
+subc-os = "0.1.25"
 # Claude Code's asynchronous compaction: compaction-provider is the gateway's contract
 # with Magic Context, and llm-runner defines the history reads and message tags the
 # gateway serves as the session's runner (the gateway assigns the tags itself).
@@ -176,4 +176,4 @@ tokio-stream = "0.1"
 # commit lacks a linked subc crate or declares an older version of it than Cargo.lock.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "5353a1589878dcb77c226bd037b11d954dc0bdb1"
+rev = "df48674ff6c3e3bc6b95b362919326059083217f"
