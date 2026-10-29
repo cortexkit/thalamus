@@ -1109,7 +1109,7 @@ async fn a_step_refused_in_a_hook_ends_its_turn_and_releases_the_queue() {
     );
 }
 /// Host housekeeping can report busy without a user message. It must neither
-/// publish a turn nor reserve an epoch that holds the next queued prompt.
+/// publish turn events nor leave an active turn that blocks the next queued prompt.
 #[tokio::test]
 async fn a_busy_report_no_turn_follows_does_not_hold_the_queue() {
     let f = Fixture::new().await;

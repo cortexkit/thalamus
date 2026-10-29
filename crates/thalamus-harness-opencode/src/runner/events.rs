@@ -386,9 +386,10 @@ impl Runner {
                     && row["info"]["time"]["completed"].is_null()
                     && row["parts"].as_array().is_none_or(Vec::is_empty)
             });
-            // Older checkpoints may retain an epoch opened by busy alone. If no
-            // message followed the last finished turn, discard it silently: host
-            // housekeeping is not an interrupted turn and must not hold the queue.
+            // A checkpoint saved by an older build may hold an active turn (an epoch)
+            // that a busy status alone opened. If no message followed the last finished
+            // turn, discard it silently: host housekeeping is not an interrupted turn
+            // and must not hold the queue.
             let no_turn = state.checkpoint.epoch_parent.is_none() && {
                 let last_finished = history.iter().rposition(|row| {
                     state
@@ -471,9 +472,11 @@ impl Runner {
             if !state.checkpoint.active {
                 self.reserve_epoch(state)?;
             }
-            // External turns remain parentless: another user message typed while
-            // the loop runs can become its final assistant's parent. The announced
-            // epoch already has user evidence, so later busy steps need no read.
+            // A turn OpenCode started from a person's message records no parent
+            // message id: another message typed while the loop runs can become its
+            // final assistant's parent. The history read above already found a user
+            // message after the last finished turn, so later busy reports in this
+            // turn need no further read.
         }
         self.start_epoch(state)
     }

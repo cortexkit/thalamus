@@ -1904,8 +1904,9 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
     async fn assert_turn_events(manager: &crate::opencode::Manager, turns: usize) {
         let publisher = manager.session_events.as_ref().unwrap();
         // The host writes its user-message summary after the model loop returns.
-        // Let that housekeeping and the asynchronous event bridge finish too, so
-        // a trailing busy/idle echo cannot hide beyond the completion assertion.
+        // Let that housekeeping and the asynchronous event bridge finish too, so any
+        // busy or idle status OpenCode reports after the turn is processed before the
+        // completion assertion.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         let notices = publisher.pending_for_test(0).await;
         let starts: Vec<Value> = notices
