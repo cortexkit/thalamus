@@ -12,6 +12,9 @@ use tokio::{
 const CUT: &str = "0123456789abcdef0123456789abcdef";
 const NEXT: &str = "1123456789abcdef0123456789abcdef";
 
+#[path = "ref_formats.rs"]
+mod ref_formats;
+
 struct Server {
     url: String,
     task: JoinHandle<()>,

@@ -7,6 +7,7 @@ use thalamus_harness::agent_data::{Door, HostReader, UnwiredDoor};
 pub(crate) mod container;
 pub(crate) mod locks;
 pub(crate) mod opencode;
+pub(crate) mod resolve;
 
 pub(crate) struct Participant {
     opencode: Option<std::sync::Arc<opencode::Participant>>,
@@ -176,6 +177,18 @@ pub(crate) fn dispatch_with_host(
     participant: Option<&Participant>,
     host: &dyn HostReader,
 ) -> Result<Value, ErrorBody> {
+    dispatch_with_lookup(ledger, principal, bytes, door, participant, host, None)
+}
+
+pub(crate) fn dispatch_with_lookup(
+    ledger: Option<&SharedLedger>,
+    principal: Option<&Principal>,
+    bytes: &[u8],
+    door: &dyn Door,
+    participant: Option<&Participant>,
+    host: &dyn HostReader,
+    lookup: Option<&dyn crate::app_reader::resolve::Entorhinal>,
+) -> Result<Value, ErrorBody> {
     if !admitted(principal) {
         return Err(ErrorBody::new(
             RefusalCode::CallerForbidden,
@@ -197,10 +210,25 @@ pub(crate) fn dispatch_with_host(
         return Err(error);
     }
     with_agent_data_handle(ledger, |ledger| {
-        locks::request(ledger, &request, |ledger| match participant {
+        let (references, request) =
+            resolve::References::resolve(ledger, participant, &request, lookup)
+                .map_err(|e| thalamus_harness::agent_data::constrain_refusal(request.op(), e))?;
+        let result = locks::request(ledger, &request, |ledger| match participant {
             Some(participant) => participant.dispatch(ledger, &request, door, host),
             None => ledger.agent_data(&request, host, door),
-        })
+        });
+        match result {
+            Ok(mut value) => {
+                references.echo(&mut value);
+                Ok(value)
+            }
+            Err(mut error) => {
+                if let Some(detail) = &mut error.detail {
+                    references.echo(detail);
+                }
+                Err(error)
+            }
+        }
     })
 }
 fn with_agent_data_handle<T>(
