@@ -123,11 +123,13 @@ impl Runner {
             .unwrap_or(false)
     }
 
-    /// Before a parked session's host is relaunched for new work: the host may hold
-    /// messages written while it was stopped, which this module never numbered. Cleared
-    /// before the launch, so the new plugin can't report first, and set again by its first
-    /// step batch (`host_captured`). Startup recovery doesn't come here: it reconciles a
-    /// crashed host against its stored history itself.
+    /// Clears `host_captured` before a parked session's host is relaunched, whether a send
+    /// or a read woke it: the host may hold messages written while it was stopped, which
+    /// this module never numbered. Cleared before the launch, so the new plugin can't send
+    /// a batch while the flag still says captured. Until an observed batch with messages
+    /// sets it again, the plugin holds event-learned messages and reports the host's
+    /// history first. Startup recovery doesn't come here: it reconciles a crashed host
+    /// against its stored history itself.
     pub(super) fn host_uncaptured(&self, session_ref: &str) -> Result<(), Refusal> {
         self.store.write(session_ref, |tx| {
             let (_, mut state) = tx.transport()?;
