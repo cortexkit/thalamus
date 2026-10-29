@@ -1108,14 +1108,14 @@ async fn a_step_refused_in_a_hook_ends_its_turn_and_releases_the_queue() {
         "the queued prompt is posted once the turn ends"
     );
 }
-/// A busy report that no turn follows (the host went idle again and stored nothing
-/// after the last turn it finished) starts an epoch no prompt of ours owns. Once the
-/// host is idle with nothing new in its history, that epoch ends, so a queued prompt
-/// isn't held behind it forever.
+/// Host housekeeping can report busy without a user message. It must neither
+/// publish a turn nor reserve an epoch that holds the next queued prompt.
 #[tokio::test]
 async fn a_busy_report_no_turn_follows_does_not_hold_the_queue() {
     let f = Fixture::new().await;
     let generation = f.runner.begin_stream(&f.handle).await.unwrap();
+    let lock = f.runner.session(&f.handle).unwrap();
+    let mut events = lock.lock().await.events.subscribe();
     f.runner
         .ingest(
             &f.handle,
@@ -1127,21 +1127,257 @@ async fn a_busy_report_no_turn_follows_does_not_hold_the_queue() {
         )
         .await
         .unwrap();
-    let lock = f.runner.session(&f.handle).unwrap();
-    assert!(lock.lock().await.checkpoint.active);
-    let mut events = lock.lock().await.events.subscribe();
+    assert!(!lock.lock().await.checkpoint.active);
+    assert!(events.try_recv().is_err());
     f.mock.state.lock().unwrap().busy = false;
     f.idle(generation, 2).await;
-    let mut ended = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        if let AdapterEventKind::TurnEnded { outcome, .. } = event.unwrap().kind {
-            ended.push(outcome);
-        }
-    }
-    assert_eq!(ended, vec![TurnOutcome::Interrupted]);
+    assert!(events.try_recv().is_err());
     assert!(!lock.lock().await.checkpoint.active);
     f.send("queued", DeliveryClass::Queue).await;
     assert_eq!(f.writes(), 1, "the queued prompt is posted");
+}
+
+#[tokio::test]
+async fn end_of_turn_busy_echo_does_not_publish_a_phantom_turn() {
+    let f = Fixture::new().await;
+    f.send("real", DeliveryClass::Steer).await;
+    let generation = f.runner.begin_stream(&f.handle).await.unwrap();
+    let lock = f.runner.session(&f.handle).unwrap();
+    let mut events = lock.lock().await.events.subscribe();
+    let busy = json!({"type":"session.status", "properties":{"sessionID":"ses_mock", "status":{"type":"busy"}}});
+    f.runner
+        .ingest(
+            &f.handle,
+            EventStamp {
+                generation,
+                sequence: 1,
+            },
+            busy.clone(),
+        )
+        .await
+        .unwrap();
+    f.mock.finish("zz_real", None);
+    let completed = f.mock.state.lock().unwrap().rows["zz_real"]["info"].clone();
+    let user = completed["parentID"].as_str().unwrap().to_owned();
+    // Replay the host's final assistant update, busy, idle, session.idle, and
+    // delayed summary update to the original user row, in that order. A plugin
+    // observation can reconcile the finished turn before SSE consumes the busy.
+    let tail = [
+        json!({"type":"message.updated", "properties":{"sessionID":"ses_mock", "info":completed}}),
+        busy,
+        json!({"type":"session.status", "properties":{"sessionID":"ses_mock", "status":{"type":"idle"}}}),
+        json!({"type":"session.idle", "properties":{"sessionID":"ses_mock"}}),
+        json!({"type":"message.updated", "properties":{"sessionID":"ses_mock", "info":{"id":user,"role":"user","summary":{"title":"Summary"}}}}),
+    ];
+    for (index, event) in tail.into_iter().enumerate() {
+        if index == 1 {
+            f.runner.observe(&f.handle, event.clone()).await.unwrap();
+        }
+        f.runner
+            .ingest(
+                &f.handle,
+                EventStamp {
+                    generation,
+                    sequence: index as u64 + 2,
+                },
+                event,
+            )
+            .await
+            .unwrap();
+    }
+    let mut turns = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        turns.push(event.unwrap().kind);
+    }
+    eprintln!("end-of-turn replay: {turns:?}");
+    assert_eq!(
+        turns.len(),
+        2,
+        "one real turn must not acquire a phantom started/stopped pair: {turns:?}"
+    );
+    let AdapterEventKind::TurnStarted { turn_id } = &turns[0] else {
+        panic!("{turns:?}")
+    };
+    assert!(
+        matches!(&turns[1], AdapterEventKind::TurnEnded { turn_id: ended, outcome: TurnOutcome::Succeeded } if ended == turn_id)
+    );
+    assert!(!lock.lock().await.checkpoint.active);
+}
+
+#[tokio::test]
+async fn reconciled_busy_echo_does_not_announce_or_hold_an_epoch() {
+    let f = Fixture::new().await;
+    f.send("real", DeliveryClass::Steer).await;
+    f.mock.finish("zz_real", None);
+    f.runner.reconcile(&f.handle).await.unwrap();
+    let lock = f.runner.session(&f.handle).unwrap();
+    let mut events = lock.lock().await.events.subscribe();
+    f.mock.state.lock().unwrap().busy = true;
+    f.runner.reconcile(&f.handle).await.unwrap();
+    assert!(
+        !lock.lock().await.checkpoint.active,
+        "a status read alone reserved an epoch"
+    );
+    assert!(events.try_recv().is_err());
+    f.send("queued", DeliveryClass::Queue).await;
+    assert_eq!(f.writes(), 2, "a status-only busy must not hold the queue");
+}
+
+#[tokio::test]
+async fn a_restored_parentless_epoch_with_no_turn_is_discarded_silently() {
+    for busy in [false, true] {
+        let f = Fixture::new().await;
+        let lock = f.runner.session(&f.handle).unwrap();
+        let mut events = lock.lock().await.events.subscribe();
+        {
+            let mut state = lock.lock().await;
+            f.runner.reserve_epoch(&mut state).unwrap();
+        }
+        f.mock.state.lock().unwrap().busy = busy;
+        f.runner.reconcile(&f.handle).await.unwrap();
+        assert!(!lock.lock().await.checkpoint.active);
+        assert!(
+            events.try_recv().is_err(),
+            "a restored no-turn epoch published turn events"
+        );
+        f.send("queued", DeliveryClass::Queue).await;
+        assert_eq!(f.writes(), 1);
+    }
+}
+
+#[tokio::test]
+async fn admission_during_a_busy_echo_does_not_invent_a_turn() {
+    let f = Fixture::new().await;
+    f.send("real", DeliveryClass::Steer).await;
+    f.mock.finish("zz_real", None);
+    f.mock.state.lock().unwrap().busy = true;
+    let runner = Runner::new(
+        f.mock.endpoint.clone(),
+        f.ledger.clone(),
+        f.recheck.clone(),
+        f.clock.clone(),
+        facts(),
+        options(),
+    )
+    .unwrap();
+    // Admit without a saved checkpoint, as if the host first attached after the
+    // real turn finished while OpenCode still reported busy.
+    let mut handle = f.handle.clone();
+    handle.host.id = HostId("fresh-admission".into());
+    let handle = runner
+        .resume_session(&handle.host, &handle.native_id)
+        .await
+        .unwrap();
+    let lock = runner.session(&handle).unwrap();
+    let state = lock.lock().await;
+    assert!(!state.checkpoint.active);
+    assert_eq!(state.checkpoint.epoch, 0);
+    assert_eq!(state.checkpoint.sequence, 0);
+}
+
+#[tokio::test]
+async fn typed_turn_announces_at_busy_and_does_not_read_history_per_step() {
+    for reconcile in [false, true] {
+        let f = Fixture::new().await;
+        let generation = f.runner.begin_stream(&f.handle).await.unwrap();
+        let lock = f.runner.session(&f.handle).unwrap();
+        let mut events = lock.lock().await.events.subscribe();
+        {
+            let mut state = f.mock.state.lock().unwrap();
+            persist(
+                &mut state,
+                &json!({"messageID":"typed", "parts":[{"type":"text","text":"hello"}]}),
+            );
+            state.busy = true;
+            state.calls.clear();
+        }
+        let busy = json!({"type":"session.status", "properties":{"sessionID":"ses_mock", "status":{"type":"busy"}}});
+        if reconcile {
+            f.runner.reconcile(&f.handle).await.unwrap();
+        } else {
+            f.runner
+                .ingest(
+                    &f.handle,
+                    EventStamp {
+                        generation,
+                        sequence: 1,
+                    },
+                    busy.clone(),
+                )
+                .await
+                .unwrap();
+        }
+        let started = events.try_recv().unwrap().unwrap();
+        assert!(matches!(started.kind, AdapterEventKind::TurnStarted { .. }));
+        assert!(lock.lock().await.checkpoint.active);
+        let reads = f
+            .mock
+            .state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|call| call.starts_with("GET /session/ses_mock/message"))
+            .count();
+        assert_eq!(reads, 1, "busy without an epoch reads history once");
+        for sequence in 2..5 {
+            f.runner
+                .ingest(
+                    &f.handle,
+                    EventStamp {
+                        generation,
+                        sequence,
+                    },
+                    busy.clone(),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            f.mock
+                .state
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|call| call.starts_with("GET /session/ses_mock/message"))
+                .count(),
+            reads
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "model steps must not start new turns"
+        );
+        f.send("queued", DeliveryClass::Queue).await;
+        assert_eq!(f.writes(), 0);
+        {
+            let mut state = f.mock.state.lock().unwrap();
+            // A second message typed in the app steers the same native loop. Its
+            // final assistant parents that latest user row, not the original one.
+            persist(
+                &mut state,
+                &json!({"messageID":"typed-steer", "parts":[{"type":"text","text":"also this"}]}),
+            );
+            state.created += 1;
+            let created = state.created;
+            state.rows.insert("typed-final".into(), json!({"info":{"id":"typed-final","sessionID":"ses_mock","role":"assistant","parentID":"typed-steer","finish":"stop","time":{"created":created}},"parts":[]}));
+            state.busy = false;
+        }
+        f.idle(generation, 5).await;
+        let ended = events.try_recv().unwrap().unwrap();
+        assert!(matches!(
+            ended.kind,
+            AdapterEventKind::TurnEnded {
+                outcome: TurnOutcome::Succeeded,
+                ..
+            }
+        ));
+        assert_eq!(
+            f.writes(),
+            1,
+            "a native typed steer must not hold the queued prompt"
+        );
+    }
 }
 #[tokio::test]
 async fn stale_stream_frames_and_nonmonotonic_reports_are_dropped() {

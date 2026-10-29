@@ -70,14 +70,18 @@ impl Runner {
         } else {
             let status = self.read_status(&handle).await?;
             let history = self.read_recent(&handle).await?;
-            let mut baseline: Vec<String> = history
+            let baseline: Vec<String> = history
                 .iter()
                 .filter(|row| row["info"]["role"] == "assistant")
+                .filter(|row| {
+                    status != SessionStatus::Busy
+                        || row["info"]["finish"] == "stop"
+                        || row["info"]
+                            .get("error")
+                            .is_some_and(|error| !error.is_null())
+                })
                 .filter_map(|row| row["info"]["id"].as_str().map(str::to_owned))
                 .collect();
-            if status == SessionStatus::Busy {
-                baseline.pop();
-            }
             Checkpoint {
                 reserved_deliveries: Default::default(),
                 handle: handle.clone(),
@@ -89,21 +93,13 @@ impl Runner {
                     .adapter_sequence_floor_for(&handle.id)?,
                 generation: 0,
                 ingress: 0,
-                epoch: u64::from(status == SessionStatus::Busy),
-                active: status == SessionStatus::Busy,
+                epoch: 0,
+                active: false,
                 status,
                 reconciled: false,
                 error: None,
                 assistant_baseline: baseline,
-                epoch_parent: if status == SessionStatus::Busy {
-                    history
-                        .iter()
-                        .rev()
-                        .find(|row| row["info"]["role"] == "user")
-                        .and_then(|row| row["info"]["id"].as_str().map(str::to_owned))
-                } else {
-                    None
-                },
+                epoch_parent: None,
                 epoch_announced: false,
             }
         };
