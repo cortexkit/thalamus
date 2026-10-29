@@ -1082,7 +1082,7 @@ impl LlmRunnerSubject for Subject {
                 .denied_call_sessions
                 .contains(session)
             {
-                fields["max_steps"] = json!(1);
+                fields["stop_when"] = json!({"max_steps": 1});
             }
             fields.as_object().unwrap().clone()
         } else {
