@@ -45,9 +45,10 @@ grep -E '^test result' $T/unit | awk '{p+=$4; f+=$6} END {print "unit and integr
 step "unit and integration tests passed"
 # The real-daemon suite: every integration test, ignored ones included, of each crate with
 # tests/real_daemon_e2e.rs, against the subconscious commit Cargo.toml pins. It runs here,
-# not on the Mac, so the Mac only stages deploy cards. The pinned tree is extracted from
-# the sibling repository and given a private git directory that borrows its objects, so
-# the test rig sees the pinned HEAD without touching the sibling.
+# not on the Mac, so the Mac only builds and signs the harness binary for deployment. The
+# pinned tree is extracted from the sibling repository and given a private git directory
+# that borrows its objects, so the test rig sees the pinned HEAD without touching the
+# sibling.
 pin=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["metadata"]["subc-test-daemon"]["rev"])')
 [ "$(git -C "$SUBC_REPO" rev-parse "$pin^{commit}" 2>/dev/null)" = "$pin" ] || fail "pinned daemon $pin is not in $SUBC_REPO"
 sub=$T/sub; mkdir -p "$sub"

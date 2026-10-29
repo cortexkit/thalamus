@@ -62,7 +62,7 @@ fn the_held_status_samples_are_complete_and_their_checksums_verify() {
 }
 
 /// Every frame, before and after, decodes and keeps the feed. A held-call status frame
-/// has no display effect, and only a held case has one.
+/// has no display effect, and status frames appear only in the after-change held cases.
 #[test]
 fn a_held_call_status_keeps_the_feed_and_never_touches_the_display() {
     for side in ["before", "after"] {
