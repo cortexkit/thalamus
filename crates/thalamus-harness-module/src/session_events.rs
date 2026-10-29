@@ -226,9 +226,11 @@ impl Publisher {
         failure_reporter: Arc<dyn FailureReporter>,
     ) -> Result<Arc<Self>, Error> {
         let bodies = Bodies::open(store)?;
-        // Events saved but never confirmed by the bus before the last process stopped go
-        // out first, under their original keys, so a subscriber's dedupe drops any the bus
-        // did deliver. The pending queue itself lives only in memory.
+        // The pending queue lives only in memory, so bodies saved with no recorded
+        // publish (the process stopped first, or the publish mark failed) are queued
+        // again, oldest first, ahead of new events. They keep their original keys, so a
+        // consumer that deduplicates by key recognizes one the bus did deliver. The
+        // queue's bound still applies: an overflow drops the oldest.
         let notices = match bodies
             .prune(crate::now().0)
             .and_then(|()| bodies.unpublished(BUFFER_CAPACITY))

@@ -73,9 +73,10 @@ impl Bodies {
         )
         .transpose()
     }
-    /// The oldest retained bodies the bus never confirmed, at most `limit`, oldest first.
+    /// The oldest retained bodies with no recorded publish, at most `limit`, oldest first.
     /// A body is saved before its publish, so one whose module stopped between the two
-    /// (an event raised while the module shuts down its hosts, say) is found here.
+    /// (an event raised while the module shuts down its hosts, say) is found here, as is
+    /// one the bus took but whose publish mark failed.
     pub(super) fn unpublished(&self, limit: usize) -> Result<Vec<Notice>, Error> {
         let keys = self.0.with_conn(|conn| {
             let mut statement = conn.prepare("SELECT event_key FROM harness_event_body WHERE published_at IS NULL ORDER BY retained_at, rowid LIMIT ?1")?;
