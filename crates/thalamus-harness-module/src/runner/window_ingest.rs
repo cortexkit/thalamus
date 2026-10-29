@@ -1,5 +1,5 @@
 //! Ordered native-window ingestion, shared by the bridge and pending-prefix drain.
-use super::window::UNREADABLE;
+use super::window::unreadable;
 use super::{store, Runner};
 use crate::bridge::shim_v4::{Assigned, Batch, BatchAck, ProofAck};
 use serde_json::{json, Value};
@@ -14,7 +14,7 @@ impl Runner {
     ) -> Result<BatchAck, &'static str> {
         let session = self
             .session(session_ref)
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
             .ok_or("session_missing")?;
         if session.lineage != batch.lineage {
             return Err("reopen");
@@ -45,7 +45,7 @@ impl Runner {
             if self
                 .store
                 .snapshot(session_ref, |tx| tx.source_retired(&message.mid))
-                .map_err(|_| UNREADABLE)?
+                .map_err(unreadable!())?
             {
                 continue;
             }
@@ -64,7 +64,7 @@ impl Runner {
                 || self
                     .store
                     .snapshot(session_ref, |tx| tx.message_assignment(&message.mid))
-                    .map_err(|_| UNREADABLE)?
+                    .map_err(unreadable!())?
                     .is_some()
             {
                 continue;
@@ -176,7 +176,7 @@ impl Runner {
                         .find(|run| run.state == "active")
                         .map(|run| run.run_id))
                 })
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
             if let (Some(run_id), Some(compaction)) = (run, self.compaction()) {
                 compaction.set_step_refusal(
                     session_ref,
@@ -191,7 +191,7 @@ impl Runner {
         let mut sends: Vec<super::SendRecord> = self
             .store
             .read(session_ref, |tx| tx.live_sends())
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         let mut known: std::collections::BTreeSet<_> = sends
             .iter()
             .filter_map(|send| super::tool_result::proof_id(send).map(str::to_owned))
@@ -217,14 +217,14 @@ impl Runner {
                 if let Some(send) = self
                     .store
                     .read(session_ref, |tx| tx.send_by_proof(id))
-                    .map_err(|_| UNREADABLE)?
+                    .map_err(unreadable!())?
                 {
                     sends.push(send);
                 }
             }
         }
         let (mut messages, steer_receipts) = {
-            let ledger = self.ledger.lock().map_err(|_| UNREADABLE)?;
+            let ledger = self.ledger.lock().map_err(unreadable!())?;
             let mut messages = std::collections::BTreeMap::new();
             let mut steers = std::collections::BTreeMap::new();
             for send in &sends {
@@ -232,7 +232,7 @@ impl Runner {
                     .record(&thalamus_harness::contract::DeliveryId(
                         send.delivery_id.clone(),
                     ))
-                    .map_err(|_| UNREADABLE)?
+                    .map_err(unreadable!())?
                 {
                     if let Some(ids) = receipt.host_metadata {
                         steers.insert(send.send_id.clone(), ids.message_id.0.clone());
@@ -242,7 +242,7 @@ impl Runner {
             }
             (messages, steers)
         };
-        let mut deliveries = self.entry_deliveries(&sends).map_err(|_| UNREADABLE)?;
+        let mut deliveries = self.entry_deliveries(&sends).map_err(unreadable!())?;
         let (mut current, fresh_users, mut active_run) = self
             .store
             .snapshot(session_ref, |tx| {
@@ -282,7 +282,7 @@ impl Runner {
                 }
                 Ok((current, fresh, active_run))
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         // Turns the person types in their own app on a head are runs too (llm-runner,
         // `adopt`): a user message no send wrote (its id isn't runner-reserved) starts a
         // run with no `send_id`, or joins the head's active run, as OpenCode folds a
@@ -311,7 +311,7 @@ impl Runner {
                 let rows = super::read::parse_rows(vec![serde_json::value::RawValue::from_string(
                     m.message.to_string(),
                 )
-                .map_err(|_| UNREADABLE)?]);
+                .map_err(unreadable!())?]);
                 let rows: Vec<&super::read::Row> = rows.iter().collect();
                 if super::read::outcome(&rows, false, latest_user.as_deref()).is_some() {
                     loop_ended_at = info["time"]["completed"].as_i64();
@@ -367,7 +367,7 @@ impl Runner {
                 }
                 Ok(policy)
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         let inputs: Vec<_> = raw
             .iter()
             .zip(&tags)
@@ -492,13 +492,16 @@ impl Runner {
                         }
                     }
                 }
-                // A head's plugin sends messages only after a step has captured OpenCode's
-                // array, so its first non-empty batch reports the history OpenCode held
-                // before this module served the head. From then on the module may also
-                // read its own pending messages from the host (`host_captured`).
-                if observe && session.head && !inputs.is_empty() {
+                // Until the host is captured (a head, or any session since its relaunch),
+                // its plugin sends messages only after a step has captured OpenCode's array,
+                // so its first non-empty batch reports the history the host held. From then
+                // on the module may also read its own pending messages from the host
+                // (`host_captured`).
+                if observe && !inputs.is_empty() {
                     let (_, mut state) = tx.transport()?;
-                    if state["host_captured"] != true {
+                    let uncaptured = state["host_captured"] == false
+                        || (session.head && state["host_captured"] != true);
+                    if uncaptured {
                         state["host_captured"] = json!(true);
                         tx.put_transport(&state)?;
                     }
@@ -773,7 +776,7 @@ impl Runner {
                 }
                 Ok((proofs, hidden))
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         self.store.window_changed(session_ref);
         Ok(BatchAck {
             staged: assigned.len() != batch.messages.len(),

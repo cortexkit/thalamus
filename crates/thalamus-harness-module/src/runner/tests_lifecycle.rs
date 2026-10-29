@@ -740,3 +740,58 @@ async fn a_new_finished_batch_resets_the_backstop_without_display_events() {
         .unwrap();
     assert_eq!(run.state, "interrupted");
 }
+
+/// A relaunched host may hold messages written while it was stopped. Until its plugin's
+/// first step batch reports OpenCode's array, the plugin holds event-learned messages and
+/// the module reads nothing from the host on its own; that batch captures the host.
+#[tokio::test]
+async fn a_relaunched_host_is_uncaptured_until_its_first_batch() {
+    let h = finished().await;
+    let reference = key();
+    assert_eq!(
+        h.f.runner.open(&reference).await.unwrap().fields["capture_first"],
+        false,
+        "a worker's first host began its history with this module"
+    );
+    advance(&h.f, 60_001);
+    h.f.runner.sweep().await;
+    assert!(h.f.runner.session(&reference).unwrap().unwrap().parked);
+    h.f.runner.awaken(&reference).await.unwrap();
+    assert_eq!(
+        h.f.runner.open(&reference).await.unwrap().fields["capture_first"],
+        true
+    );
+    let session = h.f.runner.session(&reference).unwrap().unwrap();
+    assert!(!h.f.runner.host_captured(&reference, &session));
+
+    let parent = h.f.host.session(|host| {
+        serde_json::from_str::<Value>(&host.rows[0]).unwrap()["info"]["id"].clone()
+    });
+    let message = json!({"info":{"id":"written-while-stopped","role":"assistant","parentID":parent,
+        "finish":"stop","time":{"created":7,"completed":8}},
+        "parts":[{"id":"stopped-text","type":"text","text":"written while the host was stopped"}]});
+    h.f.host.push_raw(&message.to_string());
+    let batch = Batch {
+        lineage: session.lineage.clone(),
+        base: None,
+        messages: vec![Message {
+            mid: "written-while-stopped".into(),
+            live: false,
+            point_read: false,
+            digest: store::transcript::digest(&message),
+            model_digest: None,
+            tags: vec![],
+            tag_rendered: Some(false),
+            message: message.clone(),
+        }],
+        steps: vec![],
+        refusal: None,
+        resync: None,
+    };
+    h.f.runner.batch(&reference, batch).await.unwrap();
+    assert!(h.f.runner.host_captured(&reference, &session));
+    assert_eq!(
+        h.f.runner.open(&reference).await.unwrap().fields["capture_first"],
+        false
+    );
+}

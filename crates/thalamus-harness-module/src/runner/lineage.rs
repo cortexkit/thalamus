@@ -3,7 +3,7 @@ use super::*;
 use crate::bridge::shim_v4::{Assigned, Batch, BatchAck};
 use store::window::{CutHead, WindowCut};
 
-const UNREADABLE: &str = "window_unreadable";
+use super::window::unreadable;
 
 pub(super) struct ResyncWindow {
     id: String,
@@ -75,13 +75,13 @@ impl Runner {
     }
 
     pub(super) fn catch_up_prepared_cut(&self, reference: &str) -> Result<(), &'static str> {
-        let Some(current) = self.session(reference).map_err(|_| UNREADABLE)? else {
+        let Some(current) = self.session(reference).map_err(unreadable!())? else {
             return Ok(());
         };
         let Some(mut pending) = self
             .store
             .snapshot(reference, |tx| tx.prepared_cut::<PreparedCut>())
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
         else {
             return Ok(());
         };
@@ -91,7 +91,7 @@ impl Runner {
         let rendered = self
             .store
             .snapshot(reference, |tx| tx.render_seq())
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         if pending.render_seq != Some(rendered) {
             pending.ready = false;
             self.store
@@ -103,7 +103,7 @@ impl Runner {
                     tx.put_transport(&state)?;
                     Ok(())
                 })
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
             return Ok(());
         }
         if !pending.ready {
@@ -115,7 +115,7 @@ impl Runner {
                 Ok(tx.entry_catalog(&current.lineage)?.entry_count
                     != tx.entry_catalog(&pending.session.lineage)?.entry_count)
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         if !changed {
             return Ok(());
         }
@@ -125,10 +125,10 @@ impl Runner {
             .write(reference, |tx| {
                 tx.copy_lineage_tail(&current.lineage, &pending.session.lineage)
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         let source = self
             .compaction_source(reference, &pending.session)
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         if pending.cut.first_mid.is_empty() {
             let through = pending
                 .cut
@@ -138,7 +138,7 @@ impl Runner {
                 .through_ordinal;
             let tail = source
                 .host_after(through)
-                .map_err(|_| UNREADABLE)?
+                .map_err(unreadable!())?
                 .ok_or("cut_tail_missing")?;
             pending.cut.first_mid = tail.clone();
             if !pending.marker_at_cut {
@@ -158,7 +158,7 @@ impl Runner {
                 super::compaction::lineage_of(reference, &pending.session, source.as_ref()),
                 checkpoint,
             )
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
         {
             pending.ready = false;
         }
@@ -167,11 +167,11 @@ impl Runner {
             .snapshot(reference, |tx| {
                 Ok(tx.entry_catalog(&pending.session.lineage)?.entry_count)
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         let last = source
             .message(count - 1)
-            .map_err(|_| UNREADABLE)?
-            .ok_or(UNREADABLE)?;
+            .map_err(unreadable!())?
+            .ok_or_else(|| unreadable!(missing))?;
         pending.acked = json!({"mid":last["info"]["id"],"ordinal":count-1,"last_part_id":last["parts"].as_array().and_then(|parts|parts.last()).map(|part|&part["id"]),"last_digest":store::transcript::digest(&last)});
         pending.empty_notice = None;
         self.store
@@ -186,7 +186,7 @@ impl Runner {
                 }
                 Ok(())
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         Ok(())
     }
 
@@ -223,14 +223,14 @@ impl Runner {
             return Ok(());
         };
         let Some((version, cut_id, through)) =
-            compaction.marker_due(session_ref).map_err(|_| UNREADABLE)?
+            compaction.marker_due(session_ref).map_err(unreadable!())?
         else {
             return Ok(());
         };
         if !self
             .preparing_cuts
             .lock()
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
             .insert(session_ref.into())
         {
             return Ok(());
@@ -243,7 +243,7 @@ impl Runner {
         let guard = self.lock(session_ref).await;
         if self
             .session(session_ref)
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
             .is_none_or(|current| current.lineage != session.lineage)
         {
             return Ok(());
@@ -251,7 +251,7 @@ impl Runner {
         let prior = self
             .store
             .snapshot(session_ref, |tx| tx.prepared_cut::<PreparedCut>())
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         if prior.as_ref().is_some_and(|pending| {
             pending.parent == session.lineage && pending.version == version && !pending.abandoned
         }) {
@@ -271,14 +271,14 @@ impl Runner {
         }
         let source = self
             .compaction_source(session_ref, session)
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         let Some(host) = &session.host else {
             return Ok(());
         };
-        let tail = source.host_after(through).map_err(|_| UNREADABLE)?;
+        let tail = source.host_after(through).map_err(unreadable!())?;
         let Some((mut marker, mut summary)) = source
             .marker_pair(&host.native_id.0, tail.as_deref(), self.now())
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
         else {
             return Ok(());
         };
@@ -293,7 +293,7 @@ impl Runner {
                         .map_or(through + 1, |entry| entry.ordinal),
                 ))
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         if first != through + 1 {
             return Ok(());
         }
@@ -302,12 +302,12 @@ impl Runner {
                 &super::compaction::lineage_of(session_ref, session, source.as_ref()),
                 (!first_mid.is_empty()).then_some(first_mid.as_str()),
             )
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         marker["parts"][0]["checkpoint"] = json!(checkpoint);
         let head_cut = cortexkit_role_llm_runner::read::HeadCut::new(
             entry.mid.clone(),
             {
-                let raw: Value = serde_json::from_str(&entry.raw).map_err(|_| UNREADABLE)?;
+                let raw: Value = serde_json::from_str(&entry.raw).map_err(unreadable!())?;
                 let exposed =
                     crate::compaction::opencode::exposed(&raw, entry.tag_rendered).unwrap_or(raw);
                 thalamus_runner_core::compaction::notice::message_digest(&exposed)
@@ -332,7 +332,7 @@ impl Runner {
                 .snapshot(session_ref, |tx| {
                     tx.export_window_fold_seed(&session.lineage, through)
                 })
-                .map_err(|_| UNREADABLE)?,
+                .map_err(unreadable!())?,
             first_ordinal: first,
             first_mid,
             mid: marker["info"]["id"]
@@ -368,15 +368,15 @@ impl Runner {
             &session.lineage,
             through,
         ));
-        let cut_message: Value = serde_json::from_str(&entry.raw).map_err(|_| UNREADABLE)?;
+        let cut_message: Value = serde_json::from_str(&entry.raw).map_err(unreadable!())?;
         let tail_message = if cut.first_mid.is_empty() {
             None
         } else {
             Some(
                 source
                     .message(first)
-                    .map_err(|_| UNREADABLE)?
-                    .ok_or(UNREADABLE)?,
+                    .map_err(unreadable!())?
+                    .ok_or_else(|| unreadable!(missing))?,
             )
         };
         crate::compaction::opencode::place_marker_pair_at_cut(
@@ -404,7 +404,7 @@ impl Runner {
                 }
                 tx.advance_window(&next.lineage, &cut)
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         let mut edits = rendered.edits.clone();
         for edit in &mut edits {
             match edit {
@@ -429,7 +429,7 @@ impl Runner {
             render_seq: Some(
                 self.store
                     .snapshot(session_ref, |tx| tx.render_seq())
-                    .map_err(|_| UNREADABLE)?,
+                    .map_err(unreadable!())?,
             ),
             marker_at_cut: true,
             empty_notice: None,
@@ -450,7 +450,7 @@ impl Runner {
         }
         self.store
             .write(session_ref, |tx| tx.put_prepared_cut(&pending))
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         drop(guard);
         self.finish_cut_setup(session_ref, &mut pending).await
     }
@@ -463,7 +463,7 @@ impl Runner {
         let mut guard = Some(self.lock(session_ref).await);
         if self
             .session(session_ref)
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
             .is_none_or(|current| current.lineage != pending.parent)
         {
             return Ok(());
@@ -473,7 +473,7 @@ impl Runner {
         pending.render_seq = Some(
             self.store
                 .snapshot(session_ref, |tx| tx.render_seq())
-                .map_err(|_| UNREADABLE)?,
+                .map_err(unreadable!())?,
         );
         pending.ready = match self
             .ensure_setup_guarded(session_ref, &mut pending.session, &mut guard)
@@ -500,7 +500,7 @@ impl Runner {
                         }
                         Ok(())
                     })
-                    .map_err(|_| UNREADABLE)?;
+                    .map_err(unreadable!())?;
                 self.store.window_changed(session_ref);
                 return Ok(());
             }
@@ -508,7 +508,7 @@ impl Runner {
         if let Some(failure) = &pending.session.setup_failure {
             tracing::warn!(target: "thalamus-harness.compaction", code = %failure.code, reason = %failure.reason, "cut Setup not ready");
         }
-        let Some(current) = self.session(session_ref).map_err(|_| UNREADABLE)? else {
+        let Some(current) = self.session(session_ref).map_err(unreadable!())? else {
             return Ok(());
         };
         if current.lineage != pending.parent {
@@ -537,7 +537,7 @@ impl Runner {
                         .find(|run| run.state == "active" || run.state == "pending")
                         .map(|run| run.run_id))
                 })
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
             if let (Some(run_id), Some(compaction)) = (run, self.compaction()) {
                 compaction.set_step_refusal(
                     session_ref,
@@ -554,7 +554,7 @@ impl Runner {
             != Some(
                 self.store
                     .snapshot(session_ref, |tx| tx.render_seq())
-                    .map_err(|_| UNREADABLE)?,
+                    .map_err(unreadable!())?,
             )
         {
             pending.ready = false;
@@ -567,7 +567,7 @@ impl Runner {
                     tx.put_transport(&state)?;
                     Ok(())
                 })
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
             self.store.window_changed(session_ref);
             return Ok(());
         }
@@ -586,14 +586,14 @@ impl Runner {
             let compaction = self.compaction().ok_or("compaction_missing")?;
             let old_source = self
                 .compaction_source(session_ref, &current)
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
             let through = pending
                 .cut
                 .head
                 .as_ref()
                 .ok_or("cut_head_missing")?
                 .through_ordinal;
-            let tail = old_source.host_after(through).map_err(|_| UNREADABLE)?;
+            let tail = old_source.host_after(through).map_err(unreadable!())?;
             let representable = self
                 .store
                 .snapshot(session_ref, |tx| {
@@ -610,7 +610,7 @@ impl Runner {
                         },
                     )
                 })
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
             if !representable {
                 pending.ready = false;
             } else {
@@ -637,10 +637,10 @@ impl Runner {
                         tx.copy_lineage_tail(&current.lineage, &pending.session.lineage)?;
                         tx.set_window_cut(&pending.session.lineage, Some(&pending.cut))
                     })
-                    .map_err(|_| UNREADABLE)?;
+                    .map_err(unreadable!())?;
                 let source = self
                     .compaction_source(session_ref, &pending.session)
-                    .map_err(|_| UNREADABLE)?;
+                    .map_err(unreadable!())?;
                 if !compaction
                     .extend_cut_numbering(
                         super::compaction::lineage_of(
@@ -650,7 +650,7 @@ impl Runner {
                         ),
                         checkpoint,
                     )
-                    .map_err(|_| UNREADABLE)?
+                    .map_err(unreadable!())?
                 {
                     compaction
                         .prepare_cut_numbering(
@@ -661,7 +661,7 @@ impl Runner {
                             ),
                             checkpoint,
                         )
-                        .map_err(|_| UNREADABLE)?;
+                        .map_err(unreadable!())?;
                 }
                 pending.acked = if source.is_empty() {
                     Value::Null
@@ -671,11 +671,11 @@ impl Runner {
                         .snapshot(session_ref, |tx| {
                             Ok(tx.entry_catalog(&pending.session.lineage)?.entry_count - 1)
                         })
-                        .map_err(|_| UNREADABLE)?;
+                        .map_err(unreadable!())?;
                     let message = source
                         .message(ordinal)
-                        .map_err(|_| UNREADABLE)?
-                        .ok_or(UNREADABLE)?;
+                        .map_err(unreadable!())?
+                        .ok_or_else(|| unreadable!(missing))?;
                     json!({"mid":message["info"]["id"],"ordinal":ordinal,"last_part_id":message["parts"].as_array().and_then(|parts|parts.last()).map(|part|&part["id"]),"last_digest":store::transcript::digest(&message)})
                 };
                 pending.empty_notice = if source.is_empty() {
@@ -690,7 +690,7 @@ impl Runner {
                                 through,
                                 &pending.cut.head.as_ref().ok_or("cut_head_missing")?.digest,
                             )
-                            .map_err(|_| UNREADABLE)?,
+                            .map_err(unreadable!())?,
                     )
                 } else {
                     None
@@ -699,7 +699,7 @@ impl Runner {
                     record.tag_floor = compaction
                         .tags()
                         .exposed(session_ref)
-                        .map_err(|_| UNREADABLE)?;
+                        .map_err(unreadable!())?;
                 }
             }
         }
@@ -711,7 +711,7 @@ impl Runner {
                 state["view_dirty"] = json!(!pending.ready);
                 tx.put_transport(&state)
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         Ok(())
     }
 
@@ -731,12 +731,12 @@ impl Runner {
         };
         let current = self
             .session(session_ref)
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
             .ok_or("session_missing")?;
         let Some(mut pending) = self
             .store
             .snapshot(session_ref, |tx| tx.prepared_cut::<PreparedCut>())
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
         else {
             self.note_cut_decline(session_ref, None, "cut_not_prepared");
             return Ok(json!({"nothing":true,"reason":"cut_not_prepared"}));
@@ -747,7 +747,7 @@ impl Runner {
         let rendered = self
             .store
             .snapshot(session_ref, |tx| tx.render_seq())
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         if pending.render_seq != Some(rendered) {
             pending.ready = false;
             self.store
@@ -759,7 +759,7 @@ impl Runner {
                     tx.put_transport(&state)?;
                     Ok(())
                 })
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
             self.note_cut_decline(
                 session_ref,
                 Some(&pending.log_id()),
@@ -785,14 +785,14 @@ impl Runner {
                 Ok(tx.entry_catalog(&current.lineage)?.entry_count
                     == tx.entry_catalog(&pending.session.lineage)?.entry_count)
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         if !fresh {
             self.note_cut_decline(session_ref, Some(&pending.log_id()), "cut_catchup_pending");
             return Ok(json!({"nothing":true,"reason":"cut_catchup_pending"}));
         }
         if compaction
             .marker_due(session_ref)
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
             .is_none_or(|(version, id, _)| version != pending.version || id != pending.cut_id)
             || !compaction.cut_numbering_ready(session_ref, &pending.session.lineage)
         {
@@ -805,7 +805,7 @@ impl Runner {
                     state["view_dirty"] = json!(true);
                     tx.put_transport(&state)
                 })
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
             self.store.window_changed(session_ref);
             self.note_cut_decline(
                 session_ref,
@@ -871,7 +871,7 @@ impl Runner {
                 &pending.session.lineage,
                 pending.empty_notice.as_ref(),
             )
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         if let Some(record) = pending.session.compaction.as_mut() {
             record.applied_floor = record.applied_floor.max(pending.version);
         }
@@ -904,21 +904,21 @@ impl Runner {
                 tx.event(json!({"event":"lineage_changed","lineage_id":pending.session.lineage}));
                 Ok(retired)
             })
-            .map_err(|_| UNREADABLE)?;
-        committed.committed().map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
+        committed.committed().map_err(unreadable!())?;
         for mid in retired {
             self.finish_display(session_ref, &mid, &Value::Null);
         }
         compaction
             .activate_cut_numbering(session_ref, &pending.session.lineage)
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         self.window_inputs
             .lock()
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
             .remove(session_ref);
         compaction
             .finish_cut_notice(session_ref)
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         drop(_guard);
         let runner = self.self_ref.clone();
         let changed = session_ref.to_owned();
@@ -969,7 +969,7 @@ impl Runner {
                 .as_u64()
                 .and_then(|offset| usize::try_from(offset).ok())
                 .ok_or("invalid_resync")?;
-            let mut windows = self.resync_windows.lock().map_err(|_| UNREADABLE)?;
+            let mut windows = self.resync_windows.lock().map_err(unreadable!())?;
             windows
                 .retain(|_, window| window.touched.elapsed() < std::time::Duration::from_secs(60));
             if windows
@@ -1068,7 +1068,7 @@ impl Runner {
                             head: None,
                         }))
                     })
-                    .map_err(|_| UNREADABLE)?,
+                    .map_err(unreadable!())?,
             );
             break;
         }
@@ -1081,7 +1081,7 @@ impl Runner {
         let crash_edits = self
             .store
             .snapshot(session_ref, |tx| tx.crash_edits())
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         let mut raws: Vec<String> = super::recovery::visible_rows(&crash_edits, native.clone())
             .into_iter()
             .take_while(|raw| {
@@ -1108,7 +1108,7 @@ impl Runner {
                 .snapshot(session_ref, |tx| {
                     tx.message_assignment(first["info"]["id"].as_str().unwrap_or_default())
                 })
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
             if assigned.is_some_and(|assigned| assigned.ordinal != first_ordinal) {
                 return Err("native_window_incomplete");
             }
@@ -1130,14 +1130,14 @@ impl Runner {
                     tx.window_cut(&old_lineage)?,
                 ))
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         // OpenCode may add summaries or usage metadata after an entry finished.
         // Surviving messages keep their first-seen info across a removal; changed
         // parts still participate in prefix comparison and rewriting.
         let first_seen: std::collections::BTreeMap<_, _> = entries
             .iter()
             .map(|entry| {
-                let row: Value = serde_json::from_str(&entry.raw).map_err(|_| UNREADABLE)?;
+                let row: Value = serde_json::from_str(&entry.raw).map_err(unreadable!())?;
                 Ok((entry.mid.as_str(), row["info"].clone()))
             })
             .collect::<Result<_, &'static str>>()?;
@@ -1176,7 +1176,7 @@ impl Runner {
                         }
                         Ok(())
                     })
-                    .map_err(|_| UNREADABLE)?;
+                    .map_err(unreadable!())?;
             }
             return Ok(BatchAck {
                 assigned: entries
@@ -1215,7 +1215,7 @@ impl Runner {
         let abandoned = self
             .store
             .snapshot(session_ref, |tx| tx.prepared_cut::<PreparedCut>())
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         session.lineage_generation = session
             .lineage_generation
             .max(self.store.lineage_floor())
@@ -1258,7 +1258,7 @@ impl Runner {
                 }
                 Ok(())
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         let attribution = super::read::attribute(&parsed, &owners);
         let now = self.now();
         let snapshot = store::transcript::FullSnapshot {
@@ -1360,7 +1360,7 @@ impl Runner {
                     })
                     .collect::<rusqlite::Result<Vec<_>>>()
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         for mid in retired {
             self.finish_display(session_ref, &mid, &Value::Null);
         }
@@ -1375,7 +1375,7 @@ impl Runner {
             compaction
                 .tags()
                 .lineage_checkpoint(session_ref, checkpoint)
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
         }
         self.remember_window_input(session_ref, &session, &snapshot.history)?;
         if let Err(failure) = self
@@ -1393,22 +1393,22 @@ impl Runner {
                     state["refusal"] = json!({"reason":failure.reason});
                     tx.put_transport(&state)
                 })
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
             return Err("compaction_setup_failed");
         }
         self.store
             .write(session_ref, |tx| tx.put_session(&session, now))
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         if let Some(compaction) = self.compaction() {
             let source = self
                 .compaction_source(session_ref, &session)
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
             compaction
                 .numbering(
                     &super::compaction::lineage_of(session_ref, &session, source.as_ref()),
                     false,
                 )
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
         }
         self.observe_locked(session_ref, guard).await;
         self.store.window_changed(session_ref);
@@ -1444,7 +1444,7 @@ impl Runner {
                     .map(|mid| Ok((tx.message_assignment(&mid)?.is_some(), mid)))
                     .collect::<rusqlite::Result<Vec<_>>>()
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         let mut retired = Vec::new();
         let mut live = Vec::new();
         for (assigned, mid) in sources {
@@ -1480,9 +1480,12 @@ impl Runner {
         let mut messages: std::collections::BTreeMap<String, Value> = raws
             .iter()
             .map(|raw| {
-                let value: Value = serde_json::from_str(raw).map_err(|_| UNREADABLE)?;
+                let value: Value = serde_json::from_str(raw).map_err(unreadable!())?;
                 Ok((
-                    value["info"]["id"].as_str().ok_or(UNREADABLE)?.to_owned(),
+                    value["info"]["id"]
+                        .as_str()
+                        .ok_or_else(|| unreadable!(missing))?
+                        .to_owned(),
                     value,
                 ))
             })
@@ -1495,14 +1498,20 @@ impl Runner {
                     tx.window_writers(&session.lineage)?,
                 ))
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         let entries = writers
             .into_iter()
             .map(|(ordinal, mid, writer)| {
-                Ok((ordinal, (messages.remove(&mid).ok_or(UNREADABLE)?, writer)))
+                Ok((
+                    ordinal,
+                    (
+                        messages.remove(&mid).ok_or_else(|| unreadable!(missing))?,
+                        writer,
+                    ),
+                ))
             })
             .collect::<Result<_, &'static str>>()?;
-        self.window_inputs.lock().map_err(|_| UNREADABLE)?.insert(
+        self.window_inputs.lock().map_err(unreadable!())?.insert(
             session_ref.into(),
             Arc::new(super::compaction_source::WindowInput {
                 lineage: session.lineage.clone(),

@@ -7,6 +7,25 @@ use serde_json::{json, Value};
 
 pub(super) const UNREADABLE: &str = "window_unreadable";
 
+/// A `map_err` closure that answers `window_unreadable` and logs the error it replaces with
+/// the call site, so a refused window read always names its cause in the module log.
+macro_rules! unreadable {
+    () => {
+        |error| {
+            tracing::warn!(target: "runner", at = concat!(file!(), ":", line!()), error = ?error,
+                "a window read failed");
+            $crate::runner::window::UNREADABLE
+        }
+    };
+    // For an Option: the value that should be there is missing.
+    (missing) => {{
+        tracing::warn!(target: "runner", at = concat!(file!(), ":", line!()),
+            "a window read found nothing where a value was expected");
+        $crate::runner::window::UNREADABLE
+    }};
+}
+pub(super) use unreadable;
+
 // A manager owns its bridge and a runner owns its manager. The bridge must not
 // complete that ownership cycle; only an in-flight ingest may retain the runner.
 #[async_trait]
@@ -145,7 +164,7 @@ impl Runner {
         };
         if compaction
             .marker_due(session_ref)
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
             .is_some()
         {
             let changed = self
@@ -159,7 +178,7 @@ impl Runner {
                     tx.put_transport(&state)?;
                     Ok(true)
                 })
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
             if changed {
                 self.store.window_changed(session_ref);
             }
@@ -184,7 +203,7 @@ impl Runner {
                 let state = tx.transport()?.1;
                 Ok(state["lineage"] != record.lineage || state["view_dirty"] == true)
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         if lineage_changed {
             self.prepare_window(session).await?;
         }
@@ -212,7 +231,7 @@ impl Runner {
         let mut _guard = Some(guard);
         let mut session = self
             .session(session_ref)
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
             .ok_or("session_missing")?;
         let setup = self
             .ensure_setup_guarded(session_ref, &mut session, &mut _guard)
@@ -220,12 +239,12 @@ impl Runner {
             .map_err(|_| "reopen")?;
         session = self
             .session(session_ref)
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
             .ok_or("session_missing")?;
         if setup.is_err() {
             self.store
                 .write(session_ref, |tx| tx.put_session(&session, self.now()))
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
             return Err("compaction_setup_failed");
         }
         let mut rendered = crate::compaction::service::Rendered {
@@ -243,7 +262,7 @@ impl Runner {
         {
             let source = self
                 .compaction_source(session_ref, &session)
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
             rendered = compaction
                 .prepare_window_view(
                     super::compaction::lineage_of(session_ref, &session, source.as_ref()),
@@ -267,7 +286,7 @@ impl Runner {
         {
             self.store
                 .write(session_ref, |tx| tx.put_session(&session, self.now()))
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
             drop(_guard);
             self.prepare_cut(session_ref, &session, &rendered).await?;
             self.store.window_changed(session_ref);
@@ -300,7 +319,7 @@ impl Runner {
                     &json!({"view_version":rendered.version,"edits":rendered.edits}),
                 )
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         drop(_guard);
         self.prepare_cut(session_ref, &session, &rendered).await?;
         self.store.window_changed(session_ref);
@@ -346,23 +365,23 @@ impl Runner {
             .compaction()
             .map(|c| c.cache_ttl_state(session_ref))
             .transpose()
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
             .flatten();
         // The delivery ledger shares the store connection. Resolve ids before
         // opening the window transaction, rather than nesting a ledger read in it.
         let sends: Vec<super::SendRecord> = self
             .store
             .read(session_ref, |tx| tx.live_sends())
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         let steer_mids = {
-            let ledger = self.ledger.lock().map_err(|_| UNREADABLE)?;
+            let ledger = self.ledger.lock().map_err(unreadable!())?;
             let mut mids = std::collections::BTreeMap::new();
             for send in sends.iter().filter(|send| send.delivery == "steer") {
                 if let Some(ids) = ledger
                     .record(&thalamus_harness::contract::DeliveryId(
                         send.delivery_id.clone(),
                     ))
-                    .map_err(|_| UNREADABLE)?
+                    .map_err(unreadable!())?
                     .and_then(|r| r.host_metadata)
                 {
                     mids.insert(send.send_id.clone(), ids.message_id.0);
@@ -374,7 +393,7 @@ impl Runner {
             .compaction()
             .map(|c| c.tags().anchor(session_ref))
             .transpose()
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
             .map_or(0, |a| match a {
                 thalamus_runner_core::computed::AnchorSource::Stored { checkpoint, .. } => {
                     checkpoint
@@ -473,10 +492,11 @@ impl Runner {
             // the model's smaller output limit; the frozen contract value is unchanged.
             state["limits"] = json!({"max_output_tokens":limits.max_output_tokens.map(|cap|cap.min((1<<53)-1)),"max_steps":limits.max_steps.map(|max|max.min((1<<53)-1)),"run_id":run.as_ref().map(|r| &r.run_id),"start_mid":run.as_ref().and_then(|run|run.start_message.as_deref()),"completed_steps":steps,"completed_through_ordinal":facts.as_ref().and_then(|facts|facts.final_assistant),"final_step":limits.max_steps.is_some_and(|max| steps + 1 >= max)});
             state["native_run_ids"] = json!(true);
-            // A head carries on history OpenCode held before this module served it, which no
-            // event announces. Its plugin reports event-learned messages only after a model
-            // step has captured OpenCode's array, so none is numbered ahead of that history.
-            state["capture_first"] = json!(session.head);
+            // A head carries on history OpenCode held before this module served it, and a
+            // relaunched host may hold messages written while it was stopped; no event
+            // announces either. Until a model step has captured OpenCode's array, the plugin
+            // holds event-learned messages, so none is numbered ahead of that history.
+            state["capture_first"] = json!(session.head || state["host_captured"] == false);
             let mut ordered_pending=Vec::new();
             for send in &sends {if let Some(slot)=super::tool_result::slot(send) {if let Some(landing)=pending.remove(&slot) {ordered_pending.push(landing);}}}
             state["pending_landings"] = json!(ordered_pending);
@@ -497,7 +517,7 @@ impl Runner {
             if view_after==Some(None) {fields.insert("seq".into(),json!(seq));}
             if let Some(after)=view_after { if let Some(view)=tx.view_for_send(&session.lineage,after)? { fields.insert("view".into(),view); fields.insert("owned_ranges".into(),json!(tx.owned_ranges(&session.lineage)?)); } }
             Ok((seq, OpenState { render_tags: head.render_tags, fields }))
-        }).map_err(|_| UNREADABLE)
+        }).map_err(unreadable!())
     }
 }
 
@@ -521,7 +541,7 @@ impl WindowIngest for Runner {
         let mut guard = Some(self.lock(session_ref).await);
         let mut session = self
             .session(session_ref)
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
             .ok_or("session_missing")?;
         // The ride an applied plan change asked for has arrived.
         if session.change.ride_due
@@ -534,7 +554,7 @@ impl WindowIngest for Runner {
             let now = self.now();
             self.store
                 .write(session_ref, |tx| tx.put_session(&session, now))
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
             self.store.window_changed(session_ref);
         }
         let (Some(compaction), Some(mut record)) = (self.compaction(), session.compaction.clone())
@@ -565,12 +585,12 @@ impl WindowIngest for Runner {
         };
         session = self
             .session(session_ref)
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
             .ok_or("session_missing")?;
         record = session.compaction.clone().ok_or("compaction_missing")?;
         let source = self
             .compaction_source(session_ref, &session)
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         let mut answer = compaction
             .finish_rewrite(
                 super::compaction::lineage_of(session_ref, &session, source.as_ref()),
@@ -598,7 +618,7 @@ impl WindowIngest for Runner {
                 tx.put_session(&session, self.now())?;
                 tx.put_transport(&state)
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         self.queue_cut_preparation(session_ref)?;
         self.store.window_changed(session_ref);
         if self
@@ -617,7 +637,7 @@ impl WindowIngest for Runner {
             .snapshot(session, |tx| {
                 Ok(tx.transport()?.1["refusal"]["reason"] == "transcript_unreadable")
             })
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
         {
             return Err("transcript_unreadable");
         }
@@ -635,7 +655,7 @@ impl WindowIngest for Runner {
                         super::recovery::hide_dropped(&tx.crash_edits()?, &mut rendered);
                         Ok(())
                     })
-                    .map_err(|_| UNREADABLE)?;
+                    .map_err(unreadable!())?;
                 if !rendered.edits.is_empty() {
                     rendered.version = super::tool_result::version(&rendered.edits);
                 }
@@ -653,7 +673,7 @@ impl WindowIngest for Runner {
         let _guard = self.bridge_lock(session).await?;
         let record = self
             .session(session)
-            .map_err(|_| UNREADABLE)?
+            .map_err(unreadable!())?
             .ok_or("session_missing")?;
         let native = record.host.as_ref().map(|host| host.native_id.0.clone());
         self.store
@@ -667,7 +687,7 @@ impl WindowIngest for Runner {
                 }
                 tx.set_anchor_checked(&record.lineage)
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         Ok(())
     }
     async fn open(&self, session: &str) -> Result<OpenState, &'static str> {
@@ -681,7 +701,7 @@ impl WindowIngest for Runner {
             let digests = self
                 .store
                 .snapshot(session, |tx| tx.window_model_digests(lineage))
-                .map_err(|_| UNREADABLE)?;
+                .map_err(unreadable!())?;
             if !digests.is_empty() {
                 state
                     .fields
@@ -712,7 +732,7 @@ impl WindowIngest for Runner {
                 state["refusal"] = json!({"mid":mid,"reason":reason});
                 tx.put_transport(&state)
             })
-            .map_err(|_| UNREADABLE)?;
+            .map_err(unreadable!())?;
         self.store.window_changed(session);
         Ok(())
     }
@@ -738,6 +758,6 @@ impl WindowIngest for Runner {
     ) -> Result<Option<crate::bridge::shim_v4::Lifetime>, &'static str> {
         self.store
             .snapshot(session, |tx| tx.lifetime())
-            .map_err(|_| UNREADABLE)
+            .map_err(unreadable!())
     }
 }

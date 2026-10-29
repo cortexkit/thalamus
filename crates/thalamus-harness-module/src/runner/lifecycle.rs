@@ -172,6 +172,7 @@ impl Runner {
         };
         if session.parked && session.ended_reason.is_none() {
             let previous = session.clone();
+            self.host_uncaptured(reference)?;
             drop(guard.take());
             let resumed = self.relaunch(reference, &mut session).await;
             *guard = Some(self.lock(reference).await);
@@ -226,6 +227,7 @@ impl Runner {
             && session.expired_at.is_none()
             && self.expiry(reference, &session).is_none()
         {
+            self.host_uncaptured(reference)?;
             if let Err(failure) = self
                 .session_io_identity(reference, guard, self.relaunch(reference, &mut session))
                 .await?

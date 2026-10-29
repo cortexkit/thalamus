@@ -104,18 +104,40 @@ impl Runner {
     /// Whether the module may read this session's messages from the host on its own.
     /// Ordinals follow OpenCode's order, but a point read names one message without the
     /// host messages before it. A head carries on history OpenCode held before this
-    /// module served it, so until its plugin's first step batch has reported that
-    /// history, the module waits for that batch instead of numbering a later message
-    /// ahead of it. Every other session's history began with this module. An unreadable
-    /// store answers no: skipping a read only defers the message to the plugin's batch.
-    fn host_captured(&self, session_ref: &str, session: &SessionRecord) -> bool {
-        !session.head
-            || self
-                .store
-                .snapshot(session_ref, |tx| {
-                    Ok(tx.transport()?.1["host_captured"] == true)
+    /// module served it, and a relaunched host may hold messages written while it was
+    /// stopped. Until the plugin's first step batch has reported that history, the
+    /// module waits for that batch instead of numbering a later message ahead of it. A
+    /// worker's first host began its history with this module, so it is captured unless a
+    /// relaunch cleared the flag. An unreadable store answers no: skipping a read only
+    /// defers the message to the plugin's batch.
+    pub(super) fn host_captured(&self, session_ref: &str, session: &SessionRecord) -> bool {
+        self.store
+            .snapshot(session_ref, |tx| {
+                let captured = tx.transport()?.1["host_captured"].clone();
+                Ok(if session.head {
+                    captured == true
+                } else {
+                    captured != false
                 })
-                .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Before a parked session's host is relaunched for new work: the host may hold
+    /// messages written while it was stopped, which this module never numbered. Cleared
+    /// before the launch, so the new plugin can't report first, and set again by its first
+    /// step batch (`host_captured`). Startup recovery doesn't come here: it reconciles a
+    /// crashed host against its stored history itself.
+    pub(super) fn host_uncaptured(&self, session_ref: &str) -> Result<(), Refusal> {
+        self.store.write(session_ref, |tx| {
+            let (_, mut state) = tx.transport()?;
+            if state.is_object() {
+                state["host_captured"] = json!(false);
+                tx.put_transport(&state)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// A send can beat the plugin's final-message batch after OpenCode goes idle.
@@ -602,6 +624,17 @@ impl Runner {
         })
         .await
         .map_err(|_| {
+            // Name what the operation waited on: a startup scan, or this session's own
+            // recovery and why it is still pending.
+            let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+            let retry = state.retries.get(session_ref);
+            tracing::warn!(target: "runner", session_ref = %session_ref,
+                scan_needed = state.scan_needed, running = state.running,
+                pending = state.pending.contains(session_ref),
+                active = state.active.contains(session_ref),
+                attempts = retry.map(|retry| retry.attempts),
+                last_error = retry.map(|retry| retry.last_error.as_str()),
+                "an operation's deadline passed while it waited for session recovery");
             Refusal::transient("session recovery did not finish within the operation deadline")
         })
     }

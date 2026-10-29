@@ -646,7 +646,7 @@ impl Runner {
         let _guard = self.lock(session).await;
         let record = self
             .session(session)
-            .map_err(|_| "window_unreadable")?
+            .map_err(super::window::unreadable!())?
             .ok_or("unknown_session")?;
         if record.expired_at.is_some() {
             return Err("expired");
@@ -717,7 +717,7 @@ impl Runner {
                 }
                 Ok(valid)
             })
-            .map_err(|_| "window_unreadable")?;
+            .map_err(super::window::unreadable!())?;
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         let state = states.entry(session.to_owned()).or_default();
         if batch.gap {
