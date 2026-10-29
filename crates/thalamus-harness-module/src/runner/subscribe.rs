@@ -452,11 +452,14 @@ fn cleans_model_text(record: &SessionRecord) -> bool {
 }
 
 /// How many trailing characters, from a `§` to the end of the text, may still be a tag
-/// marker the model is writing (`§123§`, or a run of digits after a `§`).
+/// marker the model is writing (`§123§`, or a run of digits after a `§`). Sixteen holds
+/// a marker with a number of up to fourteen digits, far past any tag a session reaches,
+/// while a lone `§` in ordinary text holds back at most that many characters.
 const OPEN_MARKER_CHARS: usize = 16;
 
-/// The text readers may see of a live part. The model's text is cleaned of tag markers
-/// by the contract's rule, as the transcript cleans it, when the session renders tags.
+/// The text readers may see of a live part. A text part's text is cleaned of tag
+/// markers by the contract's rule, as the transcript cleans it, when the session
+/// renders tags; any other part (reasoning) is shown as written.
 /// A short tail from the last `§`, with no whitespace in it, is held back: later text
 /// could still make it a marker, and showing it would put a marker on the screen that
 /// the stored message never shows.
@@ -867,7 +870,8 @@ impl Runner {
             std::mem::take(&mut state.dropped_unknown_part),
         );
         drop(states);
-        // Each of these leaves live text out of what readers see; normally none happen.
+        // A gap or a dropped event can mean live text never reached readers; normally
+        // none happen.
         if batch.gap || old > 0 || unknown_part > 0 {
             tracing::info!(target: "thalamus-harness.display", session, plugin_gap = batch.gap,
                 older_position = old, unknown_part, events = batch.batch.len(),
