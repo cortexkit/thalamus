@@ -123,6 +123,7 @@ impl DisplayHub {
                 }
             }
             DisplayInput::TurnStart => projection.start_display(),
+            DisplayInput::RunStart { rich_ui } => projection.start_run(rich_ui),
             DisplayInput::TurnEnd => {
                 for chunk in state.batcher.drain_session(session) {
                     projection.observe_display(chunk);

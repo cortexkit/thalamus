@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::watch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +42,11 @@ pub enum DisplayStreamFrame {
         chunk: String,
         #[serde(rename = "partType")]
         part_type: DisplayPartType,
+        /// The rich UI stamp of the run this text streams in, in the shape page rows
+        /// carry it (`{dialect, catalogDigest}`), so the phone can draw the reply the
+        /// same way live as it will once stored. Absent when the run carries none.
+        #[serde(rename = "richUi", skip_serializing_if = "Option::is_none")]
+        rich_ui: Option<Value>,
     },
     DisplayGap,
     DisplayEnd,
@@ -53,6 +59,7 @@ impl From<DisplayChunk> for DisplayStreamFrame {
             message_id: value.message_id,
             chunk: value.chunk,
             part_type: value.part_type,
+            rich_ui: None,
         }
     }
 }
@@ -146,12 +153,14 @@ impl DisplayRing {
                     message_id,
                     chunk,
                     part_type,
+                    ..
                 }),
                 DisplayStreamFrame::Display {
                     session_id: next_session_id,
                     message_id: next_message_id,
                     chunk: next_chunk,
                     part_type: next_part_type,
+                    rich_ui: next_rich_ui,
                 },
             ) if session_id == next_session_id
                 && message_id == next_message_id
@@ -163,6 +172,7 @@ impl DisplayRing {
                     message_id: message_id.clone(),
                     chunk: chunk.clone(),
                     part_type: *part_type,
+                    rich_ui: next_rich_ui.clone(),
                 }
             }
             _ => frame.clone(),
@@ -356,6 +366,9 @@ struct DisplayProjectionState {
     display_ring: DisplayRing,
     display_turn_open: bool,
     display_end_emitted: bool,
+    /// The running run's rich UI stamp, set when the run starts and cleared when it
+    /// ends, so a later run without one never inherits it.
+    rich_ui: Option<Value>,
 }
 
 /// Per-session display state, independent of the runner's durable event stream.
@@ -375,6 +388,7 @@ impl DisplayProjection {
                 display_ring: DisplayRing::new(ring_entries),
                 display_turn_open: false,
                 display_end_emitted: false,
+                rich_ui: None,
             }),
             display_changed: watch::channel(0).0,
         })
@@ -397,13 +411,25 @@ impl DisplayProjection {
         state.display_end_emitted = false;
     }
 
+    /// A run started: open the display and stamp its text frames with the run's stamp.
+    pub fn start_run(&self, rich_ui: Option<Value>) {
+        let mut state = self.state.lock().expect("display projection poisoned");
+        state.display_turn_open = true;
+        state.display_end_emitted = false;
+        state.rich_ui = rich_ui;
+    }
+
     pub fn observe_display(&self, chunk: DisplayChunk) {
         let mut state = self.state.lock().expect("display projection poisoned");
         if state.display_end_emitted {
             return;
         }
         state.display_turn_open = true;
-        state.display_ring.push(chunk.into());
+        let mut frame = DisplayStreamFrame::from(chunk);
+        if let DisplayStreamFrame::Display { rich_ui, .. } = &mut frame {
+            rich_ui.clone_from(&state.rich_ui);
+        }
+        state.display_ring.push(frame);
         drop(state);
         self.signal_display_changed();
     }
@@ -421,6 +447,7 @@ impl DisplayProjection {
 
     pub fn end_display(&self) {
         let mut state = self.state.lock().expect("display projection poisoned");
+        state.rich_ui = None;
         if !state.display_turn_open || state.display_end_emitted {
             return;
         }
@@ -547,6 +574,7 @@ mod tests {
             message_id: "msg".into(),
             chunk: "text".into(),
             part_type: DisplayPartType::Text,
+            rich_ui: None,
         });
         ring.push(DisplayStreamFrame::DisplayGap);
         ring.push(DisplayStreamFrame::DisplayGap);

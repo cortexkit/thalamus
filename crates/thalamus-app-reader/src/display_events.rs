@@ -14,6 +14,10 @@ pub enum DisplayInput {
     Gap,
     Reset,
     TurnStart,
+    /// A run started, with its rich UI stamp in the phone's shape when it carries one.
+    RunStart {
+        rich_ui: Option<Value>,
+    },
     TurnEnd,
 }
 
@@ -25,6 +29,7 @@ enum Effect {
     Gap,
     Reset,
     Start,
+    RunStart,
     End,
 }
 
@@ -40,7 +45,7 @@ const EVENT_NAMES: &[(&str, &str, Effect)] = &[
     ("control", "message_finished", Effect::Ignore),
     ("control", "tool_started", Effect::Ignore),
     ("control", "tool_finished", Effect::Ignore),
-    ("control", "run_started", Effect::Start),
+    ("control", "run_started", Effect::RunStart),
     ("control", "run_finished", Effect::End),
     ("control", "run_paused", Effect::End),
 ];
@@ -89,6 +94,11 @@ pub fn map(envelope: &Value) -> Option<DisplayInput> {
         Effect::Gap => Some(DisplayInput::Gap),
         Effect::Reset => Some(DisplayInput::Reset),
         Effect::Start => Some(DisplayInput::TurnStart),
+        // A malformed stamp is dropped, so the text streams unstamped, as a malformed
+        // stamp on a stored row is.
+        Effect::RunStart => Some(DisplayInput::RunStart {
+            rich_ui: event.get("rich_ui").and_then(crate::broca_entries::rich_ui),
+        }),
         Effect::End => Some(DisplayInput::TurnEnd),
     }
 }
@@ -147,6 +157,10 @@ pub(crate) mod test_support {
                     self.projection.start_display();
                     None
                 }
+                DisplayInput::RunStart { rich_ui } => {
+                    self.projection.start_run(rich_ui);
+                    None
+                }
                 DisplayInput::TurnEnd => {
                     self.flush();
                     self.projection.end_display();
@@ -190,6 +204,32 @@ mod tests {
     fn delta(mid: &str, text: &str) -> Value {
         json!({"kind":"display", "event":{"type":"text_delta", "mid":mid,
             "message_id":"", "delta":text}})
+    }
+
+    /// Text streamed in a stamped run carries the run's stamp, in a cold read and in the
+    /// incremental frames, in the phone's shape. A later run without a stamp streams
+    /// unstamped.
+    #[test]
+    fn a_stamped_runs_text_frames_carry_its_stamp_until_the_run_ends() {
+        let session = FakeSession::new("ses", 16);
+        let raw = json!({"dialect":"1.0", "catalog_digest":"a".repeat(64)});
+        let phone = json!({"dialect":"1.0", "catalogDigest":"a".repeat(64)});
+        session.ingest(
+            json!({"kind":"control", "event":{"type":"run_started", "run_id":"r1", "rich_ui":raw}}),
+        );
+        session.ingest(delta("m1", "hello"));
+        session.flush();
+        let cold = serde_json::to_value(session.projection.display_read(None)).unwrap();
+        assert_eq!(cold["frame"]["richUi"], phone, "{cold}");
+        let frames = serde_json::to_value(session.projection.display_read(Some(0))).unwrap();
+        assert_eq!(frames["frames"][0]["frame"]["richUi"], phone, "{frames}");
+        session.ingest(json!({"kind":"control", "event":{"type":"run_finished", "run_id":"r1"}}));
+        session.ingest(json!({"kind":"control", "event":{"type":"run_started", "run_id":"r2"}}));
+        session.ingest(delta("m2", "plain"));
+        session.flush();
+        let cold = serde_json::to_value(session.projection.display_read(None)).unwrap();
+        assert_eq!(cold["frame"]["chunk"], "plain", "{cold}");
+        assert!(cold["frame"].get("richUi").is_none(), "{cold}");
     }
 
     #[test]
@@ -247,7 +287,7 @@ mod tests {
             map(
                 &serde_json::json!({"kind":"control","runner_event":"run_started","event":{"type":"run_started","run_id":"r"}})
             ),
-            Some(DisplayInput::TurnStart)
+            Some(DisplayInput::RunStart { rich_ui: None })
         );
     }
 

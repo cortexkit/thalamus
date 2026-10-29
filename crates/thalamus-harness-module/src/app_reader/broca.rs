@@ -735,6 +735,10 @@ pub struct BrocaSource {
     display_targets: Mutex<Vec<(String, Weak<DisplayHub>)>>,
     live: watch::Sender<bool>,
     activity: Mutex<Option<(&'static str, i64)>>,
+    /// The rich UI stamp of the run the last head read found still running, in the
+    /// phone's shape. The feed subscribes from the live tail, so a run already going
+    /// when it attaches never replays its `run_started`; this seeds its stamp.
+    running_rich_ui: Mutex<Option<Value>>,
     mids: Mutex<HashSet<String>>,
     feed: tokio::sync::Mutex<Option<Feed>>,
     feed_live: AtomicBool,
@@ -790,6 +794,7 @@ impl BrocaSource {
             display_targets: Mutex::new(Vec::new()),
             live: watch::channel(false).0,
             activity: Mutex::new(None),
+            running_rich_ui: Mutex::new(None),
             mids: Mutex::new(HashSet::new()),
             feed: tokio::sync::Mutex::new(None),
             feed_live: AtomicBool::new(false),
@@ -886,6 +891,14 @@ impl BrocaSource {
         self.live.send_replace(true);
         self.bump();
         self.display_input(DisplayInput::Reset);
+        // Events queued since the subscribe come after this, so a run that started or
+        // ended after the cold read still sets or clears the stamp in order.
+        let running = self.running_rich_ui.lock().expect("Broca stamp").clone();
+        if let Some(rich_ui) = running {
+            self.display_input(DisplayInput::RunStart {
+                rich_ui: Some(rich_ui),
+            });
+        }
         let task = tokio::spawn(pump(self.clone(), stream, receiver));
         *feed = Some(Feed {
             users: users.clone(),
@@ -1002,6 +1015,17 @@ impl BrocaSource {
                 .and_then(|run| activity_for(Some(&run.state)))
                 .map(|activity| (activity, at))
         });
+        *self.running_rich_ui.lock().expect("Broca stamp") = meta
+            .last_run_rich_ui
+            .as_ref()
+            .filter(|_| {
+                meta.last_run_state
+                    .as_ref()
+                    .is_some_and(|run| activity_for(Some(&run.state)) == Some("busy"))
+            })
+            .and_then(|stamp| serde_json::to_value(stamp).ok())
+            .as_ref()
+            .and_then(thalamus_app_reader::broca_entries::rich_ui);
         // The contract's head is a durable snapshot, including the last run and
         // transcript update time. Include rendering policy as well: changing it
         // changes served rows even when the transcript itself is untouched.
@@ -2588,6 +2612,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_feed_attached_mid_run_seeds_the_running_runs_stamp() {
+        // The feed subscribes from the live tail, so a run already going replays no
+        // `run_started`; its stamp comes from the head the attach reads.
+        let route = FakeRoute::new();
+        route.head_extra.lock().unwrap().insert(
+            "last_run_rich_ui".into(),
+            json!({"dialect":"1.0", "catalog_digest":"a".repeat(64)}),
+        );
+        let source = BrocaSource::new(resolved(), route.clone());
+        let mut lease = source.acquire().await.unwrap();
+        assert_eq!(lease.events.recv().await.unwrap(), DisplayInput::Reset);
+        // The seed is sent before the feed task starts, so it is already queued.
+        assert_eq!(
+            lease.events.try_recv().ok(),
+            Some(DisplayInput::RunStart {
+                rich_ui: Some(json!({"dialect":"1.0", "catalogDigest":"a".repeat(64)}))
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_feed_attached_after_a_stamped_run_ended_seeds_no_stamp() {
+        let route = FakeRoute::new();
+        *route.run_state.lock().unwrap() = json!({"run_id":"r1", "state":"completed"});
+        route.head_extra.lock().unwrap().insert(
+            "last_run_rich_ui".into(),
+            json!({"dialect":"1.0", "catalog_digest":"a".repeat(64)}),
+        );
+        let source = BrocaSource::new(resolved(), route.clone());
+        let mut lease = source.acquire().await.unwrap();
+        assert_eq!(lease.events.recv().await.unwrap(), DisplayInput::Reset);
+        assert!(lease.events.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn controls_wake_history_update_activity_and_unknown_events_reset_display() {
         let route = FakeRoute::new();
         let source = BrocaSource::new(resolved(), route.clone());
@@ -2610,7 +2669,10 @@ mod tests {
         route
             .emit(json!({"kind":"control", "unit":{"type":"RunStarted", "run_id":"r2"}}))
             .await;
-        assert_eq!(lease.events.recv().await.unwrap(), DisplayInput::TurnStart);
+        assert_eq!(
+            lease.events.recv().await.unwrap(),
+            DisplayInput::RunStart { rich_ui: None }
+        );
         *route.run_state.lock().unwrap() = json!({"run_id":"r2", "state":"active"});
         route.updated_at.store(750, Ordering::Relaxed);
         source.head().await.unwrap();

@@ -109,16 +109,19 @@ fn the_history_and_head_decode_with_the_stamp() {
     assert!(head.last_run_rich_ui.is_some());
 }
 
-/// The `run_started` frame starts the live turn and keeps the feed.
+/// The `run_started` frame starts the live turn with the run's stamp, in the phone's
+/// shape, and keeps the feed.
 #[test]
 fn the_run_started_frame_starts_the_live_turn() {
     let bytes = serde_json::to_vec(&sample("run_started.json")).unwrap();
     let frame = decode_subscription_frame(&bytes).unwrap();
     let normalized = normalize(frame.clone()).unwrap();
-    assert!(matches!(
+    assert_eq!(
         display_events::map(&normalized),
-        Some(display_events::DisplayInput::TurnStart)
-    ));
+        Some(display_events::DisplayInput::RunStart {
+            rich_ui: Some(stamp())
+        })
+    );
     let source = BrocaSource::new(resolved(), FakeRoute::new());
     assert!(source.observe(frame));
 }
