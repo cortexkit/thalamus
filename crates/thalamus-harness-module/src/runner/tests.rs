@@ -804,6 +804,7 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
     assert!(decoded.declares("compaction") && decoded.declares("tags"));
     assert!(decoded.declares("structured_output"));
     assert!(decoded.declares("session_change"));
+    assert!(decoded.declares("call_identity"));
     for absent in ["input_token_cap", "model_view", "dispatch_attribution"] {
         assert!(!decoded.declares(absent), "{absent} declared");
     }
@@ -1207,9 +1208,10 @@ async fn reads_page_host_rows_verbatim_with_their_envelope_and_run_attribution()
     assert_eq!(messages[0]["role"], "user");
     assert_eq!(messages[1]["run"]["final"], true);
     assert_eq!(messages[0]["run"]["final"], false);
+    let native: Value = serde_json::from_str(&rows[1]).unwrap();
     assert_eq!(
         messages[1]["tool_calls"],
-        json!([{"tool_call_id": "call_1", "indeterminate": false}])
+        json!([{"tool_call_id": "call_1", "call_key": native["parts"][1]["id"], "indeterminate": false}])
     );
     assert!(page.get("next_from_ordinal").is_none());
     assert!(page["head"]["wal_seq"].is_u64());

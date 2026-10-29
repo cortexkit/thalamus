@@ -591,16 +591,13 @@ async fn optional_tool_times_decode_strictly_and_replay_without_substitutes() {
         .await;
         let frames = f.runner.poll(&mut stream).unwrap();
         assert_contract_frames(&frames);
-        let expected_start = LiveEvent::ToolStarted(ToolStarted::new(
-            "answer",
-            "native-call",
-            "read",
-            &arguments,
-            None,
-            start,
-        ));
-        let expected_end =
-            LiveEvent::ToolFinished(ToolFinished::new("answer", "native-call", "ok", 2, end));
+        let expected_start = LiveEvent::ToolStarted(
+            ToolStarted::new("answer", "native-call", "read", &arguments, None, start)
+                .with_call_key("call"),
+        );
+        let expected_end = LiveEvent::ToolFinished(
+            ToolFinished::new("answer", "native-call", "ok", 2, end).with_call_key("call"),
+        );
         let started = frames
             .iter()
             .find(|frame| frame["event"]["type"] == "tool_started")
@@ -689,4 +686,181 @@ async fn a_subscription_to_a_never_written_session_follows_its_first_lineage() {
             .any(|frame| frame["event"]["type"] == "run_started" && frame["event"]["run_id"] == run),
         "{frames:?}"
     );
+}
+
+#[tokio::test]
+async fn call_identity_siblings_and_reused_model_ids_agree_on_every_surface() {
+    let mut f = active().await;
+    let reference = owner().session_ref().unwrap();
+    let parent = f
+        .host
+        .session(|s| serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"].clone());
+    let run = f
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.live_runs::<RunRecord>())
+        .unwrap()[0]
+        .run_id
+        .clone();
+    let pin = format!("tp1:read:{}:1", "a".repeat(64));
+    let expected = [
+        ("step-one", "call_0", "prt_first"),
+        ("step-one", "call_1", "prt_sibling"),
+        ("step-two", "call_0", "prt_reused"),
+    ];
+    for (_, _, key) in expected {
+        WindowIngest::record_call_dispatch(f.runner.as_ref(), &reference, key, "aft", &pin)
+            .unwrap();
+    }
+    let mut live = f.runner.subscribe(&owner(), &json!({})).await.unwrap();
+    for (index, mid) in ["step-one", "step-two"].into_iter().enumerate() {
+        let parts: Vec<_> = expected.iter().filter(|(step, _, _)| *step == mid).map(|(_, id, key)| json!({"id":key,"type":"tool","tool":"read","callID":id,"state":{"status":"completed","input":{"path":key},"output":"ok"}})).collect();
+        f.host.push_raw(&json!({"info":{"id":mid,"role":"assistant","parentID":parent,"finish":if index == 0 { "tool-calls" } else { "stop" },"time":{"created":10 + index,"completed":11 + index}},"parts":parts}).to_string());
+    }
+    let read = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    let shown = f
+        .call(&owner(), "session.history", json!({"form":"display"}))
+        .await
+        .unwrap();
+    let calls = f
+        .call(&owner(), "run.tool_calls", json!({"run_id":run}))
+        .await
+        .unwrap();
+    let live_frames = f.runner.poll(&mut live).unwrap();
+    // Neither a restart nor a provider definition change may rewrite a dispatch pin.
+    assert!(WindowIngest::record_call_dispatch(
+        f.runner.as_ref(),
+        &reference,
+        "prt_first",
+        "aft",
+        "tp1:read:changed:2"
+    )
+    .is_err());
+    f.restart();
+    let mut replay = f
+        .runner
+        .subscribe(&owner(), &json!({"from":"start"}))
+        .await
+        .unwrap();
+    let replay_frames = f.runner.poll(&mut replay).unwrap();
+    for (mid, id, key) in expected {
+        let entry = read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["mid"] == mid)
+            .unwrap();
+        let attribution = entry["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["tool_call_id"] == id)
+            .unwrap();
+        assert_eq!(attribution["call_key"], key);
+        assert_eq!(attribution["dispatched_to"], "aft");
+        assert!(!entry["message"].to_string().contains("schema_pin"));
+        assert!(!entry["message"].to_string().contains("call_key"));
+        let row = shown["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["mid"] == mid)
+            .unwrap();
+        let part = row["row"]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["type"] == "tool_call" && p["tool_call_id"] == id)
+            .unwrap();
+        assert_eq!(part["call_key"], attribution["call_key"]);
+        assert_eq!(part["schema_pin"], pin);
+        assert!(
+            calls["calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["call_key"] == key && c["tool_call_id"] == id),
+            "{calls}"
+        );
+        for frames in [&live_frames, &replay_frames] {
+            for kind in ["tool_started", "tool_finished"] {
+                let event = frames
+                    .iter()
+                    .map(|f| &f["event"])
+                    .find(|e| e["type"] == kind && e["mid"] == mid && e["tool_call_id"] == id)
+                    .unwrap();
+                assert_eq!(event["call_key"], attribution["call_key"], "{event}");
+                assert_eq!(event["schema_pin"], pin);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn call_identity_pending_denied_and_runner_native_calls_have_no_pin() {
+    let f = active().await;
+    let reference = owner().session_ref().unwrap();
+    let message = json!({"parts":[
+        {"id":"prt_pending","type":"tool","callID":"pending","state":{"status":"pending"}},
+        {"id":"prt_denied","type":"tool","callID":"denied","state":{"status":"error","error":"THALAMUS_TOOL_REFUSED"}},
+        {"id":"prt_native","type":"tool","tool":"submit_result","callID":"native","state":{"status":"completed","input":{},"output":"ok"}}
+    ]});
+    let calls = f
+        .runner
+        .store
+        .snapshot(&reference, |tx| {
+            super::super::call_identity::attribution(tx, &message)
+        })
+        .unwrap();
+    assert!(calls[0].call_key.is_none());
+    assert_eq!(calls[1].call_key.as_deref(), Some("prt_denied"));
+    assert_eq!(calls[2].call_key.as_deref(), Some("prt_native"));
+    for key in ["prt_pending", "prt_denied", "prt_native"] {
+        assert!(f
+            .runner
+            .store
+            .snapshot(&reference, |tx| tx.call_dispatch(key))
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[tokio::test]
+async fn call_identity_display_presence_vectors() {
+    let f = active().await;
+    let reference = owner().session_ref().unwrap();
+    let vectors: Value =
+        serde_json::from_str(include_str!("../../test-vectors/call-identity.json")).unwrap();
+    for vector in vectors["calls"].as_array().unwrap() {
+        let part = json!({"id":vector["id"],"callID":vector["callID"],"tool":vector["tool"],"type":"tool","state":{"status":vector["status"],"input":{},"output":"ok","error":"denied"}});
+        if vector["dispatched"] == true {
+            WindowIngest::record_call_dispatch(
+                f.runner.as_ref(),
+                &reference,
+                vector["id"].as_str().unwrap(),
+                "aft",
+                vectors["provider_pin"].as_str().unwrap(),
+            )
+            .unwrap();
+        }
+        let message =
+            json!({"info":{"id":"answer","role":"assistant","time":{"created":1}},"parts":[part]});
+        let mut row = cortexkit_role_llm_runner::display::opencode_aisdk(&message, None).unwrap();
+        f.runner
+            .store
+            .snapshot(&reference, |tx| {
+                super::super::call_identity::display(tx, &message, &mut row)
+            })
+            .unwrap();
+        let row = serde_json::to_value(row).unwrap();
+        let call = row["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["type"] == "tool_call")
+            .unwrap();
+        for member in ["call_key", "schema_pin"] {
+            assert_eq!(call.get(member), vector["identity"].get(member), "{vector}");
+        }
+    }
 }

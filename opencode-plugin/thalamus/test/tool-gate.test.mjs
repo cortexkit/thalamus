@@ -11,7 +11,7 @@ import { connect } from "../shim/transport.mjs";
 import { createToolGate, validRecord, MAX_RECORD_BYTES } from "../shim/tool-gate.mjs";
 import { numberParts, cleanModelText, exposeModelText } from "../shim/tags.mjs";
 import { MAX_BYTES } from "../transport.mjs";
-import { envFor, fakeModule, httpServer, json } from "./helpers.mjs";
+import { envFor, fakeModule, httpServer, json, observeCall } from "./helpers.mjs";
 
 const SESSION = "ses_gate";
 const EPOCH = "6f1c2c1e-3a4b-4c5d-8e9f-0a1b2c3d4e5f";
@@ -134,6 +134,7 @@ const output = (args = { command: "printf PRIVATE" }) => ({ args });
 // the tool only when the hook did not throw (session/tools.ts:106). The model reads a
 // thrown error's message as the tool's result. `run` is the tool itself.
 async function opencodeTool(b, toolInput, toolOutput, run) {
+  observeCall(b, toolInput);
   let ran = false;
   try {
     await b.hooks["tool.execute.before"](toolInput, toolOutput);
@@ -159,6 +160,7 @@ function assertMarker(error, label) {
 // Calls the hook and reports how it settled within this same turn, before any
 // promise could resolve: returned (undefined, so nothing is awaited) or threw.
 function decideNow(b, toolInput = input(), toolOutput = output()) {
+  observeCall(b, toolInput);
   try {
     return { returned: b.hooks["tool.execute.before"](toolInput, toolOutput), threw: false };
   } catch (error) {
@@ -374,7 +376,7 @@ test("non_runner_session_keeps_the_module_preflight", async (t) => {
   assert.equal(outcome.ran, true);
   const hooks = legacy.requests.filter((r) => r.path === "/bridge/v2/hook");
   assert.equal(hooks.length, 1, "a non-runner session skipped the module preflight");
-  assert.deepEqual(hooks[0].body.payload, { tool: "bash", call_id: "call_gate", args: { command: "printf PRIVATE" } });
+  assert.deepEqual(hooks[0].body.payload, { tool: "bash", call_id: "prt_call_gate", args: { command: "printf PRIVATE" } });
 });
 
 test("invalid_reporter_is_exempt_in_a_runner_session_without_a_record", async (t) => {

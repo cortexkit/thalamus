@@ -798,13 +798,28 @@ async fn native_exchange(
                     json!({"error":"session_not_attached"}),
                 );
             };
+            let call_key = value["call_id"].as_str().expect("validated id");
+            let record = |module: &str, pin: &str| {
+                admitted
+                    .runner_session
+                    .as_deref()
+                    .map_or(Ok(()), |reference| {
+                        transport
+                            .record_call_dispatch(reference, call_key, module, pin)
+                            .map_err(|_| ())
+                    })
+            };
             let outcome = admitted
                 .lane
-                .execute(
+                .execute_identified(
                     runner,
                     session,
                     value["tool"].as_str().expect("validated tool"),
-                    value["call_id"].as_str().expect("validated id"),
+                    crate::native_tools::CallIdentity {
+                        tool_call_id: value["tool_call_id"].as_str().unwrap_or(call_key),
+                        call_key,
+                        record: Some(&record),
+                    },
                     value["args"].clone(),
                 )
                 .await;

@@ -3,7 +3,7 @@ import test from "node:test";
 import thalamus from "../index.mjs";
 import { createBridge, QUEUE_CAPACITY, SESSION_CAPACITY } from "../bridge.mjs";
 import { BRIDGE_PROTOCOLS, CAPABILITIES, DEADLINE_MS, MAX_BYTES, PLUGIN_VERSION, within } from "../transport.mjs";
-import { envFor, fakeModule, history, httpServer, json, tool } from "./helpers.mjs";
+import { envFor, fakeModule, history, httpServer, json, tool, observeCall } from "./helpers.mjs";
 import { deadlineControl } from "./deadline-control.mjs";
 
 function bridge(url, options = {}) {
@@ -50,7 +50,7 @@ async function runnerModuleFor(t) {
 }
 
 const send = (b, output = history()) => b.hooks["experimental.chat.messages.transform"]({}, output);
-const execute = (b, args = tool()) => b.hooks["tool.execute.before"](...args);
+const execute = (b, args = tool()) => { observeCall(b, args[0]); return b.hooks["tool.execute.before"](...args); };
 const modelRefusal = { message: "THALAMUS_MODEL_SEND_REFUSED", retryable: true };
 const toolRefusal = { message: "THALAMUS_TOOL_REFUSED", retryable: true };
 
@@ -133,7 +133,7 @@ test("admission on session start authenticates all calls and leaves admitted his
   assert.equal(new Set(module.requests.map((r) => r.body.request_id)).size, module.requests.length);
   const gates = module.requests.filter((r) => r.path === "/bridge/v2/hook");
   assert.deepEqual(gates[0].body.payload, { message_ids: ["msg_test"], message_count: 1 });
-  assert.deepEqual(gates[1].body.payload, { tool: "bash", call_id: "call_test", args: tool()[1].args });
+  assert.deepEqual(gates[1].body.payload, { tool: "bash", call_id: "prt_call_test", args: tool()[1].args });
   assert(!JSON.stringify(gates[0]).includes("PRIVATE_HISTORY"));
   assert.deepEqual(b.reports, []);
 });
@@ -300,7 +300,8 @@ test("unreachable module refuses both gates and reports observe failure", async 
   b.hooks["tool.execute.after"](...tool());
   await b.idle();
   assert.equal(b.reports[0].code, "THALAMUS_OBSERVE_FAILED");
-  assert.equal(b.stats().failed, 1);
+  // The assistant info, tool part and after-hook are three distinct observations.
+  assert.equal(b.stats().failed, 3);
 });
 
 for (const invalid of [

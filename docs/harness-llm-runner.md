@@ -29,7 +29,7 @@ management dialect is gone, and any method not listed here or in the
 |---|---|
 | major | `llm-runner/v1`, stability `alpha` |
 | ops | `role.describe`, `session.baseline`, `session.send`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls`, `session.resolve`, `session.user_command`, `session.user_command_status`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix` |
-| base capabilities | `transcript_reads`, `host_history`, `history_display`, `client_message_id`, `run_ops`, `run_status`, `held_calls`, `run_cancel`, `run_cancel_by_interrupt`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `live_events`, `plans`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `tags`, `compaction`, `tag_checkpoint`, `message_checkpoint`, `user_commands`, `attachments`, `adopt`, `structured_output`, `submit_streamed_siblings`, `structured_output_per_session`, `session_usage`, `head_sender`, `session_change`, `refresh_relaunch`, `rich_ui_stamp` |
+| base capabilities | `call_identity`, `transcript_reads`, `host_history`, `history_display`, `client_message_id`, `run_ops`, `run_status`, `held_calls`, `run_cancel`, `run_cancel_by_interrupt`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `live_events`, `plans`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `tags`, `compaction`, `tag_checkpoint`, `message_checkpoint`, `user_commands`, `attachments`, `adopt`, `structured_output`, `submit_streamed_siblings`, `structured_output_per_session`, `session_usage`, `head_sender`, `session_change`, `refresh_relaunch`, `rich_ui_stamp` |
 | conditional capabilities | `max_steps`, `max_output_tokens`, `no_tools`, each added only when the host reports that it enforces that limit |
 | `session_capabilities_from` | `admission` |
 | `max_bytes` | default 1 MiB, maximum 3 MiB |
@@ -39,7 +39,13 @@ management dialect is gone, and any method not listed here or in the
 | `extensions` | `["harness.host_start"]`. Not part of the role: it starts a head's host for an existing native OpenCode session and applies the head's plan, which `session.adopt` then confirms. |
 
 Not declared, and therefore refused: `input_token_cap`, `model_view`, `output_refs` and
-`dispatch_attribution`.
+`dispatch_attribution`. Finished calls carry their dispatch attribution, but unfinished
+assistant rows are not yet served by `session.read`, so the full attribution group is
+not declared.
+`call_identity` uses OpenCode's durable tool part id as `call_key`, never the model's
+reusable `callID`. Display history and live tool events (including replay) join the
+provider's frozen dispatch pin from the separate `runner_call_identity` v1 namespace;
+runner-native and undispatched calls have no pin. Stored message bodies are unchanged.
 `compaction` is declared together with the `tags` group it requires (see
 [Hosting a compaction provider](#hosting-a-compaction-provider)).
 The base groups and ops above match `runner.rs::GROUPS` and `OPS`;
@@ -789,7 +795,8 @@ the member, before any send is recorded. There is no generic fallback to `queue`
 | `run_status` | served | `run.status` |
 | `run_cancel` | served | Immediate `now` only; no advertised `at` metadata |
 | `run_cancel_by_interrupt` | served | A sender the current plan names with `interrupt` may cancel the session's run, `now` only; any other point from it is refused `scope_owner_mismatch` |
-| `dispatch_attribution` | refused | Per-call dispatch keys/providers are not exposed by the host reader |
+| `dispatch_attribution` | refused | Finished calls expose durable keys and recorded providers, but session.read does not yet expose unfinished assistant rows |
+| `call_identity` | supported | Display tool calls and live tool events carry the attribution key and the provider pin recorded at dispatch, never a later catalog pin |
 | `streaming` | served | Durable subscription cursors |
 | `live_events` | served | Typed lifecycle controls, coalesced display deltas and mid-turn attach replay |
 | `model_view` | later | Served with the views wiring; `view: model` currently refuses naming `view` |
@@ -1084,10 +1091,10 @@ real external adapter described above; no passed/failed live verdict is claimed.
 | `run_result_completed_no_text_is_empty` | unverified | Real daemon route; scripted model and conformance_echo provider |
 | `run_attribution_per_message` | unverified | Real daemon route; scripted model and conformance_echo provider; held tool and independent native unattributable-row fixture |
 | `run_result_interrupted_not_cancelled` | unverified | Real daemon route; scripted model and conformance_echo provider; actual process kill at DispatchIntent |
-| `dispatched_to_per_call` | not applicable | dispatch_attribution is undeclared; native dispatch-intent journal and held provider required before enabling |
-| `indeterminate_until_closed` | not applicable | dispatch_attribution is undeclared; native dispatch-intent journal and held provider required before enabling |
-| `sibling_calls_distinct_call_keys` | not applicable | dispatch_attribution is undeclared; native dispatch-intent journal and held provider required before enabling |
-| `recurring_model_id_distinct_call_keys` | not applicable | dispatch_attribution is undeclared; native dispatch-intent journal and held provider required before enabling |
+| `dispatched_to_per_call` | not applicable | dispatch_attribution is undeclared; unfinished session.read attribution remains unavailable |
+| `indeterminate_until_closed` | not applicable | dispatch_attribution is undeclared; unfinished session.read attribution remains unavailable |
+| `sibling_calls_distinct_call_keys` | not applicable | dispatch_attribution is undeclared; unfinished session.read attribution remains unavailable |
+| `recurring_model_id_distinct_call_keys` | not applicable | dispatch_attribution is undeclared; unfinished session.read attribution remains unavailable |
 | `subscribe_from_head_no_gap_no_duplicate` | unverified | Real daemon route; scripted model and conformance_echo provider |
 | `send_id_retry_same_answer` | unverified | Real daemon route; scripted model and conformance_echo provider |
 | `send_id_retry_settled_same_answer` | unverified | Real daemon route; scripted model and conformance_echo provider |
@@ -1102,8 +1109,8 @@ real external adapter described above; no passed/failed live verdict is claimed.
 | `resend_steer_delivered_stable` | unverified | Real daemon route; scripted model and conformance_echo provider |
 | `crash_at_Admitted` | unverified | Real daemon route; scripted model and conformance_echo provider; actual process kill at Admitted |
 | `crash_at_SendRecorded` | unverified | Real daemon route; scripted model and conformance_echo provider; actual process kill at SendRecorded |
-| `crash_at_StepRecorded` | not applicable | dispatch_attribution is undeclared; native dispatch-intent journal and held provider required before enabling |
-| `crash_at_DispatchIntent` | not applicable | dispatch_attribution is undeclared; native dispatch-intent journal and held provider required before enabling |
+| `crash_at_StepRecorded` | not applicable | dispatch_attribution is undeclared; unfinished session.read attribution remains unavailable |
+| `crash_at_DispatchIntent` | not applicable | dispatch_attribution is undeclared; unfinished session.read attribution remains unavailable |
 | `crash_at_ToolResultRecorded` | unverified | Real daemon route; scripted model and conformance_echo provider; actual process kill at ToolResultRecorded |
 | `crash_at_Terminal` | unverified | Real daemon route; scripted model and conformance_echo provider; actual process kill at Terminal |
 | `retention_honoured` | unverified | Real daemon route; scripted model and conformance_echo provider; inspect durable deletion/stores and every advertised export; clock or bounded real waits |

@@ -30,6 +30,17 @@ pub(super) use unreadable;
 // complete that ownership cycle; only an in-flight ingest may retain the runner.
 #[async_trait]
 impl WindowIngest for std::sync::Weak<Runner> {
+    fn record_call_dispatch(
+        &self,
+        session: &str,
+        key: &str,
+        module: &str,
+        pin: &str,
+    ) -> Result<(), &'static str> {
+        self.upgrade()
+            .ok_or("shim_unavailable")?
+            .record_call_dispatch(session, key, module, pin)
+    }
     async fn events(
         &self,
         session: &str,
@@ -526,6 +537,17 @@ impl Runner {
 
 #[async_trait]
 impl WindowIngest for Runner {
+    fn record_call_dispatch(
+        &self,
+        session: &str,
+        key: &str,
+        module: &str,
+        pin: &str,
+    ) -> Result<(), &'static str> {
+        self.store
+            .write(session, |tx| tx.record_call_dispatch(key, module, pin))
+            .map_err(unreadable!())
+    }
     async fn events(
         &self,
         session: &str,

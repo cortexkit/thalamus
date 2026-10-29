@@ -19,6 +19,9 @@ pub const NEWEST_CUT: &str = "@setup-newest@";
 
 #[derive(Default)]
 pub struct State {
+    pub dispatch_pins: BTreeMap<String, Option<String>>,
+    pub changed_tool_definition: bool,
+    pub denied_call_sessions: std::collections::BTreeSet<String>,
     pub held: BTreeMap<String, held::HeldScript>,
     pub sessions: BTreeMap<String, String>,
     pub scripts: BTreeMap<String, Script>,
@@ -424,6 +427,22 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                 }
             }
         }
+    } else if request.url() == "/tool-definition" {
+        use cortexkit_role_llm_runner_conformance::call_identity::{
+            CHANGED_DEFINITION, DISPATCHED_DEFINITION,
+        };
+        let definition = if shared.0.lock().unwrap().changed_tool_definition {
+            CHANGED_DEFINITION
+        } else {
+            DISPATCHED_DEFINITION
+        };
+        let schema = definition.input_schema();
+        let digest = cortexkit_role_tool_provider::catalog::schema_digest(&schema).unwrap();
+        Ok((
+            json!({"input_schema":schema,"schema_digest":digest,"semantics":definition.semantics})
+                .to_string(),
+            "application/json",
+        ))
     } else if request.url() == "/tool" {
         let arguments = body
             .get("native_call")
@@ -431,6 +450,12 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
             .unwrap_or(&body);
         let key = arguments.to_string();
         let mut state = shared.0.lock().unwrap();
+        state.dispatch_pins.insert(
+            key.clone(),
+            body["native_call"]["schema_pin"]
+                .as_str()
+                .map(str::to_owned),
+        );
         *state.counts.entry(key.clone()).or_default() += 1;
         shared.1.notify_all();
         if let Some(answer) = held::first(&mut state, &body) {
@@ -787,7 +812,31 @@ fn loopback_model_survives_idle_windows_and_executes_scripted_tool_results() {
         json!({"model":"script-0","messages":[{"role":"user","content":"start"}],"stream":true})
     )
     .contains("conformance_echo"));
-    assert!(post("/tool", args.clone()).contains("exact-result"));
+    use cortexkit_role_llm_runner_conformance::call_identity::{
+        CHANGED_DEFINITION, DISPATCHED_DEFINITION,
+    };
+    let before = post("/tool-definition", json!({}));
+    let before: Value = serde_json::from_str(before.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(before["input_schema"], DISPATCHED_DEFINITION.input_schema());
+    assert!(post(
+        "/tool",
+        json!({"native_call":{"arguments":args,"schema_pin":DISPATCHED_DEFINITION.schema_pin}})
+    )
+    .contains("exact-result"));
+    assert_eq!(
+        model.shared.0.lock().unwrap().dispatch_pins[&args.to_string()].as_deref(),
+        Some(DISPATCHED_DEFINITION.schema_pin)
+    );
+    model.shared.0.lock().unwrap().changed_tool_definition = true;
+    let changed = post("/tool-definition", json!({}));
+    let changed: Value = serde_json::from_str(changed.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(changed["input_schema"], CHANGED_DEFINITION.input_schema());
+    assert_ne!(before["schema_digest"], changed["schema_digest"]);
+    assert_eq!(changed["semantics"], 2);
+    assert_eq!(
+        model.shared.0.lock().unwrap().dispatch_pins[&args.to_string()].as_deref(),
+        Some(DISPATCHED_DEFINITION.schema_pin)
+    );
     assert_eq!(model.shared.0.lock().unwrap().counts[&args.to_string()], 1);
     assert_eq!(model.shared.0.lock().unwrap().requests.len(), 1);
 }

@@ -632,11 +632,13 @@ impl Runner {
                 time: &row.time,
                 written_at: stored.written_at,
                 delivered_as,
-                tool_calls: row
-                    .tool_calls
-                    .iter()
-                    .map(ToolCallAttribution::new)
-                    .collect(),
+                tool_calls: self.store.snapshot(session_ref, |tx| {
+                    super::call_identity::attribution(
+                        tx,
+                        &serde_json::from_str(row.raw.get())
+                            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    )
+                })?,
                 run,
                 rich_ui,
                 tags,
@@ -918,14 +920,9 @@ impl Runner {
             time: &base["info"]["time"],
             written_at: found.written_at,
             delivered_as,
-            tool_calls: base["parts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|p| p["type"] == "tool")
-                .filter_map(|p| p["callID"].as_str())
-                .map(ToolCallAttribution::new)
-                .collect(),
+            tool_calls: self.store.snapshot(session_ref, |tx| {
+                super::call_identity::attribution(tx, base)
+            })?,
             run,
             rich_ui,
             tags,

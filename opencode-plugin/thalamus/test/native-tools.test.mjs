@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createBridge } from "../bridge.mjs";
-import { fakeModule, envFor, history, json } from "./helpers.mjs";
+import { fakeModule, envFor, history, json, observeCall } from "./helpers.mjs";
 
 const tools = [{ module_id: "aft", name: "bash", description: "Owner's exact bash description", input_schema: {
   type: "object", properties: { command: { type: "string", description: "command bytes" }, wait: { type: "boolean" } },
@@ -20,6 +20,13 @@ async function fixture(t, decide = () => ({}), catalogTools = tools, heldCalls =
   t.after(() => module.close());
   const bridge = createBridge({ env: { ...envFor(module.url), THALAMUS_NATIVE_TOOLS: "true" }, report() {} });
   await bridge.initializeNativeTools();
+  for (const definition of Object.values(bridge.hooks.tool ?? {})) {
+    const execute = definition.execute;
+    definition.execute = (args, context) => {
+      observeCall(bridge, context);
+      return execute(args, context);
+    };
+  }
   return { module, bridge };
 }
 
@@ -31,10 +38,33 @@ test("native plugin executes only through authenticated module", async (t) => {
   assert.equal(calls.length, 1, "plugin bypassed module execution");
   assert.equal(calls[0].headers.authorization, "Bearer private-test-token");
   assert.deepEqual(calls[0].body.args, { command: "printf probe", wait: true });
-  assert.equal(calls[0].body.call_id, "call_exact");
+  assert.equal(calls[0].body.call_id, "prt_call_exact");
+  assert.equal(calls[0].body.tool_call_id, "call_exact");
   assert.equal(calls[0].body.session_id, "ses_host");
   const admission = module.requests.find((r) => r.path.endsWith("/admit"));
   assert.equal(admission.body.capabilities.native_tools, true);
+});
+
+test("sibling calls and a reused model id dispatch their own durable part keys", async (t) => {
+  const module = await fakeModule((request) => request.url.endsWith("/catalog")
+    ? { catalog: { tools, fallback_ms: 120_000, relay_margin_ms: 10 } }
+    : { result: { outcome: "completed", result: "ok" } });
+  t.after(() => module.close());
+  const bridge = createBridge({ env: { ...envFor(module.url), THALAMUS_NATIVE_TOOLS: "true" }, report() {} });
+  await bridge.initializeNativeTools();
+  const first = { sessionID: "ses_keys", callID: "call_0" };
+  const sibling = { sessionID: "ses_keys", callID: "call_1" };
+  observeCall(bridge, first, "prt_first", "msg_first_step");
+  observeCall(bridge, sibling, "prt_sibling", "msg_first_step");
+  await Promise.all([bridge.hooks.tool.bash.execute({}, first), bridge.hooks.tool.bash.execute({}, sibling)]);
+  observeCall(bridge, first, "prt_reused", "msg_second_step");
+  await bridge.hooks.tool.bash.execute({}, first);
+  const sent = module.requests.filter((request) => request.path.endsWith("/execute")).map((request) => request.body);
+  assert.deepEqual(sent.map((call) => [call.call_id, call.tool_call_id]).sort(), [
+    ["prt_first", "call_0"], ["prt_reused", "call_0"], ["prt_sibling", "call_1"],
+  ]);
+  await assert.rejects(bridge.hooks.tool.bash.execute({}, { ...first, callID: "missing" }), { code: "tool_part_not_found" });
+  assert.equal(module.requests.filter((request) => request.path.endsWith("/execute")).length, 3);
 });
 
 test("native definitions remain owner-exact across model steps and outage", async (t) => {
@@ -160,6 +190,7 @@ test("a module refusing a call's size fails the tool rather than returning a res
   t.after(() => module.close());
   const bridge = createBridge({ env: { ...envFor(module.url), THALAMUS_NATIVE_TOOLS: "true" }, report() {} });
   await bridge.initializeNativeTools();
+  observeCall(bridge, { sessionID: "ses_host", callID: "call_refused" });
   await assert.rejects(
     bridge.hooks.tool.read.execute({ filePath: "x" }, { sessionID: "ses_host", callID: "call_refused" }),
     (error) => error.code === "http_status",

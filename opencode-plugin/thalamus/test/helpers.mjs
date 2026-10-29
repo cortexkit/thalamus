@@ -68,3 +68,13 @@ export function history(sessionID = "ses_test") {
 export function tool(sessionID = "ses_test") {
   return [{ sessionID, tool: "bash", callID: "call_test" }, { args: { command: "printf PRIVATE_ARGS" } }];
 }
+
+// OpenCode saves and announces the assistant's tool part before its execute hook.
+export function observeCall(bridge, input, partID = typeof input.callID === "string" && /^[\x21-\x7e]{1,200}$/.test(input.callID) ? `prt_${input.callID}` : "prt_fixture", mid = "msg_tool_step") {
+  const sessionID = input.sessionID;
+  bridge.hooks.event({ event: { type: "message.updated", properties: { info: { id: mid, sessionID, role: "assistant" } } } });
+  bridge.hooks.event({ event: { type: "message.part.updated", properties: { part: {
+    id: partID, messageID: mid, sessionID, type: "tool", tool: input.tool ?? "bash", callID: input.callID,
+    state: { status: "pending", input: {} },
+  } } } });
+}

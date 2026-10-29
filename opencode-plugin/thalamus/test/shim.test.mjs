@@ -6,7 +6,7 @@ import { createShim, NOT_EXECUTED, REFUSAL_REASON, SYSTEM } from "../shim/index.
 import { connect, shimEnvelope, shimExchange } from "../shim/transport.mjs";
 import { STOCK_TITLE_PROMPT } from "../opencode-title.mjs";
 import { compile, render } from "../shim/view.mjs";
-import { envFor, httpServer, json } from "./helpers.mjs";
+import { envFor, httpServer, json, observeCall } from "./helpers.mjs";
 import { createWindow } from "../shim/window.mjs";
 import { createCost } from "../shim/cost.mjs";
 import { numberParts as windowNumbers, exposeModelText as windowExposeModelText } from "../shim/tags.mjs";
@@ -575,7 +575,10 @@ test("runner final step refuses its tool calls with the never-executed result", 
   });
   const b = createBridge({ env: envFor(module.url), report: () => {} });
   t.after(() => b.hooks.event({ event: { type: "session.deleted", properties: { info: { id: SESSION } } } }));
-  const call = async () => b.hooks["tool.execute.before"]({ sessionID: SESSION, tool: "bash", callID: "call_1" }, { args: { command: "true" } });
+  const call = async () => {
+    observeCall(b, { sessionID: SESSION, tool: "bash", callID: "call_1" });
+    return b.hooks["tool.execute.before"]({ sessionID: SESSION, tool: "bash", callID: "call_1" }, { args: { command: "true" } });
+  };
   const gates = () => module.requests.filter((r) => r.path === "/bridge/v2/hook").length;
   await b.hooks["experimental.chat.messages.transform"]({}, { messages: history(["m1"]) });
   await call();

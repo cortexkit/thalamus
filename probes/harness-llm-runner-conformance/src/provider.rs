@@ -294,6 +294,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 if id != "conformance-tools" {
                     catalog["tools"] = json!([]);
                 } else {
+                    match post("/tool-definition", &json!({})).await {
+                        Ok((true, definition)) => {
+                            for field in ["input_schema", "schema_digest", "semantics"] {
+                                catalog["tools"][0][field] = definition[field].clone();
+                            }
+                        }
+                        _ => return,
+                    }
                     catalog["capabilities"] = json!({"late_results":true});
                     catalog["tools"][0]["result_format"] = json!(
                         cortexkit_role_tool_provider::result::ResultFormat::ToolResultV1.as_str()

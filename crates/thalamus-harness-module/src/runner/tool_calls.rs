@@ -50,13 +50,15 @@ fn never_executed(part: &Value) -> bool {
 }
 
 fn call(part: &Value, outcome: &str, ordinal: u64) -> RunToolCall {
-    RunToolCall::new(
+    let mut call = RunToolCall::new(
         part["callID"].as_str().unwrap_or_default(),
         part["tool"].as_str().unwrap_or_default(),
         part["state"].get("input").cloned().unwrap_or(Value::Null),
         outcome,
         ordinal,
-    )
+    );
+    call.call_key = super::call_identity::key(part).map(str::to_owned);
+    call
 }
 
 /// The calls of a finished row the runner has ingested, at transcript `ordinal`.
@@ -168,12 +170,33 @@ impl Runner {
         let mut picked = Vec::new();
         let mut bytes = 0;
         for call in run.calls.iter().skip(start).take(limit) {
-            let size = serde_json::to_vec(call).expect("call is JSON").len();
+            let mut call = call.clone();
+            // Calls stored by an older build did not keep the part id in their
+            // sidecar. Recover it from that call's own immutable entry, not its
+            // model id, which may name a different step as well.
+            if call.call_key.is_none() {
+                call.call_key = self.store.snapshot(&session_ref, |tx| {
+                    let Some(entry) = tx.entry_at(&session.lineage, call.ordinal)? else {
+                        return Ok(None);
+                    };
+                    let value: Value = serde_json::from_str(&entry.raw)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                    Ok(value["parts"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|p| p["type"] == "tool")
+                        .nth(call.position.unwrap_or(0) as usize)
+                        .and_then(super::call_identity::key)
+                        .map(str::to_owned))
+                })?;
+            }
+            let size = serde_json::to_vec(&call).expect("call is JSON").len();
             if !picked.is_empty() && bytes + size > MAX_BYTES_DEFAULT as usize {
                 break;
             }
             bytes += size;
-            picked.push(call.clone());
+            picked.push(call);
         }
         // The page is measured as the frame carries it: wrapped in the reply envelope,
         // encoded again, with the frame header. A page over the frame drops its last call

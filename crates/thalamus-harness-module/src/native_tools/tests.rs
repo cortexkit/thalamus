@@ -477,6 +477,9 @@ async fn native_execution_uses_the_exact_owner_deadline() {
                 return Ok(catalog(25));
             }
             assert_eq!(body["name"], "bash");
+            assert_eq!(body["call_key"], "prt_deadline");
+            assert_eq!(body["tool_call_id"], "call_deadline");
+            assert_eq!(body["schema_pin"], format!("tp1:bash:{}:1", "a".repeat(64)));
             assert_eq!(budget, Duration::from_millis(25));
             self.0.notify_one();
             std::future::pending().await
@@ -588,11 +591,20 @@ async fn native_execution_uses_the_exact_owner_deadline() {
             harness: HarnessIdentity::Opencode,
         },
     };
-    let execution = lane.execute(
+    let recorded = std::sync::Mutex::new(None);
+    let record = |module: &str, pin: &str| {
+        *recorded.lock().unwrap() = Some((module.to_owned(), pin.to_owned()));
+        Ok(())
+    };
+    let execution = lane.execute_identified(
         runner,
         session,
         "bash",
-        "call_deadline",
+        CallIdentity {
+            tool_call_id: "call_deadline",
+            call_key: "prt_deadline",
+            record: Some(&record),
+        },
         json!({"command":"hold","wait":true}),
     );
     tokio::pin!(execution);
@@ -600,6 +612,10 @@ async fn native_execution_uses_the_exact_owner_deadline() {
     let notified = entered.notified();
     tokio::pin!(notified);
     assert_eq!(futures_util::poll!(&mut notified), Poll::Ready(()));
+    assert_eq!(
+        *recorded.lock().unwrap(),
+        Some(("aft".into(), format!("tp1:bash:{}:1", "a".repeat(64))))
+    );
     tokio::time::advance(Duration::from_millis(24)).await;
     assert!(futures_util::poll!(&mut execution).is_pending());
     tokio::time::advance(Duration::from_millis(1)).await;

@@ -15,6 +15,7 @@ pub(crate) mod compaction;
 mod compaction_source;
 mod part_identity;
 // Test-only crash points for the conformance kit; see the module's doc.
+mod call_identity;
 #[cfg(feature = "runner-crash-hooks")]
 pub(crate) mod crash_hook;
 mod delivery;
@@ -142,6 +143,7 @@ fn wake_on_outcome(wake: Arc<tokio::sync::Notify>) -> thalamus_harness::ledger::
 
 /// The capability groups this runner declares.
 pub const GROUPS: &[&str] = &[
+    groups::CALL_IDENTITY,
     groups::TRANSCRIPT_READS,
     groups::HOST_HISTORY,
     groups::HISTORY_DISPLAY,

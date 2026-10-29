@@ -725,21 +725,22 @@ impl Runner {
         let encode = |page: &HistoryPage| -> Result<String, Refusal> {
             if request.form() == HistoryForm::Display {
                 let display = DisplayPage::from_history(page, |entry| {
-                    display::opencode_aisdk(&entry.message, request.limits.as_ref()).map(
-                        |mut row| {
-                            let (sender, client_message_id) =
-                                senders.get(&entry.mid).cloned().unwrap_or_default();
-                            row.sender = sender;
-                            row.client_message_id = client_message_id;
-                            if entry.message["info"]["role"] == "assistant" {
-                                row.rich_ui = entry
-                                    .run
-                                    .as_ref()
-                                    .and_then(|run| stamps.get(&run.run_id).cloned().flatten());
-                            }
-                            row
-                        },
-                    )
+                    let mut row = display::opencode_aisdk(&entry.message, request.limits.as_ref())
+                        .map_err(|_| Refusal::transient("host display projection unavailable"))?;
+                    let (sender, client_message_id) =
+                        senders.get(&entry.mid).cloned().unwrap_or_default();
+                    row.sender = sender;
+                    row.client_message_id = client_message_id;
+                    if entry.message["info"]["role"] == "assistant" {
+                        row.rich_ui = entry
+                            .run
+                            .as_ref()
+                            .and_then(|run| stamps.get(&run.run_id).cloned().flatten());
+                    }
+                    self.store.snapshot(&reference, |tx| {
+                        super::call_identity::display(tx, &entry.message, &mut row)
+                    })?;
+                    Ok::<_, Refusal>(row)
                 })
                 .map_err(|_| Refusal::transient("host display projection unavailable"))?;
                 serde_json::to_string(&display)
@@ -2009,7 +2010,18 @@ mod tests {
                 params["limits"] = serde_json::to_value(limits).unwrap();
             }
             let page = f.page(params).await.unwrap();
-            let expected = display::opencode_aisdk(&row, limits.as_ref()).unwrap();
+            let mut expected = display::opencode_aisdk(&row, limits.as_ref()).unwrap();
+            for (part, key) in expected
+                .parts
+                .iter_mut()
+                .filter_map(|part| match part {
+                    display::DisplayPart::ToolCall(call) => Some(call),
+                    _ => None,
+                })
+                .zip(["ok", "err"])
+            {
+                part.call_key = Some(key.into());
+            }
             assert_eq!(
                 page["messages"][0]["row"],
                 serde_json::to_value(expected).unwrap()

@@ -545,6 +545,16 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
   }
 
   return {
+    // OpenCode's model id is unique only within the assistant message. The durable
+    // tool part id names the call even when a provider reuses its model id later.
+    callKey(sessionID, callID) {
+      const parts = sessions.get(sessionID)?.observed?.parts ?? [];
+      const matches = parts.filter((part) => part.type === "tool" && part.callID === callID);
+      if (matches.length !== 1 || typeof matches[0].id !== "string" || !/^[\x21-\x7e]{1,256}$/.test(matches[0].id)) {
+        throw failure("tool_part_not_found");
+      }
+      return matches[0].id;
+    },
     message(settings, input, output) {
       const sessionID = input?.sessionID;
       const info = output?.message;
@@ -671,7 +681,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       const info = event?.properties?.info;
       const part = event?.properties?.part;
       let state = sessions.get(sessionID);
-      if (!state && managed && type === "message.updated" && info?.role === "assistant") {
+      if (!state && type === "message.updated" && info?.role === "assistant") {
         // The assistant's first info event precedes the transform, whose input
         // contains only older history. Keep that one active message for tool events.
         state = { view: null, limits: null, tail: Promise.resolve() };
