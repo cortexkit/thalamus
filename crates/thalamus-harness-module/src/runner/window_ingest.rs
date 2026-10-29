@@ -95,6 +95,11 @@ impl Runner {
             }
             message.digest = store::transcript::digest(&value);
             message.message = value;
+            // The plugin sent a placeholder with no parts, so any model digest it
+            // reported describes that placeholder, not the message stored here. Kept,
+            // it would never match the host's copy at the next host start, and that
+            // check would open a new history line for an unchanged message.
+            message.model_digest = None;
         }
         // A restart can replay a persisted landing before the queued carrier batch
         // reached the module. Recover that one named message, never the host list.

@@ -1558,3 +1558,48 @@ async fn stored_model_digests_come_back_on_open_and_a_resync_replaces_them() {
     let open = f.runner.open(&key()).await.unwrap();
     assert_eq!(open.fields["frozen_digests"]["tool-step"], json!(second));
 }
+
+/// A point read replaces the plugin's placeholder (a final answer that never reached
+/// another transform, sent with no parts) with the host's copy. A model digest the
+/// placeholder carried describes the placeholder, so the runner keeps none for that
+/// message, and the next host start never compares the host's copy against it.
+#[tokio::test]
+async fn a_point_read_message_keeps_no_model_digest_from_its_placeholder() {
+    let f = fixture();
+    let (_, parent) = active(&f).await;
+    let reply = tool_message(&parent, true);
+    f.host.push_raw(&reply.to_string());
+    let placeholder = json!({"info": reply["info"], "parts": []});
+    let lineage = f.runner.session(&key()).unwrap().unwrap().lineage;
+    f.runner
+        .batch(
+            &key(),
+            Batch {
+                lineage,
+                base: None,
+                messages: vec![Message {
+                    live: false,
+                    point_read: true,
+                    mid: "tool-step".into(),
+                    digest: store::transcript::digest(&placeholder),
+                    model_digest: Some("c".repeat(64)),
+                    message: placeholder,
+                    tags: vec![],
+                    tag_rendered: Some(false),
+                }],
+                steps: vec![],
+                refusal: None,
+                resync: None,
+            },
+        )
+        .await
+        .unwrap();
+    let open = f.runner.open(&key()).await.unwrap();
+    assert!(
+        open.fields
+            .get("frozen_digests")
+            .is_none_or(|digests| digests.get("tool-step").is_none()),
+        "a point-read message kept its placeholder's digest: {:?}",
+        open.fields.get("frozen_digests")
+    );
+}

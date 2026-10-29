@@ -66,6 +66,23 @@ test("a_new_native_removal_survives_an_earlier_resync_reopening_the_lineage", as
   } finally { queue.close(); }
 });
 
+// A point read's placeholder has no parts: the module stores the host's copy instead,
+// so a digest of the placeholder would describe neither, and the next host start would
+// see a change that never happened.
+test("a_point_read_placeholder_carries_no_model_digest", async () => {
+  const { queue, calls } = fixture();
+  const finished = message("finished");
+  const placeholder = { mid: "final", digest: "digest", tags: [], point_read: true, message: { info: { id: "final" }, parts: [] } };
+  const messages = [finished, placeholder];
+  queue.enqueue({ messages, replay: replayOf(messages) });
+  await queue.idle();
+  const sent = new Map(calls.flatMap((batch) => batch.messages).map((entry) => [entry.mid, entry]));
+  assert.equal(typeof sent.get("finished").model_digest, "string");
+  assert.equal(sent.get("final").point_read, true);
+  assert.equal(sent.get("final").model_digest, undefined, "a point read's placeholder carried a model digest");
+  queue.close();
+});
+
 test("step_serializes_nothing", async () => {
   // This counter records serialization in the hook and drain separately.
   const cost = createCost();
