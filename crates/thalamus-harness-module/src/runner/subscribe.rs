@@ -275,6 +275,9 @@ pub(super) struct DisplayState {
     sender: tokio::sync::broadcast::Sender<Value>,
     parts: BTreeMap<(String, String), Value>,
     active: std::collections::BTreeSet<String>,
+    /// Messages a `message.updated` named as not the model's (a user's own message):
+    /// their parts never stream, until the message is finished into history.
+    not_assistant: std::collections::BTreeSet<String>,
     source: Option<(String, u64)>,
 }
 impl Default for DisplayState {
@@ -283,6 +286,7 @@ impl Default for DisplayState {
             sender: tokio::sync::broadcast::channel(256).0,
             parts: BTreeMap::new(),
             active: Default::default(),
+            not_assistant: Default::default(),
             source: None,
         }
     }
@@ -327,12 +331,16 @@ impl DisplayState {
         let props = &event["properties"];
         match event["type"].as_str().unwrap_or("") {
             "message.updated" => {
-                if props["info"]["role"] == "assistant"
-                    && props["info"]["time"]["completed"].is_null()
-                {
-                    if let Some(mid) = props["info"]["id"].as_str() {
-                        self.active.insert(mid.to_owned());
-                    }
+                let Some(mid) = props["info"]["id"].as_str() else {
+                    return;
+                };
+                if props["info"]["role"] != "assistant" {
+                    // The live display streams only what the model writes. A user's own
+                    // message reaches readers through the transcript, and display frames
+                    // carry no role, so its text must never stream as if the model wrote it.
+                    self.not_assistant.insert(mid.to_owned());
+                } else if props["info"]["time"]["completed"].is_null() {
+                    self.active.insert(mid.to_owned());
                 }
             }
             "message.part.updated" => {
@@ -345,7 +353,7 @@ impl DisplayState {
                 ) else {
                     return;
                 };
-                if !matches!(kind, "text" | "reasoning") {
+                if !matches!(kind, "text" | "reasoning") || self.not_assistant.contains(mid) {
                     return;
                 }
                 self.active.insert(mid.to_owned());
@@ -376,7 +384,7 @@ impl DisplayState {
                 ) else {
                     return;
                 };
-                if props["field"] != "text" {
+                if props["field"] != "text" || self.not_assistant.contains(mid) {
                     return;
                 }
                 if let Some(whole) = self.parts.get_mut(&(mid.to_owned(), part.to_owned())) {
@@ -632,6 +640,7 @@ impl Runner {
     pub(super) fn finish_display(&self, session: &str, mid: &str, message: &Value) {
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(state) = states.get_mut(session) {
+            state.not_assistant.remove(mid);
             let parts = state.parts.len();
             let was_live = state.active.remove(mid);
             state.parts.retain(|(message, _), _| message != mid);
@@ -832,6 +841,27 @@ mod display_state_tests {
         assert_eq!(frames.try_recv().unwrap()["type"], "text_delta");
         state.observe(&part("third", 1, "again"));
         assert_eq!(frames.try_recv().unwrap()["type"], "display_reset");
+    }
+
+    /// A user's own message never streams on the live display: display frames carry no
+    /// role, so a reader would draw its text as the model's.
+    #[test]
+    fn a_user_message_never_streams_on_the_live_display() {
+        let mut state = DisplayState::default();
+        let mut frames = state.sender.subscribe();
+        state.observe(
+            &json!({"type":"message.updated","_source":{"id":"plugin","seq":1},
+            "properties":{"info":{"id":"m","role":"user","time":{"created":1}}}}),
+        );
+        state.observe(&part("plugin", 2, "the user's own words"));
+        state.observe(
+            &json!({"type":"message.part.delta","_source":{"id":"plugin","seq":3},
+            "properties":{"messageID":"m","partID":"p","field":"text","delta":" and more"}}),
+        );
+        assert!(
+            frames.try_recv().is_err(),
+            "a user message streamed on the live display"
+        );
     }
 
     /// Finishing an assistant message resets the live display once, while the message is
