@@ -1366,12 +1366,11 @@ impl BrocaSource {
         if self.retired.load(Ordering::Acquire) {
             return false;
         }
-        // A frame that carries no event at all, such as the OpenCode runner's send
-        // status (`runner_event: "send_accepted"`), is skipped and keeps the feed; a
-        // control one still wakes the transcript. A frame whose event is malformed
-        // still ends the feed.
-        if envelope.is_object() && envelope.get("event").is_none() && envelope.get("unit").is_none()
-        {
+        // A frame that carries no live event, such as the OpenCode runner's send status
+        // (`runner_event: "send_accepted"`) or a run's held-call status (`unit: {type:
+        // status}`), is skipped and keeps the feed; a control one still wakes the
+        // transcript. A frame whose event is malformed still ends the feed.
+        if envelope.is_object() && !carries_live_event(&envelope) {
             if envelope["kind"] == "control" {
                 self.bump();
             }
@@ -1816,8 +1815,40 @@ impl TranscriptSource for BrocaSource {
     }
 }
 
+/// The unit names older Broca builds sent in place of a typed live event, with the
+/// event type each stands for.
+const LEGACY_UNIT_EVENTS: [(&str, &str); 7] = [
+    ("TextDelta", "text_delta"),
+    ("ReasoningDelta", "reasoning_delta"),
+    ("DisplayGap", "display_gap"),
+    ("DisplayReset", "display_reset"),
+    ("RunStarted", "run_started"),
+    ("RunFinished", "run_finished"),
+    ("RunPaused", "run_paused"),
+];
+
+/// Whether a subscription frame carries a live event: a typed `event`, or, from an older
+/// Broca, a unit named for one. A unit of any other type (a run's held-call `status`,
+/// say) is a durable record with no live event, so it never reaches the display.
+fn carries_live_event(envelope: &Value) -> bool {
+    if envelope.get("event").is_some() {
+        return true;
+    }
+    let unit = &envelope["unit"];
+    let name = unit
+        .get("type")
+        .or_else(|| unit.get("kind"))
+        .and_then(Value::as_str);
+    LEGACY_UNIT_EVENTS
+        .iter()
+        .any(|(legacy, _)| Some(*legacy) == name)
+}
+
 fn normalize(mut envelope: Value) -> Option<Value> {
     envelope.as_object()?;
+    if !carries_live_event(&envelope) {
+        return None;
+    }
     if envelope.get("event").is_none() {
         envelope["event"] = envelope["unit"].clone();
     }
@@ -1828,16 +1859,12 @@ fn normalize(mut envelope: Value) -> Option<Value> {
         .or_else(|| event.get("kind"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    event["type"] = json!(match name {
-        "TextDelta" => "text_delta",
-        "ReasoningDelta" => "reasoning_delta",
-        "DisplayGap" => "display_gap",
-        "DisplayReset" => "display_reset",
-        "RunStarted" => "run_started",
-        "RunFinished" => "run_finished",
-        "RunPaused" => "run_paused",
-        other => other,
-    });
+    let typed = LEGACY_UNIT_EVENTS
+        .iter()
+        .find(|(legacy, _)| *legacy == name)
+        .map_or(name, |(_, typed)| typed)
+        .to_owned();
+    event["type"] = json!(typed);
     Some(envelope)
 }
 
@@ -1904,6 +1931,7 @@ fn expired() -> ReadError {
 #[cfg(test)]
 mod tests {
     mod held;
+    mod held_status_1029;
     mod live_frames;
     mod provider_fallback_1028;
     mod pruned_reasoning;
