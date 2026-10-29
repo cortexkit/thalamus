@@ -16,9 +16,10 @@ struct Activity {
     version: u64,
     entries: u64,
     idle_since: Option<u64>,
-    /// A dead step was retired with the host idle and nothing stored since: the host's
-    /// loop for the open run is over, so the run's stall is due now, not after the idle
-    /// backstop's wait.
+    /// A dead step was retired with the host idle, and the host hasn't been busy since:
+    /// its loop for the open run is over, so the run's stall is due now, not after the
+    /// idle backstop's wait. Messages the module takes in afterwards (catching up on what
+    /// the host stored before the step died) don't revive the loop; only a busy host does.
     dead_step: bool,
 }
 
@@ -84,10 +85,12 @@ impl Runner {
             activity.entries = entries;
             activity.event_at = now;
             activity.idle_since = None;
-            activity.dead_step = false;
         }
         if state != host::HostState::Idle {
             activity.idle_since = None;
+            if state == host::HostState::Busy {
+                activity.dead_step = false;
+            }
             return None;
         }
         let since = *activity.idle_since.get_or_insert(now);
@@ -96,24 +99,15 @@ impl Runner {
     }
 
     /// A dead step was retired on an idle host: a still-open run will get no further step
-    /// from it, so the next stall check ends that run without the idle backstop's wait.
-    /// Recorded against the current history, so anything stored afterwards clears it.
-    pub(super) fn dead_step_retired(&self, reference: &str, session: &SessionRecord) {
-        let Ok(catalog) = self
-            .store
-            .snapshot(reference, |tx| tx.entry_catalog(&session.lineage))
-        else {
-            return;
-        };
+    /// from it, so the next stall check ends that run without the idle backstop's wait,
+    /// unless the host has been busy since.
+    pub(super) fn dead_step_retired(&self, reference: &str) {
         let mut sessions = self
             .lifecycle
             .sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let activity = sessions.entry(reference.into()).or_default();
-        activity.version = session.history_version;
-        activity.entries = catalog.entry_count;
-        activity.dead_step = true;
+        sessions.entry(reference.into()).or_default().dead_step = true;
     }
 
     pub(super) fn forget_host_activity(&self, reference: &str) {
