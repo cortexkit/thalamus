@@ -1559,10 +1559,11 @@ async fn stored_model_digests_come_back_on_open_and_a_resync_replaces_them() {
     assert_eq!(open.fields["frozen_digests"]["tool-step"], json!(second));
 }
 
-/// A point read replaces the plugin's placeholder (a final answer that never reached
-/// another transform, sent with no parts) with the host's copy. A model digest the
-/// placeholder carried describes the placeholder, so the runner keeps none for that
-/// message, and the next host start never compares the host's copy against it.
+/// An answer that finishes after the last model step has no later message-list update
+/// to bring its parts, so the plugin sends its id with no parts and the runner reads
+/// the completed answer from the host (a point read). A model digest sent with that
+/// partless message describes it, not the answer the runner stores, so the runner
+/// keeps none, and the next host start never compares the host's copy against it.
 #[tokio::test]
 async fn a_point_read_message_keeps_no_model_digest_from_its_placeholder() {
     let f = fixture();

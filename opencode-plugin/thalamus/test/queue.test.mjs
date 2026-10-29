@@ -67,8 +67,8 @@ test("a_new_native_removal_survives_an_earlier_resync_reopening_the_lineage", as
 });
 
 // A point read's placeholder has no parts: the module stores the host's copy instead,
-// so a digest of the placeholder would describe neither, and the next host start would
-// see a change that never happened.
+// so a digest of the placeholder would not match that copy, and the next host start
+// could report a change that never happened.
 test("a_point_read_placeholder_carries_no_model_digest", async () => {
   const { queue, calls } = fixture();
   const finished = message("finished");
