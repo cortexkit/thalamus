@@ -3367,6 +3367,7 @@ mod tests {
                 "fed-phone:test",
                 "caller",
             )),
+            None,
         );
         connection
             .dispatch(frame, Some(binding), method.into(), params, None, tx)

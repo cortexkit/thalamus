@@ -71,13 +71,18 @@ pub type RouteBinding = (
     RouteTarget,
     Option<subc_protocol::scope::ScopeStamp>,
     Option<subc_protocol::BindIdentity>,
+    Option<subc_protocol::peer::OperatorApp>,
 );
 
-/// Device class labels are descriptive; only the daemon-attested carrier grants access.
+/// Caller identity comes from daemon route metadata, never request parameters.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Caller {
+    /// An admitted local operator, not a paired device with an upload fingerprint.
     Operator,
-    Device { class: String, fingerprint: String },
+    Device {
+        class: String,
+        fingerprint: String,
+    },
 }
 
 /// Development admission. While the desktop app is being built it connects as a plain
@@ -93,7 +98,20 @@ const DEVELOPMENT_DIRECT_ADMITTED: bool = true;
 pub(crate) const DEVELOPMENT_DIRECT_FINGERPRINT: &str = "00000000000000000000000000000000";
 
 pub fn admit(binding: Option<&RouteBinding>, method: &str) -> Result<Caller, ReadError> {
-    if let Some((Some(Principal::Direct), target, None, _)) = binding {
+    // A verified desktop gets only reads, even if its principal would otherwise
+    // qualify for the development or callosum admission below.
+    let alfonso_desktop = binding.is_some_and(|(_, target, _, _, operator_app)| {
+        matches!(target, RouteTarget::ManagementSurface { module_id } if module_id == crate::MODULE_ID)
+            && operator_app.as_ref().is_some_and(|app| app.app == "alfonso-desktop")
+    });
+    if alfonso_desktop {
+        return if METHODS.contains(&method) {
+            Ok(Caller::Operator)
+        } else {
+            Err(admission_refusal(binding, method))
+        };
+    }
+    if let Some((Some(Principal::Direct), target, None, _, _)) = binding {
         if DEVELOPMENT_DIRECT_ADMITTED
             && matches!(target, RouteTarget::ManagementSurface { module_id } if module_id == crate::MODULE_ID)
         {
@@ -103,7 +121,7 @@ pub fn admit(binding: Option<&RouteBinding>, method: &str) -> Result<Caller, Rea
             });
         }
     }
-    if let Some((Some(Principal::Reserved { module_id }), target, None, identity)) = binding {
+    if let Some((Some(Principal::Reserved { module_id }), target, None, identity, _)) = binding {
         if module_id == "callosum"
             && matches!(target, RouteTarget::ManagementSurface { module_id } if module_id == crate::MODULE_ID)
         {
@@ -121,13 +139,17 @@ pub fn admit(binding: Option<&RouteBinding>, method: &str) -> Result<Caller, Rea
             return Ok(Caller::Operator);
         }
     }
-    Err(ReadError::new(
+    Err(admission_refusal(binding, method))
+}
+
+fn admission_refusal(binding: Option<&RouteBinding>, method: &str) -> ReadError {
+    ReadError::new(
         "carrier_op_not_permitted",
         format!(
             "principal {:?} is not permitted to call {method}",
             binding.and_then(|b| b.0.as_ref())
         ),
-    ))
+    )
 }
 
 /// Resolution is deliberately separate from authorization: refused callers never reach a source.

@@ -158,6 +158,7 @@ pub(crate) async fn serve_frame(
             "phone:test",
             "caller",
         )),
+        None,
     );
     let (tx, mut rx) = mpsc::channel(16);
     let mut connection = Connection::new(app.clone());
@@ -318,6 +319,7 @@ fn binding(harness: &str) -> RouteBinding {
         },
         None,
         Some(BindIdentity::new("/project", harness, "caller")),
+        None,
     )
 }
 
@@ -384,8 +386,12 @@ impl Harness {
             .expect("egress remains open")
     }
     async fn bind(&mut self, channel: u16, epoch: u32, binding: RouteBinding) {
-        self.send(frame(FrameType::Request, 0, 0, 9000, json!({"op":"route.bind", "route_channel":channel,
-            "epoch":epoch, "principal":binding.0, "target":binding.1, "scope":binding.2, "identity":binding.3}))).await;
+        let mut body = json!({"op":"route.bind", "route_channel":channel,
+            "epoch":epoch, "principal":binding.0, "target":binding.1, "scope":binding.2, "identity":binding.3});
+        if let Some(operator_app) = binding.4 {
+            body["operator_app"] = serde_json::to_value(operator_app).unwrap();
+        }
+        self.send(frame(FrameType::Request, 0, 0, 9000, body)).await;
         let ack = self.next().await;
         assert_eq!(
             ack.header.ty,
@@ -531,6 +537,225 @@ fn the_manifest_declares_every_watch_as_a_subscribable_stream() {
     assert!(manifest["operation_delivery"][TRANSCRIPT_PAGE].is_null());
     assert!(manifest["operation_delivery"][DISPLAY_READ].is_null());
     assert!(manifest["operation_delivery"][DETAILS].is_null());
+}
+
+#[test]
+fn the_manifest_requests_operator_app_route_stamps() {
+    for declare_agent_data in [false, true] {
+        let manifest =
+            serde_json::to_value(crate::wire::manifest_declaring(None, declare_agent_data))
+                .unwrap();
+        assert!(manifest["capabilities"]["provides"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("operator-app/v1")));
+    }
+}
+
+fn desktop_binding() -> RouteBinding {
+    let mut b = binding("desktop");
+    b.0 = Some(Principal::Unverified);
+    b.4 = Some(subc_protocol::peer::OperatorApp::new(
+        "alfonso-desktop",
+        123,
+    ));
+    b
+}
+
+#[test]
+fn verified_desktop_admits_each_of_the_five_reads_as_operator() {
+    let b = desktop_binding();
+    for method in [
+        "session.transcript_page",
+        "session.transcript_watch",
+        "session.display_read",
+        "session.display_watch",
+        "session.details",
+    ] {
+        assert_eq!(
+            admit(Some(&b), method).unwrap(),
+            Caller::Operator,
+            "{method}"
+        );
+    }
+}
+
+fn assert_desktop_refuses(method: &str) {
+    for principal in [
+        Principal::Unverified,
+        Principal::Direct,
+        Principal::Reserved {
+            module_id: "callosum".into(),
+        },
+    ] {
+        let mut b = desktop_binding();
+        b.0 = Some(principal);
+        let refusal = admit(Some(&b), method).unwrap_err();
+        assert_eq!(refusal.code, "carrier_op_not_permitted", "{method}");
+        assert_eq!(
+            refusal.message,
+            format!(
+                "principal {:?} is not permitted to call {method}",
+                b.0.as_ref()
+            )
+        );
+    }
+}
+
+#[test]
+fn verified_desktop_refuses_send() {
+    assert_desktop_refuses("session.enqueue_user_message");
+}
+
+#[test]
+fn verified_desktop_refuses_stop() {
+    assert_desktop_refuses("session.stop");
+}
+
+#[test]
+fn verified_desktop_refuses_each_upload_operation() {
+    for method in [
+        "upload.begin",
+        "upload.chunk",
+        "upload.finish",
+        "upload.abort",
+        "upload.status",
+    ] {
+        assert_desktop_refuses(method);
+    }
+}
+
+#[test]
+fn verified_desktop_refuses_unknown_operations() {
+    assert_desktop_refuses("session.future_read");
+}
+
+#[test]
+fn another_operator_app_keeps_existing_admission_rules() {
+    let mut b = desktop_binding();
+    b.4 = Some(subc_protocol::peer::OperatorApp::new("another-app", 123));
+    for method in METHODS
+        .into_iter()
+        .chain([SEND, STOP])
+        .chain(uploads::METHODS)
+    {
+        assert_eq!(
+            admit(Some(&b), method).unwrap_err().code,
+            "carrier_op_not_permitted"
+        );
+        b.0 = Some(Principal::Direct);
+        assert_eq!(
+            admit(Some(&b), method).unwrap(),
+            Caller::Device {
+                class: "direct".into(),
+                fingerprint: DEVELOPMENT_DIRECT_FINGERPRINT.into(),
+            }
+        );
+        b.0 = Some(Principal::Unverified);
+    }
+}
+
+#[test]
+fn an_absent_operator_app_keeps_existing_admission_rules() {
+    let mut b = desktop_binding();
+    b.4 = None;
+    for method in METHODS
+        .into_iter()
+        .chain([SEND, STOP])
+        .chain(uploads::METHODS)
+    {
+        assert_eq!(
+            admit(Some(&b), method).unwrap_err().code,
+            "carrier_op_not_permitted"
+        );
+        b.0 = Some(Principal::Direct);
+        assert_eq!(
+            admit(Some(&b), method).unwrap(),
+            Caller::Device {
+                class: "direct".into(),
+                fingerprint: DEVELOPMENT_DIRECT_FINGERPRINT.into(),
+            }
+        );
+        b.0 = Some(Principal::Unverified);
+    }
+}
+
+#[test]
+fn verified_desktop_is_admitted_only_on_our_management_surface() {
+    let mut b = desktop_binding();
+    for target in [
+        RouteTarget::ManagementSurface {
+            module_id: "other".into(),
+        },
+        RouteTarget::InternalService {
+            module_id: crate::MODULE_ID.into(),
+            service_id: "other".into(),
+        },
+    ] {
+        b.1 = target;
+        for method in METHODS {
+            assert_eq!(
+                admit(Some(&b), method).unwrap_err().code,
+                "carrier_op_not_permitted"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn operator_app_route_bind_stamp_reaches_app_reader_admission() {
+    for method in METHODS
+        .into_iter()
+        .chain([SEND, STOP])
+        .chain(uploads::METHODS)
+    {
+        let mut h = Harness::new();
+        h.app.display.ingest("s", DisplayInput::TurnEnd);
+        h.app.display.ingest("s", DisplayInput::Reset);
+        h.bind(7, 1, desktop_binding()).await;
+        h.request(method, 1, params(method, "s")).await;
+        let reply = h.next().await;
+        if METHODS.contains(&method) {
+            assert_eq!(
+                reply.header.ty,
+                if method.ends_with("watch") {
+                    FrameType::StreamData
+                } else {
+                    FrameType::Response
+                },
+                "{method}: {}",
+                body(&reply)
+            );
+        } else {
+            assert_eq!(reply.header.ty, FrameType::Error, "{method}");
+            assert_eq!(body(&reply)["code"], "carrier_op_not_permitted", "{method}");
+            assert_eq!(h.resolver.resolutions.load(Ordering::SeqCst), 0);
+            assert_eq!(h.sends.opened.load(Ordering::SeqCst), 0);
+        }
+        h.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn rebind_without_operator_app_does_not_retain_desktop_admission() {
+    let mut h = Harness::new();
+    h.bind(7, 1, desktop_binding()).await;
+    let mut unstamped = desktop_binding();
+    unstamped.4 = None;
+    h.bind(7, 2, unstamped).await;
+    h.send(frame(
+        FrameType::Request,
+        7,
+        2,
+        1,
+        json!({"method": TRANSCRIPT_PAGE, "params": params(TRANSCRIPT_PAGE, "s")}),
+    ))
+    .await;
+    let reply = h.next().await;
+    assert_eq!(reply.header.ty, FrameType::Error);
+    assert_eq!(body(&reply)["code"], "carrier_op_not_permitted");
+    assert_eq!(h.resolver.resolutions.load(Ordering::SeqCst), 0);
+    h.finish().await;
 }
 
 #[tokio::test]
