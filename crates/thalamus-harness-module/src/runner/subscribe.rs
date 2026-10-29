@@ -632,13 +632,18 @@ impl Runner {
     pub(super) fn finish_display(&self, session: &str, mid: &str, message: &Value) {
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(state) = states.get_mut(session) {
-            state.active.remove(mid);
+            let parts = state.parts.len();
+            let was_live = state.active.remove(mid);
             state.parts.retain(|(message, _), _| message != mid);
-            if message.is_null() || message["info"]["role"] == "assistant" {
-                // Finished ingestion can overtake queued display posts. Retiring
-                // the live parts must tell readers to use the authoritative body,
-                // even when the last text delta has not reached the module. A
-                // removed source has no surviving body but still needs the reset.
+            let was_live = was_live || state.parts.len() != parts;
+            // Finished ingestion can overtake queued display posts. Retiring the live
+            // parts must tell readers to use the authoritative body, even when the last
+            // text delta has not reached the module; a removed source has no surviving
+            // body but still needs the reset. A message that held nothing live sent
+            // readers no text (a delta needs its part, and late deltas for a finished
+            // message are dropped), so finishing it, or finishing it again when a later
+            // batch reports it once more, sends no reset.
+            if was_live && (message.is_null() || message["info"]["role"] == "assistant") {
                 let _ = state.sender.send(json!({"type":"display_reset"}));
             }
         }
@@ -825,5 +830,31 @@ mod display_state_tests {
         assert_eq!(frames.try_recv().unwrap()["type"], "text_delta");
         state.observe(&part("third", 1, "again"));
         assert_eq!(frames.try_recv().unwrap()["type"], "display_reset");
+    }
+
+    /// Finishing a message resets the live display once, while it holds that message's
+    /// text: a second report of the same finished message, or a finished message that
+    /// never streamed, sends no reset.
+    #[tokio::test]
+    async fn a_finished_message_resets_the_display_only_while_it_was_live() {
+        let f = crate::runner::tests::fixture();
+        let session = "s";
+        let mut frames = {
+            let mut states = f.runner.live_events.lock().unwrap();
+            let state = states.entry(session.into()).or_default();
+            let frames = state.sender.subscribe();
+            state.observe(&part("plugin", 1, "live"));
+            frames
+        };
+        assert_eq!(frames.try_recv().unwrap()["type"], "text_delta");
+        let finished = json!({"info":{"id":"m","role":"assistant"}});
+        f.runner.finish_display(session, "m", &finished);
+        assert_eq!(frames.try_recv().unwrap()["type"], "display_reset");
+        f.runner.finish_display(session, "m", &finished);
+        f.runner.finish_display(session, "never-live", &finished);
+        assert!(
+            frames.try_recv().is_err(),
+            "a message holding nothing live reset the display"
+        );
     }
 }
