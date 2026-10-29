@@ -1301,19 +1301,21 @@ async fn a_restarted_module_relaunches_the_same_native_session() {
         .await
         .unwrap();
     f.host.answer(&f.host.only(), "done", None);
+    let native_before = f
+        .runner
+        .session(&owner().session_ref().unwrap())
+        .unwrap()
+        .unwrap()
+        .host
+        .unwrap()
+        .native_id;
     forget_hosts(&f.host);
     f.restart();
     let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
     assert_eq!(page["messages"].as_array().unwrap().len(), 2);
     let launches = f.host.launches.lock().unwrap().clone();
     assert_eq!(launches.len(), 2);
-    assert_eq!(
-        launches[1].native_id,
-        launches[0]
-            .native_id
-            .clone()
-            .or(launches[1].native_id.clone())
-    );
+    assert_eq!(launches[1].native_id, Some(native_before));
     assert!(
         launches[1].native_id.is_some(),
         "the relaunch did not resume the native session"

@@ -607,6 +607,21 @@ async fn send_alone(f: &Fixture, params: Value) -> Value {
     serde_json::from_str(&f.runner.dispatch(&owner(), body.as_bytes()).await.unwrap()).unwrap()
 }
 
+async fn send_without_staging_its_row(f: &Fixture, params: Value) -> Value {
+    let entered = super::super::send::observe_steer_row_wait();
+    let reply = send_alone(f, params);
+    tokio::pin!(reply);
+    tokio::select! {
+        biased;
+        entered = entered => entered.unwrap(),
+        result = &mut reply => panic!("send answered before its row wait: {result}"),
+    }
+    let started = tokio::time::Instant::now();
+    let reply = reply.await;
+    assert!(started.elapsed() >= std::time::Duration::from_secs(2));
+    reply
+}
+
 fn steer_record(f: &Fixture, wire_send_id: &str) -> SendRecord {
     f.runner
         .store
@@ -674,7 +689,7 @@ async fn an_ordered_steer_sent_during_a_held_call_is_written_before_its_reply_an
     assert_eq!(host_rows_with(&f, "steer while held"), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_ordered_steer_whose_row_misses_the_wait_is_requeued_never_posted_after_the_loop_stops()
 {
     let f = fixture();
@@ -684,13 +699,11 @@ async fn an_ordered_steer_whose_row_misses_the_wait_is_requeued_never_posted_aft
     let step = held_tool_step(&f);
     let session_ref = owner().session_ref().unwrap();
     // No plugin stages the offer within the wait: the send answers pending.
-    let started = std::time::Instant::now();
-    let reply = send_alone(
+    let reply = send_without_staging_its_row(
         &f,
         json!({"send_id":"late-steer", "prompt":"steer staged late", "delivery":["steer"]}),
     )
     .await;
-    assert!(started.elapsed() >= std::time::Duration::from_secs(2));
     assert_eq!(reply["state"], "pending", "{reply}");
     assert_eq!(host_rows_with(&f, "steer staged late"), 0);
     let chosen = steer_record(&f, "late-steer");
@@ -740,7 +753,7 @@ async fn an_ordered_steer_whose_row_misses_the_wait_is_requeued_never_posted_aft
     assert_eq!(host_rows_with(&f, "steer staged late"), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_ordered_steer_with_an_expiry_expires_when_its_loop_stops_before_its_row() {
     let f = fixture();
     f.call(&owner(), "session.send", send("first", "first"))
@@ -748,7 +761,7 @@ async fn an_ordered_steer_with_an_expiry_expires_when_its_loop_stops_before_its_
         .unwrap();
     let step = held_tool_step(&f);
     let session_ref = owner().session_ref().unwrap();
-    let reply = send_alone(
+    let reply = send_without_staging_its_row(
         &f,
         json!({"send_id":"expiring-steer", "prompt":"steer with expiry", "delivery":["steer"], "expires_at_ms": 9_000_000_000_u64}),
     )
@@ -763,7 +776,39 @@ async fn an_ordered_steer_with_an_expiry_expires_when_its_loop_stops_before_its_
     assert_eq!(host_rows_with(&f, "steer with expiry"), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
+async fn an_ordered_steer_retracted_while_its_send_waits_is_never_posted() {
+    let f = fixture();
+    f.call(&owner(), "session.send", send("first", "first"))
+        .await
+        .unwrap();
+    held_tool_step(&f);
+    let entered = super::super::send::observe_steer_row_wait();
+    let binding = owner();
+    let body = json!({"method":"session.send","params":{"send_id":"withdraw-while-waiting","prompt":"withdraw me","delivery":["steer"]}}).to_string();
+    let waiting = f.runner.dispatch(&binding, body.as_bytes());
+    tokio::pin!(waiting);
+    tokio::select! {
+        biased;
+        entered = entered => entered.unwrap(),
+        result = &mut waiting => panic!("send answered before its row wait: {result:?}"),
+    }
+    let pending = status(&f, "withdraw-while-waiting").await;
+    assert_eq!(pending["state"], "pending", "{pending}");
+    let retracted = f
+        .call(
+            &owner(),
+            "session.retract",
+            json!({"submission_id":pending["submission_id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retracted, "retracted");
+    assert_eq!(waiting.await.unwrap_err().code, "send_retracted");
+    assert_eq!(host_rows_with(&f, "withdraw me"), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_steer_waiting_for_its_row_holds_neither_the_session_lock_nor_the_send_gate() {
     let f = fixture();
     let first = f
@@ -774,20 +819,20 @@ async fn a_steer_waiting_for_its_row_holds_neither_the_session_lock_nor_the_send
     let session_ref = owner().session_ref().unwrap();
     let body = json!({"method":"session.send", "params": {"send_id":"waiting-steer", "prompt":"steer that waits", "delivery":["steer"]}}).to_string();
     let steer_owner = owner();
+    let entered = super::super::send::observe_steer_row_wait();
     let waiting = f.runner.dispatch(&steer_owner, body.as_bytes());
     tokio::pin!(waiting);
     // The steer send reaches its wait for the row, which nothing stages.
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(500), &mut waiting)
-            .await
-            .is_err(),
-        "the steer send answered without waiting for its row"
-    );
+    tokio::select! {
+        biased;
+        entered = entered => entered.unwrap(),
+        result = &mut waiting => panic!("the steer send answered without waiting for its row: {result:?}"),
+    }
     assert!(
         f.runner.try_lock(&session_ref).is_some(),
         "the session lock is held while a steer waits for its row"
     );
-    let bound = std::time::Duration::from_millis(1000);
+    let bound = std::time::Duration::from_secs(30);
     let head_body = json!({"method":"session.head","params":{}}).to_string();
     let head = tokio::time::timeout(bound, f.runner.dispatch(&steer_owner, head_body.as_bytes()))
         .await

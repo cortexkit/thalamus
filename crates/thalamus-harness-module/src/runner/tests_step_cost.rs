@@ -12,6 +12,19 @@ const NATIVE: &str = "ses_step_cost";
 pub(super) async fn post(url: &str, token: &str, path: &str, body: &str) -> (u16, Value) {
     let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
         .build_http::<Full<Bytes>>();
+    post_with_client(&client, url, token, path, body).await
+}
+
+async fn post_with_client(
+    client: &hyper_util::client::legacy::Client<
+        hyper_util::client::legacy::connect::HttpConnector,
+        Full<Bytes>,
+    >,
+    url: &str,
+    token: &str,
+    path: &str,
+    body: &str,
+) -> (u16, Value) {
     let request = hyper::Request::builder()
         .method("POST")
         .uri(format!("{url}{path}"))
@@ -146,6 +159,8 @@ async fn step_cost_counts_stay_constant_with_session_length() {
 
 async fn window_cost_case(n: usize) -> crate::step_cost::Totals {
     let f = fixture();
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build_http::<Full<Bytes>>();
     f.call(&owner(), "session.send", send("seed", "window-cost"))
         .await
         .unwrap();
@@ -164,7 +179,8 @@ async fn window_cost_case(n: usize) -> crate::step_cost::Totals {
         batch["messages"] = json!((start..(start + 500).min(n))
             .map(|i| entry(format!("msg_seed_{i:08}")))
             .collect::<Vec<_>>());
-        let (_, reply) = post(
+        let (_, reply) = post_with_client(
+            &client,
             &bridge.url,
             &launch.token,
             crate::bridge::shim_v4::BATCH,
@@ -180,7 +196,8 @@ async fn window_cost_case(n: usize) -> crate::step_cost::Totals {
     // Submission order, not lexical id order, defines the model's transcript.
     batch["messages"] = json!([entry("z_delta".into()), entry("a_delta".into())]);
     crate::step_cost::start();
-    let (_, reply) = post(
+    let (_, reply) = post_with_client(
+        &client,
         &bridge.url,
         &launch.token,
         crate::bridge::shim_v4::BATCH,

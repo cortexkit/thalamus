@@ -77,6 +77,21 @@ const QUEUE_HOLD_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// row to be written to the host before it answers.
 const STEER_ROW_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+#[cfg(test)]
+thread_local! {
+    // Each current-thread test observes only its own send reaching the steer-row wait.
+    static STEER_ROW_WAIT_ENTERED: std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn observe_steer_row_wait() -> tokio::sync::oneshot::Receiver<()> {
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    STEER_ROW_WAIT_ENTERED.with(|slot| {
+        assert!(slot.borrow_mut().replace(entered).is_none());
+    });
+    waiting
+}
+
 /// The canonical (JCS) digest of one send member, named `name`. Members are plain JSON
 /// from the wire, so canonicalizing them does not fail in practice. If it ever does, the
 /// send is refused naming the member: replays are matched by these digests, and hashing
@@ -657,6 +672,12 @@ impl Runner {
         }
         drop(guard.take());
         drop(send_gate);
+        #[cfg(test)]
+        STEER_ROW_WAIT_ENTERED.with(|entered| {
+            if let Some(entered) = entered.borrow_mut().take() {
+                let _ = entered.send(());
+            }
+        });
         let deadline = tokio::time::Instant::now() + STEER_ROW_WAIT;
         while self.steer_row_awaited(session_ref, send_id, false)? {
             match tokio::time::timeout_at(deadline, changes.changed()).await {

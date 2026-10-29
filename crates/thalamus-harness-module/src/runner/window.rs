@@ -146,8 +146,8 @@ impl Runner {
     /// once before a bridge request starts writing; it bounds a wait behind a writer
     /// that is stuck, not each later write of the request.
     async fn store_writer_ready(&self) -> Result<(), &'static str> {
-        use crate::bridge::shim_v4::{STORE_BUSY, STORE_WAIT};
-        if self.store.writer_free_within(STORE_WAIT).await {
+        use crate::bridge::shim_v4::{store_wait, STORE_BUSY};
+        if self.store.writer_free_within(store_wait()).await {
             return Ok(());
         }
         tracing::warn!(target: "thalamus-harness.window", refusal = STORE_BUSY,

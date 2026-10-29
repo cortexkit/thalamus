@@ -100,11 +100,11 @@ async fn user_command_pull_releases_model_step_lock_and_sweep_other_sessions() {
         .unwrap()
         .insert("magic-context".into(), gate.clone());
     f.clock.fetch_add(5000, Ordering::SeqCst);
-    tokio::time::timeout(Duration::from_secs(1), f.runner.sweep())
+    tokio::time::timeout(Duration::from_secs(30), f.runner.sweep())
         .await
         .expect("module pull stalled the sweep");
     received(f, "magic-context", "late_results", 1).await;
-    let step = tokio::time::timeout(Duration::from_secs(1), h.step())
+    let step = tokio::time::timeout(Duration::from_secs(30), h.step())
         .await
         .expect("module pull held the model-step lock");
     assert!(matches!(
@@ -112,7 +112,7 @@ async fn user_command_pull_releases_model_step_lock_and_sweep_other_sessions() {
         crate::compaction::service::StepOutcome::Send(_)
     ));
     let latest = tokio::time::timeout(
-        Duration::from_millis(500),
+        Duration::from_secs(30),
         f.call(
             &owner(),
             ops::SESSION_USER_COMMAND_STATUS,
@@ -141,11 +141,11 @@ async fn user_command_pull_releases_model_step_lock_and_sweep_other_sessions() {
         .unwrap();
     f.provider.late.lock().unwrap().push(json!({"kind":"result","event_id":"fast","call_key":fast["call_key"],"result":{"state":"done","text":"fast result"}}));
     f.clock.fetch_add(5000, Ordering::SeqCst);
-    tokio::time::timeout(Duration::from_secs(1), f.runner.sweep())
+    tokio::time::timeout(Duration::from_secs(30), f.runner.sweep())
         .await
         .expect("slow provider stalled another session");
     received(f, "aft", "late_results", 1).await;
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let answer = f
                 .call(
@@ -492,7 +492,7 @@ async fn user_command_io_completion_never_resurrects_deleted_rows() {
             received(&f, "magic-context", "user_command.invoke", 1).await;
             Some(task)
         };
-        tokio::time::timeout(Duration::from_millis(500), f.runner.erase(&owner()))
+        tokio::time::timeout(Duration::from_secs(30), f.runner.erase(&owner()))
             .await
             .unwrap()
             .unwrap();

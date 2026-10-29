@@ -6,6 +6,7 @@ fn seed(f: &Fixture, count: usize, mirror_host: bool) {
     let session = f.runner.session(&key).unwrap().unwrap();
     f.runner.store.write(&key, |tx| {
         let start = tx.entry_catalog(&session.lineage)?.entry_count as usize;
+        let mut rows = Vec::with_capacity(100);
         for ordinal in start..count {
             let mid = format!("seed-{ordinal}");
             let text = "x".repeat(match ordinal % 100 {
@@ -15,13 +16,18 @@ fn seed(f: &Fixture, count: usize, mirror_host: bool) {
                 _ => 600_000,
             });
             let raw = json!({"info":{"id":mid,"role":"assistant","time":{"created":ordinal,"completed":ordinal},"finish":"stop"},"parts":[{"id":format!("part-{ordinal}"),"type":"text","text":text}]}).to_string();
-            tx.append_entries(&session.lineage, &[EntryInput {
-                mid:&mid,raw:&raw,written_at:ordinal as u64,role:"assistant",parent_mid:None,
+            rows.push((ordinal, mid, raw));
+            if rows.len() < 100 && ordinal + 1 < count { continue; }
+            let inputs: Vec<_> = rows.iter().map(|(ordinal, mid, raw)| EntryInput {
+                mid,raw,written_at:*ordinal as u64,role:"assistant",parent_mid:None,
                 origin:"host",host_semantic_digest:"seed",entry_digest:"seed",run_id:None,
                 delivered_as:None,anchor_mid:None,tag_rendered:false,
-            }], SourceCheckpoint::default())?;
-            if mirror_host { f.host.push_raw(&raw); }
+            }).collect();
+            tx.append_entries(&session.lineage, &inputs, SourceCheckpoint::default())?;
+            if mirror_host { for (_, _, raw) in &rows { f.host.push_raw(raw); } }
+            rows.clear();
         }
+        assert_eq!(tx.entry_catalog(&session.lineage)?.entry_count as usize, count);
         Ok(())
     }).unwrap();
 }
