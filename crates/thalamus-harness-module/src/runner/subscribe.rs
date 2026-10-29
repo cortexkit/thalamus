@@ -270,6 +270,10 @@ impl Runner {
     }
 }
 
+/// How long the live event intake may wait for its session's lock before the wait is
+/// logged.
+const SLOW_EVENT_INTAKE_MS: u64 = 500;
+
 /// Only unfinished display parts live here; finished bodies belong to history.
 pub(super) struct DisplayState {
     sender: tokio::sync::broadcast::Sender<Value>,
@@ -666,7 +670,15 @@ impl Runner {
         session: &str,
         batch: crate::bridge::shim_v4::EventBatch,
     ) -> Result<(), &'static str> {
+        let waited = std::time::Instant::now();
         let _guard = self.lock(session).await;
+        let waited_ms = waited.elapsed().as_millis() as u64;
+        // Live text only reaches readers through this intake, so a long wait here shows
+        // as text that streams late or not at all.
+        if waited_ms >= SLOW_EVENT_INTAKE_MS {
+            tracing::info!(target: "thalamus-harness.display", session, waited_ms,
+                events = batch.batch.len(), "live event intake waited for the session lock");
+        }
         let record = self
             .session(session)
             .map_err(super::window::unreadable!())?
@@ -677,6 +689,7 @@ impl Runner {
         if !batch.batch.is_empty() || batch.gap {
             self.host_activity(session);
         }
+        let mut late_text: BTreeMap<String, usize> = BTreeMap::new();
         let valid = self
             .store
             .write(session, |tx| {
@@ -697,6 +710,15 @@ impl Runner {
                         .or(props["messageID"].as_str());
                     let Some(mid) = mid else { continue };
                     if tx.source_retired(mid)? || tx.message_assignment(mid)?.is_some() {
+                        let text = event["type"] == "message.part.delta"
+                            || (event["type"] == "message.part.updated"
+                                && matches!(
+                                    props["part"]["type"].as_str(),
+                                    Some("text" | "reasoning")
+                                ));
+                        if text {
+                            *late_text.entry(mid.to_owned()).or_default() += 1;
+                        }
                         continue;
                     }
                     valid.push(index);
@@ -741,6 +763,14 @@ impl Runner {
                 Ok(valid)
             })
             .map_err(super::window::unreadable!())?;
+        // Text events for a message already finished into history are dropped, so its
+        // text reaches readers only from the transcript. The final text update of a
+        // finished message usually lands here too; more than one is text that never
+        // streamed live.
+        for (mid, events) in late_text.into_iter().filter(|(_, events)| *events > 1) {
+            tracing::info!(target: "thalamus-harness.display", session, mid, events, waited_ms,
+                "live text arrived after its message finished; readers get it from the transcript");
+        }
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         let state = states.entry(session.to_owned()).or_default();
         if batch.gap {
