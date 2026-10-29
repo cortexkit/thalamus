@@ -279,7 +279,19 @@ const SLOW_EVENT_INTAKE_MS: u64 = 500;
 /// Only unfinished display parts live here; finished bodies belong to history.
 pub(super) struct DisplayState {
     sender: tokio::sync::broadcast::Sender<Value>,
+    /// Each live text or reasoning part's frame, its `delta` holding the whole text
+    /// readers have been shown so far.
     parts: BTreeMap<(String, String), Value>,
+    /// Each live part's text as the host reported it, before cleaning.
+    raw: BTreeMap<(String, String), String>,
+    /// Whether the model's text is cleaned of tag markers before readers see it, as
+    /// the transcript cleans it: the session renders tags and does not answer its
+    /// structured output as final text.
+    pub(super) clean_text: bool,
+    /// Live events dropped since the intake last read these counts: ones from an older
+    /// source position, and text deltas for a part this state never saw.
+    pub(super) dropped_old: usize,
+    pub(super) dropped_unknown_part: usize,
     active: std::collections::BTreeSet<String>,
     /// Ids of messages whose `message.updated` gave a role other than `assistant` (a
     /// user's own message, say): their parts never stream, and `finish_display` removes
@@ -292,6 +304,10 @@ impl Default for DisplayState {
         Self {
             sender: tokio::sync::broadcast::channel(256).0,
             parts: BTreeMap::new(),
+            raw: BTreeMap::new(),
+            clean_text: false,
+            dropped_old: 0,
+            dropped_unknown_part: 0,
             active: Default::default(),
             not_assistant: Default::default(),
             source: None,
@@ -319,6 +335,7 @@ impl DisplayState {
         ) {
             if let Some((prior, last)) = &self.source {
                 if prior == id && (seq < *last || (seq == *last && event["_snapshot"] != true)) {
+                    self.dropped_old += 1;
                     return;
                 }
                 // A new event source (a restarted plugin or stream) makes any live parts
@@ -327,6 +344,7 @@ impl DisplayState {
                 if prior != id {
                     let live = !self.parts.is_empty() || !self.active.is_empty();
                     self.parts.clear();
+                    self.raw.clear();
                     self.active.clear();
                     if live {
                         let _ = self.sender.send(json!({"type":"display_reset"}));
@@ -364,24 +382,7 @@ impl DisplayState {
                     return;
                 }
                 self.active.insert(mid.to_owned());
-                let key = (mid.to_owned(), id.to_owned());
-                let old = self
-                    .parts
-                    .get(&key)
-                    .and_then(|p| p["delta"].as_str())
-                    .unwrap_or("");
-                let suffix = text.strip_prefix(old);
-                if suffix.is_none() {
-                    let _ = self.sender.send(json!({"type":"display_reset"}));
-                }
-                let delta = suffix.unwrap_or(text).to_owned();
-                let whole = json!({"type":format!("{kind}_delta"),"message_id":"","mid":mid,"part":id,"delta":text});
-                self.parts.insert(key, whole.clone());
-                if !delta.is_empty() {
-                    let mut chunk = whole;
-                    chunk["delta"] = json!(delta);
-                    let _ = self.sender.send(chunk);
-                }
+                self.show(mid, id, kind, text.to_owned());
             }
             "message.part.delta" => {
                 let (Some(mid), Some(part), Some(delta)) = (
@@ -394,20 +395,86 @@ impl DisplayState {
                 if props["field"] != "text" || self.not_assistant.contains(mid) {
                     return;
                 }
-                if let Some(whole) = self.parts.get_mut(&(mid.to_owned(), part.to_owned())) {
-                    let mut chunk = whole.clone();
-                    chunk["delta"] = json!(delta);
-                    if let Some(text) = whole["delta"].as_str() {
-                        whole["delta"] = json!(format!("{text}{delta}"));
+                let key = (mid.to_owned(), part.to_owned());
+                let kind = self.parts.get(&key).and_then(|whole| {
+                    whole["type"]
+                        .as_str()?
+                        .strip_suffix("_delta")
+                        .map(str::to_owned)
+                });
+                match (kind, self.raw.get(&key)) {
+                    (Some(kind), Some(raw)) => {
+                        let raw = format!("{raw}{delta}");
+                        self.show(mid, part, &kind, raw);
                     }
-                    let _ = self.sender.send(chunk);
-                } else {
-                    let _ = self.sender.send(json!({"type":"display_gap","dropped":1}));
+                    _ => {
+                        self.dropped_unknown_part += 1;
+                        let _ = self.sender.send(json!({"type":"display_gap","dropped":1}));
+                    }
                 }
             }
             _ => {}
         }
     }
+
+    /// Show a live part's text as the host now reports it: readers get only what
+    /// extends the text they were shown, or a reset and the whole text when it no
+    /// longer extends it.
+    fn show(&mut self, mid: &str, id: &str, kind: &str, raw: String) {
+        let key = (mid.to_owned(), id.to_owned());
+        let shown = showable(&raw, kind, self.clean_text);
+        let before = self
+            .parts
+            .get(&key)
+            .and_then(|whole| whole["delta"].as_str())
+            .unwrap_or("");
+        let suffix = shown.strip_prefix(before).map(str::to_owned);
+        if suffix.is_none() {
+            let _ = self.sender.send(json!({"type":"display_reset"}));
+        }
+        let delta = suffix.unwrap_or_else(|| shown.clone());
+        let whole = json!({"type":format!("{kind}_delta"),"message_id":"","mid":mid,"part":id,"delta":shown});
+        self.parts.insert(key.clone(), whole.clone());
+        self.raw.insert(key, raw);
+        if !delta.is_empty() {
+            let mut chunk = whole;
+            chunk["delta"] = json!(delta);
+            let _ = self.sender.send(chunk);
+        }
+    }
+}
+
+/// Whether a session's live model text is cleaned of tag markers: the same rule that
+/// sets a stored reply's cleaning bit (the session renders tags and does not answer its
+/// structured output as final text).
+fn cleans_model_text(record: &SessionRecord) -> bool {
+    record.render_tags && !super::structured::raw_final_text(&record.frozen)
+}
+
+/// How many trailing characters, from a `§` to the end of the text, may still be a tag
+/// marker the model is writing (`§123§`, or a run of digits after a `§`).
+const OPEN_MARKER_CHARS: usize = 16;
+
+/// The text readers may see of a live part. The model's text is cleaned of tag markers
+/// by the contract's rule, as the transcript cleans it, when the session renders tags.
+/// A short tail from the last `§`, with no whitespace in it, is held back: later text
+/// could still make it a marker, and showing it would put a marker on the screen that
+/// the stored message never shows.
+fn showable(raw: &str, kind: &str, clean: bool) -> String {
+    use cortexkit_role_llm_runner::tags::{exposed_model_text, TextWriter};
+    if !clean || kind != "text" {
+        return raw.to_owned();
+    }
+    let settled = match raw.rfind('§') {
+        Some(at)
+            if raw[at..].chars().count() <= OPEN_MARKER_CHARS
+                && !raw[at..].contains(char::is_whitespace) =>
+        {
+            &raw[..at]
+        }
+        _ => raw,
+    };
+    exposed_model_text(TextWriter::TagRenderingRun, settled).into_owned()
 }
 
 fn message_control(tx: &mut store::Tx<'_>, event: Value) {
@@ -625,8 +692,14 @@ impl Runner {
         ) {
             return;
         }
+        let clean_text = self
+            .session(session)
+            .ok()
+            .flatten()
+            .is_some_and(|record| cleans_model_text(&record));
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         let state = states.entry(session.to_owned()).or_default();
+        state.clean_text = clean_text;
         state.observe(&json!({"type":"message.updated","properties":{"info":message["info"]},"_source":message["_live_source"],"_snapshot":true}));
         for part in message["parts"]
             .as_array()
@@ -651,6 +724,7 @@ impl Runner {
             let parts = state.parts.len();
             let was_live = state.active.remove(mid);
             state.parts.retain(|(message, _), _| message != mid);
+            state.raw.retain(|(message, _), _| message != mid);
             let was_live = was_live || state.parts.len() != parts;
             // Finished ingestion can overtake queued display posts. Retiring the live
             // parts must tell readers to use the authoritative body, even when the last
@@ -781,13 +855,24 @@ impl Runner {
         }
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         let state = states.entry(session.to_owned()).or_default();
+        state.clean_text = cleans_model_text(&record);
         if batch.gap {
             let _ = state.sender.send(json!({"type":"display_gap","dropped":1}));
         }
         for index in valid {
             state.observe(&batch.batch[index]);
         }
+        let (old, unknown_part) = (
+            std::mem::take(&mut state.dropped_old),
+            std::mem::take(&mut state.dropped_unknown_part),
+        );
         drop(states);
+        // Each of these leaves live text out of what readers see; normally none happen.
+        if batch.gap || old > 0 || unknown_part > 0 {
+            tracing::info!(target: "thalamus-harness.display", session, plugin_gap = batch.gap,
+                older_position = old, unknown_part, events = batch.batch.len(),
+                "live display events were lost or dropped");
+        }
         self.store.window_changed(session);
         Ok(())
     }
@@ -880,6 +965,37 @@ mod display_state_tests {
         assert_eq!(frames.try_recv().unwrap()["type"], "text_delta");
         state.observe(&part("third", 1, "again"));
         assert_eq!(frames.try_recv().unwrap()["type"], "display_reset");
+    }
+
+    /// On a session that renders tags, the live lane shows the model's text cleaned of
+    /// tag markers, as the transcript shows it: a marker the model is still writing is
+    /// held back, and a finished one never reaches readers.
+    #[test]
+    fn a_tag_marker_the_model_writes_never_streams() {
+        let delta = |seq: u64, text: &str| {
+            json!({"type":"message.part.delta","_source":{"id":"plugin","seq":seq},
+                "properties":{"messageID":"m","partID":"p","field":"text","delta":text}})
+        };
+        let mut state = DisplayState {
+            clean_text: true,
+            ..DisplayState::default()
+        };
+        let mut frames = state.sender.subscribe();
+        state.observe(&part("plugin", 1, "§6"));
+        state.observe(&delta(2, "0§ Tides"));
+        state.observe(&delta(3, " make"));
+        let mut shown = String::new();
+        while let Ok(frame) = frames.try_recv() {
+            assert_eq!(frame["type"], "text_delta", "{frame}");
+            shown.push_str(frame["delta"].as_str().unwrap());
+        }
+        assert_eq!(shown, "Tides make");
+        assert_eq!(state.replay()[1]["delta"], "Tides make");
+        // A session that doesn't render tags shows the model's text as written.
+        let mut raw = DisplayState::default();
+        let mut frames = raw.sender.subscribe();
+        raw.observe(&part("plugin", 1, "§60§ Tides"));
+        assert_eq!(frames.try_recv().unwrap()["delta"], "§60§ Tides");
     }
 
     /// A user's own message never streams on the live display: display frames carry no
