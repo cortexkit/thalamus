@@ -639,8 +639,10 @@ impl Runner {
             // Finished ingestion can overtake queued display posts. Retiring the live
             // parts must tell readers to use the authoritative body, even when the last
             // text delta has not reached the module; a removed source has no surviving
-            // body but still needs the reset. A message that held nothing live sent
-            // readers no text (a delta needs its part, and late deltas for a finished
+            // body but still needs the reset. A message the module saw start (active,
+            // even before any text part arrived) also resets once, so a reader that began
+            // showing it in progress switches to its stored body. A message with neither
+            // sent readers nothing (a delta needs its part, and late deltas for a finished
             // message are dropped), so finishing it, or finishing it again when a later
             // batch reports it once more, sends no reset.
             if was_live && (message.is_null() || message["info"]["role"] == "assistant") {
@@ -832,9 +834,9 @@ mod display_state_tests {
         assert_eq!(frames.try_recv().unwrap()["type"], "display_reset");
     }
 
-    /// Finishing a message resets the live display once, while it holds that message's
-    /// text: a second report of the same finished message, or a finished message that
-    /// never streamed, sends no reset.
+    /// Finishing an assistant message resets the live display once, while the message is
+    /// active or has live parts: a second report of the same finished message, or a
+    /// finished message that had neither, sends no reset.
     #[tokio::test]
     async fn a_finished_message_resets_the_display_only_while_it_was_live() {
         let f = crate::runner::tests::fixture();
