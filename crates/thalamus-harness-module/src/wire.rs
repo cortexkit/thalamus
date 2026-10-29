@@ -95,11 +95,12 @@ pub(crate) fn manifest_declaring(
         .events(Some(
             crate::session_events::EVENT_NAMES
                 .iter()
-                .map(|name| EventDeclaration::new(*name, 1).with_headers(vec!["session_ref".into()]))
+                .map(|name| EventDeclaration::new(*name, 1).with_headers(vec!["session_ref".into(), "agent".into()]))
                 .chain([EventDeclaration::new("compaction.advanced", 1)])
                 .collect(),
         ))
         .operation_delivery(crate::app_reader::operation_delivery())
+        .flow_operations(Some(vec!["events_get".into()]))
         // Only `upload.chunk` takes a raw payload, up to 8 MiB per framed request.
         .operation_payload(crate::app_reader::uploads::operation_payload())
         .provenance(Some(cli::provenance(nonce)))

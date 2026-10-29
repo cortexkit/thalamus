@@ -271,9 +271,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-bus-testkit"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81d28676ebfa1ec4dc5f118b85a063c5931bab9a84a3cd8087982c45232af2eb"
+checksum = "55255e90e9cc3271342af6a73ce74994bbeee1ababb8c6b87aba30cdf2c82660"
 dependencies = [
  "async-trait",
  "base64",
@@ -1996,9 +1996,9 @@ dependencies = [
 
 [[package]]
 name = "subc-client-rs"
-version = "0.31.0"
+version = "0.32.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07dfed2461efa31856082887b2ef94d7d56d8168cec5659ea5741afe2f7c633f"
+checksum = "91f6665f06a8aff00ba079c832811c595b2e95bcb06625e4f08b9eb14ec142c8"
 dependencies = [
  "async-trait",
  "serde",
@@ -2015,9 +2015,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.33.0"
+version = "0.33.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86c691fc8e35a2d30000801dc27dfbd54f356529f761a97a776bc239e8381808"
+checksum = "1e61e31a54e1e2f0b4118b4c9437a1141d19f58442d10121e3335271671207ee"
 dependencies = [
  "serde",
  "serde_json",
@@ -2026,9 +2026,9 @@ dependencies = [
 
 [[package]]
 name = "subc-os"
-version = "0.1.16"
+version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a11e335d083934ba54cf8c689252986ea6ca1c6cfac6894b46c83dbc394a8136"
+checksum = "84e653a5c2dace2fe28cb8e24a31d612076ed71eeddf653257e4fcc107c45c13"
 dependencies = [
  "libc",
  "rustix",
@@ -2037,9 +2037,9 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.33.0"
+version = "0.33.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "587cff68a0d5b98eb85a7231ce00e3a117e3e50314ad6823d42b802afa5461a3"
+checksum = "01d912130b9f953c75e41fee2b8631e2749bcce34ee0c88f322d62ffae0c90ef"
 dependencies = [
  "serde",
  "serde_json",
@@ -2047,9 +2047,9 @@ dependencies = [
 
 [[package]]
 name = "subc-transport"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73fcec900a7105be1071e1d478c74831abe936d9d8e4c825a25f7dd9832797e4"
+checksum = "84121e3e5b0cf8126d4c8a54750fb5afa892c1fb598cfca7730cbcca173288d5"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",
