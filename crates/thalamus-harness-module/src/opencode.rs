@@ -612,10 +612,11 @@ impl Manager {
         self.open_session_with_event_stamp(caller, options, None, None)
             .await
     }
-    /// Open a session whose host events are published as session events. The agent
-    /// header comes from the route's stamp when it names one, else from `stored_agent`,
-    /// the agent recorded when the session was admitted: a relaunch after a restart or
-    /// a plan change has no route, and its events must still name their agent.
+    /// Open a session whose host events are published as session events. With a route
+    /// stamp, the agent header is the stamp's agent when core authorized the stamp for
+    /// this session's scope, and absent otherwise. With no stamp at all, it is
+    /// `stored_agent`, the agent recorded when the session was admitted: a relaunch after
+    /// a restart or a plan change has no route, and its events must still name their agent.
     pub(crate) async fn open_session_with_event_stamp(
         &self,
         caller: &str,
