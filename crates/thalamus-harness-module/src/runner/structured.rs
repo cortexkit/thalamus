@@ -88,8 +88,6 @@ pub(super) fn of_session(frozen: &Map<String, Value>) -> Option<StructuredOutput
     serde_json::from_value(frozen.get(FIELD)?.clone()).ok()
 }
 
-/// The `submit_result` definition the host registers for a `submit_tool` session: the
-/// native-tool catalog's shape, with the caller's schema as the input schema.
 /// Whether the session's runs answer their structured output as final text. That text is
 /// the output itself, so it is never cleaned of tag notation on any exposure: a tag-like
 /// string inside it is part of the value.
@@ -99,6 +97,8 @@ pub(super) fn raw_final_text(frozen: &Map<String, Value>) -> bool {
     })
 }
 
+/// The `submit_result` definition the host registers for a `submit_tool` session: the
+/// native-tool catalog's shape, with the caller's schema as the input schema.
 pub(super) fn submit_tool(request: &StructuredOutput) -> Option<Value> {
     (request.mode == Mode::SubmitTool).then(|| {
         json!({
