@@ -330,14 +330,11 @@ impl Connection for NatsConnection {
         }
     }
     async fn publish(&self, subject: String, notice: &Notice) -> Result<(), &'static str> {
-        let mut headers = async_nats::HeaderMap::new();
-        for (key, value) in notice.headers() {
-            headers.insert(key.as_str(), value.as_str());
-        }
+        let (headers, payload) = wire(notice);
         {
             let context = async_nats::jetstream::new(self.client());
             context
-                .publish_with_headers(subject, headers, notice.body.clone().into())
+                .publish_with_headers(subject, headers, payload)
                 .await
                 .map_err(|_| "bus_publish")?
                 .await
@@ -345,6 +342,19 @@ impl Connection for NatsConnection {
             Ok(())
         }
     }
+}
+
+/// A module event goes on the bus as a notice: headers and an empty payload. The body
+/// stays behind `events_get`'s access check, since every subscriber in the account can
+/// read the bus, and consumers refuse a notice that carries one. The headers name the
+/// event key (`Nats-Msg-Id`), the digest of the body `events_get` serves
+/// (`Ck-Content-Digest`), and the labels flows filter on.
+fn wire(notice: &Notice) -> (async_nats::HeaderMap, bytes::Bytes) {
+    let mut headers = async_nats::HeaderMap::new();
+    for (key, value) in notice.headers() {
+        headers.insert(key.as_str(), value.as_str());
+    }
+    (headers, bytes::Bytes::new())
 }
 
 struct NatsDelivery {
@@ -420,6 +430,25 @@ mod tests {
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Mutex as StdMutex,
     };
+
+    /// The notice carries no body, only the key, the body's digest and the labels.
+    #[test]
+    fn a_published_notice_carries_headers_and_no_body() {
+        use sha2::{Digest, Sha256};
+        let mut notice = crate::session_events::tests::notice();
+        notice.agent = Some("agent_1".into());
+        assert!(!notice.body.is_empty());
+        let (headers, payload) = wire(&notice);
+        assert!(payload.is_empty(), "{payload:?}");
+        let header = |name: &str| headers.get(name).map(|value| value.as_str().to_owned());
+        assert_eq!(header("Nats-Msg-Id"), Some(notice.event_key.clone()));
+        assert_eq!(
+            header(crate::session_events::DIGEST_HEADER),
+            Some(format!("{:x}", Sha256::digest(notice.body.as_bytes())))
+        );
+        assert_eq!(header("session_ref"), Some(notice.session_ref.clone()));
+        assert_eq!(header("agent"), Some("agent_1".into()));
+    }
 
     #[derive(Default)]
     struct State {
