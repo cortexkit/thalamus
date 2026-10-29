@@ -13,9 +13,11 @@ use cortexkit_role_llm_runner::{capabilities, ops};
 
 pub const OPERATION: &str = "session.stop";
 
-/// Stop answers kept for repeats. Bounded: past this many the map starts again, which
-/// costs a repeat only the runner round trip, and the runner's answer for a run already
-/// cancelled is still `stopped`.
+/// Stop answers kept for repeats. An app retries a press within seconds, and a person
+/// presses Stop a handful of times a day per session, so 512 entries hold every retry
+/// still coming while keeping the map a few tens of kilobytes. Past that the map starts
+/// again, which costs a late repeat only the runner round trip: the runner's answer for a
+/// run already cancelled is still `stopped`.
 const REMEMBERED_STOPS: usize = 512;
 
 struct StopRequest {
