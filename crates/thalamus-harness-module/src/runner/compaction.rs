@@ -272,6 +272,17 @@ impl Runner {
             }
             _ => {}
         }
+        // A plan-named sender whose grant has `interrupt` may cancel this session's run,
+        // immediately only (`cancel`): it could already end that turn with an interrupting
+        // send, so this lets it stop without starting a new turn (`run_cancel_by_interrupt`).
+        if method == ops::RUN_CANCEL
+            && session
+                .senders
+                .iter()
+                .any(|sender| &sender.module == module && sender.interrupt)
+        {
+            return window();
+        }
         // A plan-named sender may send, read its own send status, read the head, and
         // upload attachments for its sends. In llm-runner 0.6.4 the head's `sender`
         // member is the calling sender's own grant, and its `input` tells a sender what

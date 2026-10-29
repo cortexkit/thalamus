@@ -153,6 +153,8 @@ pub struct Sender {
     following: Arc<Mutex<HashSet<(String, String)>>>,
     /// The follow tasks; dropping the sender stops them.
     tasks: Mutex<tokio::task::JoinSet<()>>,
+    /// Stop answers by session and `clientRequestId`, so a repeat gets the first answer.
+    stops: Mutex<HashMap<(String, String), Value>>,
 }
 
 fn wall_clock() -> i64 {
@@ -180,6 +182,7 @@ impl Sender {
             queue_changed: broadcast::channel(64).0,
             following: Arc::default(),
             tasks: Mutex::default(),
+            stops: Mutex::default(),
         }
     }
 
@@ -1063,5 +1066,6 @@ fn refused(code: &str, message: &str, detail: Option<&Value>) -> SendRefusal {
     }
 }
 
+pub mod stop;
 #[cfg(test)]
 mod tests;

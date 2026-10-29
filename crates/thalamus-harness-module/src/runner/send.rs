@@ -1754,9 +1754,18 @@ impl Runner {
             serde_json::from_value(params.clone()).map_err(|_| Refusal::invalid("run_id"))?;
         let session_ref = binding.session_ref()?;
         let mut _guard = Some(self.lock(&session_ref).await);
-        let Some(session) = self.owned(binding)? else {
+        let Some(session) = self.session(&session_ref)? else {
             return Ok(json!("not_active"));
         };
+        if !session.owner.admits(binding) {
+            // Besides the owner, only a sender the current plan names with `interrupt` may
+            // cancel, and only now: no other cancellation point is admitted from it.
+            let interrupter = matches!(binding.attested(), Some(Principal::Reserved { module_id })
+                if session.senders.iter().any(|sender| &sender.module == module_id && sender.interrupt));
+            if !interrupter || request.at() != cortexkit_role_llm_runner::run::cancel_at::NOW {
+                return Err(Refusal::not_owner(Some(&session.owner)));
+            }
+        }
         if let Some(at) = session
             .expired_at
             .or_else(|| self.expiry(&session_ref, &session))

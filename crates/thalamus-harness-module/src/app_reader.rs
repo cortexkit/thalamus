@@ -39,6 +39,8 @@ pub const METHODS: [&str; 5] = [
 /// The apps' send keeps core's operation name, so the apps change only the module
 /// they address.
 pub const SEND: &str = thalamus_app_reader::send::OPERATION;
+/// The apps' Stop for the session's running turn (`send::stop`).
+pub const STOP: &str = send::stop::OPERATION;
 
 pub fn operations() -> Vec<ManagementOperation> {
     METHODS
@@ -48,11 +50,11 @@ pub fn operations() -> Vec<ManagementOperation> {
             kind: ManagementOperationKind::Query,
             description: None,
         })
-        .chain([ManagementOperation {
-            name: SEND.into(),
+        .chain([SEND, STOP].map(|name| ManagementOperation {
+            name: name.into(),
             kind: ManagementOperationKind::Mutate,
             description: None,
-        }])
+        }))
         .chain(uploads::operations())
         .collect()
 }
@@ -274,6 +276,13 @@ impl AppReader {
     }
 
     async fn read(&self, method: &str, params: Value) -> Result<Value, ReadError> {
+        if method == STOP {
+            return self.sends.stop(params).await.map_err(|refusal| ReadError {
+                code: refusal.code,
+                message: refusal.message,
+                detail: refusal.detail,
+            });
+        }
         if method == SEND {
             return self.sends.send(params).await.map_err(|refusal| ReadError {
                 code: refusal.code,
@@ -324,7 +333,10 @@ impl AppReader {
 }
 
 fn served(method: &str) -> bool {
-    METHODS.contains(&method) || method == SEND || uploads::METHODS.contains(&method)
+    METHODS.contains(&method)
+        || method == SEND
+        || method == STOP
+        || uploads::METHODS.contains(&method)
 }
 
 /// An app operation a request frame carries: its method, its params, and for a

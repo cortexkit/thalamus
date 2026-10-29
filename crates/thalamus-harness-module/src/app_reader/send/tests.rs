@@ -1120,3 +1120,112 @@ async fn broca_0_7_heads_and_describes_keep_enqueue_permissions() {
         }
     }
 }
+
+/// Stop cancels the named run through `run.cancel`, as a sender the plan grants
+/// `interrupt`, once the runner declares `run_cancel_by_interrupt`. A repeat gets the first
+/// answer without calling the runner again; a run that already ended another way is
+/// `not_active`; a runner refusal keeps the send's mapping.
+#[tokio::test]
+async fn stop_cancels_the_named_run_and_answers_repeats_the_same() {
+    let f = fixture(Kind::Head);
+    f.runner.captured.lock().unwrap().insert(
+        "role.describe",
+        json!({"result": {"capabilities": ["run_cancel", "delivery_order", "run_cancel_by_interrupt"]}}),
+    );
+    f.runner
+        .captured
+        .lock()
+        .unwrap()
+        .insert("run.cancel", json!({"result": "ack"}));
+    let stop = json!({"session": "s", "runId": "r1", "clientRequestId": "stop-1"});
+    let answer = f.sender.stop(stop.clone()).await.unwrap();
+    assert_eq!(answer, json!({"state": "stopped", "runId": "r1"}));
+    let cancels = |runner: &FakeRunner| {
+        runner
+            .calls()
+            .into_iter()
+            .filter(|(method, _)| method == "run.cancel")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        cancels(&f.runner),
+        [(
+            "run.cancel".to_string(),
+            json!({"run_id": "r1", "at": "now"})
+        )]
+    );
+    assert_eq!(f.sender.stop(stop).await.unwrap(), answer);
+    assert_eq!(cancels(&f.runner).len(), 1, "a repeat calls nothing");
+
+    // Already ended, and not by a cancel.
+    f.runner
+        .captured
+        .lock()
+        .unwrap()
+        .insert("run.cancel", json!({"result": "not_active"}));
+    f.runner
+        .captured
+        .lock()
+        .unwrap()
+        .insert("run.status", json!({"result": {"state": "completed"}}));
+    let ended = json!({"session": "s", "runId": "r0", "clientRequestId": "stop-2"});
+    assert_eq!(
+        f.sender.stop(ended).await.unwrap(),
+        json!({"state": "not_active", "runId": "r0"})
+    );
+    // Ended cancelled (a first stop this module no longer remembers): stopped.
+    f.runner
+        .captured
+        .lock()
+        .unwrap()
+        .insert("run.status", json!({"result": {"state": "cancelled"}}));
+    let forgotten = json!({"session": "s", "runId": "r1", "clientRequestId": "stop-3"});
+    assert_eq!(f.sender.stop(forgotten).await.unwrap()["state"], "stopped");
+
+    // A grant without `interrupt`: the runner refuses, as it would a send.
+    f.runner.captured.lock().unwrap().insert(
+        "run.cancel",
+        json!({"code": "scope_owner_mismatch", "message": "not the owner"}),
+    );
+    let refused = json!({"session": "s", "runId": "r2", "clientRequestId": "stop-4"});
+    assert_eq!(
+        f.sender.stop(refused).await.unwrap_err().code,
+        codes::NOT_AUTHORIZED
+    );
+}
+
+/// A runner that doesn't declare `run_cancel_by_interrupt` can't be stopped by a sender,
+/// so Stop is refused `unsupported` without calling `run.cancel`; a malformed request is
+/// refused naming its field.
+#[tokio::test]
+async fn stop_is_unsupported_without_the_runner_group_and_checks_its_request() {
+    let f = fixture(Kind::Head);
+    f.runner.captured.lock().unwrap().insert(
+        "role.describe",
+        json!({"result": {"capabilities": ["run_cancel", "delivery_order"]}}),
+    );
+    let refusal = f
+        .sender
+        .stop(json!({"session": "s", "runId": "r1", "clientRequestId": "stop-1"}))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, codes::UNSUPPORTED);
+    assert_eq!(refusal.detail, Some(json!({"field": "session.stop"})));
+    assert!(f
+        .runner
+        .calls()
+        .iter()
+        .all(|(method, _)| method != "run.cancel"));
+    for (params, field) in [
+        (json!({"session": "s", "clientRequestId": "c"}), "runId"),
+        (json!({"session": "s", "runId": "r1"}), "clientRequestId"),
+        (
+            json!({"session": "s", "runId": "r1", "clientRequestId": "c", "at": "now"}),
+            "at",
+        ),
+    ] {
+        let refusal = f.sender.stop(params).await.unwrap_err();
+        assert_eq!(refusal.code, "invalid_request");
+        assert_eq!(refusal.detail, Some(json!({"field": field})));
+    }
+}

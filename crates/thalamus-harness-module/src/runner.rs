@@ -152,6 +152,9 @@ pub const GROUPS: &[&str] = &[
     groups::RUN_STATUS,
     groups::HELD_CALLS,
     groups::RUN_CANCEL,
+    // A sender the current plan names with `interrupt` may cancel the session's run, now
+    // only (`cancel`).
+    groups::RUN_CANCEL_BY_INTERRUPT,
     groups::QUEUE,
     groups::STEER,
     groups::INTERRUPT,

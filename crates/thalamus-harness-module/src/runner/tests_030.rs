@@ -1008,3 +1008,46 @@ async fn a_tool_call_page_that_fits_only_unwrapped_is_refused_by_name() {
         "a page exactly at the frame was refused"
     );
 }
+
+/// A sender the plan names with `interrupt` may cancel the session's running run, now
+/// only. A sender without it, a stranger, and any other cancellation point from that
+/// sender are refused `scope_owner_mismatch` (`run_cancel_by_interrupt`).
+#[tokio::test]
+async fn an_interrupt_granted_sender_may_cancel_the_run_now_only() {
+    let f = fixture();
+    let mut first = send("hello", "first");
+    let mut plan = worker_plan();
+    plan["senders"] = json!([{"module":"magic-context","interrupt":true}, {"module":"aft"}]);
+    first["plan"] = plan;
+    let run = f.call(&owner(), "session.send", first).await.unwrap()["run_id"].clone();
+    for (who, at) in [
+        ("aft", None),
+        ("ck-stranger", None),
+        ("magic-context", Some("step_boundary")),
+    ] {
+        let mut params = json!({"run_id": run});
+        if let Some(at) = at {
+            params["at"] = json!(at);
+        }
+        let refused = f
+            .call(&binding_as(who), "run.cancel", params)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "scope_owner_mismatch", "{who} {at:?}");
+    }
+    assert_eq!(
+        f.call(
+            &binding_as("magic-context"),
+            "run.cancel",
+            json!({"run_id": run, "at": "now"})
+        )
+        .await
+        .unwrap(),
+        "ack"
+    );
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id": run}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "cancelled");
+}
