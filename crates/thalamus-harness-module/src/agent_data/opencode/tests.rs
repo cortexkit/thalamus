@@ -21,6 +21,10 @@ struct Server {
 }
 impl Server {
     async fn new(database: PathBuf) -> Self {
+        Self::for_session(database, "ses_root").await
+    }
+    async fn for_session(database: PathBuf, native: &str) -> Self {
+        let native = native.to_owned();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
@@ -59,8 +63,8 @@ impl Server {
                     )
                     .unwrap();
                     conn.execute(
-                        "UPDATE session SET time_archived=?1 WHERE id='ses_root'",
-                        [body["time"]["archived"].as_i64().unwrap()],
+                        "UPDATE session SET time_archived=?1 WHERE id=?2",
+                        params![body["time"]["archived"].as_i64().unwrap(), native],
                     )
                     .unwrap();
                 }

@@ -44,8 +44,12 @@ impl Entorhinal for Registry {
             .get(&(query.ref_kind, query.session_ref))
             .cloned()
             .unwrap_or_else(|| {
-                serde_json::to_value(Refusal::new(IdentityRefusal::NotFound, "unknown ref", None))
-                    .unwrap()
+                serde_json::to_value(Refusal::new(
+                    IdentityRefusal::NotFound,
+                    "unknown ref".to_string(),
+                    None,
+                ))
+                .unwrap()
             }))
     }
 }
@@ -85,6 +89,15 @@ async fn call(
     // Keep the transport boundary as bytes so captured participant requests can
     // replace the typed requests without changing the dispatcher under test.
     let bytes = request_bytes(op, cut, reference);
+    call_bytes(fixture, bytes, door, registry).await
+}
+
+async fn call_bytes(
+    fixture: &Fixture,
+    bytes: Vec<u8>,
+    door: Arc<dyn Door + Send + Sync>,
+    registry: Arc<Registry>,
+) -> std::result::Result<Value, ErrorBody> {
     let ledger = fixture.ledger.clone();
     let participant = fixture.participant.clone();
     tokio::task::spawn_blocking(move || {
@@ -107,16 +120,24 @@ async fn call(
     .unwrap()
 }
 
-fn assert_echo(value: &Value, reference: &Ref) -> usize {
+fn assert_echo(value: &Value, reference: &Ref, frozen: &str) -> usize {
     match value {
-        Value::Array(values) => values.iter().map(|v| assert_echo(v, reference)).sum(),
+        Value::Array(values) => values
+            .iter()
+            .map(|v| assert_echo(v, reference, frozen))
+            .sum(),
         Value::Object(object) => {
             let mut count = 0;
             for key in ["ref", "sessionRef"] {
                 if let Some(actual) = object.get(key) {
+                    let expected = if key == "ref" {
+                        reference.r#ref.as_str()
+                    } else {
+                        frozen
+                    };
                     assert_eq!(
                         actual.as_str().unwrap().as_bytes(),
-                        reference.r#ref.as_bytes(),
+                        expected.as_bytes(),
                         "{value}"
                     );
                     count += 1;
@@ -131,7 +152,7 @@ fn assert_echo(value: &Value, reference: &Ref) -> usize {
             count
                 + object
                     .values()
-                    .map(|v| assert_echo(v, reference))
+                    .map(|v| assert_echo(v, reference, frozen))
                     .sum::<usize>()
         }
         _ => 0,
@@ -190,7 +211,7 @@ async fn both_reference_formats_move_one_head_and_echo_each_request() {
                 let result = call(&source, op, CUT, reference, door.clone(), registry.clone())
                     .await
                     .unwrap();
-                let echoes = assert_echo(&result, reference);
+                let echoes = assert_echo(&result, reference, &old.r#ref);
                 if matches!(op, Op::Prepare | Op::Export) {
                     assert!(echoes > 0);
                 }
@@ -203,7 +224,7 @@ async fn both_reference_formats_move_one_head_and_echo_each_request() {
                 let result = call(&target, op, CUT, reference, door.clone(), registry.clone())
                     .await
                     .unwrap();
-                let echoes = assert_echo(&result, reference);
+                let echoes = assert_echo(&result, reference, &old.r#ref);
                 if op == Op::Import {
                     assert!(echoes > 0);
                 }
@@ -285,7 +306,7 @@ async fn abort_and_refusals_echo_both_reference_formats() {
         .await
         .unwrap_err();
         assert_eq!(error.code, RefusalCode::Busy);
-        assert!(assert_echo(error.detail.as_ref().unwrap(), reference) > 0);
+        assert!(assert_echo(error.detail.as_ref().unwrap(), reference, &old.r#ref) > 0);
     }
     for (index, reference) in [&old, &new].into_iter().enumerate() {
         let unknown = Ref::new(&reference.ref_kind, format!("missing-{index}-雪"));
@@ -300,7 +321,7 @@ async fn abort_and_refusals_echo_both_reference_formats() {
         .await
         .unwrap_err();
         assert_eq!(error.code, RefusalCode::UnknownRef);
-        assert!(assert_echo(error.detail.as_ref().unwrap(), &unknown) > 0);
+        assert!(assert_echo(error.detail.as_ref().unwrap(), &unknown, &old.r#ref) > 0);
     }
     let server = Server::new(source.config.database.clone()).await;
     let mut source = source;
@@ -350,6 +371,75 @@ async fn abort_and_refusals_echo_both_reference_formats() {
     server.stop().await;
 }
 
+#[tokio::test]
+async fn new_format_prepare_replay_preserves_plan_and_export_names_admitted_source() {
+    let mut source = Fixture::new(true);
+    let old = source.reference.clone();
+    let new = new_reference();
+    let registry = Arc::new(Registry::for_head(
+        &old,
+        &new,
+        "opencode",
+        "ses_root",
+        "/same/./repo",
+    ));
+    let server = Server::new(source.config.database.clone()).await;
+    source.use_server(&server.url);
+    let fake = Arc::new(FakeDoor::default());
+    let door: Arc<dyn Door + Send + Sync> = Arc::new(EngramDoor::new(fake.client()));
+    let prepared = call(
+        &source,
+        Op::Prepare,
+        CUT,
+        &new,
+        door.clone(),
+        registry.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prepared["items"][0]["ref"], new.r#ref);
+    assert_eq!(prepared["items"][0]["ref_kind"], new.ref_kind);
+    assert_eq!(prepared["items"][0]["sessionRef"], old.r#ref);
+    let repeated = call(
+        &source,
+        Op::Prepare,
+        CUT,
+        &new,
+        door.clone(),
+        registry.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(repeated["items"], prepared["items"]);
+    source.reopen();
+    let restarted = call(
+        &source,
+        Op::Prepare,
+        CUT,
+        &new,
+        door.clone(),
+        registry.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restarted["items"], prepared["items"]);
+    let exported = call(&source, Op::Export, CUT, &new, door, registry)
+        .await
+        .unwrap();
+    let reply: role::export::ExportReply = serde_json::from_value(exported).unwrap();
+    assert_eq!(reply.items[0].session_ref, old.r#ref);
+    let admitted = fake.stream(&reply.items[0].session_ref, ledger_data::STREAM);
+    assert!(!admitted.is_empty());
+    assert_eq!(reply.items[0].end_offset, admitted.len() as u64);
+    assert_eq!(prepared["items"][0]["endOffset"], admitted.len());
+    assert_eq!(
+        prepared["items"][0]["digest"],
+        ledger_data::digest(&admitted)
+    );
+    assert!(fake.stream(&new.r#ref, ledger_data::STREAM).is_empty());
+    server.stop().await;
+}
+
 struct PiHistory;
 impl HostReader for PiHistory {
     fn read(&self, _: &SessionRecord, _: Option<&std::path::Path>) -> HostView {
@@ -392,9 +482,10 @@ async fn pi_call(
 
 #[tokio::test]
 async fn pi_participant_uses_frozen_keys_and_echoes_both_formats() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_, source) = crate::tests::open(&dir.path().join("source.db"));
-    let (_, target) = crate::tests::open(&dir.path().join("target.db"));
+    let source_dir = tempfile::tempdir().unwrap();
+    let target_dir = tempfile::tempdir().unwrap();
+    let (_, source) = crate::tests::open(&source_dir.path().join("module.db"));
+    let (_, target) = crate::tests::open(&target_dir.path().join("module.db"));
     let record = SessionRecord {
         harness: HarnessIdentity::Pi,
         native_id: NativeSessionId("pi-head".into()),
@@ -423,7 +514,7 @@ async fn pi_participant_uses_frozen_keys_and_echoes_both_formats() {
             let reply = pi_call(&source, op, CUT, reference, door.clone(), registry.clone())
                 .await
                 .unwrap();
-            let count = assert_echo(&reply, reference);
+            let count = assert_echo(&reply, reference, &old.r#ref);
             if matches!(op, Op::Prepare | Op::Export) {
                 assert!(count > 0);
             }
@@ -435,7 +526,7 @@ async fn pi_participant_uses_frozen_keys_and_echoes_both_formats() {
             let reply = pi_call(&target, op, CUT, reference, door.clone(), registry.clone())
                 .await
                 .unwrap();
-            let count = assert_echo(&reply, reference);
+            let count = assert_echo(&reply, reference, &old.r#ref);
             if op == Op::Import {
                 assert!(count > 0);
             }
@@ -519,4 +610,142 @@ async fn lock_requests_for_either_format_take_the_same_frozen_lock() {
     );
     drop(guard);
     pending.await.unwrap().unwrap();
+}
+
+const CAPTURE_OLD: &[u8] =
+    include_bytes!("../../../tests/fixtures/entorhinal/agent-data-requests-v1/old-format.json");
+const CAPTURE_NEW: &[u8] =
+    include_bytes!("../../../tests/fixtures/entorhinal/agent-data-requests-v1/new-format.json");
+const CAPTURE_SUMS: &[u8] =
+    include_bytes!("../../../tests/fixtures/entorhinal/agent-data-requests-v1/SHA256SUMS");
+
+#[test]
+fn entorhinal_participant_captures_have_published_checksums() {
+    for (bytes, expected) in [
+        (
+            CAPTURE_OLD,
+            "aa083c07b863365334738b81bb3e269aee958e9a4da3862c97ee14c320362fa6",
+        ),
+        (
+            CAPTURE_NEW,
+            "70e10c5300246aad275739b272e1aed7f7d80e27ad3648a38a9d43130cebe28e",
+        ),
+        (
+            CAPTURE_SUMS,
+            "e9708bb5bac7b7cec145b8ce7ecd1adf67431fd8979585ba8c46e284d615a1cc",
+        ),
+    ] {
+        assert_eq!(ledger_data::digest(bytes), expected);
+    }
+}
+
+fn captured_fixture(source: bool) -> Fixture {
+    let mut fixture = Fixture::new(source);
+    if source {
+        let db = Connection::open(&fixture.config.database).unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+            UPDATE session SET id='session-example-001' WHERE id='ses_root';
+            UPDATE session SET parent_id='session-example-001' WHERE parent_id='ses_root';
+            UPDATE session SET directory='/workspace/agent-data-example';
+            UPDATE message SET session_id='session-example-001' WHERE session_id='ses_root';
+            UPDATE part SET session_id='session-example-001' WHERE session_id='ses_root';
+            UPDATE todo SET session_id='session-example-001' WHERE session_id='ses_root';",
+        )
+        .unwrap();
+    }
+    fixture.reference = Ref::new("opencode-session", "f0899fdab1ada701e021b02c77dc7be4");
+    fixture
+}
+
+#[tokio::test]
+async fn captured_entorhinal_requests_echo_both_formats_and_share_frozen_stream() {
+    let frozen = "f0899fdab1ada701e021b02c77dc7be4";
+    for bytes in [CAPTURE_OLD, CAPTURE_NEW] {
+        let records: Vec<Value> = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(records.len(), 16);
+        let binding: AgentSessionForRefReply =
+            serde_json::from_value(records[1]["reply"]["result"].clone()).unwrap();
+        let reference = Ref::new(&binding.ref_kind, &binding.session_ref);
+        let registry = Arc::new(Registry {
+            replies: BTreeMap::from([(
+                (binding.ref_kind, binding.session_ref),
+                records[1]["reply"].clone(),
+            )]),
+            calls: Mutex::new(Vec::new()),
+        });
+        let mut source = captured_fixture(true);
+        let target = captured_fixture(false);
+        let mut aborted = captured_fixture(true);
+        let server =
+            Server::for_session(source.config.database.clone(), "session-example-001").await;
+        let abort_server =
+            Server::for_session(aborted.config.database.clone(), "session-example-001").await;
+        source.use_server(&server.url);
+        aborted.use_server(&abort_server.url);
+        let fake = Arc::new(FakeDoor::default());
+        let abort_fake = Arc::new(FakeDoor::default());
+        let door: Arc<dyn Door + Send + Sync> = Arc::new(EngramDoor::new(fake.client()));
+        let abort_door: Arc<dyn Door + Send + Sync> =
+            Arc::new(EngramDoor::new(abort_fake.client()));
+        let mut operations = 0;
+        for record in &records[2..] {
+            let (fixture, used_door) = match record["side"].as_str().unwrap() {
+                "source" => (&source, door.clone()),
+                "receiver" => (&target, door.clone()),
+                "source-abort" => (&aborted, abort_door.clone()),
+                other => panic!("unexpected captured side: {other}"),
+            };
+            let request = &record["request"];
+            let op = Op::from_method(request["method"].as_str().unwrap()).unwrap();
+            let reply = call_bytes(
+                fixture,
+                serde_json::to_vec(request).unwrap(),
+                used_door,
+                registry.clone(),
+            )
+            .await
+            .unwrap();
+            let echoes = assert_echo(&reply, &reference, frozen);
+            if matches!(op, Op::Prepare | Op::Export | Op::Import) {
+                assert!(echoes > 0);
+            }
+            if op == Op::Export && record["side"] == "source" {
+                fake.publish(request["params"]["cutId"].as_str().unwrap());
+            }
+            operations += 1;
+        }
+        assert_eq!(operations, 14);
+        assert_eq!(target.rows()["session"].len(), 2);
+        for fixture in [&source, &target, &aborted] {
+            fixture
+                .store
+                .with_conn(|c| {
+                    let keys = c
+                        .prepare(
+                            "SELECT ref FROM oc_agent_bundle UNION SELECT ref FROM oc_agent_stream",
+                        )?
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    assert_eq!(keys, vec![frozen.to_string()]);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        for calls in [fake.calls(), abort_fake.calls()] {
+            assert!(calls.iter().any(|(_, p)| p["sessionRef"] == frozen));
+            assert!(calls
+                .iter()
+                .all(|(_, p)| p.get("sessionRef").is_none_or(|r| r == frozen)));
+        }
+        {
+            let lookups = registry.calls.lock().unwrap();
+            assert!(!lookups.is_empty());
+            assert!(lookups
+                .iter()
+                .all(|p| p == &records[1]["request"]["params"]));
+        }
+        server.stop().await;
+        abort_server.stop().await;
+    }
 }

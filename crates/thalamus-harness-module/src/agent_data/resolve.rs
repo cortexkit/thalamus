@@ -6,13 +6,24 @@ use cortexkit_project_identity::{Outcome, RefusalCode as IdentityRefusal};
 use cortexkit_role_agent_data::refs::Ref;
 use std::{path::PathBuf, sync::Arc};
 use subc_client_rs::{consumer::SubcConsumer, ConsumerIdentity, ConsumerOptions};
+use thalamus_app_reader::source::ReadError;
 use thalamus_harness::agent_data::SessionRecord;
 
+const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[async_trait::async_trait]
+trait Connect: Send + Sync {
+    async fn connect(&self) -> Result<Arc<dyn Entorhinal>, ReadError>;
+}
+
 pub(crate) struct LiveLookup {
+    connector: Box<dyn Connect>,
+    connection: tokio::sync::Mutex<Option<Arc<dyn Entorhinal>>>,
+}
+struct DaemonConnector {
     connection_file: PathBuf,
     root: PathBuf,
     principal: Option<ConsumerIdentity>,
-    consumer: tokio::sync::Mutex<Option<Arc<SubcConsumer>>>,
 }
 impl LiveLookup {
     pub(crate) fn new(
@@ -21,49 +32,85 @@ impl LiveLookup {
         nonce: Option<&subc_os::LaunchNonce>,
     ) -> Self {
         Self {
-            connection_file,
-            root,
-            principal: nonce.map(|nonce| ConsumerIdentity {
-                module_id: crate::MODULE_ID.into(),
-                launch_nonce: nonce.value().into(),
+            connector: Box::new(DaemonConnector {
+                connection_file,
+                root,
+                principal: nonce.map(|nonce| ConsumerIdentity {
+                    module_id: crate::MODULE_ID.into(),
+                    launch_nonce: nonce.value().into(),
+                }),
             }),
-            consumer: tokio::sync::Mutex::new(None),
+            connection: tokio::sync::Mutex::new(None),
         }
     }
 }
 #[async_trait::async_trait]
-impl Entorhinal for LiveLookup {
-    async fn request(
-        &self,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, thalamus_app_reader::source::ReadError> {
-        use thalamus_app_reader::source::ReadError;
+impl Connect for DaemonConnector {
+    async fn connect(&self) -> Result<Arc<dyn Entorhinal>, ReadError> {
         let principal = self.principal.clone().ok_or_else(|| {
             ReadError::new("provider_unavailable", "agent-data lookup is unattested")
         })?;
-        let mut slot = self.consumer.lock().await;
-        if slot.is_none() {
-            *slot = Some(Arc::new(
+        Ok(Arc::new(BoundedConnection(DaemonEntorhinal {
+            consumer: Arc::new(
                 SubcConsumer::connect(&self.connection_file, ConsumerOptions::default())
                     .await
                     .map_err(|e| ReadError::new("provider_unavailable", e.to_string()))?,
-            ));
-        }
-        let consumer = slot.as_ref().expect("connected consumer").clone();
-        drop(slot);
-        DaemonEntorhinal {
-            consumer,
+            ),
             identity: subc_protocol::BindIdentity::new(
                 self.root.clone(),
                 crate::MODULE_ID,
                 "agent-data",
             ),
             principal,
-        }
-        .request(method, params)
-        .await
+        })))
     }
+}
+struct BoundedConnection(DaemonEntorhinal);
+#[async_trait::async_trait]
+impl Entorhinal for BoundedConnection {
+    async fn request(&self, method: &str, params: Value) -> Result<Value, ReadError> {
+        self.0
+            .request_with_timeout(method, params, LOOKUP_TIMEOUT)
+            .await
+    }
+}
+#[async_trait::async_trait]
+impl Entorhinal for LiveLookup {
+    async fn request(&self, method: &str, params: Value) -> Result<Value, ReadError> {
+        let deadline = tokio::time::Instant::now() + LOOKUP_TIMEOUT;
+        let connection = tokio::time::timeout_at(deadline, async {
+            let mut slot = self.connection.lock().await;
+            if slot.is_none() {
+                *slot = Some(self.connector.connect().await?);
+            }
+            Ok::<_, ReadError>(slot.as_ref().expect("connected lookup").clone())
+        })
+        .await
+        .map_err(|_| lookup_timeout())??;
+        let result = tokio::time::timeout_at(deadline, connection.request(method, params))
+            .await
+            .unwrap_or_else(|_| Err(lookup_timeout()));
+        if result
+            .as_ref()
+            .is_err_and(|error| error.code == "provider_unavailable")
+        {
+            let mut slot = self.connection.lock().await;
+            // A late failure from an earlier connection must not evict a newer cached connection.
+            if slot
+                .as_ref()
+                .is_some_and(|cached| Arc::ptr_eq(cached, &connection))
+            {
+                *slot = None;
+            }
+        }
+        result
+    }
+}
+fn lookup_timeout() -> ReadError {
+    ReadError::new(
+        "provider_unavailable",
+        "Entorhinal session lookup timed out",
+    )
 }
 
 pub(crate) struct References(Vec<(Ref, Ref)>);
@@ -105,6 +152,7 @@ impl References {
                         return Err(unknown(reference));
                     }
                     Outcome::Refusal(refusal) => return Err(unavailable(refusal.message)),
+                    _ => return Err(unavailable("unrecognized Entorhinal session lookup reply")),
                 };
                 if binding.ref_kind != reference.ref_kind || binding.session_ref != reference.r#ref
                 {
@@ -144,26 +192,23 @@ impl References {
         Ok((Self(pairs), normalized))
     }
 
-    /// Rewrite only reference fields, never messages, digests, or stream bytes.
+    /// Echo the caller's reference pair, never messages, digests, or stream bytes.
+    /// `sessionRef` remains the frozen Engram source id: Entorhinal seals that
+    /// exact stream, independently of the echoed `(ref_kind, ref)` pair.
     /// Cached replies are stored with frozen keys and re-echoed for each request.
     pub(crate) fn echo(&self, value: &mut Value) {
         match value {
             Value::Array(values) => values.iter_mut().for_each(|v| self.echo(v)),
             Value::Object(object) => {
-                for field in ["ref", "sessionRef"] {
-                    if let Some((_, original)) = self.0.iter().find(|(key, _)| {
-                        object.get(field).and_then(Value::as_str) == Some(key.r#ref.as_str())
-                            && object
-                                .get("ref_kind")
-                                .is_none_or(|kind| kind == &key.ref_kind)
-                    }) {
-                        object.insert(field.into(), Value::String(original.r#ref.clone()));
-                        if object.contains_key("ref_kind") {
-                            object.insert(
-                                "ref_kind".into(),
-                                Value::String(original.ref_kind.clone()),
-                            );
-                        }
+                if let Some((_, original)) = self.0.iter().find(|(key, _)| {
+                    object.get("ref").and_then(Value::as_str) == Some(key.r#ref.as_str())
+                        && object
+                            .get("ref_kind")
+                            .is_none_or(|kind| kind == &key.ref_kind)
+                }) {
+                    object.insert("ref".into(), Value::String(original.r#ref.clone()));
+                    if object.contains_key("ref_kind") {
+                        object.insert("ref_kind".into(), Value::String(original.ref_kind.clone()));
                     }
                 }
                 object.values_mut().for_each(|v| self.echo(v));
@@ -181,3 +226,6 @@ fn unknown(reference: &Ref) -> ErrorBody {
         "Entorhinal has no binding for this session reference",
     )
 }
+
+#[cfg(test)]
+mod tests;
