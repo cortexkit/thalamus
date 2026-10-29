@@ -275,8 +275,9 @@ pub(super) struct DisplayState {
     sender: tokio::sync::broadcast::Sender<Value>,
     parts: BTreeMap<(String, String), Value>,
     active: std::collections::BTreeSet<String>,
-    /// Messages a `message.updated` named as not the model's (a user's own message):
-    /// their parts never stream, until the message is finished into history.
+    /// Ids of messages whose `message.updated` gave a role other than `assistant` (a
+    /// user's own message, say): their parts never stream, and `finish_display` removes
+    /// the id once the message is finished into history.
     not_assistant: std::collections::BTreeSet<String>,
     source: Option<(String, u64)>,
 }
