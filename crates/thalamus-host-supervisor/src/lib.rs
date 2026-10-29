@@ -68,8 +68,15 @@ pub fn fixture_build_identity() -> String {
     )
 }
 
-/// Linux's link names the running inode even after an atomic deploy unlinks it.
-/// Other platforms use the path, guarded by the compiled-identity handshake.
+/// The executable `pin_self_executable` pinned, which later launches re-execute. Linux
+/// re-executes `/proc/self/exe` and never pins.
+#[cfg(not(target_os = "linux"))]
+static PINNED_EXECUTABLE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// The executable a supervisor launch re-executes. Linux's link names the running inode
+/// even after an atomic deploy unlinks it. Other platforms use the file
+/// `pin_self_executable` pinned, or the installed path before that; the
+/// compiled-identity handshake still refuses any mismatch.
 pub fn self_executable() -> std::io::Result<std::path::PathBuf> {
     #[cfg(target_os = "linux")]
     {
@@ -77,8 +84,69 @@ pub fn self_executable() -> std::io::Result<std::path::PathBuf> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        std::env::current_exe()
+        match PINNED_EXECUTABLE.get() {
+            Some(pinned) => Ok(pinned.clone()),
+            None => std::env::current_exe(),
+        }
     }
+}
+
+/// Pin this image's executable for every later supervisor launch. A deploy replaces the
+/// installed file by an atomic rename, sometimes while the module keeps running until a
+/// later restart; re-executing the installed path then runs the new build, whose
+/// identity check refuses to supervise for this one, and no host can start. Linux needs
+/// nothing, because `/proc/self/exe` already names the running inode. Elsewhere the
+/// executable is hard-linked into `dir`, or copied when `dir` is on another volume,
+/// under a name derived from `identity`, and other builds' pinned files there are
+/// removed. Call it once this process holds its store lease, so no other instance of
+/// the module is still launching hosts from those files. A deploy that lands in the
+/// moment between this process starting and this call pins the new build, which the
+/// identity check then refuses, as before.
+pub fn pin_self_executable(
+    dir: &std::path::Path,
+    identity: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (dir, identity);
+        self_executable()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let pinned = pin_executable(&std::env::current_exe()?, dir, identity)?;
+        let _ = PINNED_EXECUTABLE.set(pinned.clone());
+        Ok(pinned)
+    }
+}
+
+#[cfg(any(test, not(target_os = "linux")))]
+/// Link `source` into `dir` under a name derived from `identity`, copying it when a link
+/// can't be made, then remove every other file in `dir`. The new file is completed under
+/// a temporary name and renamed into place, so a supervisor already started from an
+/// earlier copy keeps its own inode.
+fn pin_executable(
+    source: &std::path::Path,
+    dir: &std::path::Path,
+    identity: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    let name: String = identity
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    std::fs::create_dir_all(dir)?;
+    let target = dir.join(&name);
+    let partial = dir.join(format!(".{name}.{}", std::process::id()));
+    let _ = std::fs::remove_file(&partial);
+    if std::fs::hard_link(source, &partial).is_err() {
+        std::fs::copy(source, &partial)?;
+    }
+    std::fs::rename(&partial, &target)?;
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        if entry.file_name() != name.as_str() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(target)
 }
 
 /// Command does not expose whether env_clear was used, so callers state the
@@ -167,5 +235,58 @@ pub(crate) fn errno() -> i32 {
         {
             *libc::__error()
         }
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pin-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A deploy renames a new build over the installed file. The pinned file must keep
+    /// the build the module started as, and pinning a later build removes the earlier
+    /// one's file.
+    #[test]
+    fn a_pinned_executable_survives_a_deploy_replacing_the_installed_file() {
+        let root = scratch("deploy");
+        let installed = root.join("ck-thalamus-harness");
+        std::fs::write(&installed, b"build one").unwrap();
+        let pins = root.join("host-supervisor");
+        let pinned =
+            super::pin_executable(&installed, &pins, "thalamus-host-supervisor/2:aaa:clean")
+                .unwrap();
+        assert_eq!(pinned, pins.join("thalamus-host-supervisor-2-aaa-clean"));
+
+        let staged = root.join("staged");
+        std::fs::write(&staged, b"build two").unwrap();
+        std::fs::rename(&staged, &installed).unwrap();
+        assert_eq!(std::fs::read(&pinned).unwrap(), b"build one");
+
+        let next = super::pin_executable(&installed, &pins, "thalamus-host-supervisor/2:bbb:clean")
+            .unwrap();
+        assert_eq!(std::fs::read(&next).unwrap(), b"build two");
+        let left: Vec<_> = std::fs::read_dir(&pins)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            left,
+            vec![std::ffi::OsString::from(
+                "thalamus-host-supervisor-2-bbb-clean"
+            )]
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

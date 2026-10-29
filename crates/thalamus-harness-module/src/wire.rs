@@ -486,6 +486,19 @@ async fn run_inner(
             crate::high_water::start_top_up(&high_water);
             health.storage(None);
             health.watch_lease(&store);
+            // Now that this process holds the store lease, pin this build's executable
+            // for host launches, so a deploy that replaces the installed file before the
+            // next restart can't stop new hosts from starting.
+            if let Err(error) = thalamus_host_supervisor::pin_self_executable(
+                &root.join("host-supervisor"),
+                &crate::supervisor_build_identity(),
+            ) {
+                tracing::warn!(
+                    target: "lifecycle",
+                    %error,
+                    "could not pin this build's executable; a deploy before the next restart will stop new hosts starting"
+                );
+            }
             // Declare this module's backup catalog before anything is served: Engram
             // reads the file beside `store.db` at capture time, and a module that never
             // wrote one is absent from every backup. The write is best effort, so its
