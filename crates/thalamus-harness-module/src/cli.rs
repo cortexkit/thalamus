@@ -99,6 +99,10 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
         (llm_runner::NAMESPACE, llm_runner::VERSION),
         (llm_runner::WINDOW_NAMESPACE, llm_runner::WINDOW_VERSION),
         (
+            crate::runner::store::call_identity::NAMESPACE,
+            crate::runner::store::call_identity::VERSION,
+        ),
+        (
             crate::runner::store::uploads::NAMESPACE,
             crate::runner::store::uploads::VERSION,
         ),
@@ -267,7 +271,7 @@ mod tests {
         }
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&migration_chains()).unwrap(),
-            serde_json::json!({"runner_media":1,"runner_uploads":1,"runner_session_usage":1,"runner_model_digest":1,"runner_user_commands":1,"runner_window":3,"runner_retention":1,"harness_runner_cleanup":1,"high_water":1,"harness_head_backup":1,"harness_head_backup_scan":1,"harness_head_backup_scan_file":2,"harness_head_backup_receive":1,"harness_head_backup_spool":1,"harness_head_backup_admission":1,"harness_head_backup_policy":1,"harness_head_backup_pause_detail":1,"harness_delete":1,"harness_ledger":5,"harness_open":1,"harness_runner":7,"harness_shim":1,"harness_ui":1,"harness_compaction":2,"runner_compaction":4,"runner_tags":2,"harness_events":1,"harness_app_send":1,"harness_app_send_queue":1,"harness_app_upload":1,"harness_head_backup_retention":1,"harness_opencode_rows":1,"harness_opencode_agent_data":1,"harness_head_backup_checkpoint":1,"harness_head_backup_recovery":1})
+            serde_json::json!({"runner_call_identity":1,"runner_media":1,"runner_uploads":1,"runner_session_usage":1,"runner_model_digest":1,"runner_user_commands":1,"runner_window":3,"runner_retention":1,"harness_runner_cleanup":1,"high_water":1,"harness_head_backup":1,"harness_head_backup_scan":1,"harness_head_backup_scan_file":2,"harness_head_backup_receive":1,"harness_head_backup_spool":1,"harness_head_backup_admission":1,"harness_head_backup_policy":1,"harness_head_backup_pause_detail":1,"harness_delete":1,"harness_ledger":5,"harness_open":1,"harness_runner":7,"harness_shim":1,"harness_ui":1,"harness_compaction":2,"runner_compaction":4,"runner_tags":2,"harness_events":1,"harness_app_send":1,"harness_app_send_queue":1,"harness_app_upload":1,"harness_head_backup_retention":1,"harness_opencode_rows":1,"harness_opencode_agent_data":1,"harness_head_backup_checkpoint":1,"harness_head_backup_recovery":1})
         );
         assert_eq!(
             provenance(None).wire_crate_version.as_deref(),

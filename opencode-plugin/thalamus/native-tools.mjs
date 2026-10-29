@@ -51,7 +51,8 @@ function identifier(value) {
 // `runnerTool(name)` is told about each tool the runner itself defines, so the shim can
 // apply that tool's rules (a counted submit_result ends the step).
 export async function nativeTools({ settings, env, admit, refused = () => {}, now = () => performance.now(),
-  authorize = async (sessionID) => { await admit(sessionID); return false; }, runnerTool = () => {} }) {
+  authorize = async (sessionID) => { await admit(sessionID); return false; }, runnerTool = () => {},
+  callKey = (_sessionID, callID) => callID }) {
   if (env.THALAMUS_NATIVE_TOOLS !== "true") return null;
   if (!settings) throw failure("invalid_launch_settings");
   const envelope = () => ({ protocol_version: PROTOCOL_VERSION, request_id: randomUUID() });
@@ -102,16 +103,17 @@ export async function nativeTools({ settings, env, admit, refused = () => {}, no
         const sessionID = identifier(context?.sessionID);
         const callID = identifier(context?.callID);
         const local = await authorize(sessionID, callID);
+        const key = identifier(callKey(sessionID, callID));
         const budget = deadlineMs(tool, args, catalog.fallback_ms);
         const cancel = () => {
           void exchange(settings, "/bridge/v2/native-tools/cancel", {
-            ...envelope(), session_id: sessionID, call_id: callID,
+            ...envelope(), session_id: sessionID, call_id: key,
           }, now() + 1_000, now).catch(() => {});
         };
         if (context.abort?.aborted) throw failure("cancelled");
         // Refused here, before the module sees the call, so nothing runs and nothing
         // needs cancelling.
-        const request = { ...envelope(), session_id: sessionID, tool: name, call_id: callID, args };
+        const request = { ...envelope(), session_id: sessionID, tool: name, call_id: key, tool_call_id: callID, args };
         let bytes;
         try {
           bytes = Buffer.byteLength(JSON.stringify(request), "utf8");

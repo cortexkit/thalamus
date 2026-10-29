@@ -806,6 +806,42 @@ impl LlmRunnerSubject for Subject {
         ]);
         declared
     }
+    async fn dispatched_schema_pin(
+        &self,
+        arguments: &Value,
+    ) -> Result<Option<String>, HarnessError> {
+        self.model
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .dispatch_pins
+            .get(&arguments.to_string())
+            .cloned()
+            .ok_or_else(|| error("the provider did not receive this call"))
+    }
+    async fn change_tool_definition(&self, _session: &str) -> Result<Option<String>, HarnessError> {
+        self.model.shared.0.lock().unwrap().changed_tool_definition = true;
+        Ok(Some(
+            cortexkit_role_llm_runner_conformance::call_identity::CHANGED_DEFINITION
+                .schema_pin
+                .into(),
+        ))
+    }
+    async fn deny_tool_call(
+        &self,
+        session: &str,
+        _arguments: &Value,
+    ) -> Result<bool, HarnessError> {
+        self.model
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .denied_call_sessions
+            .insert(session.into());
+        Ok(true)
+    }
     fn runner_id(&self) -> &str {
         thalamus_harness_module::MODULE_ID
     }
@@ -1034,10 +1070,21 @@ impl LlmRunnerSubject for Subject {
             } else {
                 "conformance"
             };
-            json!({"model":{"provider":provider,"model":model},"plan":plan})
-                .as_object()
+            let mut fields = json!({"model":{"provider":provider,"model":model},"plan":plan});
+            // The final allowed step refuses ordinary tools through the runner's
+            // own pre-dispatch gate while retaining their denied display entries.
+            if self
+                .model
+                .shared
+                .0
+                .lock()
                 .unwrap()
-                .clone()
+                .denied_call_sessions
+                .contains(session)
+            {
+                fields["max_steps"] = json!(1);
+            }
+            fields.as_object().unwrap().clone()
         } else {
             Map::new()
         }
@@ -1414,10 +1461,29 @@ fn declared_groups_are_exactly_the_runner_advertised_ones() {
         .collect();
     assert_eq!(
         unmatched,
-        ["held_calls", "plans"],
+        [
+            "call_identity",
+            "held_calls",
+            "run_cancel_by_interrupt",
+            "plans",
+            "submit_streamed_siblings",
+            "structured_output_per_session",
+            "head_sender",
+            "refresh_relaunch",
+            "rich_ui_stamp"
+        ],
         "advertised groups the kit cannot name"
     );
-    assert_eq!(declared.len(), groups.len() - 2);
+    assert_eq!(declared.len(), groups.len() - unmatched.len());
+    for surface in [
+        Capability::HistoryDisplay,
+        Capability::HostHistory,
+        Capability::LiveEvents,
+        Capability::Streaming,
+    ] {
+        assert!(advertised(groups).contains(&surface));
+    }
+    assert!(!advertised(groups).contains(&Capability::DispatchAttribution));
     // Unadvertised groups stay undeclared, so their cases skip by name.
     assert!(!advertised(groups).contains(&Capability::ModelView));
     // The runner serves adopt for heads, and the adapter starts host sessions for it.

@@ -214,11 +214,34 @@ impl Runner {
             }
             event["kind"] = json!(kinds::CONTROL);
             event["cursor"] = Value::Object(cursor.to_head());
+            let mut tool_source = None;
+            if matches!(
+                event["event"]["type"].as_str(),
+                Some("tool_started" | "tool_finished")
+            ) {
+                if event["event"]["type"] == "tool_started"
+                    || event["event"].get("call_key").is_none()
+                {
+                    tool_source = self.store.snapshot(&subscription.session_ref, |tx| {
+                        hydrate_tool(tx, &subscription.lineage, &event["event"])
+                    })?;
+                }
+                if event["event"].get("call_key").is_none() {
+                    if let Some((_, _, Some(key))) = &tool_source {
+                        event["event"]["call_key"] = json!(key);
+                    }
+                }
+                if let Some(key) = event["event"]["call_key"].as_str() {
+                    let pin = self
+                        .store
+                        .snapshot(&subscription.session_ref, |tx| tx.call_dispatch(key))?;
+                    if let Some((_, pin)) = pin {
+                        event["event"]["schema_pin"] = json!(pin);
+                    }
+                }
+            }
             if event["event"]["type"] == "tool_started" {
-                let source = self.store.snapshot(&subscription.session_ref, |tx| {
-                    hydrate_tool(tx, &subscription.lineage, &event["event"])
-                })?;
-                let Some((name, arguments)) = source else {
+                let Some((name, arguments, _)) = tool_source else {
                     subscription.invalidated = true;
                     result
                         .push(json!({"kind":"display","event":{"type":"display_gap","dropped":1}}));
@@ -494,7 +517,7 @@ fn hydrate_tool(
     tx: &store::Tx<'_>,
     lineage: &str,
     event: &Value,
-) -> rusqlite::Result<Option<(String, Value)>> {
+) -> rusqlite::Result<Option<(String, Value, Option<String>)>> {
     let (Some(mid), Some(call)) = (event["mid"].as_str(), event["tool_call_id"].as_str()) else {
         return Ok(None);
     };
@@ -513,10 +536,13 @@ fn hydrate_tool(
                 Some((
                     part["tool"].as_str()?.to_owned(),
                     part["state"].get("input")?.clone(),
+                    super::call_identity::key(part).map(str::to_owned),
                 ))
             }));
     }
-    Ok(tx.live_tool(mid, call)?.map(|call| (call.name, call.args)))
+    Ok(tx
+        .live_tool(mid, call)?
+        .map(|call| (call.name, call.args, call.call_key)))
 }
 
 /// Reconstruct lifecycle controls from the same native message used by window ingest.
@@ -604,11 +630,16 @@ pub(super) fn record_message(
                     ordinal,
                 )
                 .with_position(position);
+                let mut source = source;
+                source.call_key = super::call_identity::key(part).map(str::to_owned);
                 tx.put_live_call(&owner, mid, &source)?;
             }
             // Arguments live in the unfinished-call table or the finished window,
             // never in the durable metadata log that survives a cut.
             let mut event = json!({"type":"tool_started","mid":mid,"tool_call_id":call});
+            if let Some(key) = super::call_identity::key(part) {
+                event["call_key"] = json!(key);
+            }
             if let Some(time) = tool["time"]["start"].as_u64() {
                 event["started_at"] = json!(time);
             }
@@ -643,6 +674,9 @@ pub(super) fn record_message(
             };
             let mut event = json!({"type":"tool_finished","mid":mid,"tool_call_id":call,"outcome":outcome,
                 "output_bytes":tool["output_bytes"].as_u64().unwrap_or_else(|| output.as_str().map_or(0, |s| s.len() as u64))});
+            if let Some(key) = super::call_identity::key(part) {
+                event["call_key"] = json!(key);
+            }
             if let Some(time) = tool["time"]["end"].as_u64() {
                 event["finished_at"] = json!(time);
             }
@@ -907,14 +941,16 @@ pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusql
             _ => continue,
         };
         for (mid, call) in tx.live_tool_ids(run)? {
+            let key = tx.live_tool(&mid, &call)?.and_then(|call| call.call_key);
             let previous = &mut state["live_controls"][&mid]["tools"][&call];
             if previous["started"] != true || previous["finished"] == true {
                 continue;
             }
-            message_control(
-                tx,
-                json!({"type":"tool_finished","mid":mid,"tool_call_id":call,"outcome":outcome,"output_bytes":0}),
-            );
+            let mut event = json!({"type":"tool_finished","mid":mid,"tool_call_id":call,"outcome":outcome,"output_bytes":0});
+            if let Some(key) = key {
+                event["call_key"] = json!(key);
+            }
+            message_control(tx, event);
             previous["finished"] = json!(true);
             changed = true;
         }

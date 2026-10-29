@@ -139,10 +139,7 @@ pub(super) fn carrier(message: &Value) -> Option<(String, u32, String)> {
                     && part["state"]["status"] == "completed"
                     && part["state"]["output"].is_string()
             })?;
-    let call_key = part["id"]
-        .as_str()
-        .or_else(|| part["callID"].as_str())?
-        .to_owned();
+    let call_key = part["id"].as_str()?.to_owned();
     Some((mid, u32::try_from(index).ok()?, call_key))
 }
 

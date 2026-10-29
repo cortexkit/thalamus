@@ -147,10 +147,26 @@ fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Resul
             time: &row.time,
             written_at: written_at[index],
             delivered_as: deliveries.get(&row.id).cloned(),
-            tool_calls: row
-                .tool_calls
-                .iter()
-                .map(ToolCallAttribution::new)
+            tool_calls: message["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|part| part["type"] == "tool")
+                .filter_map(|part| {
+                    part["callID"].as_str().map(|id| {
+                        let mut call = ToolCallAttribution::new(id);
+                        if matches!(
+                            part["state"]["status"].as_str(),
+                            Some("running" | "completed" | "error")
+                        ) {
+                            call.call_key = part["id"]
+                                .as_str()
+                                .filter(|key| !key.is_empty())
+                                .map(str::to_owned);
+                        }
+                        call
+                    })
+                })
                 .collect(),
             run: attribution[index].as_ref().map(|run_id| RunAttribution {
                 run_id: run_id.clone(),

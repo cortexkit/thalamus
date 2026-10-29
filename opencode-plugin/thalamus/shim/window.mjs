@@ -661,7 +661,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
         for (const landing of staged) {
           const number = tagged.landingNumbers.get(carrier.info.id)[applied.length];
           const receipt = { id: landing.id, slot: landing.slot, mid: carrier.info.id, part,
-            call_key: carrier.parts[part].id ?? carrier.parts[part].callID,
+            call_key: carrier.parts[part].id,
             ...(current.render_tags ? { tag: number } : {}), rendered: `\n\n${current.render_tags ? `§${number}§ ` : ""}${landing.text}` };
           receipt.rendered_sha256 = createHash("sha256").update(receipt.rendered).digest("hex");
           carrier.parts[part] = { ...carrier.parts[part], state: { ...carrier.parts[part].state, output: carrier.parts[part].state.output + receipt.rendered } };

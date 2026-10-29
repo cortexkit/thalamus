@@ -195,19 +195,21 @@ export function createBridge({ env = process.env, now = () => performance.now(),
     try {
       if (!settings) throw failure("invalid_launch_settings");
       const sessionID = wireIdentity(input?.sessionID);
+      if (LONE_SURROGATE.test(JSON.stringify(wireIdentity(input?.callID)))) throw failure("invalid_identity");
       const args = output?.args;
       if (!args || typeof args !== "object" || Array.isArray(args)) throw failure("invalid_payload");
       // The envelope the preflight sent, encoded under the same 1 MiB bound but never
       // sent. Its wire form must be one the module could parse: no unpaired surrogate,
       // and arguments that still serialize to an object (a toJSON may change them).
       const text = encode({ protocol_version: PROTOCOL_VERSION, request_id: LOCAL_REQUEST_ID, session_id: sessionID,
-        hook: "tool.execute.before", payload: { tool: wireIdentity(input?.tool), call_id: wireIdentity(input?.callID), args } });
+        hook: "tool.execute.before", payload: { tool: wireIdentity(input?.tool), call_id: wireIdentity(shim.callKey(sessionID, input?.callID)), args } });
       if (LONE_SURROGATE.test(text)) throw failure("invalid_payload");
       const wire = JSON.parse(text).payload.args;
       if (!wire || typeof wire !== "object" || Array.isArray(wire)) throw failure("invalid_payload");
       if (sessions.get(sessionID)?.admitted !== true || !shim.toolGate(sessionID)) throw failure("denied");
       return null;
-    } catch {
+    } catch (error) {
+      if (error?.code === "tool_part_not_found") return error;
       return toolCallRefusal(LOCALLY_REFUSED);
     }
   }
@@ -233,6 +235,7 @@ export function createBridge({ env = process.env, now = () => performance.now(),
       }
       if (transform) await transform(sessionID, state);
     } catch (cause) {
+      if (cause?.code === "tool_part_not_found") throw cause;
       if (cause?.code === marker) throw cause;
       const error = failure(marker);
       error.retryable = true;
@@ -327,7 +330,7 @@ export function createBridge({ env = process.env, now = () => performance.now(),
         }
         return {
           sessionID: identity(input?.sessionID),
-          payload: { tool: identity(input?.tool), call_id: identity(input?.callID), args: output.args },
+          payload: { tool: identity(input?.tool), call_id: identity(shim.callKey(input?.sessionID, input?.callID)), args: output.args },
           local: [input, output],
         };
       }).catch((error) => { shim.toolDenied(input); throw error; });
@@ -357,6 +360,7 @@ export function createBridge({ env = process.env, now = () => performance.now(),
             await admit(sessionID, now() + DEADLINE_MS);
             return false;
           },
+          callKey: (sessionID, callID) => shim.callKey(sessionID, callID),
           refused: (sessionID, callID) => shim.toolDenied({ sessionID, callID }),
           runnerTool: (name) => shim.runnerTool(name) });
         if (lane) {

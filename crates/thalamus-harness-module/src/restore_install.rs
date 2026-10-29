@@ -21,6 +21,10 @@ pub const BINARY: &str = "ck-thalamus-harness";
 /// is still refused, by the version check against `--migration-chains`.
 pub(crate) fn chains() -> Vec<(&'static str, &'static [Migration])> {
     vec![
+        (
+            crate::runner::store::call_identity::NAMESPACE,
+            crate::runner::store::call_identity::MIGRATIONS,
+        ),
         (ledger::HARNESS_LEDGER_NAMESPACE, ledger::MIGRATIONS),
         (ledger::delete::NAMESPACE, ledger::delete::MIGRATIONS),
         (ledger::open::NAMESPACE, ledger::open::MIGRATIONS),

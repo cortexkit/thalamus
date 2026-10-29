@@ -330,6 +330,16 @@ pub trait WindowIngest: Send + Sync {
     fn lifetime(&self, _session: &str) -> Result<Option<Lifetime>, &'static str> {
         Err("lifetime_unavailable")
     }
+    /// Commit a provider's dispatch identity before its request may be sent.
+    fn record_call_dispatch(
+        &self,
+        _session: &str,
+        _key: &str,
+        _module: &str,
+        _pin: &str,
+    ) -> Result<(), &'static str> {
+        Err("call_identity_unavailable")
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -387,6 +397,16 @@ impl Transport {
     /// The runner session's lifetime facts, for the tool gate and the execution fence.
     pub(super) fn lifetime(&self, session: &str) -> Result<Option<Lifetime>, &'static str> {
         self.ingest()?.lifetime(session)
+    }
+    pub(super) fn record_call_dispatch(
+        &self,
+        session: &str,
+        key: &str,
+        module: &str,
+        pin: &str,
+    ) -> Result<(), &'static str> {
+        self.ingest()?
+            .record_call_dispatch(session, key, module, pin)
     }
     fn chunk(&self, session: &str, value: &Value, gate: &WaitGate) -> Result<(), &'static str> {
         let id = value["upload_id"]

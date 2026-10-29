@@ -23,6 +23,7 @@ use tokio::sync::watch;
 
 mod retention;
 // Entry storage is installed but does not replace the legacy session record yet.
+pub(crate) mod call_identity;
 pub(crate) mod compaction_facts;
 #[allow(dead_code)]
 pub(crate) mod entries;
@@ -587,6 +588,7 @@ impl Store {
         uploads::enable(&store)?;
         session_usage::enable(&store)?;
         model_digest::enable(&store)?;
+        call_identity::enable(&store)?;
         Ok(Self {
             db: store,
             high_water: None,

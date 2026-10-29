@@ -1,0 +1,9 @@
+{
+  "provider_pin": "tp1:read:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+  "calls": [
+    {"id":"prt_dispatched","callID":"call_0","tool":"read","status":"completed","dispatched":true,"identity":{"call_key":"prt_dispatched","schema_pin":"tp1:read:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1"}},
+    {"id":"prt_native","callID":"call_1","tool":"submit_result","status":"completed","dispatched":false,"identity":{"call_key":"prt_native"}},
+    {"id":"prt_denied","callID":"call_2","tool":"read","status":"error","dispatched":false,"identity":{"call_key":"prt_denied"}},
+    {"id":"prt_pending","callID":"call_3","tool":"read","status":"pending","dispatched":false,"identity":{}}
+  ]
+}

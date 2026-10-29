@@ -252,6 +252,15 @@ pub struct Lane {
     entries: Vec<Arc<OwnerLane>>,
     registrations: Vec<Registration>,
 }
+
+type DispatchRecorder<'a> = dyn Fn(&str, &str) -> Result<(), ()> + Send + Sync + 'a;
+
+/// The provider sees the model id for display and the durable part id for identity.
+pub(crate) struct CallIdentity<'a> {
+    pub tool_call_id: &'a str,
+    pub call_key: &'a str,
+    pub record: Option<&'a DispatchRecorder<'a>>,
+}
 #[derive(Debug, Hash, PartialEq, Eq)]
 struct CatalogCacheKey {
     module_id: String,
@@ -596,12 +605,33 @@ impl Lane {
         call_id: &str,
         args: Value,
     ) -> Outcome {
+        self.execute_identified(
+            runner,
+            session,
+            name,
+            CallIdentity {
+                tool_call_id: call_id,
+                call_key: call_id,
+                record: None,
+            },
+            args,
+        )
+        .await
+    }
+    pub(crate) async fn execute_identified(
+        &self,
+        runner: impl Into<Runner>,
+        session: SessionHandle,
+        name: &str,
+        identity: CallIdentity<'_>,
+        args: Value,
+    ) -> Outcome {
         match self
             .entries
             .iter()
             .find(|e| e.tools.iter().any(|t| t.name == name))
         {
-            Some(entry) => entry.execute(runner, session, name, call_id, args).await,
+            Some(entry) => entry.execute(runner, session, name, identity, args).await,
             None => Outcome::ProviderError {
                 code: "tool_not_selected".into(),
                 message: "tool not selected at open".into(),
@@ -867,9 +897,10 @@ impl OwnerLane {
         runner: impl Into<Runner>,
         session: SessionHandle,
         name: &str,
-        call_id: &str,
+        identity: CallIdentity<'_>,
         args: Value,
     ) -> Outcome {
+        let call_id = identity.call_key;
         let Some(tool) = self.tools.iter().find(|tool| tool.name == name) else {
             return Outcome::ProviderError {
                 code: "tool_not_selected".into(),
@@ -912,7 +943,14 @@ impl OwnerLane {
                 .encode()
                 .expect("validated frozen pin");
             let budget = Duration::from_millis(Self::deadline(tool, &args));
-            let mut body = json!({"name":name,"arguments":args,"tool_call_id":call_id,"call_key":call_id,"schema_pin":pin});
+            if identity
+                .record
+                .is_some_and(|record| record(&self.module_id, &pin).is_err())
+            {
+                self.calls.lock().await.remove(call_id);
+                return Outcome::Cancelled;
+            }
+            let mut body = json!({"name":name,"arguments":args,"tool_call_id":identity.tool_call_id,"call_key":call_id,"schema_pin":pin});
             if let Some(preset) = &self.preset {
                 body["preset"] = json!(preset);
             }
