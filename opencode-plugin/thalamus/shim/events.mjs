@@ -7,7 +7,8 @@ export function createEvents({ post, recover = () => {}, cost, capacity = 256, b
   let queue = [], active = false, scheduled = false, closed = false, overflow = false;
   let used = 0;
   let inHook = false;
-  // Callers waiting, through `flush`, for every queued event to be posted.
+  // Waiters for `flush`. Each resolves when the queue settles (nothing queued, in
+  // flight or awaiting a retry), when the stream closes, or at its flush deadline.
   const settledWaiters = [];
   const settle = () => {
     if (active || queue.length || overflow) return;
@@ -108,13 +109,19 @@ export function createEvents({ post, recover = () => {}, cost, capacity = 256, b
       active = false;
       if (queue.length || overflow) {
         if (overflow) retry(wake);
+        // A flush is waiting: post what queued during this post now, not after the
+        // batching delay.
+        else if (settledWaiters.length) void drain();
         else wake();
       }
       settle();
     }
   }
-  // Post what is queued now instead of after the batching delay, and resolve once
-  // nothing is queued or in flight, or after `limitMs` whatever the module answers.
+  // Post what is queued without the batching delay (at once, or as soon as a post in
+  // flight finishes), and resolve once the queue settles. The waiter is released at
+  // `limitMs` even if a post is still pending or failed and awaits a retry: a caller
+  // orders other work after these events, and a slow or unavailable module must
+  // delay that work by at most this long.
   function flush(limitMs = 1000) {
     if (closed) return Promise.resolve();
     return new Promise((resolve) => {

@@ -384,8 +384,9 @@ test("event_driven_final_message_is_queued_without_another_transform", async () 
   assert.ok(!queued.at(-1).replay().messages.some((m) => m.mid === "final"));
 });
 
-// The module ends a message's live display once it stores the message, so the final
-// answer's live text must be posted before the batch that stores it.
+// The module ends a message's live display once it stores the message. When the post
+// completes within the flush deadline, the final answer's live text is posted before
+// the batch that stores it.
 test("a_final_answer_is_queued_only_after_its_live_events_are_posted", async () => {
   const queued = [];
   const posted = [];

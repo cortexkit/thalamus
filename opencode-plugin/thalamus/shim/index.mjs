@@ -720,8 +720,10 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
             state.enqueue();
           };
           // The module ends a message's live display once it stores the message, and
-          // drops live text that arrives after that. A short last answer's text is
-          // still in the event queue's batching delay, so post those events first.
+          // drops live text that arrives after that. A short last answer's text can
+          // still be in the event queue's batching delay, so flush those events
+          // first. After one second the answer is queued anyway, even if they have
+          // not been posted: its text then reaches readers from the transcript.
           if (state.events) void state.events.flush().then(queueFinal);
           else queueFinal();
         }
