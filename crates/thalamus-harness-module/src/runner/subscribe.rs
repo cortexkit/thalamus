@@ -271,7 +271,9 @@ impl Runner {
 }
 
 /// How long the live event intake may wait for its session's lock before the wait is
-/// logged.
+/// logged. Session work normally holds the lock for milliseconds, while a model step's
+/// live text can start and finish within a second, so a wait of half a second can hold
+/// a whole step's text back until the step has finished.
 const SLOW_EVENT_INTAKE_MS: u64 = 500;
 
 /// Only unfinished display parts live here; finished bodies belong to history.
@@ -709,13 +711,18 @@ impl Runner {
                         .or(props["part"]["messageID"].as_str())
                         .or(props["messageID"].as_str());
                     let Some(mid) = mid else { continue };
-                    if tx.source_retired(mid)? || tx.message_assignment(mid)?.is_some() {
+                    let retired = tx.source_retired(mid)?;
+                    let in_history = tx.message_assignment(mid)?.is_some();
+                    if retired || in_history {
+                        // Only a message already in history has its text in the
+                        // transcript; a retired source's events are just dropped.
                         let text = event["type"] == "message.part.delta"
                             || (event["type"] == "message.part.updated"
                                 && matches!(
                                     props["part"]["type"].as_str(),
                                     Some("text" | "reasoning")
                                 ));
+                        let text = in_history && text;
                         if text {
                             *late_text.entry(mid.to_owned()).or_default() += 1;
                         }
@@ -764,9 +771,10 @@ impl Runner {
             })
             .map_err(super::window::unreadable!())?;
         // Text events for a message already finished into history are dropped, so its
-        // text reaches readers only from the transcript. The final text update of a
-        // finished message usually lands here too; more than one is text that never
-        // streamed live.
+        // text reaches readers only from the transcript (events of a retired source are
+        // dropped too, but aren't counted: it has no transcript text). A finished
+        // message's final text update usually arrives just after it finishes, so one
+        // late text event is normal; more than one is text that never streamed live.
         for (mid, events) in late_text.into_iter().filter(|(_, events)| *events > 1) {
             tracing::info!(target: "thalamus-harness.display", session, mid, events, waited_ms,
                 "live text arrived after its message finished; readers get it from the transcript");
