@@ -102,7 +102,7 @@ async fn user_command_fresh_admission_after_delete_writes_the_new_plan_policy() 
         .await
         .unwrap();
     assert_eq!(marker(&f).as_deref(), Some("false"));
-    f.call(&owner(), DELETE_EXTENSION, json!({})).await.unwrap();
+    f.runner.erase(&owner()).await.unwrap();
     assert!(marker(&f).is_none());
     let mut next = send("new lifetime", "new-admission");
     next["plan"] = plan(&["magic-context"], Some(json!(true)));

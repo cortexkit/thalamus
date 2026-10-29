@@ -210,11 +210,10 @@ The module reads a JSON file named by `THALAMUS_HARNESS_CONFIG`. Top-level keys:
 | Operation | Kind |
 |---|---|
 | `events_get` | query |
-| `harness.delete` | mutate |
 
 The `llm-runner/v1` role ops are served on session-bound routes beside these; see
 [the harness module as an llm-runner](harness-llm-runner.md), which also defines the
-`harness.delete` extension. Any other method is refused as `invalid_request`.
+`harness.host_start` extension. Any other method is refused as `invalid_request`.
 Delivery receipts are defined in the [delivery receipt contract](delivery-receipt-contract.md).
 The module also serves the `agent-data/v1` internal service to Entorhinal only;
 see [agent data](agent-data.md).

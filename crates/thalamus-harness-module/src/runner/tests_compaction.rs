@@ -1516,9 +1516,7 @@ async fn deleting_the_session_erases_its_tags_views_and_notices() {
     let h = hosted();
     h.admit().await;
     h.read().await;
-    h.f.call(&owner(), "harness.delete", json!({}))
-        .await
-        .unwrap();
+    h.f.runner.erase(&owner()).await.unwrap();
     let count = |table: &str| -> i64 {
         h.f.store
             .with_read(|c| c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)))

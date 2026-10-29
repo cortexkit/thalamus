@@ -812,10 +812,7 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
         Some("admission")
     );
     assert_eq!(decoded.steer_receipt(), "confirm");
-    assert_eq!(
-        value["extensions"],
-        json!(["harness.delete", "harness.host_start"])
-    );
+    assert_eq!(value["extensions"], json!(["harness.host_start"]));
     // Every op listed is one this module answers, and every op a declared group needs
     // is listed.
     for (group, ops) in cortexkit_role_llm_runner::capabilities::GROUPS {
@@ -1390,28 +1387,6 @@ async fn retention_is_lower_only_and_an_expired_lineage_reads_expired_then_resta
     assert_eq!(error.code, "lineage_changed");
 }
 
-#[tokio::test]
-async fn delete_extension_erases_the_bound_session_for_its_owner_only() {
-    let f = fixture();
-    f.call(&owner(), "session.send", send("hello", "a"))
-        .await
-        .unwrap();
-    assert_eq!(
-        f.call(&stranger(), "harness.delete", json!({}))
-            .await
-            .unwrap_err()
-            .code,
-        "scope_owner_mismatch"
-    );
-    assert_eq!(
-        f.call(&owner(), "harness.delete", json!({})).await.unwrap(),
-        json!({"ok": true})
-    );
-    assert!(f.host.sessions.lock().unwrap().values().all(|s| s.deleted));
-    assert!(serves("harness.delete", Some(&json!({}))));
-    assert!(!serves("harness.delete", Some(&json!({"session": "x"}))));
-}
-
 pub(super) fn worker_plan() -> Value {
     let text = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1916,10 +1891,7 @@ async fn real_opencode1_llm_runner_session() {
     );
     #[cfg(all(feature = "runner-crash-hooks", unix))]
     marker_live::prove_window_and_paging(proof_config, &root, &binding, &model).await;
-    assert_eq!(
-        call("harness.delete", json!({})).await.unwrap(),
-        json!({"ok": true})
-    );
+    assert_eq!(runner.erase(&binding).await.unwrap(), json!({"ok": true}));
     manager.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }

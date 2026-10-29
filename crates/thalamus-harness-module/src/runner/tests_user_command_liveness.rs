@@ -211,7 +211,7 @@ async fn user_command_idle_sweeps_and_unchanged_pulls_make_no_write_transactions
             .await
             .unwrap();
         if ended {
-            f.call(&owner(), DELETE_EXTENSION, json!({})).await.unwrap();
+            f.runner.erase(&owner()).await.unwrap();
         }
         f.runner.sweep().await;
         let before = f.runner.store.write_transactions();
@@ -492,13 +492,10 @@ async fn user_command_io_completion_never_resurrects_deleted_rows() {
             received(&f, "magic-context", "user_command.invoke", 1).await;
             Some(task)
         };
-        tokio::time::timeout(
-            Duration::from_millis(500),
-            f.call(&owner(), DELETE_EXTENSION, json!({})),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::time::timeout(Duration::from_millis(500), f.runner.erase(&owner()))
+            .await
+            .unwrap()
+            .unwrap();
         gate.add_permits(1);
         if let Some(task) = task {
             assert_eq!(

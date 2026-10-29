@@ -305,9 +305,6 @@ pub(super) async fn prove_window_and_paging(
             .unwrap()
             .is_none());
     }
-    assert_eq!(
-        call(runner, &binding, "harness.delete", json!({})).await,
-        json!({"ok":true})
-    );
+    assert_eq!(runner.erase(&binding).await.unwrap(), json!({"ok":true}));
     manager.shutdown().await;
 }

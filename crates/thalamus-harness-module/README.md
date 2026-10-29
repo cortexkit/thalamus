@@ -7,7 +7,7 @@ receipt ledger and serves `agent-data/v1`.
 - [Architecture](../../docs/architecture.md#the-harness-module): hosts, bridges
   and the delivery flow.
 - [The harness module as an llm-runner](../../docs/harness-llm-runner.md): the
-  role surface and its `harness.delete` extension.
+  role surface and its `harness.host_start` extension.
 - [Module surface](../../docs/module-surface.md#3-ck-thalamus-harness): flags,
   configuration, management operations and health.
 - [Delivery receipt contract](../../docs/delivery-receipt-contract.md).

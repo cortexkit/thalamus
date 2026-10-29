@@ -91,9 +91,6 @@ pub const DELIVERY_RECONCILE_WAIT_MS: u64 = 120_000;
 /// retention a send may ask for, and how soon after expiry deletion completes.
 pub const RETENTION_MAX_SECONDS: u64 = 365 * 24 * 60 * 60;
 pub const RETENTION_DELETE_WITHIN_MS: u64 = 5 * 60 * 1000;
-/// The runner extension this module serves beside the role's ops: delete the bound
-/// session and its private host history. It is not part of `llm-runner/v1`.
-pub const DELETE_EXTENSION: &str = "harness.delete";
 /// The runner extension that starts a head instance for an existing native OpenCode
 /// session seeded into the module's head folder, applying the head's plan at host start.
 /// `session.adopt` then confirms that plan. It is not part of `llm-runner/v1`.
@@ -242,15 +239,9 @@ pub const OPS: &[&str] = &[
 /// dialect's unknown-method reply. None is advertised until its group works.
 const UNSERVED_OPS: &[&str] = &[ops::SESSION_OUTPUT_REFS, ops::SESSION_OUTPUT_REF_READ];
 
-/// Whether `method` belongs to this surface. `harness.delete` with no `session` param is
-/// the runner extension acting on the bound session; with a `session` param it names
-/// no session this route is bound to and is refused as an unknown method.
-pub fn serves(method: &str, params: Option<&Value>) -> bool {
-    OPS.contains(&method)
-        || UNSERVED_OPS.contains(&method)
-        || method == HOST_START_EXTENSION
-        || (method == DELETE_EXTENSION
-            && params.is_none_or(|p| p.as_object().is_some_and(|p| !p.contains_key("session"))))
+/// Whether `method` belongs to this surface.
+pub fn serves(method: &str, _params: Option<&Value>) -> bool {
+    OPS.contains(&method) || UNSERVED_OPS.contains(&method) || method == HOST_START_EXTENSION
 }
 
 /// The `role.describe` answer: a build-level description, the same for every session.
@@ -263,7 +254,7 @@ pub fn describe() -> Value {
 /// host enforces it, so an owner never sends a limit that would be refused.
 pub fn describe_with(limits: host::RunLimitSupport) -> Value {
     let mut value = serde_json::to_value(describe_contract(limits)).expect("role.describe is JSON");
-    value["extensions"] = json!([DELETE_EXTENSION, HOST_START_EXTENSION]);
+    value["extensions"] = json!([HOST_START_EXTENSION]);
     value
 }
 
@@ -925,7 +916,6 @@ impl Runner {
             ops::SESSION_READ => self.read(binding, &params).await,
             ops::SESSION_HISTORY => self.history(binding, &params).await,
             ops::SESSION_RESOLVE => text(self.resolve(binding, &params).await?),
-            DELETE_EXTENSION => text(self.delete(binding).await?),
             HOST_START_EXTENSION => text(self.host_start(binding, &params).await?),
             ops::SESSION_REFRESH => text(self.refresh(binding, &params).await?),
             ops::SESSION_REFRESH_POLICY => text(self.refresh_policy(binding, &params).await?),
@@ -1010,8 +1000,10 @@ impl Runner {
         })
     }
 
-    /// Permanently erase both the native history and the module's session copies.
-    async fn delete(&self, binding: &Binding) -> Result<Value, Refusal> {
+    /// Permanently erase both the native history and the module's session copies, as
+    /// retention expiry does: tests use it to reach that state directly.
+    #[cfg(test)]
+    pub(crate) async fn erase(&self, binding: &Binding) -> Result<Value, Refusal> {
         let session_ref = binding.session_ref()?;
         let _guard = self.lock(&session_ref).await;
         let Some(mut record) = self.owned(binding)? else {

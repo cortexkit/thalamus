@@ -1319,11 +1319,7 @@ impl LlmRunnerSubject for Subject {
         _session: &str,
         method: &str,
     ) -> Result<Option<Vec<Value>>, HarnessError> {
-        if method == "harness.delete" {
-            Ok(None)
-        } else {
-            Err(error(format!("unclassified content op {method}")))
-        }
+        Err(error(format!("unclassified content op {method}")))
     }
     async fn pause(&self) {
         tokio::time::sleep(Duration::from_millis(100)).await;

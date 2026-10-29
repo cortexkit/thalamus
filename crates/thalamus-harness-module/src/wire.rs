@@ -72,9 +72,6 @@ pub(crate) fn manifest_declaring(
         .provides(agent_data_roles(declare_agent_data).into_iter().chain([ProviderRole::ManagementSurface {
             operations: vec![
                 ManagementOperation { name: "events_get".into(), kind: ManagementOperationKind::Query, description: None },
-                ManagementOperation {
-                    name: crate::runner::DELETE_EXTENSION.into(), kind: ManagementOperationKind::Mutate, description: None,
-                },
             ].into_iter().chain(crate::app_reader::operations()).collect(),
             // The supervisor supplies THALAMUS_HARNESS_CONFIG with these module-owned launch settings.
             config_schema: serde_json::json!({"type":"object","properties":{"allowed_roots":{"type":"array","items":{"type":"string"},"default":[]},"session_events":{"type":"boolean","default":false},"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"},"opencode_rows":{"type":"object","properties":{"database":{"type":"string"},"server_url":{"type":"string"},"busy_timeout_ms":{"type":"integer","minimum":0}},"required":["database","server_url"],"additionalProperties":false},"native_tools":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"},"project_root":{"type":"string"}},"additionalProperties":false},"mc_ui":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"}},"additionalProperties":false}},"required":["executable","plugin"],"additionalProperties":false}),
@@ -1192,7 +1189,7 @@ pub(crate) fn runner_operation(
     Some(Ok((method, params)))
 }
 
-/// The RESPONSE frame of every llm-runner role reply, and of the `harness.delete`
+/// The RESPONSE frame of every llm-runner role reply, and of the `harness.host_start`
 /// extension, which shares the envelope: the body is the contract's
 /// `{"result": <answer>}`, built by `cortexkit_role_llm_runner::wire::reply_body`.
 /// Refusals are ERROR frames carrying the refusal object (`refusal_frame`), and

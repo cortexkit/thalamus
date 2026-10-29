@@ -216,7 +216,6 @@ async fn provider_reads_only(harness: &str) {
         ("run.result", json!({"run_id": reply["run_id"]})),
         ("run.tool_calls", json!({"run_id": reply["run_id"]})),
         ("send.status", json!({"send_id": "first"})),
-        ("harness.delete", json!({})),
     ] {
         refused_without_effects(&h.f, &binding, method, params).await;
     }
@@ -336,9 +335,7 @@ async fn owners_keep_every_served_session_operation() {
         );
     }
     assert_eq!(
-        h.f.call(&owner(), "harness.delete", json!({}))
-            .await
-            .unwrap(),
+        h.f.runner.erase(&owner()).await.unwrap(),
         json!({"ok": true})
     );
 }

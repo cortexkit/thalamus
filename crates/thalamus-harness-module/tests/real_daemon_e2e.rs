@@ -276,7 +276,7 @@ async fn real_daemon_handshake_role_describe_and_clean_eof() {
             .unwrap_or_else(|e| panic!("role.describe is not wrapped once: {e}: {result}"));
     assert_eq!(
         answer["extensions"],
-        json!(["harness.delete", "harness.host_start"]),
+        json!(["harness.host_start"]),
         "{result}"
     );
     daemon.child.kill().unwrap();

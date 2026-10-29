@@ -638,15 +638,8 @@ struct Live {
 impl Live {
     /// Stop the host and the runner within a bounded time, then remove the scratch folder.
     async fn stop(self) {
-        let until = Instant::now() + Duration::from_secs(20);
-        let _ = call(
-            &self.runner,
-            &self.binding,
-            "harness.delete",
-            json!({}),
-            until,
-        )
-        .await;
+        let _ =
+            tokio::time::timeout(Duration::from_secs(20), self.runner.erase(&self.binding)).await;
         let stopped = tokio::time::timeout(Duration::from_secs(30), self.manager.shutdown()).await;
         if stopped.is_err() {
             if let Some(group) = self.host_group {

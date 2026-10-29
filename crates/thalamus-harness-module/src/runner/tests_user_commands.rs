@@ -451,7 +451,7 @@ async fn user_commands_hour_timeout_end_and_uncertain_forward_never_retry() {
         uncertain
     );
     assert_eq!(invocations(&f).len(), 2);
-    f.call(&owner(), DELETE_EXTENSION, json!({})).await.unwrap();
+    f.runner.erase(&owner()).await.unwrap();
     assert_eq!(
         f.runner
             .store

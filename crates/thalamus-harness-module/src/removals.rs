@@ -28,7 +28,7 @@ use rusqlite::{Connection, Transaction};
 /// the same id in every copy of the store.
 pub const HEAD_BACKUP_STREAM: &str = "head_backup_stream";
 
-/// A runner session lifetime retired by retention expiry or by `harness.delete`. Ids
+/// A runner session lifetime retired by retention expiry. Ids
 /// are `[session_ref, lineage, expired_at_ms, reason]` (see
 /// `runner::retention::removal_ids`): the session reference is derived from the
 /// session's binding, so it is the same in every copy of the store.

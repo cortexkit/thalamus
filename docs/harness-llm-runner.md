@@ -14,9 +14,9 @@ under `opencode`, the harness Setup reports. The user-command invoke/status
 requests explicitly repeat that reference (§9.10); it must match the bound route
 and cannot select another session.
 
-Every role RESPONSE body is the **bare role reply**, not `{result: reply}`. ERROR
-frames carry the bare `{code,message,detail?}` refusal. The runner's `harness.delete`
-extension and `events_get` keep the `{result: reply}` envelope.
+Every role RESPONSE body is the contract's `{result: reply}` envelope, and so is the
+runner's `harness.host_start` extension's and `events_get`'s. ERROR frames carry the
+bare `{code,message,detail?}` refusal.
 
 This is the module's only session-management surface: the older `harness.*`
 management dialect is gone, and any method not listed here or in the
@@ -36,7 +36,7 @@ management dialect is gone, and any method not listed here or in the
 | `steer_receipt` | `confirm`: durable acceptance alone does not confirm delivery |
 | `delivery_order_modes` | `tool_result`, `steer`, `idle_start` |
 | `retention` | `max_seconds` 31,536,000 (one year), `delete_within_ms` 300,000 |
-| `extensions` | `["harness.delete", "harness.host_start"]`. These are not part of the role. On a session route, `harness.delete` with no `session` param deletes the bound session and its private host history, and only its owner may call it. |
+| `extensions` | `["harness.host_start"]`. Not part of the role: it starts a head's host for an existing native OpenCode session and applies the head's plan, which `session.adopt` then confirms. |
 
 Not declared, and therefore refused: `input_token_cap`, `model_view`, `output_refs` and
 `dispatch_attribution`.
@@ -738,12 +738,6 @@ durable ledger and shim fences prevent stale uploads from restoring erased bodie
 New admission is refused transiently until cleanup completes; it never revalidates
 the old engine generation.
 
-`harness.delete` uses this same permanent-erasure path, including the module's own
-transcript and configuration copies, not just the native host history. Its reply
-shape remains `{"ok":true|false}` (`not_admitted` still has its existing error);
-`ok:true` means every cleanup component has finished. An unfinished deletion stays
-tombstoned and the watcher retries it. This deliberately replaces the previous
-behavior that retained the runner-held transcript after explicit host deletion.
 Callback outboxes and agent-data transfer journals have independent lifetimes and
 are not deleted by session retirement. Logical SQL deletion does not promise
 forensic erasure of SQLite free pages, WAL files or external backups.
@@ -971,7 +965,7 @@ truthfully return `turn_system_supported = false`. For adoption implement
 Retention needs inspection of the runner tombstone/deletion report, native host
 history and derived stores, plus requests for every advertised op that can export or
 list stored content. Declare a controlled-clock fixture only when advancing its clock
-also completes all expiry and deletion work due at the new time. `harness.delete` is a content-free mutation, not a transcript export.
+also completes all expiry and deletion work due at the new time.
 
 `Harness::{spawn,kill_at,restart,declared_points}` must supervise the actual module
 on an empty state root. The kit requires at least one real process kill, not just a

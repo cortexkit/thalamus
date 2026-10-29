@@ -288,7 +288,7 @@ async fn retired_shim_and_runner_writers_cannot_resurrect_bodies() {
 }
 
 #[tokio::test]
-async fn harness_delete_erases_module_and_native_conversation_copies() {
+async fn erasing_a_session_removes_module_and_native_conversation_copies() {
     let h = hosted();
     h.admit().await;
     h.read().await;
@@ -313,9 +313,7 @@ async fn harness_delete_erases_module_and_native_conversation_copies() {
         "the fixture stores no descriptor records"
     );
     assert_eq!(
-        h.f.call(&owner(), "harness.delete", json!({}))
-            .await
-            .unwrap(),
+        h.f.runner.erase(&owner()).await.unwrap(),
         json!({"ok":true})
     );
     let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
@@ -341,25 +339,21 @@ async fn harness_delete_erases_module_and_native_conversation_copies() {
 }
 
 #[tokio::test]
-async fn harness_delete_keeps_boolean_reply_when_cleanup_receipt_fails() {
+async fn erasing_a_session_reports_false_when_its_cleanup_receipt_fails() {
     let h = hosted();
     h.admit().await;
     h.read().await;
     let (journal, native) = mirror(&h);
     sql(&h, "CREATE TRIGGER fail_receipt BEFORE UPDATE ON harness_runner_cleanup WHEN NEW.shim=0 BEGIN SELECT RAISE(ABORT,'lost cleanup receipt'); END;");
     assert_eq!(
-        h.f.call(&owner(), "harness.delete", json!({}))
-            .await
-            .unwrap(),
+        h.f.runner.erase(&owner()).await.unwrap(),
         json!({"ok": false})
     );
     assert!(journal.history(&native).unwrap().is_empty());
     sql(&h, "DROP TRIGGER fail_receipt");
     h.f.runner.sweep().await;
     assert_eq!(
-        h.f.call(&owner(), "harness.delete", json!({}))
-            .await
-            .unwrap(),
+        h.f.runner.erase(&owner()).await.unwrap(),
         json!({"ok": true})
     );
     assert!(h.f.host.session(|s| s.rows.is_empty()));
@@ -463,9 +457,7 @@ async fn assert_landing_and_setup_erased(explicit: bool) {
         .unwrap();
     if explicit {
         assert_eq!(
-            h.f.call(&owner(), "harness.delete", json!({}))
-                .await
-                .unwrap(),
+            h.f.runner.erase(&owner()).await.unwrap(),
             json!({"ok":true})
         );
     } else {
