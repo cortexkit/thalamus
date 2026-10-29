@@ -310,10 +310,16 @@ impl DisplayState {
                 if prior == id && (seq < *last || (seq == *last && event["_snapshot"] != true)) {
                     return;
                 }
+                // A new event source (a restarted plugin or stream) makes any live parts
+                // the old one left stale. With nothing live there is nothing to drop, so
+                // no reset goes out: the phone would otherwise reset at every message.
                 if prior != id {
+                    let live = !self.parts.is_empty() || !self.active.is_empty();
                     self.parts.clear();
                     self.active.clear();
-                    let _ = self.sender.send(json!({"type":"display_reset"}));
+                    if live {
+                        let _ = self.sender.send(json!({"type":"display_reset"}));
+                    }
                 }
             }
             self.source = Some((id.to_owned(), seq));
@@ -791,4 +797,33 @@ pub(super) fn record_legacy_message(
     }
     tx.put_transport(&state)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod display_state_tests {
+    use super::*;
+
+    fn part(source: &str, seq: u64, text: &str) -> Value {
+        json!({"type":"message.part.updated","_source":{"id":source,"seq":seq},
+            "properties":{"part":{"messageID":"m","id":"p","type":"text","text":text}}})
+    }
+
+    /// A source change resets the live display only when the old source left something
+    /// live: with nothing live, there is nothing for a reader to drop.
+    #[test]
+    fn a_new_event_source_resets_only_a_display_that_holds_live_text() {
+        let mut state = DisplayState::default();
+        let mut frames = state.sender.subscribe();
+        state.observe(
+            &json!({"type":"session.status","_source":{"id":"first","seq":1},"properties":{}}),
+        );
+        state.observe(
+            &json!({"type":"session.status","_source":{"id":"second","seq":1},"properties":{}}),
+        );
+        assert!(frames.try_recv().is_err(), "an empty display was reset");
+        state.observe(&part("second", 2, "live"));
+        assert_eq!(frames.try_recv().unwrap()["type"], "text_delta");
+        state.observe(&part("third", 1, "again"));
+        assert_eq!(frames.try_recv().unwrap()["type"], "display_reset");
+    }
 }
