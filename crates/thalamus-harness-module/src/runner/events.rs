@@ -1179,6 +1179,8 @@ impl Runner {
                         started_at: None,
                         ended_at: None,
                         structured_output: None,
+                        // Provisional, as for a send's run: fixed when its prompt lands.
+                        rich_ui: super::rich_ui::of_frozen(&session.frozen),
                     });
                     changed_runs.insert(send.run_id.clone());
                 }
@@ -1668,8 +1670,14 @@ impl Runner {
                             run.state = "active".into();
                             run.start_message = message.clone();
                             run.started_at = Some(now);
+                            // The run's stamp is fixed now, from the plan in effect as it
+                            // starts.
+                            run.rich_ui = super::rich_ui::of_frozen(&session.frozen);
                             changed_runs.insert(run.run_id.clone());
-                            events.push(json!({"event": "run_started", "run_id": run.run_id}));
+                            events.push(super::rich_ui::run_started(
+                                &run.run_id,
+                                run.rich_ui.as_ref(),
+                            ));
                         }
                         _ if not_sent => {
                             run.state = "interrupted".into();

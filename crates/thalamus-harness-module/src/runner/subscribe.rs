@@ -194,7 +194,13 @@ impl Runner {
                     .and_then(|object| object.remove("event"))
                     .unwrap_or(Value::Null);
                 let typed = match legacy.as_str().unwrap_or("") {
-                    "run_started" => json!({"type":"run_started","run_id":event["run_id"]}),
+                    "run_started" => {
+                        let mut started = json!({"type":"run_started","run_id":event["run_id"]});
+                        if let Some(stamp) = event.get("rich_ui").filter(|stamp| !stamp.is_null()) {
+                            started["rich_ui"] = stamp.clone();
+                        }
+                        started
+                    }
                     "run_ended" => {
                         json!({"type":"run_finished","run_id":event["run_id"],"reason":event.get("reason").filter(|r| !r.is_null()).unwrap_or(&event["state"])})
                     }

@@ -111,6 +111,10 @@ pub(crate) struct PendingPlan {
     /// `host_relaunch_failed` instead of running on the old definitions.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
+    /// The rich UI stamp the new plan's answers agree on: runs that start after the
+    /// change applies carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
 }
 
 /// A failed restart attempt for the pending change. The runner relaunches the host on the
@@ -333,6 +337,7 @@ impl Runner {
             tools_changed,
             failure: None,
             required: request.required(),
+            rich_ui: admitted.rich_ui.clone(),
         };
         let run_in_progress = !self.quiescent(&session_ref);
         let applies_from_next_run = ready(&session, &pending);
@@ -567,6 +572,7 @@ impl Runner {
         }
         session.launch.bootstrap.system = pending.system.clone();
         session.launch.selections = pending.selections.clone();
+        super::rich_ui::freeze(&mut session.frozen, pending.rich_ui.as_ref());
         session.plan_identity = Some(pending.plan_identity.clone());
         session.senders = pending.senders.clone();
         let generations = (session.baseline.accepted_generation, pending.generation);

@@ -369,6 +369,9 @@ impl Runner {
             1,
             MAX_BYTES_MAXIMUM as usize,
             request.media.unwrap_or_default(),
+            // History entries carry no stamp; a display row takes its run's stamp in
+            // `encode`.
+            false,
         )?;
         let page: Value = serde_json::from_str(&page)
             .map_err(|_| Refusal::transient("window page unavailable"))?;
@@ -697,6 +700,28 @@ impl Runner {
         } else {
             std::collections::BTreeMap::new()
         };
+        // The stamp of each run that wrote an assistant entry on the page, for its
+        // display row: only the replies a stamped run's model wrote carry one.
+        let stamps = if request.form() == HistoryForm::Display {
+            self.store.snapshot(&reference, |tx| {
+                let mut stamps = std::collections::BTreeMap::new();
+                for entry in entries
+                    .iter()
+                    .filter(|entry| entry.message["info"]["role"] == "assistant")
+                {
+                    let Some(run) = &entry.run else { continue };
+                    if !stamps.contains_key(&run.run_id) {
+                        let stamp = tx
+                            .run_summary::<super::read::RunMeta>(&run.run_id)?
+                            .and_then(|run| run.rich_ui);
+                        stamps.insert(run.run_id.clone(), stamp);
+                    }
+                }
+                Ok(stamps)
+            })?
+        } else {
+            std::collections::BTreeMap::new()
+        };
         let encode = |page: &HistoryPage| -> Result<String, Refusal> {
             if request.form() == HistoryForm::Display {
                 let display = DisplayPage::from_history(page, |entry| {
@@ -706,6 +731,12 @@ impl Runner {
                                 senders.get(&entry.mid).cloned().unwrap_or_default();
                             row.sender = sender;
                             row.client_message_id = client_message_id;
+                            if entry.message["info"]["role"] == "assistant" {
+                                row.rich_ui = entry
+                                    .run
+                                    .as_ref()
+                                    .and_then(|run| stamps.get(&run.run_id).cloned().flatten());
+                            }
                             row
                         },
                     )

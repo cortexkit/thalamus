@@ -2260,6 +2260,9 @@ mod part_identity;
 #[path = "tests_preset.rs"]
 mod preset_items;
 
+#[path = "tests_rich_ui.rs"]
+mod rich_ui_stamps;
+
 #[path = "tests_projections.rs"]
 mod projections;
 

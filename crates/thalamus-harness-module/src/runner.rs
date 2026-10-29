@@ -32,6 +32,7 @@ mod read;
 mod real_system_tests;
 mod recovery;
 mod retention;
+mod rich_ui;
 mod run_params;
 #[cfg(test)]
 mod scaling_tests;
@@ -203,6 +204,9 @@ pub const GROUPS: &[&str] = &[
     // that fails too); for a `required` change, a send at that boundary ends with
     // `host_relaunch_failed` instead of running on the old definitions.
     groups::REFRESH_RELAUNCH,
+    // Each run copies the rich UI stamp its plan's system-text answers declare when it
+    // starts, and serves it on its replies, `run_started` and the head (`rich_ui`).
+    groups::RICH_UI_STAMP,
 ];
 
 /// The role ops served, which are exactly the ops of [`GROUPS`] plus the required ones.
@@ -645,6 +649,10 @@ pub(crate) struct RunRecord {
     /// froze `structured_output` derive theirs when read ([`structured`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_output: Option<Value>,
+    /// The rich UI stamp of the plan in effect when the run started, fixed then: a
+    /// later plan change never restamps it. Absent for an unstamped plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
 }
 impl RunRecord {
     fn terminal(&self) -> bool {

@@ -113,6 +113,13 @@ fn row(entry: &Value, full: bool) -> Result<Row, ReadError> {
             display["clientMessageId"] = json!(id);
         }
     }
+    // Only assistant rows carry the stamp the runner serves on an opted-in read
+    // (llm-runner §9.17), as on Broca rows.
+    if role == "assistant" {
+        if let Some(stamp) = entry.get("rich_ui").and_then(crate::broca_entries::rich_ui) {
+            display["richUi"] = stamp;
+        }
+    }
     Ok(Row {
         mid: mid.into(),
         ordinal,
@@ -563,6 +570,36 @@ mod tests {
         let rows = rows(&[user, assistant], false).unwrap();
         assert_eq!(rows[0].display["clientMessageId"], "phone-1");
         assert!(rows[1].display.get("clientMessageId").is_none());
+    }
+
+    /// The runner's stamp reaches an assistant row only, and a malformed one draws the row
+    /// without it.
+    #[test]
+    fn only_an_assistant_row_takes_the_runners_rich_ui_stamp() {
+        let stamp = json!({"dialect":"1.0", "catalog_digest":"8".repeat(64)});
+        let entry = |mid: &str, role: &str, stamp: &Value| {
+            json!({"mid":mid, "ordinal":1, "rich_ui":stamp,
+                "message":{"info":{"id":mid, "role":role, "time":{"created":1}}, "parts":[]}})
+        };
+        let rows = rows(
+            &[
+                entry("msg_a", "assistant", &stamp),
+                entry("msg_u", "user", &stamp),
+                entry(
+                    "msg_b",
+                    "assistant",
+                    &json!({"dialect":"1.0", "catalog_digest":"x"}),
+                ),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            rows[0].display["richUi"],
+            json!({"dialect":"1.0", "catalogDigest":"8".repeat(64)})
+        );
+        assert!(rows[1].display.get("richUi").is_none());
+        assert!(rows[2].display.get("richUi").is_none());
     }
 
     #[test]

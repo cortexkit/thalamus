@@ -508,7 +508,7 @@ fn project(
 
 /// A runner's rich UI stamp as the phone reads it, or `None` when the stamp is
 /// malformed (the contract's own validation), so the row is drawn without one.
-fn rich_ui(raw: &Value) -> Option<Value> {
+pub(crate) fn rich_ui(raw: &Value) -> Option<Value> {
     let stamp =
         serde_json::from_value::<cortexkit_role_llm_runner::rich_ui::RichUiStamp>(raw.clone())
             .ok()?;

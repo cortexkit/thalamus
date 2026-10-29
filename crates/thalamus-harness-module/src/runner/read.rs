@@ -162,6 +162,10 @@ pub(super) struct Entry<'a> {
     pub tool_calls: Vec<ToolCallAttribution>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<RunAttribution>,
+    /// The writing run's rich UI stamp, on an assistant entry of a stamped run, served
+    /// only when the read asks for it (`include_rich_ui`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
     /// One `{part, tag}` row per part, numbered or not. Within one lineage a part's
     /// number never changes.
     pub tags: Vec<cortexkit_role_llm_runner::tags::PartTag>,
@@ -203,6 +207,8 @@ pub(super) struct RunMeta {
     pub steers: Vec<String>,
     #[serde(default)]
     pub structured_output: Option<Value>,
+    #[serde(default)]
+    pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
 }
 impl RunMeta {
     pub(super) fn terminal(&self) -> bool {
@@ -292,6 +298,13 @@ fn encoded(delivery: &cortexkit_role_llm_runner::delivery_order::EntryDelivery) 
 /// An entry's tag rows from its ordinal, message id and whether each part counts.
 type TagRows<'a> = dyn Fn(usize, &str, &[bool]) -> Result<Vec<cortexkit_role_llm_runner::tags::PartTag>, Refusal>
     + 'a;
+/// Looks up the rich UI stamp an entry carries from its run id and role (llm-runner
+/// §9.17), `None` unless the read asked for stamps.
+type EntryStamp<'a> = dyn Fn(
+        Option<&String>,
+        &str,
+    ) -> Result<Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>, Refusal>
+    + 'a;
 
 impl Runner {
     /// How every delivered send of the session appears on a page, by the message id it
@@ -362,6 +375,7 @@ impl Runner {
                 "include_originals",
                 "view",
                 "media",
+                "include_rich_ui",
             ],
         )?;
         // Refuses `view: "model"` with descriptors by naming `media`, before any read.
@@ -400,6 +414,7 @@ impl Runner {
             limit,
             cap,
             request.media.unwrap_or_default(),
+            request.include_rich_ui,
         )
     }
 
@@ -410,6 +425,7 @@ impl Runner {
     /// In descriptors mode it reads each served entry's envelope columns and descriptor
     /// record instead; the body only for an entry with no record yet, to compute and
     /// store it (see [`Self::described`]).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn page(
         &self,
         session_ref: &str,
@@ -418,6 +434,7 @@ impl Runner {
         limit: usize,
         cap: usize,
         media: MediaMode,
+        include_rich_ui: bool,
     ) -> Result<String, Refusal> {
         let head = self.store.last_cursor(session_ref)?;
         let catalog = self
@@ -462,6 +479,36 @@ impl Runner {
             })?;
             finals.borrow_mut().insert(run_id.to_owned(), found);
             Ok(found)
+        };
+        // Each run's stamp, looked up once per run on the page, and only when asked for.
+        let stamps: std::cell::RefCell<
+            BTreeMap<String, Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>>,
+        > = Default::default();
+        let stamp_of = |run_id: &str| -> Result<
+            Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
+            Refusal,
+        > {
+            if let Some(found) = stamps.borrow().get(run_id) {
+                return Ok(found.clone());
+            }
+            let found = self
+                .store
+                .snapshot(session_ref, |tx| tx.run_summary::<RunMeta>(run_id))?
+                .and_then(|run| run.rich_ui);
+            stamps.borrow_mut().insert(run_id.to_owned(), found.clone());
+            Ok(found)
+        };
+        // Only the replies a stamped run's model wrote carry its stamp.
+        let entry_stamp = |run_id: Option<&String>,
+                           role: &str|
+         -> Result<
+            Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
+            Refusal,
+        > {
+            match run_id {
+                Some(run_id) if include_rich_ui && role == "assistant" => stamp_of(run_id),
+                _ => Ok(None),
+            }
         };
         let compaction = self.compaction();
         // An entry whose stored bytes or tags cannot be read refuses the whole page as
@@ -564,6 +611,7 @@ impl Runner {
                 }),
                 None => None,
             };
+            let rich_ui = entry_stamp(stored.run_id.as_ref(), &row.role)?;
             let delivered_as = stored
                 .delivered_as
                 .as_deref()
@@ -590,6 +638,7 @@ impl Runner {
                     .map(ToolCallAttribution::new)
                     .collect(),
                 run,
+                rich_ui,
                 tags,
                 message: exposed.as_deref().unwrap_or(&row.raw),
                 digest: found.as_ref().map(|found| found.digest.as_str()),
@@ -683,9 +732,14 @@ impl Runner {
         })?;
         let produce = |index: usize| -> Result<String, Refusal> {
             match media {
-                MediaMode::Descriptors => {
-                    self.described(session_ref, session, index as u64, &tag_rows, &final_of)
-                }
+                MediaMode::Descriptors => self.described(
+                    session_ref,
+                    session,
+                    index as u64,
+                    &tag_rows,
+                    &final_of,
+                    &entry_stamp,
+                ),
                 _ => encode(&fetch(index)?),
             }
         };
@@ -810,6 +864,7 @@ impl Runner {
         ordinal: u64,
         tag_rows: &TagRows<'_>,
         final_of: &dyn Fn(&str) -> Result<Option<u64>, Refusal>,
+        entry_stamp: &EntryStamp<'_>,
     ) -> Result<String, Refusal> {
         let unreadable = |problem: &str| {
             tracing::warn!(target: "runner", reason = "read_entry_unreadable", ordinal, problem, "session.read page refused");
@@ -854,10 +909,12 @@ impl Runner {
             .transpose()
             .map_err(|_| unreadable("delivery_not_json"))?;
         let placeholder = RawValue::from_string("null".into()).expect("null is JSON");
+        let role = base["info"]["role"].as_str().unwrap_or_default();
+        let rich_ui = entry_stamp(found.run_id.as_ref(), role)?;
         let mut entry = Entry {
             ordinal: found.ordinal,
             mid,
-            role: base["info"]["role"].as_str().unwrap_or_default(),
+            role,
             time: &base["info"]["time"],
             written_at: found.written_at,
             delivered_as,
@@ -870,6 +927,7 @@ impl Runner {
                 .map(ToolCallAttribution::new)
                 .collect(),
             run,
+            rich_ui,
             tags,
             message: &placeholder,
             digest: Some(&found.digest),
@@ -1022,6 +1080,9 @@ impl Runner {
             });
             if let Some(error) = last_run_error(run) {
                 meta = meta.with_last_run_error(error);
+            }
+            if let Some(stamp) = &run.rich_ui {
+                meta = meta.with_last_run_rich_ui(stamp.clone());
             }
             break;
         }

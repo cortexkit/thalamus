@@ -84,6 +84,8 @@ pub struct Admitted {
     /// Tool names per provider, in model-facing order, as the fetch answered them.
     pub tools: Vec<(String, Vec<String>)>,
     pub baseline: Baseline,
+    /// The rich UI stamp the fetched system-text answers agree on, if any declares one.
+    pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
 }
 
 fn invalid(field: impl Into<String>) -> Refusal {
@@ -599,6 +601,8 @@ pub async fn fetch(
         return Err(stale(differences));
     }
     let mut texts = Vec::new();
+    // Each fetched system-text answer's provider and rich UI stamp, in plan order.
+    let mut stamps = Vec::new();
     for (index, item) in plan.system_text_items.iter().enumerate() {
         let system_text = match combined.remove(&index) {
             Some(system_text) => system_text,
@@ -639,6 +643,10 @@ pub async fn fetch(
                 Some("system_text_missing"),
             ));
         };
+        stamps.push((
+            item.provider.clone(),
+            super::rich_ui::of_answer(text.rich_ui.as_ref()),
+        ));
         if let Some(got) = &text.composition_digest {
             if *got != plan.composition_digest {
                 differences.push(json!({"kind":"composition_digest","provider":item.provider,"expected":plan.composition_digest,"got":got}));
@@ -676,6 +684,20 @@ pub async fn fetch(
     if !differences.is_empty() {
         return Err(stale(differences));
     }
+    // A run carries one stamp, so answers declaring different stamps can't be frozen
+    // together: the plan is stale, and the starter composes a new one.
+    let rich_ui = cortexkit_role_llm_runner::rich_ui::plan_stamp(
+        stamps
+            .iter()
+            .map(|(provider, stamp)| (provider.as_str(), stamp.as_ref())),
+    )
+    .map_err(|conflict| {
+        Refusal::new(
+            conflict.code(),
+            "fetched system-text answers declare different rich UI stamps",
+            Some(conflict.detail()),
+        )
+    })?;
     let tool_names = tools.iter().flat_map(|(_, n)| n.clone()).collect();
     let mut baseline =
         Baseline::new(items, &plan.composition_digest, tool_names).with_absent_items(absent);
@@ -699,5 +721,6 @@ pub async fn fetch(
             .collect(),
         tools,
         baseline,
+        rich_ui,
     })
 }

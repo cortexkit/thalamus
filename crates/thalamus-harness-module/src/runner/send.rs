@@ -883,6 +883,9 @@ impl Runner {
                 ));
             }
         }
+        let rich_ui = admitted
+            .as_ref()
+            .and_then(|admitted| admitted.rich_ui.clone());
         let mut baseline = match admitted {
             Some(admitted) => admitted.baseline,
             None => Baseline::plan_less(
@@ -913,6 +916,7 @@ impl Runner {
             })
             .collect();
         frozen.extend(super::run_params::frozen(&limits));
+        super::rich_ui::freeze(&mut frozen, rich_ui.as_ref());
         if let Some(value) = object
             .get(cortexkit_role_llm_runner::structured_output::FIELD)
             .filter(|v| !v.is_null())
@@ -1357,6 +1361,7 @@ impl Runner {
                         started_at: None,
                         ended_at: Some(now),
                         structured_output: None,
+                        rich_ui: None,
                     },
                 )?;
                 tx.event(json!({"event": "run_ended", "run_id": run_id, "state": "error"}));
@@ -1386,6 +1391,7 @@ impl Runner {
                         started_at: None,
                         ended_at: Some(now),
                         structured_output: None,
+                        rich_ui: None,
                     },
                 )?;
                 tx.event(json!({"event": "run_ended", "run_id": run_id, "state": "error"}));
@@ -1413,6 +1419,9 @@ impl Runner {
                         started_at: None,
                         ended_at: None,
                         structured_output: None,
+                        // Provisional: the run fixes its stamp when its prompt lands,
+                        // from the plan in effect then.
+                        rich_ui: super::rich_ui::of_frozen(&session.frozen),
                     },
                 )?;
             }

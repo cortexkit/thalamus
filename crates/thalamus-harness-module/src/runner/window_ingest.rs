@@ -442,9 +442,13 @@ impl Runner {
                                 started_at: Some(now),
                                 ended_at: None,
                                 structured_output: None,
+                                rich_ui: super::rich_ui::of_frozen(&session.frozen),
                             },
                         )?;
-                        tx.event(json!({"event": "run_started", "run_id": run_id}));
+                        tx.event(super::rich_ui::run_started(
+                            run_id,
+                            super::rich_ui::of_frozen(&session.frozen).as_ref(),
+                        ));
                     }
                 }
                 let mut seen = std::collections::BTreeSet::new();

@@ -61,6 +61,9 @@ pub struct FakeProvider {
     /// is served without it, as a real provider serves a preset-less request its default
     /// variant (`tool-provider/v1` §3).
     pub default_variant_drops: Mutex<BTreeMap<String, String>>,
+    /// Per module, the rich UI stamp its system-text answer declares
+    /// (`system_text.rich_ui`, tool-provider §3).
+    pub rich_ui: Mutex<BTreeMap<String, Value>>,
 }
 
 impl FakeProvider {
@@ -255,6 +258,9 @@ impl Route for FakeRoute {
                 "composition_digest": answer["composition_digest"],
                 "tool_names": names,
             });
+            if let Some(stamp) = self.provider.rich_ui.lock().unwrap().get(&self.module) {
+                answer["system_text"]["rich_ui"] = stamp.clone();
+            }
         }
         {
             answer["tools"] = tools
