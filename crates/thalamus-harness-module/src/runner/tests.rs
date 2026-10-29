@@ -851,6 +851,53 @@ async fn first_send_admits_the_session_and_answers_with_the_baseline_hint() {
     assert_eq!(baseline["baseline"], reply["baseline"]);
 }
 
+/// The owner's binding with core's authorized stamp naming `agent` for the session's scope.
+fn owner_naming(agent: &str) -> Binding {
+    let mut binding = owner();
+    let stamp = binding.stamp.take().unwrap();
+    binding.stamp = Some(stamp.with_owner_authorized(true).with_attributes(
+        subc_protocol::scope::ScopeAttributes::new().with_agent_id(Some(agent.into())),
+    ));
+    binding
+}
+
+/// A relaunch after a restart or a plan change has no route stamp, so the agent its
+/// published events name must be recorded at admission. A session admitted before that
+/// learns it from the next send carrying core's authorized stamp.
+#[tokio::test]
+async fn the_admitting_stamp_s_agent_is_recorded_for_relaunches() {
+    let f = fixture();
+    let binding = owner_naming("agent-a");
+    f.call(&binding, "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.host.launches.lock().unwrap()[0].agent.as_deref(),
+        Some("agent-a")
+    );
+    let session_ref = binding.session_ref().unwrap();
+    let mut record = f.runner.session(&session_ref).unwrap().unwrap();
+    assert_eq!(record.launch.agent.as_deref(), Some("agent-a"));
+
+    // A session stored before the agent was recorded.
+    record.launch.agent = None;
+    f.runner
+        .store
+        .write(&session_ref, |tx| tx.put_session(&record, 1))
+        .unwrap();
+    // A send whose stamp names no authorized agent records none.
+    f.call(&owner(), "session.send", send("again", "b"))
+        .await
+        .unwrap();
+    let record = f.runner.session(&session_ref).unwrap().unwrap();
+    assert_eq!(record.launch.agent, None);
+    f.call(&binding, "session.send", send("third", "c"))
+        .await
+        .unwrap();
+    let record = f.runner.session(&session_ref).unwrap().unwrap();
+    assert_eq!(record.launch.agent.as_deref(), Some("agent-a"));
+}
+
 #[tokio::test]
 async fn send_id_replays_the_same_send_and_refuses_another_payload_without_writing() {
     let f = fixture();

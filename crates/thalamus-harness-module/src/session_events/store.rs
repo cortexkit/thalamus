@@ -146,6 +146,20 @@ pub(super) fn scope_matches(scope: &SessionScope, stamp: &ScopeStamp) -> bool {
         && scope.scope_ref == stamp.scope_ref
         && scope.epoch == stamp.scope_epoch
 }
+/// The agent a session's published events name. An open through a route takes it from
+/// the route's stamp only, so a stamp that names no authorized agent never inherits one.
+/// An open with no route (a relaunch after a module restart or a plan change) takes the
+/// agent recorded when the session was admitted.
+pub(crate) fn event_agent(
+    scope: Option<&SessionScope>,
+    stamp: Option<&ScopeStamp>,
+    stored: Option<&str>,
+) -> Option<String> {
+    match stamp {
+        Some(_) => session_agent(scope, stamp),
+        None => stored.map(str::to_owned),
+    }
+}
 pub(crate) fn session_agent(
     scope: Option<&SessionScope>,
     stamp: Option<&ScopeStamp>,

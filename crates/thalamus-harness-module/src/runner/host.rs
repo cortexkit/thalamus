@@ -47,6 +47,11 @@ pub struct Launch {
     /// request, so every relaunch must offer it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submit: Option<Value>,
+    /// The agent core's stamp named when the session was admitted. A relaunch after a
+    /// module restart or a plan change carries no route stamp, so its published session
+    /// events take their `agent` header from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -197,6 +202,7 @@ fn open_params(launch: &Launch) -> OpenParams {
         runner_session_ref: Some(launch.session_ref.clone()),
         no_tools: launch.no_tools,
         submit: launch.submit.clone(),
+        agent: launch.agent.clone(),
     }
 }
 
@@ -346,6 +352,7 @@ mod tests {
             open_id: uuid::Uuid::new_v4(),
             no_tools: false,
             submit: None,
+            agent: None,
         };
         let params = open_params(&launch);
         assert_eq!(params.bootstrap.system, None);

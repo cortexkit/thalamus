@@ -26,6 +26,7 @@ pub(crate) async fn subscribe(
     session: &thalamus_harness::contract::SessionHandle,
     scope: Option<&crate::management::SessionScope>,
     stamp: Option<&subc_protocol::scope::ScopeStamp>,
+    stored_agent: Option<&str>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     use futures_util::StreamExt;
     use thalamus_harness::contract::Adapter;
@@ -51,7 +52,7 @@ pub(crate) async fn subscribe(
         }
     };
     let binding = SessionBinding::new(session.host.harness, &session.native_id.0, contract_scope);
-    let agent = session_agent(scope, stamp);
+    let agent = store::event_agent(scope, stamp, stored_agent);
     let scope = scope.cloned();
     Some(tokio::spawn(async move {
         while let Some(event) = events.next().await {

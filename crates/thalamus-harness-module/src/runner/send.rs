@@ -844,6 +844,7 @@ impl Runner {
             super::structured::admit(request, &tools)?;
         }
         let key = format!("runner:{session_ref}:{lineage_no}");
+        let agent = crate::session_events::session_agent(scope.as_ref(), binding.stamp.as_ref());
         let launch = host::Launch {
             session_ref: session_ref.to_owned(),
             project_root: project_root.clone(),
@@ -859,6 +860,7 @@ impl Runner {
             open_id: launch_id(session_ref, lineage_no, 0),
             no_tools: limits.no_tools,
             submit: structured.as_ref().and_then(super::structured::submit_tool),
+            agent,
         };
         let offered = admitted
             .as_ref()
@@ -1039,7 +1041,7 @@ impl Runner {
     #[allow(clippy::too_many_arguments)]
     async fn follow(
         &self,
-        _binding: &Binding,
+        binding: &Binding,
         session_ref: &str,
         mut session: SessionRecord,
         object: Map<String, Value>,
@@ -1116,6 +1118,15 @@ impl Runner {
             session.retention = Some(seconds);
         }
         session.last_activity = self.now();
+        // A session admitted before its launch recorded an agent learns it from the next
+        // send whose stamp names one for the session's own scope, so the next relaunch's
+        // events carry it.
+        if session.launch.agent.is_none() {
+            session.launch.agent = crate::session_events::session_agent(
+                session.launch.scope.as_ref(),
+                binding.stamp.as_ref(),
+            );
+        }
         self.accept(
             session_ref,
             session,
@@ -1166,6 +1177,8 @@ impl Runner {
         // rows before a legacy steer chooses whether to join or start another run.
         if !first {
             let retention = session.retention;
+            // The send may have just learned the session's agent (see `follow`).
+            let agent = session.launch.agent.take();
             if delivery == "steer" && ordered.is_none() {
                 Box::pin(self.refresh_ended_turn(session_ref, guard)).await?;
             }
@@ -1174,6 +1187,7 @@ impl Runner {
                 .session(session_ref)?
                 .ok_or_else(|| Refusal::transient("session record missing"))?;
             session.retention = retention;
+            session.launch.agent = session.launch.agent.take().or(agent);
             session.last_activity = self.now();
         }
         let setup_failed = self

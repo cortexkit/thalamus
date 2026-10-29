@@ -172,6 +172,7 @@ impl Manager {
                                 submit: params.submit.as_ref(),
                             },
                             stamp,
+                            params.agent.as_deref(),
                         )
                         .await;
                     row.metadata.reply = match resumed {
@@ -251,6 +252,7 @@ impl Manager {
                     submit: params.submit.as_ref(),
                 },
                 stamp,
+                params.agent.as_deref(),
             )
             .await;
         match result {

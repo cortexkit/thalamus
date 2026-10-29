@@ -609,16 +609,23 @@ impl Manager {
         caller: &str,
         options: OpenOptions<'_>,
     ) -> Result<SessionHandle, Refusal> {
-        self.open_session_with_event_stamp(caller, options, None)
+        self.open_session_with_event_stamp(caller, options, None, None)
             .await
     }
+    /// Open a session whose host events are published as session events. The agent
+    /// header comes from the route's stamp when it names one, else from `stored_agent`,
+    /// the agent recorded when the session was admitted: a relaunch after a restart or
+    /// a plan change has no route, and its events must still name their agent.
     pub(crate) async fn open_session_with_event_stamp(
         &self,
         caller: &str,
         options: OpenOptions<'_>,
         event_stamp: Option<&subc_protocol::scope::ScopeStamp>,
+        stored_agent: Option<&str>,
     ) -> Result<SessionHandle, Refusal> {
-        let result = self.open_session_inner(caller, options, event_stamp).await;
+        let result = self
+            .open_session_inner(caller, options, event_stamp, stored_agent)
+            .await;
         if let Err(refusal) = &result {
             crate::logging::refusal("harness_launch", &json!({"error":refusal}));
         }
@@ -630,6 +637,7 @@ impl Manager {
         caller: &str,
         options: OpenOptions<'_>,
         event_stamp: Option<&subc_protocol::scope::ScopeStamp>,
+        stored_agent: Option<&str>,
     ) -> Result<SessionHandle, Refusal> {
         if let Some(bootstrap) = options.bootstrap {
             self.check_bootstrap(bootstrap)?;
@@ -1028,6 +1036,7 @@ impl Manager {
                         &session,
                         scope,
                         event_stamp,
+                        stored_agent,
                     )
                     .await
                 } else {

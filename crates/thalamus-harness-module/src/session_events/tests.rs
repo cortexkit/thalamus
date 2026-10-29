@@ -391,6 +391,33 @@ fn session_agent_comes_only_from_matching_authorized_session_scope() {
 }
 
 #[test]
+fn a_relaunch_without_a_route_names_the_agent_recorded_at_admission() {
+    use super::store::event_agent;
+    let mut authorized = stamp(Some("agent-a"), None);
+    authorized.scope_ref = scope().scope_ref;
+    authorized.scope_epoch = scope().epoch;
+    // A relaunch has no route stamp: the agent recorded at admission names the events.
+    assert_eq!(
+        event_agent(Some(&scope()), None, Some("agent-a")),
+        Some("agent-a".into())
+    );
+    // A route's stamp decides alone, even when it names no authorized agent.
+    assert_eq!(
+        event_agent(Some(&scope()), Some(&authorized), Some("agent-b")),
+        Some("agent-a".into())
+    );
+    assert_eq!(
+        event_agent(
+            Some(&scope()),
+            Some(&authorized.clone().with_owner_authorized(false)),
+            Some("agent-a")
+        ),
+        None
+    );
+    assert_eq!(event_agent(Some(&scope()), None, None), None);
+}
+
+#[test]
 fn events_get_is_management_only_and_tool_calls_are_refused() {
     let (_root, _store, publisher) = fixture();
     let n = notice();

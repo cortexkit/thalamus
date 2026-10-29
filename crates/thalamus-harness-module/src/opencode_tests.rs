@@ -1330,6 +1330,7 @@ async fn open_managed_with(
         runner_session_ref: None,
         no_tools: false,
         submit: None,
+        agent: None,
     };
     manager.open_managed("caller", &params, None).await.unwrap()
 }
@@ -1989,6 +1990,7 @@ async fn a_transient_resume_refusal_does_not_tombstone_its_open_record() {
         runner_session_ref: None,
         no_tools: false,
         submit: None,
+        agent: None,
     };
     for _ in 0..2 {
         let reply = manager.open_managed("owner", &params, None).await.unwrap();

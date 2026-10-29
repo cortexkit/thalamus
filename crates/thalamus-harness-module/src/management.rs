@@ -45,6 +45,10 @@ pub struct OpenParams {
     /// session admitted with `structured_output` in `submit_tool` mode.
     #[serde(skip)]
     pub submit: Option<serde_json::Value>,
+    /// The agent the session's published events name when the open has no route stamp
+    /// to read it from, set by the runner from the session's admission.
+    #[serde(skip)]
+    pub agent: Option<String>,
 }
 
 /// Immutable host instructions and native tool policy for a session.
