@@ -309,7 +309,14 @@ impl Runner {
         state.checkpoint.reconciled = false;
         self.save(state)?;
         let status = self.read_status(&state.checkpoint.handle).await?;
-        let history = self.read_recent(&state.checkpoint.handle).await?;
+        let history = if status == SessionStatus::Busy
+            && (!state.checkpoint.active
+                || (!state.checkpoint.epoch_announced && state.checkpoint.epoch_parent.is_none()))
+        {
+            self.read_history(&state.checkpoint.handle).await?
+        } else {
+            self.read_recent(&state.checkpoint.handle).await?
+        };
         let receipts = self
             .inner
             .ledger
@@ -328,7 +335,7 @@ impl Runner {
         }
         state.checkpoint.status = status;
         if status == SessionStatus::Busy {
-            self.start_epoch(state)?;
+            self.start_busy_epoch(state, &history)?;
         } else if state.checkpoint.active {
             // Host idle can arrive before the assistant's final error row. Wait for a
             // stored terminal outcome that agrees with any earlier error before ending the epoch.
@@ -379,10 +386,9 @@ impl Runner {
                     && row["info"]["time"]["completed"].is_null()
                     && row["parts"].as_array().is_none_or(Vec::is_empty)
             });
-            // An epoch a busy report started, with no prompt of ours behind it, that
-            // ends with the host idle and nothing stored after the last turn it finished:
-            // no turn ran, so no row will come to end it. A person's turn stores its
-            // own message before the host reports busy, so it is never mistaken for this.
+            // Older checkpoints may retain an epoch opened by busy alone. If no
+            // message followed the last finished turn, discard it silently: host
+            // housekeeping is not an interrupted turn and must not hold the queue.
             let no_turn = state.checkpoint.epoch_parent.is_none() && {
                 let last_finished = history.iter().rposition(|row| {
                     state
@@ -402,10 +408,14 @@ impl Runner {
                 (Some(TurnOutcome::Failed), None) if never_stepped || dead_step => {
                     Some(TurnOutcome::Failed)
                 }
-                (None, None) if no_turn => Some(TurnOutcome::Interrupted),
                 _ => None,
             };
-            if let Some(outcome) = outcome {
+            if no_turn {
+                state.checkpoint.active = false;
+                state.checkpoint.epoch_parent = None;
+                state.checkpoint.epoch_announced = false;
+                state.checkpoint.error = None;
+            } else if let Some(outcome) = outcome {
                 self.start_epoch(state)?;
                 state.checkpoint.active = false;
                 state.checkpoint.epoch_parent = None;
@@ -422,7 +432,7 @@ impl Runner {
                 return Ok(());
             }
         }
-        if !state.checkpoint.active {
+        if !state.checkpoint.active && status != SessionStatus::Busy {
             state.checkpoint.assistant_baseline = history
                 .iter()
                 .filter(|row| row["info"]["role"] == "assistant")
@@ -431,6 +441,41 @@ impl Runner {
         }
         state.checkpoint.reconciled = !unresolved;
         self.save(state)
+    }
+    fn start_busy_epoch(&self, state: &mut Session, history: &[Value]) -> Result<(), RunnerError> {
+        if !state.checkpoint.active
+            || (!state.checkpoint.epoch_announced && state.checkpoint.epoch_parent.is_none())
+        {
+            // OpenCode briefly reports busy again after completing a turn. Only a
+            // user row stored after the finished assistant can start another turn;
+            // a summary update to the old user row does not change its position.
+            let after_finished = history
+                .iter()
+                .rposition(|row| {
+                    state
+                        .checkpoint
+                        .assistant_baseline
+                        .iter()
+                        .any(|id| row["info"]["id"] == *id)
+                })
+                .map_or(0, |index| index + 1);
+            let has_user = history[after_finished..]
+                .iter()
+                .any(|row| row["info"]["role"] == "user");
+            if !has_user {
+                state.checkpoint.active = false;
+                state.checkpoint.epoch_announced = false;
+                state.checkpoint.error = None;
+                return Ok(());
+            };
+            if !state.checkpoint.active {
+                self.reserve_epoch(state)?;
+            }
+            // External turns remain parentless: another user message typed while
+            // the loop runs can become its final assistant's parent. The announced
+            // epoch already has user evidence, so later busy steps need no read.
+        }
+        self.start_epoch(state)
     }
     pub(super) async fn drain(&self, state: &mut Session) -> Result<(), RunnerError> {
         let receipts = self
@@ -511,7 +556,15 @@ impl Runner {
                 self.drain(&mut state).await?;
             }
             Some("session.status") if event["properties"]["status"]["type"] == "busy" => {
-                self.start_epoch(&mut state)?;
+                if state.checkpoint.active
+                    && (state.checkpoint.epoch_parent.is_some() || state.checkpoint.epoch_announced)
+                {
+                    self.start_epoch(&mut state)?;
+                } else {
+                    // Read once when busy might open a turn, never for each model step.
+                    let history = self.read_history(handle).await?;
+                    self.start_busy_epoch(&mut state, &history)?;
+                }
             }
             Some("session.idle") | Some("session.status")
                 if event["type"] == "session.idle"

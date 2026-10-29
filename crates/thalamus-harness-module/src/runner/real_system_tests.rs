@@ -1862,7 +1862,7 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
     let (store, ledger) = crate::tests::open(&root.join("store.db"));
     let config = crate::opencode::Config {
         allowed_roots: vec![root.clone()],
-        session_events: false,
+        session_events: true,
         executable: executable.clone().into(),
         plugin: repo.join("opencode-plugin/thalamus/index.mjs"),
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":provider}),
@@ -1901,6 +1901,39 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
     manager.set_runner(&runner);
     let mut binding = owner();
     binding.identity = BindIdentity::new(&project, "opencode", &native);
+    async fn assert_turn_events(manager: &crate::opencode::Manager, turns: usize) {
+        let publisher = manager.session_events.as_ref().unwrap();
+        // The host writes its user-message summary after the model loop returns.
+        // Let that housekeeping and the asynchronous event bridge finish too, so
+        // a trailing busy/idle echo cannot hide beyond the completion assertion.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let notices = publisher.pending_for_test(0).await;
+        let starts: Vec<Value> = notices
+            .iter()
+            .filter(|notice| notice.event_name == "turn_started")
+            .map(|notice| serde_json::from_str(&notice.body).unwrap())
+            .collect();
+        let ends: Vec<Value> = notices
+            .iter()
+            .filter(|notice| notice.event_name == "turn_ended")
+            .map(|notice| serde_json::from_str(&notice.body).unwrap())
+            .collect();
+        eprintln!("head test: turn starts {starts:?}; turn ends {ends:?}");
+        assert_eq!(
+            starts.len(),
+            turns,
+            "each real turn must publish exactly one turn_started: {starts:?}"
+        );
+        assert_eq!(
+            ends.len(),
+            turns,
+            "each real turn must publish exactly one turn_ended: {ends:?}"
+        );
+        for (start, end) in starts.iter().zip(&ends) {
+            assert_eq!(start["turn_id"], end["turn_id"], "{start} / {end}");
+            assert_eq!(end["outcome"], "completed", "{end}");
+        }
+    }
     let composition = json!({"providers": [{"provider":"prefrontal-core","tools":[]}],
         "step_transform_items": []});
     let plan = json!({
@@ -2143,6 +2176,7 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
     )
     .await;
     assert_eq!(result["state"], "completed", "{result}");
+    assert_turn_events(&manager, 2).await;
     eprintln!("head test: the person's turn ran as {person_run}");
     drop(runner);
     manager.shutdown().await;
