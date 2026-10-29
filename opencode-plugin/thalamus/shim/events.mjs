@@ -7,6 +7,12 @@ export function createEvents({ post, recover = () => {}, cost, capacity = 256, b
   let queue = [], active = false, scheduled = false, closed = false, overflow = false;
   let used = 0;
   let inHook = false;
+  // Callers waiting, through `flush`, for every queued event to be posted.
+  const settledWaiters = [];
+  const settle = () => {
+    if (active || queue.length || overflow) return;
+    for (const resolve of settledWaiters.splice(0)) resolve();
+  };
   const sourceID = randomUUID();
   let sourceSeq = 0;
   const source = () => ({ id: sourceID, seq: sourceSeq });
@@ -104,8 +110,22 @@ export function createEvents({ post, recover = () => {}, cost, capacity = 256, b
         if (overflow) retry(wake);
         else wake();
       }
+      settle();
     }
   }
-  return { push, source, close() { closed = true; queue = []; used = 0; },
+  // Post what is queued now instead of after the batching delay, and resolve once
+  // nothing is queued or in flight, or after `limitMs` whatever the module answers.
+  function flush(limitMs = 1000) {
+    if (closed) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => { clearTimeout(timer); const at = settledWaiters.indexOf(done); if (at >= 0) settledWaiters.splice(at, 1); resolve(); };
+      const timer = setTimeout(done, limitMs);
+      timer.unref?.();
+      settledWaiters.push(done);
+      if (!active && queue.length) void drain();
+      else settle();
+    });
+  }
+  return { push, source, flush, close() { closed = true; queue = []; used = 0; for (const resolve of settledWaiters.splice(0)) resolve(); },
     stats: () => ({ queued: queue.length, bytes: used, active, overflow }) };
 }

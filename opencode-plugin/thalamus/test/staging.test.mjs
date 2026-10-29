@@ -384,6 +384,32 @@ test("event_driven_final_message_is_queued_without_another_transform", async () 
   assert.ok(!queued.at(-1).replay().messages.some((m) => m.mid === "final"));
 });
 
+// The module ends a message's live display once it stores the message, so the final
+// answer's live text must be posted before the batch that stores it.
+test("a_final_answer_is_queued_only_after_its_live_events_are_posted", async () => {
+  const queued = [];
+  const posted = [];
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const shim = createShim({
+    connect: () => ({ open: async () => initial(), enqueue: (batch) => queued.push(batch), resync() {}, close() {} }),
+    postEvents: async (_session, body) => { posted.push(body); await held; return { accepted: true }; },
+  });
+  await shim.step({}, "session", [user()]);
+  const info = { id: "final", sessionID: "session", role: "assistant", parentID: "u1", time: { created: 2 } };
+  shim.event({ type: "message.updated", properties: { info } }, "session");
+  shim.event({ type: "message.part.delta", properties: { messageID: "final", partID: "text", field: "text", delta: "short answer" } }, "session");
+  shim.event({ type: "message.updated", properties: { info: { ...info, finish: "stop", time: { created: 2, completed: 3 } } } }, "session");
+  await new Promise(setImmediate);
+  const finalQueued = () => queued.some((batch) => batch.messages?.some((m) => m.mid === "final"));
+  assert.ok(posted.some((body) => body.batch.some((e) => e.properties?.delta === "short answer")), "the last text was not posted");
+  assert.ok(!finalQueued(), "the final answer was queued before its live events were posted");
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(finalQueued(), "the final answer was never queued");
+  shim.forget("session");
+});
+
 test("a_terminal_answer_removal_is_relevant_after_a_lineage_reopen", async () => {
   const reports = [];
   let observers;

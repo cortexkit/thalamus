@@ -712,9 +712,18 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
           state.live = null;
           // The final answer never reaches another transform. Request an exact
           // host read, since event delivery can race the last tool-part update.
-          state.pendingMessages.set(info.id, { mid: info.id, point_read: true, message: { info, parts: [] }, tags: [], tag_rendered: state.window.renderTags });
-          state.newEvents.set(info.id, state.pendingMessages.get(info.id));
-          state.enqueue();
+          const final = { mid: info.id, point_read: true, message: { info, parts: [] }, tags: [], tag_rendered: state.window.renderTags };
+          const queueFinal = () => {
+            if (state.deleted) return;
+            state.pendingMessages.set(info.id, final);
+            state.newEvents.set(info.id, final);
+            state.enqueue();
+          };
+          // The module ends a message's live display once it stores the message, and
+          // drops live text that arrives after that. A short last answer's text is
+          // still in the event queue's batching delay, so post those events first.
+          if (state.events) void state.events.flush().then(queueFinal);
+          else queueFinal();
         }
       } else if (type === "message.part.updated" && state.observed?.info.id === part?.messageID) {
         const at = state.observed.parts.findIndex((p) => p.id === part.id);
