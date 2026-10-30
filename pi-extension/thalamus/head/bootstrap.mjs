@@ -8,12 +8,20 @@ const MC_PATH = /(?:^|[/\\@])(?:magic-context(?:-pi)?|pi-magic-context)(?:[/\\@.
 
 // The attach-time version check and renderer share the CLI's package resolution. An
 // extension-local development dependency must not select a different Pi host.
+// The CLI is `dist/cli.js`, or `dist/bundle/cli.js` when run through the package's
+// npm bin (Pi 1.4.0 package.json `bin.pi`). Either way the exported helpers come from
+// the package's own `dist/index.js`.
 export async function readPiPackage({ entry = process.argv[1] } = {}) {
+  const unknown = () => Object.assign(new Error("unknown_pi_install"), { code: "unknown_pi_install" });
   const cli = await realpath(entry);
-  if (basename(cli) !== "cli.js" || basename(dirname(cli)) !== "dist") throw new Error("unknown_pi_install");
-  const pkg = JSON.parse(await readFile(join(dirname(cli), "..", "package.json"), "utf8"));
-  if (pkg.name !== "@earendil-works/pi-coding-agent") throw new Error("unknown_pi_install");
-  return { version: pkg.version, entry: join(dirname(cli), "index.js") };
+  if (basename(cli) !== "cli.js") throw unknown();
+  const parent = dirname(cli);
+  const dist = basename(parent) === "bundle" && basename(dirname(parent)) === "dist" ? dirname(parent)
+    : basename(parent) === "dist" ? parent : null;
+  if (!dist) throw unknown();
+  const pkg = JSON.parse(await readFile(join(dist, "..", "package.json"), "utf8"));
+  if (pkg.name !== "@earendil-works/pi-coding-agent") throw unknown();
+  return { version: pkg.version, entry: join(dist, "index.js") };
 }
 
 export async function readPiVersion(options) {
@@ -99,10 +107,16 @@ export function registerHead(pi, { readVersion = readPiVersion, connect = create
         if (sessions.get(id) !== session) { connection.close(); return; }
         session.connection = connection;
         session.initial = initial;
-      } catch {
+      } catch (error) {
         connection?.close();
-        // Never surface transport errors: they can contain URLs or credentials.
-        warn(ctx, "Could not verify Pi safety or connect to the Pi heads module; check its private discovery file and module availability.");
+        // Never surface a transport error's text, which can contain URLs or credentials.
+        // Our refusal codes and Node's system error codes (ECONNREFUSED) are fixed names,
+        // so the person learns which step failed.
+        // A JavaScript fault names only its kind, such as TypeError.
+        const named = typeof error?.code === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(error.code) ? error.code
+          : ["TypeError", "RangeError", "ReferenceError", "SyntaxError"].includes(error?.name) ? error.name : "";
+        const code = named ? ` (${named})` : "";
+        warn(ctx, `Could not verify Pi safety or connect to the Pi heads module${code}; check its private discovery file and module availability.`);
       }
     })();
     return session.opening;

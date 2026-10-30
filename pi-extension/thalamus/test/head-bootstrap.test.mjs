@@ -22,8 +22,16 @@ test("version_is_read_from_the_executing_pi_package_not_an_extension_dependency"
     writeFileSync(join(root, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version }));
     assert.equal(await readPiVersion({ entry }), version);
   }
+  // Pi's npm bin runs the bundled CLI under dist/bundle.
+  mkdirSync(join(root, "dist", "bundle"));
+  const bundled = join(root, "dist", "bundle", "cli.js");
+  writeFileSync(bundled, "");
+  const bin = join(root, "bin-pi");
+  symlinkSync(bundled, bin);
+  assert.equal(await readPiVersion({ entry: bin }), "2.0.0");
   writeFileSync(join(root, "package.json"), JSON.stringify({ name: "some-other-cli", version: "1.3.0" }));
   await assert.rejects(readPiVersion({ entry }), /unknown_pi_install/);
+  await assert.rejects(readPiVersion({ entry: bin }), /unknown_pi_install/);
   await assert.rejects(readPiVersion({ entry: join(root, "missing") }));
 });
 function fixture({ version = "1.3.0", settings = safe(), tools = [], commands = [], connectError, readError, register = registerHead } = {}) {

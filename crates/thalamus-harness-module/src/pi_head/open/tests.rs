@@ -407,3 +407,301 @@ async fn compaction_plan_without_service_reports_admission_refusal() {
     assert!(f.endpoint.host.attached.lock().unwrap().is_empty());
     assert!(f.provider.requests.lock().unwrap().is_empty());
 }
+
+/// Real Pi in head mode, with this repository's extension, against this module's Pi
+/// endpoint and a loopback stand-in for the model service (probes/pi/mock_provider.py).
+/// A person-started Pi attaches, gets the plan's system text and tools in place of its
+/// own, runs a plan tool through the module, and takes a message the module delivers.
+/// Set `PI_BIN` to the `pi` binary (1.3.0 or 1.4.0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
+    use std::io::{BufRead, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let pi = std::env::var("PI_BIN").expect("PI_BIN names the pi binary");
+    let f = fixture();
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    let root = tempfile::tempdir().unwrap();
+    let discovery = root.path().join("thalamus-pi-heads.json");
+    let _listener = listen(f.endpoint.clone(), discovery.clone()).await.unwrap();
+    eprintln!("pi head test: listening");
+
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut mock = Command::new("python3")
+        .arg(repo.join("probes/pi/mock_provider.py"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut port = String::new();
+    std::io::BufReader::new(mock.stdout.take().unwrap())
+        .read_line(&mut port)
+        .unwrap();
+    let port: u16 = port.trim().parse().unwrap();
+    eprintln!("pi head test: mock up");
+    let captures = || -> Vec<Value> {
+        let body = std::process::Command::new("curl")
+            .args(["-s", &format!("http://127.0.0.1:{port}/")])
+            .output()
+            .unwrap()
+            .stdout;
+        serde_json::from_slice::<Value>(&body).unwrap()["captures"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    for name in ["home", "agent", "sessions", "work", "tmp"] {
+        std::fs::create_dir(root.path().join(name)).unwrap();
+    }
+    let agent = root.path().join("agent");
+    std::fs::write(
+        agent.join("models.json"),
+        json!({"providers": {"probe": {
+            "baseUrl": format!("http://127.0.0.1:{port}/v1"), "api": "openai-completions",
+            "apiKey": "probe-key",
+            "models": [{"id": "probe", "name": "probe", "contextWindow": 32768, "maxTokens": 1024,
+                "input": ["text"], "reasoning": false}],
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        json!({"defaultProvider": "probe", "defaultModel": "probe", "cacheWarming": "off",
+            "compaction": {"enabled": false}, "retry": {"enabled": false}, "steeringMode": "all"})
+        .to_string(),
+    )
+    .unwrap();
+    let mut child = Command::new(&pi)
+        .args(["--mode", "rpc", "--session-dir"])
+        .arg(root.path().join("sessions"))
+        .args(["--no-extensions", "--extension"])
+        .arg(repo.join("pi-extension/thalamus/index.mjs"))
+        .args([
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--no-mcp",
+            "--no-approve",
+            "--offline",
+            "--provider",
+            "probe",
+            "--model",
+            "probe",
+        ])
+        .current_dir(root.path().join("work"))
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap())
+        .env("HOME", root.path().join("home"))
+        .env("TMPDIR", root.path().join("tmp"))
+        .env("LANG", "C.UTF-8")
+        .env("PI_OFFLINE", "1")
+        .env("PI_SKIP_VERSION_CHECK", "1")
+        .env("PI_TELEMETRY", "0")
+        .env("PI_CODING_AGENT_DIR", &agent)
+        .env("THALAMUS_HEAD_DISCOVERY_FILE", &discovery)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    eprintln!("pi head test: pi spawned");
+    let (tx, rx) = mpsc::channel::<Value>();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                if tx.send(value).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let mut events: Vec<Value> = Vec::new();
+    // Reads Pi's events until one from `from` on matches, and returns its index.
+    fn wait(
+        events: &mut Vec<Value>,
+        rx: &mpsc::Receiver<Value>,
+        predicate: impl Fn(&Value) -> bool,
+        what: &str,
+        from: usize,
+    ) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(index) = events.iter().skip(from).position(&predicate) {
+                return from + index;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(event) => {
+                    if event["type"] == "extension_error" {
+                        eprintln!("pi head test: extension error {event}");
+                    }
+                    events.push(event)
+                }
+                Err(_) => panic!("timed out waiting for {what}; events: {events:?}"),
+            }
+        }
+    }
+    let mut send = |command: Value| {
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
+    };
+
+    send(json!({"id": "state", "type": "get_state"}));
+    eprintln!("pi head test: asked state");
+    let at = wait(&mut events, &rx, |e| e["id"] == "state", "get_state", 0);
+    let session = events[at]["data"]["sessionId"]
+        .as_str()
+        .expect("get_state names the session")
+        .to_owned();
+    // The extension attaches at session start: the module holds the session's credential.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !f.endpoint.sessions.lock().unwrap().contains_key(&session) {
+        if Instant::now() >= deadline {
+            // Pi reports an extension's notices and errors as events on stdout.
+            events.extend(rx.try_iter());
+            panic!(
+                "Pi never attached; discovery file present: {}; events: {}",
+                discovery.exists(),
+                serde_json::to_string(&events).unwrap()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    eprintln!("pi head test: attached");
+    let mark = events.len();
+    send(json!({"id": "tool-turn", "type": "prompt", "message": "TOOL_TURN"}));
+    wait(
+        &mut events,
+        &rx,
+        |e| e["type"] == "agent_settled",
+        "the tool turn",
+        mark,
+    );
+    let errors: Vec<_> = events[mark..]
+        .iter()
+        .filter(|e| e["type"] == "extension_error")
+        .collect();
+    assert!(errors.is_empty(), "extension errors: {errors:?}");
+
+    let requests = captures();
+    eprintln!("pi head test: tool turn settled");
+    let first = &requests.first().expect("Pi called the model")["body"];
+    let system = first["messages"][0]["content"].to_string();
+    assert!(
+        system.contains("Frozen Pi system"),
+        "the plan's system text didn't replace Pi's: {system}"
+    );
+    let mut offered: Vec<String> = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+        .collect();
+    offered.sort();
+    assert_eq!(
+        offered,
+        [
+            "ask",
+            "bash",
+            "browser_use",
+            "computer_use",
+            "edit",
+            "knowhow",
+            "read",
+            "sidekick"
+        ],
+        "Pi offered tools other than the plan's"
+    );
+    let ran: Vec<_> = f
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(module, body)| module == "aft" && body["name"] == "bash")
+        .cloned()
+        .collect();
+    assert_eq!(
+        ran.len(),
+        1,
+        "the plan tool didn't run in the module: {ran:?}"
+    );
+    let last = requests.last().unwrap()["body"]["messages"].to_string();
+    assert!(
+        last.contains("PROBE_TOOL"),
+        "the module's tool result never reached the model: {last}"
+    );
+
+    // A message the module delivers reaches Pi as a new turn and lands with Pi's entry id.
+    let record = f
+        .endpoint
+        .runner
+        .session(&reference(&session))
+        .unwrap()
+        .expect("runner session");
+    eprintln!("pi head test: tool checks passed");
+    let mark = events.len();
+    let receipt = crate::runner::host::Host::deliver(
+        f.endpoint.host.as_ref(),
+        &record.key,
+        DeliveryRequest {
+            delivery_id: DeliveryId("delivered-turn".into()),
+            session: SessionId(session.clone()),
+            class: thalamus_harness::contract::DeliveryClass::Queue,
+            origin: thalamus_harness::contract::DeliveryOrigin::Person,
+            text: "DELIVERED_TURN".into(),
+            caller: thalamus_harness::ledger::DeliveryCaller::Core,
+            hold_limit: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    wait(
+        &mut events,
+        &rx,
+        |e| e["type"] == "agent_settled",
+        "the delivered turn",
+        mark,
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let landed = loop {
+        let receipt = f
+            .endpoint
+            .host
+            .ledger()
+            .lock()
+            .unwrap()
+            .record(&DeliveryId("delivered-turn".into()))
+            .unwrap()
+            .unwrap();
+        if matches!(receipt.state, ReceiptState::Landed { .. }) {
+            break receipt;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the delivery never landed: {receipt:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        landed.host_metadata.unwrap().encoding,
+        super::PI_ENTRY_ENCODING
+    );
+    let delivered = captures().last().unwrap()["body"]["messages"].to_string();
+    assert!(delivered.contains("DELIVERED_TURN"), "{delivered}");
+
+    let _ = child.kill();
+    let _ = mock.kill();
+}
