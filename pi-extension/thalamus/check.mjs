@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 
 const files = [
   "index.mjs", "bridge.mjs", "launch.mjs", "lifecycle.mjs", "transport.mjs", "check.mjs",
+  "head/bootstrap.mjs", "head/connect.mjs", "test/head-bootstrap.test.mjs", "test/head-connect.test.mjs",
   "test/lifecycle.test.mjs",
   "test/helpers.mjs", "test/unit.test.mjs", "test/token-child.mjs", "test/fixtures/sabotage.mjs",
 ];

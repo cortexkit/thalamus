@@ -207,10 +207,10 @@ test("missing launch settings keep every fence registered and refusing", async (
   assert.deepEqual(pi.providerRequests, []);
 });
 
-test("the entry registers its fences even with no launch settings", async () => {
+test("the entry registers its fences even with invalid managed launch settings", async () => {
   const { default: thalamus } = await import("../index.mjs");
   const pi = fakePi();
-  thalamus(pi.api);
+  thalamus(pi.api, { env: { THALAMUS_BRIDGE_TOKEN_FD: "bad" } });
   assert.deepEqual([...pi.handlers.keys()].sort(), [
     "context", "before_provider_request", "tool_call", "session_start", "message_end",
     "turn_end", "agent_settled", "tool_result", "session_shutdown",
