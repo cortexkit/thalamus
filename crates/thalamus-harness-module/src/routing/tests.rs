@@ -4,6 +4,9 @@ pub(crate) struct Fake {
     pub calls: Mutex<Vec<(String, String, Value)>>,
     pub answer: Mutex<Result<Value, Value>>,
     pub module: Mutex<Option<String>>,
+    account_pending: std::sync::atomic::AtomicBool,
+    observation_pending: std::sync::atomic::AtomicBool,
+    observation_answer: Mutex<Result<Value, Value>>,
     changed: tokio::sync::Notify,
 }
 impl Fake {
@@ -14,6 +17,9 @@ impl Fake {
                 json!({"account":{"account_id":"a","credential_id":"c"}}),
             )),
             module: Mutex::new(Some("router".into())),
+            account_pending: std::sync::atomic::AtomicBool::new(false),
+            observation_pending: std::sync::atomic::AtomicBool::new(false),
+            observation_answer: Mutex::new(Ok(json!({"observation":{"duplicate":false}}))),
             changed: tokio::sync::Notify::new(),
         })
     }
@@ -51,8 +57,14 @@ impl Provider for Fake {
             .push((module.into(), method.into(), params));
         self.changed.notify_one();
         if method == "route.account_observe" {
-            Ok(json!({"observation":{"duplicate":false}}))
+            if self.observation_pending.load(Ordering::Relaxed) {
+                return std::future::pending().await;
+            }
+            self.observation_answer.lock().unwrap().clone()
         } else {
+            if self.account_pending.load(Ordering::Relaxed) {
+                return std::future::pending().await;
+            }
             self.answer.lock().unwrap().clone()
         }
     }
@@ -262,4 +274,200 @@ async fn auth_failed_sends_nothing_and_unknown_origins_keep_attempts() {
     assert_eq!(o[0]["kind"], "admission_started");
     assert_eq!(o[1]["kind"], "attempt");
     assert!(o[1].get("upstream_origin").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_counters_cover_every_outcome_and_keep_denominators() {
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    assert_eq!(
+        relay.snapshot(),
+        json!({
+            "account_for":{"total":0,"chosen":0,"hold":0,"no_router":0,"refused":0,"timeout":0,"malformed":0},
+            "reports":{"total":0,"served":0,"exhausted":0,"ignored_no_admission":0,"ignored_account_mismatch":0,"ignored_run_ended":0,"ignored_auth_failed":0},
+            "observations":{"total":0,"sent":0,"failed":0,"dropped_queue_full":0},
+        })
+    );
+
+    assert_eq!(
+        relay
+            .account_for("s", "r", "anthropic", "opus", || 100)
+            .await,
+        json!({"account_id":"a","credential_id":"c"})
+    );
+    *fake.answer.lock().unwrap() = Err(json!({"code":"account_hold","detail":{"until_ms":5100}}));
+    assert_eq!(
+        relay
+            .account_for("s", "r", "anthropic", "opus", || 100)
+            .await["hold"]["retry_after_ms"],
+        5000
+    );
+    assert_eq!(
+        relay
+            .account_for("other", "r", "anthropic", "opus", || 100)
+            .await,
+        Value::Null
+    );
+    *fake.answer.lock().unwrap() = Err(json!({"code":"account_hold"}));
+    assert_eq!(
+        relay
+            .account_for("s", "r", "anthropic", "opus", || 100)
+            .await,
+        Value::Null
+    );
+    *fake.module.lock().unwrap() = None;
+    assert_eq!(
+        relay
+            .account_for("s", "r", "anthropic", "opus", || 100)
+            .await,
+        Value::Null
+    );
+    *fake.module.lock().unwrap() = Some("router".into());
+    *fake.answer.lock().unwrap() = Err(json!({"code":"account_not_authorized"}));
+    assert_eq!(
+        relay
+            .account_for("s", "r", "anthropic", "opus", || 100)
+            .await,
+        Value::Null
+    );
+    fake.account_pending.store(true, Ordering::Relaxed);
+    assert_eq!(
+        relay
+            .account_for("s", "r", "anthropic", "opus", || 100)
+            .await,
+        Value::Null
+    );
+    fake.account_pending.store(false, Ordering::Relaxed);
+    for account in [json!({"account_id":"a"}), json!({"credential_id":"c"})] {
+        *fake.answer.lock().unwrap() = Ok(json!({"account":account}));
+        assert_eq!(
+            relay
+                .account_for("s", "r", "anthropic", "opus", || 100)
+                .await,
+            Value::Null
+        );
+    }
+    *fake.module.lock().unwrap() = None;
+    for run in ["r", "r2"] {
+        assert_eq!(
+            relay
+                .account_for("s", run, "anthropic", "opus", || 100)
+                .await,
+            Value::Null
+        );
+    }
+    assert_eq!(
+        relay.snapshot()["account_for"],
+        json!({
+            "total":11,"chosen":1,"hold":3,"no_router":3,"refused":1,"timeout":1,"malformed":2,
+        })
+    );
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let no_choice: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("account selection returned no choice"))
+        .collect();
+    assert_eq!(no_choice.len(), 3, "{text}");
+    for (line, session, run, outcome) in [
+        (no_choice[0], "other", "r", "hold"),
+        (no_choice[1], "s", "r", "hold"),
+        (no_choice[2], "s", "r2", "no_router"),
+    ] {
+        assert!(line.contains("INFO"), "{line}");
+        assert!(
+            line.contains(&format!("session_ref=\"{session}\"")),
+            "{line}"
+        );
+        assert!(line.contains(&format!("run_id=\"{run}\"")), "{line}");
+        assert!(line.contains(&format!("outcome=\"{outcome}\"")), "{line}");
+    }
+
+    let exhausted = json!({"account_id":"a","outcome":"exhausted","window":"5h"});
+    relay.report("other", 1, &json!({"outcome":"auth_failed"}));
+    relay.report("other", 2, &exhausted);
+    relay.report("s", 3, &json!({"account_id":"wrong","outcome":"served"}));
+    relay.report(
+        "s",
+        4,
+        &json!({"account_id":"a","credential_id":"wrong","outcome":"served"}),
+    );
+    relay.report(
+        "s",
+        5,
+        &json!({"account_id":"a","outcome":"served","headers":{}}),
+    );
+    relay.report("s", 6, &exhausted);
+    relay.report("s", 7, &json!({"account_id":"a","outcome":"unknown"}));
+    relay.report("s", 8, &json!({"account_id":"a","outcome":"exhausted"}));
+    relay.report("s", 9, &json!({"account_id":"a","outcome":"served"}));
+    relay.run_finished("s", "r");
+    relay.report("s", 10, &exhausted);
+    fake.observations(5).await;
+    assert_eq!(
+        relay.snapshot()["reports"],
+        json!({
+            "total":10,"served":2,"exhausted":2,"ignored_no_admission":1,"ignored_account_mismatch":2,"ignored_run_ended":1,"ignored_auth_failed":1,
+        })
+    );
+    assert_eq!(
+        relay.snapshot()["observations"],
+        json!({"total":5,"sent":5,"failed":0,"dropped_queue_full":0})
+    );
+
+    *fake.module.lock().unwrap() = Some("router".into());
+    *fake.answer.lock().unwrap() = Ok(json!({"account":{"account_id":"a","credential_id":"c"}}));
+    relay
+        .account_for("s", "r2", "anthropic", "opus", || 100)
+        .await;
+    *fake.observation_answer.lock().unwrap() = Err(json!({"code":"unavailable"}));
+    relay.report("s", 11, &exhausted);
+    fake.observations(6).await;
+    assert_eq!(
+        relay.snapshot()["observations"],
+        json!({"total":6,"sent":5,"failed":1,"dropped_queue_full":0})
+    );
+
+    // One blocked send leaves exactly 128 queue slots; the next observation is dropped.
+    fake.observation_pending.store(true, Ordering::Relaxed);
+    relay.report("s", 12, &exhausted);
+    fake.observations(7).await;
+    for sequence in 13..=141 {
+        relay.report("s", sequence, &exhausted);
+    }
+    assert_eq!(
+        relay.snapshot()["observations"],
+        json!({"total":136,"sent":5,"failed":1,"dropped_queue_full":1})
+    );
+    fake.observation_pending.store(false, Ordering::Relaxed);
+    *fake.observation_answer.lock().unwrap() = Ok(json!({}));
+    tokio::time::advance(TIMEOUT).await;
+    fake.observations(135).await;
+    assert_eq!(
+        relay.snapshot(),
+        json!({
+            "account_for":{"total":12,"chosen":2,"hold":3,"no_router":3,"refused":1,"timeout":1,"malformed":2},
+            "reports":{"total":141,"served":2,"exhausted":133,"ignored_no_admission":1,"ignored_account_mismatch":2,"ignored_run_ended":1,"ignored_auth_failed":1},
+            "observations":{"total":136,"sent":133,"failed":2,"dropped_queue_full":1},
+        })
+    );
 }

@@ -286,6 +286,9 @@ impl Health {
             .upgrade()
         {
             metrics["recovery"] = runner.recovery_status();
+            if let Some(relay) = runner.routing_relay_snapshot() {
+                metrics["routing_relay"] = relay;
+            }
         }
         if let Some(publisher) = r.session_events.as_ref().and_then(Weak::upgrade) {
             metrics["components"]["session_events"] = publisher.snapshot();

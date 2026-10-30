@@ -1,11 +1,13 @@
-//! Best-effort runner account relay. The manifest intentionally omits
-//! role_declarations["routing/v1"].runner until its supported wire_api names
-//! are agreed with the routing provider; authorization therefore still refuses us.
+//! Best-effort runner account relay, authorized by the manifest's routing/v1
+//! runner declaration. Routing failures leave account selection to the host.
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -30,11 +32,56 @@ struct Admission {
     origin: Option<String>,
 }
 
+#[derive(Default)]
+struct AccountForCounters {
+    total: AtomicU64,
+    chosen: AtomicU64,
+    hold: AtomicU64,
+    no_router: AtomicU64,
+    refused: AtomicU64,
+    timeout: AtomicU64,
+    malformed: AtomicU64,
+}
+
+#[derive(Default)]
+struct ReportCounters {
+    total: AtomicU64,
+    served: AtomicU64,
+    exhausted: AtomicU64,
+    ignored_no_admission: AtomicU64,
+    ignored_account_mismatch: AtomicU64,
+    ignored_run_ended: AtomicU64,
+    ignored_auth_failed: AtomicU64,
+}
+
+#[derive(Default)]
+struct ObservationCounters {
+    total: AtomicU64,
+    sent: AtomicU64,
+    failed: AtomicU64,
+    dropped_queue_full: AtomicU64,
+}
+
+#[derive(Default)]
+struct Counters {
+    account_for: AccountForCounters,
+    reports: ReportCounters,
+    observations: ObservationCounters,
+}
+
+enum AccountForError {
+    NoRouter,
+    Refused(Value),
+}
+
 pub(crate) struct Relay {
     provider: Arc<dyn Provider>,
     latest: Mutex<BTreeMap<String, Admission>>,
     admissions: Mutex<BTreeMap<(String, String), Vec<Admission>>>,
     reports: tokio::sync::mpsc::Sender<(String, Value)>,
+    counters: Arc<Counters>,
+    // Retain keys after run end so late replies cannot log the same run again.
+    no_choice_logged: Mutex<BTreeSet<(String, String)>>,
 }
 
 impl Relay {
@@ -49,9 +96,11 @@ impl Relay {
     pub(crate) fn new(provider: Arc<dyn Provider>) -> Arc<Self> {
         let (reports, mut rx) = tokio::sync::mpsc::channel::<(String, Value)>(128);
         let transport = provider.clone();
+        let counters = Arc::new(Counters::default());
+        let worker_counters = counters.clone();
         tokio::spawn(async move {
             while let Some((module, params)) = rx.recv().await {
-                if !matches!(
+                if matches!(
                     tokio::time::timeout(
                         TIMEOUT,
                         transport.call(&module, "route.account_observe", params)
@@ -59,6 +108,15 @@ impl Relay {
                     .await,
                     Ok(Ok(_))
                 ) {
+                    worker_counters
+                        .observations
+                        .sent
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    worker_counters
+                        .observations
+                        .failed
+                        .fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(target: "routing", "account observation failed; not retried");
                 }
             }
@@ -68,6 +126,41 @@ impl Relay {
             latest: Mutex::new(BTreeMap::new()),
             admissions: Mutex::new(BTreeMap::new()),
             reports,
+            counters,
+            no_choice_logged: Mutex::new(BTreeSet::new()),
+        })
+    }
+
+    pub(crate) fn snapshot(&self) -> Value {
+        let a = &self.counters.account_for;
+        let r = &self.counters.reports;
+        let o = &self.counters.observations;
+        // Totals include in-flight work and reports with unrecognized or missing fields.
+        json!({
+            "account_for": {
+                "total": a.total.load(Ordering::Relaxed),
+                "chosen": a.chosen.load(Ordering::Relaxed),
+                "hold": a.hold.load(Ordering::Relaxed),
+                "no_router": a.no_router.load(Ordering::Relaxed),
+                "refused": a.refused.load(Ordering::Relaxed),
+                "timeout": a.timeout.load(Ordering::Relaxed),
+                "malformed": a.malformed.load(Ordering::Relaxed),
+            },
+            "reports": {
+                "total": r.total.load(Ordering::Relaxed),
+                "served": r.served.load(Ordering::Relaxed),
+                "exhausted": r.exhausted.load(Ordering::Relaxed),
+                "ignored_no_admission": r.ignored_no_admission.load(Ordering::Relaxed),
+                "ignored_account_mismatch": r.ignored_account_mismatch.load(Ordering::Relaxed),
+                "ignored_run_ended": r.ignored_run_ended.load(Ordering::Relaxed),
+                "ignored_auth_failed": r.ignored_auth_failed.load(Ordering::Relaxed),
+            },
+            "observations": {
+                "total": o.total.load(Ordering::Relaxed),
+                "sent": o.sent.load(Ordering::Relaxed),
+                "failed": o.failed.load(Ordering::Relaxed),
+                "dropped_queue_full": o.dropped_queue_full.load(Ordering::Relaxed),
+            },
         })
     }
 
@@ -79,6 +172,8 @@ impl Relay {
         model: &str,
         now: impl Fn() -> u64,
     ) -> Value {
+        let counters = &self.counters.account_for;
+        counters.total.fetch_add(1, Ordering::Relaxed);
         // An origin must describe the API actually served, not a URL supplied by a plugin.
         let origin = match provider {
             "anthropic" => Some("https://api.anthropic.com".to_owned()),
@@ -86,74 +181,102 @@ impl Relay {
         };
         let id = uuid::Uuid::new_v4().to_string();
         let result = tokio::time::timeout(TIMEOUT, async {
-            let module = self.provider.discover().await.ok_or(Value::Null)?;
+            let module = self
+                .provider
+                .discover()
+                .await
+                .ok_or(AccountForError::NoRouter)?;
             let answer = self.provider.call(&module, "route.account_for", json!({
                 "provider":provider,"model":model,"conversation_key":session,"admission_id":id
-            })).await?;
-            Ok::<_, Value>((module, answer))
+            })).await.map_err(AccountForError::Refused)?;
+            Ok::<_, AccountForError>((module, answer))
         })
         .await;
-        match result {
+        let (outcome, counter, choice) = match result {
             Ok(Ok((module, answer))) => {
                 let account = &answer["account"];
                 if !account["account_id"].is_string() || !account["credential_id"].is_string() {
-                    return Value::Null;
+                    ("malformed", &counters.malformed, Value::Null)
+                } else {
+                    let choice = json!({"account_id":account["account_id"],"credential_id":account["credential_id"]});
+                    let admission = Admission {
+                        id,
+                        account: choice.clone(),
+                        run: run.into(),
+                        module,
+                        origin,
+                    };
+                    self.latest
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(session.into(), admission.clone());
+                    self.admissions
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .entry((session.into(), run.into()))
+                        .or_default()
+                        .push(admission);
+                    ("chosen", &counters.chosen, choice)
                 }
-                let choice = json!({"account_id":account["account_id"],"credential_id":account["credential_id"]});
-                let admission = Admission {
-                    id,
-                    account: choice.clone(),
-                    run: run.into(),
-                    module,
-                    origin,
-                };
-                self.latest
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(session.into(), admission.clone());
-                self.admissions
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .entry((session.into(), run.into()))
-                    .or_default()
-                    .push(admission);
-                choice
             }
-            Ok(Err(error)) if error["code"] == "account_hold" => {
-                let Some(until) = error["detail"]["until_ms"].as_u64() else {
-                    return Value::Null;
-                };
-                let Some(mut choice) = self
-                    .latest
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(session)
-                    .map(|a| a.account.clone())
-                else {
-                    return Value::Null;
-                };
-                choice["hold"] = json!({"retry_after_ms":until.saturating_sub(now())});
-                choice
+            Ok(Err(AccountForError::Refused(error))) if error["code"] == "account_hold" => {
+                let choice = error["detail"]["until_ms"]
+                    .as_u64()
+                    .and_then(|until| {
+                        self.latest
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(session)
+                            .map(|a| (until, a.account.clone()))
+                    })
+                    .map(|(until, mut choice)| {
+                        choice["hold"] = json!({"retry_after_ms":until.saturating_sub(now())});
+                        choice
+                    })
+                    .unwrap_or(Value::Null);
+                ("hold", &counters.hold, choice)
             }
-            _ => Value::Null,
+            Ok(Err(AccountForError::NoRouter)) => ("no_router", &counters.no_router, Value::Null),
+            Ok(Err(AccountForError::Refused(_))) => ("refused", &counters.refused, Value::Null),
+            Err(_) => ("timeout", &counters.timeout, Value::Null),
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        if choice.is_null()
+            && self
+                .no_choice_logged
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert((session.into(), run.into()))
+        {
+            tracing::info!(target: "routing", session_ref = session, run_id = run, outcome, "account selection returned no choice");
         }
+        choice
     }
 
     fn observe(&self, admission: &Admission, sequence: &str, kind: &str, mut fields: Value) {
+        let counters = &self.counters.observations;
+        counters.total.fetch_add(1, Ordering::Relaxed);
         fields["kind"] = json!(kind);
         fields["admission_id"] = json!(admission.id);
         fields["event_id"] = json!(format!("{}:{sequence}:{kind}", admission.id));
-        if self
-            .reports
-            .try_send((admission.module.clone(), fields))
-            .is_err()
-        {
-            tracing::warn!(target: "routing", "account observation queue full; observation dropped");
+        match self.reports.try_send((admission.module.clone(), fields)) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                counters.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(target: "routing", "account observation queue full; observation dropped");
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                counters.failed.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(target: "routing", "account observation worker closed; observation dropped");
+            }
         }
     }
 
     pub(crate) fn report(&self, session: &str, sequence: u64, report: &Value) {
+        let counters = &self.counters.reports;
+        counters.total.fetch_add(1, Ordering::Relaxed);
         if report["outcome"] == "auth_failed" {
+            counters.ignored_auth_failed.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let Some(admission) = self
@@ -163,6 +286,9 @@ impl Relay {
             .get(session)
             .cloned()
         else {
+            counters
+                .ignored_no_admission
+                .fetch_add(1, Ordering::Relaxed);
             return;
         };
         if report["account_id"] != admission.account["account_id"]
@@ -170,6 +296,9 @@ impl Relay {
                 .get("credential_id")
                 .is_some_and(|c| !c.is_null() && *c != admission.account["credential_id"]))
         {
+            counters
+                .ignored_account_mismatch
+                .fetch_add(1, Ordering::Relaxed);
             return;
         }
         // Keep reports ahead of the matching run_finished in the send queue, and
@@ -179,11 +308,13 @@ impl Relay {
             .get(&(session.into(), admission.run.clone()))
             .is_some_and(|list| list.iter().any(|a| a.id == admission.id))
         {
+            counters.ignored_run_ended.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let seq = sequence.to_string();
         match report["outcome"].as_str() {
             Some("served") => {
+                counters.served.fetch_add(1, Ordering::Relaxed);
                 self.observe(
                     &admission,
                     &seq,
@@ -204,6 +335,7 @@ impl Relay {
                 self.observe(&admission, &seq, "attempt", attempt);
             }
             Some("exhausted") => {
+                counters.exhausted.fetch_add(1, Ordering::Relaxed);
                 let Some(window) = report["window"].as_str() else {
                     return;
                 };
