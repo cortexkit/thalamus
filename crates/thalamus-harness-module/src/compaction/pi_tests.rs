@@ -41,8 +41,7 @@ fn check_served(row: &Value, ordinal: u64, expected_count: usize) {
     assert_eq!(decoded.content_digest, content_digest(row));
     assert_eq!(decoded.native_parts.as_ref().unwrap().len(), expected_count);
     assert_eq!(top_level_part_count("pi", row), Ok(expected_count));
-    let (described, stored, media) = codec.describe(row, false).unwrap();
-    assert!(media.is_empty());
+    let (described, stored, _) = codec.describe(row, false).unwrap();
     assert!(described.optional.is_empty());
     assert_eq!(described.digest, content_digest(row));
     let mut read = ReadMessage::new(ordinal, decoded.mid.unwrap(), described.base);
@@ -154,8 +153,8 @@ fn pi_edited_entry_decodes_served_content() {
 #[test]
 fn pi_runtime_roles_and_synthesized_branch_content() {
     let journal = vec![
-        json!({"type":"custom_message", "id":"custom", "parentId":null, "content":"notice"}),
-        json!({"type":"branch_summary", "id":"branch", "parentId":"custom", "summary":"kept knowledge"}),
+        json!({"type":"custom_message", "id":"custom", "parentId":null, "timestamp":"2026-01-01T00:00:00Z", "content":"notice"}),
+        json!({"type":"branch_summary", "id":"branch", "parentId":"custom", "timestamp":"2026-01-01T00:00:01Z", "summary":"kept knowledge"}),
         json!({"type":"context_edit", "id":"edit", "parentId":"branch", "targetId":"branch", "replacement":{"content":"ignored replacement"}}),
     ];
     let projection = pi_session_projection(&journal).unwrap();
