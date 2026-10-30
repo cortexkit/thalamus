@@ -82,6 +82,37 @@ test("neutral queue resync uses the host id accessor and preserves render eviden
   } finally { queue.close(); }
 });
 
+test("neutral queue carries optional parent_mid on enqueue and raw-entry resync", async () => {
+  for (const withParents of [false, true]) {
+    const batches = [];
+    const parents = new Map([["first", null], ["second", "first"]]);
+    const queue = createQueue({ ...codec,
+      ...(withParents ? { parentMid: (value) => parents.get(value.id) } : {}),
+      client: { batch: async (batch, encoded) => {
+        batches.push({ batch, encoded });
+        return { accepted: true, assigned: batch.messages.map(({ mid }, ordinal) => ({ mid, ordinal })) };
+      } } });
+    try {
+      queue.configure({ lineage: "line" });
+      const messages = [entry("first"), entry("second")];
+      queue.enqueue({ messages: messages.map((message) => ({ message })), steps: [] });
+      await queue.idle();
+      queue.resync({ lineage: "line", reason: "changed", messages });
+      await queue.idle();
+      assert.equal(batches.length, 2);
+      for (const { batch, encoded } of batches) {
+        for (const [index, item] of batch.messages.entries()) {
+          assert.equal(Object.hasOwn(item, "parent_mid"), withParents);
+          assert.equal(Object.hasOwn(JSON.parse(encoded[index]), "parent_mid"), withParents);
+          if (withParents) assert.equal(item.parent_mid, index === 0 ? null : "first");
+          assert.strictEqual(item.message, messages[index]);
+          assert.equal(Object.hasOwn(messages[index], "parent_mid"), false);
+        }
+      }
+    } finally { queue.close(); }
+  }
+});
+
 test("neutral queue does not digest live entries or point-read placeholders", async () => {
   const batches = [];
   const queue = createQueue({ messageID: codec.messageID, modelDigest: () => { throw new Error("no final parts"); },

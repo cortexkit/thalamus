@@ -30,7 +30,7 @@ export function stampRender(step, copy = step) {
 // The hook hands over references, not copies. Only the drain measures messages,
 // builds bounded batches, or asks the window to replay a discarded suffix.
 export function createQueue({ client, acknowledge = () => {}, push = () => {}, cost = null,
-  messageID, modelDigest, schedule = setImmediate, retryMs = 100 }) {
+  messageID, modelDigest, parentMid, schedule = setImmediate, retryMs = 100 }) {
   let bounds = { queue_bytes: QUEUE_BYTES, queue_messages: QUEUE_MESSAGES,
     chunk_bytes: CHUNK_BYTES, max_message_bytes: MAX_MESSAGE_BYTES };
   let cursor = null;
@@ -133,7 +133,8 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
       latest = null;
       while (!closed && pending) {
         if (report) for (const entry of renderReports.values()) { entry.resynced = true; entry.step = renderOnly(entry.step); }
-        if (report) pending = { lineage: report.lineage, snapshot: report, messages: report.messages.map((message) => ({ mid: messageID(message), message, tags: [] })),
+        if (report) pending = { lineage: report.lineage, snapshot: report, messages: report.messages.map((message) => ({ mid: messageID(message), message, tags: [],
+          ...(parentMid ? { parent_mid: parentMid(message) } : {}) })),
           // Resync must not confirm old delivery controls, but its diagnostic
           // window still describes a real request and must survive this replay.
           steps: (pending.steps ?? []).filter((step) => step.model_input).map((step) => ({ model_input: step.model_input })) };
@@ -151,6 +152,8 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
             const message = entry.message ?? entry;
             const raw = serialize(message);
             const item = { mid: entry.mid ?? messageID(message),
+              ...(Object.hasOwn(entry, "parent_mid") ? { parent_mid: entry.parent_mid }
+                : parentMid ? { parent_mid: parentMid(message) } : {}),
               ...(entry.live === true ? { live: true } : {}),
               ...(entry.point_read === true ? { point_read: true } : {}),
               digest: entry.digest ?? createHash("sha256").update(raw).digest("hex"),
