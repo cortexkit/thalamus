@@ -2126,6 +2126,22 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
             && at(":SEED_REPLY") < at(":HEAD_TURN"),
         "session.read does not list the seeded turn before the head's own: {listed:?}"
     );
+    // History before the head's first numbered message stays readable: the apps page
+    // back past the cut through `session.history`, which reads OpenCode's own store.
+    let first_mid = page["messages"][0]["mid"].as_str().unwrap().to_owned();
+    let older = call(
+        &runner,
+        &binding,
+        "session.history",
+        json!({"form": "display", "before_mid": first_mid, "limit": 20}),
+    )
+    .await;
+    eprintln!("head test: history before {first_mid}: {older}");
+    let older_text = older.to_string();
+    assert!(
+        older_text.contains("OLD_TURN") && older_text.contains("OLD_REPLY"),
+        "history before the cut isn't readable: {older}"
+    );
     let attach: Value =
         serde_json::from_slice(&std::fs::read(head.join("attach.json")).unwrap()).unwrap();
     assert_eq!(attach["session"], native.as_str());
