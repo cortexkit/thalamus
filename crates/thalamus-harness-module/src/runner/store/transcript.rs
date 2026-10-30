@@ -8,7 +8,7 @@ use super::{decode, encode};
 use super::{entries::*, params, OptionalExtension, Tx};
 use crate::runner::{RunRecord, SessionRecord};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -26,14 +26,6 @@ pub(crate) struct NewEntry<'a> {
     pub delivered_as: Option<&'a str>,
     /// Whether the run that wrote this message rendered tags.
     pub tag_rendered: bool,
-}
-
-/// The delivery a runner-owned entry records in its own message.
-fn own_delivery(value: &Value) -> Option<String> {
-    let own = &value["info"][crate::compaction::opencode::DELIVERED_SEND];
-    let delivered: cortexkit_role_llm_runner::delivery_order::EntryDelivery =
-        serde_json::from_value(own.clone()).ok()?;
-    serde_json::to_string(&delivered).ok()
 }
 
 pub(crate) struct FullSnapshot {
@@ -192,9 +184,8 @@ impl Tx<'_> {
         for (position, raw) in snapshot.history.iter().enumerate().skip(start) {
             let value = super::super::compaction::entry(position as u64, raw)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            let mid = value["info"]["id"]
-                .as_str()
-                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let decoded = super::entry_codec::for_session(session)?.decode(&value);
+            let mid = decoded.mid.ok_or(rusqlite::Error::InvalidQuery)?;
             let run_id = attribution.get(position).and_then(Option::as_deref);
             let prior = prior_entries.get(mid).copied();
             let catalog = self.entry_catalog(&session.lineage)?;
@@ -229,11 +220,11 @@ impl Tx<'_> {
                 Some(deliveries) => deliveries.get(mid).cloned(),
                 None => prior
                     .and_then(|e| e.delivered_as.clone())
-                    .or_else(|| own_delivery(&value)),
+                    .or_else(|| decoded.delivered_as.clone()),
             };
             self.insert_entry(
                 session,
-                &value,
+                &decoded,
                 NewEntry {
                     raw,
                     written_at: assigned
@@ -336,7 +327,7 @@ impl Tx<'_> {
     pub(super) fn insert_entry(
         &self,
         session: &SessionRecord,
-        value: &Value,
+        decoded: &super::entry_codec::DecodedEntry<'_>,
         new: NewEntry<'_>,
         crash_edits: &[CrashEdit],
     ) -> rusqlite::Result<()> {
@@ -347,44 +338,35 @@ impl Tx<'_> {
             delivered_as,
             tag_rendered,
         } = new;
-        let mid = value["info"]["id"]
-            .as_str()
-            .ok_or(rusqlite::Error::InvalidQuery)?;
-        let semantic = digest(&json!([value["info"]["id"], value["parts"]]));
-        let content = digest(value);
-        let own = crate::compaction::opencode::delivered_send(value);
-        self.append_entries(
+        let mid = decoded.mid.ok_or(rusqlite::Error::InvalidQuery)?;
+        self.append_decoded_entries(
             &session.lineage,
             &[EntryInput {
                 mid,
                 raw,
                 written_at,
-                role: value["info"]["role"]
-                    .as_str()
-                    .ok_or(rusqlite::Error::InvalidQuery)?,
-                parent_mid: value["info"]["parentID"].as_str(),
-                origin: if own { "runner" } else { "host" },
-                host_semantic_digest: &semantic,
-                entry_digest: &content,
+                role: decoded.role.ok_or(rusqlite::Error::InvalidQuery)?,
+                parent_mid: decoded.parent_mid,
+                origin: decoded.origin,
+                host_semantic_digest: &decoded.semantic_digest,
+                entry_digest: &decoded.content_digest,
                 run_id,
                 delivered_as,
                 anchor_mid: None,
                 tag_rendered,
             }],
+            &[decoded],
             SourceCheckpoint::default(),
         )?;
-        for (wire, part) in value["parts"]
-            .as_array()
+        for part in decoded
+            .native_parts
+            .as_ref()
             .ok_or(rusqlite::Error::InvalidQuery)?
-            .iter()
-            .enumerate()
         {
-            // Leave legacy/imported parts without native IDs unmapped; array
-            // positions are not substitutes for stable part identity.
-            let Some(native_id) = part["id"].as_str().filter(|id| !id.is_empty()) else {
+            if part.id.is_empty() {
                 continue;
-            };
-            let mut native_position = wire as u32;
+            }
+            let mut native_position = part.wire as u32;
             {
                 let mut removed: Vec<_> = crash_edits
                     .iter()
@@ -398,7 +380,7 @@ impl Tx<'_> {
                     }
                 }
             }
-            self.tx.execute("INSERT INTO harness_runner_entry_part(session_ref,lineage,mid,wire_part,native_id,native_position,content_digest) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![self.session_ref,session.lineage,mid,wire,native_id,native_position,digest(part)])?;
+            self.tx.execute("INSERT INTO harness_runner_entry_part(session_ref,lineage,mid,wire_part,native_id,native_position,content_digest) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![self.session_ref,session.lineage,mid,part.wire,part.id,native_position,part.digest])?;
         }
         Ok(())
     }

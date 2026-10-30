@@ -27,6 +27,7 @@ pub(crate) mod call_identity;
 pub(crate) mod compaction_facts;
 #[allow(dead_code)]
 pub(crate) mod entries;
+pub(crate) mod entry_codec;
 pub(crate) mod media;
 pub(crate) mod model_digest;
 pub(crate) mod projections;
