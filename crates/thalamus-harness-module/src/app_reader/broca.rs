@@ -1962,6 +1962,7 @@ mod tests {
     mod pruned_reasoning;
     mod rich_ui;
     mod rich_ui_stamp_1028;
+    mod session_change_1030;
     mod subscribe_flatten_1028;
     mod tool_outage_1027;
 
