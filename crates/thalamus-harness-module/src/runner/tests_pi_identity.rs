@@ -3,13 +3,36 @@ use super::*;
 #[test]
 fn pi_describe_lists_exactly_the_head_groups() {
     let value = describe_pi();
-    cortexkit_role_llm_runner::describe::check_describe(&value).unwrap();
-    assert_eq!(GROUPS_PI, &[] as &[&str]);
-    assert_eq!(value["capabilities"], json!([]));
-    assert_eq!(
-        value["majors"][0]["ops"],
-        json!(cortexkit_role_llm_runner::REQUIRED_OPS)
-    );
+    if let Err(problems) = cortexkit_role_llm_runner::describe::check_describe(&value) {
+        panic!("Pi describe is invalid: {problems:?}");
+    }
+    let declared = [
+        "plans",
+        "adopt",
+        "queue",
+        "send_status",
+        "run_status",
+        "run_ops",
+        "transcript_reads",
+    ];
+    assert_eq!(GROUPS_PI, declared);
+    let mut capabilities: Vec<String> =
+        serde_json::from_value(value["capabilities"].clone()).unwrap();
+    capabilities.sort();
+    let mut expected: Vec<String> = declared.iter().map(|g| (*g).to_owned()).collect();
+    expected.sort();
+    assert_eq!(capabilities, expected);
+    // Every op a declared group requires is served, and nothing else beyond the
+    // contract's required ops.
+    let mut required: Vec<&str> = cortexkit_role_llm_runner::REQUIRED_OPS.to_vec();
+    for group in declared {
+        required.extend(cortexkit_role_llm_runner::capabilities::group_ops(group).unwrap());
+    }
+    required.sort();
+    required.dedup();
+    let mut served: Vec<&str> = OPS_PI.to_vec();
+    served.sort();
+    assert_eq!(served, required);
     assert!(value.get("extensions").is_none());
     assert_eq!(
         PI_GROUP_OMISSIONS
@@ -17,9 +40,6 @@ fn pi_describe_lists_exactly_the_head_groups() {
             .map(|(group, _)| *group)
             .collect::<Vec<_>>(),
         [
-            "plans",
-            "adopt",
-            "transcript_reads",
             "host_history",
             "history_display",
             "compaction",

@@ -137,11 +137,25 @@ export function createWindow({ client, initial, persist = () => {}, isOwnCompact
         id = entry.parentId;
       }
     }
-    if (reason) {
+    let walked = false;
+    if (reason === "initial") {
+      // A first walk only rewrites the runner's line when the line disagrees with the
+      // journal. A line that holds nothing yet, or whose newest acknowledged entry is
+      // on the active path, just takes the entries after what it holds.
       snapshot(manager);
+      walked = true;
+      const acked = state.acked?.mid ?? null;
+      const from = acked === null ? -1 : positions.get(acked);
+      if (from !== undefined) {
+        next = entries.slice(from + 1);
+        reason = null;
+      }
+    }
+    if (reason) {
+      if (!walked) snapshot(manager);
       queue.resync({ lineage: state.lineage, reason, native: true, messages: entries });
       next = [];
-    } else {
+    } else if (!walked) {
       next.reverse();
       let parent = cursor?.mid ?? parentAnchor;
       for (const entry of next) {

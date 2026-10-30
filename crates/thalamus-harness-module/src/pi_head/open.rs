@@ -223,6 +223,10 @@ impl Endpoint {
             );
             self.request(&reference, session, path, value.clone()).await
         };
+        if let Err(reason) = &result {
+            // The extension retries some refusals silently, so the module names each one.
+            tracing::warn!(target: "pi_head", %session, %path, %reason, "Pi head request refused");
+        }
         let mut reply = result.unwrap_or_else(|reason| json!({"accepted":false,"reason":reason}));
         reply["protocol_version"] = json!(4);
         reply["request_id"] = value["request_id"].clone();

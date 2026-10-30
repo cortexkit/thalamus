@@ -593,7 +593,12 @@ impl Transport {
                     serde_json::from_reader(std::io::BufReader::new(&mut upload.file))
                         .map_err(|_| "invalid_message")?;
             }
-            if !valid_id(&message["mid"]) || message["message"]["info"]["id"] != message["mid"] {
+            // The message names its own id: an OpenCode message as `info.id`, a Pi
+            // journal entry as its top-level `id`. Ingest then decodes it with the
+            // session's own codec, which checks the id against the harness's shape.
+            let named = message["message"]["info"]["id"] == message["mid"]
+                || message["message"]["id"] == message["mid"];
+            if !valid_id(&message["mid"]) || !named {
                 return Err("invalid_message");
             }
         }

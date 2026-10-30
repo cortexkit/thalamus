@@ -51,6 +51,9 @@ pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
     raw.into_iter()
         .map(|raw| {
             let value: Value = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
+            if value.get("info").is_none() && value["type"].is_string() {
+                return pi_row(raw, &value);
+            }
             let info = &value["info"];
             let parts = value["parts"].as_array().cloned().unwrap_or_default();
             Row {
@@ -77,6 +80,60 @@ pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
             }
         })
         .collect()
+}
+
+/// A Pi journal entry as a row. Pi keeps its id at the top level, its role on the
+/// message, and how the step ended in `stopReason`, which maps onto OpenCode's finish
+/// names so one outcome rule serves both. A Pi entry has no parent user message: the
+/// caller that knows the run's newest user entry sets `parent` when this entry
+/// answers it.
+fn pi_row(raw: Box<RawValue>, value: &Value) -> Row {
+    let message = &value["message"];
+    let assistant = crate::compaction::pi::role(value) == Some("assistant");
+    let stop = assistant.then(|| message["stopReason"].as_str()).flatten();
+    let error = match stop {
+        Some("aborted") => Some(json!({"name": "MessageAbortedError"})),
+        Some("error") => Some(json!({
+            "name": "ProviderError",
+            "data": {"message": message["errorMessage"].as_str().unwrap_or("the provider failed")},
+        })),
+        _ => None,
+    };
+    let created = value["timestamp"]
+        .as_str()
+        .and_then(|stamp| async_nats::datetime::parse_rfc3339(stamp).ok())
+        .and_then(|stamp| u64::try_from(stamp.unix_timestamp_nanos().div_euclid(1_000_000)).ok());
+    let content = message["content"].as_array().cloned().unwrap_or_default();
+    Row {
+        id: value["id"].as_str().unwrap_or_default().to_owned(),
+        role: crate::compaction::pi::role(value)
+            .unwrap_or_default()
+            .to_owned(),
+        parent: None,
+        time: created.map_or(Value::Null, |created| json!({"created": created})),
+        finish: stop.map(|stop| {
+            match stop {
+                "toolUse" => "tool-calls",
+                other => other,
+            }
+            .to_owned()
+        }),
+        error,
+        completed: stop.is_some(),
+        summary: false,
+        marker: false,
+        text: content
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str().map(str::to_owned))
+            .collect(),
+        tool_calls: content
+            .iter()
+            .filter(|block| block["type"] == "toolCall")
+            .filter_map(|block| block["id"].as_str().map(str::to_owned))
+            .collect(),
+        raw,
+    }
 }
 
 /// Host creation time when present; otherwise the durable observation time.
@@ -579,14 +636,29 @@ impl Runner {
             }
             let message: Value =
                 serde_json::from_str(row.raw.get()).map_err(|_| unreadable(index, "not_json"))?;
-            let counts: Vec<bool> = crate::compaction::service::Compaction::counted_kinds(
-                stored.tag_rendered,
-                &message,
-            )
-            .map_err(|error| unreadable(index, &error.to_string()))?
-            .iter()
-            .map(Option::is_some)
-            .collect();
+            let counts: Vec<bool> = if session.harness == "pi" {
+                // Which Pi parts count was decided by the session's codec at intake and
+                // stored with the entry's description; OpenCode's classifier below reads
+                // OpenCode's part shapes only.
+                self.stored_description(session_ref, session, stored.ordinal)?
+                    .parts
+                    .iter()
+                    .map(|part| {
+                        part.tag_kind.as_ref().is_some_and(|kind| {
+                            serde_json::from_value::<cortexkit_role_llm_runner::tags::PartKind>(
+                                Value::String(kind.clone()),
+                            )
+                            .is_ok_and(cortexkit_role_llm_runner::tags::counts)
+                        })
+                    })
+                    .collect()
+            } else {
+                crate::compaction::service::Compaction::counted_kinds(stored.tag_rendered, &message)
+                    .map_err(|error| unreadable(index, &error.to_string()))?
+                    .iter()
+                    .map(Option::is_some)
+                    .collect()
+            };
             let tags = tag_rows(index, &row.id, &counts)?;
             // The model's text is served cleaned where the run that wrote it rendered
             // tags; every other message keeps its stored bytes.
@@ -874,10 +946,16 @@ impl Runner {
         };
         let found = self.stored_description(session_ref, session, ordinal)?;
         let base = &found.described.base;
-        let mid = base["info"]["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| unreadable("message_id_missing"))?;
+        // OpenCode keeps a message's id, role and time under `info`; a Pi journal entry
+        // keeps its id at the top level and its role on the message.
+        let pi = session.harness == "pi";
+        let mid = if pi {
+            base["id"].as_str()
+        } else {
+            base["info"]["id"].as_str()
+        }
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| unreadable("message_id_missing"))?;
         // A stored kind is one the contract counts; an unknown one is a record this
         // runner did not write, never a part shown without its number.
         let mut counts = Vec::with_capacity(found.parts.len());
@@ -911,13 +989,19 @@ impl Runner {
             .transpose()
             .map_err(|_| unreadable("delivery_not_json"))?;
         let placeholder = RawValue::from_string("null".into()).expect("null is JSON");
-        let role = base["info"]["role"].as_str().unwrap_or_default();
+        let role = if pi {
+            crate::compaction::pi::role(base)
+        } else {
+            base["info"]["role"].as_str()
+        }
+        .unwrap_or_default();
         let rich_ui = entry_stamp(found.run_id.as_ref(), role)?;
+        let pi_time = pi.then(|| json!({"created": found.written_at}));
         let mut entry = Entry {
             ordinal: found.ordinal,
             mid,
             role,
-            time: &base["info"]["time"],
+            time: pi_time.as_ref().unwrap_or(&base["info"]["time"]),
             written_at: found.written_at,
             delivered_as,
             tool_calls: self.store.snapshot(session_ref, |tx| {

@@ -104,6 +104,8 @@ impl Runner {
                 let mut frozen = Map::new();
                 frozen.insert("plan".into(), Value::Object(selected.plan));
                 frozen.insert("pi_tools".into(), json!(admitted.tool_definitions));
+                // Core records the attach's model and repeats it on every send.
+                frozen.insert("model".into(), request.recorded_model());
                 super::rich_ui::freeze(&mut frozen, admitted.rich_ui.as_ref());
                 let record = SessionRecord {
                     harness: "pi".into(),

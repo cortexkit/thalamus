@@ -1762,8 +1762,9 @@ impl Runner {
                     if run.state != "active" {
                         continue;
                     }
-                    if let Some(mid) = tx.latest_native_user_mid(&session.lineage, &run.run_id)? {
-                        latest_users.insert(run.run_id.clone(), mid);
+                    let latest_user = tx.latest_native_user_mid(&session.lineage, &run.run_id)?;
+                    if let Some(mid) = &latest_user {
+                        latest_users.insert(run.run_id.clone(), mid.clone());
                     }
                     if let Some(entry) = tx.last_assistant_of_run(&session.lineage, &run.run_id)? {
                         if submit_tool.is_some() {
@@ -1771,10 +1772,23 @@ impl Runner {
                                 submitted_bodies.insert(run.run_id.clone(), body);
                             }
                         }
-                        rows.extend(parse_rows(vec![serde_json::value::RawValue::from_string(
+                        let mut parsed = parse_rows(vec![serde_json::value::RawValue::from_string(
                             entry.raw,
                         )
-                        .expect("stored JSON")]));
+                        .expect("stored JSON")]);
+                        if session.harness == "pi" {
+                            // Pi's entries link to the previous journal entry, not to the
+                            // user message they answer. The answer follows the run's
+                            // newest user entry when it is numbered after it.
+                            if let (Some(row), Some(user)) = (parsed.first_mut(), &latest_user) {
+                                let answer = tx.entry_ordinal(&session.lineage, &row.id)?;
+                                let asked = tx.entry_ordinal(&session.lineage, user)?;
+                                if matches!((answer, asked), (Some(answer), Some(asked)) if answer > asked) {
+                                    row.parent = Some(user.clone());
+                                }
+                            }
+                        }
+                        rows.extend(parsed);
                         attribution.push(Some(run.run_id.clone()));
                     }
                 }

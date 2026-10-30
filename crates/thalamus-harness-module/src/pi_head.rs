@@ -66,6 +66,14 @@ pub struct OpenRequest {
     pub model: Model,
 }
 
+impl OpenRequest {
+    /// The session's model as the owner records it at attach and repeats on every
+    /// send, and as the runner freezes it: a send naming any other model is refused.
+    pub fn recorded_model(&self) -> Value {
+        json!({"provider": self.model.model.provider, "model": self.model.model.id})
+    }
+}
+
 pub mod core_plan;
 pub mod open;
 

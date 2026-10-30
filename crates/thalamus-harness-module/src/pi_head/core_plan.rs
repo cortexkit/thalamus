@@ -74,7 +74,7 @@ impl HeadPlanSource for CorePlanSource {
             "harness": "pi",
             "session": request.session_id,
             "project_root": request.cwd,
-            "model": {"provider": request.model.model.provider, "model": request.model.model.id},
+            "model": request.recorded_model(),
         });
         let reply = consumer
             .call(

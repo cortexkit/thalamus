@@ -408,6 +408,16 @@ async fn compaction_plan_without_service_reports_admission_refusal() {
     assert!(f.provider.requests.lock().unwrap().is_empty());
 }
 
+/// The runner's newest transcript page for the session, or its refusal, for a failure
+/// message.
+async fn runner_read(runner: &crate::runner::Runner, core: &crate::runner::Binding) -> String {
+    let body = serde_json::to_vec(&json!({"method": "session.read", "params": {}})).unwrap();
+    match runner.dispatch(core, &body).await {
+        Ok(reply) => reply,
+        Err(refusal) => format!("{refusal:?}"),
+    }
+}
+
 /// Real Pi in head mode, with this repository's extension, against this module's Pi
 /// endpoint and a loopback stand-in for the model service (probes/pi/mock_provider.py).
 /// A person-started Pi attaches, gets the plan's system text and tools in place of its
@@ -422,6 +432,11 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     use std::time::{Duration, Instant};
 
     let pi = std::env::var("PI_BIN").expect("PI_BIN names the pi binary");
+    // The module's warnings, such as a refused Pi request, print with the test output.
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_test_writer()
+        .try_init();
     let f = fixture();
     f.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
@@ -701,7 +716,95 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     );
     let delivered = captures().last().unwrap()["body"]["messages"].to_string();
     assert!(delivered.contains("DELIVERED_TURN"), "{delivered}");
+    eprintln!("pi head test: delivery landed");
+
+    // Core adopts the attached head with the plan it answered at attach, sends a turn
+    // through the runner, follows it to its end and reads the transcript.
+    let core = crate::runner::Binding {
+        identity: subc_protocol::BindIdentity::new(root.path().join("work"), "pi", &session),
+        principal: Some(subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        }),
+        stamp: Some(subc_protocol::scope::ScopeStamp::new(
+            subc_protocol::Principal::Reserved {
+                module_id: "core".into(),
+            },
+            "pi-head-test",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        )),
+        role_versions: None,
+    };
+    let call = |method: &'static str, params: Value| {
+        let runner = f.endpoint.runner.clone();
+        let core = core.clone();
+        async move {
+            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+            match runner.dispatch(&core, &body).await {
+                Ok(reply) => serde_json::from_str::<Value>(&reply).unwrap(),
+                Err(refusal) => panic!("{method} refused: {refusal:?}"),
+            }
+        }
+    };
+    let plan: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/fetch-plan-v1/broca-worker.json"
+    ))
+    .unwrap();
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    // Core's own adopt shape: send_id "adopt:<plan identity>", the attach reply's plan.
+    let adopted = call(
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await;
+    eprintln!("pi head test: adopted {adopted}");
+    assert_eq!(adopted["applied_plan_digest"], json!(identity), "{adopted}");
+    let mark = events.len();
+    // Core's send shape for a head: send_id, prompt and model, in the default delivery.
+    let sent = call(
+        "session.send",
+        json!({"send_id": "core-send", "prompt": "CORE_TURN",
+            "model": {"provider": "probe", "model": "probe"}}),
+    )
+    .await;
+    eprintln!("pi head test: sent {sent}");
+    wait(
+        &mut events,
+        &rx,
+        |e| e["type"] == "agent_settled",
+        "core's turn",
+        mark,
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let run = loop {
+        let status = call("send.status", json!({"send_id": "core-send"})).await;
+        if let Some(run) = status["run_id"].as_str() {
+            let run_status = call("run.status", json!({"run_id": run})).await;
+            if run_status["state"] != "active" && run_status["state"] != "pending" {
+                break run_status;
+            }
+        }
+        if Instant::now() >= deadline {
+            let page = runner_read(&f.endpoint.runner, &core).await;
+            let host = f
+                .endpoint
+                .host
+                .watch_snapshot(&record.key, &SessionId(session.clone()));
+            panic!("core's run never ended: {status}; runner read: {page}; host watch: {host:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(run["state"], "completed", "{run}");
+    let page = call("session.read", json!({})).await;
+    let text = page.to_string();
+    for turn in ["TOOL_TURN", "DELIVERED_TURN", "CORE_TURN"] {
+        assert!(text.contains(turn), "session.read lacks {turn}: {text}");
+    }
+    let head = call("session.head", json!({})).await;
+    eprintln!("pi head test: head {head}");
 
     let _ = child.kill();
+    let _ = child.wait();
     let _ = mock.kill();
+    let _ = mock.wait();
 }

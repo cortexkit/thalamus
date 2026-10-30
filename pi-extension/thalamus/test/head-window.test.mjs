@@ -29,12 +29,34 @@ function rig(t, seed = chain(3), options = {}) {
   t.after(() => window.queue.close());
   return { manager, window, batches, saved, get serialized() { return serialized; },
     async start() {
-      assert.equal(window.context({}, manager).reason, "initial");
+      // A line that holds nothing takes the journal as appended entries, not a resync.
+      assert.equal(window.context({}, manager).reason, null);
       await window.queue.idle();
       batches.length = 0;
       manager.resetCounters();
     } };
 }
+
+test("a_first_walk_appends_unless_the_runner_line_disagrees", async (t) => {
+  // Nothing held: every counted entry goes out as ordinary appends, in order.
+  const fresh = rig(t);
+  assert.equal(fresh.window.context({}, fresh.manager).reason, null);
+  await fresh.window.queue.idle();
+  assert.equal(fresh.batches.some((batch) => batch.resync), false);
+  assert.deepEqual(fresh.batches.flatMap((batch) => batch.messages.map(({ mid }) => mid)), ["m0", "m1", "m2"]);
+  // The line holds m1, which is on the active path: only m2 goes out.
+  const held = rig(t, chain(3), { initial: { lineage: "line", first_ordinal: 0, acked: { mid: "m1", ordinal: 1 },
+    ordinals: [{ from: 0, mids: ["m0", "m1"] }] } });
+  assert.equal(held.window.context({}, held.manager).reason, null);
+  await held.window.queue.idle();
+  assert.deepEqual(held.batches.flatMap((batch) => batch.messages.map(({ mid }) => mid)), ["m2"]);
+  // The line holds an entry the journal no longer has on its path: it resyncs.
+  const stray = rig(t, chain(3), { initial: { lineage: "line", first_ordinal: 0, acked: { mid: "gone", ordinal: 1 },
+    ordinals: [{ from: 0, mids: ["m0", "gone"] }] } });
+  assert.equal(stray.window.context({}, stray.manager).reason, "initial");
+  await stray.window.queue.idle();
+  assert.equal(stray.batches.filter((batch) => batch.resync).length, 1);
+});
 
 for (const [name, change] of [
   ["cursor_not_found", (manager) => { manager.byId.delete("m2"); }],

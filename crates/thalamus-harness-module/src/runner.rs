@@ -259,15 +259,34 @@ pub const OPS: &[&str] = &[
     ops::SESSION_FLUSH_PREFIX,
 ];
 
-/// Pi's optional groups stay empty until their host or extension half can serve them.
-pub const GROUPS_PI: &[&str] = &[];
-pub const OPS_PI: &[&str] = cortexkit_role_llm_runner::REQUIRED_OPS;
+/// Pi's optional groups, each declared once both its host and extension halves serve
+/// it on real Pi. Core adopts a person-started head with the plan it answered at attach
+/// and sends it turns in the default queue delivery; `plans` and `adopt` are what core
+/// checks at attach. Reads serve the apps and Magic Context; run and send status let
+/// any owner follow a turn.
+pub const GROUPS_PI: &[&str] = &[
+    groups::PLANS,
+    groups::ADOPT,
+    groups::QUEUE,
+    groups::SEND_STATUS,
+    groups::RUN_STATUS,
+    groups::RUN_OPS,
+    groups::TRANSCRIPT_READS,
+];
+pub const OPS_PI: &[&str] = &[
+    ops::ROLE_DESCRIBE,
+    ops::SESSION_BASELINE,
+    ops::SESSION_ADOPT,
+    ops::SESSION_SEND,
+    ops::SEND_STATUS,
+    ops::RUN_STATUS,
+    ops::RUN_RESULT,
+    ops::SESSION_READ,
+    ops::SESSION_HEAD,
+];
 
 /// Each Pi slice enables its groups here only after both halves are implemented.
 pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[
-    (groups::PLANS, "H15 (host-start admission served)"),
-    (groups::ADOPT, "H10"),
-    (groups::TRANSCRIPT_READS, "H7a/H7b (open served)"),
     (groups::HOST_HISTORY, "H18"),
     (groups::HISTORY_DISPLAY, "H19"),
     (groups::COMPACTION, "H12/H13"),
@@ -292,6 +311,7 @@ pub fn describe_pi() -> Value {
             env!("CARGO_PKG_VERSION"),
         )
         .with_capabilities(GROUPS_PI.iter().map(|g| (*g).to_owned()).collect())
+        .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
         .with_session_capabilities_from(groups::source::ADMISSION),
     )
     .expect("Pi role.describe is JSON")
