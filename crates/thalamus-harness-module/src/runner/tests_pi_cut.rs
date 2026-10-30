@@ -336,6 +336,10 @@ async fn pi_prepared_draft_has_native_summary_and_checked_checkpoint_key() {
         "details":{"cortexkit_checkpoint":{"tag_checkpoint":1,"message_count":1,"head_cut":head,"session":native},
             "thalamus_cut":{"cut_id":"pi-cut","lineage":go["successor"]["lineage"]}}})
     );
+    // The contract's own reader finds the checkpoint in the draft Pi will append.
+    let found = cortexkit_role_llm_runner::tags::pi_marker_checkpoint(&go["draft"], &native)
+        .expect("the contract's reader found no checkpoint in the draft");
+    assert_eq!(found.message_count, Some(1));
     assert_eq!(go["successor"]["first_ordinal"], 1);
     assert_eq!(go["successor"]["acked"]["mid"], "pi-assistant");
     assert_ne!(go["successor"]["view"], json!(null));

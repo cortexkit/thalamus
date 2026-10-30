@@ -515,10 +515,18 @@ impl Runner {
             // else writes; standalone Magic Context keeps its own record in
             // `details.cortexkit`. The cut's own identity, which open-time
             // reconciliation matches, sits beside it.
+            let mut details = serde_json::Map::new();
+            details.insert(
+                cortexkit_role_llm_runner::tags::PI_MARKER_CHECKPOINT_MEMBER.into(),
+                serde_json::to_value(&key).map_err(|_| "checkpoint_not_json")?,
+            );
+            details.insert(
+                "thalamus_cut".into(),
+                json!({"cut_id":cut_id,"lineage":next.lineage}),
+            );
             let draft = json!({"type":"compaction","summary":text,
                 "firstKeptEntryId":(!first_mid.is_empty()).then_some(&first_mid),
-                "details":{"cortexkit_checkpoint":key,
-                    "thalamus_cut":{"cut_id":cut_id,"lineage":next.lineage}}});
+                "details":details});
             let source = self
                 .compaction_source(reference, session)
                 .map_err(unreadable!())?;
