@@ -1656,6 +1656,10 @@ impl Runner {
     pub(super) async fn adopt(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
         let request: AdoptRequest = decode_strict(params, &["send_id", "plan"])?;
         let session_ref = binding.session_ref()?;
+        // A person-started Pi head applies its plan while holding this gate, across the
+        // owner's reply and the write. The owner adopts right after replying, so the adopt
+        // waits here until the plan is applied instead of finding none.
+        let _gate = self.send_gate(&session_ref).await;
         let mut _guard = Some(self.lock(&session_ref).await);
         let record = self.session(&session_ref)?;
         if binding.attested().is_none() {

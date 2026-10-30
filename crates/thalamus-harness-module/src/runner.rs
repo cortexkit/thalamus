@@ -937,6 +937,12 @@ impl Runner {
     pub fn set_compaction(&self, compaction: Arc<crate::compaction::service::Compaction>) {
         *self.compaction.write().unwrap_or_else(|p| p.into_inner()) = Some(compaction);
     }
+    /// The provider that fetches plan catalogs and runs plan tools, when this runner
+    /// has one.
+    pub(crate) fn plan_provider(&self) -> Option<Arc<dyn Provider>> {
+        self.plans.clone()
+    }
+
     pub(crate) fn compaction(&self) -> Option<Arc<crate::compaction::service::Compaction>> {
         self.compaction
             .read()

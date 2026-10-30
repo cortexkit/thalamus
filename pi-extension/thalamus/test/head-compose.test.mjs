@@ -1,0 +1,138 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { registerManagedHead } from "../head/compose.mjs";
+import { agentPi } from "./fake-pi.mjs";
+
+const SESSION = "pi-session";
+
+// A connector that records every module call. Watches wait until a reply is
+// offered, the way the module holds an unchanged watch as a long poll.
+function connector({ claim = "handed", opened = {}, toolReply } = {}) {
+  const calls = { batch: [], claim: [], landed: [], state: [], tool: [] };
+  const waiters = [];
+  const replies = [];
+  let closed = false;
+  return {
+    calls, initial: { lineage: "line", first_ordinal: 0, seq: 0 },
+    get closed() { return closed; },
+    offer(reply) {
+      const waiter = waiters.shift();
+      if (waiter) waiter(reply); else replies.push(reply);
+    },
+    connection: {
+      open: async () => ({ lineage: "line", first_ordinal: 0, seq: 0, ...opened }),
+      tool: async (payload, deadline) => { calls.tool.push({ payload, deadline }); return toolReply(payload); },
+      cancelTool: async () => ({}),
+      batch: async (request) => {
+        calls.batch.push(request);
+        return { accepted: true, assigned: request.messages.map((envelope, index) => ({ mid: envelope.message.id, ordinal: calls.batch.flatMap((batch) => batch.messages).length - request.messages.length + index })) };
+      },
+      chunk: async () => ({ accepted: true }),
+      reopen: async () => ({ lineage: "line", first_ordinal: 0, seq: 0 }),
+      watch: () => replies.length ? Promise.resolve(replies.shift()) : new Promise((resolve) => waiters.push(resolve)),
+      claim: async (payload) => { calls.claim.push(payload.id); return { claim }; },
+      landed: async (payload) => { calls.landed.push(payload); return {}; },
+      state: async (payload) => { calls.state.push(payload.state); return {}; },
+      close() { closed = true; },
+    },
+  };
+}
+
+const renderer = () => ({ install() {}, reset() {}, append() {}, context: () => undefined });
+
+async function until(check, what) {
+  for (let i = 0; i < 400; i++) {
+    if (check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.fail(`timed out waiting for ${what}`);
+}
+
+async function managedPi(t, { module = connector(), loadRenderer = async () => renderer() } = {}) {
+  const host = await agentPi({ responses: async () => ({}) });
+  const notices = [];
+  const registered = [];
+  let active = null;
+  Object.assign(host.pi, { getSettings: () => ({ compaction: { enabled: false }, cacheWarming: "off" }),
+    getAllTools: () => [], getCommands: () => [],
+    registerTool: (tool) => registered.push(tool), setActiveTools: (names) => { active = names; } });
+  Object.assign(host.ctx, { cwd: "/project", model: { provider: "test", id: "model", api: "test", contextWindow: 100_000, maxTokens: 8_000 },
+    ui: { notify: (message, level) => notices.push({ message, level }) } });
+  host.manager.getSessionFile = () => "/project/session.jsonl";
+  host.manager.sessionID = SESSION;
+  const errors = [];
+  registerManagedHead(host.pi, { loadRenderer, onError: (error) => errors.push(error), retryMs: 5,
+    headOptions: { readVersion: async () => "1.4.0", connect: () => module.connection } });
+  await host.pi.emit("session_start", {}, host.ctx);
+  t.after(() => host.pi.emit("session_shutdown", {}, host.ctx));
+  return { ...host, module, notices, errors, registered, get active() { return active; } };
+}
+
+test("a person's turn reaches the module and Pi's loop state is reported in order", async (t) => {
+  const pi = await managedPi(t);
+  pi.start("hello");
+  await pi.idle();
+  await until(() => pi.module.calls.batch.flatMap((batch) => batch.messages).length >= 2, "both entries batched");
+  const reported = pi.module.calls.batch.flatMap((batch) => batch.messages).map((envelope) => envelope.message.id);
+  assert.deepEqual(reported, ["entry-1", "entry-2"]);
+  await until(() => pi.module.calls.state.length === 2, "both loop states");
+  assert.deepEqual(pi.module.calls.state, ["busy", "idle"]);
+  assert.deepEqual(pi.errors, []);
+});
+
+test("a pushed delivery is claimed before Pi sees it, and its stored entry is reported", async (t) => {
+  const pi = await managedPi(t);
+  pi.module.offer({ seq: 1, pushes: [{ kind: "deliver", id: "d1",
+    request: { delivery_id: "d1", class: "queue", text: "from the phone" } }] });
+  await until(() => pi.sends.length === 1, "the delivery sent to Pi");
+  assert.deepEqual(pi.module.calls.claim, ["d1"], "Pi saw the message before the module's claim");
+  assert.equal(pi.sends[0].text, "from the phone");
+  await pi.idle();
+  await until(() => pi.module.calls.landed.length === 1, "the landing reported");
+  assert.deepEqual(pi.module.calls.landed, [{ id: "d1", entry_id: "entry-1" }]);
+  assert.deepEqual(pi.errors, []);
+});
+
+test("a delivery the module withdrew never reaches Pi", async (t) => {
+  const pi = await managedPi(t, { module: connector({ claim: "withdrawn" }) });
+  pi.module.offer({ seq: 1, pushes: [{ kind: "deliver", id: "gone",
+    request: { delivery_id: "gone", class: "queue", text: "retracted" } }] });
+  await until(() => pi.module.calls.claim.length === 1, "the claim");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(pi.sends, []);
+  assert.deepEqual(pi.module.calls.landed, []);
+});
+
+test("the plan's tools run in the module and its system text replaces Pi's prompt", async (t) => {
+  const opened = { system_text: "You are WERNI.", tools: [
+    { name: "read", module_id: "aft", description: "Read a file", input_schema: { type: "object", properties: { path: { type: "string" } } } },
+    { name: "ctx_search", module_id: "magic-context", description: "Search", input_schema: { type: "object", properties: {} } },
+  ] };
+  const module = connector({ opened, toolReply: (payload) => payload.tool === "read"
+    ? { result: { outcome: "completed", result: { content: [{ type: "text", text: "file body" }] } } }
+    : { result: { outcome: "provider_error", code: "no_results", message: "nothing" } } });
+  const pi = await managedPi(t, { module });
+  assert.deepEqual(pi.registered.map((tool) => tool.name), ["read", "ctx_search"]);
+  assert.deepEqual(pi.active, ["read", "ctx_search"], "Pi's own tools stayed active");
+  const [prompt] = (await pi.pi.emit("before_agent_start", {}, pi.ctx)).filter(Boolean);
+  assert.deepEqual(prompt, { systemPrompt: "You are WERNI." });
+
+  const read = pi.registered.find((tool) => tool.name === "read");
+  const result = await read.execute("call-1", { path: "a.txt" }, undefined, undefined, pi.ctx);
+  assert.deepEqual(result.content, [{ type: "text", text: "file body" }]);
+  assert.deepEqual(pi.module.calls.tool[0].payload, { call_id: "call-1", tool: "read", args: { path: "a.txt" } });
+  // A call that ended without a result is a failed call in Pi.
+  const search = pi.registered.find((tool) => tool.name === "ctx_search");
+  await assert.rejects(search.execute("call-2", {}, undefined, undefined, pi.ctx), /no_results/);
+});
+
+test("a session whose Pi helpers can't load stays unmanaged", async (t) => {
+  const pi = await managedPi(t, { loadRenderer: async () => { throw new Error("pi_host_package_unresolved"); } });
+  assert.equal(pi.notices.length, 1);
+  assert.match(pi.notices[0].message, /running unmanaged/);
+  pi.start("hello");
+  await pi.idle();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(pi.module.calls.batch, []);
+  assert.deepEqual(pi.module.calls.state, []);
+});

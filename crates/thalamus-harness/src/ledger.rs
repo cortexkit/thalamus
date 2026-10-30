@@ -635,6 +635,68 @@ impl Ledger {
         })
     }
 
+    /// Record a landing on a host that names the stored message only after writing it,
+    /// such as a person-started Pi head: the message id is bound and the receipt moves
+    /// from handed-to-host to landed in one transaction. Hosts that choose the id before
+    /// writing bind it with [`Ledger::bind_host_metadata`] instead. Repeating the same
+    /// landing returns the stored receipt; a different message id is refused.
+    pub fn land_named(
+        &mut self,
+        id: &DeliveryId,
+        metadata: HostDeliveryMetadata,
+        now: Timestamp,
+    ) -> Result<Receipt> {
+        let change = self.fenced(|tx| {
+            let mut receipt = load_receipt(tx, id)?.ok_or(LedgerRefusal::NotFound)?;
+            if let Some(existing) = &receipt.host_metadata {
+                if existing != &metadata {
+                    return Err(LedgerRefusal::DeliveryIdMetadataMismatch.into());
+                }
+                if matches!(receipt.state, ReceiptState::Landed { .. }) {
+                    return Ok(None);
+                }
+            }
+            crate::agent_data::writable(tx, &receipt.request.session)?;
+            if receipt.state != ReceiptState::HandedToHost {
+                return Err(LedgerRefusal::InvalidTransition {
+                    from: receipt.state,
+                    to: ReceiptState::Landed {
+                        via: LandedVia::Native,
+                        evidence: LandedEvidence::HostHistory {
+                            message_id: metadata.message_id,
+                        },
+                    },
+                }
+                .into());
+            }
+            let message_id = metadata.message_id.clone();
+            receipt.host_metadata = Some(metadata);
+            tx.execute(
+                "UPDATE harness_delivery SET receipt = ?2 WHERE id = ?1",
+                params![id.0, serde_json::to_string(&receipt)?],
+            )?;
+            transition_in(
+                tx,
+                id,
+                ReceiptState::Landed {
+                    via: LandedVia::Native,
+                    evidence: LandedEvidence::HostHistory { message_id },
+                },
+                now,
+            )
+            .map(Some)
+        })?;
+        match change {
+            Some(change) => {
+                self.report(std::slice::from_ref(&change));
+                Ok(change.receipt)
+            }
+            None => self
+                .record(id)?
+                .ok_or_else(|| LedgerRefusal::NotFound.into()),
+        }
+    }
+
     /// Only accepted deliveries are held; expiry never relabels a delivery already in flight.
     pub fn expire_held(&mut self, now: Timestamp) -> Result<Vec<Receipt>> {
         let expired = self.fenced(|tx| {

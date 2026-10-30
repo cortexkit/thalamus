@@ -324,6 +324,12 @@ impl Runner {
         self.observe_locked(session_ref, &mut guard).await;
     }
 
+    /// A host with no event stream of its own, such as a person-started Pi, reports
+    /// its state changes; observe the session as a host event would make it do.
+    pub async fn host_reported(&self, session_ref: &str) {
+        self.observe(session_ref).await;
+    }
+
     /// Read only the named pending window, never a host history list. Native
     /// creation times order these rows; the next model array remains untouched.
     async fn drain_native_prefix(

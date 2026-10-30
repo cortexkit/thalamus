@@ -527,6 +527,7 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
 }
 
 pub async fn run_mode(connection_file_path: PathBuf, mode: ModuleMode) -> Result<(), Error> {
+    mode.enter();
     match mode {
         ModuleMode::OpenCode => run(connection_file_path).await,
         ModuleMode::PiHeads => run_pi_heads(connection_file_path).await,
@@ -572,18 +573,25 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
     health.high_water(high_water.report().metrics());
     crate::high_water::start_top_up(&high_water);
     let pi_host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone())?);
+    // Plans come from core and their tools from the providers they name, both reached
+    // through the daemon under this module's own attested identity.
     let runner = crate::runner::Runner::pi_heads_with(
         store,
         high_water,
         ledger.clone(),
         pi_host.clone(),
-        None,
+        Some(crate::native_tools::SubcProvider::shared(
+            connection_file_path.clone(),
+        )),
     )?;
     health.runner(&runner);
     let endpoint = crate::pi_head::open::Endpoint::new(
         runner.clone(),
         pi_host,
-        Arc::new(crate::runner::plan::UnavailableHeadPlan),
+        Arc::new(crate::pi_head::core_plan::CorePlanSource::new(
+            connection_file_path.clone(),
+            nonce.as_ref(),
+        )),
         Arc::new(crate::pi_head::open::HealthLiveness(health.clone())),
     );
     let listener =

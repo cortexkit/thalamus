@@ -48,16 +48,16 @@ pub struct HeadPlan {
 
 #[async_trait::async_trait]
 pub trait HeadPlanSource: Send + Sync {
-    async fn plan(&self, cwd: &str) -> Result<HeadPlan, Refusal>;
+    async fn plan(&self, request: &crate::pi_head::OpenRequest) -> Result<HeadPlan, Refusal>;
 }
 
-/// Runtime has no installation-backed head plan source yet. Refuse attachment
-/// rather than silently supplying empty tools or system text.
+/// A source that refuses every attach rather than supplying empty tools or system
+/// text, for a process without an attested identity to ask core with.
 pub struct UnavailableHeadPlan;
 
 #[async_trait::async_trait]
 impl HeadPlanSource for UnavailableHeadPlan {
-    async fn plan(&self, _cwd: &str) -> Result<HeadPlan, Refusal> {
+    async fn plan(&self, _request: &crate::pi_head::OpenRequest) -> Result<HeadPlan, Refusal> {
         Err(Refusal::new(
             errors::FETCH_UNAVAILABLE,
             "head plan source is unavailable",

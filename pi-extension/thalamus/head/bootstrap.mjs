@@ -117,5 +117,7 @@ export function registerHead(pi, { readVersion = readPiVersion, connect = create
       const session = sessions.get(id);
       return session?.connection ? { connection: session.connection, initial: session.initial } : undefined;
     },
+    // Settles once this session's attach finished or was declined; never rejects.
+    opened: (id) => sessions.get(id)?.opening ?? Promise.resolve(),
   };
 }

@@ -9,7 +9,10 @@ struct Source {
 }
 #[async_trait]
 impl HeadPlanSource for Source {
-    async fn plan(&self, _cwd: &str) -> Result<HeadPlan, crate::runner::Refusal> {
+    async fn plan(
+        &self,
+        _request: &crate::pi_head::OpenRequest,
+    ) -> Result<HeadPlan, crate::runner::Refusal> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let mut plan: Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/fetch-plan-v1/broca-worker.json"

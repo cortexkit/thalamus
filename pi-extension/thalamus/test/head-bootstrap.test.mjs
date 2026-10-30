@@ -6,6 +6,7 @@ import { join } from "node:path";
 import thalamus from "../index.mjs";
 import { readPiVersion, registerHead } from "../head/bootstrap.mjs";
 import { fakePi, TOKEN } from "./helpers.mjs";
+import { fakePi as multiPi } from "./fake-pi.mjs";
 
 const safe = () => ({ compaction: { enabled: false }, cacheWarming: "off" });
 
@@ -173,11 +174,24 @@ test("shutdown_during_open_cannot_publish_an_attached_session", async () => {
 });
 
 test("no_launch_descriptor_selects_head_mode", async () => {
-  const f = fixture({ register: (pi, headOptions) => thalamus(pi, { env: {}, headOptions }) });
-  await f.start();
-  assert(f.head.session("person-session"));
-  assert.equal(f.opens.length, 1);
-  assert.equal(f.notices.length, 0);
+  // Head mode registers several handlers per hook, so this uses the fake that runs
+  // them all in order.
+  const pi = multiPi();
+  Object.assign(pi, { getSettings: safe, getAllTools: () => [], getCommands: () => [] });
+  const opens = [];
+  const notices = [];
+  const ctx = { cwd: "/project", isIdle: () => true, model: { provider: "test", id: "test-model", api: "test-api", contextWindow: 100_000, maxTokens: 16_000 },
+    sessionManager: { getSessionId: () => "person-session", getSessionFile: () => "/project/person-session.jsonl" },
+    ui: { notify: (message, level) => notices.push({ message, level }) } };
+  const connection = { open: async (payload) => { opens.push(payload); return { lineage: "head-lineage", first_ordinal: 0 }; },
+    watch: () => new Promise(() => {}), close() {} };
+  const head = thalamus(pi, { env: {}, headOptions: { readVersion: async () => "1.3.0", connect: () => connection },
+    compose: { loadRenderer: async () => ({ install() {}, reset() {}, append() {}, context: () => undefined }) } });
+  await pi.emit("session_start", {}, ctx);
+  assert(head.session("person-session"));
+  assert.equal(opens.length, 1);
+  assert.deepEqual(notices, []);
+  await pi.emit("session_shutdown", {}, ctx);
 });
 
 test("launch_descriptors_still_select_lifecycle_or_bridge_and_invalid_launch_stays_fenced", (t) => {

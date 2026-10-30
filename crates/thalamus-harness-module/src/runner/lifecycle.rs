@@ -73,7 +73,7 @@ impl Runner {
             }
             None => {
                 let fetch = async {
-                    let selected = source.plan(&request.cwd).await?;
+                    let selected = source.plan(request).await?;
                     let spec = plan::PlanSpec::decode(&selected.plan, self.compaction().is_some())?;
                     let provider = self.plans.clone().ok_or_else(|| {
                         Refusal::new(

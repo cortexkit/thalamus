@@ -18,12 +18,33 @@ use std::{
     sync::{Arc, Mutex},
 };
 use thalamus_harness::{
-    contract::{DeliverError, DeliveryId, InterruptError, SessionId},
-    ledger::{DeliveryRequest, LedgerError, LedgerRefusal, Receipt, ReceiptState},
+    contract::{DeliverError, DeliveryId, InterruptError, MessageId, SessionId},
+    ledger::{
+        DeliveryRequest, HostDeliveryMetadata, LedgerError, LedgerRefusal, Receipt, ReceiptState,
+    },
     read_surface::{ReadError, Usage},
 };
 
 pub mod history;
+
+/// The encoding recorded with a Pi landing: the receipt's message id is the id of
+/// the Pi session entry that stored the delivery, and there is no part id.
+pub const PI_ENTRY_ENCODING: &str = "pi-entry-v1";
+
+/// Who won a push: the extension's claim, or a withdrawal that removed it first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    Handed,
+    Withdrawn,
+}
+impl Claim {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Handed => "handed",
+            Self::Withdrawn => "withdrawn",
+        }
+    }
+}
 
 /// The model and limits reported by the extension when it attaches.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -45,6 +66,7 @@ pub struct OpenRequest {
     pub model: Model,
 }
 
+pub mod core_plan;
 pub mod open;
 
 /// Pending controls in the flat watch reply's `pushes` array. Delivery ids are
@@ -103,6 +125,34 @@ fn pending(state: &Value) -> rusqlite::Result<Vec<Push>> {
     })
 }
 
+/// A receipt read inside the caller's transaction, so a claim decides on the same
+/// snapshot it writes.
+fn receipt_state(
+    tx: &rusqlite::Transaction<'_>,
+    id: &DeliveryId,
+) -> rusqlite::Result<Option<ReceiptState>> {
+    use rusqlite::OptionalExtension;
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT receipt FROM harness_delivery WHERE id = ?1",
+            [&id.0],
+            |row| row.get(0),
+        )
+        .optional()?;
+    raw.map(|raw| serde_json::from_str::<Receipt>(&raw).map(|receipt| receipt.state))
+        .transpose()
+        .map_err(sql_error)
+}
+
+/// A receipt that moved past acceptance was handed to Pi by an earlier claim; any
+/// other outcome means the message must not reach Pi.
+fn claim_of(state: Option<&ReceiptState>) -> Claim {
+    match state {
+        Some(ReceiptState::HandedToHost | ReceiptState::Landed { .. }) => Claim::Handed,
+        _ => Claim::Withdrawn,
+    }
+}
+
 fn delivery_error(error: LedgerError) -> DeliverError {
     match error {
         LedgerError::Refused(
@@ -115,6 +165,12 @@ fn delivery_error(error: LedgerError) -> DeliverError {
 }
 
 impl PiHeadHost {
+    /// The ledger this host's deliveries are recorded in, shared with the plan tools
+    /// that deliver provider notices to the session.
+    pub fn ledger(&self) -> SharedLedger {
+        self.ledger.clone()
+    }
+
     pub fn new(ledger: SharedLedger) -> Result<Self, crate::Error> {
         let db = ledger.lock().unwrap().agent_data_store().clone();
         Ok(Self {
@@ -271,12 +327,17 @@ impl PiHeadHost {
 
     /// Remove a confirmed push and hand its delivery receipt to the host in one
     /// transaction. Repeated confirmations are no-ops. Interrupts have no receipt.
+    ///
+    /// This is the extension's claim before it gives Pi the message, so the answer
+    /// says who won: [`Claim::Handed`] when this or an earlier claim took the push,
+    /// [`Claim::Withdrawn`] when the push left the row first, for example because
+    /// its send was retracted or superseded. Pi must not see a withdrawn message.
     pub fn confirm_push(
         &self,
         key: &str,
         session: &SessionId,
         id: &str,
-    ) -> Result<(), crate::Error> {
+    ) -> Result<Claim, crate::Error> {
         let attached = self.attached.lock().unwrap();
         if !attached
             .get(key)
@@ -286,6 +347,8 @@ impl PiHeadHost {
         }
         let ledger = self.ledger.lock().unwrap();
         let reference = attached.get(key).unwrap().reference.clone();
+        // `None`: the push had already left the row before this claim.
+        let mut found: Option<Claim> = None;
         let notification = self.db.with_conn_fenced(|tx| {
             let transport = Tx::detached(tx, &reference);
             let (_, mut state) = transport.transport()?;
@@ -294,27 +357,95 @@ impl PiHeadHost {
                 return Ok(None);
             };
             let notification = match pushes.remove(index) {
-                Push::Deliver { id, .. } => Some(
-                    ledger
-                        .transition_in_transaction(
-                            tx,
-                            &id,
-                            ReceiptState::HandedToHost,
-                            crate::now(),
-                        )
-                        .map_err(sql_error)?,
-                ),
-                Push::Interrupt { .. } => None,
+                Push::Deliver { id, .. } => {
+                    // A push still in the row can outlive its receipt's acceptance, for
+                    // example when its hold expired. Only an accepted receipt is handed.
+                    match receipt_state(tx, &id)? {
+                        Some(ReceiptState::Accepted) => {
+                            found = Some(Claim::Handed);
+                            Some(
+                                ledger
+                                    .transition_in_transaction(
+                                        tx,
+                                        &id,
+                                        ReceiptState::HandedToHost,
+                                        crate::now(),
+                                    )
+                                    .map_err(sql_error)?,
+                            )
+                        }
+                        Some(state) => {
+                            found = Some(claim_of(Some(&state)));
+                            None
+                        }
+                        None => {
+                            found = Some(Claim::Withdrawn);
+                            None
+                        }
+                    }
+                }
+                Push::Interrupt { .. } => {
+                    found = Some(Claim::Handed);
+                    None
+                }
             };
             state["pushes"] = serde_json::to_value(pushes).map_err(sql_error)?;
             transport.put_transport(&state)?;
             Ok(notification)
         })?;
+        // A push already gone repeats a claim that won only if its receipt moved past
+        // acceptance. An interrupt has no receipt and nothing to lose.
+        let claim = match found {
+            Some(claim) => claim,
+            None => match ledger.record(&DeliveryId(id.into()))? {
+                Some(receipt) => claim_of(Some(&receipt.state)),
+                None => Claim::Handed,
+            },
+        };
         drop(ledger);
         drop(attached);
         if let Some(notification) = notification {
             notification.publish();
         }
+        self.offer(&reference);
+        Ok(claim)
+    }
+
+    /// Record that Pi stored a claimed delivery as entry `entry_id`. The id is bound
+    /// and the receipt lands in one transaction, so the runner's reconciliation finds
+    /// the stored entry the way it finds a host message it named before writing.
+    pub fn land_push(
+        &self,
+        key: &str,
+        session: &SessionId,
+        id: &str,
+        entry_id: &str,
+    ) -> Result<(), crate::Error> {
+        let attached = self.attached.lock().unwrap();
+        let current = attached
+            .get(key)
+            .filter(|current| &current.session == session)
+            .ok_or("pi_head_detached")?;
+        let receipt = self
+            .ledger
+            .lock()
+            .unwrap()
+            .record(&DeliveryId(id.into()))?
+            .ok_or("pi_push_unknown")?;
+        if receipt.request.session != *session {
+            return Err("pi_push_unknown".into());
+        }
+        self.ledger.lock().unwrap().land_named(
+            &DeliveryId(id.into()),
+            HostDeliveryMetadata {
+                encoding: PI_ENTRY_ENCODING.into(),
+                message_id: MessageId(entry_id.into()),
+                part_id: String::new(),
+            },
+            crate::now(),
+        )?;
+        let reference = current.reference.clone();
+        drop(attached);
         self.offer(&reference);
         Ok(())
     }

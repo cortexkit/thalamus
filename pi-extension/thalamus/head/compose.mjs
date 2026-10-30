@@ -1,0 +1,110 @@
+import { registerHead } from "./bootstrap.mjs";
+import { createDeliveryWindow, registerDeliveries } from "./deliver.mjs";
+import { loadPiRenderer } from "./render.mjs";
+import { registerPlanTools } from "./tools.mjs";
+
+// Composes the head-mode adapters for a person-started Pi: attach, the window with
+// its renderer and deliveries, the module's watch, and Pi's loop state. Each adapter
+// acts only on sessions the bootstrap attached; every other session is untouched.
+//
+// A session counts as attached here only once its renderer has loaded too, so no
+// hook can hand a model request to a window that cannot render the module's view.
+export function registerManagedHead(pi, {
+  headOptions, loadRenderer = loadPiRenderer, onError = () => {}, retryMs = 100,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+} = {}) {
+  const head = registerHead(pi, headOptions);
+  const renderers = new Map();
+  const windows = new Map();
+  const states = new Map();
+  const managed = {
+    session(id) {
+      return renderers.has(id) ? head.session(id) : undefined;
+    },
+  };
+
+  // Registered after the bootstrap's own session_start handler, so it runs once
+  // the attach it started has settled.
+  pi.on("session_start", async (_event, ctx) => {
+    const id = ctx.sessionManager.getSessionId();
+    await head.opened(id);
+    if (!head.session(id) || renderers.has(id)) return;
+    try {
+      renderers.set(id, await loadRenderer());
+    } catch (error) {
+      onError(error);
+      ctx.ui.notify("Thalamus did not attach; Pi is running unmanaged. Pi's own helpers could not be loaded.", "warning");
+    }
+  });
+
+  function create({ pi: host, sessionID, connection, initial }) {
+    const window = createDeliveryWindow({
+      pi: host, initial, renderer: renderers.get(sessionID), onError,
+      client: {
+        // The shared queue sends each message as its encoded text; the connector
+        // takes the request as one value.
+        batch: (request, encoded) => connection.batch({ ...request, messages: encoded.map((text) => JSON.parse(text)) }),
+        chunk: (request) => connection.chunk(request),
+        probe: () => connection.reopen(),
+      },
+      handoff: async ({ id }) => (await connection.claim({ id })).claim,
+      confirmPush: ({ id, entry_id }) => connection.landed({ id, entry_id }),
+      confirmInterrupt: ({ id }) => connection.claim({ id }),
+    });
+    windows.set(sessionID, window);
+    return window;
+  }
+
+  // One long poll per attached session. A reply newer than the last one installs
+  // the module's state in the window, then offers its pushes to the deliveries.
+  function subscribe({ sessionID, connection, initial }, receive) {
+    let closed = false;
+    let seq = Number.isSafeInteger(initial?.seq) ? initial.seq : 0;
+    void (async () => {
+      let delay = retryMs;
+      while (!closed) {
+        try {
+          const reply = await connection.watch({ after_seq: seq });
+          if (closed) break;
+          if (reply.accepted === false) throw Object.assign(new Error(reply.reason ?? "invalid_reply"), { code: reply.reason });
+          delay = retryMs;
+          if (!Number.isSafeInteger(reply.seq) || reply.seq <= seq) continue;
+          seq = reply.seq;
+          windows.get(sessionID)?.install(reply);
+          await receive(reply);
+        } catch (error) {
+          if (closed) break;
+          onError(error);
+          await sleep(delay);
+          delay = Math.min(delay * 2, 5000);
+        }
+      }
+    })();
+    return () => { closed = true; };
+  }
+
+  registerDeliveries(pi, { head: managed, create, subscribe, onError });
+  // Registered after the renderer's session_start handler above, so the plan's tools
+  // install only for a session that is fully attached.
+  registerPlanTools(pi, { session: (id) => managed.session(id), onError });
+
+  // Pi has no status API the module can read, so the extension reports when its
+  // loop starts and settles. Reports for one session go out in order.
+  function report(ctx, state) {
+    const id = ctx.sessionManager.getSessionId();
+    const session = managed.session(id);
+    if (!session) return;
+    const previous = states.get(id) ?? Promise.resolve();
+    states.set(id, previous.then(() => session.connection.state({ state })).catch(onError));
+  }
+  pi.on("agent_start", (_event, ctx) => report(ctx, "busy"));
+  pi.on("agent_settled", (_event, ctx) => report(ctx, "idle"));
+
+  pi.on("session_shutdown", (_event, ctx) => {
+    const id = ctx.sessionManager.getSessionId();
+    renderers.delete(id);
+    windows.delete(id);
+    states.delete(id);
+  });
+  return managed;
+}

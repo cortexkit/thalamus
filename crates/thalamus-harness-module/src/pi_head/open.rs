@@ -52,6 +52,9 @@ pub struct Endpoint {
     transport: Arc<Transport>,
     boot: String,
     sessions: Mutex<BTreeMap<String, String>>,
+    /// Each attached session's plan tools, frozen from the plan's selections at its
+    /// first open. Pi calls them through `/pi/tools/execute`.
+    lanes: Mutex<BTreeMap<String, Arc<crate::native_tools::Lane>>>,
     liveness: Arc<dyn Liveness>,
 }
 impl Endpoint {
@@ -71,8 +74,113 @@ impl Endpoint {
             transport,
             boot: secret(),
             sessions: Mutex::new(BTreeMap::new()),
+            lanes: Mutex::new(BTreeMap::new()),
             liveness,
         })
+    }
+
+    /// The session's tool lane, frozen on first use from the plan its attach applied.
+    async fn lane(
+        &self,
+        reference: &str,
+        session: &str,
+    ) -> Result<Arc<crate::native_tools::Lane>, &'static str> {
+        if let Some(lane) = self.lanes.lock().unwrap().get(session) {
+            return Ok(lane.clone());
+        }
+        let record = self
+            .runner
+            .session(reference)
+            .map_err(|_| "shim_unavailable")?
+            .ok_or("session_missing")?;
+        let provider = self.runner.plan_provider().ok_or("lane_disabled")?;
+        let scope = record.launch.scope.clone().ok_or("lane_disabled")?;
+        let lane = crate::native_tools::Lane::freeze(
+            provider,
+            self.host.ledger(),
+            scope,
+            &record.launch.selections,
+        )
+        .await
+        .map_err(|_| "tool_catalog_unavailable")?;
+        Ok(self
+            .lanes
+            .lock()
+            .unwrap()
+            .entry(session.into())
+            .or_insert(lane)
+            .clone())
+    }
+
+    /// One plan tool call from Pi, run through the provider that serves it. The
+    /// runner's committed lifetime is read first, so an ended session never reaches
+    /// its provider, and a tool the owner's pending plan drops is refused.
+    async fn tool(
+        &self,
+        reference: &str,
+        session: &str,
+        path: &str,
+        value: &Value,
+    ) -> Result<Value, &'static str> {
+        let call = value["call_id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+            .ok_or("invalid_request")?;
+        let lane = self.lane(reference, session).await?;
+        if path == shim_v4::PI_TOOLS_CANCEL {
+            lane.cancel(call).await;
+            return Ok(json!({"accepted": true}));
+        }
+        let tool = value["tool"]
+            .as_str()
+            .filter(|tool| !tool.is_empty() && tool.len() <= 256)
+            .ok_or("invalid_request")?;
+        if !value["args"].is_object() {
+            return Err("invalid_request");
+        }
+        let record = self
+            .runner
+            .session(reference)
+            .map_err(|_| "shim_unavailable")?
+            .ok_or("session_missing")?;
+        if record.ended_reason.is_some() || record.expired_at.is_some() {
+            return Err("session_not_served");
+        }
+        let withheld = self
+            .transport
+            .lifetime(reference)
+            .map_err(|_| "shim_unavailable")?
+            .map(|lifetime| lifetime.withheld)
+            .unwrap_or_default();
+        if withheld.iter().any(|withheld| withheld == tool) {
+            return Ok(
+                json!({"result": crate::native_tools::Outcome::ProviderError {
+                    code: "tool_not_selected".into(),
+                    message: "the session's pending plan no longer offers this tool".into(),
+                    detail: Value::Null,
+                }}),
+            );
+        }
+        let handle = record.host.clone().ok_or("session_missing")?;
+        let dispatch = |module: &str, pin: &str| {
+            self.transport
+                .record_call_dispatch(reference, call, module, pin)
+                .map_err(|_| ())
+        };
+        let outcome = lane
+            .execute_identified(
+                crate::native_tools::NoticeTarget::Pi(self.host.clone(), record.key.clone()),
+                handle,
+                tool,
+                crate::native_tools::CallIdentity {
+                    tool_call_id: call,
+                    call_key: call,
+                    record: Some(&dispatch),
+                },
+                value["args"].clone(),
+            )
+            .await;
+        Ok(json!({"result": outcome}))
     }
 
     pub async fn exchange(&self, token: &str, path: &str, value: Value) -> (StatusCode, Value) {
@@ -128,8 +236,19 @@ impl Endpoint {
         path: &str,
         value: Value,
     ) -> Result<Value, &'static str> {
-        if path != shim_v4::WATCH {
-            return self.transport.request(reference, path, value).await;
+        match path {
+            shim_v4::PI_PUSH_CLAIM | shim_v4::PI_PUSH_LANDED => {
+                return self.push(reference, session, path, &value)
+            }
+            shim_v4::PI_STATE => return self.state(reference, session, &value).await,
+            shim_v4::PI_TOOLS_EXECUTE | shim_v4::PI_TOOLS_CANCEL => {
+                return self.tool(reference, session, path, &value).await
+            }
+            shim_v4::PI_CUT_ACTIVATE | shim_v4::PI_CUT_CONFIRM => {
+                return self.runner.pi_cut_dispatch(reference, path, value).await
+            }
+            shim_v4::WATCH => {}
+            _ => return self.transport.request(reference, path, value).await,
         }
         let record = self
             .runner
@@ -149,6 +268,67 @@ impl Endpoint {
                 changed = changes.changed() => { changed.map_err(|_| "not_admitted")?; }
             }
         }
+    }
+
+    /// Pi's agent loop started or settled. The runner reads this as the host's state
+    /// when it ends runs and offers queued deliveries.
+    async fn state(
+        &self,
+        reference: &str,
+        session: &str,
+        value: &Value,
+    ) -> Result<Value, &'static str> {
+        let state = match value["state"].as_str() {
+            Some("busy") => HostState::Busy,
+            Some("idle") => HostState::Idle,
+            _ => return Err("invalid_request"),
+        };
+        let record = self
+            .runner
+            .session(reference)
+            .map_err(|_| "shim_unavailable")?
+            .ok_or("session_missing")?;
+        self.host
+            .report_state(&record.key, &SessionId(session.into()), state, None, None)
+            .map_err(|_| "not_admitted")?;
+        self.runner.host_reported(reference).await;
+        Ok(json!({}))
+    }
+
+    /// The extension's claim on a pushed delivery or interrupt, and its report of the
+    /// entry Pi stored a claimed delivery as.
+    fn push(
+        &self,
+        reference: &str,
+        session: &str,
+        path: &str,
+        value: &Value,
+    ) -> Result<Value, &'static str> {
+        let id = value["id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 1024)
+            .ok_or("invalid_request")?;
+        let record = self
+            .runner
+            .session(reference)
+            .map_err(|_| "shim_unavailable")?
+            .ok_or("session_missing")?;
+        let session = SessionId(session.into());
+        if path == shim_v4::PI_PUSH_CLAIM {
+            let claim = self
+                .host
+                .confirm_push(&record.key, &session, id)
+                .map_err(|_| "not_admitted")?;
+            return Ok(json!({"claim": claim.as_str()}));
+        }
+        let entry = value["entry_id"]
+            .as_str()
+            .filter(|entry| !entry.is_empty() && entry.len() <= 1024)
+            .ok_or("invalid_request")?;
+        self.host
+            .land_push(&record.key, &session, id, entry)
+            .map_err(|_| "pi_push_refused")?;
+        Ok(json!({}))
     }
 
     async fn open(&self, value: Value) -> Result<Value, &'static str> {

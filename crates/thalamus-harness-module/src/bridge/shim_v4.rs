@@ -24,10 +24,35 @@ pub const OPEN: &str = "/bridge/v4/shim/open";
 pub const PI_OPEN: &str = "/pi/open";
 
 /// Pi has its own entry point, but shares the existing post-open transport routes.
+/// A person-started Pi's extension claims a pushed delivery before giving it to Pi,
+/// and reports the entry Pi stored it as. Interrupts are claimed the same way.
+pub const PI_PUSH_CLAIM: &str = "/pi/push/claim";
+pub const PI_PUSH_LANDED: &str = "/pi/push/landed";
+/// Whether Pi's agent loop is running. Pi has no status API the module can read.
+pub const PI_STATE: &str = "/pi/state";
+/// A plan tool call from Pi, run by the module through the provider that serves it.
+pub const PI_TOOLS_EXECUTE: &str = "/pi/tools/execute";
+pub const PI_TOOLS_CANCEL: &str = "/pi/tools/cancel";
+/// Pi writes its own compaction entry, so a cut is a two-step exchange.
+pub const PI_CUT_ACTIVATE: &str = "/pi/cut/activate";
+pub const PI_CUT_CONFIRM: &str = "/pi/cut/confirm";
 pub fn pi_route(path: &str) -> bool {
     matches!(
         path,
-        PI_OPEN | BATCH | CHUNK | WATCH | RIDE | EVENTS | "/bridge/v4/shim/hold"
+        PI_OPEN
+            | BATCH
+            | CHUNK
+            | WATCH
+            | RIDE
+            | EVENTS
+            | "/bridge/v4/shim/hold"
+            | PI_PUSH_CLAIM
+            | PI_PUSH_LANDED
+            | PI_STATE
+            | PI_TOOLS_EXECUTE
+            | PI_TOOLS_CANCEL
+            | PI_CUT_ACTIVATE
+            | PI_CUT_CONFIRM
     )
 }
 pub const BATCH: &str = "/bridge/v4/shim/batch";
@@ -404,10 +429,10 @@ impl Transport {
             .ok_or("shim_unavailable")
     }
     /// The runner session's lifetime facts, for the tool gate and the execution fence.
-    pub(super) fn lifetime(&self, session: &str) -> Result<Option<Lifetime>, &'static str> {
+    pub(crate) fn lifetime(&self, session: &str) -> Result<Option<Lifetime>, &'static str> {
         self.ingest()?.lifetime(session)
     }
-    pub(super) fn record_call_dispatch(
+    pub(crate) fn record_call_dispatch(
         &self,
         session: &str,
         key: &str,

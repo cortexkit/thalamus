@@ -10,6 +10,7 @@ import { encode, failure, MAX_BYTES, within } from "../transport.mjs";
 const exec = promisify(execFile);
 const DISCOVERY_BYTES = 16_384;
 const OPEN_DEADLINE_MS = 5_000;
+const WATCH_DEADLINE_MS = 27_000;
 
 export function discoveryPath(env = process.env) {
   return env.THALAMUS_HEAD_DISCOVERY_FILE
@@ -141,7 +142,10 @@ export function createHeadConnector({
     credentials = { origin: discovered.origin, token: session_token };
     return state;
   }
-  async function route(name, payload) {
+  async function route(name, payload, deadline = deadlineMs) {
+    return routePath(`/bridge/v4/shim/${name}`, payload, deadline);
+  }
+  async function routePath(path, payload, deadline = deadlineMs) {
     if (closed) throw failure("closed");
     if (!opening) throw failure("head_not_open");
     const snapshot = JSON.parse(encode(payload));
@@ -150,7 +154,7 @@ export function createHeadConnector({
     await opening;
     const previous = credentials;
     try {
-      return await postOpen(previous, snapshot, { fetchImpl, deadlineMs }, `/bridge/v4/shim/${name}`);
+      return await postOpen(previous, snapshot, { fetchImpl, deadlineMs: deadline }, path);
     } catch (error) {
       if (error?.code !== "head_reopen_required") throw error;
       // A boot invalidates every in-memory session credential. Concurrent route
@@ -161,7 +165,7 @@ export function createHeadConnector({
       }
       await opening;
       if (closed) throw failure("closed");
-      return postOpen(credentials, snapshot, { fetchImpl, deadlineMs }, `/bridge/v4/shim/${name}`);
+      return postOpen(credentials, snapshot, { fetchImpl, deadlineMs: deadline }, path);
     }
   }
   return {
@@ -178,10 +182,31 @@ export function createHeadConnector({
     },
     batch: (payload) => route("batch", payload),
     chunk: (payload) => route("chunk", payload),
-    watch: (payload) => route("watch", payload),
+    // The module holds an unchanged watch for up to 25 s before answering.
+    watch: (payload) => route("watch", payload, WATCH_DEADLINE_MS),
     ride: (payload) => route("ride", payload),
     hold: (payload) => route("hold", payload),
     events: (payload) => route("events", payload),
+    // Answers whether this claim or a withdrawal won a pushed delivery or interrupt.
+    claim: (payload) => routePath("/pi/push/claim", payload),
+    // Reports the entry Pi stored a claimed delivery as.
+    landed: (payload) => routePath("/pi/push/landed", payload),
+    // Reports whether Pi's agent loop is running, so the module can end runs and
+    // offer queued deliveries once Pi settles.
+    state: (payload) => routePath("/pi/state", payload),
+    // Runs one plan tool call in the module. A call may take as long as its tool's own
+    // reply limit, so the caller passes the deadline.
+    tool: (payload, deadline) => routePath("/pi/tools/execute", payload, deadline),
+    cancelTool: (payload) => routePath("/pi/tools/cancel", payload),
+    // A fresh open of the same session. The module keeps the session credential,
+    // and the reply is its current state, as a probe after an outage needs.
+    async reopen() {
+      if (closed) throw failure("closed");
+      if (!opening) throw failure("head_not_open");
+      await opening.catch(() => {});
+      opening = attach();
+      return opening;
+    },
     close() { closed = true; },
   };
 }

@@ -214,6 +214,68 @@ async fn confirmation_commits_receipt_and_push_before_notifying_once() {
 }
 
 #[tokio::test]
+async fn a_claim_reports_who_won_and_a_landing_binds_the_pi_entry() {
+    let f = fixture();
+    f.host
+        .deliver(KEY, request(&f.session, "won"))
+        .await
+        .unwrap();
+    f.host
+        .deliver(KEY, request(&f.session, "expired"))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.host.confirm_push(KEY, &f.session, "won").unwrap(),
+        Claim::Handed
+    );
+    // Repeating a claim that won answers the same, and changes nothing.
+    assert_eq!(
+        f.host.confirm_push(KEY, &f.session, "won").unwrap(),
+        Claim::Handed
+    );
+    // A push whose hold expired is still in the row, but must not reach Pi.
+    f.ledger
+        .lock()
+        .unwrap()
+        .transition(
+            &DeliveryId("expired".into()),
+            ReceiptState::NotSent {
+                reason: thalamus_harness::ledger::NotSentReason::RecheckUnavailable,
+            },
+            crate::now(),
+        )
+        .unwrap();
+    assert_eq!(
+        f.host.confirm_push(KEY, &f.session, "expired").unwrap(),
+        Claim::Withdrawn
+    );
+    assert!(pushes(&f.host, &f.session).is_empty());
+
+    f.host.land_push(KEY, &f.session, "won", "entry-7").unwrap();
+    let landed = f
+        .ledger
+        .lock()
+        .unwrap()
+        .record(&DeliveryId("won".into()))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(landed.state, ReceiptState::Landed { .. }));
+    assert_eq!(
+        landed.host_metadata.as_ref().unwrap().message_id.0,
+        "entry-7"
+    );
+    assert_eq!(landed.host_metadata.unwrap().encoding, PI_ENTRY_ENCODING);
+    // The same landing again is a no-op; a different entry is refused.
+    f.host.land_push(KEY, &f.session, "won", "entry-7").unwrap();
+    assert!(f.host.land_push(KEY, &f.session, "won", "entry-8").is_err());
+    // An unclaimed or withdrawn delivery can't land.
+    assert!(f
+        .host
+        .land_push(KEY, &f.session, "expired", "entry-9")
+        .is_err());
+}
+
+#[tokio::test]
 async fn rolled_back_confirmation_changes_neither_receipt_nor_push() {
     let f = fixture();
     let request = request(&f.session, "rollback");
