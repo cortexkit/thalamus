@@ -50,6 +50,8 @@ mod setup_crash;
 mod steer_races;
 #[path = "tests_step_cost.rs"]
 mod step_cost_wiring;
+#[path = "tests_step_events.rs"]
+mod step_events;
 #[path = "tests_subscribe.rs"]
 mod subscribe;
 #[path = "tests_subscribe_live.rs"]
@@ -807,6 +809,14 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
     assert!(decoded.declares("structured_output"));
     assert!(decoded.declares("session_change"));
     assert!(decoded.declares("call_identity"));
+    assert!(decoded.declares("step_events"));
+    assert_eq!(
+        decoded.step_events,
+        Some(cortexkit_role_llm_runner::step_events::StepEvents::new(
+            "per_completed_step",
+            "harness"
+        ))
+    );
     for absent in ["input_token_cap", "model_view", "dispatch_attribution"] {
         assert!(!decoded.declares(absent), "{absent} declared");
     }
@@ -1794,6 +1804,8 @@ async fn real_opencode1_llm_runner_session() {
         None,
     )
     .unwrap();
+    let step_publisher = crate::session_events::Publisher::open(store.clone(), &health).unwrap();
+    runner.set_step_publisher(step_publisher.clone());
     runner
         .enable_billing(&root, Some(billing::covered_transport()))
         .unwrap();
@@ -1888,6 +1900,16 @@ async fn real_opencode1_llm_runner_session() {
     assert!(messages
         .iter()
         .all(|m| m["message"]["info"]["id"] == m["mid"]));
+    let completed_steps = messages
+        .iter()
+        .filter(|message| {
+            let info = &message["message"]["info"];
+            message["role"] == "assistant"
+                && info["summary"] != true
+                && info["time"]["completed"].is_number()
+        })
+        .count();
+    step_events::assert_native_hints(&step_publisher, runner.clone(), completed_steps).await;
     let result = call("run.result", json!({"run_id": run})).await.unwrap();
     assert_eq!(result["state"], "completed");
     assert!(result["final_message"]["text"].is_string(), "{result}");

@@ -103,6 +103,7 @@ pub struct Viewer<'a> {
 }
 const BUFFER_CAPACITY: usize = 256;
 const BUS_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const STEP_FINISHED: &str = "step.finished";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
@@ -115,6 +116,37 @@ pub struct Notice {
     pub scope: Option<crate::management::SessionScope>,
 }
 impl Notice {
+    pub(crate) fn step_position(&self) -> Option<cortexkit_role_llm_runner::step_events::StepRef> {
+        (self.event_name == STEP_FINISHED)
+            .then(|| {
+                serde_json::from_str::<cortexkit_role_llm_runner::step_events::StepFinished>(
+                    &self.body,
+                )
+                .ok()
+                .map(|hint| hint.step_ref())
+            })
+            .flatten()
+    }
+    pub(crate) fn step_finished(
+        hint: &cortexkit_role_llm_runner::step_events::StepFinished,
+        agent: Option<String>,
+        scope: Option<crate::management::SessionScope>,
+    ) -> Result<Self, Error> {
+        hint.check()?;
+        let body = serde_json::to_string(hint)?;
+        Ok(Self {
+            event_key: format!(
+                "{}:{}:{}:{}",
+                hint.session_ref, STEP_FINISHED, hint.log_incarnation, hint.seq
+            ),
+            event_name: STEP_FINISHED.into(),
+            digest: digest(body.as_bytes()),
+            body,
+            session_ref: hint.session_ref.clone(),
+            agent,
+            scope,
+        })
+    }
     pub fn new(
         event: &SessionEvent,
         agent: Option<String>,
@@ -142,6 +174,13 @@ impl Notice {
         }
     }
     pub fn subject(&self, account: &str) -> Result<String, Error> {
+        if self.event_name == STEP_FINISHED {
+            AccountNames::derive(account)?;
+            return Ok(format!(
+                "ck.{account}.live.{}.step.finished.v1",
+                crate::MODULE_ID
+            ));
+        }
         Ok(AccountNames::derive(account)?.event_subject(crate::MODULE_ID, &self.event_name, 1)?)
     }
     pub fn headers(&self) -> BTreeMap<String, String> {
@@ -183,6 +222,8 @@ impl FailureReporter for TracingFailureReporter {
 #[derive(Default)]
 struct Buffer {
     notices: VecDeque<Notice>,
+    // Most recently published incarnations, oldest first; bounded like the queue.
+    step_positions: VecDeque<cortexkit_role_llm_runner::step_events::StepRef>,
     dropped: u64,
     published: u64,
     reason: Option<&'static str>,
@@ -307,7 +348,7 @@ impl Publisher {
             self.enqueue(Notice::new(&event, agent, scope));
         }
     }
-    fn enqueue(&self, notice: Notice) {
+    pub(crate) fn enqueue(&self, notice: Notice) {
         let mut buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
         if buffer.notices.len() == self.capacity {
             buffer.notices.pop_front();
@@ -318,7 +359,7 @@ impl Publisher {
         drop(buffer);
         self.notify.notify_one();
     }
-    async fn flush_one(&self, bus: &dyn Bus) {
+    pub(crate) async fn flush_one(&self, bus: &dyn Bus) {
         let bodies = self.bodies.clone();
         if !tokio::task::spawn_blocking(move || bodies.prune(crate::now().0))
             .await
@@ -336,6 +377,28 @@ impl Publisher {
         else {
             return;
         };
+        let position = notice.step_position();
+        if let Some(position) = &position {
+            let mut buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
+            if buffer.step_positions.iter().any(|last| {
+                last.session_ref == position.session_ref
+                    && last.log_incarnation == position.log_incarnation
+                    && last.seq >= position.seq
+            }) {
+                if buffer
+                    .notices
+                    .front()
+                    .is_some_and(|front| front.event_key == notice.event_key)
+                {
+                    buffer.notices.pop_front();
+                }
+                tracing::debug!(target: "session_events", reason = "step_seq_not_increasing", "step hint dropped");
+                if !buffer.notices.is_empty() {
+                    self.notify.notify_one();
+                }
+                return;
+            }
+        }
         let result = async {
             let bodies = self.bodies.clone();
             let pending = notice.clone();
@@ -346,6 +409,17 @@ impl Publisher {
             match tokio::time::timeout(BUS_TIMEOUT, bus.publish(&notice)).await {
                 Ok(result) => result?,
                 Err(_) => return Err("publish_timeout"),
+            }
+            if let Some(position) = &position {
+                let mut buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
+                buffer.step_positions.retain(|last| {
+                    last.session_ref != position.session_ref
+                        || last.log_incarnation != position.log_incarnation
+                });
+                if buffer.step_positions.len() == self.capacity {
+                    buffer.step_positions.pop_front();
+                }
+                buffer.step_positions.push_back(position.clone());
             }
             let bodies = self.bodies.clone();
             tokio::task::spawn_blocking(move || {

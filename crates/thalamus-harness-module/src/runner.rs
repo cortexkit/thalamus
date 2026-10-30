@@ -42,6 +42,7 @@ mod scaling_tests;
 mod send;
 mod session_change;
 mod session_lock;
+mod step_events;
 pub(crate) mod store;
 mod structured;
 mod subscribe;
@@ -163,6 +164,7 @@ pub const GROUPS: &[&str] = &[
     groups::RETRACT,
     groups::STREAMING,
     groups::LIVE_EVENTS,
+    groups::STEP_EVENTS,
     groups::PLANS,
     groups::RETENTION,
     // Acceptance makes a pending send available to later eligible requests.
@@ -293,6 +295,10 @@ fn describe_contract(
         "idle_start".into(),
     ])
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
+    .with_step_events(cortexkit_role_llm_runner::step_events::StepEvents::new(
+        "per_completed_step",
+        "harness",
+    ))
 }
 
 /// A refusal: the `{code, message, detail?}` body of an ERROR frame.

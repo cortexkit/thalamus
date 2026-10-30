@@ -10,7 +10,7 @@ fn row(id: &str) -> Value {
     json!({"info":{"id":id,"role":"user","time":{"created":1_000_000}},"parts":[{"id":format!("{id}-text"),"type":"text","text":id}]})
 }
 
-async fn resync(f: &Fixture, values: Vec<Value>) {
+pub(super) async fn resync(f: &Fixture, values: Vec<Value>) {
     let key = owner().session_ref().unwrap();
     let session = f.runner.session(&key).unwrap().unwrap();
     f.host

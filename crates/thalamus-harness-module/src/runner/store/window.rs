@@ -373,6 +373,23 @@ impl Tx<'_> {
                 self.tx.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,?2,?3) ON CONFLICT(session_ref,lineage) DO UPDATE SET first_ordinal=excluded.first_ordinal", params![self.session_ref,lineage,next])?;
             }
             self.insert_entry(session, value, input.entry, &crash_edits)?;
+            if let (Some(hints), Some(run_id)) = (&self.step_hints, input.entry.run_id) {
+                let cancelled = self
+                    .run_state::<super::super::RunRecord>(run_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|run| run.cancel_requested);
+                if let Some(hint) = super::super::step_events::notice(
+                    session,
+                    value,
+                    run_id,
+                    next,
+                    input.entry.written_at,
+                    cancelled,
+                ) {
+                    hints.borrow_mut().push(hint);
+                }
+            }
             before.remove(&position);
             unfinished.remove(&position);
             self.forget_pending_native(mid)?;

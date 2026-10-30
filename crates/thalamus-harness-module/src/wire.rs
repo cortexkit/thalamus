@@ -331,6 +331,17 @@ pub(crate) fn open_runtime(
                 manager.clone(),
                 plans,
             )?;
+            let step_publisher = match &manager.session_events {
+                Some(publisher) => publisher.clone(),
+                None => {
+                    // Step hints are a runner capability even when lifecycle events
+                    // are disabled. They still share the renewable bus connection.
+                    let publisher = crate::session_events::Publisher::open(store.clone(), health)?;
+                    publisher.start_with_bus(bus.clone());
+                    publisher
+                }
+            };
+            runner.set_step_publisher(step_publisher);
             runner.set_routing(crate::routing::Relay::live(
                 connection_file_path.to_path_buf(),
                 root.to_path_buf(),

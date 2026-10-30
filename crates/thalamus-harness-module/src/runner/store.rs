@@ -40,6 +40,8 @@ pub(crate) mod window;
 pub(crate) struct Store {
     db: Arc<SqliteStore>,
     pub(crate) routing: Arc<std::sync::RwLock<Option<Arc<crate::routing::Relay>>>>,
+    pub(super) step_publisher:
+        Arc<std::sync::RwLock<Option<Arc<crate::session_events::Publisher>>>>,
     high_water: Option<Arc<thalamus_high_water::HighWater>>,
     /// Per session: a counter bumped after each committed write that appended events.
     signals: Arc<Mutex<HashMap<String, watch::Sender<u64>>>>,
@@ -54,6 +56,7 @@ pub(crate) struct Tx<'a> {
     tx: &'a Transaction<'a>,
     session_ref: &'a str,
     events: Vec<Value>,
+    step_hints: Option<std::cell::RefCell<Vec<crate::session_events::Notice>>>,
     finished_runs: std::cell::RefCell<std::collections::BTreeSet<String>>,
     high_water: Option<&'a thalamus_high_water::HighWater>,
     /// Set when this transaction ended or retired the session's lifetime. The writer
@@ -96,6 +99,7 @@ impl<'a> Tx<'a> {
             tx,
             session_ref,
             events: Vec::new(),
+            step_hints: None,
             finished_runs: Default::default(),
             high_water: None,
             lifetime_changed: Default::default(),
@@ -558,6 +562,7 @@ impl Store {
                     tx,
                     session_ref: &session_ref,
                     events: Vec::new(),
+                    step_hints: None,
                     finished_runs: Default::default(),
                     high_water: None,
                     lifetime_changed: Default::default(),
@@ -579,6 +584,7 @@ impl Store {
                     tx,
                     session_ref: &session_ref,
                     events: Vec::new(),
+                    step_hints: None,
                     finished_runs: Default::default(),
                     high_water: None,
                     lifetime_changed: Default::default(),
@@ -599,6 +605,7 @@ impl Store {
             high_water: None,
             signals: Arc::default(),
             routing: Arc::default(),
+            step_publisher: Arc::default(),
             event_reads: Arc::default(),
             #[cfg(test)]
             write_transactions: Arc::default(),
@@ -660,11 +667,17 @@ impl Store {
             self.write_transactions.fetch_add(1, Ordering::SeqCst);
             crate::step_cost::add(|totals| totals.store_write_transactions += 1);
         }
-        let (value, appended, finished) = self.db.with_conn_fenced(|tx| {
+        let publisher = self
+            .step_publisher
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let (value, appended, finished, hints) = self.db.with_conn_fenced(|tx| {
             let mut handle = Tx {
                 tx,
                 session_ref,
                 events: Vec::new(),
+                step_hints: publisher.as_ref().map(|_| Default::default()),
                 finished_runs: Default::default(),
                 high_water: self.high_water.as_deref(),
                 lifetime_changed: Default::default(),
@@ -672,9 +685,17 @@ impl Store {
             let value = f(&mut handle)?;
             let lifetime = handle.lifetime_changed.get();
             let finished = handle.finished_runs.take();
+            let hints = handle.step_hints.as_ref().map(|hints| hints.take());
             let appended = handle.flush()?;
-            Ok((value, appended || lifetime, finished))
+            Ok((value, appended || lifetime, finished, hints))
         })?;
+        // The transaction has committed. Queueing a hint performs no store or bus I/O.
+        if let (Some(publisher), Some(mut hints)) = (publisher, hints) {
+            hints.sort_by_key(crate::session_events::Notice::step_position);
+            for hint in hints {
+                publisher.enqueue(hint);
+            }
+        }
         self.finish_routing(session_ref, finished);
         // `with_conn_fenced` has committed by the time it returns, so a woken subscriber
         // reads the events this write appended (or the lifetime it ended).
@@ -714,6 +735,7 @@ impl Store {
                     tx,
                     session_ref,
                     events: Vec::new(),
+                    step_hints: None,
                     finished_runs: Default::default(),
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
@@ -762,6 +784,7 @@ impl Store {
                 tx: &tx,
                 session_ref,
                 events: Vec::new(),
+                step_hints: None,
                 finished_runs: Default::default(),
                 high_water: None,
                 lifetime_changed: Default::default(),

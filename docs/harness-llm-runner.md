@@ -29,13 +29,14 @@ management dialect is gone, and any method not listed here or in the
 |---|---|
 | major | `llm-runner/v1`, stability `alpha` |
 | ops | `role.describe`, `session.baseline`, `session.send`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls`, `session.resolve`, `session.user_command`, `session.user_command_status`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix` |
-| base capabilities | `call_identity`, `transcript_reads`, `host_history`, `history_display`, `client_message_id`, `run_ops`, `run_status`, `held_calls`, `run_cancel`, `run_cancel_by_interrupt`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `live_events`, `plans`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `tags`, `compaction`, `tag_checkpoint`, `message_checkpoint`, `user_commands`, `attachments`, `adopt`, `structured_output`, `submit_streamed_siblings`, `structured_output_per_session`, `session_usage`, `head_sender`, `session_change`, `refresh_relaunch`, `rich_ui_stamp` |
+| base capabilities | `call_identity`, `transcript_reads`, `host_history`, `history_display`, `client_message_id`, `run_ops`, `run_status`, `held_calls`, `run_cancel`, `run_cancel_by_interrupt`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `live_events`, `step_events`, `plans`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `tags`, `compaction`, `tag_checkpoint`, `message_checkpoint`, `user_commands`, `attachments`, `adopt`, `structured_output`, `submit_streamed_siblings`, `structured_output_per_session`, `session_usage`, `head_sender`, `session_change`, `refresh_relaunch`, `rich_ui_stamp` |
 | conditional capabilities | `max_steps`, `max_output_tokens`, `no_tools`, each added only when the host reports that it enforces that limit |
 | `session_capabilities_from` | `admission` |
 | `max_bytes` | default 1 MiB, maximum 3 MiB |
 | `steer_receipt` | `confirm`: durable acceptance alone does not confirm delivery |
 | `delivery_order_modes` | `tool_result`, `steer`, `idle_start` |
 | `retention` | `max_seconds` 31,536,000 (one year), `delete_within_ms` 300,000 |
+| `step_events` | `granularity: "per_completed_step"`, `history_key: "harness"` |
 | `extensions` | `["harness.host_start"]`. Not part of the role: it starts a head's host for an existing native OpenCode session and applies the head's plan, which `session.adopt` then confirms. |
 
 Not declared, and therefore refused: `input_token_cap`, `model_view`, `output_refs` and
@@ -52,6 +53,20 @@ The base groups and ops above match `runner.rs::GROUPS` and `OPS`;
 `describe_with` adds only the three host-enforced run-limit groups listed above.
 Hooks (step transforms) and the `fetch-plan-optional-tools/v1` token are not declared
 either. `run.cancel` lists no `at` points, so every cancellation happens now.
+
+`step_events` publishes the contract's closed, content-free JSON body on
+`ck.{acct}.live.thalamus-harness.step.finished.v1` after a live native step's
+transaction commits. It is a plain publish, not a header-only JetStream notice.
+The assistant message id is both `step_id` and `harness_step_ref`; the durable entry
+ordinal is `seq`, scoped by the lineage's `log_incarnation`. User and tool entries
+share that ordinal space, so gaps are normal. Failed, cancelled and interrupted
+recorded steps are included; plugin refusals without a native record are not.
+The bounded session-event publisher retains bodies locally and drops and logs on
+overflow. A bounded in-memory guard drops non-increasing positions per incarnation.
+Re-ingesting history during resync publishes nothing, including steps that finished
+while the module was down. These hints are best-effort, never authority or billing:
+subscribe first, buffer, then reconcile against durable native history after attach
+and reconnect (§14.3).
 
 The optional output-reference group remains undeclared. A plan item carrying
 `output_refs`, even false, is refused before writes as
