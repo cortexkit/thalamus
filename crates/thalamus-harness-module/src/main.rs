@@ -17,7 +17,7 @@ fn main() -> Result<(), Error> {
             println!("{}", thalamus_harness_module::cli::migration_chains())
         }
         Command::Help => println!(
-            "ck-thalamus-harness --subc <connection-file> | --version | --migration-chains\n\
+            "ck-thalamus-harness [--pi-heads] --subc <connection-file> | --version | --migration-chains\n\
              ck-thalamus-harness restore-install <restored-db> [--into <dir>]\n\
              ck-thalamus-harness export-moved-session certificate --db <opencode.db> --session <id> --cut <mid> --out <dir>\n\
              ck-thalamus-harness export-moved-session pages --db <applied opencode.db> --session <id> --cut <mid> --tag-checkpoint <n> --plan <plan.json> --model <provider/model> [--variant <v>] --window <tokens> [--output <tokens>] --project-root <dir> --store <harness store.db> --out <dir>"
@@ -28,14 +28,19 @@ fn main() -> Result<(), Error> {
         Command::RestoreInstall(args) => {
             std::process::exit(thalamus_harness_module::restore_install::run(args))
         }
-        Command::Run(path) => {
+        command @ (Command::Run(_) | Command::RunPiHeads(_)) => {
+            let (mode, path) = match command {
+                Command::Run(path) => (thalamus_harness_module::config::ModuleMode::OpenCode, path),
+                Command::RunPiHeads(path) => (thalamus_harness_module::config::ModuleMode::PiHeads, path),
+                _ => unreachable!(),
+            };
             // Keep the writer alive until the frame loop and all shutdown work finish.
-            let _log = thalamus_harness_module::logging::install();
+            let _log = mode.install_logging();
             tracing::info!(target: "lifecycle", reason = "module_start", "harness module starting");
             let result = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?
-                .block_on(wire::run(path));
+                .block_on(wire::run_mode(path, mode));
             if result.is_err() {
                 tracing::error!(target: "lifecycle", reason = "module_run_failed", "harness module stopped");
             } else {
