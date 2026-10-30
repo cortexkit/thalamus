@@ -511,11 +511,14 @@ impl Runner {
                         .ok_or("message_count_overflow")?,
                     head_cut.clone(),
                 );
-            let mut key = serde_json::to_value(key).expect("marker checkpoint");
-            key["cut_id"] = json!(cut_id);
-            key["lineage"] = json!(next.lineage);
+            // The contract's anchor is exactly `MarkerCheckpoint`, under a member nothing
+            // else writes; standalone Magic Context keeps its own record in
+            // `details.cortexkit`. The cut's own identity, which open-time
+            // reconciliation matches, sits beside it.
             let draft = json!({"type":"compaction","summary":text,
-                "firstKeptEntryId":(!first_mid.is_empty()).then_some(&first_mid),"details":{"cortexkit":key}});
+                "firstKeptEntryId":(!first_mid.is_empty()).then_some(&first_mid),
+                "details":{"cortexkit_checkpoint":key,
+                    "thalamus_cut":{"cut_id":cut_id,"lineage":next.lineage}}});
             let source = self
                 .compaction_source(reference, session)
                 .map_err(unreadable!())?;

@@ -333,7 +333,8 @@ async fn pi_prepared_draft_has_native_summary_and_checked_checkpoint_key() {
     assert_eq!(
         go["draft"],
         json!({"type":"compaction","summary":"Pi summary","firstKeptEntryId":"pi-assistant",
-        "details":{"cortexkit":{"cut_id":"pi-cut","lineage":go["successor"]["lineage"],"tag_checkpoint":1,"message_count":1,"head_cut":head,"session":native}}})
+        "details":{"cortexkit_checkpoint":{"tag_checkpoint":1,"message_count":1,"head_cut":head,"session":native},
+            "thalamus_cut":{"cut_id":"pi-cut","lineage":go["successor"]["lineage"]}}})
     );
     assert_eq!(go["successor"]["first_ordinal"], 1);
     assert_eq!(go["successor"]["acked"]["mid"], "pi-assistant");
