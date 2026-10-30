@@ -23,6 +23,8 @@ use thalamus_harness::{
     read_surface::{ReadError, Usage},
 };
 
+pub mod history;
+
 /// The model and limits reported by the extension when it attaches.
 #[derive(Clone, Debug)]
 pub struct Model {
@@ -60,6 +62,7 @@ struct Attached {
     state: HostState,
     usage: Option<Usage>,
     context_tokens: Option<u64>,
+    history: Option<history::Binding>,
 }
 
 #[cfg(test)]
@@ -110,8 +113,8 @@ impl PiHeadHost {
         })
     }
 
-    /// Register an already-running Pi; neither this method nor the host accepts a
-    /// session-file path. `reference` is the runner session reference, distinct
+    /// Register an already-running Pi. Its read-only history source is bound
+    /// separately. `reference` is the runner session reference, distinct
     /// from its host key. Reattachment retains all unconfirmed durable controls.
     pub fn attach(
         &self,
@@ -140,6 +143,7 @@ impl PiHeadHost {
                 state: HostState::Unknown,
                 usage: None,
                 context_tokens: None,
+                history: None,
             },
         );
         Ok(())
@@ -396,6 +400,36 @@ impl Host for PiHeadHost {
         _session: &SessionId,
     ) -> Result<Vec<Box<RawValue>>, ReadError> {
         Err(ReadError::Unsupported)
+    }
+
+    async fn history_page(
+        &self,
+        key: &str,
+        session: &SessionId,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<Box<RawValue>>, bool), ReadError> {
+        self.read_history_page(key, session, before, limit)
+            .await
+            .map(|page| {
+                (
+                    page.entries.into_iter().map(|entry| entry.raw).collect(),
+                    page.more,
+                )
+            })
+            .map_err(history::read_error)
+    }
+
+    async fn history_message(
+        &self,
+        key: &str,
+        session: &SessionId,
+        mid: &str,
+    ) -> Result<Option<Box<RawValue>>, ReadError> {
+        self.read_history_message(key, session, mid)
+            .await
+            .map(|entry| entry.map(|entry| entry.raw))
+            .map_err(history::read_error)
     }
 
     async fn state(
