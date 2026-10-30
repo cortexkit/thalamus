@@ -1957,6 +1957,7 @@ mod tests {
     mod held;
     mod held_status_1029;
     mod live_frames;
+    mod media_1030;
     mod provider_fallback_1028;
     mod pruned_reasoning;
     mod rich_ui;
