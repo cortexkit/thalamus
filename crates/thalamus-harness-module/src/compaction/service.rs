@@ -405,6 +405,9 @@ fn store_error(error: impl std::fmt::Display) -> crate::Error {
 pub struct SetupInput<'a> {
     pub descends_from: Option<&'a super::contract::lineage::DescendsFrom>,
     pub session_ref: &'a str,
+    /// The native harness stored with the session (`opencode` or `pi`): Setup names it,
+    /// and it picks the serializer profile the provider decodes entries with.
+    pub harness: &'a str,
     pub session: &'a str,
     pub project: Project<'a>,
     pub model: &'a str,
@@ -1280,19 +1283,21 @@ impl Compaction {
                 "the session's compaction state is unreadable: {error}"
             ))
         })?;
+        let Some(profile) = super::serializer_profile(input.harness) else {
+            return Err(unavailable(format!(
+                "this runner serves no entries for harness {:?}",
+                input.harness
+            )));
+        };
         let mut params = record.item.params.clone();
         match params.get(super::SERIALIZER_PROFILE_PARAM) {
             None => {
-                params.insert(
-                    super::SERIALIZER_PROFILE_PARAM.into(),
-                    super::SERIALIZER_PROFILE.into(),
-                );
+                params.insert(super::SERIALIZER_PROFILE_PARAM.into(), profile.into());
             }
-            Some(profile) if profile == super::SERIALIZER_PROFILE => {}
+            Some(named) if named == profile => {}
             Some(_) => {
                 return Err(unavailable(format!(
-                    "the plan names a serializer profile this runner does not serve; it serves {}",
-                    super::SERIALIZER_PROFILE
+                    "the plan names a serializer profile this session's entries are not in; they are {profile}"
                 )))
             }
         }
@@ -1304,7 +1309,7 @@ impl Compaction {
             None => {
                 let mut request = SetupRequest::new(
                     input.session,
-                    "opencode",
+                    input.harness,
                     uuid::Uuid::new_v4().to_string(),
                     record.item.composition.clone(),
                     input.model,

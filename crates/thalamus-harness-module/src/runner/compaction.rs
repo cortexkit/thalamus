@@ -480,6 +480,7 @@ impl Runner {
                 record,
                 SetupInput {
                     session_ref: reference,
+                    harness: &session.harness,
                     session: &session.session,
                     project: Project {
                         root: &root,
