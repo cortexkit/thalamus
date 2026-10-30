@@ -694,10 +694,7 @@ pub async fn handle(req: Request<Incoming>, state: ProxyState) -> Response<Proxy
         }
     }
     if req.uri().path().starts_with("/thalamus/v1/") {
-        return json_response(
-            StatusCode::NOT_FOUND,
-            serde_json::json!({ "error": "not found" }),
-        );
+        return local_not_found_after_body(req.into_body()).await;
     }
     let outcome = forward(req, &state).await;
     forward_outcome(outcome, &state)
@@ -837,6 +834,22 @@ async fn plugin_unauthorized_after_body(body: Incoming) -> Response<ProxyBody> {
     )
     .await;
     plugin_unauthorized()
+}
+
+/// The answer for an authenticated request to a local route that doesn't exist. The
+/// upload is read first: on macOS, closing a connection with unread request bytes resets
+/// it, and the client then loses the 404.
+async fn local_not_found_after_body(body: Incoming) -> Response<ProxyBody> {
+    let _ = collect_request_body_with_limits(
+        body,
+        request_body_limit_bytes(),
+        REQUEST_BODY_READ_TIMEOUT,
+    )
+    .await;
+    json_response(
+        StatusCode::NOT_FOUND,
+        serde_json::json!({ "error": "not found" }),
+    )
 }
 
 fn steer_bad_request(reason: String) -> Response<ProxyBody> {
@@ -5337,6 +5350,37 @@ mod tests {
             files += 1;
         }
         assert!(files > 0, "provider capture was not exercised");
+        proxy_task.abort();
+        upstream_task.abort();
+    }
+
+    /// An authenticated request to an unknown local route is answered only after its upload
+    /// has been read, so macOS never resets the connection over unread bytes. The upload is
+    /// held back here: an answer before it arrives is the defect.
+    #[tokio::test]
+    async fn unknown_local_route_reads_the_upload_before_answering() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (upstream_port, upstream_task, _requests) = steer_test_upstream().await;
+        let (proxy_task, port) = spawn_proxy(test_proxy_state(upstream_port)).await;
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let head = format!(
+            "POST /thalamus/v1/unknown HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Content-Type: application/json\r\nContent-Length: 2\r\n\
+             x-thalamus-plugin-secret: {}\r\nConnection: close\r\n\r\n",
+            test_plugin_credential().1
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        let mut first = [0u8; 1];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), client.read(&mut first))
+                .await
+                .is_err(),
+            "the gateway answered before reading the upload"
+        );
+        client.write_all(b"{}").await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert_eq!(&response[9..12], b"404");
         proxy_task.abort();
         upstream_task.abort();
     }
