@@ -11,6 +11,7 @@ pub enum Command {
     Version,
     MigrationChains,
     Run(PathBuf),
+    RunPiHeads(PathBuf),
     /// `restore-install` and the arguments after it, which its own parser reads.
     RestoreInstall(Vec<OsString>),
     /// `export-moved-session` and the arguments after it, which its own parser reads.
@@ -34,8 +35,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
         return Ok(Command::ExportMovedSession(args.collect()));
     }
     let mut command = None;
+    let mut pi_heads = false;
     while let Some(arg) = args.next() {
         let next = match arg.to_str() {
+            Some("--pi-heads") if !pi_heads => {
+                pi_heads = true;
+                continue;
+            }
             Some("--help" | "-h") => Command::Help,
             Some("--version" | "-V") => Command::Version,
             Some("--migration-chains") => Command::MigrationChains,
@@ -52,7 +58,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
             return Err("choose exactly one command".into());
         }
     }
-    command.ok_or_else(|| "--subc <connection-file> is required".into())
+    match (command, pi_heads) {
+        (Some(Command::Run(path)), true) => Ok(Command::RunPiHeads(path)),
+        (Some(command), false) => Ok(command),
+        (Some(_), true) => Err("--pi-heads requires --subc <connection-file>".into()),
+        (None, _) => Err("--subc <connection-file> is required".into()),
+    }
 }
 
 pub fn version_line(version: &str, revision: &str, state: &str) -> String {

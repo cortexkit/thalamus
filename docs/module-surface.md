@@ -188,6 +188,7 @@ all zeros with `armed` above zero means no reduction was requested; all zeros wi
 | Invocation | Effect |
 |---|---|
 | `ck-thalamus-harness --subc <connection-file>` | Start the module. |
+| `ck-thalamus-harness --pi-heads --subc <connection-file>` | Start the separate `thalamus-pi` head runner instance. |
 | `ck-thalamus-harness --version`, `-V` | Print the version line and exit. |
 | `ck-thalamus-harness --migration-chains` | Print the applied store migration namespaces and versions as JSON and exit. |
 | `ck-thalamus-harness --help`, `-h` | Print usage and exit. |
@@ -198,9 +199,44 @@ nonce, the connection file or the daemon is touched. Proven by
 `unknown_flag_is_refused_before_any_io` and `version_and_migration_chains_are_offline`
 in `crates/thalamus-harness-module/tests/cli.rs`.
 
+#### Pi heads instance
+
+SUBC must add a **reserved** daemon module entry with id `thalamus-pi`, the same
+placed executable as `thalamus-harness`, and exactly `args: ["--pi-heads"]`.
+The daemon appends `--subc <connection-file>` as usual. Its principal is
+`reserved:thalamus-pi`; no environment variable, including `SUBC_MODULE_ID`,
+selects the mode. The default data directory is
+`~/.local/share/cortexkit/thalamus-pi/` (or
+`$XDG_DATA_HOME/cortexkit/thalamus-pi/`):
+
+| Resource | Path relative to the Pi data directory |
+|---|---|
+| Store supplied in HELLO_ACK | `store.db` |
+| Operator config (optional; currently only `{}` is accepted) | `config.json` |
+| Executable pin directory | `host-supervisor/` |
+| Fleet diagnostics | `logs/` |
+| Engram catalog | `engram-catalog.json` |
+
+Pi mode ignores `THALAMUS_HARNESS_CONFIG` and all OpenCode launch settings. It
+validates the store's module id and directory before opening it, and pins only
+inside its own directory after acquiring its store lease. On Linux the supervisor
+uses `/proc/self/exe`; platforms that require a pinned executable copy use the
+separate directory above, so one instance's pin cleanup cannot remove the other's.
+Session references use runner `thalamus-pi` and harness `pi`. Its backup catalog
+declares only `thalamus-pi/store`, `thalamus-pi/store-high-water`, and
+`thalamus-pi/removals`.
+
+This initial identity registers only a refusing Pi head host, never an OpenCode
+host. Its describe lists the required role operations and **no optional groups**:
+the Pi transport, codec and extension halves are not implemented yet. The single
+list of withheld head groups and their enabling slices is
+`PI_GROUP_OMISSIONS` in `crates/thalamus-harness-module/src/runner.rs`.
+It claims none of the OpenCode module's reserved capabilities, app-reader surface
+or routing declarations. The OpenCode describe and backup catalog are unchanged.
+
 ### 3.2 Configuration
 
-The module reads a JSON file named by `THALAMUS_HARNESS_CONFIG`. Top-level keys:
+The OpenCode instance reads a JSON file named by `THALAMUS_HARNESS_CONFIG`. Top-level keys:
 `executable` and `plugin` (OpenCode 1, both required), `allowed_roots`,
 `session_events`, `providers`, `opencode_rows`, `mc_ui` (`enabled`, optional
 `connection_file`) and `native_tools`. Any other key is refused by name.

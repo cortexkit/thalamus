@@ -30,6 +30,7 @@ fn unknown_flag_is_refused_before_any_io() {
     let output = Command::new(&binary)
         .env("XDG_DATA_HOME", dir.join("data"))
         .args([
+            std::ffi::OsStr::new("--pi-heads"),
             std::ffi::OsStr::new("--subc"),
             connection.as_os_str(),
             std::ffi::OsStr::new("--unknown-flag"),
@@ -68,6 +69,54 @@ fn unknown_flag_is_refused_before_any_io() {
             "unknown flags must not initialize logging"
         );
     }
+}
+
+#[test]
+fn pi_mode_comes_only_from_the_command_line_argument() {
+    use std::ffi::OsString;
+    use thalamus_harness_module::cli::{parse, Command as Parsed};
+    const CHILD: &str = "PI_IDENTITY_CLI_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        assert_eq!(
+            parse(["--subc", "connection.json"].map(OsString::from)).unwrap(),
+            Parsed::Run("connection.json".into())
+        );
+        for args in [
+            ["--pi-heads", "--subc", "connection.json"],
+            ["--subc", "connection.json", "--pi-heads"],
+        ] {
+            assert_eq!(
+                parse(args.map(OsString::from)).unwrap(),
+                Parsed::RunPiHeads("connection.json".into())
+            );
+        }
+        for args in [
+            vec!["--pi-heads"],
+            vec!["--pi-heads", "--version"],
+            vec!["--pi-heads", "--pi-heads", "--subc", "x"],
+            vec!["--pi-heads", "--subc", "x", "--bad"],
+        ] {
+            assert!(parse(args.into_iter().map(OsString::from)).is_err());
+        }
+        return;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pi_mode_comes_only_from_the_command_line_argument",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("SUBC_MODULE_ID", "thalamus-pi")
+        .env("THALAMUS_PI_HEADS", "1")
+        .env("THALAMUS_HARNESS_MODE", "pi-heads")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }
 
 #[test]

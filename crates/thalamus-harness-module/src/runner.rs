@@ -53,6 +53,8 @@ mod system_tests;
 mod test_steps;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_pi_identity;
 mod tool_calls;
 mod tool_result;
 mod usage;
@@ -248,6 +250,44 @@ pub const OPS: &[&str] = &[
     ops::SESSION_FLUSH_PREFIX,
 ];
 
+/// Pi's optional groups stay empty until their host or extension half can serve them.
+pub const GROUPS_PI: &[&str] = &[];
+pub const OPS_PI: &[&str] = cortexkit_role_llm_runner::REQUIRED_OPS;
+
+/// Each Pi slice enables its groups here only after both halves are implemented.
+pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[
+    (groups::PLANS, "H9b/H15"),
+    (groups::ADOPT, "H10"),
+    (groups::TRANSCRIPT_READS, "H7a/H7b/H9b"),
+    (groups::HOST_HISTORY, "H18"),
+    (groups::HISTORY_DISPLAY, "H19"),
+    (groups::COMPACTION, "H12/H13"),
+    (groups::TAGS, "H7a/H8b"),
+    (groups::TAG_CHECKPOINT, "H8b/H12/H13"),
+    (groups::MESSAGE_CHECKPOINT, "H12/H13"),
+    (groups::SESSION_CHANGE, "H20a/H20b"),
+    (groups::RUN_CANCEL_BY_INTERRUPT, "H9a/H14"),
+    (groups::STEER, "H14"),
+    (groups::INTERRUPT, "H9a/H14"),
+    (groups::LIVE_EVENTS, "H16"),
+];
+
+pub fn describe_pi() -> Value {
+    serde_json::to_value(
+        cortexkit_role_llm_runner::describe::RoleDescribe::new(
+            vec![Major::new(
+                cortexkit_role_llm_runner::PROVIDES,
+                OPS_PI.iter().map(|op| (*op).to_owned()).collect(),
+                "alpha",
+            )],
+            env!("CARGO_PKG_VERSION"),
+        )
+        .with_capabilities(GROUPS_PI.iter().map(|g| (*g).to_owned()).collect())
+        .with_session_capabilities_from(groups::source::ADMISSION),
+    )
+    .expect("Pi role.describe is JSON")
+}
+
 /// Recognized role methods that must get a role refusal, not another management
 /// dialect's unknown-method reply. None is advertised until its group works.
 const UNSERVED_OPS: &[&str] = &[];
@@ -381,11 +421,16 @@ impl Binding {
     /// session, never the project folder, so every spelling of one folder names the
     /// same session. A compaction provider binds with harness `runner` and the same
     /// session id, so it gets the same reference: that harness is replaced by
-    /// `opencode`, the harness Setup reports.
+    /// `opencode`, the harness Setup reports. Pi bindings use the separate Pi module
+    /// identity rather than the OpenCode module's principal.
     pub fn session_ref(&self) -> Result<String, Refusal> {
         Ok(cortexkit_role_llm_runner::session_ref(
             &cortexkit_role_llm_runner::SessionIdentity {
-                runner: crate::MODULE_ID,
+                runner: if self.harness() == "pi" {
+                    crate::PI_MODULE_ID
+                } else {
+                    crate::MODULE_ID
+                },
                 harness: self.harness(),
                 session: &self.identity.session,
             },
@@ -673,6 +718,7 @@ impl RunRecord {
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 pub struct Runner {
+    mode: crate::config::ModuleMode,
     self_ref: std::sync::Weak<Runner>,
     store: Store,
     ledger: crate::management::SharedLedger,
@@ -712,7 +758,86 @@ pub struct Runner {
     full_slice_compaction: std::sync::atomic::AtomicBool,
 }
 
+/// Until the Pi head transport is installed, no operation may create a native host.
+struct PiHeadPlaceholder;
+
+#[async_trait::async_trait]
+impl host::Host for PiHeadPlaceholder {
+    async fn launch(
+        &self,
+        _key: &str,
+        _launch: &host::Launch,
+        _stamp: Option<&subc_protocol::scope::ScopeStamp>,
+    ) -> Result<host::Launched, Value> {
+        Err(json!({"ok": false, "error": "pi_heads_launch_unsupported"}))
+    }
+    async fn deliver(
+        &self,
+        _key: &str,
+        _request: thalamus_harness::ledger::DeliveryRequest,
+    ) -> Result<thalamus_harness::ledger::Receipt, thalamus_harness::contract::DeliverError> {
+        Err(thalamus_harness::contract::DeliverError::NoAdapter)
+    }
+    async fn prepare_ids(
+        &self,
+        key: &str,
+        request: thalamus_harness::ledger::DeliveryRequest,
+    ) -> Result<thalamus_harness::ledger::Receipt, thalamus_harness::contract::DeliverError> {
+        self.deliver(key, request).await
+    }
+    async fn interrupt(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+    ) -> Result<(), thalamus_harness::contract::InterruptError> {
+        Err(thalamus_harness::contract::InterruptError::InterruptUnsupported)
+    }
+    async fn message(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+        _mid: &str,
+    ) -> Result<Option<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
+    {
+        Err(thalamus_harness::read_surface::ReadError::Unsupported)
+    }
+    async fn newest(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+    ) -> Result<Vec<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
+    {
+        Err(thalamus_harness::read_surface::ReadError::Unsupported)
+    }
+    async fn state(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+    ) -> Result<
+        (
+            host::HostState,
+            Option<thalamus_harness::read_surface::Usage>,
+        ),
+        thalamus_harness::read_surface::ReadError,
+    > {
+        Err(thalamus_harness::read_surface::ReadError::Unsupported)
+    }
+    async fn delete(&self, _key: &str, _session: &thalamus_harness::contract::SessionId) -> bool {
+        false
+    }
+    async fn stop(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+    ) -> Result<(), Error> {
+        Err("pi_head_transport_unavailable".into())
+    }
+}
+
 impl Runner {
+    pub(crate) fn serves_method(&self, method: &str) -> bool {
+        self.mode != crate::config::ModuleMode::PiHeads || OPS_PI.contains(&method)
+    }
     /// `plans` is the tool-provider route factory plan items are fetched through; without
     /// one, a plan is refused `fetch_unavailable`.
     ///
@@ -780,6 +905,46 @@ impl Runner {
         plans: Option<Arc<dyn Provider>>,
         clock: Clock,
     ) -> Result<Arc<Self>, Error> {
+        Self::with_mode_and_clock(
+            store,
+            high_water,
+            ledger,
+            hosts,
+            plans,
+            clock,
+            crate::config::ModuleMode::OpenCode,
+        )
+    }
+
+    pub fn pi_heads(
+        store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        ledger: crate::management::SharedLedger,
+    ) -> Result<Arc<Self>, Error> {
+        Self::with_mode_and_clock(
+            store,
+            high_water,
+            ledger,
+            BTreeMap::from([(
+                "pi".into(),
+                Arc::new(PiHeadPlaceholder) as Arc<dyn host::Host>,
+            )]),
+            None,
+            Arc::new(|| crate::now().0),
+            crate::config::ModuleMode::PiHeads,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_mode_and_clock(
+        store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        ledger: crate::management::SharedLedger,
+        hosts: BTreeMap<String, Arc<dyn host::Host>>,
+        plans: Option<Arc<dyn Provider>>,
+        clock: Clock,
+        mode: crate::config::ModuleMode,
+    ) -> Result<Arc<Self>, Error> {
         let wake = Arc::new(tokio::sync::Notify::new());
         let store = Store::open(store)?.with_high_water(high_water);
         // Incomplete transfers do not survive a runner lifetime. Keep their ids
@@ -792,6 +957,7 @@ impl Runner {
         let commands_started = clock();
         let lifecycle = lifecycle::Lifecycle::from_env()?;
         Ok(Arc::new_cyclic(|weak| Self {
+            mode,
             self_ref: weak.clone(),
             store,
             ledger,
@@ -949,6 +1115,9 @@ impl Runner {
             return Err(Refusal::invalid("params"));
         }
         let text = |value: Value| Ok(value.to_string());
+        if !self.serves_method(method) {
+            return Err(Refusal::invalid("method"));
+        }
         self.admit_session(binding, method)?;
         if matches!(
             method,
@@ -968,6 +1137,9 @@ impl Runner {
         }
         match method {
             ops::ROLE_DESCRIBE => {
+                if self.mode == crate::config::ModuleMode::PiHeads {
+                    return text(describe_pi());
+                }
                 // Advertised limits must be enforced by every registered host.
                 let limits = self
                     .hosts
