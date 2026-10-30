@@ -619,8 +619,10 @@ fn scan_cache_move_runs_after_opening_and_holds_backup_and_moves() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The routing slot parses under the routing contract's own validator, declares the
-/// one pair our hosts can drive with the contract's shared spellings, and is published.
+/// The routing slot parses under `cortexkit-role-routing`'s own declaration parser,
+/// declares the one wire-API and login-method pair our hosts can drive, using values from
+/// that crate's `spellings` tables (the names every routing participant must use), and
+/// is published in the manifest.
 #[test]
 fn manifest_declares_this_runner_to_routing() {
     let declarations = crate::wire::routing_declarations();

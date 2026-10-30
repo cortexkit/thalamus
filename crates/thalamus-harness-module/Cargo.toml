@@ -81,7 +81,8 @@ jsonschema = { version = "=0.58.6", default-features = false }
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
-# The routing contract's declaration parser, which our routing slot is checked against.
+# cortexkit-role-routing defines the routing role (CONTRACT.md in that crate). The
+# manifest's routing declaration is checked against its own parser and spelling tables.
 cortexkit-role-routing = "=0.5.4"
 # The contract's published session_ref vectors, which head-backup stream names
 # are checked against.

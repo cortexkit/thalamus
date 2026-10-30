@@ -53,9 +53,12 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
     manifest_declaring(nonce, DECLARE_AGENT_DATA)
 }
 
-/// This runner's slot in the routing role's catalog declarations (routing contract
-/// 1.2). Routing matches it against a route's wire family and the vault login's
-/// method. Our hosts load only anthropic-auth today, so the one pair they can drive
+/// This runner's entry in the manifest's `role_declarations["routing/v1"]` slot, which
+/// the routing provider reads from the daemon catalog. Its shape and spellings come from
+/// `cortexkit-role-routing` (CONTRACT.md §1.2 there). Routing selects this runner for a
+/// route only when one declared pair matches both the route's wire family (for example
+/// `anthropic.messages`) and the login method of the vault account serving it (for
+/// example `oauth`). Our hosts load only anthropic-auth today, so the one pair they can drive
 /// is Anthropic's Messages API with a Claude subscription login. Add a pair only when
 /// another auth plugin loads in our hosts. The runner asks routing for each account
 /// choice through the bridge's `cortexkit.routing` relay, so it follows that choice.
