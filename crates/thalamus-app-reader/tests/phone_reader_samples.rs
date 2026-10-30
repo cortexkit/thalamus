@@ -894,3 +894,66 @@ fn broca_0_7_tool_events_are_ignored_by_live_display_mapping() {
         }
     }
 }
+
+/// A head's first rich UI reply on Thalamus's OpenCode runner. Its README lists what each
+/// file shows.
+#[test]
+fn the_head_rich_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-head-rich-v1", 28);
+}
+
+/// The live text frames and the stored reply carry one and the same rich UI stamp, the
+/// user row echoes the send's id, and the user row carries no stamp.
+#[test]
+fn the_recorded_head_reply_is_stamped_live_and_stored() {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/phone-reader-head-rich-v1");
+    let read = |name: &str| -> serde_json::Value {
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap();
+        value.get("result").cloned().unwrap_or(value)
+    };
+    let page = read("63-newest-page.json");
+    let row = |ordinal: u64| {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["ordinal"] == ordinal)
+            .cloned()
+            .unwrap_or_else(|| panic!("row {ordinal} is on the page"))
+    };
+    let reply = row(99);
+    assert_eq!(reply["role"], "assistant");
+    assert!(reply["completedAtMs"].is_number());
+    let stamp = reply["richUi"].clone();
+    assert_eq!(stamp["dialect"], "1.0");
+    assert!(stamp["catalogDigest"]
+        .as_str()
+        .is_some_and(|d| d.len() == 64));
+    let user = row(98);
+    assert_eq!(user["role"], "user");
+    assert!(user.get("richUi").is_none());
+    assert_eq!(
+        user["clientMessageId"],
+        read("62-send.request.json")["clientMessageId"]
+    );
+    let exact = read("64-exact-read.json");
+    assert_eq!(exact["messages"][0]["ordinal"], 99);
+    assert_eq!(exact["messages"][0]["richUi"], stamp);
+    let mut live = 0;
+    for n in 2..=3 {
+        let notice = read(&format!("61-display-watch.notice-{n}.json"));
+        for frame in notice["frames"].as_array().unwrap() {
+            if frame["frame"]["kind"] == "display" {
+                assert_eq!(frame["frame"]["richUi"], stamp, "notice {n}");
+                live += 1;
+            }
+        }
+    }
+    assert_eq!(live, 2, "one reasoning and one text frame");
+    assert_eq!(
+        read("61-display-watch.notice-5.json")["frames"][0]["frame"]["kind"],
+        "display_end"
+    );
+}
