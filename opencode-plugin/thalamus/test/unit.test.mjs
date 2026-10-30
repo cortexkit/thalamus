@@ -103,6 +103,21 @@ test("routing accountFor resolves null after two seconds without an answer", asy
   assert.doesNotThrow(() => handle.report({ account_id: "a", outcome: "auth_failed" }));
 });
 
+test("routing accountFor honours a shorter caller deadline and caps a longer one", async (t) => {
+  const module = await moduleFor(t, (req) => req.url === "/bridge/v2/routing" ? null : { runner_managed: true });
+  const b = bridge(module.url);
+  created(b);
+  await b.idle();
+  const handle = globalThis[Symbol.for("cortexkit.routing")]("ses_test");
+  let started = performance.now();
+  assert.equal(await handle.accountFor({ provider: "openai", modelId: "gpt" }, { deadlineMs: 200 }), null);
+  assert(performance.now() - started < 1000, "a 200 ms deadline waited too long");
+  started = performance.now();
+  assert.equal(await handle.accountFor({ provider: "openai", modelId: "gpt" }, { deadlineMs: 60000 }), null);
+  assert(performance.now() - started < 3000, "a long deadline was not capped at two seconds");
+  assert.equal(handle.report({ account_id: "a", outcome: "served" }, { deadlineMs: 50 }), undefined);
+});
+
 test("routing refuses non-runner sessions and swallows transport and decode failures", async (t) => {
   const ordinary = await moduleFor(t);
   const unserved = bridge(ordinary.url);
