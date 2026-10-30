@@ -9,9 +9,11 @@
 //! What this runner does not declare is refused here by name: a compaction item (or
 //! `composition.compaction`) while `compaction` is undeclared, step transforms while
 //! hooks are undeclared, optional tool items, which need the
-//! `fetch-plan-optional-tools/v1` token this runner does not advertise, and a
-//! preset-less system-text item, which needs the `system_text_default` group this
-//! runner does not declare.
+//! `fetch-plan-optional-tools/v1` token this runner does not advertise.
+//!
+//! A `system_text` item may name no preset: this runner declares `system_text_default`
+//! and forwards such an item unchanged, once the daemon catalog shows its provider
+//! declares `system-text-default/v1` ([`fetch`]).
 //!
 //! An item's `preset` is optional on tool items (`tool-provider/v1` §3: "Absent means the
 //! provider's default variant") and on the compaction item (§10.1 of `llm-runner/v1`). The
@@ -285,34 +287,40 @@ fn compaction_item(
     }))
 }
 
-/// Refuses a plan whose `system_text_items` include an item without a `preset`.
-///
-/// llm-runner's contract (`CONTRACT.md` §10.1) lets only a runner declaring the
-/// `system_text_default` group admit a preset-less system-text item, and only for a provider
-/// declaring `system-text-default/v1`. This runner declares no such group and forwards no
-/// such item, so the contract's refusal for it is `system_text_preset_required`, naming the
-/// provider module in `detail.provider`; it is terminal, never timed, and writes and
-/// forwards nothing. The refusal is made here, before any provider is fetched, so no fetch
-/// can forward the item. Tool items have no such rule: `tool-provider/v1` §3 lets a tool
-/// item name no preset, and the provider then answers with its default variant.
-fn preset_less_system_text_refused(plan: &Map<String, Value>) -> Result<(), Refusal> {
-    let Some(array) = plan.get("system_text_items").and_then(Value::as_array) else {
-        // The shape is checked when the items are decoded; there is nothing to judge here.
+/// Refuses a plan whose preset-less `system_text` item names a provider that does not
+/// declare `system-text-default/v1` in the daemon catalog. llm-runner's contract
+/// (`CONTRACT.md` §10.1) makes this `system_text_preset_required`, naming the provider
+/// module in `detail.provider`: terminal, never timed, and nothing written or forwarded.
+/// It runs before any provider fetch, so no fetch can forward an item that would be
+/// refused. A provider that declares it answers the item with its default text, and the
+/// runner never invents a preset for it.
+async fn preset_less_system_text_checked(
+    plan: &PlanSpec,
+    provider: &Arc<dyn Provider>,
+) -> Result<(), Refusal> {
+    let Some(first) = plan.system_text_items.iter().find(|i| i.preset.is_none()) else {
         return Ok(());
     };
-    for item in array {
-        // An item with no readable provider is refused by the shape checks with its own field.
-        if let Some(provider) = item.get("provider").and_then(Value::as_str) {
-            if item.get("preset").and_then(Value::as_str).is_none() {
-                let detail = errors::SystemTextPresetRequiredDetail::new(provider);
-                return Err(Refusal::new(
-                    errors::SYSTEM_TEXT_PRESET_REQUIRED,
-                    &format!(
-                        "system-text provider {provider} requires a preset: this runner does not declare system_text_default"
-                    ),
-                    Some(json!(detail)),
-                ));
-            }
+    // The catalog answers whether each provider declares the fact. When it cannot be
+    // read, the item's provider counts as unreachable, like any other module the
+    // catalog cannot confirm, rather than as one that refuses the item.
+    let declared: BTreeSet<String> = provider
+        .system_text_default_modules()
+        .await
+        .map_err(|_| fetch_unavailable(&first.provider, "unknown_module", None))?
+        .into_iter()
+        .collect();
+    for item in plan.system_text_items.iter().filter(|i| i.preset.is_none()) {
+        if !declared.contains(&item.provider) {
+            let detail = errors::SystemTextPresetRequiredDetail::new(&item.provider);
+            return Err(Refusal::new(
+                errors::SYSTEM_TEXT_PRESET_REQUIRED,
+                &format!(
+                    "system-text provider {} names no preset and does not declare system-text-default/v1",
+                    item.provider
+                ),
+                Some(json!(detail)),
+            ));
         }
     }
     Ok(())
@@ -320,8 +328,7 @@ fn preset_less_system_text_refused(plan: &Map<String, Value>) -> Result<(), Refu
 
 impl PlanSpec {
     /// Decode `plan` and make every check that needs no provider. `compaction_declared`
-    /// is whether this runner hosts a compaction provider for the session. A
-    /// preset-less `system_text` item is refused by name as `system_text_preset_required`.
+    /// is whether this runner hosts a compaction provider for the session.
     pub fn decode(plan: &Map<String, Value>, compaction_declared: bool) -> Result<Self, Refusal> {
         const MEMBERS: &[&str] = &[
             "tool_items",
@@ -367,12 +374,10 @@ impl PlanSpec {
             // Hooks are not declared, so no step transform could ever run.
             return Err(invalid("plan.step_transform_items"));
         }
+        // `tool-provider/v1` §3 takes a catalog request's `preset` as optional, so items
+        // name one or none. A preset-less `system_text` item is checked against the daemon
+        // catalog before any fetch ([`fetch`]).
         let tool_items = items(plan, "tool_items", false)?;
-        preset_less_system_text_refused(plan)?;
-        // `tool-provider/v1` §3 takes a catalog request's `preset` as optional on tool items,
-        // so they name one or none. A `system_text` item needs one here: this runner declares
-        // no `system_text_default`, and the check above refuses a preset-less one by code
-        // before any item is decoded.
         let system_text_items = items(plan, "system_text_items", true)?;
         let listed = composed(composition)?;
         let named: BTreeSet<&str> = tool_items
@@ -466,6 +471,7 @@ pub async fn fetch(
     scope: &crate::management::SessionScope,
 ) -> Result<Admitted, Refusal> {
     let deadline = tokio::time::Instant::now() + ADMISSION_DEADLINE;
+    preset_less_system_text_checked(plan, provider).await?;
     let modules: BTreeSet<String> = provider
         .modules()
         .await

@@ -162,6 +162,12 @@ pub trait Provider: Send + Sync {
         None
     }
     async fn modules(&self) -> Result<Vec<String>, Outcome>;
+    /// Modules whose manifest declares `system-text-default/v1`: they answer a
+    /// `system_text` item that names no preset with their default text. A provider
+    /// without daemon access knows of none.
+    async fn system_text_default_modules(&self) -> Result<Vec<String>, Outcome> {
+        Ok(Vec::new())
+    }
     async fn open(
         &self,
         module_id: &str,
@@ -226,6 +232,9 @@ impl Provider for SubcProvider {
     }
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
         subc_route::modules(&self.connection_file).await
+    }
+    async fn system_text_default_modules(&self) -> Result<Vec<String>, Outcome> {
+        subc_route::system_text_default_modules(&self.connection_file).await
     }
     async fn open(
         &self,

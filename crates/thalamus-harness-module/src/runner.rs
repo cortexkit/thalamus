@@ -166,6 +166,9 @@ pub const GROUPS: &[&str] = &[
     groups::LIVE_EVENTS,
     groups::STEP_EVENTS,
     groups::PLANS,
+    // A preset-less `system_text` item is forwarded unchanged when its provider declares
+    // `system-text-default/v1` in the daemon catalog, and refused by name otherwise.
+    groups::SYSTEM_TEXT_DEFAULT,
     groups::RETENTION,
     // Acceptance makes a pending send available to later eligible requests.
     // A result already rendered before staging can never carry that send.

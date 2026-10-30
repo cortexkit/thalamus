@@ -13,6 +13,14 @@ use subc_transport::{auth::authenticate_client, connection_file, read_frame, wri
 use tokio::{net::TcpStream, time::timeout};
 
 pub(super) async fn modules(connection: &Path) -> Result<Vec<String>, Outcome> {
+    provider_modules(&catalog(connection).await?)
+}
+
+pub(super) async fn system_text_default_modules(connection: &Path) -> Result<Vec<String>, Outcome> {
+    system_text_default_providers(&catalog(connection).await?)
+}
+
+async fn catalog(connection: &Path) -> Result<Value, Outcome> {
     timeout(Duration::from_millis(DISCOVERY_MS), async {
         let config = connection_file::read(connection).map_err(|_| Outcome::unavailable())?;
         let endpoint = config.endpoints.first().ok_or_else(Outcome::unavailable)?;
@@ -49,12 +57,32 @@ pub(super) async fn modules(connection: &Path) -> Result<Vec<String>, Outcome> {
                     .await
                     .map_err(|_| Outcome::unavailable())?;
             } else if incoming.header.channel == 0 && incoming.header.corr == 1 {
-                return provider_modules(&terminal(incoming)?);
+                return terminal(incoming);
             }
         }
     })
     .await
     .map_err(|_| Outcome::unavailable())?
+}
+
+/// The catalog's modules that list `system-text-default/v1` in `capabilities.provides`.
+pub(super) fn system_text_default_providers(catalog: &Value) -> Result<Vec<String>, Outcome> {
+    let rows = catalog["modules"]
+        .as_array()
+        .ok_or_else(Outcome::unavailable)?;
+    Ok(rows
+        .iter()
+        .filter(|row| {
+            row["capabilities"]["provides"]
+                .as_array()
+                .is_some_and(|provides| {
+                    provides.iter().any(|token| {
+                        token == cortexkit_role_llm_runner::SYSTEM_TEXT_DEFAULT_PROVIDER_CAPABILITY
+                    })
+                })
+        })
+        .filter_map(|row| row["module_id"].as_str().map(str::to_owned))
+        .collect())
 }
 
 pub(super) fn provider_modules(catalog: &Value) -> Result<Vec<String>, Outcome> {

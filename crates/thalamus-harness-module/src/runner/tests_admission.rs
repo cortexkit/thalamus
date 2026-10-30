@@ -715,12 +715,12 @@ async fn unadvertised_output_refs_refuse_plans_before_writes() {
     }
 }
 
-/// A plan whose single system-text item names no preset is refused by `session.send` as
+/// A plan whose system-text item names no preset, for a provider whose manifest doesn't
+/// declare `system-text-default/v1`, is refused by `session.send` as
 /// `system_text_preset_required` with the provider module in `detail.provider`, before any
-/// provider is fetched: llm-runner's contract (`CONTRACT.md` §10.1) admits such an item only
-/// to a runner declaring `system_text_default`, which this runner does not.
+/// provider is fetched (llm-runner `CONTRACT.md` §10.1).
 #[tokio::test]
-async fn preset_less_system_text_is_refused_by_code_and_provider() {
+async fn preset_less_system_text_from_an_undeclared_provider_is_refused() {
     let f = fixture();
     let mut plan = worker_plan();
     plan["system_text_items"][0]
@@ -733,8 +733,6 @@ async fn preset_less_system_text_is_refused_by_code_and_provider() {
         "model": {"provider": "anthropic", "model": "claude-opus-5"},
         "plan": plan,
     });
-    // `session.send` is the runner's only plan admission: it is the op the `plans` group
-    // covers, and `session.refresh` and `session.adopt` are not served here.
     let before = writes(&f);
     let refusal = f
         .call(&owner(), "session.send", params)
@@ -758,5 +756,42 @@ async fn preset_less_system_text_is_refused_by_code_and_provider() {
     assert!(
         f.provider.requests.lock().unwrap().is_empty(),
         "it fetched a plan item"
+    );
+}
+
+/// With `system_text_default` declared, a preset-less system-text item from a provider whose
+/// manifest declares `system-text-default/v1` is admitted, and its fetch names no preset:
+/// the provider answers with its default text, and the runner never invents a preset.
+#[tokio::test]
+async fn preset_less_system_text_from_a_declared_provider_is_forwarded_without_preset() {
+    let f = fixture();
+    f.provider
+        .system_text_default
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into());
+    let mut plan = worker_plan();
+    plan["system_text_items"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("preset");
+    let params = json!({
+        "prompt": "admit preset-less system text",
+        "send_id": "preset-less-declared",
+        "model": {"provider": "anthropic", "model": "claude-opus-5"},
+        "plan": plan,
+    });
+    f.call(&owner(), "session.send", params)
+        .await
+        .expect("a declared provider's preset-less system text was refused");
+    let requests = f.provider.requests.lock().unwrap().clone();
+    let text = requests
+        .iter()
+        .filter(|(module, _)| module == "prefrontal-core")
+        .find_map(|(_, request)| request["arguments"].get("system_text").cloned())
+        .expect("the system-text item was fetched");
+    assert!(
+        text.get("preset").is_none(),
+        "a preset was invented: {text}"
     );
 }

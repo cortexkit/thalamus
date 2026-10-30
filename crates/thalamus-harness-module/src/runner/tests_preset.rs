@@ -6,8 +6,9 @@
 //! sending `null`"), and `llm-runner/v1` §10.1 makes the compaction item's optional too
 //! ("When `compaction_item` carries no `preset`, the runner's calls to that compaction
 //! provider carry none either: it never invents one and never sends an empty string").
-//! A `system_text` item keeps needing its own rule, because this runner declares no
-//! `system_text_default`; step transforms are refused whole, since hooks are undeclared.
+//! A preset-less `system_text` item also needs its provider to declare
+//! `system-text-default/v1` (see `tests_admission`); step transforms are refused whole,
+//! since hooks are undeclared.
 use super::*;
 
 /// The worker plan with the `preset` member removed from every tool item `provider`

@@ -29,7 +29,7 @@ management dialect is gone, and any method not listed here or in the
 |---|---|
 | major | `llm-runner/v1`, stability `alpha` |
 | ops | `role.describe`, `session.baseline`, `session.send`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls`, `session.resolve`, `session.user_command`, `session.user_command_status`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix` |
-| base capabilities | `call_identity`, `transcript_reads`, `host_history`, `history_display`, `client_message_id`, `run_ops`, `run_status`, `held_calls`, `run_cancel`, `run_cancel_by_interrupt`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `live_events`, `step_events`, `plans`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `tags`, `compaction`, `tag_checkpoint`, `message_checkpoint`, `user_commands`, `attachments`, `adopt`, `structured_output`, `submit_streamed_siblings`, `structured_output_per_session`, `session_usage`, `head_sender`, `session_change`, `refresh_relaunch`, `rich_ui_stamp` |
+| base capabilities | `call_identity`, `transcript_reads`, `host_history`, `history_display`, `client_message_id`, `run_ops`, `run_status`, `held_calls`, `run_cancel`, `run_cancel_by_interrupt`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `live_events`, `step_events`, `plans`, `system_text_default`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `tags`, `compaction`, `tag_checkpoint`, `message_checkpoint`, `user_commands`, `attachments`, `adopt`, `structured_output`, `submit_streamed_siblings`, `structured_output_per_session`, `session_usage`, `head_sender`, `session_change`, `refresh_relaunch`, `rich_ui_stamp` |
 | conditional capabilities | `max_steps`, `max_output_tokens`, `no_tools`, each added only when the host reports that it enforces that limit |
 | `session_capabilities_from` | `admission` |
 | `max_bytes` | default 1 MiB, maximum 3 MiB |
@@ -819,6 +819,7 @@ the member, before any send is recorded. There is no generic fallback to `queue`
 | `queue` | served | Next idle turn |
 | `interrupt` | served | Durable send, cancellation, next turn |
 | `plans` | served | Frozen scoped tools/system text and named senders/templates |
+| `system_text_default` | served | A `system_text` item with no preset is forwarded unchanged when its provider declares `system-text-default/v1` in the daemon catalog; otherwise the plan is refused `system_text_preset_required` |
 | `compaction` | **served** | Setup, advance notices, `view_ready` intake and applied views; see [Hosting a compaction provider](#hosting-a-compaction-provider) |
 | `session_change` | refused | Refresh/fold policy is not wired |
 | `retention` | served | Whole-lineage deletion, including the ingest journal and template text |

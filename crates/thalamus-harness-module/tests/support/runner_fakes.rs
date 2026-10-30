@@ -64,6 +64,8 @@ pub struct FakeProvider {
     /// Per module, the rich UI stamp its system-text answer declares
     /// (`system_text.rich_ui`, tool-provider §3).
     pub rich_ui: Mutex<BTreeMap<String, Value>>,
+    /// Modules whose manifest declares `system-text-default/v1`.
+    pub system_text_default: Mutex<BTreeSet<String>>,
 }
 
 impl FakeProvider {
@@ -293,6 +295,16 @@ impl Provider for ProviderHandle {
     }
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
         Ok(self.0.modules.lock().unwrap().iter().cloned().collect())
+    }
+    async fn system_text_default_modules(&self) -> Result<Vec<String>, Outcome> {
+        Ok(self
+            .0
+            .system_text_default
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect())
     }
     async fn open(
         &self,
