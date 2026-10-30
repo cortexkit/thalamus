@@ -40,7 +40,7 @@ impl EntryCodec for OpenCode {
                     .filter_map(|(wire, part)| {
                         Some(NativePart {
                             wire,
-                            id: part["id"].as_str()?,
+                            id: part["id"].as_str()?.to_owned(),
                             digest: digest(part),
                         })
                     })

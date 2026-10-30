@@ -104,6 +104,28 @@ fn pi_fixtures_match_contract_part_counts() {
         // start. Messages on it take dense ordinals; Pi's own compaction takes none and is
         // the native cut, keeping entry-019 and everything after it.
         let projection = pi_session_projection(&entries).unwrap();
+        for projected in &projection.entries {
+            let stored = entries
+                .iter()
+                .find(|entry| entry["id"] == projected.entry_id)
+                .unwrap();
+            let mut expected = stored.clone();
+            if projected.entry_id == "entry-019" {
+                expected["message"]["content"] =
+                    json!([{"type": "text", "text": "Fixture edited assistant text."}]);
+            }
+            assert_eq!(
+                projected.served_body, expected,
+                "{version}: {}",
+                projected.entry_id
+            );
+            assert_eq!(
+                top_level_part_count("pi", &projected.served_body),
+                Ok(projected.part_count),
+                "{version}: {} served parts",
+                projected.entry_id
+            );
+        }
         assert_eq!(
             projection.leaf_id.as_deref(),
             Some("entry-024"),
