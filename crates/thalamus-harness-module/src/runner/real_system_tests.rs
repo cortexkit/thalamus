@@ -1737,6 +1737,18 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
             "SEED_SUMMARY [Compacted by magic-context]",
             true,
         ),
+        // A dead step: a step whose loop died before the model call leaves its assistant
+        // with no parts, never completed and never marked with an error. Real heads carry
+        // these mid-window. It must take no number and must not hold back the turn after
+        // it, which the checks on SEED_TURN below would catch.
+        json!({"info": {"id": "msg_0a1b2c3d4050HeadDeadStep01", "sessionID": native,
+            "role": "assistant", "time": {"created": 1_699_999_996_050u64},
+            "parentID": marker, "modelID": "probe", "providerID": "probe",
+            "mode": "build", "agent": "build",
+            "path": {"cwd": directory, "root": directory}, "cost": 0,
+            "tokens": {"input": 0, "output": 0, "reasoning": 0,
+                "cache": {"read": 0, "write": 0}}},
+         "parts": []}),
     ];
     let filled: Vec<String> = fill
         .iter()

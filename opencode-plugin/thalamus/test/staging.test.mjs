@@ -602,3 +602,18 @@ test("submit_result_counts_on_the_last_allowed_step_and_a_plan_tool_of_that_name
   assert.equal(shim.toolRefusal("session", "submit_result"), null, "neither is max_steps");
   assert.equal(shim.toolRefusal("session", "read")?.reason, "skipped_after_submit");
 });
+
+test("a_dead_step_left_part_less_in_the_window_never_holds_back_later_messages", () => {
+  // A step whose loop died before the model call leaves its assistant stored with no
+  // parts, never completed. OpenCode keeps it in every later step's messages and never
+  // shows it to the model, so the window skips it: it takes no number, and the
+  // messages after it are reported as usual.
+  const value = createWindow({ initial: initial() });
+  const dead = { info: { id: "a0", role: "assistant", sessionID: "session", parentID: "u1", time: { created: 2 } }, parts: [] };
+  const later = { ...user(), info: { ...user().info, id: "u2", time: { created: 3 } } };
+  // A zero-part assistant that finished with an error is a settled row that the
+  // runner has always numbered, and it stays counted.
+  const failed = { info: { id: "a3", role: "assistant", sessionID: "session", parentID: "u2", error: { name: "APIError" }, time: { created: 5, completed: 6 } }, parts: [] };
+  const batch = value.step([user(), dead, later, tool("a2"), failed]);
+  assert.deepEqual(batch.messages.map((entry) => entry.mid), ["u1", "u2", "a2", "a3"]);
+});

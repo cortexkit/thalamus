@@ -7,15 +7,24 @@ import { numberParts as defaultNumberParts, exposeModelText as defaultExposeMode
 import { requestModel } from "./rides.mjs";
 import { stampRender } from "./queue.mjs";
 
-const finished = (message) => message?.info?.role === "user" || typeof message?.info?.time?.completed === "number" || message?.info?.error != null;
+// A dead step: an assistant with no parts, never completed and never marked with an
+// error. The running step's own assistant is created after the step loads its messages
+// (OpenCode 1.18.35 `session/prompt.ts`, step loop), so one here is a step whose loop died
+// before the model call. OpenCode never finalizes it and never sends it to the model.
+const deadStep = (message) => message?.info?.role === "assistant" && Array.isArray(message?.parts) && message.parts.length === 0 &&
+  typeof message?.info?.time?.completed !== "number" && message?.info?.error == null;
+// A dead step never changes again, so it must not hold back the messages after it.
+const finished = (message) => message?.info?.role === "user" || typeof message?.info?.time?.completed === "number" || message?.info?.error != null || deadStep(message);
 const midOf = (message) => message?.info?.id;
 // A counted message (llm-runner §4.8, OpenCode 1): every row except a finished
-// compaction summary (`summary` true or 1 with `finish: "stop"`) and a message whose
-// every part is a `compaction` part. The runner never stores, orders, numbers or
-// serves an uncounted row; the model still sees it, without tag numbers.
+// compaction summary (`summary` true or 1 with `finish: "stop"`), a message whose
+// every part is a `compaction` part, and a dead step, which OpenCode never sends to the
+// model (`message-v2.ts`, `toModelMessages`). The runner never stores, orders, numbers or
+// serves an uncounted row.
 export const counted = (message) => {
   const info = message?.info ?? {};
   if ((info.summary === true || info.summary === 1) && info.finish === "stop") return false;
+  if (deadStep(message)) return false;
   const parts = message?.parts;
   return !(Array.isArray(parts) && parts.length > 0 && parts.every((part) => part?.type === "compaction"));
 };

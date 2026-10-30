@@ -192,12 +192,18 @@ pub(crate) fn session_messages(
     Ok(messages)
 }
 
-/// An assistant message OpenCode never completed and never marked with an error.
+/// An assistant message OpenCode never completed and never marked with an error, that
+/// has parts. One with no parts is a step whose loop died before the model call: it
+/// never changes again, OpenCode never shows it to the model, and the runner doesn't
+/// count it.
 fn unfinished(message: &Value) -> bool {
     let info = &message["info"];
     info["role"] == "assistant"
         && !info["time"]["completed"].is_number()
         && !info["error"].is_object()
+        && message["parts"]
+            .as_array()
+            .is_some_and(|parts| !parts.is_empty())
 }
 
 /// Refuses when a message at or after `from` is unfinished. Those are the messages
@@ -347,6 +353,16 @@ mod tests {
             [],
         )
         .unwrap();
+        // With no parts it's a dead step, which never changes and doesn't block.
+        drop(conn);
+        assert!(certificate(&db, "ses_a", "m6").is_ok());
+        // A turn still being written has parts.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('prt_m8_0','m8','ses_a',11,11,'{\"type\":\"text\",\"text\":\"partial\"}')",
+            [],
+        )
+        .unwrap();
         drop(conn);
         let error = certificate(&db, "ses_a", "m6").unwrap_err().to_string();
         assert!(error.contains("unfinished"), "{error}");
@@ -362,6 +378,11 @@ mod tests {
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute(
             "INSERT INTO message VALUES ('m2b','ses_a',3,3,'{\"role\":\"assistant\",\"time\":{\"created\":3}}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('prt_m2b_0','m2b','ses_a',3,3,'{\"type\":\"text\",\"text\":\"interrupted\"}')",
             [],
         )
         .unwrap();

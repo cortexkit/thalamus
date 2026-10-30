@@ -30,6 +30,19 @@ pub fn finished(message: &Value) -> bool {
 /// counts: it sits at the adoption cut's `message_count`.
 pub fn counted(message: &Value) -> bool {
     let parts = message["parts"].as_array().map_or(&[][..], Vec::as_slice);
+    // A dead step, an assistant with no parts that was never completed and never marked
+    // with an error, is a step whose loop died before the model call. OpenCode never
+    // finalizes it or sends it to the model (1.18.35 `message-v2.ts`,
+    // `toModelMessages`), so it takes no number. The contract crate adopts the same rule
+    // in its next patch; this check goes once that's pinned.
+    let info = &message["info"];
+    if parts.is_empty()
+        && info["role"] == "assistant"
+        && !info["time"]["completed"].is_number()
+        && !info["error"].is_object()
+    {
+        return false;
+    }
     cortexkit_role_llm_runner::tags::opencode1_message_counts_with_parts(
         &message["info"].to_string(),
         parts
