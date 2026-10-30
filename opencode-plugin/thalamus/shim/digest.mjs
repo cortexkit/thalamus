@@ -1,25 +1,5 @@
-import { createHash } from "node:crypto";
-
-// The one serialization the shim digests: JSON with every object's keys sorted
-// (by UTF-16 code unit, JavaScript's default sort) and no whitespace. Values JSON
-// cannot hold follow JSON.stringify: an undefined, function or symbol property is
-// left out, and inside an array it becomes null. OpenCode rebuilds the message
-// objects on every call, so the digest must not depend on key order or identity.
-export function canonical(value) {
-  if (value !== null && typeof value === "object" && typeof value.toJSON === "function") {
-    return canonical(value.toJSON());
-  }
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonical(item) ?? "null").join(",")}]`;
-  }
-  const fields = [];
-  for (const key of Object.keys(value).sort()) {
-    const text = canonical(value[key]);
-    if (text !== undefined) fields.push(`${JSON.stringify(key)}:${text}`);
-  }
-  return `{${fields.join(",")}}`;
-}
+import { digest as projectedDigest, frozenDigest as storedDigest } from "./neutral/digest.mjs";
+export { canonical } from "./neutral/digest.mjs";
 
 function pick(object, keys) {
   const out = {};
@@ -91,7 +71,7 @@ export function modelView(message) {
 // SHA-256, as 64 lowercase hex characters, of the canonical form of a message's
 // model view.
 export function digest(message) {
-  return createHash("sha256").update(canonical(modelView(message)), "utf8").digest("hex");
+  return projectedDigest(message, modelView);
 }
 
 // What the model saw of a stored message, as the runner keeps it to check at the next
@@ -100,6 +80,6 @@ export function digest(message) {
 // added for a single model step by a plugin (an effort marker, for example) and is not
 // part of the stored message.
 export function frozenDigest(message) {
-  const parts = Array.isArray(message?.parts) ? message.parts.filter((part) => typeof part?.id === "string") : message?.parts;
-  return digest({ ...message, parts });
+  return storedDigest(message, { project: modelView, parts: (value) => value?.parts,
+    withParts: (value, parts) => ({ ...value, parts }), includePart: (part) => typeof part?.id === "string" });
 }
