@@ -769,16 +769,13 @@ impl Runner {
             state.parts.retain(|(message, _), _| message != mid);
             state.raw.retain(|(message, _), _| message != mid);
             let was_live = was_live || state.parts.len() != parts;
-            // Finished ingestion can overtake queued display posts. Retiring the live
-            // parts must tell readers to use the authoritative body, even when the last
-            // text delta has not reached the module; a removed source has no surviving
-            // body but still needs the reset. A message the module saw start (active,
-            // even before any text part arrived) also resets once, so a reader that began
-            // showing it in progress switches to its stored body. A message with neither
-            // sent readers nothing (a delta needs its part, and late deltas for a finished
-            // message are dropped), so finishing it, or finishing it again when a later
-            // batch reports it once more, sends no reset.
-            if was_live && (message.is_null() || message["info"]["role"] == "assistant") {
+            // A stored message is handed over by its `message_finished` event: a reader
+            // keeps the live words as final until the stored copy replaces them. A reset
+            // here would make readers drop the words first, and the phone would show the
+            // reply vanish for a moment. A removed source has no stored body to take
+            // over, so readers that showed it must drop it. Late deltas for a finished or
+            // removed message are dropped, since a delta needs its live part.
+            if was_live && message.is_null() {
                 let _ = state.sender.send(json!({"type":"display_reset"}));
             }
         }
@@ -1065,11 +1062,11 @@ mod display_state_tests {
         );
     }
 
-    /// Finishing an assistant message resets the live display once, while the message is
-    /// active or has live parts: a second report of the same finished message, or a
-    /// finished message that had neither, sends no reset.
+    /// A stored assistant message hands over by its `message_finished` event, never by a
+    /// reset, so a reader keeps its words until the stored copy replaces them. Only a
+    /// removed source, which leaves no stored body, resets a display that showed it.
     #[tokio::test]
-    async fn a_finished_message_resets_the_display_only_while_it_was_live() {
+    async fn a_stored_message_never_resets_the_display_and_a_removed_one_does() {
         let f = crate::runner::tests::fixture();
         let session = "s";
         let mut frames = {
@@ -1082,12 +1079,24 @@ mod display_state_tests {
         assert_eq!(frames.try_recv().unwrap()["type"], "text_delta");
         let finished = json!({"info":{"id":"m","role":"assistant"}});
         f.runner.finish_display(session, "m", &finished);
-        assert_eq!(frames.try_recv().unwrap()["type"], "display_reset");
-        f.runner.finish_display(session, "m", &finished);
-        f.runner.finish_display(session, "never-live", &finished);
         assert!(
             frames.try_recv().is_err(),
-            "a message holding nothing live reset the display"
+            "a stored message reset the display"
+        );
+        {
+            let mut states = f.runner.live_events.lock().unwrap();
+            states
+                .get_mut(session)
+                .unwrap()
+                .observe(&part("plugin", 2, "removed"));
+        }
+        assert_eq!(frames.try_recv().unwrap()["type"], "text_delta");
+        f.runner.finish_display(session, "m", &Value::Null);
+        assert_eq!(frames.try_recv().unwrap()["type"], "display_reset");
+        f.runner.finish_display(session, "never-live", &Value::Null);
+        assert!(
+            frames.try_recv().is_err(),
+            "a removed message holding nothing live reset the display"
         );
     }
 }

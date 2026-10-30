@@ -182,10 +182,22 @@ async fn replay_bytes(
             event,
             "message_started" | "message_finished" | "tool_started" | "tool_finished"
         ) {
-            assert_eq!(
-                ring(&app),
-                previous,
-                "{sample}:{line_number}: lifecycle event wiped live display"
+            // A finished message sends its words still held for batching and may end
+            // them with `display_end`; no lifecycle event ever drops or replaces what
+            // is on the live display.
+            let now = ring(&app);
+            let before = previous["frames"].as_array().cloned().unwrap_or_default();
+            let after = now["frames"].as_array().cloned().unwrap_or_default();
+            assert!(
+                after.starts_with(&before)
+                    && after[before.len()..].iter().all(|frame| {
+                        event == "message_finished"
+                            && matches!(
+                                frame["frame"]["kind"].as_str(),
+                                Some("display" | "display_end")
+                            )
+                    }),
+                "{sample}:{line_number}: lifecycle event wiped live display: {previous} -> {now}"
             );
         }
         if event == "display_reset" {

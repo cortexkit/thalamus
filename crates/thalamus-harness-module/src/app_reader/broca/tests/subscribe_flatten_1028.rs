@@ -46,8 +46,8 @@ fn the_flatten_samples_are_complete_and_their_checksums_verify() {
     assert_eq!(listed.len(), 8);
 }
 
-/// Before and after the change, each frame keeps the feed, has no display effect, and
-/// normalizes to the same typed event.
+/// Before and after the change, each frame keeps the feed, at most ends its message's
+/// live words, and normalizes to the same typed event.
 #[test]
 fn both_shapes_reach_the_pump_alike() {
     for case in CASES {
@@ -59,7 +59,13 @@ fn both_shapes_reach_the_pump_alike() {
                 normalized["event"]["type"], "message_finished",
                 "{side}.{case}"
             );
-            assert!(display_events::map(&normalized).is_none(), "{side}.{case}");
+            assert!(
+                matches!(
+                    display_events::map(&normalized),
+                    None | Some(display_events::DisplayInput::MessageEnd { .. })
+                ),
+                "{side}.{case}"
+            );
             let source = BrocaSource::new(resolved(), FakeRoute::new());
             assert!(source.observe(frame), "{side}.{case}");
             events.push(normalized["event"].clone());

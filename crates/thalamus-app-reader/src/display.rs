@@ -369,6 +369,9 @@ struct DisplayProjectionState {
     /// The running run's rich UI stamp, set when the run starts and cleared when it
     /// ends, so a later run without one never inherits it.
     rich_ui: Option<Value>,
+    /// The message whose words are the live footer: the last one text was shown for
+    /// and not yet ended.
+    live_mid: Option<String>,
 }
 
 /// Per-session display state, independent of the runner's durable event stream.
@@ -389,6 +392,7 @@ impl DisplayProjection {
                 display_turn_open: false,
                 display_end_emitted: false,
                 rich_ui: None,
+                live_mid: None,
             }),
             display_changed: watch::channel(0).0,
         })
@@ -425,6 +429,7 @@ impl DisplayProjection {
             return;
         }
         state.display_turn_open = true;
+        state.live_mid = Some(chunk.message_id.clone());
         let mut frame = DisplayStreamFrame::from(chunk);
         if let DisplayStreamFrame::Display { rich_ui, .. } = &mut frame {
             rich_ui.clone_from(&state.rich_ui);
@@ -440,7 +445,24 @@ impl DisplayProjection {
             return;
         }
         state.display_turn_open = true;
+        state.live_mid = None;
         state.display_ring.push(DisplayStreamFrame::DisplayGap);
+        drop(state);
+        self.signal_display_changed();
+    }
+
+    /// The runner stored `mid`. When its words are the live footer, an end tells the
+    /// phone they are final: it keeps them until the stored copy lands, where a gap
+    /// would clear them first. The turn stays open for the run's next message. When a
+    /// later message's words already replaced it, nothing is sent: the phone ends a
+    /// message when the next one's text starts, and an end now would end the new one.
+    pub fn end_message(&self, mid: &str) {
+        let mut state = self.state.lock().expect("display projection poisoned");
+        if state.display_end_emitted || state.live_mid.as_deref() != Some(mid) {
+            return;
+        }
+        state.live_mid = None;
+        state.display_ring.push(DisplayStreamFrame::DisplayEnd);
         drop(state);
         self.signal_display_changed();
     }
@@ -453,6 +475,7 @@ impl DisplayProjection {
         }
         state.display_turn_open = false;
         state.display_end_emitted = true;
+        state.live_mid = None;
         state.display_ring.push(DisplayStreamFrame::DisplayEnd);
         drop(state);
         self.signal_display_changed();
@@ -462,6 +485,7 @@ impl DisplayProjection {
         let mut state = self.state.lock().expect("display projection poisoned");
         state.display_turn_open = true;
         state.display_end_emitted = false;
+        state.live_mid = None;
         state.display_ring.push(DisplayStreamFrame::DisplayGap);
         drop(state);
         self.signal_display_changed();

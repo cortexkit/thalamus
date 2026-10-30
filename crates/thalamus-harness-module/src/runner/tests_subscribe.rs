@@ -196,7 +196,7 @@ async fn finished_batches_reconstruct_missing_hook_controls() {
 }
 
 #[tokio::test]
-async fn finished_ingestion_resets_display_before_delayed_event_posts() {
+async fn finished_ingestion_hands_over_without_a_reset_and_drops_delayed_event_posts() {
     let f = active().await;
     let mut live = f.runner.subscribe(&owner(), &json!({})).await.unwrap();
     events(&f, vec![updated(info()), part("text", "text", "")], false).await;
@@ -206,7 +206,8 @@ async fn finished_ingestion_resets_display_before_delayed_event_posts() {
     finished(&f, message).await;
     let frames = f.runner.poll(&mut live).unwrap();
     assert!(names(&frames).contains(&"message_finished"), "{frames:?}");
-    assert!(names(&frames).contains(&"display_reset"), "{frames:?}");
+    // The finish hands the message over; a reset would make readers drop its words.
+    assert!(!names(&frames).contains(&"display_reset"), "{frames:?}");
     events(&f, vec![delta("text", "the whole final answer")], false).await;
     assert!(f.runner.poll(&mut live).unwrap().is_empty());
     let page = f.call(&owner(), "session.read", json!({})).await.unwrap();

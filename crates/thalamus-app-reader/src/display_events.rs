@@ -18,6 +18,11 @@ pub enum DisplayInput {
     RunStart {
         rich_ui: Option<Value>,
     },
+    /// The runner stored this message: its live words are final, and the stored copy
+    /// replaces them once the transcript is read.
+    MessageEnd {
+        mid: String,
+    },
     TurnEnd,
 }
 
@@ -30,6 +35,7 @@ enum Effect {
     Reset,
     Start,
     RunStart,
+    MessageEnd,
     End,
 }
 
@@ -42,7 +48,7 @@ const EVENT_NAMES: &[(&str, &str, Effect)] = &[
     ("display", "display_gap", Effect::Gap),
     ("display", "display_reset", Effect::Reset),
     ("control", "message_started", Effect::Start),
-    ("control", "message_finished", Effect::Ignore),
+    ("control", "message_finished", Effect::MessageEnd),
     ("control", "tool_started", Effect::Ignore),
     ("control", "tool_finished", Effect::Ignore),
     ("control", "run_started", Effect::RunStart),
@@ -99,6 +105,12 @@ pub fn map(envelope: &Value) -> Option<DisplayInput> {
         Effect::RunStart => Some(DisplayInput::RunStart {
             rich_ui: event.get("rich_ui").and_then(crate::broca_entries::rich_ui),
         }),
+        Effect::MessageEnd => {
+            let mid = event.get("mid").and_then(Value::as_str)?;
+            Some(DisplayInput::MessageEnd {
+                mid: mid.to_string(),
+            })
+        }
         Effect::End => Some(DisplayInput::TurnEnd),
     }
 }
@@ -159,6 +171,11 @@ pub(crate) mod test_support {
                 }
                 DisplayInput::RunStart { rich_ui } => {
                     self.projection.start_run(rich_ui);
+                    None
+                }
+                DisplayInput::MessageEnd { mid } => {
+                    self.flush();
+                    self.projection.end_message(&mid);
                     None
                 }
                 DisplayInput::TurnEnd => {
@@ -367,6 +384,54 @@ mod tests {
                 text: "why".into(),
                 part_type: DisplayPartType::Reasoning
             })
+        );
+    }
+
+    /// A stored message ends its live words with `display_end`, never a gap, and the
+    /// run's next message streams on. An end for a message whose words a later message
+    /// already replaced sends nothing, since it would end the new one.
+    #[test]
+    fn a_finished_message_ends_its_words_and_the_next_message_streams_on() {
+        let session = FakeSession::new("ses", 32);
+        let kinds = |session: &FakeSession| -> Vec<String> {
+            serde_json::to_value(session.projection.display_read(Some(0))).unwrap()["frames"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|frame| frame["frame"]["kind"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        session.ingest(json!({"kind":"control","event":{"type":"run_started"}}));
+        session.ingest(delta("step-one", "first answer"));
+        session
+            .ingest(json!({"kind":"control","event":{"type":"message_finished","mid":"step-one"}}));
+        // Step two starts in the same notice as step one's end.
+        session.ingest(delta("step-two", "second"));
+        session
+            .ingest(json!({"kind":"control","event":{"type":"message_finished","mid":"step-one"}}));
+        session.flush();
+        assert_eq!(kinds(&session), ["display", "display_end", "display"]);
+        session
+            .ingest(json!({"kind":"control","event":{"type":"message_finished","mid":"step-two"}}));
+        session.ingest(json!({"kind":"control","event":{"type":"run_finished"}}));
+        assert_eq!(
+            kinds(&session),
+            [
+                "display",
+                "display_end",
+                "display",
+                "display_end",
+                "display_end"
+            ]
+        );
+        // A message that showed no words on the live display ends nothing.
+        let quiet = FakeSession::new("quiet", 8);
+        quiet.ingest(json!({"kind":"control","event":{"type":"run_started"}}));
+        quiet.ingest(json!({"kind":"control","event":{"type":"message_finished","mid":"user"}}));
+        let read = serde_json::to_value(quiet.projection.display_read(Some(0))).unwrap();
+        assert!(
+            read["frames"].as_array().is_none_or(Vec::is_empty) && read.get("frame").is_none(),
+            "a message with no live words sent a frame: {read}"
         );
     }
 
