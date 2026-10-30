@@ -53,6 +53,32 @@ pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {
 }
 
 impl Store {
+    pub(crate) fn publish_billing(
+        &self,
+        billing: &super::super::billing::Billing,
+        done: Option<&str>,
+        clock: &dyn Fn() -> u64,
+    ) -> Result<Option<u64>, Error> {
+        // Serialize the file writer with the same fenced writer used by sessions.
+        // A superseded module cannot replace a newer module's declaration.
+        Ok(self.db.with_conn_fenced(|tx| {
+            let mut query = tx.prepare(
+                "SELECT session_ref, record FROM harness_runner_session ORDER BY session_ref",
+            )?;
+            let sessions = query
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        decode::<super::super::SessionRecord>(&row.get::<_, String>(1)?)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            billing
+                .publish(sessions, done, clock)
+                .map_err(rusqlite::Error::ToSqlConversionFailure)
+        })?)
+    }
+
     pub fn erase_shim(&self, native: Option<&str>) -> Result<(), Error> {
         if let Some(native) = native {
             self.db.with_conn_fenced(|tx| {

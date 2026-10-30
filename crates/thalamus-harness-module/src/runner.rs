@@ -11,6 +11,7 @@
 //! What it declares is exactly what [`describe`] lists. A request for anything else is
 //! refused with the contract's own code, and a refusal writes nothing.
 mod attachments;
+mod billing;
 pub(crate) mod compaction;
 mod compaction_source;
 mod part_identity;
@@ -661,6 +662,7 @@ pub struct Runner {
     ledger: crate::management::SharedLedger,
     host: Arc<dyn host::Host>,
     plans: Option<Arc<dyn Provider>>,
+    billing: std::sync::RwLock<Option<Arc<billing::Billing>>>,
     locks: Mutex<BTreeMap<String, Arc<session_lock::SessionMutex>>>,
     send_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     setup_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -743,6 +745,7 @@ impl Runner {
             ledger,
             host,
             plans,
+            billing: std::sync::RwLock::new(None),
             locks: Mutex::new(BTreeMap::new()),
             send_gates: Mutex::new(BTreeMap::new()),
             setup_gates: Mutex::new(BTreeMap::new()),

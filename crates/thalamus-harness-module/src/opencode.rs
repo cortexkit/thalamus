@@ -66,6 +66,17 @@ pub(crate) fn head_folder(native: &NativeSessionId) -> String {
     format!("launch-head-{}", native.0)
 }
 
+pub(crate) fn worker_directory(root: &std::path::Path) -> std::io::Result<PathBuf> {
+    let directory = root.join("opencode-sessions");
+    std::fs::create_dir_all(&directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(directory)
+}
+
 fn write_attach(
     folder: &std::path::Path,
     endpoint: &runner::ServerEndpoint,
@@ -713,6 +724,17 @@ impl Manager {
             .as_ref()
             .map(|stored| stored.session.host.id.0.clone())
             .unwrap_or_else(|| format!("launch-{:016x}", rand::random::<u64>()));
+        // Only new runner workers use the billing root. Legacy workers and heads
+        // keep their original paths, including paths stored inside OpenCode.
+        let state_dir = match &resumed {
+            Some(stored) => stored.path.clone(),
+            None if runner_session_ref.is_some() && !name.starts_with("launch-head-") => {
+                worker_directory(&self.root)
+                    .map_err(|_| Refusal::HostUnavailable)?
+                    .join(&name)
+            }
+            None => self.root.join(&name),
+        };
         let session_id = resumed
             .as_ref()
             .map(|stored| &stored.session.id)
@@ -789,7 +811,7 @@ impl Manager {
                 .flatten();
             let host_config = host::HostConfig {
                 executable: executable.clone(),
-                state_dir: self.root.join(&name),
+                state_dir: state_dir.clone(),
                 inventory_dir: self.root.join("hosts"),
                 head,
                 plugins: self.config.hosts.plugins.clone(),
@@ -994,7 +1016,7 @@ impl Manager {
                 let stored = delete::StoredSession {
                     session: session.clone(),
                     lane: LANE_NAME.into(),
-                    path: self.root.join(&name),
+                    path: state_dir.clone(),
                 };
                 self.ledger
                     .lock()
@@ -1008,7 +1030,7 @@ impl Manager {
                         project_root: root.to_owned(),
                         lane: LANE_NAME.into(),
                     };
-                    let native_path = self.root.join(&name);
+                    let native_path = state_dir.clone();
                     self.ledger
                         .lock()
                         .map_err(|_| Refusal::TransportUnavailable)?

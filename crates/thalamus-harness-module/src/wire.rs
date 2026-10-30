@@ -331,6 +331,12 @@ pub(crate) fn open_runtime(
                 manager.clone(),
                 plans,
             )?;
+            let routes =
+                crate::compaction::client::SubcRoutes::new(connection_file_path.to_path_buf());
+            runner.enable_billing(
+                root,
+                Some(routes.transport("astrocyte", root.to_path_buf())),
+            )?;
             start_compaction(
                 &runner,
                 manager,

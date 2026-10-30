@@ -352,6 +352,7 @@ pub const RESIZED_IMAGE: &[u8] = b"resized image";
 /// test answers it with [`FakeHost::answer`]; a steer lands at once; a queued prompt
 /// waits in the ledger while a turn runs.
 pub struct FakeHost {
+    pub private_root: Mutex<Option<std::path::PathBuf>>,
     pub held: Mutex<Vec<cortexkit_role_llm_runner::run::HeldCall>>,
     pub files: Mutex<Option<Arc<dyn thalamus_harness_opencode::runner::PromptFiles>>>,
     /// Save every sent image as `RESIZED_IMAGE` in JPEG, as OpenCode does with an image
@@ -435,6 +436,7 @@ pub struct FakeHost {
 impl FakeHost {
     pub fn new(ledger: SharedLedger, provider: Option<Arc<FakeProvider>>) -> Arc<Self> {
         Arc::new(Self {
+            private_root: Mutex::new(None),
             held: Mutex::new(Vec::new()),
             files: Mutex::new(None),
             reencode_images: Mutex::new(false),
@@ -631,6 +633,15 @@ impl Host for FakeHost {
             .as_ref()
             .map(|n| n.0.clone())
             .unwrap_or_else(|| format!("ses_fake{n}"));
+        let host_id = if let Some(root) = self.private_root.lock().unwrap().as_ref() {
+            let name = format!("launch-{native}");
+            let data = root.join(&name).join("data/opencode");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("opencode.db"), b"fake OpenCode database").unwrap();
+            name
+        } else {
+            format!("host-{n}")
+        };
         let model = launch
             .model
             .clone()
@@ -683,7 +694,7 @@ impl Host for FakeHost {
             session: SessionHandle {
                 id: SessionId(id),
                 host: HostHandle {
-                    id: HostId(format!("host-{n}")),
+                    id: HostId(host_id),
                     harness: HarnessIdentity::Opencode,
                 },
                 native_id: NativeSessionId(native),
@@ -1010,6 +1021,12 @@ impl Host for FakeHost {
         }
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(s) = sessions.get_mut(&session.0) {
+            if let Some(root) = self.private_root.lock().unwrap().as_ref() {
+                let path = root.join(format!("launch-{}", s.native));
+                if path.exists() {
+                    std::fs::remove_dir_all(path).unwrap();
+                }
+            }
             s.deleted = true;
             s.rows.clear();
         }

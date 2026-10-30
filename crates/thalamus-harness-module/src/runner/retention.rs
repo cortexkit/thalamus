@@ -16,9 +16,14 @@ impl Runner {
         let pending = self
             .store
             .snapshot(session_ref, |tx| tx.cleanup_pending(&session.lineage))?;
+        let head = session.head
+            || session
+                .host
+                .as_ref()
+                .is_some_and(|host| host.host.id.0.starts_with("launch-head-"));
         // Stop native writers before removing shared content. A failed stop leaves
         // all cleanup receipts pending; the watcher will try again.
-        if pending[2] {
+        if pending[2] && !head {
             if let Some(host) = &session.host {
                 self.host.stop(&session.key, &host.id).await?;
             }
@@ -40,6 +45,19 @@ impl Runner {
             }
         }
         if pending[2] {
+            // Head databases belong to the head. Retire module-owned content, but
+            // never stop or delete a head as part of retention.
+            if head {
+                self.store
+                    .write(session_ref, |tx| tx.cleanup_done(&session.lineage, "host"))?;
+                self.publish_billing(None)?;
+                return Ok(());
+            }
+            // The server has exited. Publish its final state before asking whether
+            // Astrocyte committed a read covering that publication.
+            if !self.billing_permits_delete(session_ref).await? {
+                return Ok(());
+            }
             let deleted = match &session.host {
                 Some(host) => self.host.delete(&session.key, &host.id).await,
                 None => true,
@@ -49,6 +67,7 @@ impl Runner {
                     tx.tombstone_deleted(&session.lineage)?;
                     tx.cleanup_done(&session.lineage, "host")
                 })?;
+                self.publish_billing(None)?;
             }
         }
         Ok(())

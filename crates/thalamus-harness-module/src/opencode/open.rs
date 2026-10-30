@@ -48,7 +48,7 @@ impl Manager {
             || !name.starts_with("launch-")
             || !matches!(components.next(), Some(std::path::Component::Normal(_)))
             || components.next().is_some()
-            || stored.path != self.root.join(name)
+            || !delete::private_path(&self.root, name, &stored.path)
         {
             return Err(Refusal::SessionGone);
         }

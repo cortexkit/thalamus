@@ -165,6 +165,11 @@ impl Effects for Manager {
     }
 }
 
+pub(super) fn private_path(root: &std::path::Path, name: &str, path: &std::path::Path) -> bool {
+    path == root.join(name)
+        || (!name.starts_with("launch-head-") && path == root.join("opencode-sessions").join(name))
+}
+
 fn remove_private_host_state(
     root: &std::path::Path,
     stored: &StoredSession,
@@ -175,7 +180,8 @@ fn remove_private_host_state(
     if !name.starts_with("launch-")
         || !matches!(components.next(), Some(Component::Normal(_)))
         || components.next().is_some()
-        || stored.path != root.join(name)
+        || name.starts_with("launch-head-")
+        || !private_path(root, name, &stored.path)
     {
         return Err("host_history_failed");
     }
@@ -195,7 +201,7 @@ fn remove_private_host_state(
         }
     };
     // Persist the directory removal before committing the host-history step to the ledger.
-    std::fs::File::open(root)
+    std::fs::File::open(stored.path.parent().ok_or("host_history_failed")?)
         .and_then(|directory| directory.sync_all())
         .map_err(|_| "host_history_failed")?;
     Ok(result)

@@ -604,6 +604,9 @@ impl Runner {
                 self.expire(&session_ref, session.clone()).await?;
                 _guard = Some(self.lock(&session_ref).await);
                 if !self.cleanup_complete(&session_ref, &session.lineage)? {
+                    if let Some(done_at_ms) = self.billing_waiting(&session_ref, &session.lineage) {
+                        tracing::info!(target: "runner", session = %session_ref, done_at_ms, "re-admission waits for Astrocyte billing watermark");
+                    }
                     return Err(Refusal::transient("session deletion is still pending"));
                 }
                 record = None;
@@ -1012,6 +1015,7 @@ impl Runner {
                 tx.event(json!({"event": "host_started", "lineage_id": session.lineage}));
                 Ok(())
             })?;
+            self.publish_billing(None)?;
             if let Err(failure) = self
                 .ensure_setup_guarded(session_ref, &mut session, guard)
                 .await?
@@ -1468,6 +1472,7 @@ impl Runner {
             }
             Ok(())
         })?;
+        self.publish_billing(None)?;
         // The conformance kit's Admitted and SendRecorded crash points both fire here:
         // after the transaction above has durably written the session, this send and its
         // run, and before the prompt is handed to the host. A crash here must leave the
