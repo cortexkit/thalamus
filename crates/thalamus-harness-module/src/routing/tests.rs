@@ -1,0 +1,265 @@
+use super::*;
+
+pub(crate) struct Fake {
+    pub calls: Mutex<Vec<(String, String, Value)>>,
+    pub answer: Mutex<Result<Value, Value>>,
+    pub module: Mutex<Option<String>>,
+    changed: tokio::sync::Notify,
+}
+impl Fake {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(vec![]),
+            answer: Mutex::new(Ok(
+                json!({"account":{"account_id":"a","credential_id":"c"}}),
+            )),
+            module: Mutex::new(Some("router".into())),
+            changed: tokio::sync::Notify::new(),
+        })
+    }
+    pub(crate) async fn observations(&self, count: usize) -> Vec<Value> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let changed = self.changed.notified();
+                let calls: Vec<_> = self
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, method, _)| method == "route.account_observe")
+                    .map(|(_, _, params)| params.clone())
+                    .collect();
+                if calls.len() >= count {
+                    return calls;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("routing observations arrived")
+    }
+}
+#[async_trait]
+impl Provider for Fake {
+    async fn discover(&self) -> Option<String> {
+        self.module.lock().unwrap().clone()
+    }
+    async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((module.into(), method.into(), params));
+        self.changed.notify_one();
+        if method == "route.account_observe" {
+            Ok(json!({"observation":{"duplicate":false}}))
+        } else {
+            self.answer.lock().unwrap().clone()
+        }
+    }
+}
+
+#[tokio::test]
+async fn account_for_sends_session_and_fresh_admissions_without_a_caller() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    for _ in 0..2 {
+        assert_eq!(
+            relay
+                .account_for("session-ref", "run", "anthropic", "opus", || 100)
+                .await,
+            json!({"account_id":"a","credential_id":"c"})
+        );
+    }
+    let calls = fake.calls.lock().unwrap();
+    for (module, method, params) in calls.iter() {
+        assert_eq!(module, "router");
+        assert_eq!(method, "route.account_for");
+        assert_eq!(params["provider"], "anthropic");
+        assert_eq!(params["model"], "opus");
+        assert_eq!(params["conversation_key"], "session-ref");
+        assert_eq!(params.as_object().unwrap().len(), 4);
+        uuid::Uuid::parse_str(params["admission_id"].as_str().unwrap()).unwrap();
+    }
+    assert_ne!(calls[0].2["admission_id"], calls[1].2["admission_id"]);
+}
+
+#[tokio::test]
+async fn account_hold_maps_last_admitted_account_and_remaining_time() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    relay
+        .account_for("s", "r", "anthropic", "opus", || 100)
+        .await;
+    *fake.answer.lock().unwrap() = Err(json!({"code":"account_hold","detail":{"until_ms":5100}}));
+    assert_eq!(
+        relay
+            .account_for("s", "r", "anthropic", "opus", || 100)
+            .await,
+        json!({"account_id":"a","credential_id":"c","hold":{"retry_after_ms":5000}})
+    );
+    assert_eq!(
+        relay
+            .account_for("other", "r", "anthropic", "opus", || 100)
+            .await,
+        Value::Null
+    );
+    assert_eq!(
+        relay
+            .account_for("s", "r", "anthropic", "opus", || 6000)
+            .await["hold"]["retry_after_ms"],
+        0
+    );
+}
+
+#[tokio::test]
+async fn every_other_refusal_and_discovery_failure_falls_back() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    relay
+        .account_for("s", "r", "anthropic", "opus", || 100)
+        .await;
+    for code in [
+        "account_selection_disabled",
+        "account_pool_exhausted",
+        "account_not_authorized",
+        "unknown",
+        "auth_required",
+        "account_quota_unknown",
+        "account_pool_reserve_limited",
+        "account_selection_unavailable",
+        "admission_conflict",
+        "pin_generation_conflict",
+        "invalid_request",
+        "unknown_decision",
+    ] {
+        *fake.answer.lock().unwrap() =
+            Err(json!({"code":code,"detail":{"until_ms":5100,"reset_at_ms":5100}}));
+        assert_eq!(
+            relay
+                .account_for("s", "r", "anthropic", "opus", || 100)
+                .await,
+            Value::Null,
+            "{code}"
+        );
+    }
+    *fake.answer.lock().unwrap() = Err(Value::Null);
+    assert_eq!(
+        relay
+            .account_for("s", "r", "anthropic", "opus", || 100)
+            .await,
+        Value::Null
+    );
+    *fake.module.lock().unwrap() = None;
+    assert_eq!(
+        relay
+            .account_for("s", "r", "anthropic", "opus", || 100)
+            .await,
+        Value::Null
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn provider_timeout_falls_back() {
+    struct Hung;
+    #[async_trait]
+    impl Provider for Hung {
+        async fn discover(&self) -> Option<String> {
+            std::future::pending().await
+        }
+        async fn call(&self, _: &str, _: &str, _: Value) -> Result<Value, Value> {
+            unreachable!()
+        }
+    }
+    let relay = Relay::new(Arc::new(Hung));
+    assert_eq!(
+        relay
+            .account_for("s", "r", "anthropic", "opus", || 100)
+            .await,
+        Value::Null
+    );
+}
+
+#[tokio::test]
+async fn served_maps_both_observations_preserves_headers_and_repeat_event_ids() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    relay
+        .account_for("s", "r", "anthropic", "opus", || 100)
+        .await;
+    let report = json!({"account_id":"a","credential_id":"c","outcome":"served","headers":{"Anthropic-Ratelimit-Future":"  raw ","X-Unknown":"UNCHANGED"}});
+    relay.report("s", 7, &report);
+    relay.report("s", 7, &report);
+    let observations = fake.observations(4).await;
+    assert_eq!(observations[0]["kind"], "admission_started");
+    assert_eq!(observations[0]["run_id"], "r");
+    assert_eq!(observations[1]["kind"], "attempt");
+    assert_eq!(
+        observations[1]["upstream_origin"],
+        "https://api.anthropic.com"
+    );
+    assert_eq!(
+        observations[1]["headers"],
+        json!({"anthropic-ratelimit-future":"  raw ","x-unknown":"UNCHANGED"})
+    );
+    assert_ne!(observations[0]["event_id"], observations[1]["event_id"]);
+    assert_eq!(observations[0], observations[2]);
+    assert_eq!(observations[1], observations[3]);
+    let calls = fake.calls.lock().unwrap();
+    assert_eq!(observations[0]["admission_id"], calls[0].2["admission_id"]);
+}
+
+#[tokio::test]
+async fn exhausted_maps_all_windows_and_optional_reset() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    relay
+        .account_for("s", "r", "anthropic", "opus", || 100)
+        .await;
+    for (seq, window) in ["5h", "7d", "FaBlE"].into_iter().enumerate() {
+        relay.report(
+            "s",
+            seq as u64 + 1,
+            &json!({"account_id":"a","outcome":"exhausted","window":window,"resets_at":9000}),
+        );
+    }
+    relay.report(
+        "s",
+        4,
+        &json!({"account_id":"a","outcome":"exhausted","window":"7d"}),
+    );
+    let o = fake.observations(4).await;
+    for entry in &o {
+        assert_eq!(entry["kind"], "account_limit_exhausted");
+        assert!(entry["admission_id"].is_string());
+    }
+    assert_eq!(o[0]["limit_window"], "five_hour");
+    assert_eq!(o[1]["limit_window"], "seven_day");
+    assert!(o[0].get("pool").is_none());
+    assert!(o[1].get("pool").is_none());
+    assert_eq!(o[2]["limit_window"], "seven_day");
+    assert_eq!(o[2]["pool"], "fable");
+    assert_eq!(o[2]["resets_at_ms"], 9000);
+    assert_eq!(o[2]["resets_at_source"], "header");
+    assert!(o[3].get("resets_at_ms").is_none());
+    assert!(o[3].get("resets_at_source").is_none());
+}
+
+#[tokio::test]
+async fn auth_failed_sends_nothing_and_unknown_origins_keep_attempts() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    relay
+        .account_for("s", "r", "future-provider", "m", || 100)
+        .await;
+    relay.report("s", 1, &json!({"account_id":"a","outcome":"auth_failed"}));
+    relay.report(
+        "s",
+        2,
+        &json!({"account_id":"a","outcome":"served","headers":{}}),
+    );
+    let o = fake.observations(2).await;
+    assert_eq!(o.len(), 2);
+    assert_eq!(o[0]["kind"], "admission_started");
+    assert_eq!(o[1]["kind"], "attempt");
+    assert!(o[1].get("upstream_origin").is_none());
+}

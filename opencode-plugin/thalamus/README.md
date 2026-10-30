@@ -30,6 +30,20 @@ session's plugin admission is recorded. The tests here establish the loaded
 plugin fence, not the future runner's outer admission check. Other OpenCode
 1.x versions are unverified; OpenCode 2.0.26 uses the separate entry below.
 
+## Account routing relay
+
+Bridge setup installs `globalThis[Symbol.for("cortexkit.routing")]` for auth plugins
+that look it up at account-choice time. Calling it with an admitted runner-managed
+session id returns `{ accountFor, report }`; any other session returns `null`.
+`accountFor({provider, modelId})` resolves to an account choice or `null` within
+two seconds, including on refusal or transport failure. `report` is fire-and-forget
+and never throws. Both use the private bridge credential and the admitted session.
+The module relays account observations and releases admissions when their run ends.
+The module manifest intentionally omits `role_declarations["routing/v1"].runner`,
+which tells routing which wire APIs and authentication methods a runner supports.
+Until those names are agreed and the declaration is added, routing's
+`account_not_authorized` refusal yields `null` and auth plugins keep their own choice.
+
 ## OpenCode 2 entry
 
 OpenCode **2.0.26** refuses the function export above and then keeps running

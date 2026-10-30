@@ -228,6 +228,7 @@ impl Launch {
     }
 }
 struct State {
+    runner: std::sync::RwLock<std::sync::Weak<crate::runner::Runner>>,
     launches: Mutex<BTreeMap<String, Arc<Mutex<LaunchState>>>>,
     health: Arc<Health>,
     observations: mpsc::Sender<(Runner, SessionHandle, Value)>,
@@ -251,6 +252,7 @@ impl Bridge {
     /// Attach both managed-session lanes together: the system hook and the async window
     /// transport must address the same runner, including after a runner is reopened.
     pub(crate) fn set_runner(&self, runner: &Arc<crate::runner::Runner>) {
+        *self.state.runner.write().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(runner);
         self.set_window_ingest(Arc::new(Arc::downgrade(runner)));
         self.set_step_hook(Arc::new(crate::runner::compaction::Steps(Arc::downgrade(
             runner,
@@ -355,6 +357,7 @@ impl Bridge {
         let url = format!("http://{}", listener.local_addr()?);
         let (observations, mut rx) = mpsc::channel::<(Runner, SessionHandle, Value)>(64);
         let state = Arc::new(State {
+            runner: Default::default(),
             launches: Mutex::new(BTreeMap::new()),
             health,
             observations,
@@ -611,6 +614,11 @@ async fn dispatch(
             .await
             .map(BodyExt::boxed);
     }
+    if path == "/bridge/v2/routing" {
+        return routing::exchange(&state, &launch, value)
+            .await
+            .map(BodyExt::boxed);
+    }
     if path.starts_with("/bridge/v2/native-tools/") {
         return native_exchange(&state.shim_v4, &launch, &path, value)
             .await
@@ -619,6 +627,7 @@ async fn dispatch(
     handle(&state, &launch, &path, value).map(BodyExt::boxed)
 }
 
+mod routing;
 pub mod shim;
 pub mod shim_v4;
 pub mod tool_gate;

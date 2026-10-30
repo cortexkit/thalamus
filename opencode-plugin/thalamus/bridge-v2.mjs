@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { installRouting } from "./routing.mjs";
 import { QUEUE_CAPACITY, SESSION_CAPACITY } from "./bridge.mjs";
 import { nativeToolsV2 } from "./native-tools-v2.mjs";
 import {
@@ -53,6 +54,7 @@ export function createBridgeV2({ env = process.env, now = () => performance.now(
     // fails to load, so a bad launch must refuse from inside the hooks instead.
   }
   const sessions = new Map();
+  installRouting({ settings, sessions, now });
   const queue = [];
   const waiters = [];
   let active = false;
@@ -89,6 +91,7 @@ export function createBridgeV2({ env = process.env, now = () => performance.now(
         if (reply.decision !== "allow") {
           throw failure(reply.decision === "deny" ? "denied" : "invalid_reply");
         }
+        state.runnerManaged = reply.runner_managed === true;
         state.admitted = true;
       })().finally(() => { state.pending = null; });
     }

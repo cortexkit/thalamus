@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const files = [
-  "index.mjs", "bridge.mjs", "transport.mjs", "native-tools.mjs", "opencode-title.mjs", "check.mjs",
+  "index.mjs", "bridge.mjs", "transport.mjs", "routing.mjs", "native-tools.mjs", "opencode-title.mjs", "check.mjs",
   "server.mjs", "bridge-v2.mjs", "native-tools-v2.mjs",
   "test/helpers.mjs", "test/unit.test.mjs", "test/native-tools.test.mjs", "test/transport.test.mjs",
   "test/helpers-v2.mjs", "test/bridge-v2.test.mjs", "test/native-tools-v2.test.mjs",

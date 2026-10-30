@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { installRouting } from "./routing.mjs";
 import { nativeTools } from "./native-tools.mjs";
 import { createShim } from "./shim/index.mjs";
 import { createCost } from "./shim/cost.mjs";
@@ -57,6 +58,7 @@ export function createBridge({ env = process.env, now = () => performance.now(),
     // Keep refusal hooks installed when the private launch settings are invalid.
   }
   const sessions = new Map();
+  installRouting({ settings, sessions, now });
   const queue = [];
   const waiters = [];
   let active = false;

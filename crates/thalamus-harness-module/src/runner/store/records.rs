@@ -124,6 +124,15 @@ impl Tx<'_> {
         let raw = encode(&value)?;
         self.tx.execute("INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary) VALUES (?1,?2,COALESCE((SELECT seq FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2),(SELECT COALESCE(MAX(seq),0)+1 FROM harness_runner_run WHERE session_ref=?1)),?3,?3) ON CONFLICT(session_ref,run_id) DO UPDATE SET record=excluded.record,summary=excluded.summary",params![self.session_ref,id,raw])?;
         written(Kind::Run);
+        // Release the run's account admissions only after the terminal state commits.
+        // Collecting here covers completion, cancellation, history lineage changes
+        // and host shutdown, regardless of which runner path ends the run.
+        if value["state"]
+            .as_str()
+            .is_some_and(|state| !matches!(state, "pending" | "active"))
+        {
+            self.finished_runs.borrow_mut().insert(id.to_owned());
+        }
         Ok(())
     }
 

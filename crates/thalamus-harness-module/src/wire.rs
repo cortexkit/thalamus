@@ -331,6 +331,11 @@ pub(crate) fn open_runtime(
                 manager.clone(),
                 plans,
             )?;
+            runner.set_routing(crate::routing::Relay::live(
+                connection_file_path.to_path_buf(),
+                root.to_path_buf(),
+                nonce,
+            ));
             start_compaction(
                 &runner,
                 manager,

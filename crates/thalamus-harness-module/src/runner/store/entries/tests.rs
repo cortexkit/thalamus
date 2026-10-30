@@ -560,7 +560,7 @@ fn page_catalog_active_lineage_and_summary_share_one_snapshot() {
         assert_eq!(before["lineage"], "old");
         let write_tx = writer.transaction()?;
         {
-            let tx = Tx { tx: &write_tx, session_ref: "session", events: Vec::new(), high_water: None, lifetime_changed: Default::default() };
+                let tx = Tx { tx: &write_tx, session_ref: "session", events: Vec::new(), finished_runs: Default::default(), high_water: None, lifetime_changed: Default::default() };
             tx.create_lineage("new")?;
             tx.append_entries("new", &[input("new", &raw("new", 200))], SourceCheckpoint::default())?;
             tx.tx.execute("UPDATE harness_runner_session SET record='{\"lineage\":\"new\",\"history\":[]}'", [])?;

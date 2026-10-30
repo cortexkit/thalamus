@@ -42,6 +42,7 @@ pub mod opencode;
 pub mod opencode_rows;
 pub mod removals;
 pub mod restore_install;
+mod routing;
 pub mod runner;
 pub mod session_events;
 mod spool_digest;
