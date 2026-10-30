@@ -39,9 +39,9 @@ use tokio::sync::broadcast;
 
 use super::{resolve::SessionRef, send_store::Receipts};
 
-/// A worker steer that no run takes within this long expires and is never written:
-/// a message meant for the run in flight makes no sense in a later one.
-pub const WORKER_STEER_EXPIRY: Duration = Duration::from_secs(60);
+/// Only a backstop if the runner cannot retract: the follower normally withdraws
+/// a worker steer when its target run ends, not while a long tool call is running.
+pub const WORKER_STEER_EXPIRY: Duration = Duration::from_secs(30 * 60);
 
 /// How often a held worker steer is checked until it lands or expires.
 pub const FOLLOW_INTERVAL: Duration = Duration::from_secs(5);
@@ -66,6 +66,8 @@ pub const HOLD_EXPIRED: &str = "hold_expired";
 pub const SESSION_ENDED: &str = "session_ended";
 /// A head send that ended undelivered for a reason the runner didn't name.
 pub const NOT_SENT_REASON: &str = "not_sent";
+/// A worker steer withdrawn because the run it was sent into is no longer active.
+pub const RUN_ENDED: &str = "run_ended";
 
 /// Rows resumed per recovery sweep, oldest deadline first.
 pub const RECOVERY_BATCH: usize = 64;
@@ -458,11 +460,17 @@ impl Sender {
         };
         // A steer the runner holds for its next boundary answers `pending`; one it
         // already rendered answers the run's state with `delivered`.
-        let held = follow_until.filter(|_| reply.state == states::PENDING && !settled(&reply));
+        let held = follow_until
+            .as_ref()
+            .filter(|_| reply.state == states::PENDING && !settled(&reply))
+            .map(|(until, _)| *until);
         // What the follower watches until the message is stored: a held worker steer
-        // until its expiry, and a head send for as long as the runner holds it.
+        // until its run ends, and a head send for as long as the runner holds it.
         let follow = match follow_until {
-            Some(_) => held.map(|until| Follow::Steer { until }),
+            Some((_, run_id)) => held.map(|until| Follow::Steer {
+                until,
+                run_id: Some(run_id),
+            }),
             None => (head_reply_fate(&reply) == Fate::Waiting).then(|| Follow::Head {
                 give_up_at: (self.clock)().saturating_add(HEAD_HOLD.as_millis() as i64),
             }),
@@ -473,19 +481,32 @@ impl Sender {
             let mode = requested.as_str();
             let now = (self.clock)();
             let sid = send_id.clone();
-            let queued = follow.map(|_| super::send_queue::Queued {
+            let run_id = match &follow {
+                Some(Follow::Steer { run_id, .. }) => run_id.clone(),
+                _ => None,
+            };
+            let queued = follow.as_ref().map(|_| super::send_queue::Queued {
                 session: session.clone(),
                 client_message_id: id.clone(),
                 harness: request.harness.clone(),
                 send_id: sid.clone(),
                 accepted_at: now,
-                steer_until: match follow {
-                    Some(Follow::Steer { until }) => Some(until),
+                steer_until: match &follow {
+                    Some(Follow::Steer { until, .. }) => Some(*until),
                     _ => None,
                 },
             });
             tokio::task::spawn_blocking(move || {
-                receipts.record(&session, &id, &digest, mode, &sid, &row, held, now)?;
+                receipts.record(
+                    &session,
+                    &id,
+                    &digest,
+                    mode,
+                    &sid,
+                    &row,
+                    held.zip(run_id.as_deref()),
+                    now,
+                )?;
                 if let Some(queued) = queued {
                     receipts.queue().queue(&queued)?;
                 }
@@ -524,16 +545,16 @@ impl Sender {
     }
 
     /// A worker message joins the run in progress or is refused at once: the
-    /// session head says whether a run is active. The steer expires
-    /// [`WORKER_STEER_EXPIRY`] from now if no run step takes it. The inner `Err`
-    /// is a call that did not reach the runner.
+    /// session head names the active run. Its lifetime bounds the steer; expiry
+    /// after [`WORKER_STEER_EXPIRY`] is only a backstop. The inner `Err` is a call
+    /// that did not reach the runner.
     #[allow(clippy::type_complexity)]
     async fn worker_steer(
         &self,
         target: &dyn SendTarget,
         request: &SendRequest,
         head: &Value,
-    ) -> Result<Result<(String, Value, Option<i64>), String>, SendRefusal> {
+    ) -> Result<Result<(String, Value, Option<(i64, String)>), String>, SendRefusal> {
         // A held worker steer is followed across restarts from its stored row, which
         // names the session but not its harness, so recovery could only reopen a Broca
         // worker. Until the row carries the harness, other harnesses' workers refuse.
@@ -555,6 +576,13 @@ impl Sender {
                 "the worker has no run in progress; a message to a worker can only join a running turn",
             ));
         }
+        let run_id = head["last_run_state"]["run_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                SendRefusal::new("invalid_provider_reply", "active worker head has no run_id")
+            })?
+            .to_owned();
         let send_id = runner_send_id(target.reference(), request, Role::Worker);
         let expires = (self.clock)().saturating_add(WORKER_STEER_EXPIRY.as_millis() as i64);
         let steer = Planned::Order(
@@ -562,7 +590,7 @@ impl Sender {
         );
         let body = runner_body(request, &send_id, &steer);
         match target.call("session.send", body).await {
-            Ok(reply) => Ok(Ok((send_id, reply, Some(expires)))),
+            Ok(reply) => Ok(Ok((send_id, reply, Some((expires, run_id))))),
             Err(RunnerError::Unreachable(message)) => Ok(Err(message)),
             Err(RunnerError::Refused {
                 code,
@@ -572,8 +600,8 @@ impl Sender {
         }
     }
 
-    /// Follow a held worker steer until it lands or expires, asking the runner with
-    /// `send.status`, which reads the send's durable fate and never acts on it.
+    /// Follow a held worker steer until it lands or its target run ends. A pending
+    /// steer is retracted when that run ends, so it cannot join a later turn.
     ///
     /// Before the deadline an unanswered check just waits for the next one. After
     /// it, the send is settled from one answer: delivered keeps the first receipt,
@@ -609,10 +637,13 @@ impl Sender {
         let mut tasks = self.tasks.lock().expect("follow tasks");
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
-            let settle_after = match follow {
-                Follow::Steer { until } => until.saturating_add(SETTLE_GRACE.as_millis() as i64),
-                Follow::Head { give_up_at } => give_up_at,
+            let settle_after = match &follow {
+                Follow::Steer { until, .. } => {
+                    until.saturating_add(SETTLE_GRACE.as_millis() as i64)
+                }
+                Follow::Head { give_up_at } => *give_up_at,
             };
+            let mut retractable = None;
             // A row recovered after its deadline is settled at once.
             let mut wait = clock() <= settle_after;
             loop {
@@ -624,8 +655,28 @@ impl Sender {
                 let answer = target
                     .call("send.status", json!({"send_id": send_id}))
                     .await;
-                let fate = match follow {
-                    Follow::Steer { .. } => steer_fate(answer, past),
+                let fate = match &follow {
+                    Follow::Steer { run_id, .. } => {
+                        let submission = answer
+                            .as_ref()
+                            .ok()
+                            .and_then(|reply| reply["submission_id"].as_str())
+                            .map(str::to_owned);
+                        match steer_fate(answer, past) {
+                            Fate::Waiting => {
+                                pending_steer_fate(
+                                    target.as_ref(),
+                                    &send_id,
+                                    run_id.as_deref(),
+                                    submission.as_deref(),
+                                    &mut retractable,
+                                    past,
+                                )
+                                .await
+                            }
+                            fate => fate,
+                        }
+                    }
                     Follow::Head { .. } => match head_fate(answer.as_ref()) {
                         Fate::Waiting if past => Fate::Unsent(HOLD_EXPIRED.into()),
                         fate => fate,
@@ -654,7 +705,12 @@ impl Sender {
                         }
                         Some(None)
                     }
-                    Fate::Unsent(reason) => Some(Some(reason.clone())),
+                    Fate::Unsent(reason) => {
+                        if matches!(follow, Follow::Steer { .. }) {
+                            settle(&receipts, &session, client_message_id.as_deref(), None).await;
+                        }
+                        Some(Some(reason.clone()))
+                    }
                     Fate::Unanswered if past => break,
                     Fate::Waiting | Fate::Unanswered => None,
                 };
@@ -715,6 +771,7 @@ impl Sender {
                 row.send_id,
                 Follow::Steer {
                     until: row.follow_until,
+                    run_id: row.run_id,
                 },
             );
         }
@@ -786,10 +843,10 @@ impl Sender {
 }
 
 /// What a follower watches a send for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Follow {
-    /// A held worker steer, until its expiry.
-    Steer { until: i64 },
+    /// A held worker steer, bound to its run (absent only for legacy receipts).
+    Steer { until: i64, run_id: Option<String> },
     /// A head send, for as long as the runner holds it, and at most until
     /// `give_up_at`, after which a send still waiting is listed as unsent.
     Head { give_up_at: i64 },
@@ -812,6 +869,15 @@ fn steer_fate(answer: Result<Value, RunnerError>, past: bool) -> Fate {
     match answer {
         Ok(reply) => match serde_json::from_value::<SendReply>(reply) {
             Ok(reply) if reply.state == states::EXPIRED => Fate::Expired,
+            Ok(reply) if reply.state == "retracted" => Fate::Unsent(RUN_ENDED.into()),
+            Ok(reply)
+                if matches!(
+                    reply.state.as_str(),
+                    states::SUPERSEDED | states::TEMPLATE_PART_GONE
+                ) =>
+            {
+                Fate::Unsent(reply.state)
+            }
             Ok(reply) if reply.state != states::PENDING || settled(&reply) => Fate::Delivered,
             Ok(_) if past => Fate::Expired,
             Ok(_) => Fate::Waiting,
@@ -823,6 +889,69 @@ fn steer_fate(answer: Result<Value, RunnerError>, past: bool) -> Fate {
         {
             Fate::Expired
         }
+        Err(_) => Fate::Unanswered,
+    }
+}
+
+/// A pending steer may only join the run observed at send time. Retract serializes
+/// with delivery; if delivery won, its durable status, not the retract reply,
+/// decides whether the phone may show it as delivered.
+async fn pending_steer_fate(
+    target: &dyn SendTarget,
+    send_id: &str,
+    run_id: Option<&str>,
+    submission_id: Option<&str>,
+    retractable: &mut Option<bool>,
+    past: bool,
+) -> Fate {
+    let Some(run_id) = run_id else {
+        // Older receipts do not identify a run, so only their expiry is safe.
+        return Fate::Waiting;
+    };
+    let Ok(head) = target.call("session.head", json!({})).await else {
+        return Fate::Unanswered;
+    };
+    if serde_json::from_value::<HeadMeta>(head.clone()).is_err() {
+        return Fate::Unanswered;
+    }
+    if head["last_run_state"]["run_id"] == run_id
+        && head["last_run_state"]["state"] == cortexkit_role_llm_runner::run::states::ACTIVE
+    {
+        return Fate::Waiting;
+    }
+    if retractable.is_none() {
+        let Ok(describe) = target.call("role.describe", json!({})).await else {
+            return Fate::Unanswered;
+        };
+        let Some(groups) = describe["capabilities"].as_array() else {
+            return Fate::Unanswered;
+        };
+        let supported = groups
+            .iter()
+            .any(|group| group == cortexkit_role_llm_runner::capabilities::RETRACT);
+        *retractable = Some(supported);
+        if !supported {
+            tracing::warn!(target: "app_send", reason = "retract_unsupported", %send_id, %run_id,
+                "worker steer cannot be withdrawn at run end; waiting for backstop expiry");
+        }
+    }
+    if *retractable == Some(false) {
+        return Fate::Waiting;
+    }
+    let Some(submission_id) = submission_id else {
+        return Fate::Unanswered;
+    };
+    match target
+        .call("session.retract", json!({"submission_id": submission_id}))
+        .await
+    {
+        Ok(reply) if reply == "retracted" => Fate::Unsent(RUN_ENDED.into()),
+        Ok(_) | Err(RunnerError::Refused { .. }) => steer_fate(
+            target
+                .call("send.status", json!({"send_id": send_id}))
+                .await,
+            past,
+        ),
         Err(_) => Fate::Unanswered,
     }
 }
