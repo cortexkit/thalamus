@@ -1,11 +1,20 @@
 //! Pi extraction consumes llm-runner's `served_body`: the journal row with its
 //! model-visible content already edited by the active path's context edits.
 use super::{DecodedEntry, EntryCodec, NativePart};
-use crate::compaction::{opencode::MessageFacts, pi};
-use crate::runner::{media::StoredPart, usage::EntryFacts};
+use crate::compaction::{
+    opencode::{AssistantFacts, MessageFacts},
+    pi,
+};
+use crate::runner::{
+    media::{json_path, MediaPart, StoredPart},
+    usage::EntryFacts,
+};
 use cortexkit_role_llm_runner::run::StepUsage;
 use serde_json::Value;
-use thalamus_runner_core::{compaction::contract::digest::content_digest, media::Described};
+use thalamus_runner_core::{
+    compaction::contract::digest::content_digest,
+    media::{self, Described, Payload},
+};
 
 pub(super) struct Pi;
 
@@ -21,12 +30,18 @@ impl EntryCodec for Pi {
             .and_then(|stamp| async_nats::datetime::parse_rfc3339(stamp).ok())
             .and_then(|stamp| {
                 u64::try_from(stamp.unix_timestamp_nanos().div_euclid(1_000_000)).ok()
-            })
-            .unwrap_or(0);
+            });
+        let assistant = role == Some("assistant");
+        let message = &value["message"];
+        let stop = assistant.then(|| message["stopReason"].as_str()).flatten();
+        let errored = matches!(stop, Some("error" | "aborted"));
+        let usage = usage(value);
         DecodedEntry {
             codec: &Pi,
             value,
-            mid: value["id"].as_str(),
+            // Leave mid unset for an invalid timestamp so ingest refuses the row
+            // instead of accepting it with a fabricated epoch timestamp.
+            mid: created.and_then(|_| value["id"].as_str()),
             role,
             // Pi's parentId may identify a control row, so leave parent_mid
             // unset. Protocol-4 batch items, not journal tree links, supply the
@@ -49,32 +64,46 @@ impl EntryCodec for Pi {
                     })
                     .collect()
             }),
-            // Pi has no OpenCode user row attributing a native marker, working-
-            // directory metadata or OpenCode-formatted context overflow error. Usage,
-            // assistant run summaries and size estimates need Pi-specific handling;
-            // leave them unreported rather than applying OpenCode's defaults.
             compaction_facts: MessageFacts {
                 prompt: role == Some("user"),
                 settled,
+                assistant: assistant.then(|| AssistantFacts {
+                    ends_run: stop.is_some_and(|stop| stop != "toolUse"),
+                    sends_tool_call: message["content"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "toolCall")),
+                }),
+                reading: usage.and_then(|(input, read, write, _)| {
+                    input
+                        .checked_add(read)?
+                        .checked_add(write)
+                        .filter(|n| *n > 0)
+                }),
+                usage,
                 ..MessageFacts::default()
             },
             // OpenCode output-field/character shapes don't describe Pi content.
-            // Pi's payload and reasoning descriptors are added separately.
             part_shapes: Vec::new(),
-            // Identity is known; Pi stop reasons, tool-result pairing, model and
-            // usage reporting are not OpenCode's run-summary rules.
             run_facts: EntryFacts {
-                assistant: role == Some("assistant"),
-                errored: false,
-                finish: None,
-                step: false,
-                completed_step: false,
-                provider: String::new(),
-                model: String::new(),
+                assistant,
+                errored,
+                finish: stop.map(|stop| {
+                    match stop {
+                        "toolUse" => "tool-calls",
+                        "maxTokens" => "length",
+                        "aborted" => "error",
+                        other => other,
+                    }
+                    .to_owned()
+                }),
+                step: assistant && stop.is_some(),
+                completed_step: assistant && stop.is_some() && !errored,
+                provider: message["provider"].as_str().unwrap_or_default().to_owned(),
+                model: message["model"].as_str().unwrap_or_default().to_owned(),
                 variant: None,
-                usage: StepUsage::unreported(),
+                usage: step_usage(usage, message),
             },
-            created,
+            created: created.unwrap_or(0),
             settled,
         }
     }
@@ -87,10 +116,25 @@ impl EntryCodec for Pi {
             .iter()
             .map(|(key, part)| (key.clone(), part))
             .collect();
-        // Part digests and tag kinds are ready here. Media, argument and reasoning
-        // payload references need Pi-specific JSON pointers; leave them inline
-        // until the Pi descriptor adapter supplies those pointers.
-        let described = Described::intake(&exposed, &borrowed, Vec::new())?;
+        let payloads = payloads(&exposed);
+        let media = payloads
+            .iter()
+            .filter_map(|payload| match &payload.reference {
+                media::Reference::MediaRef {
+                    mime,
+                    byte_size,
+                    sha256,
+                    ..
+                } => Some(MediaPart {
+                    path: json_path(&payload.pointer),
+                    mime: mime.clone(),
+                    size: *byte_size,
+                    sha256: sha256.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        let described = Described::intake(&exposed, &borrowed, payloads)?;
         let stored = described
             .part_digests
             .iter()
@@ -107,6 +151,135 @@ impl EntryCodec for Pi {
                 }),
             })
             .collect();
-        Ok((described, stored, Vec::new()))
+        Ok((described, stored, media))
     }
 }
+
+/// Pi reports a complete four-count reading or no reading at all. Zero cache
+/// counts are valid, but an all-zero response is Pi's unreported usage sentinel.
+fn usage(row: &Value) -> Option<(u64, u64, u64, u64)> {
+    (pi::role(row) == Some("assistant")).then_some(())?;
+    let usage = &row["message"]["usage"];
+    let input = usage["input"].as_u64()?;
+    let read = usage["cacheRead"].as_u64()?;
+    let write = usage["cacheWrite"].as_u64()?;
+    let output = usage["output"].as_u64()?;
+    (input != 0 || read != 0 || write != 0 || output != 0).then_some((input, read, write, output))
+}
+
+fn step_usage(counts: Option<(u64, u64, u64, u64)>, message: &Value) -> StepUsage {
+    let mut usage = StepUsage::unreported();
+    if let Some((input, read, write, output)) = counts {
+        usage.input_tokens = Some(input);
+        usage.cached_input_tokens = Some(read);
+        usage.cache_write_tokens = Some(write);
+        usage.output_tokens = Some(output);
+        usage.reasoning_tokens = message["usage"]["reasoning"].as_u64();
+    }
+    usage
+}
+
+fn structural(key: &str) -> bool {
+    matches!(
+        key,
+        "parentId"
+            | "timestamp"
+            | "provider"
+            | "model"
+            | "stopReason"
+            | "rawStopReason"
+            | "toolCallId"
+            | "toolName"
+            | "thinkingLevel"
+            | "thinkingSignature"
+            | "textSignature"
+    )
+}
+
+/// Payload pointers address the served journal row, never the synthesized part
+/// array used for bash and branch-summary classification.
+fn payloads(row: &Value) -> Vec<Payload> {
+    let mut out = Vec::new();
+    if let Some(fields) = row.as_object() {
+        for (key, value) in fields {
+            if key != "message"
+                && key != "content"
+                && !structural(key)
+                && !media::STRUCTURAL.contains(&key.as_str())
+            {
+                media::strings(value, &media::pointer("", key), &structural, &mut out);
+            }
+        }
+    }
+    let (message, at) = if row["type"] == "custom_message" {
+        (row, "")
+    } else {
+        (&row["message"], "/message")
+    };
+    if let Some(fields) = message.as_object() {
+        for (key, value) in fields {
+            // Custom-message metadata was already visited above.
+            if !at.is_empty()
+                && key != "content"
+                && !structural(key)
+                && !media::STRUCTURAL.contains(&key.as_str())
+            {
+                media::strings(value, &media::pointer(at, key), &structural, &mut out);
+            }
+        }
+    }
+    let content_at = media::pointer(at, "content");
+    if let Some(parts) = message["content"].as_array() {
+        for (index, part) in parts.iter().enumerate() {
+            part_payloads(
+                part,
+                &media::pointer(&content_at, &index.to_string()),
+                &mut out,
+            );
+        }
+    } else if message["content"].is_string() {
+        media::strings(&message["content"], &content_at, &structural, &mut out);
+    }
+    out
+}
+
+fn part_payloads(part: &Value, at: &str, out: &mut Vec<Payload>) {
+    match part["type"].as_str() {
+        Some("image") => {
+            if let Some(bytes) = part["data"].as_str().and_then(media::base64_bytes) {
+                out.push(media::media(
+                    media::pointer(at, "data"),
+                    None,
+                    part["mimeType"]
+                        .as_str()
+                        .unwrap_or("application/octet-stream"),
+                    &bytes,
+                ));
+            }
+            media::strings(part, at, &|key| key == "data" || structural(key), out);
+        }
+        Some("toolCall") => {
+            if let Some(args) = part.get("arguments") {
+                out.push(media::arguments(
+                    media::pointer(at, "arguments"),
+                    part["name"].as_str().unwrap_or_default(),
+                    args,
+                ));
+            }
+            media::strings(part, at, &|key| key == "arguments" || structural(key), out);
+        }
+        Some("thinking") => {
+            if let Some(text) = part["thinking"].as_str() {
+                out.push(media::reasoning(media::pointer(at, "thinking"), text));
+            }
+            media::strings(part, at, &|key| key == "thinking" || structural(key), out);
+        }
+        // Redacted reasoning is opaque signed data, not exposed text.
+        Some("redacted") => {}
+        _ => media::strings(part, at, &structural, out),
+    }
+}
+
+#[cfg(test)]
+#[path = "pi_tests.rs"]
+mod tests;
