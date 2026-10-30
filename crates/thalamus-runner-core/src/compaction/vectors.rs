@@ -10,8 +10,8 @@ use super::contract::{
     ceiling::{CeilingDecision, CeilingPolicy, WaitEnd},
     lineage::MessageRef,
     notice::{
-        self, descent_outcome, AdvanceNotice, DescentOutcome, Event, LastUsage, MarkerOutcome,
-        NoticeDescent, ReasoningPruned, ViewReady,
+        self, descent_outcome, AdvanceNotice, DescentOutcome, Event, HistoryEditCost, LastUsage,
+        MarkerOutcome, NoticeDescent, ReasoningPruned, ViewReady,
     },
     ride::{RideAnswer, RideCause, RideRequest},
     setup::SetupAnswer,
@@ -202,6 +202,7 @@ fn the_largest_well_formed_notice_fits_the_header_bound() {
     .with_applied_view_version(max)
     .with_descends_from(NoticeDescent::new("p".repeat(256), max, "b".repeat(64)))
     .with_reasoning_pruned(ReasoningPruned::new(max, max, max))
+    .with_history_edit_cost(HistoryEditCost::FullResend)
     .with_events(events);
     let encoded = notice.to_headers();
     assert!(encoded[notice::headers::EVENTS].len() <= notice::MAX_HEADER_VALUE_BYTES);
@@ -212,8 +213,11 @@ fn the_largest_well_formed_notice_fits_the_header_bound() {
     let descent = 256 + 1 + 20 + 1 + 64;
     // `<generation>:<through_ordinal>:<at_ms>`, three u64 decimals.
     let pruned = 3 * 20 + 2;
-    let widest = names + 1024 + 4 * 20 + 3 + 256 + 32 + 64 + 6 * 20 + 256 + descent + pruned;
-    assert_eq!(widest, 2391);
+    // `history_edit_cost` at its widest value a runner sends, `full_resend`.
+    let edit_cost = "full_resend".len();
+    let widest =
+        names + 1024 + 4 * 20 + 3 + 256 + 32 + 64 + 6 * 20 + 256 + descent + pruned + edit_cost;
+    assert_eq!(widest, 2419);
     assert!(widest <= notice::MAX_NOTICE_HEADER_BYTES);
     assert!(notice::header_bytes(&encoded) <= widest);
 }
