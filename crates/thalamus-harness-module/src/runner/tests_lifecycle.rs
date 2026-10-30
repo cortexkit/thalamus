@@ -590,6 +590,44 @@ async fn idle_backstop_ends_an_abandoned_run_and_lands_nothing_afterwards() {
     );
 }
 
+/// A head's run that the idle backstop ends leaves the head's host running and the
+/// session unparked: a person may be attached to that host, and a parked head that
+/// failed to relaunch would refuse every read and send.
+#[tokio::test]
+async fn idle_backstop_never_parks_a_head_or_stops_its_host() {
+    let f = fixture();
+    let reply = f
+        .call(&owner(), "session.send", send("head-stuck", "stuck"))
+        .await
+        .unwrap();
+    let mut session = f.runner.session(&key()).unwrap().unwrap();
+    session.head = true;
+    f.runner
+        .store
+        .write(&key(), |tx| {
+            tx.put_session(&session, f.clock.load(Ordering::SeqCst))
+        })
+        .unwrap();
+    let host = f.host.only();
+    f.host.sessions.lock().unwrap().get_mut(&host).unwrap().busy = false;
+    f.runner.sweep().await;
+    advance(&f, 300_001);
+    f.runner.sweep().await;
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id":reply["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "interrupted");
+    assert!(
+        !f.runner.session(&key()).unwrap().unwrap().parked,
+        "the idle backstop parked a head"
+    );
+    assert!(
+        !f.host.sessions.lock().unwrap()[&host].ended,
+        "the idle backstop stopped a head's host"
+    );
+}
+
 async fn executing_tool_stays_active(tool: &str) {
     let f = fixture();
     let reply = f

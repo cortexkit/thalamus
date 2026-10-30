@@ -1901,9 +1901,11 @@ impl Runner {
                 events.push(event);
             }
         }
-        if idle_abandoned {
+        if idle_abandoned && !session.head {
             // Commit the ended run and parked session together before host shutdown
             // releases the mutation lock, so queued proofs cannot change the answer.
+            // A head keeps its host: a person may be attached to it, and its next turn
+            // must not wait on a relaunch.
             session.parked = true;
             self.forget_host_activity(session_ref);
         }
@@ -1961,7 +1963,8 @@ impl Runner {
             }
             Ok(())
         })?;
-        if idle_abandoned {
+        let stop_host = idle_abandoned && !session.head;
+        if stop_host {
             self.session_io(session_ref, guard, self.host.stop(&session.key, &host.id))
                 .await??;
         }
@@ -1970,7 +1973,8 @@ impl Runner {
             .filter(|r| changed_runs.contains(&r.run_id) && r.end_detail.is_some())
         {
             tracing::warn!(target: "runner", session = session_ref, run = %run.run_id,
-                cause = "idle_backstop", stall_ms = idle_stall_ms.unwrap_or(0), "idle host abandoned its run; private server stopped");
+                cause = "idle_backstop", stall_ms = idle_stall_ms.unwrap_or(0), host_stopped = stop_host,
+                "idle host abandoned its run");
         }
         if refusal_reported {
             // The refusal has ended its run; a later run must not end from it.

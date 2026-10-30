@@ -695,19 +695,25 @@ impl Manager {
             if native.is_some_and(|id| id != &existing.session.native_id) {
                 return Err(Refusal::ResumeUnsupported);
             }
-            if !existing.host.healthy().await {
-                self.bridge.revoke(&existing.launch);
-                self.health
-                    .host_for(caller, Some("private host is unavailable".into()));
-                self.health
-                    .bridge_for(caller, Some("launch credential revoked".into()));
-                return Err(Refusal::HostUnavailable);
+            if existing.host.healthy().await {
+                if !existing.launch.admitted(&existing.session.native_id) {
+                    return Err(Refusal::NotAdmitted);
+                }
+                self.refresh_scope(existing, scope).await;
+                return Ok(existing.session.clone());
             }
-            if !existing.launch.admitted(&existing.session.native_id) {
-                return Err(Refusal::NotAdmitted);
+            // A host that died or was stopped without its entry being cleared would
+            // otherwise refuse every later open of this session. Revoke its credential,
+            // make sure the process is gone, and start a fresh host below.
+            self.bridge.revoke(&existing.launch);
+            self.health
+                .bridge_for(caller, Some("launch credential revoked".into()));
+            if let Some(mut dead) = live.take() {
+                if let Err(error) = dead.host.shutdown().await {
+                    tracing::warn!(target: "thalamus-harness.host", caller, error = %error,
+                        "a dead private host did not shut down cleanly before its relaunch");
+                }
             }
-            self.refresh_scope(existing, scope).await;
-            return Ok(existing.session.clone());
         }
         let deadline = tokio::time::Instant::now() + host::STARTUP_BUDGET;
         self.health
@@ -1474,10 +1480,15 @@ impl Manager {
     pub(crate) async fn stop_host(&self, caller: &str, session: &SessionId) -> Result<(), Error> {
         let slot = self.slot(caller).await;
         let mut live = slot.lock().await;
-        if let Some(host) = live.as_mut().filter(|host| host.session.id == *session) {
+        if live
+            .as_ref()
+            .is_some_and(|host| host.session.id == *session)
+        {
+            // Clear the entry even when shutdown fails: a stopped host left in place
+            // would refuse every later open of this session.
+            let mut host = live.take().expect("checked above");
             self.bridge.close_launch(&host.launch).await;
             host.host.shutdown().await?;
-            live.take();
         }
         Ok(())
     }
