@@ -4,9 +4,11 @@
 //! The samples under `thalamus-app-reader/tests/fixtures/broca/media-1030/` are Broca's
 //! raw serve-path replies and frames for a synthetic session holding a person's image
 //! and a tool result with an image and a PDF, captured with media on and with media
-//! off. Each file holds one body per line. Thalamus never calls `session.media_read`,
-//! so those two files are checked only for their checksums. The decoding checks go
-//! through the production decode functions.
+//! off. Each file holds one body per line. The `-default` reads are what this reader
+//! actually receives, since it never asks for media. Thalamus never calls
+//! `session.media_read`, `run.status` or `run.result` on Broca, so those files, the
+//! `descriptors` reads and the family matrices are checked only for their checksums.
+//! The decoding checks go through the production decode functions.
 
 use super::*;
 use sha2::{Digest, Sha256};
@@ -59,14 +61,43 @@ fn the_media_samples_are_complete_and_their_checksums_verify() {
             "media-read-success",
             "session-history",
             "session-read",
+            "session-read-descriptors",
             "subscribe-live",
             "subscribe-replay",
         ] {
             expected.push(format!("{mode}-{kind}.jsonl"));
         }
     }
+    for kind in [
+        "run-result",
+        "run-status",
+        "session-history-default",
+        "session-read-default",
+    ] {
+        expected.push(format!("on-{kind}.jsonl"));
+    }
     expected.sort();
     assert_eq!(listed, expected);
+}
+
+/// The read this reader actually makes: no `media` member. Broca renders every media
+/// part as a plain text placeholder, so the rows decode and the person's message
+/// shows its text and the placeholder line as text.
+#[test]
+fn the_default_read_shows_media_as_placeholder_text() {
+    let read = body("on-session-read-default.jsonl");
+    let entries = read["result"]["messages"].as_array().unwrap().clone();
+    for full in [false, true] {
+        let rows = broca_entries::rows(&entries, full)
+            .unwrap_or_else(|error| panic!("full={full}: {error:?}"));
+        assert_eq!(rows.len(), entries.len(), "full={full}");
+        let person = serde_json::to_string(&rows[2].display).unwrap();
+        assert!(person.contains("look"), "full={full}: {person}");
+        assert!(
+            person.contains("[media not shown: kind=image"),
+            "full={full}: {person}"
+        );
+    }
 }
 
 /// Both describe decoders accept Broca's answer either way: the reader's checked
