@@ -113,6 +113,31 @@ class ProcessGuardTests(unittest.TestCase):
                 if driver.stderr:
                     driver.stderr.close()
 
+    def test_start_waits_for_the_child_to_reach_its_own_command(self):
+        # Between fork and exec a fresh child still shows its parent's command line. On a
+        # loaded machine that window outlasts process_identity's own retries, and start used
+        # to give up there. Report the parent's command for the first reads, as such a child
+        # would, and start must still record the host once its own command shows.
+        real_identity = process_guard.process_identity
+        reads = {"count": 0}
+
+        def identity_before_exec(pid):
+            reads["count"] += 1
+            identity = real_identity(pid)
+            if identity and reads["count"] <= 20:
+                parent = [sys.executable, "-c", "pre-exec parent"]
+                return dict(identity, argv=parent, command=" ".join(parent))
+            return identity
+
+        with tempfile.TemporaryDirectory(prefix="process-guard-exec-") as folder:
+            with ProcessGroupManager("exec-window", private_dir=Path(folder) / "private") as manager:
+                runtime = manager.new_runtime_dir()
+                with patch.object(process_guard, "process_identity", side_effect=identity_before_exec):
+                    child = manager.start(child_command(runtime), runtime_dir=runtime,
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.assertGreater(reads["count"], 20)
+                self.assertIn(child.pid, manager.processes)
+
     def test_sigterm_driver_stops_host_group(self):
         self.assert_driver_signal_stops_host_group(signal.SIGTERM)
 

@@ -109,6 +109,30 @@ def _fallback_process_identity(pid):
     return start.stdout.strip(), command.stdout.strip(), shlex.split(command.stdout.strip())
 
 
+# How long a fresh child may take to reach its own command. Popen returns once the fork
+# exists; until exec completes, the child still shows this process's command line and may
+# not yet lead its new session. A loaded machine can stretch that window past the few
+# retries process_identity makes on its own.
+_LAUNCH_IDENTITY_SECONDS = 5.0
+
+
+def _launched_identity(process, runtime_dir):
+    """Identity of a child just started in its own session, once it runs the host command.
+
+    Returns None if the child exits, or still doesn't lead its own session running code
+    from runtime_dir when the time is up.
+    """
+    deadline = time.monotonic() + _LAUNCH_IDENTITY_SECONDS
+    while True:
+        identity = process_identity(process.pid)
+        if (identity and identity["pgid"] == process.pid
+                and _command_points_into(identity["argv"], runtime_dir)):
+            return identity
+        if process.poll() is not None or time.monotonic() >= deadline:
+            return None
+        time.sleep(0.01)
+
+
 def process_identity(pid):
     """Read a process start-time token and full command line without matching its name."""
     pid = int(pid)
@@ -608,8 +632,8 @@ class ProcessGroupManager:
         self.launching += 1
         try:
             process = subprocess.Popen(arguments, start_new_session=True, **kwargs)
-            identity = process_identity(process.pid)
-            if not identity or identity["pgid"] != process.pid or not _command_points_into(identity["argv"], runtime_dir):
+            identity = _launched_identity(process, runtime_dir)
+            if not identity:
                 # The failed launch is our own unreaped child: signal it by pid, never its group.
                 _signal_process(process.pid, signal.SIGKILL, process=process)
                 process.wait()
