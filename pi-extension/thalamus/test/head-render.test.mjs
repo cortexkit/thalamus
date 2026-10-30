@@ -231,6 +231,35 @@ test("post_edit_content_indices_and_omissions_drive_numbering_without_mutating_j
   assert.equal(omitted.message.content, "omit me");
 });
 
+// A kept message's part edits change one block each, keyed by the served content
+// index, after numbering: the other blocks keep their numbers, a replaced block is the
+// provider's and shows no tag, and the journal itself is never touched.
+test("keep_part_edits_drop_and_replace_single_blocks_without_renumbering", async (t) => {
+  const call = { type: "toolCall", id: "c1", name: "read", arguments: { path: "a" } };
+  const assistant = native("m0", "assistant", [
+    { type: "thinking", thinking: "opaque", thinkingSignature: "signed" },
+    { type: "text", text: "looking" }, call]);
+  const result = native("m1", "toolResult", [{ type: "text", text: "long output" }], "m0");
+  const user = native("m2", "user", "next", "m1");
+  const r = rig(t, [assistant, result, user]);
+  r.step();
+  await r.window.queue.idle();
+  const slim = { ...call, arguments: {} };
+  r.window.install({ ...initial(), view: { view_version: 1, edits: [
+    { op: "remove_part", mid: "m0", part: 0 },
+    { op: "replace_part", mid: "m0", part: 2, value: slim },
+    { op: "replace_text", mid: "m1", part: 0, text: "§2§ [dropped]" },
+  ] } });
+  const rendered = r.step();
+  assert.deepEqual(rendered.messages[0].content, [{ type: "text", text: "§1§ looking" }, slim]);
+  assert.deepEqual(rendered.messages[1].content, [{ type: "text", text: "§2§ [dropped]" }]);
+  assert.equal(rendered.messages[2].content, "§3§ next");
+  assert.deepEqual(assistant.message.content[2], call, "the journal entry was changed");
+  // A replacement block must name its Pi block type.
+  assert.throws(() => renderer().install({ ...initial(), view: { view_version: 1,
+    edits: [{ op: "replace_part", mid: "m0", part: 0, value: {} }] } }), /invalid_view/);
+});
+
 test("tool_results_count_once_and_media_only_outputs_get_a_label", async (t) => {
   const image = { type: "image", data: "AA==", mimeType: "image/png" };
   const r = rig(t, [native("tool0", "toolResult", [image]),

@@ -16,7 +16,7 @@ use super::{
         setup::SetupRequest,
         view::{CompactionView, ViewDisposition, ViewGetAnswer, ViewGetRequest},
     },
-    opencode::{self, OpenCode, Overflow, WrittenMarker},
+    opencode::{self, Overflow, WrittenMarker},
     publisher,
     source::{EntrySource, LineageFacts},
 };
@@ -1592,6 +1592,7 @@ impl Compaction {
         let engine = self.engine(lin.session_ref)?;
         let facts = lin.source.facts(lin.count())?;
         let (provider, _) = lin.step_model(&facts)?;
+        let harness = lin.source.step_harness();
         let plan = engine
             .prepare_initial_from(
                 SourceStep {
@@ -1601,7 +1602,7 @@ impl Compaction {
                         .as_deref()
                         .map_or(TagRender::Off, TagRender::Render),
                     provider: &provider,
-                    harness: &OpenCode,
+                    harness: &harness,
                     signed_policy: SignedPolicy::StripCompletedOrDefer,
                     revert_below: 0,
                 },
@@ -2130,6 +2131,7 @@ impl Compaction {
     ) -> Result<(Plan, Option<u64>), crate::Error> {
         let numbering = self.numbering(lin, true)?;
         self.ready(lin)?;
+        let harness = lin.source.step_harness();
         let step = || SourceStep {
             lineage: lin.lineage,
             source: lin.source,
@@ -2137,7 +2139,7 @@ impl Compaction {
                 .as_deref()
                 .map_or(TagRender::Off, TagRender::Render),
             provider,
-            harness: &OpenCode,
+            harness: &harness,
             signed_policy: SignedPolicy::StripCompletedOrDefer,
             revert_below: 0,
         };

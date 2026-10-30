@@ -230,3 +230,150 @@ fn pi_tag_content_uses_shared_classification_and_cleaning() {
     );
     assert!(stored[1].tag_kind.is_none());
 }
+
+fn assistant_call(id: &str, call: &str) -> Value {
+    json!({"type":"message","id":id,"parentId":null,"timestamp":"2026-10-30T00:00:00Z",
+        "message":{"role":"assistant","stopReason":"toolUse","content":[
+            {"type":"thinking","thinking":"plan","thinkingSignature":"sig"},
+            {"type":"toolCall","id":call,"name":"read","arguments":{"path":"a"}}]}})
+}
+
+fn tool_result(id: &str, call: &str) -> Value {
+    json!({"type":"message","id":id,"parentId":null,"timestamp":"2026-10-30T00:00:01Z",
+        "message":{"role":"toolResult","toolCallId":call,"toolName":"read",
+            "content":[{"type":"text","text":"file body"}]}})
+}
+
+fn plan(edits: Vec<Edit>) -> Plan {
+    let mut plan = Plan::default();
+    for edit in edits {
+        plan.edits.push(edit);
+    }
+    plan
+}
+
+/// A view's part edits and ranges reach the extension as block-index edits; tag edits
+/// stay with the extension, which renders its own prefixes.
+#[test]
+fn render_maps_ranges_and_part_edits_to_block_indexes() {
+    let summary =
+        json!({"type":"message","id":"head","message":{"role":"user","content":"summary"}});
+    let edits = render(&plan(vec![
+        Edit::ReplaceRange {
+            from: 0,
+            to: 2,
+            bytes: json!([summary.clone()]).to_string(),
+        },
+        Edit::ReplaceRange {
+            from: 3,
+            to: 4,
+            bytes: "[]".into(),
+        },
+        Edit::RemovePart {
+            mid: "a".into(),
+            part: "0".into(),
+        },
+        Edit::ReplacePart {
+            mid: "a".into(),
+            part: "1".into(),
+            bytes: json!({"type":"toolCall","id":"c1","name":"read","arguments":{}}).to_string(),
+        },
+        Edit::ReplaceText {
+            mid: "r".into(),
+            part: "0".into(),
+            text: "[dropped]".into(),
+        },
+        Edit::PrependTag {
+            mid: "a".into(),
+            part: "1".into(),
+            text: "§3§ ".into(),
+        },
+    ]))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&edits).unwrap(),
+        json!([
+            {"op":"replace","from":0,"to":2,"messages":[summary]},
+            {"op":"drop","from":3,"to":4},
+            {"op":"remove_part","mid":"a","part":0},
+            {"op":"replace_part","mid":"a","part":1,"value":{"type":"toolCall","id":"c1","name":"read","arguments":{}}},
+            {"op":"replace_text","mid":"r","part":0,"text":"[dropped]","field":"text"},
+        ])
+    );
+    assert_eq!(
+        render(&plan(vec![Edit::RemovePart {
+            mid: "a".into(),
+            part: "01".into()
+        }])),
+        Err("part_key")
+    );
+    assert_eq!(
+        render(&plan(vec![Edit::ReplaceRange {
+            from: 0,
+            to: 1,
+            bytes: json!([{"role":"user"}]).to_string()
+        }])),
+        Err("replace_range_entry")
+    );
+}
+
+/// On Pi a call and its result are separate rows, so a plan that keeps one and drops
+/// the other is refused; dropping only output blocks of a kept result is no split.
+#[test]
+fn tool_pair_split_follows_call_ids_across_rows() {
+    let rows = [assistant_call("a", "c1"), tool_result("r", "c1")];
+    let harness = Pi::default();
+    let transcript: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            harness.note_row(row);
+            transcript_entry(i as u64, row, true, false, false)
+        })
+        .collect();
+    let split = |edits| harness.tool_pair_split(&transcript, &plan(edits));
+    assert!(split(vec![Edit::ReplaceRange {
+        from: 1,
+        to: 2,
+        bytes: "[]".into()
+    }]));
+    assert!(split(vec![Edit::RemovePart {
+        mid: "a".into(),
+        part: "1".into()
+    }]));
+    assert!(!split(vec![Edit::ReplaceRange {
+        from: 0,
+        to: 2,
+        bytes: "[]".into()
+    }]));
+    assert!(!split(vec![Edit::RemovePart {
+        mid: "r".into(),
+        part: "0".into()
+    }]));
+    assert!(!split(vec![Edit::RemovePart {
+        mid: "a".into(),
+        part: "0".into()
+    }]));
+    // A result row whose call was never recorded can't be checked, so it is refused.
+    let unknown = Pi::default();
+    assert!(unknown.tool_pair_split(&transcript, &plan(vec![])));
+}
+
+/// Numbering keys each block by the same `(entry id, block index)` the engine's
+/// transcript uses, so a part edit names the block the tags number.
+#[test]
+fn counted_and_transcript_keys_agree() {
+    for row in [assistant_call("a", "c1"), tool_result("r", "c1")] {
+        let counted: Vec<_> = counted(&row, false, 0)
+            .into_iter()
+            .map(|part| (part.id.mid.clone(), part.id.part.clone()))
+            .collect();
+        let entry = transcript_entry(0, &row, true, false, false);
+        let keys: Vec<_> = entry
+            .parts
+            .iter()
+            .map(|p| (entry.mid.clone(), p.key.clone()))
+            .collect();
+        assert_eq!(counted, keys);
+    }
+}

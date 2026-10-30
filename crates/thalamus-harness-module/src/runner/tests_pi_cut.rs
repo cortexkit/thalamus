@@ -151,7 +151,7 @@ impl Rig {
             ],
         )
         .with_cut(ViewCut::new("pi-cut", 0));
-        let transcript = runner.pi_cut_transcript(&reference, &session).unwrap();
+        let (transcript, harness) = runner.pi_cut_transcript(&reference, &session).unwrap();
         let engine = runner.compaction().unwrap().engine(&reference).unwrap();
         let intake = engine
             .intake(
@@ -168,7 +168,7 @@ impl Rig {
                 source: transcript.as_slice(),
                 tags: TagRender::Off,
                 provider: "anthropic",
-                harness: &pi_cut::PiCutHarness,
+                harness: &harness,
                 signed_policy: SignedPolicy::StripCompletedOrDefer,
                 revert_below: 0,
             })
@@ -477,7 +477,7 @@ fn newer_view(h: &Rig, lineage: &str, first: u64) -> CompactionView {
 // application without relying on that source's OpenCode body validation.
 fn apply_reoffered_view_at_native_core_boundary(h: &Rig, view: &CompactionView) {
     let session = h.runner.session(&h.reference).unwrap().unwrap();
-    let transcript = h.runner.pi_cut_transcript(&h.reference, &session).unwrap();
+    let (transcript, harness) = h.runner.pi_cut_transcript(&h.reference, &session).unwrap();
     let engine = h.runner.compaction().unwrap().engine(&h.reference).unwrap();
     let first = transcript.first().unwrap().ordinal;
     let outcome = engine
@@ -500,7 +500,7 @@ fn apply_reoffered_view_at_native_core_boundary(h: &Rig, view: &CompactionView) 
             source: transcript.as_slice(),
             tags: TagRender::Off,
             provider: "anthropic",
-            harness: &pi_cut::PiCutHarness,
+            harness: &harness,
             signed_policy: SignedPolicy::StripCompletedOrDefer,
             revert_below: 0,
         })

@@ -80,10 +80,10 @@ impl EntryCodec for Pi {
                         .filter(|n| *n > 0)
                 }),
                 usage,
+                chars: pi::chars(value),
                 ..MessageFacts::default()
             },
-            // OpenCode output-field/character shapes don't describe Pi content.
-            part_shapes: Vec::new(),
+            part_shapes: pi::part_shapes(value),
             run_facts: EntryFacts {
                 assistant,
                 errored,

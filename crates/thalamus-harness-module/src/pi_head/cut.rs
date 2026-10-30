@@ -78,50 +78,6 @@ fn summary(rendered: &Rendered, first: u64, through: u64) -> Result<String, &'st
     Ok(text)
 }
 
-pub(super) struct PiCutHarness;
-impl thalamus_runner_core::compaction::Harness for PiCutHarness {
-    fn is_signed_reasoning(&self, part: &thalamus_runner_core::compaction::Part) -> bool {
-        let Ok(part) = serde_json::from_str::<Value>(&part.bytes) else {
-            return false;
-        };
-        part["type"] == "redacted"
-            || (part["type"] == "thinking"
-                && part["thinkingSignature"]
-                    .as_str()
-                    .is_some_and(|signature| !signature.is_empty()))
-    }
-    fn content(
-        &self,
-        entry: &thalamus_runner_core::compaction::Transcript,
-        part: &thalamus_runner_core::compaction::Part,
-    ) -> thalamus_runner_core::computed::Content {
-        let parts: Vec<_> = entry
-            .parts
-            .iter()
-            .map(|part| {
-                (
-                    part.key.clone(),
-                    serde_json::from_str(&part.bytes).unwrap_or(Value::Null),
-                )
-            })
-            .collect();
-        let kinds = pi::kinds(&entry.role, &parts, entry.tag_rendered);
-        let kind = parts
-            .iter()
-            .position(|(key, _)| key == &part.key)
-            .and_then(|index| kinds[index])
-            .unwrap_or(cortexkit_role_llm_runner::tags::PartKind::EmptyText);
-        thalamus_runner_core::computed::Content::Other(kind)
-    }
-    fn tool_pair_split(
-        &self,
-        _: &[thalamus_runner_core::compaction::Transcript],
-        _: &thalamus_runner_core::compaction::Plan,
-    ) -> bool {
-        false
-    }
-}
-
 impl Runner {
     pub(super) fn pi_cut_is_activating(&self, reference: &str) -> Result<bool, crate::Error> {
         self.store.snapshot(reference, |tx| {
@@ -344,7 +300,7 @@ impl Runner {
         if engine.staged_cut().is_some() || engine.pending_version().is_none() {
             return Ok(());
         }
-        let transcript = self.pi_cut_transcript(reference, session)?;
+        let (transcript, harness) = self.pi_cut_transcript(reference, session)?;
         let model = session
             .host_model
             .as_ref()
@@ -356,7 +312,7 @@ impl Runner {
                 source: transcript.as_slice(),
                 tags: TagRender::Off,
                 provider: &model.provider,
-                harness: &PiCutHarness,
+                harness: &harness,
                 signed_policy: SignedPolicy::StripCompletedOrDefer,
                 revert_below: 0,
             })
@@ -368,8 +324,7 @@ impl Runner {
         &self,
         reference: &str,
         session: &SessionRecord,
-    ) -> Result<Vec<thalamus_runner_core::compaction::Transcript>, &'static str> {
-        use thalamus_runner_core::compaction::{Part, Transcript};
+    ) -> Result<(Vec<thalamus_runner_core::compaction::Transcript>, pi::Pi), &'static str> {
         let entries = self
             .store
             .snapshot(reference, |tx| {
@@ -387,29 +342,25 @@ impl Runner {
         let settled = rows
             .last()
             .is_some_and(|row| codec.decode(row).compaction_facts.settled);
-        entries
+        let harness = pi::Pi::default();
+        let transcript = entries
             .iter()
             .zip(&rows)
             .enumerate()
             .map(|(index, (entry, row))| {
-                Ok(Transcript {
-                    ordinal: entry.ordinal,
-                    mid: entry.mid.clone(),
-                    role: pi::role(row).ok_or("pi_cut_role_missing")?.into(),
-                    parts: pi::parts(row)
-                        .map_err(|_| "pi_cut_parts_unreadable")?
-                        .into_iter()
-                        .map(|(key, part)| Part {
-                            key,
-                            bytes: part.to_string(),
-                        })
-                        .collect(),
-                    completed_turn: settled || latest_user.is_some_and(|user| index < user),
-                    keep_signed: false,
-                    tag_rendered: entry.tag_rendered,
-                })
+                pi::role(row).ok_or("pi_cut_role_missing")?;
+                pi::parts(row).map_err(|_| "pi_cut_parts_unreadable")?;
+                harness.note_row(row);
+                Ok(pi::transcript_entry(
+                    entry.ordinal,
+                    row,
+                    settled || latest_user.is_some_and(|user| index < user),
+                    false,
+                    entry.tag_rendered,
+                ))
             })
-            .collect()
+            .collect::<Result<Vec<_>, &'static str>>()?;
+        Ok((transcript, harness))
     }
 
     /// Preparation may inspect the current window, but never runs in a model hook.

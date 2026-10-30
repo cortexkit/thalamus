@@ -43,6 +43,9 @@ pub(super) struct StoredLineage<'r> {
     /// Whether each entry read so far was written by a tag-rendering run, by ordinal.
     writers: Mutex<BTreeMap<u64, bool>>,
     input: Option<Arc<WindowInput>>,
+    /// For a Pi session: its rows are Pi journal entries, read through the contract's
+    /// Pi projection, and plans are checked against Pi's harness.
+    pi: Option<crate::compaction::pi::Pi>,
 }
 
 pub(super) struct WindowInput {
@@ -68,8 +71,12 @@ impl<'r> StoredLineage<'r> {
         session_ref: &str,
         lineage: &str,
     ) -> Result<Self, Error> {
-        let (count, first, base_chars, last_mid, facts, len) =
+        let (count, first, base_chars, last_mid, facts, len, pi) =
             store.snapshot(session_ref, |tx| {
+                let pi = tx.session::<SessionRecord>()?.is_some_and(|session| {
+                    crate::compaction::serializer_profile(&session.harness)
+                        == Some(crate::compaction::PI_SERIALIZER_PROFILE)
+                });
                 let catalog = tx.entry_catalog(lineage)?;
                 // A lineage that starts above 0 and stores nothing yet (a moved session's
                 // adoption cut before its first batch) has no facts: the rows before its
@@ -90,6 +97,7 @@ impl<'r> StoredLineage<'r> {
                     catalog.last_mid,
                     facts,
                     tx.window_len(lineage)?,
+                    pi,
                 ))
             })?;
         Ok(Self {
@@ -106,6 +114,7 @@ impl<'r> StoredLineage<'r> {
             shapes: Mutex::new(BTreeMap::new()),
             writers: Mutex::new(BTreeMap::new()),
             input: None,
+            pi: pi.then(crate::compaction::pi::Pi::default),
         })
     }
 
@@ -140,6 +149,16 @@ impl<'r> StoredLineage<'r> {
             .get(&ordinal)
             .copied()
             .unwrap_or(false);
+        if let Some(pi) = &self.pi {
+            pi.note_row(message);
+            return crate::compaction::pi::transcript_entry(
+                ordinal,
+                message,
+                self.completed_turn(ordinal),
+                self.keep_signed(ordinal),
+                tag_rendered,
+            );
+        }
         opencode::transcript_entry(
             ordinal,
             message,
@@ -334,7 +353,12 @@ impl Source for StoredLineage<'_> {
             .unwrap_or_else(|p| p.into_inner())
             .get(&ordinal)
         {
-            return Ok(message["info"]["id"].as_str().map(str::to_owned));
+            let id = if self.pi.is_some() {
+                &message["id"]
+            } else {
+                &message["info"]["id"]
+            };
+            return Ok(id.as_str().map(str::to_owned));
         }
         self.store
             .snapshot(&self.session_ref, |tx| tx.entry_mid(&self.lineage, ordinal))
@@ -386,6 +410,12 @@ impl Source for StoredLineage<'_> {
 }
 
 impl EntrySource for StoredLineage<'_> {
+    fn step_harness(&self) -> crate::compaction::pi::StepHarness<'_> {
+        match &self.pi {
+            Some(pi) => crate::compaction::pi::StepHarness::Pi(pi),
+            None => crate::compaction::pi::StepHarness::OpenCode,
+        }
+    }
     fn first_ordinal(&self) -> u64 {
         self.first
     }
@@ -488,6 +518,10 @@ impl EntrySource for StoredLineage<'_> {
         plan: &Plan,
         marker: Option<&WrittenMarker>,
     ) -> Result<Result<Vec<crate::bridge::shim::Edit>, &'static str>, Error> {
+        if self.pi.is_some() {
+            // Pi writes its own compaction entry at a cut, so no marker renders here.
+            return Ok(crate::compaction::pi::render(plan));
+        }
         self.look_up_shapes(plan)?;
         let mid_at = |ordinal: u64| -> Result<Option<String>, Error> {
             if ordinal >= self.count {
@@ -531,6 +565,10 @@ impl EntrySource for StoredLineage<'_> {
         tail: Option<&str>,
         now_ms: u64,
     ) -> Result<Option<(Value, Value)>, Error> {
+        if self.pi.is_some() {
+            // Pi appends its own compaction entry through the two-phase cut.
+            return Ok(None);
+        }
         let (Some(user), Some(pathed)) = (self.facts.marker_user, self.facts.path) else {
             return Ok(None);
         };

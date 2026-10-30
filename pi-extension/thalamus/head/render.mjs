@@ -18,6 +18,7 @@ export async function loadPiRenderer({ entry, ...options } = {}) {
 }
 
 const counted = (entry) => ["message", "custom_message", "branch_summary"].includes(entry.type);
+const PART_OPS = ["remove_part", "replace_part", "replace_text"];
 const invalid = () => Object.assign(new Error("invalid_view"), { code: "invalid_view" });
 
 // Conversion is injected once at attachment, using the host's exported helpers.
@@ -42,7 +43,18 @@ export function createRenderer({ entryToMessages, project, convertToLlm, cost = 
     const edits = state.view?.edits ?? [];
     if (!Array.isArray(edits) || !Number.isSafeInteger(state.view?.view_version ?? 0)
       || (state.view?.view_version ?? 0) < 0) throw invalid();
-    const ranges = edits.map((edit, order) => {
+    // Part edits change one block of a message the view otherwise keeps, keyed by the
+    // entry id and the block's index in the served content (the part key tags use).
+    const partEdits = new Map();
+    for (const edit of edits) {
+      if (!PART_OPS.includes(edit.op)) continue;
+      if (typeof edit.mid !== "string" || !Number.isSafeInteger(edit.part) || edit.part < 0
+        || (edit.op === "replace_part" && typeof edit.value?.type !== "string")
+        || (edit.op === "replace_text" && typeof edit.text !== "string")) throw invalid();
+      if (!partEdits.has(edit.mid)) partEdits.set(edit.mid, new Map());
+      partEdits.get(edit.mid).set(edit.part, edit);
+    }
+    const ranges = edits.filter((edit) => !PART_OPS.includes(edit.op)).map((edit, order) => {
       if (!["drop", "replace"].includes(edit.op)
         || !Number.isSafeInteger(edit.from) || edit.from < 0
         || !Number.isSafeInteger(edit.to) || edit.to < edit.from
@@ -53,7 +65,7 @@ export function createRenderer({ entryToMessages, project, convertToLlm, cost = 
       });
       return { from: edit.from, to: edit.to, messages: structuredClone(messages), order, replace: edit.op === "replace" };
     }).sort((a, b) => a.from - b.from || a.order - b.order);
-    return { ...state, ranges, bits: new Map(state.tag_rendered ?? []),
+    return { ...state, ranges, partEdits, bits: new Map(state.tag_rendered ?? []),
       replacesSummary: ranges[0]?.replace && ranges[0].from === state.first_ordinal };
   }
 
@@ -118,14 +130,16 @@ export function createRenderer({ entryToMessages, project, convertToLlm, cost = 
       if (dirty) {
         cost.prefixRenders?.increment();
         const tagged = tagRows(raw, { checkpoint: control.checkpoint ?? 0,
-          cutMid: control.cut?.first_mid ?? null, renderTags: control.render_tags ?? false, bits });
+          cutMid: control.cut?.first_mid ?? null, renderTags: control.render_tags ?? false, bits,
+          edits: control.partEdits });
         prefix = apply(tagged.rows, ordinals);
         highest = tagged.highest;
         tags = tagged.tags;
         cachedCount = raw.length;
         dirty = false;
       } else if (cachedCount < raw.length) {
-        const tagged = tagRows(raw.slice(cachedCount), { checkpoint: highest, renderTags: control.render_tags ?? false, bits });
+        const tagged = tagRows(raw.slice(cachedCount), { checkpoint: highest, renderTags: control.render_tags ?? false, bits,
+          edits: control.partEdits });
         for (const row of tagged.rows) prefix.push(...row.messages);
         for (const [mid, values] of tagged.tags) tags.set(mid, values);
         highest = tagged.highest;

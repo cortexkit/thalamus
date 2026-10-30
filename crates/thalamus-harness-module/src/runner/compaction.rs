@@ -113,6 +113,14 @@ impl std::error::Error for UnreadableEntry {}
 pub(super) fn entry(ordinal: u64, text: &str) -> Result<Value, UnreadableEntry> {
     let unreadable = |problem| UnreadableEntry { ordinal, problem };
     let message: Value = serde_json::from_str(text).map_err(|_| unreadable("not_json"))?;
+    if crate::compaction::pi::is_row(&message) {
+        // A Pi journal row: its id is top-level, and the contract's projection names
+        // its parts.
+        if message["id"].as_str().is_none_or(str::is_empty) {
+            return Err(unreadable("message_id_missing"));
+        }
+        return Ok(message);
+    }
     if message["info"]["id"].as_str().is_none_or(str::is_empty) {
         return Err(unreadable("message_id_missing"));
     }

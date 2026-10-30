@@ -214,15 +214,17 @@ impl Tx<'_> {
             #[cfg(test)]
             visit(|v| v.rebuild_rows += 1);
             let message = parse(&entry.raw)?;
-            let (folded, own) = fold(previous.as_ref(), entry.ordinal, message_facts(&message));
-            self.put_fact(
-                lineage,
-                entry.ordinal,
-                &entry.mid,
-                &part_shapes(&message),
-                &folded,
-                &own,
-            )?;
+            // A Pi row's facts come from the Pi codec, the same ones intake stored.
+            let (facts, shapes) = if crate::compaction::pi::is_row(&message) {
+                let decoded =
+                    super::entry_codec::for_profile(crate::compaction::PI_SERIALIZER_PROFILE)?
+                        .decode(&message);
+                (decoded.compaction_facts, decoded.part_shapes)
+            } else {
+                (message_facts(&message), part_shapes(&message))
+            };
+            let (folded, own) = fold(previous.as_ref(), entry.ordinal, facts);
+            self.put_fact(lineage, entry.ordinal, &entry.mid, &shapes, &folded, &own)?;
             previous = Some((folded, own.run));
         }
         Ok(())
