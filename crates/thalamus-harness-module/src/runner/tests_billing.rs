@@ -59,12 +59,17 @@ async fn start(f: &Fixture) -> (Binding, String, std::path::PathBuf) {
     f.host.answer(&f.host.only(), "worker finished", None);
     f.call(&binding, "session.head", json!({})).await.unwrap();
     let session = f.runner.session(&reference).unwrap().unwrap();
-    let path = f
-        ._dir
-        .path()
+    let path = resolved_root(f)
         .join("opencode-sessions")
         .join(&session.host.unwrap().host.id.0);
     (binding, reference, path)
+}
+
+/// The test folder as the billing writer publishes it: resolved, because on macOS the
+/// temporary folder has two spellings (`/var/folders/...` and `/private/var/folders/...`)
+/// and the writer canonicalizes every path it lists.
+fn resolved_root(f: &Fixture) -> std::path::PathBuf {
+    f._dir.path().canonicalize().unwrap()
 }
 
 #[tokio::test]
@@ -238,7 +243,7 @@ async fn folder_survives_below_watermark_and_unreachable_until_recorded() {
 async fn head_is_listed_at_exact_legacy_path_and_never_done_or_deleted() {
     let (f, astrocyte) = configured();
     let (_, reference, worker) = start(&f).await;
-    let head = f._dir.path().join("launch-head-seeded");
+    let head = resolved_root(&f).join("launch-head-seeded");
     std::fs::rename(&worker, &head).unwrap();
     let mut session = f.runner.session(&reference).unwrap().unwrap();
     session.head = true;
