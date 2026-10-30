@@ -62,6 +62,8 @@ pub(crate) use tests::fakes as test_fakes;
 mod tests_pi_cut;
 #[cfg(test)]
 mod tests_pi_identity;
+#[cfg(test)]
+mod tests_pi_step_cost;
 mod tool_calls;
 mod tool_result;
 mod usage;
