@@ -49,6 +49,76 @@ fn record_changes(ledger: &mut Ledger) -> Arc<std::sync::Mutex<Vec<ReceiptChange
     }));
     changes
 }
+
+#[test]
+fn caller_transaction_defers_receipt_notification_until_commit() {
+    let store = scratch_store();
+    let mut ledger = Ledger::open(store.store.clone(), HoldLimit(100)).unwrap();
+    let request = request("transaction");
+    ledger.accept(request.clone(), Timestamp(10)).unwrap();
+    let changes = record_changes(&mut ledger);
+    let notification = store
+        .with_conn_fenced(|tx| {
+            let notification = ledger
+                .transition_in_transaction(
+                    tx,
+                    &request.delivery_id,
+                    ReceiptState::HandedToHost,
+                    Timestamp(20),
+                )
+                .unwrap();
+            assert!(changes.lock().unwrap().is_empty());
+            Ok(notification)
+        })
+        .unwrap();
+    assert!(changes.lock().unwrap().is_empty());
+    let receipt = notification.publish();
+    assert_eq!(receipt.updated_at, Timestamp(20));
+    assert_eq!(receipt.state, ReceiptState::HandedToHost);
+    assert_eq!(
+        ledger.record(&request.delivery_id).unwrap(),
+        Some(receipt.clone())
+    );
+    assert_eq!(changes.lock().unwrap().len(), 1);
+    assert_eq!(changes.lock().unwrap()[0].receipt, receipt);
+}
+
+#[test]
+fn caller_transaction_rollback_discards_receipt_and_notification() {
+    let store = scratch_store();
+    let mut ledger = Ledger::open(store.store.clone(), HoldLimit(100)).unwrap();
+    let request = request("rollback");
+    let before = ledger
+        .accept(request.clone(), Timestamp(10))
+        .unwrap()
+        .receipt;
+    let changes = record_changes(&mut ledger);
+    let result = store.with_conn_fenced::<()>(|tx| {
+        let _notification = ledger
+            .transition_in_transaction(
+                tx,
+                &request.delivery_id,
+                ReceiptState::HandedToHost,
+                Timestamp(20),
+            )
+            .unwrap();
+        Err(rusqlite::Error::InvalidQuery)
+    });
+    assert!(result.is_err());
+    assert!(changes.lock().unwrap().is_empty());
+    assert_eq!(ledger.record(&request.delivery_id).unwrap(), Some(before));
+    store
+        .with_conn_fenced(|tx| {
+            assert!(matches!(
+                ledger.transition_in_transaction(tx, &request.delivery_id, landed(), Timestamp(30)),
+                Err(LedgerError::Refused(
+                    LedgerRefusal::InvalidTransition { .. }
+                ))
+            ));
+            Ok(())
+        })
+        .unwrap();
+}
 fn outbox_rows(store: &SqliteStore) -> i64 {
     store
         .with_conn(|c| c.query_row("SELECT count(*) FROM harness_outbox", [], |r| r.get(0)))

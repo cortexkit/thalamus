@@ -170,6 +170,24 @@ impl ReceiptChange {
 }
 /// Called after each committed receipt change; see [`Ledger::on_receipt_change`].
 pub type ReceiptListener = Arc<dyn Fn(&ReceiptChange) + Send + Sync>;
+
+/// A receipt transition awaiting its caller-owned transaction's commit. Dropping
+/// it publishes nothing, so a rolled-back transaction cannot wake a reader.
+#[must_use = "publish after commit, or drop on rollback"]
+pub struct ReceiptNotification {
+    change: ReceiptChange,
+    listener: Option<ReceiptListener>,
+}
+impl ReceiptNotification {
+    /// Call only after the transaction has committed. Consuming the notification
+    /// prevents a caller from publishing the same transition twice.
+    pub fn publish(self) -> Receipt {
+        if let Some(listener) = self.listener {
+            listener(&self.change);
+        }
+        self.change.receipt
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailAnchor {
     pub after_message: MessageId,
@@ -598,6 +616,23 @@ impl Ledger {
         let change = self.fenced(|tx| transition_in(tx, id, to, now))?;
         self.report(std::slice::from_ref(&change));
         Ok(change.receipt)
+    }
+
+    /// Transition a receipt alongside another write. Open the transaction with
+    /// this ledger's store's `with_conn_fenced`, which refuses writes after another
+    /// process takes ownership of the store. Publish the returned notification
+    /// only after commit; on rollback drop it without publishing.
+    pub fn transition_in_transaction(
+        &self,
+        tx: &Transaction<'_>,
+        id: &DeliveryId,
+        to: ReceiptState,
+        now: Timestamp,
+    ) -> Result<ReceiptNotification> {
+        Ok(ReceiptNotification {
+            change: transition_in(tx, id, to, now)?,
+            listener: self.listener.clone(),
+        })
     }
 
     /// Only accepted deliveries are held; expiry never relabels a delivery already in flight.

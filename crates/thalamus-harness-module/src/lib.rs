@@ -40,6 +40,7 @@ pub mod mc_ui;
 pub mod native_tools;
 pub mod opencode;
 pub mod opencode_rows;
+pub mod pi_head;
 pub mod removals;
 pub mod restore_install;
 mod routing;
