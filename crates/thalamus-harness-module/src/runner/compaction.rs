@@ -1240,6 +1240,15 @@ impl Runner {
                                 .as_ref()
                                 .is_some_and(|record| record.item.provider == *provider)
                             {
+                                if current.harness == "pi"
+                                    && self.pi_cut_is_activating(&session_ref)?
+                                {
+                                    // Pi may already have appended the draft returned by
+                                    // activation. Leave newer views for broker redelivery
+                                    // until confirmation or a reconnect report settles
+                                    // whether that native entry exists.
+                                    return Err("pi_cut_activating".into());
+                                }
                                 let source = self.compaction_source(&session_ref, &current)?;
                                 compaction.install_ready(
                                     delivery.ready(),

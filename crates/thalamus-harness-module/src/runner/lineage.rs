@@ -31,24 +31,26 @@ impl Drop for PreparingCut<'_> {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct PreparedCut {
-    parent: String,
-    version: u64,
-    cut_id: String,
-    session: SessionRecord,
-    cut: WindowCut,
-    pair: [Value; 2],
-    view: Value,
-    ready: bool,
+    pub(super) parent: String,
+    pub(super) version: u64,
+    pub(super) cut_id: String,
+    pub(super) session: SessionRecord,
+    pub(super) cut: WindowCut,
+    pub(super) pair: [Value; 2],
+    pub(super) view: Value,
+    pub(super) ready: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    abandoned: bool,
+    pub(super) abandoned: bool,
     #[serde(default)]
-    render_seq: Option<u64>,
+    pub(super) render_seq: Option<u64>,
     #[serde(default)]
-    marker_at_cut: bool,
+    pub(super) marker_at_cut: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    empty_notice: Option<crate::compaction::service::CutNotice>,
+    pub(super) empty_notice: Option<crate::compaction::service::CutNotice>,
     #[serde(default)]
-    acked: Value,
+    pub(super) acked: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pi: Option<super::pi_cut::PreparedPiCut>,
 }
 
 impl PreparedCut {
@@ -64,6 +66,9 @@ impl Runner {
         render_seq: u64,
     ) -> rusqlite::Result<()> {
         if let Some(mut pending) = tx.prepared_cut::<PreparedCut>()? {
+            if pending.pi.as_ref().is_some_and(|pi| pi.activating) {
+                return Ok(());
+            }
             if pending.render_seq != Some(render_seq) {
                 pending.ready = false;
                 tx.put_prepared_cut(&pending)?;
@@ -87,6 +92,9 @@ impl Runner {
         };
         if pending.parent != current.lineage {
             return Ok(());
+        }
+        if pending.pi.is_some() {
+            return self.catch_up_pi_cut(reference, &current, &mut pending);
         }
         let rendered = self
             .store
@@ -222,6 +230,21 @@ impl Runner {
         let Some(compaction) = self.compaction() else {
             return Ok(());
         };
+        let pi_guard = if session.harness == "pi" {
+            Some(self.lock(session_ref).await)
+        } else {
+            None
+        };
+        if session.harness == "pi" {
+            if self
+                .session(session_ref)
+                .map_err(unreadable!())?
+                .is_none_or(|current| current.lineage != session.lineage)
+            {
+                return Ok(());
+            }
+            self.restage_pi_cut(session_ref, session)?;
+        }
         let Some((version, cut_id, through)) =
             compaction.marker_due(session_ref).map_err(unreadable!())?
         else {
@@ -240,7 +263,10 @@ impl Runner {
             store: &self.store,
             session: session_ref.into(),
         };
-        let guard = self.lock(session_ref).await;
+        let guard = match pi_guard {
+            Some(guard) => guard,
+            None => self.lock(session_ref).await,
+        };
         if self
             .session(session_ref)
             .map_err(unreadable!())?
@@ -252,6 +278,20 @@ impl Runner {
             .store
             .snapshot(session_ref, |tx| tx.prepared_cut::<PreparedCut>())
             .map_err(unreadable!())?;
+        if session.harness == "pi" {
+            return self
+                .prepare_pi_cut(
+                    session_ref,
+                    session,
+                    rendered,
+                    version,
+                    cut_id,
+                    through,
+                    prior,
+                    guard,
+                )
+                .await;
+        }
         if prior.as_ref().is_some_and(|pending| {
             pending.parent == session.lineage && pending.version == version && !pending.abandoned
         }) {
@@ -434,6 +474,7 @@ impl Runner {
             marker_at_cut: true,
             empty_notice: None,
             acked: Value::Null,
+            pi: None,
         };
         {
             let mut logs = self
@@ -718,6 +759,14 @@ impl Runner {
     /// The caller is paused in the transform hook. Failure leaves the current
     /// lineage and its rendered view intact so the request can proceed uncut.
     pub(super) async fn activate_cut(&self, session_ref: &str) -> Result<Value, &'static str> {
+        self.activate_cut_named(session_ref, None).await
+    }
+
+    pub(super) async fn activate_cut_named(
+        &self,
+        session_ref: &str,
+        cut_id: Option<&str>,
+    ) -> Result<Value, &'static str> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         let _guard = match self.try_lock(session_ref) {
             Some(guard) => guard,
@@ -741,6 +790,12 @@ impl Runner {
             self.note_cut_decline(session_ref, None, "cut_not_prepared");
             return Ok(json!({"nothing":true,"reason":"cut_not_prepared"}));
         };
+        if cut_id.is_some_and(|id| id != pending.cut_id) {
+            return Ok(json!({"nothing":true,"reason":"cut_not_ready"}));
+        }
+        if pending.pi.as_ref().is_some_and(|pi| pi.activating) {
+            return self.pi_cut_go(session_ref, &pending);
+        }
         // batch_locked commits this session counter with every conversation render
         // confirmation (including repeated last_step payloads). An append alone
         // cannot stale the checkpoint; a rendered old line always does.
@@ -773,12 +828,7 @@ impl Runner {
             return Ok(json!({"nothing":true,"reason":"cut_not_ready"}));
         }
         let compaction = self.compaction().ok_or("compaction_missing")?;
-        let checkpoint = pending
-            .cut
-            .head
-            .as_ref()
-            .ok_or("cut_head_missing")?
-            .checkpoint;
+        pending.cut.head.as_ref().ok_or("cut_head_missing")?;
         let fresh = self
             .store
             .snapshot(session_ref, |tx| {
@@ -794,7 +844,8 @@ impl Runner {
             .marker_due(session_ref)
             .map_err(unreadable!())?
             .is_none_or(|(version, id, _)| version != pending.version || id != pending.cut_id)
-            || !compaction.cut_numbering_ready(session_ref, &pending.session.lineage)
+            || (pending.pi.is_none()
+                && !compaction.cut_numbering_ready(session_ref, &pending.session.lineage))
         {
             pending.ready = false;
             self.store
@@ -823,10 +874,15 @@ impl Runner {
             deadline,
             self.host_for(&current)
                 .map_err(|_| "host_missing")?
-                .write_marker(&current.key, &host.id, &pending.pair),
+                .write_marker_or_draft(
+                    &current.key,
+                    &host.id,
+                    &pending.pair,
+                    pending.pi.as_ref().map(|pi| &pi.draft),
+                ),
         )
         .await;
-        if !matches!(written, Ok(Ok(()))) {
+        if !matches!(written, Ok(Ok(_))) {
             let reason = if written.is_err() {
                 "cut_deadline"
             } else {
@@ -836,6 +892,30 @@ impl Runner {
             tracing::warn!(target: "thalamus-harness.compaction", outcome = ?written, "native cut marker write failed");
             return Ok(json!({"nothing":true,"reason":reason}));
         }
+        if let Ok(Ok(host::MarkerWrite::Deferred(draft))) = written {
+            if tokio::time::Instant::now() >= deadline {
+                self.note_cut_decline(session_ref, Some(&pending.log_id()), "cut_deadline");
+                return Ok(json!({"nothing":true,"reason":"cut_deadline"}));
+            }
+            return self.pi_cut_activating(session_ref, &mut pending, draft);
+        }
+        self.commit_prepared_cut(session_ref, current, pending, _guard)
+    }
+
+    pub(super) fn commit_prepared_cut(
+        &self,
+        session_ref: &str,
+        current: SessionRecord,
+        mut pending: PreparedCut,
+        _guard: super::session_lock::SessionGuard,
+    ) -> Result<Value, &'static str> {
+        let compaction = self.compaction().ok_or("compaction_missing")?;
+        let checkpoint = pending
+            .cut
+            .head
+            .as_ref()
+            .ok_or("cut_head_missing")?
+            .checkpoint;
         let marker = crate::compaction::opencode::WrittenMarker {
             through_ordinal: pending
                 .cut
@@ -898,7 +978,18 @@ impl Runner {
                 tx.cut_part_state(&current.lineage, &pending.session.lineage)?;
                 tx.cut_numbering_anchor(checkpoint)?;
                 tx.put_cut_session(&pending.session, self.now())?;
-                tx.put_transport(&json!({"lineage":pending.session.lineage,"cut_ready":false}))?;
+                if pending.pi.is_some() {
+                    let (_, mut state) = tx.transport()?;
+                    state["lineage"] = json!(pending.session.lineage);
+                    state["cut_ready"] = json!(false);
+                    state["pi_cut_confirmed"] =
+                        json!({"cut_id":pending.cut_id,"entry_id":pending.cut.mid});
+                    tx.put_transport(&state)?;
+                } else {
+                    tx.put_transport(
+                        &json!({"lineage":pending.session.lineage,"cut_ready":false}),
+                    )?;
+                }
                 tx.put_view(&pending.session.lineage, &pending.view)?;
                 tx.activate_compaction_cut(&committed)?;
                 tx.clear_prepared_cut()?;
@@ -910,9 +1001,11 @@ impl Runner {
         for mid in retired {
             self.finish_display(session_ref, &mid, &Value::Null);
         }
-        compaction
-            .activate_cut_numbering(session_ref, &pending.session.lineage)
-            .map_err(unreadable!())?;
+        if pending.pi.is_none() {
+            compaction
+                .activate_cut_numbering(session_ref, &pending.session.lineage)
+                .map_err(unreadable!())?;
+        }
         self.window_inputs
             .lock()
             .map_err(unreadable!())?
@@ -932,7 +1025,9 @@ impl Runner {
         self.window_state_with_cursor(session_ref, Some(None), Some(pending.acked))
             .map(|(_, state)| {
                 let mut state = serde_json::to_value(state).expect("window state");
-                state["native_pair"] = json!(pending.pair);
+                if pending.pi.is_none() {
+                    state["native_pair"] = json!(pending.pair);
+                }
                 state
             })
     }
