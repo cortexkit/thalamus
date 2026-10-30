@@ -176,12 +176,29 @@ impl Tx<'_> {
     }
 
     /// Fold entries just appended at `start..` into their runs' summaries. Only the new
-    /// entries' own bytes are parsed.
+    /// entries' decoded facts are used.
+    #[cfg(test)]
     pub(super) fn project_appended(
         &self,
         lineage: &str,
         start: u64,
         inputs: &[EntryInput<'_>],
+    ) -> rusqlite::Result<()> {
+        let values = inputs
+            .iter()
+            .map(|input| parse(input.raw))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let codec = super::entry_codec::for_profile(crate::compaction::SERIALIZER_PROFILE)?;
+        let decoded: Vec<_> = values.iter().map(|value| codec.decode(value)).collect();
+        self.project_decoded_appended(lineage, start, inputs, &decoded.iter().collect::<Vec<_>>())
+    }
+
+    pub(super) fn project_decoded_appended(
+        &self,
+        lineage: &str,
+        start: u64,
+        inputs: &[EntryInput<'_>],
+        decoded: &[&super::entry_codec::DecodedEntry<'_>],
     ) -> rusqlite::Result<()> {
         let mut runs: BTreeMap<&str, RunFacts> = BTreeMap::new();
         for (offset, input) in inputs.iter().enumerate() {
@@ -192,10 +209,9 @@ impl Tx<'_> {
                 let stored = self.run_facts(lineage, run_id)?.unwrap_or_default();
                 runs.insert(run_id, stored);
             }
-            let value = parse(input.raw)?;
             runs.get_mut(run_id)
                 .expect("inserted above")
-                .fold(start + offset as u64, facts(&value));
+                .fold(start + offset as u64, decoded[offset].run_facts.clone());
         }
         for (run_id, facts) in &runs {
             self.put_run_facts(lineage, run_id, facts)?;

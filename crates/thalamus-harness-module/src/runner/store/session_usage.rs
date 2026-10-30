@@ -40,6 +40,15 @@ impl Tx<'_> {
         let value: serde_json::Value = serde_json::from_str(raw)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         let facts = crate::runner::usage::facts(&value);
+        self.count_step_facts(mid, run_id, &facts)
+    }
+
+    pub(super) fn count_step_facts(
+        &self,
+        mid: &str,
+        run_id: &str,
+        facts: &crate::runner::usage::EntryFacts,
+    ) -> rusqlite::Result<()> {
         if !facts.step {
             return Ok(());
         }

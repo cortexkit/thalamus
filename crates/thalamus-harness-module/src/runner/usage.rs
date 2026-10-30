@@ -64,6 +64,7 @@ pub(super) fn step(info: &Value) -> StepUsage {
 
 /// What one stored entry adds to its run's summary, read from the entry once when it is
 /// stored so later status and result reads never parse the transcript again.
+#[derive(Clone)]
 pub(super) struct EntryFacts {
     pub assistant: bool,
     /// The entry records an error (an aborted or failed step). Such an entry is never a
