@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createDeliveries, createDeliveryWindow, registerDeliveries } from "../head/deliver.mjs";
-import { agentPi, fakePi, FakeSessionManager, message } from "./fake-pi.mjs";
+import { agentPi, sessionPi, fakePi, FakeSessionManager, message } from "./fake-pi.mjs";
 
 function deferred() {
   let resolve;
@@ -64,7 +64,8 @@ function client() {
 async function rig(t, options = {}) {
   const authority = moduleSeam();
   const errors = [];
-  const host = await agentPi({ responses: async () => ({}), ...options });
+  const { factory = agentPi, ...hostOptions } = options;
+  const host = await factory({ responses: async () => ({}), ...hostOptions });
   let receive;
   let window;
   const connection = {};
@@ -85,9 +86,10 @@ async function rig(t, options = {}) {
     },
     onError: (error) => errors.push(error),
   });
-  await host.pi.emit("session_start", {}, host.ctx);
-  t.after(() => window?.queue.close());
-  return { ...host, authority, errors,
+  if (host.initialize) await host.initialize();
+  else await host.pi.emit("session_start", {}, host.ctx);
+  t.after(() => { window?.queue.close(); host.session?.dispose(); });
+  return { ...host, authority, errors, nativeErrors: host.errors,
     get window() { return window; },
     get subscriptions() { return subscriptions; },
     get unsubscribed() { return unsubscribed; },
@@ -96,6 +98,59 @@ async function rig(t, options = {}) {
     async flush() { await window.deliveries.flush(); await window.queue.idle(); },
   };
 }
+
+test("AgentSession input preflight cannot reorder the adapter's steers", async (t) => {
+  const providerEntered = deferred();
+  const providerRelease = deferred();
+  const inputEntered = deferred();
+  const inputRelease = deferred();
+  const firstEnqueued = deferred();
+  t.after(() => { providerRelease.resolve(); inputRelease.resolve(); });
+  const inputs = [];
+  const enqueued = [];
+  let sawFirstEntry = false;
+  let calls = 0;
+  const host = await rig(t, { factory: sessionPi,
+    responses: async () => {
+      if (calls++ === 0) { providerEntered.resolve(); await providerRelease.promise; }
+      return {};
+    },
+    input: async (event) => {
+      if (event.source !== "extension") return { action: "continue" };
+      inputs.push(event.text);
+      if (event.text === "first") { inputEntered.resolve(); await inputRelease.promise; }
+      else sawFirstEntry = host.manager.getEntries().some((entry) =>
+        entry.message?.role === "user" && entry.message.content[0]?.text === "rewritten first");
+      return { action: "transform", text: `rewritten ${event.text}` };
+    },
+  });
+  const steer = host.agent.steer.bind(host.agent);
+  host.agent.steer = (entry) => {
+    steer(entry);
+    enqueued.push(entry.content[0].text);
+    if (enqueued.length === 1) firstEnqueued.resolve();
+  };
+  host.start("person");
+  await providerEntered.promise;
+  await host.offer(push("first", "first"), push("second", "second"));
+  await inputEntered.promise;
+  assert.deepEqual(inputs, ["first"]);
+  assert.deepEqual(host.authority.claims, ["first"]);
+  inputRelease.resolve();
+  await firstEnqueued.promise;
+  providerRelease.resolve();
+  await host.idle();
+  await host.flush();
+  assert.equal(sawFirstEntry, true);
+  assert.deepEqual(inputs, ["first", "second"]);
+  assert.deepEqual(enqueued, ["rewritten first", "rewritten second"]);
+  assert.deepEqual(host.authority.confirmations.map(({ id }) => id), ["first", "second"]);
+  assert.deepEqual(host.authority.confirmations.map(({ entry_id }) => host.manager.getEntry(entry_id).message.content), [
+    [{ type: "text", text: "rewritten first" }], [{ type: "text", text: "rewritten second" }],
+  ]);
+  assert.deepEqual(host.nativeErrors, []);
+  assert.deepEqual(host.errors, []);
+});
 
 for (const steeringMode of ["all", "one-at-a-time"]) {
   test(`same-text steers land twice in FIFO order (${steeringMode})`, async (t) => {
@@ -110,7 +165,8 @@ for (const steeringMode of ["all", "one-at-a-time"]) {
     host.start("person");
     await entered.promise;
     await host.offer(push("first", "same text"), push("second", "same text"));
-    assert.equal(host.sends.length, 2);
+    assert.equal(host.sends.length, 1);
+    assert.equal(host.authority.receipts.get("second").state, "accepted");
     assert.deepEqual(host.authority.confirmations, []);
     release.resolve();
     await host.idle();

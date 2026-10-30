@@ -2,7 +2,8 @@ import { createWindow, counted, registerWindow } from "./window.mjs";
 
 // The module arbitrates withdrawals before Pi sees a message. A handed claim
 // must never be retried as another Pi send, even if the subsequent send throws.
-// handoff({id, request}) returns "handed" or "withdrawn" (possibly asynchronously).
+// handoff({id, request}) commits the module's atomic winner and returns "handed"
+// or "withdrawn" (possibly asynchronously); it is not a landing confirmation.
 // confirmPush({id, entry_id, step: {included_through_mid}}) publishes step landing
 // evidence; confirmInterrupt({id}) acknowledges an applied abort. Both may retry.
 export function createDeliveries({ pi, handoff, confirmPush, confirmInterrupt, onError = () => {} }) {
@@ -37,7 +38,9 @@ export function createDeliveries({ pi, handoff, confirmPush, confirmInterrupt, o
       }
     }
     for (const item of offers.values()) {
-      if (closed || idleStart) break;
+      // sendUserMessage returns before async input hooks enqueue the message.
+      // Keep at most one unwalked send so a later send's input hooks cannot overtake it.
+      if (closed || idleStart || pending.length) break;
       if (item.status !== "offered" || item.push.kind !== "deliver") continue;
       const { id, request } = item.push;
       // Only the steer FIFO is used during a run. A queued next-turn send stays
@@ -100,6 +103,10 @@ export function createDeliveries({ pi, handoff, confirmPush, confirmInterrupt, o
     walk({ entries, reason }, manager, step) {
       // Window results are persisted Pi entries, in branch order. Never key this
       // matcher by text: two identical prompts are two distinct FIFO slots.
+      // Pi 1.4.0's pi-agent-core/dist/agent.js:66-81 drains FIFO prefixes;
+      // dist/agent-loop.js:121-125 emits each selected message in order.
+      // pi-coding-agent/dist/core/agent-session.js:751-770 then journals each
+      // user message after its message_end handlers, before the context walk.
       const positions = new Map(entries.map((entry, index) => [entry.id, index]));
       for (const [index, entry] of entries.entries()) {
         if (entry.message?.role !== "user" || matched.has(entry.id) || !pending.length) continue;

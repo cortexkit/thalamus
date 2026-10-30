@@ -54,6 +54,16 @@ export function fakePi() {
   };
 }
 
+function responseStream(response) {
+  const message = { role: "assistant", content: [{ type: "text", text: "done" }],
+    api: "anthropic-messages", provider: "anthropic", model: "fake", timestamp: 0,
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: "stop", ...response };
+  return { async *[Symbol.asyncIterator]() { yield { type: "done", message }; },
+    result: async () => message };
+}
+
 // Use Pi's pinned agent loop and FIFO queues, with only the provider and journal
 // replaced. Persistence follows message_end handlers, just like AgentSession.
 export async function agentPi({ manager = new FakeSessionManager(), responses, tools = [], steeringMode = "all" }) {
@@ -72,16 +82,7 @@ export async function agentPi({ manager = new FakeSessionManager(), responses, t
       const results = await pi.emit("context", { type: "context", messages }, ctx);
       return results.findLast((result) => result?.messages)?.messages ?? messages;
     },
-    streamFn: async () => {
-      const response = await responses();
-      const message = { role: "assistant", content: [{ type: "text", text: "done" }],
-        api: "anthropic-messages", provider: "anthropic", model: "fake", timestamp: 0,
-        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-        stopReason: "stop", ...response };
-      return { async *[Symbol.asyncIterator]() { yield { type: "done", message }; },
-        result: async () => message };
-    } });
+    streamFn: async () => responseStream(await responses()) });
   agent.subscribe(async (event) => {
     await pi.emit(event.type, event, ctx);
     if (event.type === "message_end") {
@@ -108,4 +109,54 @@ export async function agentPi({ manager = new FakeSessionManager(), responses, t
       let previous;
       do { previous = run; await previous; } while (run !== previous);
     } };
+}
+
+// Exercise AgentSession's real input handling, extension dispatch, journal and
+// settlement. Only resources, credentials and the provider are in-memory fakes.
+export async function sessionPi({ responses, input }) {
+  const { Agent } = await import("@earendil-works/pi-agent-core");
+  const { AgentSession, SessionManager, SettingsManager, createExtensionRuntime } =
+    await import("@earendil-works/pi-coding-agent");
+  const handlers = new Map();
+  const runtime = createExtensionRuntime();
+  const manager = SessionManager.inMemory(process.cwd());
+  const errors = [];
+  const sends = [];
+  const requests = [];
+  const ref = {};
+  const model = { id: "fake", name: "fake", api: "anthropic-messages", provider: "anthropic",
+    baseUrl: "https://provider.invalid", reasoning: false, input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 4096 };
+  const pi = {
+    on(name, handler) {
+      const list = handlers.get(name) ?? [];
+      list.push(handler);
+      handlers.set(name, list);
+    },
+    sendUserMessage(text, options) { sends.push({ text, options }); runtime.sendUserMessage(text, options); },
+  };
+  pi.on("input", input);
+  const extension = { path: "<delivery-test>", resolvedPath: "<delivery-test>", handlers,
+    tools: new Map(), commands: new Map(), flags: new Map(), shortcuts: new Map(), messageRenderers: new Map() };
+  const agent = new Agent({ initialState: { model },
+    transformContext: async (messages) => ref.current.emitContext(messages),
+    streamFn: async (_model, context) => {
+      requests.push(context.messages);
+      return responseStream(await responses());
+    } });
+  const session = new AgentSession({ agent, sessionManager: manager, cwd: process.cwd(),
+    settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" }),
+    extensionRunnerRef: ref, baseToolsOverride: {},
+    modelRuntime: { hasConfiguredAuth: () => true, getModel: () => model, getPhysicalModel: () => model },
+    resourceLoader: {
+      getExtensions: () => ({ extensions: [extension], errors: [], runtime }),
+      getSystemPrompt: () => "test", getAppendSystemPrompt: () => [],
+      getSkills: () => ({ skills: [] }), getAgentsFiles: () => ({ agentsFiles: [] }), getPrompts: () => ({ prompts: [] }),
+    } });
+  let run;
+  return { pi, manager, session, agent, sends, errors, requests,
+    async initialize() { await session.bindExtensions({ onError: (error) => errors.push(error) }); },
+    start(text) { run = session.prompt(text, { expandPromptTemplates: false }).catch((error) => errors.push(error)); },
+    async idle() { await run; await session.waitForIdle(); },
+  };
 }
