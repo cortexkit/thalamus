@@ -29,6 +29,8 @@ mod moved_export;
 mod native_hold;
 #[path = "tests_parking_safety.rs"]
 mod parking_safety;
+#[path = "fixtures/pi/contract_tests.rs"]
+mod pi_fixtures;
 #[path = "tests_plugin_contract.rs"]
 mod plugin_contract;
 #[path = "tests_recovery.rs"]
