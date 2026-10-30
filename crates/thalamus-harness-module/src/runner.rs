@@ -29,6 +29,8 @@ mod lifecycle;
 mod lineage;
 pub(crate) mod media;
 mod output_refs;
+#[path = "pi_head/cut.rs"]
+pub mod pi_cut;
 pub mod plan;
 mod read;
 #[cfg(test)]
@@ -53,6 +55,9 @@ mod system_tests;
 mod test_steps;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "runner/tests_pi_cut.rs"]
+mod tests_pi_cut;
 #[cfg(test)]
 mod tests_pi_identity;
 mod tool_calls;

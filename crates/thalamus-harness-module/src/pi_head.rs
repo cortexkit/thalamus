@@ -308,6 +308,19 @@ impl PiHeadHost {
 
 #[async_trait]
 impl Host for PiHeadHost {
+    async fn write_marker_or_draft(
+        &self,
+        key: &str,
+        session: &SessionId,
+        _messages: &[Value],
+        draft: Option<&Value>,
+    ) -> Result<crate::runner::host::MarkerWrite, crate::Error> {
+        self.watch_snapshot(key, session)?;
+        Ok(crate::runner::host::MarkerWrite::Deferred(
+            draft.ok_or("pi_cut_draft_missing")?.clone(),
+        ))
+    }
+
     async fn launch(
         &self,
         _key: &str,

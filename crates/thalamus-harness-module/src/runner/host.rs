@@ -83,6 +83,13 @@ pub enum HostState {
     Unknown,
 }
 
+/// A native write either finished here or must be appended by the host extension.
+#[derive(Debug)]
+pub enum MarkerWrite {
+    Written,
+    Deferred(Value),
+}
+
 #[async_trait]
 pub trait Host: Send + Sync {
     async fn model_input(
@@ -171,6 +178,18 @@ pub trait Host: Send + Sync {
         _messages: &[Value],
     ) -> Result<(), crate::Error> {
         Err("native marker unsupported".into())
+    }
+    /// Existing hosts keep their synchronous native-write contract. A host whose
+    /// extension owns the journal returns the supplied draft without writing it.
+    async fn write_marker_or_draft(
+        &self,
+        key: &str,
+        session: &SessionId,
+        messages: &[Value],
+        _draft: Option<&Value>,
+    ) -> Result<MarkerWrite, crate::Error> {
+        self.write_marker(key, session, messages).await?;
+        Ok(MarkerWrite::Written)
     }
     /// The context window and output limit the host resolved for `model`. `None` when
     /// the host knows no window for it.
