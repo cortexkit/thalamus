@@ -946,6 +946,21 @@ async fn pending_steer_fate(
         .await
     {
         Ok(reply) if reply == "retracted" => Fate::Unsent(RUN_ENDED.into()),
+        // Retract is owner-only, and a phone send reaches a worker as a plan-named
+        // sender, so a runner that grants it only to the owner refuses it every
+        // time. Stop asking, and let the steer settle at its deadline: the runner
+        // never delivers it after `expires_at_ms`.
+        Err(RunnerError::Refused { code, .. }) if code == "scope_owner_mismatch" => {
+            *retractable = Some(false);
+            tracing::warn!(target: "app_send", reason = "retract_refused", %code, %send_id, %run_id,
+                "worker steer cannot be withdrawn at run end; waiting for its deadline");
+            steer_fate(
+                target
+                    .call("send.status", json!({"send_id": send_id}))
+                    .await,
+                past,
+            )
+        }
         Ok(_) | Err(RunnerError::Refused { .. }) => steer_fate(
             target
                 .call("send.status", json!({"send_id": send_id}))

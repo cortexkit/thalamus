@@ -1176,6 +1176,45 @@ async fn a_not_pending_retract_preserves_an_undelivered_terminal_status() {
     assert!(f.receipts.followed(1).unwrap().is_empty());
 }
 
+/// Retract is owner-only, and a worker's owner is core, not the phone's sender. A
+/// runner that refuses the sender's withdraw once refuses it every time, so the
+/// follower stops asking and the steer settles at its deadline.
+#[tokio::test(start_paused = true)]
+async fn an_owner_only_retract_refusal_leaves_the_steer_for_its_deadline() {
+    let f = fixture(Kind::Worker);
+    let mut late = f.sender.late_outcomes();
+    f.sender.send(message("w1", "hello")).await.unwrap();
+    f.runner.running.store(false, Ordering::SeqCst);
+    let refused = Err(RunnerError::Refused {
+        code: "scope_owner_mismatch".into(),
+        message: "not the owner".into(),
+        detail: None,
+    });
+    // Only the first retract is refused: a follower that asked again would see
+    // `retracted` and report `run_ended`, which a real owner-only runner never says.
+    *f.runner.retract_race.lock().unwrap() = Some((refused, "pending".into()));
+    let count = |name: &str| {
+        f.runner
+            .calls()
+            .iter()
+            .filter(|(method, _)| method == name)
+            .count()
+    };
+    let retracts = || count("session.retract");
+    // Several follow rounds after the refusal, all before the deadline.
+    eventually(|| retracts() == 1 && count("send.status") >= 6).await;
+    assert_eq!(retracts(), 1);
+    let (queued, _) = f.sender.queued("s").await.unwrap();
+    assert_eq!(queued[0]["state"], "queued");
+    f.now.store(START + 31 * 60_000, Ordering::SeqCst);
+    eventually(|| f.receipts.followed(1).unwrap().is_empty()).await;
+    assert_eq!(retracts(), 1);
+    assert_eq!(
+        late.try_recv().unwrap().notice["sendOutcome"]["code"],
+        "steer_expired"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_runner_without_retract_leaves_the_steer_for_backstop_expiry() {
     let f = fixture(Kind::Worker);
