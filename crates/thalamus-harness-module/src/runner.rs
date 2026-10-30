@@ -262,6 +262,18 @@ pub fn describe() -> Value {
     describe_with(host::RunLimitSupport::default())
 }
 
+/// The `role.describe` a running module serves. Its OpenCode host enforces `tools: []`
+/// through the session permission it sets at creation, and the output cap and step
+/// limit through the plugin's step hook, which a running module always installs. An
+/// offline export certifies this answer, since the provider compares it at Setup.
+pub fn served_describe() -> Value {
+    describe_with(host::RunLimitSupport {
+        no_tools: true,
+        max_output_tokens: true,
+        max_steps: true,
+    })
+}
+
 /// `role.describe` for a runner whose host enforces the run limits in `limits`: each of
 /// the `no_tools`, `max_output_tokens` and `max_steps` groups is declared only while the
 /// host enforces it, so an owner never sends a limit that would be refused.

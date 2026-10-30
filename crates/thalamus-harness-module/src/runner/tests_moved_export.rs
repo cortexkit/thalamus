@@ -137,7 +137,29 @@ fn the_export_pages_the_adoption_lineage_and_records_its_setup() {
     assert!(request.get("newest").is_none(), "{request}");
     assert!(request.get("request_id").is_none() && request.get("now").is_none());
     assert_eq!(exported.setup["runner_module"], crate::MODULE_ID);
-    assert_eq!(exported.setup["runner_describe"], super::describe());
+    // The provider compares this with the live module's `role.describe` at Setup, so it
+    // must be what a running module serves: its host enforces every run limit.
+    let served = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let live = fixture();
+            *live.host.run_limits.lock().unwrap() = crate::runner::host::RunLimitSupport {
+                no_tools: true,
+                max_output_tokens: true,
+                max_steps: true,
+            };
+            live.call(&owner(), "role.describe", json!({}))
+                .await
+                .unwrap()
+        });
+    assert_eq!(exported.setup["runner_describe"], served);
+    assert_ne!(
+        served,
+        super::describe(),
+        "the build default differs from the served answer"
+    );
 
     // One page: the cut and the later turns, numbered from the certified count, the
     // summary never served, tags from the checkpoint up.
@@ -168,6 +190,37 @@ fn the_export_pages_the_adoption_lineage_and_records_its_setup() {
 /// A live store that already holds the session, or whose lineage floor was raised by a
 /// restore, would give the head another first lineage than the export computes: both are
 /// refused by name.
+/// Writes the served `role.describe` answer to `THALAMUS_DESCRIBE_OUT` (`-` prints one
+/// `SERVED_DESCRIBE=` line), for handing a provider the live answer without a daemon
+/// call.
+#[test]
+#[ignore]
+fn write_served_describe() {
+    let Some(path) = std::env::var_os("THALAMUS_DESCRIBE_OUT") else {
+        return;
+    };
+    let served = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let live = fixture();
+            *live.host.run_limits.lock().unwrap() = crate::runner::host::RunLimitSupport {
+                no_tools: true,
+                max_output_tokens: true,
+                max_steps: true,
+            };
+            live.call(&owner(), "role.describe", json!({}))
+                .await
+                .unwrap()
+        });
+    if path == "-" {
+        println!("SERVED_DESCRIBE={served}");
+    } else {
+        std::fs::write(path, serde_json::to_vec(&served).unwrap()).unwrap();
+    }
+}
+
 #[test]
 fn the_export_refuses_a_live_store_it_cannot_reproduce() {
     let dir = tempfile::tempdir().unwrap();

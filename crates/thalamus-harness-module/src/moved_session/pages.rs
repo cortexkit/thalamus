@@ -337,7 +337,7 @@ async fn export(args: &Args) -> Result<Exported, Error> {
         setup: json!({
             "project_root": project_root.to_string_lossy(),
             "runner_module": crate::MODULE_ID,
-            "runner_describe": crate::runner::describe(),
+            "runner_describe": crate::runner::served_describe(),
             "request": request,
         }),
     })
