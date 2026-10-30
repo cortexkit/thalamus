@@ -50,19 +50,12 @@ pub(crate) fn for_profile(profile: &str) -> rusqlite::Result<&'static dyn EntryC
 }
 
 pub(crate) fn for_session(session: &SessionRecord) -> rusqlite::Result<&'static dyn EntryCodec> {
-    // The compaction item already carries the session's serializer profile. Missing
-    // items or profile params keep OpenCode's existing default without a new stored field.
-    let profile = session
-        .compaction
-        .as_ref()
-        .and_then(|record| {
-            record
-                .item
-                .params
-                .get(crate::compaction::SERIALIZER_PROFILE_PARAM)
-        })
-        .and_then(Value::as_str)
-        .unwrap_or(crate::compaction::SERIALIZER_PROFILE);
+    // The session's stored harness decides how its entries decode, the same rule its
+    // compaction Setup declares to the provider. A plan rarely names a profile, and a
+    // session without a compaction item still has entries to decode.
+    let profile = crate::compaction::serializer_profile(&session.harness).ok_or_else(|| {
+        rusqlite::Error::InvalidParameterName("unsupported_serializer_profile".into())
+    })?;
     for_profile(profile)
 }
 

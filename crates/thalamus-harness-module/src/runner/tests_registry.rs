@@ -46,6 +46,14 @@ async fn registry_selects_host_by_stored_harness() {
             .unwrap()
             .unwrap();
         assert_eq!(session.harness, binding.identity.harness);
+        // Entries decode by the stored harness: OpenCode's codec for an OpenCode session,
+        // and a refusal for a Pi session until a Pi codec exists, never OpenCode's.
+        assert_eq!(
+            store::entry_codec::for_session(&session).is_ok(),
+            session.harness == "opencode",
+            "{} session's entry codec",
+            session.harness
+        );
         assert_eq!(expected_host.launches.lock().unwrap().len(), 1);
         assert_eq!(expected_host.session(|session| session.rows.len()), 1);
         let input = runner.model_input_cached(&session).await.unwrap();
