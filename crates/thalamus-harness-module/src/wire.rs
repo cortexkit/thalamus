@@ -53,6 +53,27 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
     manifest_declaring(nonce, DECLARE_AGENT_DATA)
 }
 
+/// This runner's slot in the routing role's catalog declarations (routing contract
+/// 1.2). Routing matches it against a route's wire family and the vault login's
+/// method. Our hosts load only anthropic-auth today, so the one pair they can drive
+/// is Anthropic's Messages API with a Claude subscription login. Add a pair only when
+/// another auth plugin loads in our hosts. The runner asks routing for each account
+/// choice through the bridge's `cortexkit.routing` relay, so it follows that choice.
+/// Routing selects this runner for a session only once its policy lists it.
+pub(crate) fn routing_declarations(
+) -> std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>> {
+    let slot = serde_json::json!({"runner": {
+        "pairs": [{"wire_api": "anthropic.messages", "auth_method": "oauth"}],
+        "follows_account_choice": true,
+        "harnesses": ["opencode"],
+        "default_harness": "opencode",
+    }});
+    let serde_json::Value::Object(slot) = slot else {
+        unreachable!("a JSON object literal")
+    };
+    std::collections::BTreeMap::from([("routing/v1".to_owned(), slot)])
+}
+
 /// Allow tests to exercise discovery with the agent-data participant declared or omitted.
 pub(crate) fn manifest_declaring(
     nonce: Option<subc_os::LaunchNonceSource>,
@@ -101,6 +122,7 @@ pub(crate) fn manifest_declaring(
         ))
         .operation_delivery(crate::app_reader::operation_delivery())
         .flow_operations(Some(vec!["events_get".into()]))
+        .role_declarations(routing_declarations())
         // Only `upload.chunk` takes a raw payload, up to 8 MiB per framed request.
         .operation_payload(crate::app_reader::uploads::operation_payload())
         .provenance(Some(cli::provenance(nonce)))

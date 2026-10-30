@@ -618,3 +618,32 @@ fn scan_cache_move_runs_after_opening_and_holds_backup_and_moves() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The routing slot parses under the routing contract's own validator, declares the
+/// one pair our hosts can drive with the contract's shared spellings, and is published.
+#[test]
+fn manifest_declares_this_runner_to_routing() {
+    let declarations = crate::wire::routing_declarations();
+    let slot = serde_json::Value::Object(
+        declarations[cortexkit_role_routing::ROLE_DECLARATIONS_KEY].clone(),
+    );
+    let parsed = cortexkit_role_routing::parse_consumer_declarations(&slot).unwrap();
+    let runner = parsed.runner.expect("a runner declaration");
+    assert!(runner.follows_account_choice);
+    assert!(runner.starts_sessions);
+    assert_eq!(
+        runner.harnesses.as_deref(),
+        Some(&["opencode".to_owned()][..])
+    );
+    assert_eq!(runner.default_harness.as_deref(), Some("opencode"));
+    assert_eq!(runner.pairs.len(), 1);
+    let pair = &runner.pairs[0];
+    assert!(cortexkit_role_routing::spellings::WIRE_APIS.contains(&pair.wire_api.as_str()));
+    assert!(cortexkit_role_routing::spellings::AUTH_METHODS.contains(&pair.auth_method.as_str()));
+    assert_eq!(
+        (pair.wire_api.as_str(), pair.auth_method.as_str()),
+        ("anthropic.messages", "oauth")
+    );
+    let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
+    assert_eq!(manifest["role_declarations"]["routing/v1"], slot);
+}
