@@ -484,3 +484,111 @@ async fn repeated_snapshots_count_toward_the_set_budget_even_when_deduplicated()
         .unwrap();
     assert_eq!(retained, 1, "identical snapshots are kept once per session");
 }
+
+#[tokio::test]
+async fn raw_snapshot_bytes_and_read_bounds_survive_a_cut() {
+    use base64::Engine;
+    for text in ["stored-output-marker", "\"stored-output-marker\" §7§\nraw"] {
+        let (f, session) = setup().await;
+        let key = owner().session_ref().unwrap();
+        let mut source = output();
+        source["parts"][0]["state"]["output"] = json!(text);
+        f.runner
+            .store
+            .write(&key, |tx| {
+                insert(tx, &session, &source)?;
+                tx.capture_output_ref_request(&session, "source")?;
+                let request = tx.output_ref_request("")?.unwrap();
+                let number = request
+                    .numbers
+                    .iter()
+                    .find(|(_, (mid, _))| mid == "source")
+                    .unwrap()
+                    .0;
+                let message = reply(&format!("$$tc({number})"));
+                insert(tx, &session, &message)?;
+                super::super::output_refs::record(tx, &session, &message)
+            })
+            .unwrap();
+        let descriptor = sets(&f, "reply").pop().unwrap();
+        let records = f
+            .runner
+            .store
+            .snapshot(&key, |tx| tx.output_ref_records(&descriptor.set_id))
+            .unwrap()
+            .unwrap();
+        let request = json!({"ref_id":records[0].ref_id,"offset":0,"length":wire::MAX_READ_BYTES});
+        let before = f
+            .runner
+            .output_refs(&owner(), "session.output_ref_read", &request)
+            .unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(before["data"].as_str().unwrap())
+                .unwrap(),
+            text.as_bytes()
+        );
+        f.runner
+            .store
+            .write(&key, |tx| {
+                let first = tx.message_assignment("reply")?.unwrap().ordinal;
+                tx.advance_window(
+                    &session.lineage,
+                    &store::window::WindowCut {
+                        first_ordinal: first,
+                        mid: "cut-marker".into(),
+                        summary_mid: "cut-summary".into(),
+                        first_mid: "reply".into(),
+                        digest: "cut-digest".into(),
+                        marker_written_at: None,
+                        head: None,
+                        fold_seed: None,
+                    },
+                )?;
+                assert!(tx.entry_by_mid(&session.lineage, "source")?.is_none());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            f.runner
+                .output_refs(&owner(), "session.output_ref_read", &request)
+                .unwrap(),
+            before
+        );
+        assert_eq!(
+            f.runner
+                .store
+                .snapshot(&key, |tx| tx.output_ref_records(&descriptor.set_id))
+                .unwrap()
+                .unwrap(),
+            records
+        );
+        for (offset, length, field) in [
+            (text.len() as u64 + 1, 0, "offset"),
+            (0, wire::MAX_READ_BYTES + 1, "length"),
+        ] {
+            let error = f
+                .runner
+                .output_refs(
+                    &owner(),
+                    "session.output_ref_read",
+                    &json!({"ref_id":records[0].ref_id,"offset":offset,"length":length}),
+                )
+                .unwrap_err();
+            assert_eq!(error.code, "invalid_params");
+            assert_eq!(error.detail.unwrap()["field"], field);
+        }
+        for (offset, length) in [(0, 0), (text.len() as u64, 1)] {
+            let metadata = f
+                .runner
+                .output_refs(
+                    &owner(),
+                    "session.output_ref_read",
+                    &json!({"ref_id":records[0].ref_id,"offset":offset,"length":length}),
+                )
+                .unwrap();
+            assert_eq!(metadata["data"], "");
+            assert_eq!(metadata["size"], text.len());
+        }
+    }
+}
