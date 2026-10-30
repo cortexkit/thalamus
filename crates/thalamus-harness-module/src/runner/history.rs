@@ -155,7 +155,8 @@ impl Runner {
             .history_io(
                 session,
                 guard,
-                self.host.history_message(&session.key, &host.id, mid),
+                self.host_for(session)?
+                    .history_message(&session.key, &host.id, mid),
             )
             .await?
             .map_err(|_| Refusal::transient("host history anchor unavailable"))?
@@ -181,8 +182,12 @@ impl Runner {
                 .history_io(
                     session,
                     guard,
-                    self.host
-                        .history_page(&session.key, &host.id, cursor.as_deref(), limit),
+                    self.host_for(session)?.history_page(
+                        &session.key,
+                        &host.id,
+                        cursor.as_deref(),
+                        limit,
+                    ),
                 )
                 .await?
                 .map_err(|_| Refusal::transient("host history page unavailable"))?;
@@ -233,7 +238,7 @@ impl Runner {
                 .ok_or_else(|| Refusal::transient("native host unavailable"))?;
             let cursor = before.as_ref().map(Position::host_cursor);
             let (raw, more) = self
-                .host
+                .host_for(session)?
                 .history_page(&session.key, &host.id, cursor.as_deref(), 200)
                 .await
                 .map_err(|_| Refusal::transient("native window page unavailable"))?;
@@ -279,7 +284,7 @@ impl Runner {
                         };
                         // A deleted tail_start_id must not make this read scan history
                         // before the cut marker. Refuse the incomplete snapshot instead.
-                        self.host
+                        self.host_for(session)?
                             .history_message(&session.key, &host.id, tail)
                             .await
                             .map_err(|_| Refusal::transient("native tail unavailable"))?

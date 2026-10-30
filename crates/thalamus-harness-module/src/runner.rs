@@ -379,18 +379,20 @@ impl Binding {
     /// session id, so it gets the same reference: that harness is replaced by
     /// `opencode`, the harness Setup reports.
     pub fn session_ref(&self) -> Result<String, Refusal> {
-        let harness = if self.identity.harness == crate::compaction::RUNNER_BIND_HARNESS {
-            "opencode"
-        } else {
-            self.identity.harness.as_str()
-        };
         Ok(cortexkit_role_llm_runner::session_ref(
             &cortexkit_role_llm_runner::SessionIdentity {
                 runner: crate::MODULE_ID,
-                harness,
+                harness: self.harness(),
                 session: &self.identity.session,
             },
         ))
+    }
+    fn harness(&self) -> &str {
+        if self.identity.harness == crate::compaction::RUNNER_BIND_HARNESS {
+            "opencode"
+        } else {
+            self.identity.harness.as_str()
+        }
     }
     /// The caller's daemon-attested module identity. A `direct` or unverified caller
     /// has none and can never be a session's owner.
@@ -670,7 +672,7 @@ pub struct Runner {
     self_ref: std::sync::Weak<Runner>,
     store: Store,
     ledger: crate::management::SharedLedger,
-    host: Arc<dyn host::Host>,
+    hosts: BTreeMap<String, Arc<dyn host::Host>>,
     plans: Option<Arc<dyn Provider>>,
     billing: std::sync::RwLock<Option<Arc<billing::Billing>>>,
     locks: Mutex<BTreeMap<String, Arc<session_lock::SessionMutex>>>,
@@ -738,6 +740,42 @@ impl Runner {
         plans: Option<Arc<dyn Provider>>,
         clock: Clock,
     ) -> Result<Arc<Self>, Error> {
+        Self::with_hosts_and_clock(
+            store,
+            high_water,
+            ledger,
+            BTreeMap::from([("opencode".to_owned(), host)]),
+            plans,
+            clock,
+        )
+    }
+
+    /// Register hosts by harness name. The registry stays fixed for this runner's lifetime.
+    pub fn with_hosts(
+        store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        ledger: crate::management::SharedLedger,
+        hosts: BTreeMap<String, Arc<dyn host::Host>>,
+        plans: Option<Arc<dyn Provider>>,
+    ) -> Result<Arc<Self>, Error> {
+        Self::with_hosts_and_clock(
+            store,
+            high_water,
+            ledger,
+            hosts,
+            plans,
+            Arc::new(|| crate::now().0),
+        )
+    }
+
+    pub fn with_hosts_and_clock(
+        store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        ledger: crate::management::SharedLedger,
+        hosts: BTreeMap<String, Arc<dyn host::Host>>,
+        plans: Option<Arc<dyn Provider>>,
+        clock: Clock,
+    ) -> Result<Arc<Self>, Error> {
         let wake = Arc::new(tokio::sync::Notify::new());
         let store = Store::open(store)?.with_high_water(high_water);
         // Incomplete transfers do not survive a runner lifetime. Keep their ids
@@ -753,7 +791,7 @@ impl Runner {
             self_ref: weak.clone(),
             store,
             ledger,
-            host,
+            hosts,
             plans,
             billing: std::sync::RwLock::new(None),
             locks: Mutex::new(BTreeMap::new()),
@@ -796,6 +834,26 @@ impl Runner {
     }
     fn now(&self) -> u64 {
         (self.clock)()
+    }
+
+    fn host_for_harness(&self, harness: &str) -> Result<&Arc<dyn host::Host>, Refusal> {
+        self.hosts.get(harness).ok_or_else(|| {
+            Refusal::new(
+                errors::INVALID_PARAMS,
+                "the requested harness is not registered",
+                Some(json!({"field": "harness", "harness": harness})),
+            )
+        })
+    }
+
+    fn host_for(&self, session: &SessionRecord) -> Result<&Arc<dyn host::Host>, Error> {
+        self.hosts.get(&session.harness).ok_or_else(|| {
+            format!(
+                "no host registered for stored harness {:?}",
+                session.harness
+            )
+            .into()
+        })
     }
 
     /// Serialize session admission and sends, including duplicate send-id checks,
@@ -906,7 +964,20 @@ impl Runner {
             self.awaken(&reference).await?;
         }
         match method {
-            ops::ROLE_DESCRIBE => text(describe_with(self.host.run_limit_support())),
+            ops::ROLE_DESCRIBE => {
+                // Advertised limits must be enforced by every registered host.
+                let limits = self
+                    .hosts
+                    .values()
+                    .map(|host| host.run_limit_support())
+                    .reduce(|a, b| host::RunLimitSupport {
+                        no_tools: a.no_tools && b.no_tools,
+                        max_output_tokens: a.max_output_tokens && b.max_output_tokens,
+                        max_steps: a.max_steps && b.max_steps,
+                    })
+                    .unwrap_or_default();
+                text(describe_with(limits))
+            }
             ops::SESSION_BASELINE => text(self.baseline(binding, &params).await?),
             ops::SESSION_USER_COMMAND => text(self.user_command(binding, &params, deadline).await?),
             ops::SESSION_USER_COMMAND_STATUS => {

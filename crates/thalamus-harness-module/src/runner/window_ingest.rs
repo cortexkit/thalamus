@@ -74,7 +74,9 @@ impl Runner {
                 .session_io(
                     session_ref,
                     guard,
-                    self.host.message(&session.key, &host.id, &message.mid),
+                    self.host_for(&session)
+                        .map_err(|_| "host_missing")?
+                        .message(&session.key, &host.id, &message.mid),
                 )
                 .await
                 .map_err(|_| "reopen")?
@@ -124,7 +126,9 @@ impl Runner {
                 .session_io(
                     session_ref,
                     guard,
-                    self.host.message(&session.key, &host.id, &mid),
+                    self.host_for(&session)
+                        .map_err(|_| "host_missing")?
+                        .message(&session.key, &host.id, &mid),
                 )
                 .await
                 .map_err(|_| "reopen")?

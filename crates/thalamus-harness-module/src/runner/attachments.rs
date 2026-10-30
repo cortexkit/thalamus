@@ -176,7 +176,11 @@ impl Runner {
         {
             return Ok(input.clone());
         }
-        match self.host.model_input(&session.key, &host.id, model).await {
+        match self
+            .host_for(session)?
+            .model_input(&session.key, &host.id, model)
+            .await
+        {
             Ok(input) => {
                 self.model_inputs
                     .lock()

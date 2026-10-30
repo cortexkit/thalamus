@@ -821,7 +821,8 @@ impl Runner {
         }
         let written = tokio::time::timeout_at(
             deadline,
-            self.host
+            self.host_for(&current)
+                .map_err(|_| "host_missing")?
                 .write_marker(&current.key, &host.id, &pending.pair),
         )
         .await;
@@ -1471,7 +1472,8 @@ impl Runner {
             }
             let host = session.host.as_ref().ok_or("host_missing")?;
             match self
-                .host
+                .host_for(session)
+                .map_err(|_| "host_missing")?
                 .message(&session.key, &host.id, &mid)
                 .await
                 .map_err(|_| "live_source_unreadable")?

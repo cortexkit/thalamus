@@ -516,6 +516,9 @@ impl Runner {
             None if binding.attested().is_none() => return Err(Refusal::not_owner(None)),
             _ => {}
         }
+        if record.is_none() {
+            self.host_for_harness(binding.harness())?;
+        }
         let mut prepared = delivery::prepare(binding, record.as_ref(), &request, || {
             self.shown_numbering(&session_ref, record.as_ref())
         })?;
@@ -571,7 +574,12 @@ impl Runner {
         super::run_params::check_support(
             &super::run_params::parse(&object)?,
             record.as_ref().map(|s| &s.frozen),
-            self.host.run_limit_support(),
+            match record.as_ref() {
+                Some(session) => self.host_for(session)?.run_limit_support(),
+                None => self
+                    .host_for_harness(binding.harness())?
+                    .run_limit_support(),
+            },
         )?;
         if let Some(session) = record.as_ref().filter(|s| s.expired_at.is_none()) {
             if let Some(host) = &session.host {
@@ -579,7 +587,8 @@ impl Runner {
                     .session_io_host(
                         &session_ref,
                         &mut _guard,
-                        self.host.context_ceiling(&session.key, &host.id),
+                        self.host_for(session)?
+                            .context_ceiling(&session.key, &host.id),
                     )
                     .await?
                 {
@@ -740,13 +749,7 @@ impl Runner {
         head: Option<NativeSessionId>,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Value, Refusal> {
-        if binding.identity.harness != "opencode" {
-            return Err(Refusal::new(
-                errors::INVALID_PARAMS,
-                "this runner hosts OpenCode sessions only",
-                Some(json!({"field": "harness"})),
-            ));
-        }
+        let selected_host = self.host_for_harness(binding.harness())?;
         let (model, variant) = parse_model(object.get("model"))?;
         let mut bootstrap = bootstrap(&object)?;
         let plan = match object.get("plan") {
@@ -873,7 +876,7 @@ impl Runner {
             .session_io(
                 session_ref,
                 guard,
-                self.host.launch(&key, &launch, binding.stamp.as_ref()),
+                selected_host.launch(&key, &launch, binding.stamp.as_ref()),
             )
             .await?
             .map_err(|reply| launch_refusal(reply, &offered))?;
@@ -897,7 +900,7 @@ impl Runner {
                     .session_io(
                         session_ref,
                         guard,
-                        self.host.delete(&key, &launched.session.id),
+                        selected_host.delete(&key, &launched.session.id),
                     )
                     .await;
                 return Err(Refusal::new(
@@ -965,7 +968,7 @@ impl Runner {
             setup_lineage: None,
             setup_failure: None,
             descends_from: None,
-            harness: binding.identity.harness.clone(),
+            harness: binding.harness().to_owned(),
             project_root,
             session: binding.identity.session.clone(),
             lineage: lineage.clone(),
@@ -1507,7 +1510,11 @@ impl Runner {
             // A delivery refusal is not a send refusal: the send is durable and its
             // receipt says what happened.
             let _ = self
-                .session_io(session_ref, guard, self.host.deliver(&session.key, request))
+                .session_io(
+                    session_ref,
+                    guard,
+                    self.host_for(&session)?.deliver(&session.key, request),
+                )
                 .await;
         }
         if interrupting {
@@ -1516,7 +1523,7 @@ impl Runner {
                     .session_io(
                         session_ref,
                         guard,
-                        self.host.interrupt(&session.key, &host.id),
+                        self.host_for(&session)?.interrupt(&session.key, &host.id),
                     )
                     .await;
             }
@@ -1868,7 +1875,10 @@ impl Runner {
         self.store
             .write(&session_ref, |tx| tx.put_run(&run.run_id.clone(), &run))?;
         if let Some(host) = &session.host {
-            let _ = self.host.interrupt(&session.key, &host.id).await;
+            let _ = self
+                .host_for(&session)?
+                .interrupt(&session.key, &host.id)
+                .await;
         }
         self.observe_locked(&session_ref, &mut _guard).await;
         Ok(json!("ack"))

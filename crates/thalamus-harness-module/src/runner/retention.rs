@@ -25,7 +25,7 @@ impl Runner {
         // all cleanup receipts pending; the watcher will try again.
         if pending[2] && !head {
             if let Some(host) = &session.host {
-                self.host.stop(&session.key, &host.id).await?;
+                self.host_for(session)?.stop(&session.key, &host.id).await?;
             }
         }
         if pending[0] && self.erase_compaction(session_ref) {
@@ -59,7 +59,7 @@ impl Runner {
                 return Ok(());
             }
             let deleted = match &session.host {
-                Some(host) => self.host.delete(&session.key, &host.id).await,
+                Some(host) => self.host_for(session)?.delete(&session.key, &host.id).await,
                 None => true,
             };
             if deleted {

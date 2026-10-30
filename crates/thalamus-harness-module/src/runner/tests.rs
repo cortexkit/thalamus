@@ -33,6 +33,8 @@ mod parking_safety;
 mod plugin_contract;
 #[path = "tests_recovery.rs"]
 mod recovery;
+#[path = "tests_registry.rs"]
+mod registry;
 #[path = "tests_removal_sync.rs"]
 mod removal_sync;
 #[path = "tests_retention.rs"]

@@ -409,8 +409,11 @@ impl Runner {
         };
         let model = format!("{}/{}", running.provider, running.id);
         let limits = if let Some(host) = &session.host {
-            match self
-                .host
+            let selected_host = match self.host_for(session) {
+                Ok(host) => host,
+                Err(error) => return (None, Err(fail(error.to_string()))),
+            };
+            match selected_host
                 .model_limits(&session.key, &host.id, &running)
                 .await
             {
