@@ -749,12 +749,6 @@ pub struct BrocaSource {
 }
 
 impl BrocaSource {
-    /// Whether this source reads an OpenCode session this module's own runner hosts,
-    /// whose entries are OpenCode's `{info, parts}` messages rather than Broca's.
-    fn opencode(&self) -> bool {
-        self.resolved.lock().expect("Broca binding").harness == "opencode"
-    }
-
     /// The phone's rows for stored entries, by the session's message shape.
     fn rows(
         &self,
@@ -762,10 +756,10 @@ impl BrocaSource {
         full: bool,
         pruned_reasoning: &[cortexkit_role_llm_runner::archive_prunes_reasoning::PrunedReasoning],
     ) -> Result<Vec<Row>, ReadError> {
-        if self.opencode() {
-            thalamus_app_reader::opencode_entries::rows(entries, full)
-        } else {
-            broca_entries::rows_with_pruned_reasoning(entries, full, pruned_reasoning)
+        match self.harness() {
+            "opencode" => thalamus_app_reader::opencode_entries::rows(entries, full),
+            "pi" => super::pi::rows(entries, full),
+            _ => broca_entries::rows_with_pruned_reasoning(entries, full, pruned_reasoning),
         }
     }
 
@@ -1582,10 +1576,16 @@ impl Snapshot {
 #[async_trait]
 impl TranscriptSource for BrocaSource {
     fn harness(&self) -> &'static str {
-        if self.opencode() {
-            "opencode"
-        } else {
-            "broca"
+        match self
+            .resolved
+            .lock()
+            .expect("Broca binding")
+            .harness
+            .as_str()
+        {
+            "opencode" => "opencode",
+            "pi" => "pi",
+            _ => "broca",
         }
     }
     async fn head(&self) -> Result<Head, ReadError> {
@@ -3619,6 +3619,7 @@ mod tests {
     mod describe_samples;
     mod outside_window;
     mod part_keys;
+    mod pi_display;
     #[path = "../../../../../thalamus-app-reader/tests/fixtures/broca_0_7.rs"]
     pub(crate) mod samples_0_7;
     mod session_facts;
