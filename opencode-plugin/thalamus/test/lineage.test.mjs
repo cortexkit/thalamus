@@ -425,6 +425,47 @@ test("a_pending_old_render_declines_once_then_the_next_preparation_cuts", async 
   shim.forget("render-fence");
 });
 
+test("a_cut_renders_its_own_numbering_before_the_watch_reports_the_new_line", async () => {
+  // The cut's reply carries the new line's whole state. The watch reports the same
+  // state separately and can arrive later, so the step that activates the cut must
+  // number from the reply, or the model sees the kept messages renumbered from 1.
+  let seq = 0;
+  let push;
+  let queue;
+  const marker = { info: { id: "marker", role: "user" }, parts: [{ type: "compaction", tail_start_id: "v" }] };
+  const summary = { info: { id: "summary", role: "assistant", summary: true, time: { completed: 1 } }, parts: [] };
+  const cut = { ...initial, lineage: "after", first_ordinal: 1, checkpoint: 1, cut_ready: false,
+    cut: { mid: "marker", summary_mid: "summary", first_mid: "v", digest: digest(marker) }, native_pair: [marker, summary] };
+  const shim = createShim({ connect: (_settings, _session, callbacks) => {
+    push = callbacks.push;
+    queue = createQueue({ acknowledge: callbacks.acknowledge, client: { async batch(batch) {
+      return { accepted: true, assigned: batch.messages.map((message, ordinal) => ({ mid: message.mid, ordinal: ordinal + (batch.lineage === "after" ? 1 : 0) })) };
+    } } });
+    queue.configure(initial);
+    return {
+      open: async () => ({ ...initial, cut_ready: false }),
+      get pendingRenders() { return queue.pendingRenders; },
+      enqueue: (batch) => queue.enqueue(batch),
+      // The reply comes back before the watch reports the new line.
+      async cut() { queue.configure(cut); return { ...cut, seq: ++seq }; },
+      close() { queue.close(); },
+    };
+  } });
+  const first = [user("u"), user("v")];
+  await shim.step({}, "cut-before-watch", first);
+  assert.deepEqual(first.map((message) => message.parts[0].text), ["§1§ u", "§2§ v"]);
+  // A cut waits until the previous render is durable.
+  await queue.idle();
+  push({ seq: ++seq, cut_ready: true });
+  const next = [user("u"), user("v")];
+  await shim.step({}, "cut-before-watch", next);
+  // The new line's state hides the marker pair from the model, as it does when the
+  // watch reports first.
+  assert.deepEqual(next.map((message) => message.info.id), ["v"]);
+  assert.equal(next.at(-1).parts[0].text, "§2§ v", "the kept message was renumbered");
+  shim.forget("cut-before-watch");
+});
+
 test("uncounted_rows_are_neither_reported_nor_numbered_but_the_model_still_sees_them", () => {
   // A moved session's window starts at the standalone marker, a real user message with
   // a compaction part, followed by its finished summary; a runner-written marker has

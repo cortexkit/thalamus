@@ -423,6 +423,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
             }
           } catch (error) { state.error = error; }
         };
+        state.push = push;
         state.connection = connect(settings, sessionID, { push, acknowledge: (reply) => {
           try {
             for (const assigned of [...(reply.assigned ?? []), ...(reply.acknowledged_proofs ?? []).map((proof) => proof.entry).filter(Boolean)]) { state.pendingMessages.delete(assigned.mid); state.queuedEvents.delete(assigned.mid); }
@@ -511,7 +512,15 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
            const begun = performance.now();
            const cut = await state.connection.cut();
             report({ code: "THALAMUS_CUT_WAIT", ms: performance.now() - begun, activated: !!cut.lineage, ...(cut.reason ? { reason: cut.reason } : {}) });
-           if (cut.lineage) state.window.installCut(messages, cut);
+           if (cut.lineage) {
+             // The reply carries the new line's whole state. Install it before the cut
+             // messages, as the watch would: the watch reports the same state separately
+             // and can arrive after this step renders.
+             const { native_pair: _pair, ...change } = cut;
+             state.push(change);
+             if (state.error) throw state.error;
+             state.window.installCut(messages, cut);
+           }
          }
          const batch = refusal ? { lineage: state.window.lineage, messages: [], steps: [], refusal } : state.window.step(messages, (frame) => stepBudget(state, frame));
          restoreTransientParts(messages, transient);
