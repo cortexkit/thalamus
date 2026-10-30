@@ -1304,6 +1304,16 @@ impl Runner {
                 tx.retarget_lineage(&old_lineage, &session.lineage)?;
                 tx.refresh_crash_positions(&native)?;
                 tx.retire_sources(&retired)?;
+                let kept: std::collections::BTreeSet<_> = fresh
+                    .iter()
+                    .filter_map(|(_, value)| value["info"]["id"].as_str())
+                    .collect();
+                tx.finish_output_ref_request("")?;
+                for entry in &snapshot.entries {
+                    if entry.ordinal >= first_ordinal && !kept.contains(entry.mid.as_str()) {
+                        tx.remove_output_refs(&entry.mid)?;
+                    }
+                }
                 tx.put_transcript(&session, &snapshot, &attribution, &runs, None)?;
                 for (_, value) in &fresh {
                     let mid = value["info"]["id"]

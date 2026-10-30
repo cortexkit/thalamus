@@ -28,8 +28,8 @@ management dialect is gone, and any method not listed here or in the
 | Member | Value |
 |---|---|
 | major | `llm-runner/v1`, stability `alpha` |
-| ops | `role.describe`, `session.baseline`, `session.send`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls`, `session.resolve`, `session.user_command`, `session.user_command_status`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix` |
-| base capabilities | `call_identity`, `transcript_reads`, `host_history`, `history_display`, `client_message_id`, `run_ops`, `run_status`, `held_calls`, `run_cancel`, `run_cancel_by_interrupt`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `live_events`, `step_events`, `plans`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `tags`, `compaction`, `tag_checkpoint`, `message_checkpoint`, `user_commands`, `attachments`, `adopt`, `structured_output`, `submit_streamed_siblings`, `structured_output_per_session`, `session_usage`, `head_sender`, `session_change`, `refresh_relaunch`, `rich_ui_stamp` |
+| ops | `session.output_refs`, `session.output_ref_read`, `role.describe`, `session.baseline`, `session.send`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls`, `session.resolve`, `session.user_command`, `session.user_command_status`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix` |
+| base capabilities | `output_refs`, `call_identity`, `transcript_reads`, `host_history`, `history_display`, `client_message_id`, `run_ops`, `run_status`, `held_calls`, `run_cancel`, `run_cancel_by_interrupt`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `live_events`, `step_events`, `plans`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `tags`, `compaction`, `tag_checkpoint`, `message_checkpoint`, `user_commands`, `attachments`, `adopt`, `structured_output`, `submit_streamed_siblings`, `structured_output_per_session`, `session_usage`, `head_sender`, `session_change`, `refresh_relaunch`, `rich_ui_stamp` |
 | conditional capabilities | `max_steps`, `max_output_tokens`, `no_tools`, each added only when the host reports that it enforces that limit |
 | `session_capabilities_from` | `admission` |
 | `max_bytes` | default 1 MiB, maximum 3 MiB |
@@ -39,7 +39,7 @@ management dialect is gone, and any method not listed here or in the
 | `step_events` | `granularity: "per_completed_step"`, `history_key: "harness"` |
 | `extensions` | `["harness.host_start"]`. Not part of the role: it starts a head's host for an existing native OpenCode session and applies the head's plan, which `session.adopt` then confirms. |
 
-Not declared, and therefore refused: `input_token_cap`, `model_view`, `output_refs` and
+Not declared, and therefore refused: `input_token_cap`, `model_view` and
 `dispatch_attribution`. Finished calls carry their dispatch attribution, but unfinished
 assistant rows are not yet served by `session.read`, so the full attribution group is
 not declared.
@@ -68,10 +68,16 @@ while the module was down. These hints are best-effort, never authority or billi
 subscribe first, buffer, then reconcile against durable native history after attach
 and reconnect (§14.3).
 
-The optional output-reference group remains undeclared. A plan item carrying
-`output_refs`, even false, is refused before writes as
-`invalid_params {field: "plan.items[].output_refs"}` on send, refresh and adopt.
-No output-reference records or snapshots are produced.
+`output_refs` captures immutable references when a tag-rendering step writes an
+assistant message. Plan tools additionally opt in with `output_refs: true` on their
+`tool_items` entry; only the frozen catalog's `reference_slots` are scanned. The
+contract crate's scanner and resolution enforce occurrence and snapshot budgets.
+Display history carries set descriptors, while default reads and stored bodies stay
+unchanged. `session.output_refs` pages records and `session.output_ref_read` reads
+session-bound snapshots; neither resolves against current numbering. Records and
+SHA-256-deduplicated content live in the independent `runner_output_refs` v1
+namespace, survive cuts, and are erased with their message on rewind or their
+session on retention.
 
 The surface is served only when the module hosts OpenCode 1, which means OpenCode 2 is
 not configured and an OpenCode executable is. In any other configuration a runner op

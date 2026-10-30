@@ -394,3 +394,53 @@ pub fn publish_view(
         .map_err(error)?;
     Ok(path)
 }
+
+/// Publish a real provider cut that removes the referenced source but keeps its reply.
+pub fn publish_output_ref_cut(
+    root: &Path,
+    session: &str,
+    page: &Value,
+) -> Result<PathBuf, HarnessError> {
+    let messages = page["messages"]
+        .as_array()
+        .ok_or_else(|| error("no history for output reference cut"))?;
+    let source = messages
+        .iter()
+        .find(|entry| {
+            entry["message"]["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|part| part["type"] == "tool")
+        })
+        .ok_or_else(|| error("no tool output for output reference cut"))?;
+    let newest = messages
+        .last()
+        .ok_or_else(|| error("empty output reference history"))?;
+    let from = messages
+        .first()
+        .and_then(|entry| entry["ordinal"].as_u64())
+        .ok_or_else(|| error("missing first ordinal"))?;
+    let through = source["ordinal"]
+        .as_u64()
+        .ok_or_else(|| error("missing source ordinal"))?;
+    let last = newest["ordinal"]
+        .as_u64()
+        .ok_or_else(|| error("missing last ordinal"))?;
+    let view = CompactionView::new(reference(session), 1,
+        page["lineage_id"].as_str().ok_or_else(|| error("missing lineage"))?,
+        MessageRef { ordinal: last, mid: newest["mid"].as_str().ok_or_else(|| error("missing newest mid"))?.into() },
+        vec![ViewRange::replace(from, through + 1, json!([{"info":{"role":"user"},"parts":[{"type":"text","text":"earlier output was compacted"}]}]).to_string()), ViewRange::keep(through + 1, last + 1)])
+        .with_cut(ViewCut::new("output-reference-cut", through));
+    let directory = root.join("provider-views").join(reference(session));
+    super::private_dir(&directory)?;
+    let path = directory.join("1.json");
+    let file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .map_err(error)?;
+    serde_json::to_writer(&file, &view).map_err(error)?;
+    file.sync_all().map_err(error)?;
+    Ok(path)
+}

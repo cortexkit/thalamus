@@ -28,6 +28,7 @@ mod io_phase;
 mod lifecycle;
 mod lineage;
 pub(crate) mod media;
+mod output_refs;
 pub mod plan;
 mod read;
 #[cfg(test)]
@@ -146,6 +147,7 @@ fn wake_on_outcome(wake: Arc<tokio::sync::Notify>) -> thalamus_harness::ledger::
 
 /// The capability groups this runner declares.
 pub const GROUPS: &[&str] = &[
+    groups::OUTPUT_REFS,
     groups::CALL_IDENTITY,
     groups::TRANSCRIPT_READS,
     groups::HOST_HISTORY,
@@ -214,6 +216,8 @@ pub const GROUPS: &[&str] = &[
 
 /// The role ops served, which are exactly the ops of [`GROUPS`] plus the required ones.
 pub const OPS: &[&str] = &[
+    ops::SESSION_OUTPUT_REFS,
+    ops::SESSION_OUTPUT_REF_READ,
     ops::ROLE_DESCRIBE,
     ops::SESSION_BASELINE,
     ops::SESSION_SEND,
@@ -243,7 +247,7 @@ pub const OPS: &[&str] = &[
 
 /// Recognized role methods that must get a role refusal, not another management
 /// dialect's unknown-method reply. None is advertised until its group works.
-const UNSERVED_OPS: &[&str] = &[ops::SESSION_OUTPUT_REFS, ops::SESSION_OUTPUT_REF_READ];
+const UNSERVED_OPS: &[&str] = &[];
 
 /// Whether `method` belongs to this surface.
 pub fn serves(method: &str, _params: Option<&Value>) -> bool {
@@ -890,8 +894,7 @@ impl Runner {
             ops::SESSION_SEND | ops::SESSION_REFRESH | ops::SESSION_ADOPT
         ) {
             if let Some(plan) = params.get("plan") {
-                cortexkit_role_llm_runner::output_refs::check_plan(plan, false)
-                    .map_err(Refusal::invalid)?;
+                plan::check_output_refs(plan)?;
             }
         }
         if method != ops::ROLE_DESCRIBE {
@@ -915,6 +918,9 @@ impl Runner {
             | ops::SESSION_UPLOAD_STATUS
             | ops::SESSION_UPLOAD_COMMIT => text(self.upload(binding, method, &params).await?),
             ops::SESSION_MEDIA_READ => text(self.media_read(binding, &params).await?),
+            ops::SESSION_OUTPUT_REFS | ops::SESSION_OUTPUT_REF_READ => {
+                text(self.output_refs(binding, method, &params)?)
+            }
             ops::SEND_STATUS => text(self.send_status(binding, &params).await?),
             ops::SESSION_ADOPT if GROUPS.contains(&groups::ADOPT) => {
                 text(self.adopt(binding, &params).await?)

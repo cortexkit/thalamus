@@ -61,6 +61,8 @@ pub const RUNNER_ROLE_VERSION: &str = "v1";
 
 /// The ops a compaction provider may call on its `runner`-bound route.
 const PROVIDER_OPS: &[&str] = &[
+    ops::SESSION_OUTPUT_REFS,
+    ops::SESSION_OUTPUT_REF_READ,
     ops::ROLE_DESCRIBE,
     ops::SESSION_READ,
     ops::SESSION_MEDIA_READ,
@@ -71,6 +73,8 @@ const PROVIDER_OPS: &[&str] = &[
 /// The ops that read a session's state rather than act on it. A non-owner refused one
 /// of these learns only that it was refused, never who owns the session.
 const READ_OPS: &[&str] = &[
+    ops::SESSION_OUTPUT_REFS,
+    ops::SESSION_OUTPUT_REF_READ,
     ops::SESSION_READ,
     ops::SESSION_HISTORY,
     ops::SESSION_MEDIA_READ,
@@ -153,7 +157,9 @@ pub(super) fn lineage_of<'a>(
 }
 
 /// What the in-process app reader may call on a session it doesn't own.
-pub(crate) const APP_READER_OPS: [&str; 6] = [
+pub(crate) const APP_READER_OPS: [&str; 8] = [
+    ops::SESSION_OUTPUT_REFS,
+    ops::SESSION_OUTPUT_REF_READ,
     ops::ROLE_DESCRIBE,
     ops::SESSION_HEAD,
     ops::SESSION_READ,
@@ -251,6 +257,24 @@ impl Runner {
             Ok(())
         };
         if session.owner.admits(binding) {
+            return window();
+        }
+        // A daemon-attested bind under the session's exact scope epoch has already
+        // checked the carrier's principal and target grant. ScopeStamp intentionally
+        // omits the carrier list; a stamp for any other scope grants no access here.
+        if matches!(
+            method,
+            ops::SESSION_OUTPUT_REFS | ops::SESSION_OUTPUT_REF_READ
+        ) && session
+            .scope
+            .as_ref()
+            .zip(binding.stamp.as_ref())
+            .is_some_and(|(scope, stamp)| {
+                scope.owner == stamp.owner
+                    && scope.scope_ref == stamp.scope_ref
+                    && scope.epoch == stamp.scope_epoch
+            })
+        {
             return window();
         }
         // A host-started head has no recorded owner for adopt until its first adoption

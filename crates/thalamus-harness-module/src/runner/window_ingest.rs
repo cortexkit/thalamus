@@ -8,6 +8,19 @@ impl Runner {
     pub(super) async fn batch_locked(
         &self,
         session_ref: &str,
+        batch: Batch,
+        observe: bool,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<BatchAck, &'static str> {
+        // Reads can ingest newly finished host messages while installing a shorter
+        // context window. Heap-allocate intake's large future so those nested async
+        // calls do not overflow the executor thread's stack.
+        Box::pin(self.batch_locked_inner(session_ref, batch, observe, guard)).await
+    }
+
+    async fn batch_locked_inner(
+        &self,
+        session_ref: &str,
         mut batch: Batch,
         observe: bool,
         guard: &mut Option<super::session_lock::SessionGuard>,
@@ -575,13 +588,48 @@ impl Runner {
                 }
                 for (message, fresh) in batch.messages.iter().zip(&fresh) {
                     if *fresh {
+                        if message.message["info"]["role"] == "assistant"
+                            && tx.output_ref_request(&message.mid)?.is_none()
+                        {
+                            let ordinal = tx.message_assignment(&message.mid)?.map(|a| a.ordinal);
+                            let mut preceding = None;
+                            for step in &batch.steps {
+                                if let Some(through) = step.included_through_mid.as_deref() {
+                                    if let Some(at) = tx
+                                        .message_assignment(through)?
+                                        .map(|a| a.ordinal)
+                                        .filter(|at| Some(*at) < ordinal)
+                                    {
+                                        if preceding
+                                            .as_ref()
+                                            .is_none_or(|(previous, _)| at > *previous)
+                                        {
+                                            preceding = Some((at, through));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((_, through)) = preceding {
+                                tx.capture_output_ref_request(&session, through)?;
+                            }
+                        }
+                        super::output_refs::record(tx, &session, &message.message)?;
                         super::subscribe::record_message(tx, &message.message, true)?;
                     }
+                }
+                if let Some(through) = batch
+                    .steps
+                    .iter()
+                    .rev()
+                    .find_map(|step| step.included_through_mid.as_deref())
+                {
+                    tx.capture_output_ref_request(&session, through)?;
                 }
                 for live in batch.steps.iter().filter_map(|step| step.live.as_ref()) {
                     let Some(mid) = live["info"]["id"].as_str() else {
                         continue;
                     };
+                    super::output_refs::record(tx, &session, live)?;
                     tx.note_pending_native(mid, live)?;
                     if tx.message_assignment(mid)?.is_some() {
                         continue;

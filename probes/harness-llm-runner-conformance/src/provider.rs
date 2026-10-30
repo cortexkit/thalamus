@@ -302,6 +302,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         }
                         _ => return,
                     }
+                    if body["arguments"]["params"]["output_refs"] == true {
+                        catalog["tools"][0]["input_schema"]["properties"]["data"] =
+                            json!({"type":"string"});
+                        catalog["tools"][0]["input_schema"]["properties"]["program"] =
+                            json!({"type":"string"});
+                        catalog["tools"][0]["reference_slots"] = json!([{"name":"data","kind":"token"},{"name":"program","kind":"source:rich-ui/1"}]);
+                    }
                     catalog["capabilities"] = json!({"late_results":true});
                     catalog["tools"][0]["result_format"] = json!(
                         cortexkit_role_tool_provider::result::ResultFormat::ToolResultV1.as_str()

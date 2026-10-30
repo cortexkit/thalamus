@@ -912,6 +912,10 @@ impl Runner {
         let rich_ui = admitted
             .as_ref()
             .and_then(|admitted| admitted.rich_ui.clone());
+        let reference_slots = admitted
+            .as_ref()
+            .map(|admitted| admitted.reference_slots.clone())
+            .unwrap_or_default();
         let mut baseline = match admitted {
             Some(admitted) => admitted.baseline,
             None => Baseline::plan_less(
@@ -1011,6 +1015,10 @@ impl Runner {
             self.store.write(session_ref, |tx| {
                 tx.activate_setup_lifetime(&session.lineage)?;
                 tx.put_session(&session, now)?;
+                tx.put_output_ref_catalog(
+                    session.plan_identity.as_deref().unwrap_or_default(),
+                    &reference_slots,
+                )?;
                 tx.reset_user_commands(interactive)?;
                 tx.event(json!({"event": "host_started", "lineage_id": session.lineage}));
                 Ok(())
@@ -1036,6 +1044,7 @@ impl Runner {
             super::directives::requested(&object)?,
             client_message_id(&object)?,
             Some(interactive),
+            Some(reference_slots),
             super::attachments::upload_ids(&object)?,
             guard,
         )
@@ -1143,6 +1152,7 @@ impl Runner {
             super::directives::requested(&object)?,
             client_message_id(&object)?,
             None,
+            None,
             super::attachments::upload_ids(&object)?,
             guard,
         )
@@ -1166,6 +1176,7 @@ impl Runner {
         directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
         client_message_id: Option<String>,
         interactive: Option<bool>,
+        reference_slots: Option<super::output_refs::Catalog>,
         uploads: Vec<String>,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Value, Refusal> {
@@ -1336,6 +1347,7 @@ impl Runner {
             tx.put_session(&session, now)?;
             if first {
                 if let Some(interactive) = interactive { tx.reset_user_commands(interactive)?; }
+                if let Some(catalog) = &reference_slots { tx.put_output_ref_catalog(session.plan_identity.as_deref().unwrap_or_default(), catalog)?; }
                 tx.event(json!({"event": "admitted", "lineage_id": session.lineage}));
             }
             if let Some(order) = &send.ordered {

@@ -29,6 +29,7 @@ pub(crate) mod compaction_facts;
 pub(crate) mod entries;
 pub(crate) mod media;
 pub(crate) mod model_digest;
+pub(crate) mod output_refs;
 pub(crate) mod projections;
 pub(crate) mod records;
 pub(crate) mod session_usage;
@@ -66,6 +67,7 @@ pub(crate) struct Tx<'a> {
 }
 
 pub(crate) struct Admission {
+    pub scope: Option<crate::management::SessionScope>,
     pub owner: super::Owner,
     pub senders: Vec<cortexkit_role_llm_runner::delivery_order::PlanSender>,
     pub provider: Option<String>,
@@ -123,13 +125,19 @@ impl Tx<'_> {
                 "SELECT json_extract(record, '$.owner'),
                         json_extract(record, '$.senders'),
                         json_extract(record, '$.compaction.item.provider'),
-                        json_extract(record, '$.awaiting_adopt')
+                        json_extract(record, '$.awaiting_adopt'),
+                        json_extract(record, '$.launch.scope')
                  FROM harness_runner_session WHERE session_ref=?1",
                 [self.session_ref],
                 |row| {
                     let owner: String = row.get(0)?;
                     let senders: Option<String> = row.get(1)?;
                     Ok(Admission {
+                        scope: row
+                            .get::<_, Option<String>>(4)?
+                            .as_deref()
+                            .map(decode)
+                            .transpose()?,
                         owner: decode(&owner)?,
                         senders: senders
                             .as_deref()
@@ -600,6 +608,7 @@ impl Store {
         session_usage::enable(&store)?;
         model_digest::enable(&store)?;
         call_identity::enable(&store)?;
+        output_refs::enable(&store)?;
         Ok(Self {
             db: store,
             high_water: None,
