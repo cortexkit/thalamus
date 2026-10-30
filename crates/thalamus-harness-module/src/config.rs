@@ -27,31 +27,7 @@ impl ModuleMode {
     }
 
     pub fn install_logging(self) -> Option<cortexkit_log::Handle> {
-        if self == Self::OpenCode {
-            return crate::logging::install();
-        }
-        let home = std::env::var_os("XDG_DATA_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|value| !value.is_empty())
-                    .map(|home| PathBuf::from(home).join(".local/share"))
-            });
-        let result = home.ok_or(()).and_then(|home| {
-            cortexkit_log::init(cortexkit_log::Config::in_dir(
-                self.module_id(),
-                self.paths(&home.join("cortexkit")).data.join("logs"),
-            ))
-            .map_err(|_| ())
-        });
-        match result {
-            Ok(handle) => Some(handle),
-            Err(()) => {
-                eprintln!("thalamus-pi could not install the fleet logger");
-                None
-            }
-        }
+        crate::logging::install_for(self.module_id())
     }
 }
 
