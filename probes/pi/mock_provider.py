@@ -79,8 +79,15 @@ class Mock(BaseHTTPRequestHandler):
                                     "resulted in 99999 tokens. Please reduce the length of the messages.")
         if "FAIL" in newest_user and not has_tool_result:
             return self._error(400, "PROBE_FAILURE")
-        delta = {"role": "assistant", "content": "PROBE_DONE"}
+        delta: dict[str, object] = {"role": "assistant", "content": "PROBE_DONE"}
         finish = "stop"
+        if "HEAD_FIXTURE" in newest_user:
+            delta = {"role": "assistant", "reasoning_content": "Fixture reasoning.",
+                     "content": "Fixture assistant text."}
+            if not has_tool_result:
+                delta["tool_calls"] = [{"index": 0, "id": "call_head_fixture", "type": "function",
+                                        "function": {"name": "head_fixture_image", "arguments": "{}"}}]
+                finish = "tool_calls"
         if "TOOL_TURN" in newest_user and messages and messages[-1].get("role") == "user":
             command = "printf PROBE_TOOL"
             if "GATE_DENY" in newest_user:
