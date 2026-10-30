@@ -1,7 +1,7 @@
 //! Pi journal content in the shared tagger's terms. The caller supplies the served,
 //! already-edited row; this adapter never applies journal context edits.
 use cortexkit_role_llm_runner::{
-    serializer_profile::{pi_session_projection, top_level_part_count},
+    serializer_profile::{pi_projected_content, top_level_part_count},
     tags::{self, PartKind, ToolResultBlock},
 };
 use serde_json::Value;
@@ -16,19 +16,10 @@ pub(crate) fn role(row: &Value) -> Option<&str> {
     }
 }
 
-/// Stand-in for a public projected-content helper: only shell and branch-summary
-/// text needs synthesis. Re-root a copy for the contract's per-row conversion and
-/// read only `projected_content`, never `served_body`; edits belong to ingest.
+/// The model-visible content the contract synthesizes for a shell run or a branch
+/// summary, from the served row. The row is already edited; edits belong to ingest.
 pub(crate) fn synthesized_content(row: &Value) -> Result<Value, String> {
-    let mut root = row.clone();
-    root["parentId"] = Value::Null;
-    pi_session_projection(&[root])
-        .map_err(|error| error.to_string())?
-        .entries
-        .into_iter()
-        .next()
-        .map(|entry| entry.projected_content)
-        .ok_or_else(|| "pi entry has no projected content".into())
+    pi_projected_content(row).map_err(|error| error.to_string())
 }
 
 /// Keys and cardinality come from the contract. `details` is metadata, never a

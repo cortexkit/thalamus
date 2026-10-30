@@ -1,6 +1,8 @@
 use super::*;
 use crate::runner::store::entry_codec::for_profile;
-use cortexkit_role_llm_runner::{read::ReadMessage, tags::PartTag};
+use cortexkit_role_llm_runner::{
+    read::ReadMessage, serializer_profile::pi_session_projection, tags::PartTag,
+};
 use serde_json::json;
 use thalamus_runner_core::compaction::contract::digest::content_digest;
 
