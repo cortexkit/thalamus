@@ -542,10 +542,18 @@ impl Runner {
         }
         let host = session.host.clone().expect("host checked above");
         let held = self
-            .session_io_host(session_ref, guard, self.host.held_calls(&session.key))
+            .session_io_host(
+                session_ref,
+                guard,
+                self.host_for(&session)?.held_calls(&session.key),
+            )
             .await?;
         let state = self
-            .session_io_host(session_ref, guard, self.host.state(&session.key, &host.id))
+            .session_io_host(
+                session_ref,
+                guard,
+                self.host_for(&session)?.state(&session.key, &host.id),
+            )
             .await?;
         if !held.is_empty()
             || !matches!(state, Ok((host::HostState::Idle, _)))
@@ -631,7 +639,8 @@ impl Runner {
         pending: &PendingPlan,
     ) -> Result<Vec<Registration>, String> {
         let host = session.host.clone().expect("checked by the caller");
-        self.host
+        let selected_host = self.host_for(session).map_err(|error| error.to_string())?;
+        selected_host
             .stop(&session.key, &host.id)
             .await
             .map_err(|error| format!("host_stop_failed: {error}"))?;
@@ -641,7 +650,7 @@ impl Runner {
         launch.bootstrap.system = pending.system.clone();
         launch.open_id = restart_open_id(session_ref, session);
         session.launches += 1;
-        let failure = match self.host.launch(&session.key, &launch, None).await {
+        let failure = match selected_host.launch(&session.key, &launch, None).await {
             Ok(launched) => {
                 match registration_difference(&pending.tools, &launched.registrations) {
                     None => {
@@ -650,7 +659,7 @@ impl Runner {
                         return Ok(launched.registrations);
                     }
                     Some(difference) => {
-                        let _ = self.host.stop(&session.key, &launched.session.id).await;
+                        let _ = selected_host.stop(&session.key, &launched.session.id).await;
                         format!("plan_stale: {difference}")
                     }
                 }

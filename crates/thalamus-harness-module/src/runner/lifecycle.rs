@@ -371,7 +371,11 @@ impl Runner {
             return Ok(false);
         }
         if !self
-            .session_io(reference, guard, self.host.held_calls(&session.key))
+            .session_io(
+                reference,
+                guard,
+                self.host_for(session)?.held_calls(&session.key),
+            )
             .await?
             .is_empty()
             || !self.quiescent(reference)
@@ -382,12 +386,13 @@ impl Runner {
         let reference_owned = reference.to_owned();
         let owned_guard = guard.take().ok_or("parking needs a guarded session")?;
         let stopping = session.clone();
+        let stopping_host = self.host_for(&stopping)?.clone();
         // Stop is the destructive transition: keep this session's guard through
         // its outcome write. An owned task keeps that fence if its waiter is cancelled.
         let operation = tokio::spawn(async move {
             use futures_util::FutureExt;
             let host = stopping.host.as_ref().expect("host checked above");
-            let stopped = std::panic::AssertUnwindSafe(runner.host.stop(&stopping.key, &host.id))
+            let stopped = std::panic::AssertUnwindSafe(stopping_host.stop(&stopping.key, &host.id))
                 .catch_unwind()
                 .await;
             let result: Result<bool, Error> = async {
@@ -526,7 +531,7 @@ impl Runner {
                 self.session_io(
                     reference,
                     guard,
-                    self.host
+                    self.host_for(&session)?
                         .state(&session.key, &session.host.as_ref().unwrap().id)
                 )
                 .await?,
