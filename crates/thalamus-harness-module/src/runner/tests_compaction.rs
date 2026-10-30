@@ -839,6 +839,97 @@ async fn fetched_view_applies_at_the_next_step_and_a_stale_one_never_replaces_it
     assert_eq!(last.applied_view_version, Some(2));
 }
 
+/// Records a due view on the session's stored Setup, as a Setup answer naming one does.
+fn mark_view_due(h: &Hosted, view: &CompactionView) {
+    let key = h.session_ref();
+    let mut session = h.f.runner.session(&key).unwrap().unwrap();
+    session
+        .compaction
+        .as_mut()
+        .unwrap()
+        .setup
+        .as_mut()
+        .unwrap()
+        .view_due = Some(crate::compaction::service::ViewDue {
+        version: view.view_version,
+        digest: view.digest.clone(),
+    });
+    h.f.runner
+        .store
+        .write(&key, |tx| tx.put_session(&session, 0))
+        .unwrap();
+}
+
+/// A Setup that named a due view never renders `initial`: the step fetches the view by
+/// version, applies it, and sends it, with no notice needed.
+#[tokio::test]
+async fn a_due_view_is_fetched_and_applied_before_the_step_renders() {
+    let h = hosted();
+    h.admit().await;
+    let view = h.summary_view(2, 1, false).await;
+    h.mc.views
+        .lock()
+        .unwrap()
+        .insert(view.view_version, view.clone());
+    mark_view_due(&h, &view);
+    assert_eq!(
+        replaced_text(&h.step().await).as_deref(),
+        Some("summary v2")
+    );
+    let fetched: Vec<_> =
+        h.mc.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c["method"] == "view.get")
+            .map(|c| c["params"]["view_version"].clone())
+            .collect();
+    assert_eq!(fetched, [json!(2)]);
+    // Once applied, later steps render it without fetching again.
+    assert_eq!(
+        replaced_text(&h.step().await).as_deref(),
+        Some("summary v2")
+    );
+    assert_eq!(
+        h.mc.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c["method"] == "view.get")
+            .count(),
+        1
+    );
+}
+
+/// A due view that cannot be fetched, or is not the one named, refuses the step by
+/// name and never falls back to `initial`; it stays due, so the next step retries.
+#[tokio::test]
+async fn a_due_view_that_is_not_applied_refuses_the_step_and_stays_due() {
+    let h = hosted();
+    h.admit().await;
+    let view = h.summary_view(2, 1, false).await;
+    mark_view_due(&h, &view);
+    // Not published yet: refused, never rendered on `initial`.
+    assert!(matches!(
+        h.step().await,
+        StepOutcome::Unavailable(reason) if reason == crate::compaction::service::VIEW_DUE_UNAPPLIED
+    ));
+    // Published under another digest: still refused.
+    let mut forged = view.clone();
+    forged.digest = "0".repeat(64);
+    h.mc.views.lock().unwrap().insert(2, forged);
+    assert!(matches!(
+        h.step().await,
+        StepOutcome::Unavailable(reason) if reason == crate::compaction::service::VIEW_DUE_UNAPPLIED
+    ));
+    // Published as named: the next step applies and sends it.
+    h.mc.views.lock().unwrap().insert(2, view);
+    assert_eq!(
+        replaced_text(&h.step().await).as_deref(),
+        Some("summary v2")
+    );
+}
+
 #[tokio::test]
 async fn view_ready_from_another_provider_is_acknowledged_without_a_fetch() {
     let h = hosted();

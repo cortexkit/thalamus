@@ -99,7 +99,26 @@ pub struct Setup {
     /// checkpoint certified (llm-runner §4.3, §9.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adoption: Option<Adoption>,
+    /// A prepared view the provider published instead of sending it with Setup, because
+    /// it would not fit one reply. While it is due, `initial` is never rendered: every
+    /// model step first fetches and applies it, or is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_due: Option<ViewDue>,
 }
+
+/// The view a Setup answer named as due: its version and the view's own digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewDue {
+    pub version: u64,
+    pub digest: String,
+}
+
+/// How long a model step waits for a due view to be fetched and applied. Setup asks the
+/// provider for this bound, so it never names a view the runner would not wait for.
+pub const VIEW_DUE_MAX_MS: u64 = 30_000;
+
+/// The step refusal, and run-ending reason, when a due view did not apply in time.
+pub const VIEW_DUE_UNAPPLIED: &str = "view_due_unapplied";
 
 /// A moved session's adoption cut: its lineage starts at `message_count`, and
 /// `session.head.cut` reports `head_cut`, the last message the move folded.
@@ -1468,6 +1487,7 @@ impl Compaction {
             cache_ttl: answer.cache_ttl().cloned(),
             ceiling: answer.ceiling().cloned(),
             adoption,
+            view_due: None,
         })
     }
 }
@@ -1985,6 +2005,11 @@ impl Compaction {
         let client = self.routes.client(&record.item.provider, project);
         let mut state = self.state(lin.session_ref)?;
         self.learn_overhead(&mut state, &engine, &lin, &facts)?;
+        if let Some(due) = &setup.view_due {
+            if !self.apply_due_view(&engine, &lin, &client, due).await? {
+                return Ok(StepOutcome::Unavailable(VIEW_DUE_UNAPPLIED));
+            }
+        }
         // Legacy callers know only the model cause. Window callers select all
         // rebuild causes in the shim and enter the same executor directly.
         if state.step_model.as_deref().is_some_and(|m| m != model) {
@@ -2157,6 +2182,68 @@ impl Compaction {
                 None,
             ),
         })
+    }
+
+    /// Whether the view a Setup named as due is applied, fetching and applying it first
+    /// when it is not. The fetch is bounded by [`VIEW_DUE_MAX_MS`]; a view that does not
+    /// arrive, carries another version or digest, or is not taken as `apply` leaves it due
+    /// for the next step to try again.
+    async fn apply_due_view(
+        &self,
+        engine: &Engine,
+        lin: &Lineage<'_>,
+        client: &Client,
+        due: &ViewDue,
+    ) -> Result<bool, crate::Error> {
+        if engine
+            .applied()
+            .is_some_and(|(version, _)| version >= due.version)
+        {
+            return Ok(true);
+        }
+        let view = match client
+            .view(
+                &ViewGetRequest::new(lin.session_ref, due.version),
+                Duration::from_millis(VIEW_DUE_MAX_MS),
+            )
+            .await
+        {
+            Ok(ViewGetAnswer::View { view, .. }) => view,
+            other => {
+                let fetched = if other.is_ok() {
+                    "refused"
+                } else {
+                    "unavailable"
+                };
+                tracing::warn!(target: "compaction", session = lin.session_ref, version = due.version,
+                    fetched, "the view Setup named as due was not fetched");
+                return Ok(false);
+            }
+        };
+        if view.view_version != due.version || view.digest != due.digest {
+            tracing::warn!(target: "compaction", session = lin.session_ref, version = due.version,
+                "the fetched view is not the one Setup named as due");
+            return Ok(false);
+        }
+        let outcome = engine
+            .intake_window_from(
+                &ViewReady::for_view(&view),
+                &view,
+                lin.lineage,
+                lin.source,
+                0,
+                lin.source.first_ordinal(),
+            )
+            .map_err(store_error)?;
+        if outcome != ViewDisposition::Apply {
+            tracing::warn!(target: "compaction", session = lin.session_ref, version = due.version,
+                disposition = ?outcome, "the view Setup named as due was not applied");
+            return Ok(false);
+        }
+        if view.cut.is_none() {
+            self.remember_view_ttl(lin.session_ref, &view)?;
+        }
+        Ok(true)
     }
 
     /// A ride's view is a candidate like a fetched one: checked in the contract's
