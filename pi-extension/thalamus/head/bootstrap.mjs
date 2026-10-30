@@ -6,15 +6,18 @@ const SUPPORTED_VERSIONS = new Set(["1.3.0", "1.4.0"]);
 const MC_TOOLS = new Set(["ctx_reduce", "ctx_expand", "ctx_search", "ctx_memory", "ctx_note"]);
 const MC_PATH = /(?:^|[/\\@])(?:magic-context(?:-pi)?|pi-magic-context)(?:[/\\@.]|$)/i;
 
-// Pi's VERSION is its package.json version (dist/config.js:474), but the public
-// extension API does not export it. Read the executing npm CLI's package, not a
-// dependency resolved relative to this extension, which could be a different Pi.
-export async function readPiVersion({ entry = process.argv[1] } = {}) {
+// The attach-time version check and renderer share the CLI's package resolution. An
+// extension-local development dependency must not select a different Pi host.
+export async function readPiPackage({ entry = process.argv[1] } = {}) {
   const cli = await realpath(entry);
   if (basename(cli) !== "cli.js" || basename(dirname(cli)) !== "dist") throw new Error("unknown_pi_install");
   const pkg = JSON.parse(await readFile(join(dirname(cli), "..", "package.json"), "utf8"));
   if (pkg.name !== "@earendil-works/pi-coding-agent") throw new Error("unknown_pi_install");
-  return pkg.version;
+  return { version: pkg.version, entry: join(dirname(cli), "index.js") };
+}
+
+export async function readPiVersion(options) {
+  return (await readPiPackage(options)).version;
 }
 
 function configuredPaths(settings) {

@@ -1,6 +1,7 @@
 import { digest } from "../shim/digest.mjs";
 import { ordinalMap, ordinalRanges } from "../shim/persist.mjs";
 import { createQueue } from "../shim/queue.mjs";
+import { cleanReply } from "./tags.mjs";
 
 // These entries take ordinals even when their Pi projection has no parts.
 export function counted(entry) {
@@ -10,7 +11,7 @@ export function counted(entry) {
 // The client implements the shared queue's batch/chunk/probe interface. The
 // connector adapter supplies it; this module neither opens nor writes Pi files.
 export function createWindow({ client, initial, persist = () => {}, isOwnCompaction = () => false,
-  queueOptions = {} }) {
+  queueOptions = {}, renderer }) {
   let state = initial;
   let ranges = ordinalRanges(ordinalMap(initial.ordinals));
   let ordinals = ordinalMap(ranges);
@@ -23,6 +24,10 @@ export function createWindow({ client, initial, persist = () => {}, isOwnCompact
   let entries = [];
   let positions = new Map();
   let parents = new Map();
+  let renderEvidence = new Map();
+  let run = { rendered: false };
+  const writers = new WeakMap();
+  renderer?.install(initial);
   const parentMid = (entry) => parents.get(entry.id) ?? null;
 
   function acknowledge(reply) {
@@ -51,7 +56,9 @@ export function createWindow({ client, initial, persist = () => {}, isOwnCompact
     const from = acked ? (positions.get(acked.mid) ?? -1) + 1 : 0;
     return { lineage: state.lineage, messages: entries.slice(from).map(envelope), steps: [], replay };
   }
-  function envelope(entry) { return { message: entry, parent_mid: parentMid(entry) }; }
+  function envelope(entry) {
+    return { message: entry, parent_mid: parentMid(entry), tags: renderEvidence.get(entry.id) ?? [] };
+  }
 
   // Only recovery walks behind the local handoff cursor. The latest compaction
   // names the retained start, so an old session's discarded prefix stays cold.
@@ -101,6 +108,7 @@ export function createWindow({ client, initial, persist = () => {}, isOwnCompact
     cursor = last ? { mid: last.id, digest: digest(last) } : null;
     initialized = true;
     branchChanged = false;
+    renderer?.reset(ordered);
   }
 
   function handoff(manager, step) {
@@ -147,17 +155,31 @@ export function createWindow({ client, initial, persist = () => {}, isOwnCompact
       tailId = manager.getLeafId();
       const last = next.findLast(counted);
       if (last) cursor = { mid: last.id, digest: digest(last) };
+      renderer?.append(next);
+    }
+    const rendered = step ? renderer?.context(ordinals) : undefined;
+    if (rendered) {
+      renderEvidence = rendered.tags;
+      run.rendered ||= rendered.renderTags;
     }
     // Serialization and transport are deferred by the shared queue. Replay is
     // mandatory: a second hook may replace an undrained batch under backpressure.
     queue.enqueue({ lineage: state.lineage, messages: next.filter(counted).map(envelope),
       steps: step && cursor ? [{ included_through_mid: cursor.mid }] : [], replay });
-    return { reason, entries: reason ? entries : next.filter(counted) };
+    return { reason, entries: reason ? entries : next.filter(counted),
+      ...(rendered ? { messages: rendered.messages } : {}) };
   }
 
   return {
     context: (_event, manager) => handoff(manager, true),
     turnEnd: (_event, manager) => handoff(manager, false),
+    startRun() { run = { rendered: false }; },
+    messageStart({ message }) { if (message?.role === "assistant") writers.set(message, run); },
+    messageEnd({ message }) {
+      const writer = writers.get(message) ?? run;
+      writers.delete(message);
+      return cleanReply(message, writer.rendered);
+    },
     branchChanged() { branchChanged = true; },
     parentMid,
     queue,
@@ -174,6 +196,7 @@ export function createWindow({ client, initial, persist = () => {}, isOwnCompact
       state = { ...state, ...update, lineage };
       if (changedLineage) initialized = false;
       queue.configure(state);
+      if (changed || Object.hasOwn(update, "render_tags") || Object.hasOwn(update, "checkpoint")) renderer?.install(state);
       if (changed) persist({ ...state, ordinals: ranges.map(({ from, mids }) => ({ from, mids: [...mids] })) });
     },
   };
@@ -195,8 +218,14 @@ export function registerWindow(pi, { head, create }) {
     }
     return windows.get(sessionID).window;
   }
-  pi.on("context", (event, ctx) => { active(ctx)?.context(event, ctx.sessionManager); });
+  pi.on("context", (event, ctx) => {
+    const result = active(ctx)?.context(event, ctx.sessionManager);
+    if (result?.messages) return { messages: result.messages };
+  });
   pi.on("turn_end", (event, ctx) => { active(ctx)?.turnEnd(event, ctx.sessionManager); });
+  pi.on("agent_start", (_event, ctx) => { active(ctx)?.startRun(); });
+  pi.on("message_start", (event, ctx) => { active(ctx)?.messageStart(event); });
+  pi.on("message_end", (event, ctx) => active(ctx)?.messageEnd(event));
   pi.on("session_tree", (_event, ctx) => { active(ctx)?.branchChanged(); });
   pi.on("session_shutdown", (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
