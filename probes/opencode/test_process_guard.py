@@ -177,6 +177,37 @@ class ProcessGuardTests(unittest.TestCase):
             ensure_private_port(9999)
         ensure_private_port(9998)
 
+    def test_track_external_waits_for_the_process_to_run_its_own_code(self):
+        # The gate once failed here: tracking a process right after Popen read it before
+        # exec, while it still showed this interpreter rather than its private executable.
+        # Report the parent's command for the first reads, as such a process would.
+        real_identity = process_guard.process_identity
+        reads = {"count": 0}
+
+        def identity_before_exec(pid):
+            reads["count"] += 1
+            identity = real_identity(pid)
+            if identity and reads["count"] <= 20:
+                parent = [sys.executable, "-c", "pre-exec parent"]
+                return dict(identity, argv=parent, command=" ".join(parent))
+            return identity
+
+        with tempfile.TemporaryDirectory(prefix="process-guard-external-exec-") as folder:
+            manager = ProcessGroupManager("external-exec", private_dir=Path(folder) / "private")
+            runtime = manager.new_runtime_dir()
+            child = subprocess.Popen([str(runtime / "private-sleeper"), "-c", CHILD, str(runtime)],
+                                     executable=sys.executable, start_new_session=True,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                with patch.object(process_guard, "process_identity", side_effect=identity_before_exec):
+                    record = manager.track_external(child.pid, runtime)
+                self.assertGreater(reads["count"], 20)
+                self.assertEqual(record["pid"], child.pid)
+            finally:
+                child.terminate()
+                child.wait(timeout=5)
+                manager.close()
+
     def test_external_runtime_process_is_recorded_and_reaped(self):
         with tempfile.TemporaryDirectory(prefix="process-guard-external-") as folder:
             private_dir = Path(folder) / "private"

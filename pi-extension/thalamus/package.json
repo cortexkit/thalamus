@@ -1,0 +1,13 @@
+{
+  "name": "@cortexkit/thalamus-pi-extension",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.4.0"
+  },
+  "scripts": {
+    "check": "node check.mjs && node ../../scripts/sync-pi-shim.mjs --check",
+    "test": "node --test test/*.test.mjs shim/*.test.mjs ../mc-ui/grammar.test.mjs",
+    "sync-shim": "node ../../scripts/sync-pi-shim.mjs"
+  }
+}

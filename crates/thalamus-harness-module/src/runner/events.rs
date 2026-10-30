@@ -169,14 +169,22 @@ impl Runner {
             return Ok(());
         };
         if !matches!(
-            self.session_io(session_ref, guard, self.host.state(&session.key, &host.id))
-                .await?,
+            self.session_io(
+                session_ref,
+                guard,
+                self.host_for(&session)?.state(&session.key, &host.id)
+            )
+            .await?,
             Ok((host::HostState::Idle, _))
         ) {
             return Ok(());
         }
         let rows = self
-            .session_io(session_ref, guard, self.host.newest(&session.key, &host.id))
+            .session_io(
+                session_ref,
+                guard,
+                self.host_for(&session)?.newest(&session.key, &host.id),
+            )
             .await?
             .map_err(|_| Refusal::transient("host final message unavailable"))?;
         let mut messages = Vec::new();
@@ -316,6 +324,12 @@ impl Runner {
         self.observe_locked(session_ref, &mut guard).await;
     }
 
+    /// A host with no event stream of its own, such as a person-started Pi, reports
+    /// its state changes; observe the session as a host event would make it do.
+    pub async fn host_reported(&self, session_ref: &str) {
+        self.observe(session_ref).await;
+    }
+
     /// Read only the named pending window, never a host history list. Native
     /// creation times order these rows; the next model array remains untouched.
     async fn drain_native_prefix(
@@ -353,7 +367,11 @@ impl Runner {
             return Ok(());
         }
         let host_state = self
-            .session_io(session_ref, guard, self.host.state(&session.key, &host.id))
+            .session_io(
+                session_ref,
+                guard,
+                self.host_for(&session)?.state(&session.key, &host.id),
+            )
             .await?
             .map(|(state, _)| state)
             .unwrap_or(host::HostState::Unknown);
@@ -367,7 +385,8 @@ impl Runner {
                 .session_io(
                     session_ref,
                     guard,
-                    self.host.message(&session.key, &host.id, &mid),
+                    self.host_for(&session)?
+                        .message(&session.key, &host.id, &mid),
                 )
                 .await?
                 .map_err(|_| crate::Error::from("pending_native_read_unavailable"))?;
@@ -541,13 +560,15 @@ impl Runner {
             bytes.copy_from_slice(&digest[..16]);
             uuid::Builder::from_random_bytes(bytes).into_uuid()
         };
-        let launched = self
-            .host
+        let selected_host = self
+            .host_for(session)
+            .map_err(|_| super::recovery::Failure::transient("host_unavailable"))?;
+        let launched = selected_host
             .launch(&session.key, &launch, None)
             .await
             .map_err(|reply| super::recovery::Failure::refusal(&reply))?;
         if launched.registrations != session.registrations {
-            self.host
+            selected_host
                 .stop(&session.key, &launched.session.id)
                 .await
                 .map_err(|_| super::recovery::Failure::transient("host_cleanup_unavailable"))?;
@@ -855,7 +876,7 @@ impl Runner {
                 .session_io(
                     session_ref,
                     guard,
-                    self.host.message(&session.key, host, &mid),
+                    self.host_for(session)?.message(&session.key, host, &mid),
                 )
                 .await?
             else {
@@ -921,7 +942,11 @@ impl Runner {
                 .collect::<Vec<_>>())
         })?;
         let mut state = self
-            .session_io(session_ref, guard, self.host.state(&session.key, &host.id))
+            .session_io(
+                session_ref,
+                guard,
+                self.host_for(&session)?.state(&session.key, &host.id),
+            )
             .await?;
         if matches!(
             state,
@@ -941,7 +966,11 @@ impl Runner {
                 Ok(()) => {
                     let host = session.host.clone().expect("relaunch sets the host");
                     state = self
-                        .session_io(session_ref, guard, self.host.state(&session.key, &host.id))
+                        .session_io(
+                            session_ref,
+                            guard,
+                            self.host_for(&session)?.state(&session.key, &host.id),
+                        )
                         .await?;
                 }
                 Err(failure) => {
@@ -1038,7 +1067,8 @@ impl Runner {
             .session_io(
                 session_ref,
                 guard,
-                self.host.context_ceiling(&session.key, &host.id),
+                self.host_for(&session)?
+                    .context_ceiling(&session.key, &host.id),
             )
             .await?
         {
@@ -1254,7 +1284,7 @@ impl Runner {
                         .session_io(
                             session_ref,
                             guard,
-                            self.host.prepare_ids(&session.key, request),
+                            self.host_for(&session)?.prepare_ids(&session.key, request),
                         )
                         .await?
                     {
@@ -1339,7 +1369,7 @@ impl Runner {
                             .session_io(
                                 session_ref,
                                 guard,
-                                self.host.deliver(&session.key, request),
+                                self.host_for(&session)?.deliver(&session.key, request),
                             )
                             .await?;
                     }
@@ -1386,7 +1416,8 @@ impl Runner {
                     .session_io(
                         session_ref,
                         guard,
-                        self.host.deliver(&session.key, receipt.request.clone()),
+                        self.host_for(&session)?
+                            .deliver(&session.key, receipt.request.clone()),
                     )
                     .await?;
             }
@@ -1455,7 +1486,11 @@ impl Runner {
                             .session_io(
                                 session_ref,
                                 guard,
-                                self.host.message(&session.key, &host.id, &ids.message_id.0),
+                                self.host_for(&session)?.message(
+                                    &session.key,
+                                    &host.id,
+                                    &ids.message_id.0,
+                                ),
                             )
                             .await?
                         {
@@ -1568,7 +1603,11 @@ impl Runner {
                             .session_io(
                                 session_ref,
                                 guard,
-                                self.host.message(&session.key, &host.id, &ids.message_id.0),
+                                self.host_for(&session)?.message(
+                                    &session.key,
+                                    &host.id,
+                                    &ids.message_id.0,
+                                ),
                             )
                             .await?
                         {
@@ -1723,8 +1762,9 @@ impl Runner {
                     if run.state != "active" {
                         continue;
                     }
-                    if let Some(mid) = tx.latest_native_user_mid(&session.lineage, &run.run_id)? {
-                        latest_users.insert(run.run_id.clone(), mid);
+                    let latest_user = tx.latest_native_user_mid(&session.lineage, &run.run_id)?;
+                    if let Some(mid) = &latest_user {
+                        latest_users.insert(run.run_id.clone(), mid.clone());
                     }
                     if let Some(entry) = tx.last_assistant_of_run(&session.lineage, &run.run_id)? {
                         if submit_tool.is_some() {
@@ -1732,10 +1772,23 @@ impl Runner {
                                 submitted_bodies.insert(run.run_id.clone(), body);
                             }
                         }
-                        rows.extend(parse_rows(vec![serde_json::value::RawValue::from_string(
+                        let mut parsed = parse_rows(vec![serde_json::value::RawValue::from_string(
                             entry.raw,
                         )
-                        .expect("stored JSON")]));
+                        .expect("stored JSON")]);
+                        if session.harness == "pi" {
+                            // Pi's entries link to the previous journal entry, not to the
+                            // user message they answer. The answer follows the run's
+                            // newest user entry when it is numbered after it.
+                            if let (Some(row), Some(user)) = (parsed.first_mut(), &latest_user) {
+                                let answer = tx.entry_ordinal(&session.lineage, &row.id)?;
+                                let asked = tx.entry_ordinal(&session.lineage, user)?;
+                                if matches!((answer, asked), (Some(answer), Some(asked)) if answer > asked) {
+                                    row.parent = Some(user.clone());
+                                }
+                            }
+                        }
+                        rows.extend(parsed);
                         attribution.push(Some(run.run_id.clone()));
                     }
                 }
@@ -1743,7 +1796,11 @@ impl Runner {
             })?;
         let max_steps = super::run_params::of_session(&session.frozen).max_steps;
         let held = self
-            .session_io(session_ref, guard, self.host.held_calls(&session.key))
+            .session_io(
+                session_ref,
+                guard,
+                self.host_for(&session)?.held_calls(&session.key),
+            )
             .await?;
         let waiting = open_tools
             || !held.is_empty()
@@ -1965,8 +2022,12 @@ impl Runner {
         })?;
         let stop_host = idle_abandoned && !session.head;
         if stop_host {
-            self.session_io(session_ref, guard, self.host.stop(&session.key, &host.id))
-                .await??;
+            self.session_io(
+                session_ref,
+                guard,
+                self.host_for(&session)?.stop(&session.key, &host.id),
+            )
+            .await??;
         }
         for run in runs
             .iter()

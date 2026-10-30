@@ -38,6 +38,33 @@ use std::{
 /// Broca's one admission deadline, which this runner shares: every provider fetch of
 /// one admission finishes inside it.
 pub const ADMISSION_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Installation-selected plan and scope for a person-started head. Selection stays
+/// outside admission: admission still decodes and fetches the plan's providers.
+pub struct HeadPlan {
+    pub plan: Map<String, Value>,
+    pub scope: crate::management::SessionScope,
+}
+
+#[async_trait::async_trait]
+pub trait HeadPlanSource: Send + Sync {
+    async fn plan(&self, request: &crate::pi_head::OpenRequest) -> Result<HeadPlan, Refusal>;
+}
+
+/// A source that refuses every attach rather than supplying empty tools or system
+/// text, for a process without an attested identity to ask core with.
+pub struct UnavailableHeadPlan;
+
+#[async_trait::async_trait]
+impl HeadPlanSource for UnavailableHeadPlan {
+    async fn plan(&self, _request: &crate::pi_head::OpenRequest) -> Result<HeadPlan, Refusal> {
+        Err(Refusal::new(
+            errors::FETCH_UNAVAILABLE,
+            "head plan source is unavailable",
+            None,
+        ))
+    }
+}
 /// System texts are joined with this separator (join version 1); an empty text adds
 /// nothing.
 pub const SYSTEM_JOIN: &str = "\n\n";
@@ -87,6 +114,8 @@ pub struct Admitted {
     pub selections: Vec<Selection>,
     /// Tool names per provider, in model-facing order, as the fetch answered them.
     pub tools: Vec<(String, Vec<String>)>,
+    /// Definitions from the same fetch that supplied the frozen baseline.
+    pub tool_definitions: Vec<Value>,
     pub baseline: Baseline,
     /// The rich UI stamp the fetched system-text answers agree on, if any declares one.
     pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
@@ -515,6 +544,7 @@ pub async fn fetch(
         }
     };
     let mut tools: Vec<(String, Vec<String>)> = Vec::new();
+    let mut tool_definitions = Vec::new();
     let mut reference_slots = super::output_refs::Catalog::new();
     let mut items = Vec::new();
     let mut absent = Vec::new();
@@ -574,6 +604,9 @@ pub async fn fetch(
             );
         }
         let answer = fetched.catalog;
+        for tool in &answer.tools {
+            tool_definitions.push(serde_json::to_value(tool).map_err(|_| invalid("tools"))?);
+        }
         if item.output_refs {
             for tool in &answer.tools {
                 reference_slots.insert(
@@ -765,6 +798,7 @@ pub async fn fetch(
             })
             .collect(),
         tools,
+        tool_definitions,
         baseline,
         rich_ui,
     })

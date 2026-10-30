@@ -87,7 +87,9 @@ impl Runner {
                 .session_io(
                     session_ref,
                     guard,
-                    self.host.message(&session.key, &host.id, &message.mid),
+                    self.host_for(&session)
+                        .map_err(|_| "host_missing")?
+                        .message(&session.key, &host.id, &message.mid),
                 )
                 .await
                 .map_err(|_| "reopen")?
@@ -137,7 +139,9 @@ impl Runner {
                 .session_io(
                     session_ref,
                     guard,
-                    self.host.message(&session.key, &host.id, &mid),
+                    self.host_for(&session)
+                        .map_err(|_| "host_missing")?
+                        .message(&session.key, &host.id, &mid),
                 )
                 .await
                 .map_err(|_| "reopen")?
@@ -156,6 +160,12 @@ impl Runner {
             });
         }
         let now = self.now();
+        let codec = store::entry_codec::for_session(&session).map_err(unreadable!())?;
+        let decoded: Vec<_> = batch
+            .messages
+            .iter()
+            .map(|message| codec.decode(&message.message))
+            .collect();
         let raw: Vec<_> = batch
             .messages
             .iter()
@@ -177,7 +187,8 @@ impl Runner {
         if batch
             .messages
             .iter()
-            .any(|m| m.message["info"]["id"] != m.mid)
+            .zip(&decoded)
+            .any(|(m, entry)| entry.mid != Some(m.mid.as_str()))
         {
             let run = self
                 .store
@@ -279,12 +290,12 @@ impl Runner {
                     None
                 };
                 let mut fresh = std::collections::BTreeSet::new();
-                for message in &batch.messages {
-                    let user = message.message["info"]["role"] == "user";
+                for (message, entry) in batch.messages.iter().zip(&decoded) {
+                    let user = entry.role == Some("user");
                     let parent = if user {
                         Some(message.mid.as_str())
                     } else {
-                        message.message["info"]["parentID"].as_str()
+                        entry.parent_mid
                     };
                     if let Some(mid) = parent {
                         if let Some((owner, delivery)) = tx.mid_owner(mid)? {
@@ -314,9 +325,9 @@ impl Runner {
         // typed before it completed was folded into the running loop and joins it.
         let mut latest_user: Option<String> = None;
         let mut loop_ended_at: Option<i64> = None;
-        for m in &batch.messages {
+        for (m, entry) in batch.messages.iter().zip(&decoded) {
             let info = &m.message["info"];
-            if info["role"] == "user" {
+            if entry.role == Some("user") {
                 let created = info["time"]["created"].as_i64();
                 if session.head
                     && loop_ended_at.is_some_and(|ended| created.is_some_and(|at| at >= ended))
@@ -325,7 +336,7 @@ impl Runner {
                 }
                 loop_ended_at = None;
                 latest_user = Some(m.mid.clone());
-            } else if session.head && info["role"] == "assistant" {
+            } else if session.head && entry.role == Some("assistant") {
                 let rows = super::read::parse_rows(vec![serde_json::value::RawValue::from_string(
                     m.message.to_string(),
                 )
@@ -335,7 +346,7 @@ impl Runner {
                     loop_ended_at = info["time"]["completed"].as_i64();
                 }
             }
-            let owner = if info["role"] == "user" {
+            let owner = if entry.role == Some("user") {
                 let native = thalamus_harness_opencode::runner::native_run_start(&m.mid);
                 let mut owner = messages
                     .get(&m.mid)
@@ -365,7 +376,7 @@ impl Runner {
                     current = owner.clone();
                 }
                 owner
-            } else if let Some(parent) = info["parentID"].as_str() {
+            } else if let Some(parent) = entry.parent_mid {
                 messages.get(parent).cloned()
             } else {
                 current.clone()
@@ -505,7 +516,7 @@ impl Runner {
                 if let Some(first) = inputs.first() {
                     adopt_from_marker_key(tx, &session, first.entry.raw)?;
                 }
-                let assigned = tx.ingest_window(&session, &inputs, None)?;
+                let assigned = tx.ingest_decoded_window(&session, &inputs, &decoded, None)?;
                 // What the model saw of each message stored now, for the check at the
                 // next host start that none changed while the host was stopped. A
                 // message the runner already held keeps the digest it was stored with.

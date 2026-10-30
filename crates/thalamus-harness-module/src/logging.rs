@@ -3,8 +3,9 @@ use crate::MODULE_ID;
 use std::path::PathBuf;
 
 /// Follow the daemon's data home, just as the gateway does. No path is resolved
-/// until the CLI has accepted a run command.
-fn logs_dir() -> Option<PathBuf> {
+/// until the CLI has accepted a run command. Each module identity this binary runs
+/// as keeps its logs under its own data folder.
+fn logs_dir(module_id: &str) -> Option<PathBuf> {
     std::env::var_os("XDG_DATA_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -13,23 +14,28 @@ fn logs_dir() -> Option<PathBuf> {
                 .filter(|value| !value.is_empty())
                 .map(|home| PathBuf::from(home).join(".local/share"))
         })
-        .map(|home| home.join("cortexkit").join(MODULE_ID).join("logs"))
+        .map(|home| home.join("cortexkit").join(module_id).join("logs"))
 }
 
 /// Logging failure must not take the harness offline. Stderr is the only
 /// remaining diagnostic sink if the fleet writer cannot be installed.
 pub fn install() -> Option<cortexkit_log::Handle> {
-    let result = logs_dir()
+    install_for(MODULE_ID)
+}
+
+/// [`install`] for the module identity this process runs as.
+pub fn install_for(module_id: &str) -> Option<cortexkit_log::Handle> {
+    let result = logs_dir(module_id)
         .ok_or_else(|| "data_home_unavailable".to_owned())
         .and_then(|dir| {
-            cortexkit_log::init(cortexkit_log::Config::in_dir(MODULE_ID, dir))
+            cortexkit_log::init(cortexkit_log::Config::in_dir(module_id, dir))
                 .map_err(|_| "logger_init_failed".to_owned())
         });
     match result {
         Ok(handle) => Some(handle),
         Err(reason) => {
             // An I/O error may contain a path or a launch secret; report only a local label.
-            eprintln!("thalamus-harness could not install the fleet logger: {reason}");
+            eprintln!("{module_id} could not install the fleet logger: {reason}");
             None
         }
     }

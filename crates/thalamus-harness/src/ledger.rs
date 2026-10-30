@@ -170,6 +170,24 @@ impl ReceiptChange {
 }
 /// Called after each committed receipt change; see [`Ledger::on_receipt_change`].
 pub type ReceiptListener = Arc<dyn Fn(&ReceiptChange) + Send + Sync>;
+
+/// A receipt transition awaiting its caller-owned transaction's commit. Dropping
+/// it publishes nothing, so a rolled-back transaction cannot wake a reader.
+#[must_use = "publish after commit, or drop on rollback"]
+pub struct ReceiptNotification {
+    change: ReceiptChange,
+    listener: Option<ReceiptListener>,
+}
+impl ReceiptNotification {
+    /// Call only after the transaction has committed. Consuming the notification
+    /// prevents a caller from publishing the same transition twice.
+    pub fn publish(self) -> Receipt {
+        if let Some(listener) = self.listener {
+            listener(&self.change);
+        }
+        self.change.receipt
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailAnchor {
     pub after_message: MessageId,
@@ -598,6 +616,85 @@ impl Ledger {
         let change = self.fenced(|tx| transition_in(tx, id, to, now))?;
         self.report(std::slice::from_ref(&change));
         Ok(change.receipt)
+    }
+
+    /// Transition a receipt alongside another write. Open the transaction with
+    /// this ledger's store's `with_conn_fenced`, which refuses writes after another
+    /// process takes ownership of the store. Publish the returned notification
+    /// only after commit; on rollback drop it without publishing.
+    pub fn transition_in_transaction(
+        &self,
+        tx: &Transaction<'_>,
+        id: &DeliveryId,
+        to: ReceiptState,
+        now: Timestamp,
+    ) -> Result<ReceiptNotification> {
+        Ok(ReceiptNotification {
+            change: transition_in(tx, id, to, now)?,
+            listener: self.listener.clone(),
+        })
+    }
+
+    /// Record a landing on a host that names the stored message only after writing it,
+    /// such as a person-started Pi head: the message id is bound and the receipt moves
+    /// from handed-to-host to landed in one transaction. Hosts that choose the id before
+    /// writing bind it with [`Ledger::bind_host_metadata`] instead. Repeating the same
+    /// landing returns the stored receipt; a different message id is refused.
+    pub fn land_named(
+        &mut self,
+        id: &DeliveryId,
+        metadata: HostDeliveryMetadata,
+        now: Timestamp,
+    ) -> Result<Receipt> {
+        let change = self.fenced(|tx| {
+            let mut receipt = load_receipt(tx, id)?.ok_or(LedgerRefusal::NotFound)?;
+            if let Some(existing) = &receipt.host_metadata {
+                if existing != &metadata {
+                    return Err(LedgerRefusal::DeliveryIdMetadataMismatch.into());
+                }
+                if matches!(receipt.state, ReceiptState::Landed { .. }) {
+                    return Ok(None);
+                }
+            }
+            crate::agent_data::writable(tx, &receipt.request.session)?;
+            if receipt.state != ReceiptState::HandedToHost {
+                return Err(LedgerRefusal::InvalidTransition {
+                    from: receipt.state,
+                    to: ReceiptState::Landed {
+                        via: LandedVia::Native,
+                        evidence: LandedEvidence::HostHistory {
+                            message_id: metadata.message_id,
+                        },
+                    },
+                }
+                .into());
+            }
+            let message_id = metadata.message_id.clone();
+            receipt.host_metadata = Some(metadata);
+            tx.execute(
+                "UPDATE harness_delivery SET receipt = ?2 WHERE id = ?1",
+                params![id.0, serde_json::to_string(&receipt)?],
+            )?;
+            transition_in(
+                tx,
+                id,
+                ReceiptState::Landed {
+                    via: LandedVia::Native,
+                    evidence: LandedEvidence::HostHistory { message_id },
+                },
+                now,
+            )
+            .map(Some)
+        })?;
+        match change {
+            Some(change) => {
+                self.report(std::slice::from_ref(&change));
+                Ok(change.receipt)
+            }
+            None => self
+                .record(id)?
+                .ok_or_else(|| LedgerRefusal::NotFound.into()),
+        }
     }
 
     /// Only accepted deliveries are held; expiry never relabels a delivery already in flight.

@@ -21,6 +21,40 @@ use std::{
 
 pub const PREFIX: &str = "/bridge/v4/shim/";
 pub const OPEN: &str = "/bridge/v4/shim/open";
+pub const PI_OPEN: &str = "/pi/open";
+
+/// Pi has its own entry point, but shares the existing post-open transport routes.
+/// A person-started Pi's extension claims a pushed delivery before giving it to Pi,
+/// and reports the entry Pi stored it as. Interrupts are claimed the same way.
+pub const PI_PUSH_CLAIM: &str = "/pi/push/claim";
+pub const PI_PUSH_LANDED: &str = "/pi/push/landed";
+/// Whether Pi's agent loop is running. Pi has no status API the module can read.
+pub const PI_STATE: &str = "/pi/state";
+/// A plan tool call from Pi, run by the module through the provider that serves it.
+pub const PI_TOOLS_EXECUTE: &str = "/pi/tools/execute";
+pub const PI_TOOLS_CANCEL: &str = "/pi/tools/cancel";
+/// Pi writes its own compaction entry, so a cut is a two-step exchange.
+pub const PI_CUT_ACTIVATE: &str = "/pi/cut/activate";
+pub const PI_CUT_CONFIRM: &str = "/pi/cut/confirm";
+pub fn pi_route(path: &str) -> bool {
+    matches!(
+        path,
+        PI_OPEN
+            | BATCH
+            | CHUNK
+            | WATCH
+            | RIDE
+            | EVENTS
+            | "/bridge/v4/shim/hold"
+            | PI_PUSH_CLAIM
+            | PI_PUSH_LANDED
+            | PI_STATE
+            | PI_TOOLS_EXECUTE
+            | PI_TOOLS_CANCEL
+            | PI_CUT_ACTIVATE
+            | PI_CUT_CONFIRM
+    )
+}
 pub const BATCH: &str = "/bridge/v4/shim/batch";
 pub const CHUNK: &str = "/bridge/v4/shim/chunk";
 pub const WATCH: &str = "/bridge/v4/shim/watch";
@@ -395,10 +429,10 @@ impl Transport {
             .ok_or("shim_unavailable")
     }
     /// The runner session's lifetime facts, for the tool gate and the execution fence.
-    pub(super) fn lifetime(&self, session: &str) -> Result<Option<Lifetime>, &'static str> {
+    pub(crate) fn lifetime(&self, session: &str) -> Result<Option<Lifetime>, &'static str> {
         self.ingest()?.lifetime(session)
     }
-    pub(super) fn record_call_dispatch(
+    pub(crate) fn record_call_dispatch(
         &self,
         session: &str,
         key: &str,
@@ -559,7 +593,12 @@ impl Transport {
                     serde_json::from_reader(std::io::BufReader::new(&mut upload.file))
                         .map_err(|_| "invalid_message")?;
             }
-            if !valid_id(&message["mid"]) || message["message"]["info"]["id"] != message["mid"] {
+            // The message names its own id: an OpenCode message as `info.id`, a Pi
+            // journal entry as its top-level `id`. Ingest then decodes it with the
+            // session's own codec, which checks the id against the harness's shape.
+            let named = message["message"]["info"]["id"] == message["mid"]
+                || message["message"]["id"] == message["mid"];
+            if !valid_id(&message["mid"]) || !named {
                 return Err("invalid_message");
             }
         }
@@ -589,7 +628,7 @@ impl Transport {
         }
         serde_json::from_value(value).map_err(|_| "invalid_request")
     }
-    async fn request(
+    pub(crate) async fn request(
         self: &Arc<Self>,
         session: &str,
         path: &str,
@@ -832,7 +871,7 @@ pub(super) async fn exchange(
 
 // Decode only the small, authenticated watch query. Invalid escapes, duplicate
 // fields and overflowing sequence numbers fail closed instead of changing cursors.
-pub(super) fn watch_query(query: &str) -> Value {
+pub(crate) fn watch_query(query: &str) -> Value {
     fn decode(text: &str) -> Option<String> {
         let mut output = Vec::new();
         let mut bytes = text.bytes();
@@ -1008,6 +1047,20 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn opencode_open_path_is_unchanged_and_pi_open_is_not_registered() {
+        let (transport, _) = fixture();
+        assert_eq!(
+            transport.request("session", PI_OPEN, json!({})).await,
+            Err("unknown_route")
+        );
+        let reply = transport.request("session", OPEN, json!({})).await.unwrap();
+        assert!(reply.get("bounds").is_some());
+        assert!(reply.get("render_tags").is_some());
+        assert!(reply.get("session_token").is_none());
+        assert!(!pi_route(OPEN));
+    }
+
     fn fixture() -> (Arc<Transport>, Arc<Fake>) {
         let transport = Arc::new(Transport::default());
         let fake = Arc::new(Fake::default());

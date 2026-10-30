@@ -1,6 +1,6 @@
 # Thalamus Pi bridge extension
 
-Plain ESM with no install, build or package dependency. Pi **1.3.0** loads `index.mjs` as an
+Plain ESM with no install or build step. Pi **1.3.0** loads `index.mjs` as an
 extension (`--no-extensions --extension <dir>/index.mjs`); the entry and its sibling `mc-ui/`
 directory are staged together. It uses a loopback HTTP bridge to connect to
 Thalamus's harness module, the local service that launches and governs Pi sessions. The bridge
@@ -8,7 +8,7 @@ admits a session before prompts, allows or refuses model/tool calls, and reports
 back to that service.
 
 On Pi a handler that throws in `context` or `before_provider_request` does **not** stop the
-provider request; only `ctx.abort()` does. Every gate here therefore turns every failure, its own
+provider request; only `ctx.abort()` does. Every bridge gate therefore turns every failure, its own
 exceptions included, into an abort. The extension registers:
 
 - launch settings read once at load: the token from the descriptor named by
@@ -30,7 +30,9 @@ exceptions included, into an abort. The extension registers:
 
 | File | Role |
 |---|---|
-| `index.mjs` | Pi entry: takes launch settings, builds the bridge, registers it. |
+| `index.mjs` | Pi entry: selects head mode without launch variables, otherwise lifecycle or bridge. |
+| `head/bootstrap.mjs` | Person-started Pi safety checks and session attachment, without persona selection. |
+| `head/connect.mjs` | Private discovery and session-bound `pi/open` connector interface. |
 | `launch.mjs` | Token descriptor read and environment scrub. |
 | `bridge.mjs` | Admission, model/tool fences, observe queue and notice command. |
 | `transport.mjs` | v2 envelope over loopback HTTP; a copy of the OpenCode plugin's, kept identical in its rules. |
@@ -47,8 +49,58 @@ From the repository root, with Node 22 or newer (no package install):
 ```sh
 node --version
 node pi-extension/thalamus/check.mjs
-node --test pi-extension/thalamus/test/unit.test.mjs pi-extension/thalamus/test/mc-ui.test.mjs pi-extension/thalamus/test/lifecycle.test.mjs pi-extension/mc-ui/grammar.test.mjs
+node --test pi-extension/thalamus/test/head-bootstrap.test.mjs pi-extension/thalamus/test/head-connect.test.mjs pi-extension/thalamus/test/unit.test.mjs pi-extension/thalamus/test/mc-ui.test.mjs pi-extension/thalamus/test/lifecycle.test.mjs pi-extension/mc-ui/grammar.test.mjs
 ```
+
+## Person-started Pi heads
+
+With no managed-launch variables, the entry selects head mode. A malformed launch descriptor
+still selects the fail-closed bridge path; it never falls back to head discovery. Lifecycle and
+bridge admission are unchanged. Head mode accepts Pi **1.3.0 and 1.4.0** only, reads Pi's effective
+settings at `session_start`, and requires `compaction.enabled: false` and `cacheWarming: "off"`.
+Pi exposes no public version getter, so bootstrap reads the executing npm CLI's package metadata
+(the source of Pi's `VERSION`), resolving launcher symlinks first. Unknown layouts, including
+bundled executables without that metadata, stay unmanaged rather than guessing a version.
+It never registers a `--persona` flag: the CortexKit core orchestrator selects the agent, persona
+and plan by the session's project (or supplies generic assistant instructions and tools).
+
+Before opening, it refuses standalone Magic Context's `ctx_reduce`, `ctx_expand`, `ctx_search`,
+`ctx_memory` and `ctx_note` tools, `/ctx-*` commands, and Magic Context source paths. It also
+conservatively refuses Magic Context paths in settings' `extensions` and `packages`, including
+configured-but-disabled or failed-to-load plugins. This false positive is intentional: running
+unmanaged is safer than allowing two compactors on one session. The warning names the detected
+tool, command or path so the person can remove or disable it. Safety and discovery failures leave
+Pi unmanaged with one warning per session, without aborting turns or installing bridge fences.
+
+The check runs at `session_start`, not at extension load. In both supported releases the default
+SDK awaits resource loading before building the session ([sdk.js:78–81](https://unpkg.com/@earendil-works/pi-coding-agent@1.3.0/dist/core/sdk.js));
+`AgentSession` builds its extension runner from the loaded extension set before `bindExtensions`
+emits `session_start` ([1.3.0:2650–2653,2948–2959](https://unpkg.com/@earendil-works/pi-coding-agent@1.3.0/dist/core/agent-session.js),
+[1.4.0:2679–2682,2977–2988](https://unpkg.com/@earendil-works/pi-coding-agent@1.4.0/dist/core/agent-session.js)).
+Consequently a standalone plugin loaded after Thalamus is still visible to the safety check.
+
+The connector's only operations are `open(payload)` and `close()`. The default reads
+`$THALAMUS_HEAD_DISCOVERY_FILE`, or `$XDG_RUNTIME_DIR/thalamus-pi-heads.json`, falling back to
+`~/.local/share/cortexkit/thalamus-pi-heads.json`. The module must publish a regular, non-symlink
+file atomically, mode **0600** owned by the current user on Unix, or a protected owner-only DACL
+on Windows. The JSON format is:
+
+```json
+{"version":1,"origin":"http://127.0.0.1:12345","token":"opaque-per-boot-token"}
+```
+
+The module rotates the token on each boot and must restrict its routes to the one session the
+credential opened. This extension supplies the client, not the module endpoint or server-side token
+binding. Same-user shell tools can read the discovery file; the token is not a process identity
+proof. Authentication stays inside the connector so a stronger bind proof can replace it later.
+Only numeric IPv4/IPv6 loopback origins are accepted; redirects, oversized replies and waits over
+five seconds are refused. `POST /pi/open` uses bearer authentication, a protocol-4 envelope
+(`protocol_version`, `request_id`, `session_id`) plus `session_file`, `cwd`, `pi_version` and
+`model` (Pi's `{provider, id, api}`, or null). No persona is sent. Its correlated response carries
+the harness runner's initial state (lineage, first ordinal, cut, acknowledged cursor, view, bounds,
+ceiling, cache TTL, frozen system text and tool definitions). Bootstrap retains that response for
+subsequent head features. This extension does not yet implement the module-side endpoint or the
+full managed-turn path.
 
 # Magic Context UI surfaces (default off)
 

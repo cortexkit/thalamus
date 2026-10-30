@@ -233,7 +233,11 @@ impl Runner {
             return Ok(());
         };
         let mut rows = match self
-            .session_io(session_ref, guard, self.host.newest(&session.key, &host.id))
+            .session_io(
+                session_ref,
+                guard,
+                self.host_for(session)?.newest(&session.key, &host.id),
+            )
             .await?
         {
             Ok(rows) => rows,
@@ -244,9 +248,13 @@ impl Runner {
                 | thalamus_harness::read_surface::ReadError::InvalidLimit
                 | thalamus_harness::read_surface::ReadError::EntryTooLarge),
             ) => {
-                self.session_io(session_ref, guard, self.host.stop(&session.key, &host.id))
-                    .await?
-                    .map_err(|_| Failure::transient("host_cleanup_unavailable"))?;
+                self.session_io(
+                    session_ref,
+                    guard,
+                    self.host_for(session)?.stop(&session.key, &host.id),
+                )
+                .await?
+                .map_err(|_| Failure::transient("host_cleanup_unavailable"))?;
                 let reason = match error {
                     thalamus_harness::read_surface::ReadError::SessionGone => "session_gone",
                     thalamus_harness::read_surface::ReadError::Unsupported => "history_unsupported",
@@ -277,7 +285,8 @@ impl Runner {
                 .session_io(
                     session_ref,
                     guard,
-                    self.host.message(&session.key, &host.id, &mid),
+                    self.host_for(session)?
+                        .message(&session.key, &host.id, &mid),
                 )
                 .await?
                 .map_err(|_| Failure::transient("recovery_message_unavailable"))?

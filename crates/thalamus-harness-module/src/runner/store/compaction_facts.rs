@@ -43,9 +43,8 @@ fn parse<T: serde::de::DeserializeOwned>(raw: &str) -> rusqlite::Result<T> {
 fn fold(
     previous: Option<&(Folded, RunFold)>,
     ordinal: u64,
-    message: &serde_json::Value,
+    mut own: MessageFacts,
 ) -> (Folded, MessageFacts) {
-    let mut own = message_facts(message);
     own.run =
         previous
             .map(|(_, run)| *run)
@@ -147,13 +146,14 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Write the rows of entries just appended at `start..`. Only the new entries' own
-    /// bytes are parsed, plus the row before them.
+    /// Write the rows of entries just appended at `start..`, from their decoded facts
+    /// and the row before them.
     pub(super) fn fold_compaction_facts(
         &self,
         lineage: &str,
         start: u64,
         inputs: &[EntryInput<'_>],
+        decoded: &[&super::entry_codec::DecodedEntry<'_>],
     ) -> rusqlite::Result<()> {
         let prior: Option<u64> = self.tx.query_row("SELECT MAX(ordinal) FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3",params![self.session_ref,lineage,start],|row|row.get(0))?;
         let prior = prior.or(self.window_first(lineage)?.checked_sub(1));
@@ -170,13 +170,16 @@ impl Tx<'_> {
         };
         for (offset, input) in inputs.iter().enumerate() {
             let ordinal = start + offset as u64;
-            let message = parse(input.raw)?;
-            let (folded, own) = fold(previous.as_ref(), ordinal, &message);
+            let (folded, own) = fold(
+                previous.as_ref(),
+                ordinal,
+                decoded[offset].compaction_facts.clone(),
+            );
             self.put_fact(
                 lineage,
                 ordinal,
                 input.mid,
-                &part_shapes(&message),
+                &decoded[offset].part_shapes,
                 &folded,
                 &own,
             )?;
@@ -211,15 +214,17 @@ impl Tx<'_> {
             #[cfg(test)]
             visit(|v| v.rebuild_rows += 1);
             let message = parse(&entry.raw)?;
-            let (folded, own) = fold(previous.as_ref(), entry.ordinal, &message);
-            self.put_fact(
-                lineage,
-                entry.ordinal,
-                &entry.mid,
-                &part_shapes(&message),
-                &folded,
-                &own,
-            )?;
+            // A Pi row's facts come from the Pi codec, the same ones intake stored.
+            let (facts, shapes) = if crate::compaction::pi::is_row(&message) {
+                let decoded =
+                    super::entry_codec::for_profile(crate::compaction::PI_SERIALIZER_PROFILE)?
+                        .decode(&message);
+                (decoded.compaction_facts, decoded.part_shapes)
+            } else {
+                (message_facts(&message), part_shapes(&message))
+            };
+            let (folded, own) = fold(previous.as_ref(), entry.ordinal, facts);
+            self.put_fact(lineage, entry.ordinal, &entry.mid, &shapes, &folded, &own)?;
             previous = Some((folded, own.run));
         }
         Ok(())

@@ -101,6 +101,7 @@ async fn setup_replay_child() {
                 &record,
                 SetupInput {
                     session_ref: "setup-replay-ref",
+                    harness: "opencode",
                     session: "setup-replay",
                     project: Project {
                         root: root_text,

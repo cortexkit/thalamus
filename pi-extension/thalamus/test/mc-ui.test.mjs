@@ -99,7 +99,7 @@ test("Pi UI off preserves exactly the pre-existing command set and registers no 
   assert.equal(h.handlers.size, 0);
   const previous = fakePi(), current = fakePi();
   createBridge().register(previous.api);
-  thalamus(current.api);
+  thalamus(current.api, { env: { THALAMUS_BRIDGE_TOKEN_FD: "bad" } });
   assert.deepEqual([...current.commands.keys()].sort(), [...previous.commands.keys()].sort());
   assert.deepEqual([...current.commands.keys()], ["thalamus-notice"]);
   assert.deepEqual([...current.handlers].map(([name, handlers]) => [name, handlers.length]),
