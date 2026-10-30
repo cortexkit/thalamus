@@ -151,6 +151,7 @@ async fn export(args: &Args) -> Result<Exported, Error> {
     let reader = crate::opencode_rows::readonly_database(&args.db)?;
     let messages = reader.read(|conn| super::session_messages(conn, &args.session))?;
     let at = super::cut_position(&messages, &args.cut)?;
+    super::require_finished(&messages, at)?;
     let marker = &messages[at];
     let key = marker["parts"]
         .as_array()

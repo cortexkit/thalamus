@@ -120,15 +120,21 @@ pub fn certificate(db: &Path, session: &str, cut: &str) -> Result<Certificate, E
     let reader = crate::opencode_rows::readonly_database(db)?;
     let messages = reader.read(|conn| session_messages(conn, session))?;
     let at = cut_position(&messages, cut)?;
+    require_finished(&messages, at)?;
     let mut count = 0u64;
     let mut last = None;
-    for message in messages.into_iter().take(at) {
-        if crate::compaction::opencode::counted(&message) {
+    for message in &messages[..at] {
+        if crate::compaction::opencode::counted(message) {
             count = count.checked_add(1).ok_or("message count overflow")?;
             last = Some(message);
         }
     }
     let folded = last.ok_or("no counted message precedes the cut")?;
+    // The certified message's digest must not change after the move, so it must be
+    // settled too.
+    if unfinished(folded) {
+        return Err(format!("message {} is unfinished", folded["info"]["id"]).into());
+    }
     let mid = folded["info"]["id"]
         .as_str()
         .ok_or("the folded message has no id")?
@@ -138,7 +144,7 @@ pub fn certificate(db: &Path, session: &str, cut: &str) -> Result<Certificate, E
         .ok_or("the folded message has no creation time")?;
     // The §4.2 stored-content digest, as `session.read` reports it for a message the
     // runner never rendered with tags.
-    let (described, _, _) = crate::runner::media::describe(&folded, false)?;
+    let (described, _, _) = crate::runner::media::describe(folded, false)?;
     Ok(Certificate {
         session: session.to_owned(),
         cut: cut.to_owned(),
@@ -150,8 +156,8 @@ pub fn certificate(db: &Path, session: &str, cut: &str) -> Result<Certificate, E
 /// Every message of `session` in OpenCode's order `(time_created, id)`, as OpenCode's
 /// own reader builds them (`message-v2.ts`): `info` is the row's data with `id` and
 /// `sessionID`, and each part's data gains `id`, `sessionID` and `messageID`, parts in
-/// id order. Refused when any message is unfinished: a move copies a stopped, settled
-/// session.
+/// id order. Unfinished messages are included; [`require_finished`] checks the ones a
+/// move depends on.
 pub(crate) fn session_messages(
     conn: &rusqlite::Connection,
     session: &str,
@@ -167,12 +173,6 @@ pub(crate) fn session_messages(
         let data: String = row.get(1)?;
         let mut info: Map<String, Value> =
             serde_json::from_str(&data).map_err(|_| format!("message {id} is not JSON"))?;
-        if info.get("role") == Some(&json!("assistant"))
-            && !info["time"]["completed"].is_number()
-            && !info.get("error").is_some_and(Value::is_object)
-        {
-            return Err(format!("message {id} is unfinished").into());
-        }
         info.insert("id".into(), json!(id));
         info.insert("sessionID".into(), json!(session));
         let mut message_parts = Vec::new();
@@ -190,6 +190,26 @@ pub(crate) fn session_messages(
         messages.push(json!({"info": info, "parts": message_parts}));
     }
     Ok(messages)
+}
+
+/// An assistant message OpenCode never completed and never marked with an error.
+fn unfinished(message: &Value) -> bool {
+    let info = &message["info"];
+    info["role"] == "assistant"
+        && !info["time"]["completed"].is_number()
+        && !info["error"].is_object()
+}
+
+/// Refuses when a message at or after `from` is unfinished. Those are the messages
+/// the runner holds after the move, and a turn still being written must not be
+/// copied. Older history only contributes to `message_count`, which counts a message
+/// the same way whether or not it finished. So an interrupted turn left behind long
+/// before the cut, which can never finish, doesn't block the move.
+pub(crate) fn require_finished(messages: &[Value], from: usize) -> Result<(), Error> {
+    match messages[from..].iter().find(|message| unfinished(message)) {
+        Some(message) => Err(format!("message {} is unfinished", message["info"]["id"]).into()),
+        None => Ok(()),
+    }
 }
 
 /// The position of `cut` in `messages`, or a refusal naming it.
@@ -330,6 +350,25 @@ mod tests {
         drop(conn);
         let error = certificate(&db, "ses_a", "m6").unwrap_err().to_string();
         assert!(error.contains("unfinished"), "{error}");
+    }
+
+    /// An interrupted turn long before the cut never finishes. It counts like any
+    /// message and doesn't block the move; only what the runner will hold must be
+    /// settled.
+    #[test]
+    fn an_unfinished_message_below_the_cut_counts_and_does_not_block_the_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database(dir.path());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES ('m2b','ses_a',3,3,'{\"role\":\"assistant\",\"time\":{\"created\":3}}')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let certificate = certificate(&db, "ses_a", "m6").unwrap();
+        assert_eq!(certificate.message_count, 4, "m1, m2, m2b and m5 count");
+        assert_eq!(certificate.head_cut.mid, "m5");
     }
 
     #[test]
