@@ -26,12 +26,26 @@ use thalamus_harness::{
 pub mod history;
 
 /// The model and limits reported by the extension when it attaches.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Model {
+    #[serde(flatten)]
     pub model: OpenModel,
     pub context_window: u64,
     pub max_output_tokens: Option<u64>,
 }
+
+/// The file path is only metadata for a future history reader; attachment never
+/// opens it. Persona selection belongs to the installation's plan source.
+#[derive(Clone, Debug, Deserialize)]
+pub struct OpenRequest {
+    pub session_id: String,
+    pub session_file: String,
+    pub cwd: String,
+    pub pi_version: String,
+    pub model: Model,
+}
+
+pub mod open;
 
 /// Pending controls in the flat watch reply's `pushes` array. Delivery ids are
 /// the ledger's ids; interrupt ids are stable, generated control identities.
@@ -74,6 +88,7 @@ pub struct PiHeadHost {
     ledger: SharedLedger,
     attached: Mutex<BTreeMap<String, Attached>>,
     signals: Mutex<BTreeMap<String, tokio::sync::watch::Sender<u64>>>,
+    liveness: std::sync::RwLock<Option<Arc<dyn open::Liveness>>>,
     #[cfg(test)]
     offer_observer: Mutex<Option<OfferObserver>>,
 }
@@ -108,9 +123,14 @@ impl PiHeadHost {
             ledger,
             attached: Mutex::new(BTreeMap::new()),
             signals: Mutex::new(BTreeMap::new()),
+            liveness: std::sync::RwLock::new(None),
             #[cfg(test)]
             offer_observer: Mutex::new(None),
         })
+    }
+
+    pub fn set_liveness(&self, liveness: Arc<dyn open::Liveness>) {
+        *self.liveness.write().unwrap() = Some(liveness);
     }
 
     /// Register an already-running Pi. Its read-only history source is bound
@@ -306,6 +326,9 @@ impl PiHeadHost {
             .is_some_and(|current| &current.session == session)
         {
             attached.remove(key);
+            if let Some(liveness) = self.liveness.read().unwrap().as_ref() {
+                liveness.detached(&session.0);
+            }
         }
     }
 }

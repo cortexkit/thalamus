@@ -88,7 +88,13 @@ export function registerHead(pi, { readVersion = readPiVersion, connect = create
         connection = connect();
         const initial = await connection.open({
           session_id: id, session_file: file, cwd: ctx.cwd, pi_version: version,
-          model: ctx.model ? { provider: ctx.model.provider, id: ctx.model.id, api: ctx.model.api } : null,
+          model: ctx.model ? {
+            provider: ctx.model.provider, id: ctx.model.id, api: ctx.model.api,
+            ...(Number.isInteger(ctx.model.contextWindow) && ctx.model.contextWindow > 0
+              ? { context_window: ctx.model.contextWindow } : {}),
+            ...(Number.isInteger(ctx.model.maxTokens) && ctx.model.maxTokens > 0
+              ? { max_output_tokens: ctx.model.maxTokens } : {}),
+          } : null,
         });
         if (sessions.get(id) !== session) { connection.close(); return; }
         session.connection = connection;

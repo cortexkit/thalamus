@@ -54,6 +54,8 @@ mod test_steps;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+pub(crate) use tests::fakes as test_fakes;
+#[cfg(test)]
 mod tests_pi_identity;
 mod tool_calls;
 mod tool_result;
@@ -256,9 +258,9 @@ pub const OPS_PI: &[&str] = cortexkit_role_llm_runner::REQUIRED_OPS;
 
 /// Each Pi slice enables its groups here only after both halves are implemented.
 pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[
-    (groups::PLANS, "H9b/H15"),
+    (groups::PLANS, "H15 (host-start admission served)"),
     (groups::ADOPT, "H10"),
-    (groups::TRANSCRIPT_READS, "H7a/H7b/H9b"),
+    (groups::TRANSCRIPT_READS, "H7a/H7b (open served)"),
     (groups::HOST_HISTORY, "H18"),
     (groups::HISTORY_DISPLAY, "H19"),
     (groups::COMPACTION, "H12/H13"),
@@ -758,82 +760,6 @@ pub struct Runner {
     full_slice_compaction: std::sync::atomic::AtomicBool,
 }
 
-/// Until the Pi head transport is installed, no operation may create a native host.
-struct PiHeadPlaceholder;
-
-#[async_trait::async_trait]
-impl host::Host for PiHeadPlaceholder {
-    async fn launch(
-        &self,
-        _key: &str,
-        _launch: &host::Launch,
-        _stamp: Option<&subc_protocol::scope::ScopeStamp>,
-    ) -> Result<host::Launched, Value> {
-        Err(json!({"ok": false, "error": "pi_heads_launch_unsupported"}))
-    }
-    async fn deliver(
-        &self,
-        _key: &str,
-        _request: thalamus_harness::ledger::DeliveryRequest,
-    ) -> Result<thalamus_harness::ledger::Receipt, thalamus_harness::contract::DeliverError> {
-        Err(thalamus_harness::contract::DeliverError::NoAdapter)
-    }
-    async fn prepare_ids(
-        &self,
-        key: &str,
-        request: thalamus_harness::ledger::DeliveryRequest,
-    ) -> Result<thalamus_harness::ledger::Receipt, thalamus_harness::contract::DeliverError> {
-        self.deliver(key, request).await
-    }
-    async fn interrupt(
-        &self,
-        _key: &str,
-        _session: &thalamus_harness::contract::SessionId,
-    ) -> Result<(), thalamus_harness::contract::InterruptError> {
-        Err(thalamus_harness::contract::InterruptError::InterruptUnsupported)
-    }
-    async fn message(
-        &self,
-        _key: &str,
-        _session: &thalamus_harness::contract::SessionId,
-        _mid: &str,
-    ) -> Result<Option<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
-    {
-        Err(thalamus_harness::read_surface::ReadError::Unsupported)
-    }
-    async fn newest(
-        &self,
-        _key: &str,
-        _session: &thalamus_harness::contract::SessionId,
-    ) -> Result<Vec<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
-    {
-        Err(thalamus_harness::read_surface::ReadError::Unsupported)
-    }
-    async fn state(
-        &self,
-        _key: &str,
-        _session: &thalamus_harness::contract::SessionId,
-    ) -> Result<
-        (
-            host::HostState,
-            Option<thalamus_harness::read_surface::Usage>,
-        ),
-        thalamus_harness::read_surface::ReadError,
-    > {
-        Err(thalamus_harness::read_surface::ReadError::Unsupported)
-    }
-    async fn delete(&self, _key: &str, _session: &thalamus_harness::contract::SessionId) -> bool {
-        false
-    }
-    async fn stop(
-        &self,
-        _key: &str,
-        _session: &thalamus_harness::contract::SessionId,
-    ) -> Result<(), Error> {
-        Err("pi_head_transport_unavailable".into())
-    }
-}
-
 impl Runner {
     pub(crate) fn serves_method(&self, method: &str) -> bool {
         self.mode != crate::config::ModuleMode::PiHeads || OPS_PI.contains(&method)
@@ -921,15 +847,23 @@ impl Runner {
         high_water: Arc<thalamus_high_water::HighWater>,
         ledger: crate::management::SharedLedger,
     ) -> Result<Arc<Self>, Error> {
+        let host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone())?);
+        Self::pi_heads_with(store, high_water, ledger, host, None)
+    }
+
+    pub fn pi_heads_with(
+        store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        ledger: crate::management::SharedLedger,
+        host: Arc<crate::pi_head::PiHeadHost>,
+        plans: Option<Arc<dyn Provider>>,
+    ) -> Result<Arc<Self>, Error> {
         Self::with_mode_and_clock(
             store,
             high_water,
             ledger,
-            BTreeMap::from([(
-                "pi".into(),
-                Arc::new(PiHeadPlaceholder) as Arc<dyn host::Host>,
-            )]),
-            None,
+            BTreeMap::from([("pi".into(), host as Arc<dyn host::Host>)]),
+            plans,
             Arc::new(|| crate::now().0),
             crate::config::ModuleMode::PiHeads,
         )

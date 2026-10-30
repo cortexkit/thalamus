@@ -21,6 +21,15 @@ use std::{
 
 pub const PREFIX: &str = "/bridge/v4/shim/";
 pub const OPEN: &str = "/bridge/v4/shim/open";
+pub const PI_OPEN: &str = "/pi/open";
+
+/// Pi has its own entry point, but shares the existing post-open transport routes.
+pub fn pi_route(path: &str) -> bool {
+    matches!(
+        path,
+        PI_OPEN | BATCH | CHUNK | WATCH | RIDE | EVENTS | "/bridge/v4/shim/hold"
+    )
+}
 pub const BATCH: &str = "/bridge/v4/shim/batch";
 pub const CHUNK: &str = "/bridge/v4/shim/chunk";
 pub const WATCH: &str = "/bridge/v4/shim/watch";
@@ -589,7 +598,7 @@ impl Transport {
         }
         serde_json::from_value(value).map_err(|_| "invalid_request")
     }
-    async fn request(
+    pub(crate) async fn request(
         self: &Arc<Self>,
         session: &str,
         path: &str,
@@ -832,7 +841,7 @@ pub(super) async fn exchange(
 
 // Decode only the small, authenticated watch query. Invalid escapes, duplicate
 // fields and overflowing sequence numbers fail closed instead of changing cursors.
-pub(super) fn watch_query(query: &str) -> Value {
+pub(crate) fn watch_query(query: &str) -> Value {
     fn decode(text: &str) -> Option<String> {
         let mut output = Vec::new();
         let mut bytes = text.bytes();
@@ -1008,6 +1017,20 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn opencode_open_path_is_unchanged_and_pi_open_is_not_registered() {
+        let (transport, _) = fixture();
+        assert_eq!(
+            transport.request("session", PI_OPEN, json!({})).await,
+            Err("unknown_route")
+        );
+        let reply = transport.request("session", OPEN, json!({})).await.unwrap();
+        assert!(reply.get("bounds").is_some());
+        assert!(reply.get("render_tags").is_some());
+        assert!(reply.get("session_token").is_none());
+        assert!(!pi_route(OPEN));
+    }
+
     fn fixture() -> (Arc<Transport>, Arc<Fake>) {
         let transport = Arc::new(Transport::default());
         let fake = Arc::new(Fake::default());

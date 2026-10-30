@@ -571,7 +571,23 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
         .ok_or("high-water check missing")?;
     health.high_water(high_water.report().metrics());
     crate::high_water::start_top_up(&high_water);
-    let runner = crate::runner::Runner::pi_heads(store, high_water, ledger.clone())?;
+    let pi_host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone())?);
+    let runner = crate::runner::Runner::pi_heads_with(
+        store,
+        high_water,
+        ledger.clone(),
+        pi_host.clone(),
+        None,
+    )?;
+    health.runner(&runner);
+    let endpoint = crate::pi_head::open::Endpoint::new(
+        runner.clone(),
+        pi_host,
+        Arc::new(crate::runner::plan::UnavailableHeadPlan),
+        Arc::new(crate::pi_head::open::HealthLiveness(health.clone())),
+    );
+    let listener =
+        crate::pi_head::open::listen(endpoint, crate::pi_head::open::discovery_path()?).await?;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
     let mut writer_task = tokio::spawn(async move {
@@ -585,6 +601,7 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
         result = &mut writer_task => match result { Ok(result) => result, Err(error) => Err(error.into()) },
     };
     writer_task.abort();
+    drop(listener);
     shutdown_with_hosts(Some(&runner), async {}).await;
     health.connected(false);
     tokio::task::spawn_blocking(move || -> Result<(), Error> {

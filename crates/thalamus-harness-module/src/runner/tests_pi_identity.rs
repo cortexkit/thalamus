@@ -91,6 +91,6 @@ async fn pi_runner_registers_only_the_refusing_head_host() {
         .launch("key", &launch, None)
         .await
         .unwrap_err();
-    assert_eq!(refused["error"], "pi_heads_launch_unsupported");
+    assert_eq!(refused["error"], "pi_head_launch_unsupported");
     assert!(!runner.hosts.contains_key("opencode"));
 }

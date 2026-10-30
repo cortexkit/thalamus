@@ -17,7 +17,7 @@ const record = (origin) => ({ version: 1, origin, token: TOKEN });
 const payload = () => ({ session_id: "pi-session", session_file: "/project/session.jsonl", cwd: "/project", pi_version: "1.3.0", model: null });
 const state = (request) => ({ protocol_version: 4, request_id: request.request_id, lineage: "head-lineage", first_ordinal: 0,
   cut: null, acked: null, view: { view_version: 0, edits: [] }, bounds: {}, ceiling: 100_000, cache_ttl: 300,
-  system_text: "project plan", tools: [] });
+  system_text: "project plan", tools: [], session_token: "a".repeat(64) });
 
 test("owner_only_discovery_accepts_0600_and_explicit_path", async (t) => {
   const path = discovery(t, record("http://127.0.0.1:12345/"));

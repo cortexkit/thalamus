@@ -38,7 +38,7 @@ function fixture({ version = "1.3.0", settings = safe(), tools = [], commands = 
     registerFlag() { assert.fail("head mode must not choose a persona"); },
     registerTool() { assert.fail("bootstrap must check Magic Context before registering plan tools"); },
   };
-  const ctx = { cwd: "/project", model: { provider: "test", id: "test-model", api: "test-api" },
+  const ctx = { cwd: "/project", model: { provider: "test", id: "test-model", api: "test-api", contextWindow: 100_000, maxTokens: 16_000 },
     sessionManager: { getSessionId: () => "person-session", getSessionFile: () => "/project/person-session.jsonl" },
     ui: { notify: (message, level) => notices.push({ message, level }) }, abort: () => { aborts++; } };
   const initial = { lineage: "head-lineage", first_ordinal: 0, system_text: "core's project plan", tools: [] };
@@ -69,7 +69,7 @@ test("supported_versions_attach_with_project_metadata_without_persona", async ()
     const f = fixture({ version });
     await Promise.all([f.start(), f.start()]);
     assert.deepEqual(f.opens, [{ session_id: "person-session", session_file: "/project/person-session.jsonl", cwd: "/project",
-      pi_version: version, model: { provider: "test", id: "test-model", api: "test-api" } }]);
+      pi_version: version, model: { provider: "test", id: "test-model", api: "test-api", context_window: 100_000, max_output_tokens: 16_000 } }]);
     assert.equal(f.head.session("person-session").initial, f.initial);
     assert.equal(f.connections(), 1);
     assert.equal(f.notices.length, 0);
@@ -200,4 +200,15 @@ test("launch_descriptors_still_select_lifecycle_or_bridge_and_invalid_launch_sta
   thalamus(pi.api, { env: { THALAMUS_BRIDGE_TOKEN_FD: "bad" } });
   assert(pi.handlers.has("context"));
   assert(pi.handlers.has("tool_call"));
+});
+
+test("bootstrap_never_invents_or_sends_invalid_model_limits", async () => {
+  for (const value of [undefined, null, 0, -1, 1.5, Infinity, NaN]) {
+    const f = fixture();
+    f.ctx.model.contextWindow = value;
+    f.ctx.model.maxTokens = value;
+    await f.start();
+    assert(!("context_window" in f.opens[0].model));
+    assert(!("max_output_tokens" in f.opens[0].model));
+  }
 });
