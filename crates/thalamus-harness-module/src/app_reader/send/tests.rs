@@ -25,6 +25,10 @@ struct FakeRunner {
     /// Broca validates a new run's model before checking sender permissions.
     require_model: AtomicBool,
     running: AtomicBool,
+    run_id: Mutex<String>,
+    retractable: AtomicBool,
+    /// A retract racing with a boundary: reply and resulting durable send state.
+    retract_race: Mutex<Option<(Result<Value, RunnerError>, String)>>,
     /// Whether a steer joins the running turn at once, instead of waiting.
     lands: AtomicBool,
     unreachable: AtomicBool,
@@ -43,6 +47,9 @@ impl FakeRunner {
             head_sender: AtomicBool::new(false),
             require_model: AtomicBool::new(false),
             running: AtomicBool::new(true),
+            run_id: Mutex::new("r1".into()),
+            retractable: AtomicBool::new(true),
+            retract_race: Mutex::default(),
             lands: AtomicBool::new(false),
             unreachable: AtomicBool::new(false),
             calls: Mutex::default(),
@@ -105,6 +112,22 @@ impl FakeRunner {
             .get_mut(send_id.as_str().unwrap())
             .unwrap()
             .1 = state.into();
+    }
+
+    fn retract(&self, params: &Value) -> Result<Value, RunnerError> {
+        assert_eq!(params, &json!({"submission_id": "sub-1"}));
+        let (reply, state) = self
+            .retract_race
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or((Ok(json!("retracted")), "retracted".into()));
+        for (_, pending) in self.sends.lock().unwrap().values_mut() {
+            if pending == "pending" {
+                *pending = state.clone();
+            }
+        }
+        reply
     }
 
     fn send(&self, body: &Value) -> Result<Value, RunnerError> {
@@ -187,25 +210,29 @@ impl SendTarget for Target {
             "session.head" => {
                 let mut head = json!({
                 "lineage_id": "l1", "first_ordinal": 0, "history_version": 1, "updated_at": 1,
-                "last_run_state": {"run_id": "r1", "state": if self.0.running.load(Ordering::SeqCst) { "active" } else { "completed" }},
+                "last_run_state": {"run_id": *self.0.run_id.lock().unwrap(), "state": if self.0.running.load(Ordering::SeqCst) { "active" } else { "completed" }},
                 });
                 if let Some(sender) = self.0.sender.lock().unwrap().as_ref() {
                     head["sender"] = sender.clone();
                 }
                 Ok(head)
             }
-            "role.describe" => Ok(
-                serde_json::to_value(RoleDescribe::default().with_capabilities(
-                    if self.0.head_sender.load(Ordering::SeqCst) {
-                        vec!["head_sender".into()]
-                    } else {
-                        vec![]
-                    },
-                ))
-                .unwrap(),
-            ),
+            "role.describe" => {
+                let mut groups = Vec::new();
+                if self.0.head_sender.load(Ordering::SeqCst) {
+                    groups.push("head_sender".into());
+                }
+                if self.0.retractable.load(Ordering::SeqCst) {
+                    groups.push("retract".into());
+                }
+                Ok(
+                    serde_json::to_value(RoleDescribe::default().with_capabilities(groups))
+                        .unwrap(),
+                )
+            }
             "session.send" => self.0.send(&params),
             "send.status" => self.0.status(&params),
+            "session.retract" => self.0.retract(&params),
             other => panic!("the sender called {other}"),
         }
     }
@@ -556,7 +583,7 @@ async fn head_modes_map_onto_the_plan_granted_deliveries() {
 }
 
 #[tokio::test]
-async fn a_worker_takes_only_a_steer_into_its_running_turn_that_expires_after_sixty_seconds() {
+async fn a_worker_takes_only_a_steer_into_its_running_turn_with_a_backstop_expiry() {
     let f = fixture(Kind::Worker);
     let receipt = f
         .sender
@@ -579,7 +606,7 @@ async fn a_worker_takes_only_a_steer_into_its_running_turn_that_expires_after_si
     assert_eq!(calls[2].1["delivery"], json!(["idle_start"]));
     let steer = &calls[3].1;
     assert_eq!(steer["delivery"], json!(["steer"]));
-    assert_eq!(steer["expires_at_ms"], START + 60_000);
+    assert_eq!(steer["expires_at_ms"], START + 30 * 60_000);
     assert_eq!(steer["send_id"], receipt["effectId"]);
     assert_ne!(steer["send_id"], calls[2].1["send_id"]);
     assert_eq!(f.runner.written(), vec![steer.clone()]);
@@ -635,7 +662,7 @@ async fn a_steer_the_run_never_takes_expires_and_the_app_is_told_late() {
             .unwrap()
             .unwrap()
             .follow_until,
-        Some(START + 60_000)
+        Some(START + 30 * 60_000)
     );
     // No run step takes the steer before the run ends.
     f.runner.end_run();
@@ -967,6 +994,213 @@ fn statuses(runner: &FakeRunner) -> usize {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_worker_steer_survives_sixty_seconds_in_the_same_run_then_lands() {
+    let f = fixture(Kind::Worker);
+    let mut late = f.sender.late_outcomes();
+    let receipt = f
+        .sender
+        .send(message("long-tool", "check the logs"))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.receipts.followed(1).unwrap()[0].run_id.as_deref(),
+        Some("r1")
+    );
+    // The tool call lasts ninety seconds with no step boundary to take the steer.
+    f.now.store(START + 90_000, Ordering::SeqCst);
+    eventually(|| {
+        statuses(&f.runner) > 0
+            && (f.receipts.followed(1).unwrap().is_empty() || call_counts(&f.runner).0 >= 2)
+    })
+    .await;
+    assert_eq!(
+        f.receipts.followed(1).unwrap().len(),
+        1,
+        "an active run's steer must not expire during a long tool call"
+    );
+    let (queued, _) = f.sender.queued("s").await.unwrap();
+    assert_eq!(queued[0]["state"], "queued");
+    assert!(late.try_recv().is_err());
+    f.runner.set_state(&receipt["effectId"], "delivered");
+    eventually(|| f.receipts.queue().list("s", START).unwrap().is_none()).await;
+    assert!(f.receipts.followed(1).unwrap().is_empty());
+    let repeat = f
+        .sender
+        .send(message("long-tool", "check the logs"))
+        .await
+        .unwrap();
+    assert_eq!(repeat["ok"], true);
+    assert!(late.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_steer_is_retracted_when_its_run_ends_or_is_replaced() {
+    for replaced in [false, true] {
+        let f = fixture(Kind::Worker);
+        let receipt = f.sender.send(message("w1", "hello")).await.unwrap();
+        if replaced {
+            *f.runner.run_id.lock().unwrap() = "r2".into();
+        } else {
+            // Broca keeps a steer pending after its run ends, until retracted.
+            f.runner.running.store(false, Ordering::SeqCst);
+        }
+        eventually(|| {
+            f.receipts
+                .queue()
+                .list("s", START)
+                .unwrap()
+                .is_some_and(|(rows, _)| rows[0]["reason"] == "run_ended")
+        })
+        .await;
+        let (unsent, _) = f.sender.queued("s").await.unwrap();
+        assert_eq!(
+            unsent,
+            json!([{
+                "clientMessageId": "w1", "effectId": receipt["effectId"],
+                "acceptedAtMs": START, "state": "unsent", "reason": "run_ended",
+                "endedAtMs": START,
+            }])
+        );
+        assert!(f.receipts.followed(1).unwrap().is_empty());
+        assert_eq!(
+            f.runner
+                .calls()
+                .iter()
+                .filter(|(method, _)| method == "session.retract")
+                .count(),
+            1
+        );
+        assert_eq!(f.runner.written().len(), 1);
+        let repeat = f.sender.send(message("w1", "hello")).await.unwrap();
+        assert_eq!(
+            repeat["ok"], true,
+            "the accepted receipt's shape is unchanged"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_retracts_a_steer_whose_run_ended_while_the_module_was_down() {
+    let mut f = fixture(Kind::Worker);
+    let receipt = f.sender.send(message("w1", "hello")).await.unwrap();
+    f.restart();
+    f.runner.running.store(false, Ordering::SeqCst);
+    f.now.store(START + 90_000, Ordering::SeqCst);
+    let _background = f.sender.start();
+    eventually(|| {
+        f.receipts
+            .queue()
+            .list("s", START)
+            .unwrap()
+            .is_some_and(|(rows, _)| rows[0]["reason"] == "run_ended")
+    })
+    .await;
+    let (unsent, _) = f.sender.queued("s").await.unwrap();
+    assert_eq!(unsent[0]["state"], "unsent");
+    assert_eq!(unsent[0]["effectId"], receipt["effectId"]);
+    assert!(f.receipts.followed(1).unwrap().is_empty());
+    assert!(f
+        .runner
+        .calls()
+        .iter()
+        .any(|(method, _)| method == "session.retract"));
+    assert_eq!(f.runner.written().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retract_that_loses_to_delivery_uses_the_durable_send_status() {
+    for reply in ["not_pending", "already_started", "refused"] {
+        let f = fixture(Kind::Worker);
+        let mut late = f.sender.late_outcomes();
+        let receipt = f.sender.send(message("w1", "hello")).await.unwrap();
+        f.runner.running.store(false, Ordering::SeqCst);
+        let answer = if reply == "refused" {
+            Err(RunnerError::Refused {
+                code: "not_pending".into(),
+                message: "already landed".into(),
+                detail: None,
+            })
+        } else {
+            Ok(json!(reply))
+        };
+        *f.runner.retract_race.lock().unwrap() = Some((answer, "delivered".into()));
+        eventually(|| f.receipts.queue().list("s", START).unwrap().is_none()).await;
+        assert!(
+            statuses(&f.runner) >= 2,
+            "retract alone does not prove delivery"
+        );
+        assert_eq!(
+            f.receipts.get("s", "w1", START).unwrap().unwrap().receipt,
+            receipt
+        );
+        assert!(f.receipts.followed(1).unwrap().is_empty());
+        assert!(late.try_recv().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_not_pending_retract_is_not_delivery_when_status_says_expired() {
+    let f = fixture(Kind::Worker);
+    let mut late = f.sender.late_outcomes();
+    f.sender.send(message("w1", "hello")).await.unwrap();
+    f.runner.running.store(false, Ordering::SeqCst);
+    *f.runner.retract_race.lock().unwrap() = Some((Ok(json!("not_pending")), "expired".into()));
+    eventually(|| {
+        f.receipts
+            .queue()
+            .list("s", START)
+            .unwrap()
+            .is_some_and(|(rows, _)| rows[0]["reason"] == "steer_expired")
+    })
+    .await;
+    assert_eq!(
+        late.try_recv().unwrap().notice["sendOutcome"]["code"],
+        "steer_expired"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_not_pending_retract_preserves_an_undelivered_terminal_status() {
+    let f = fixture(Kind::Worker);
+    f.sender.send(message("w1", "hello")).await.unwrap();
+    f.runner.running.store(false, Ordering::SeqCst);
+    *f.runner.retract_race.lock().unwrap() = Some((Ok(json!("not_pending")), "superseded".into()));
+    eventually(|| {
+        f.receipts
+            .queue()
+            .list("s", START)
+            .unwrap()
+            .is_some_and(|(rows, _)| rows[0]["reason"] == "superseded")
+    })
+    .await;
+    assert!(f.receipts.followed(1).unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_runner_without_retract_leaves_the_steer_for_backstop_expiry() {
+    let f = fixture(Kind::Worker);
+    f.runner.retractable.store(false, Ordering::SeqCst);
+    let mut late = f.sender.late_outcomes();
+    f.sender.send(message("w1", "hello")).await.unwrap();
+    f.runner.running.store(false, Ordering::SeqCst);
+    eventually(|| call_counts(&f.runner).2 >= 2).await;
+    assert_eq!(f.receipts.followed(1).unwrap().len(), 1);
+    let (queued, _) = f.sender.queued("s").await.unwrap();
+    assert_eq!(queued[0]["state"], "queued");
+    assert!(!f
+        .runner
+        .calls()
+        .iter()
+        .any(|(method, _)| method == "session.retract"));
+    f.now.store(START + 31 * 60_000, Ordering::SeqCst);
+    eventually(|| f.receipts.followed(1).unwrap().is_empty()).await;
+    assert_eq!(
+        late.try_recv().unwrap().notice["sendOutcome"]["code"],
+        "steer_expired"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_restart_during_the_follow_still_reports_the_expiry() {
     let mut f = fixture(Kind::Worker);
     let receipt = f.sender.send(message("w1", "hello")).await.unwrap();
@@ -976,7 +1210,7 @@ async fn a_restart_during_the_follow_still_reports_the_expiry() {
             .unwrap()
             .unwrap()
             .follow_until,
-        Some(START + 60_000)
+        Some(START + 30 * 60_000)
     );
     // The module stops ten seconds in, before its follow-up settled the steer.
     f.now.store(START + 10_000, Ordering::SeqCst);
@@ -1023,7 +1257,7 @@ async fn a_restart_after_the_deadline_settles_each_held_steer_from_send_status()
         .lock()
         .unwrap()
         .remove(ids["unknown"].as_str().unwrap());
-    f.now.store(START + 10 * 60_000, Ordering::SeqCst);
+    f.now.store(START + 31 * 60_000, Ordering::SeqCst);
     // The runner is unreachable at first: nothing is settled and nothing invented.
     f.runner.unreachable.store(true, Ordering::SeqCst);
     let mut late = f.sender.late_outcomes();
