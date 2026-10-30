@@ -38,8 +38,9 @@ if (-not $ownerAllowed) { exit 1 }`;
 }
 
 // The module publishes {version: 1, origin, token} atomically and rotates the token
-// on every boot. The server must bind that credential to the session opened with it;
-// a same-user shell can read this file, so the token is not a process identity proof.
+// on every boot. That credential opens sessions only; each successful open returns
+// a session-scoped credential. A same-user shell can read the discovery file, so
+// neither credential is a process identity proof.
 export async function readDiscovery(path, {
   platform = process.platform, uid = process.getuid?.(), checkWindowsAcl = ownerOnlyWindows,
 } = {}) {
@@ -71,7 +72,7 @@ export async function readDiscovery(path, {
   }
 }
 
-async function postOpen(credentials, payload, { fetchImpl, deadlineMs }) {
+async function postOpen(credentials, payload, { fetchImpl, deadlineMs }, path = "/pi/open") {
   const request = { ...payload, protocol_version: 4, request_id: randomUUID() };
   const body = encode(request);
   const controller = new AbortController();
@@ -79,13 +80,13 @@ async function postOpen(credentials, payload, { fetchImpl, deadlineMs }) {
   const timer = setTimeout(() => controller.abort(), deadlineMs);
   try {
     return await within((async () => {
-      const response = await fetchImpl(credentials.origin + "/pi/open", {
+      const response = await fetchImpl(credentials.origin + path, {
         method: "POST", redirect: "error", signal: controller.signal,
         headers: { Authorization: `Bearer ${credentials.token}`, "Content-Type": "application/json", Accept: "application/json" }, body,
       });
       if (response.status !== 200) {
         await response.body?.cancel();
-        throw failure("head_open_refused");
+        throw failure(response.status === 401 ? "head_reopen_required" : "head_open_refused");
       }
       const reader = response.body?.getReader();
       if (!reader) throw failure("invalid_head_reply");
@@ -103,9 +104,15 @@ async function postOpen(credentials, payload, { fetchImpl, deadlineMs }) {
         await reader.cancel();
       }
       const reply = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-      if (reply?.protocol_version !== 4 || reply.request_id !== request.request_id || reply.accepted === false
-          || typeof reply.lineage !== "string" || !reply.lineage
-          || !Number.isSafeInteger(reply.first_ordinal) || reply.first_ordinal < 0) throw failure("invalid_head_reply");
+      if (reply?.protocol_version !== 4 || reply.request_id !== request.request_id) throw failure("invalid_head_reply");
+      if (reply.accepted === false) {
+        const error = failure(/^[a-z][a-z0-9_]{0,63}$/.test(reply.reason ?? "") ? reply.reason : "invalid_head_reply");
+        if (reply.detail?.field === "plan.compaction_item") error.field = "plan.compaction_item";
+        throw error;
+      }
+      if (path === "/pi/open" && (typeof reply.lineage !== "string" || !reply.lineage
+          || !Number.isSafeInteger(reply.first_ordinal) || reply.first_ordinal < 0
+          || !/^[a-f0-9]{64}$/.test(reply.session_token ?? ""))) throw failure("invalid_head_reply");
       return reply;
     })(), deadline);
   } finally {
@@ -122,7 +129,41 @@ export function createHeadConnector({
 } = {}) {
   let session;
   let opening;
+  let metadata;
+  let credentials;
   let closed = false;
+  async function attach() {
+    const discovered = await discover(path);
+    if (closed) throw failure("closed");
+    const reply = await postOpen(discovered, metadata, { fetchImpl, deadlineMs });
+    if (closed) throw failure("closed");
+    const { session_token, ...state } = reply;
+    credentials = { origin: discovered.origin, token: session_token };
+    return state;
+  }
+  async function route(name, payload) {
+    if (closed) throw failure("closed");
+    if (!opening) throw failure("head_not_open");
+    const snapshot = JSON.parse(encode(payload));
+    if (snapshot.session_id !== undefined && snapshot.session_id !== session) throw failure("head_session_mismatch");
+    snapshot.session_id = session;
+    await opening;
+    const previous = credentials;
+    try {
+      return await postOpen(previous, snapshot, { fetchImpl, deadlineMs }, `/bridge/v4/shim/${name}`);
+    } catch (error) {
+      if (error?.code !== "head_reopen_required") throw error;
+      // A boot invalidates every in-memory session credential. Concurrent route
+      // failures share one discovery/open instead of fetching the plan repeatedly.
+      if (credentials === previous) {
+        credentials = undefined;
+        opening = attach();
+      }
+      await opening;
+      if (closed) throw failure("closed");
+      return postOpen(credentials, snapshot, { fetchImpl, deadlineMs }, `/bridge/v4/shim/${name}`);
+    }
+  }
   return {
     open(payload) {
       if (closed) return Promise.reject(failure("closed"));
@@ -131,15 +172,16 @@ export function createHeadConnector({
       if (typeof snapshot?.session_id !== "string" || !snapshot.session_id
           || (session !== undefined && session !== snapshot.session_id)) return Promise.reject(failure("head_session_mismatch"));
       session = snapshot.session_id;
-      opening ??= (async () => {
-        const credentials = await discover(path);
-        if (closed) throw failure("closed");
-        const reply = await postOpen(credentials, snapshot, { fetchImpl, deadlineMs });
-        if (closed) throw failure("closed");
-        return reply;
-      })();
+      metadata ??= snapshot;
+      opening ??= attach();
       return opening;
     },
+    batch: (payload) => route("batch", payload),
+    chunk: (payload) => route("chunk", payload),
+    watch: (payload) => route("watch", payload),
+    ride: (payload) => route("ride", payload),
+    hold: (payload) => route("hold", payload),
+    events: (payload) => route("events", payload),
     close() { closed = true; },
   };
 }

@@ -43,6 +43,177 @@ impl Lifecycle {
 }
 
 impl Runner {
+    /// Apply a head's installation plan before attaching its external host. The
+    /// session gate spans selection and fetch, so concurrent opens cannot refetch.
+    pub(crate) async fn open_pi_head(
+        &self,
+        host: &crate::pi_head::PiHeadHost,
+        source: &dyn plan::HeadPlanSource,
+        request: &crate::pi_head::OpenRequest,
+    ) -> Result<(String, Value), Refusal> {
+        if self.mode != crate::config::ModuleMode::PiHeads {
+            return Err(Refusal::invalid("harness"));
+        }
+        let reference =
+            cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+                runner: "thalamus-pi",
+                harness: "pi",
+                session: &request.session_id,
+            });
+        let _gate = self.send_gate(&reference).await;
+        let record = match self.session(&reference)? {
+            Some(record) => {
+                if record.project_root != request.cwd
+                    || record.expired_at.is_some()
+                    || record.ended_reason.is_some()
+                {
+                    return Err(Refusal::invalid("session_id"));
+                }
+                record
+            }
+            None => {
+                let fetch = async {
+                    let selected = source.plan(&request.cwd).await?;
+                    let spec = plan::PlanSpec::decode(&selected.plan, self.compaction().is_some())?;
+                    let provider = self.plans.clone().ok_or_else(|| {
+                        Refusal::new(
+                            errors::FETCH_UNAVAILABLE,
+                            "plan providers are unavailable",
+                            None,
+                        )
+                    })?;
+                    let provider = provider
+                        .for_root(std::path::Path::new(&request.cwd))
+                        .unwrap_or(provider);
+                    let admitted = plan::fetch(&spec, &provider, &selected.scope).await?;
+                    Ok::<_, Refusal>((selected, spec, admitted))
+                };
+                let (selected, spec, admitted) =
+                    tokio::time::timeout(plan::ADMISSION_DEADLINE, fetch)
+                        .await
+                        .map_err(|_| {
+                            Refusal::new(
+                                errors::FETCH_UNAVAILABLE,
+                                "head admission timed out",
+                                None,
+                            )
+                        })??;
+                let lineage_no = self.store.lineage_floor().saturating_add(1);
+                let lineage = format!("lin_{}", uuid::Uuid::new_v4().simple());
+                let key = format!("runner:{reference}:{lineage_no}");
+                let mut frozen = Map::new();
+                frozen.insert("plan".into(), Value::Object(selected.plan));
+                frozen.insert("pi_tools".into(), json!(admitted.tool_definitions));
+                super::rich_ui::freeze(&mut frozen, admitted.rich_ui.as_ref());
+                let record = SessionRecord {
+                    harness: "pi".into(),
+                    project_root: request.cwd.clone(),
+                    session: request.session_id.clone(),
+                    lineage,
+                    lineage_no,
+                    history_version: 0,
+                    owner: Owner {
+                        principal: Principal::Reserved {
+                            module_id: "thalamus-pi".into(),
+                        },
+                        scope_owner: Some(selected.scope.owner.clone()),
+                    },
+                    key,
+                    launch: host::Launch {
+                        session_ref: reference.clone(),
+                        project_root: request.cwd.clone(),
+                        model: Some(request.model.model.clone()),
+                        variant: None,
+                        bootstrap: crate::management::Bootstrap {
+                            system: admitted.system,
+                            ..Default::default()
+                        },
+                        selections: admitted.selections,
+                        scope: Some(selected.scope),
+                        native_id: Some(thalamus_harness::contract::NativeSessionId(
+                            request.session_id.clone(),
+                        )),
+                        open_id: uuid::Uuid::new_v4(),
+                        no_tools: false,
+                        submit: None,
+                        agent: None,
+                    },
+                    host: Some(thalamus_harness::contract::SessionHandle {
+                        id: thalamus_harness::contract::SessionId(request.session_id.clone()),
+                        native_id: thalamus_harness::contract::NativeSessionId(
+                            request.session_id.clone(),
+                        ),
+                        host: thalamus_harness::contract::HostHandle {
+                            id: thalamus_harness::contract::HostId("pi-head".into()),
+                            harness: thalamus_harness::contract::HarnessIdentity::Pi,
+                        },
+                    }),
+                    parked: false,
+                    parked_recovery: false,
+                    restore_recovery: false,
+                    registrations: vec![],
+                    plan_identity: Some(spec.identity),
+                    senders: vec![],
+                    baseline: admitted.baseline,
+                    admission_send_id: String::new(),
+                    frozen,
+                    retention: None,
+                    last_activity: self.now(),
+                    launches: 1,
+                    expired_at: None,
+                    compaction: spec.compaction.map(|item| {
+                        crate::compaction::service::SessionCompaction {
+                            item,
+                            setup: None,
+                            tag_floor: 0,
+                            applied_floor: 0,
+                            notice_floor: 0,
+                        }
+                    }),
+                    lineage_generation: self.store.lineage_floor(),
+                    setup_lineage: None,
+                    setup_failure: None,
+                    descends_from: None,
+                    host_model: Some(request.model.model.clone()),
+                    render_tags: spec.render_tags,
+                    awaiting_adopt: true,
+                    ended_reason: None,
+                    head: true,
+                    change: Default::default(),
+                };
+                self.store.write(&reference, |tx| {
+                    tx.activate_setup_lifetime(&record.lineage)?;
+                    tx.put_session(&record, self.now())?;
+                    tx.put_output_ref_catalog(
+                        record.plan_identity.as_deref().unwrap_or_default(),
+                        &admitted.reference_slots,
+                    )?;
+                    tx.reset_user_commands(spec.interactive)?;
+                    tx.event(json!({"event":"host_started", "lineage_id":record.lineage}));
+                    Ok(())
+                })?;
+                record
+            }
+        };
+        host.attach(
+            &record.key,
+            &reference,
+            thalamus_harness::contract::SessionId(request.session_id.clone()),
+            request.model.clone(),
+        )
+        .map_err(|_| {
+            Refusal::new(
+                errors::FETCH_UNAVAILABLE,
+                "head attachment unavailable",
+                None,
+            )
+        })?;
+        Ok((
+            reference,
+            json!({"system_text": record.launch.bootstrap.system, "tools": record.frozen.get("pi_tools").cloned().unwrap_or(json!([]))}),
+        ))
+    }
+
     /// Events already delivered off-step reset the watchdog, including streaming deltas.
     pub(super) fn host_activity(&self, reference: &str) {
         let mut sessions = self

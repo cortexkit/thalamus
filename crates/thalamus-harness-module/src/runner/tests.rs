@@ -15,7 +15,7 @@ mod crash_points;
 #[path = "tests_entry_authority.rs"]
 mod entry_authority;
 #[path = "../../tests/support/runner_fakes.rs"]
-pub(super) mod fakes;
+pub(crate) mod fakes;
 #[path = "tests_lifecycle.rs"]
 mod lifecycle;
 #[path = "tests_lineage.rs"]
