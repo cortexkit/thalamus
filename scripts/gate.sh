@@ -62,6 +62,10 @@ THALAMUS_SUBCONSCIOUS_ROOT=$sub cargo nextest run --locked "${rd[@]}" -E 'kind(t
 grep -E 'Summary' $T/daemon | tail -1
 step "real-daemon suite passed"
 node opencode-plugin/thalamus/check.mjs >$T/syntax 2>&1 || fail "plugin syntax check" $T/syntax
+# The Pi extension's render tests import Pi itself, an exact-pinned dev dependency, so
+# install it from the committed lockfile first, without running any package scripts.
+npm ci --ignore-scripts --no-audit --no-fund --prefix pi-extension/thalamus >$T/npm 2>&1 \
+  || fail "pi-extension npm ci" $T/npm
 # Every Node suite CI lists (OpenCode plugin, Pi extension, Claude reminder helpers), read
 # from ci.yml so the list stays in one place.
 grep -oE 'node --test .*' .github/workflows/ci.yml | sort -u > $T/nodesuites

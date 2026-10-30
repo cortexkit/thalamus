@@ -115,6 +115,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           node pi-extension/thalamus/check.mjs
+          npm ci --ignore-scripts --no-audit --no-fund --prefix pi-extension/thalamus
           node --test pi-extension/thalamus/test/*.test.mjs pi-extension/thalamus/shim/*.test.mjs pi-extension/mc-ui/grammar.test.mjs
 
       - name: Claude reminder probe helper tests
