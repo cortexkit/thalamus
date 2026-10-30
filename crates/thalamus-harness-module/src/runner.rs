@@ -34,6 +34,7 @@ mod real_system_tests;
 mod recovery;
 mod retention;
 mod rich_ui;
+mod routing;
 mod run_params;
 #[cfg(test)]
 mod scaling_tests;

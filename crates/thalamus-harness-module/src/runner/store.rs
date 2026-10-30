@@ -39,6 +39,7 @@ pub(crate) mod window;
 #[derive(Clone)]
 pub(crate) struct Store {
     db: Arc<SqliteStore>,
+    pub(crate) routing: Arc<std::sync::RwLock<Option<Arc<crate::routing::Relay>>>>,
     high_water: Option<Arc<thalamus_high_water::HighWater>>,
     /// Per session: a counter bumped after each committed write that appended events.
     signals: Arc<Mutex<HashMap<String, watch::Sender<u64>>>>,
@@ -53,6 +54,7 @@ pub(crate) struct Tx<'a> {
     tx: &'a Transaction<'a>,
     session_ref: &'a str,
     events: Vec<Value>,
+    finished_runs: std::cell::RefCell<std::collections::BTreeSet<String>>,
     high_water: Option<&'a thalamus_high_water::HighWater>,
     /// Set when this transaction ended or retired the session's lifetime. The writer
     /// signals the session's watchers after the commit even when no event was appended,
@@ -94,6 +96,7 @@ impl<'a> Tx<'a> {
             tx,
             session_ref,
             events: Vec::new(),
+            finished_runs: Default::default(),
             high_water: None,
             lifetime_changed: Default::default(),
         }
@@ -555,6 +558,7 @@ impl Store {
                     tx,
                     session_ref: &session_ref,
                     events: Vec::new(),
+                    finished_runs: Default::default(),
                     high_water: None,
                     lifetime_changed: Default::default(),
                 }
@@ -575,6 +579,7 @@ impl Store {
                     tx,
                     session_ref: &session_ref,
                     events: Vec::new(),
+                    finished_runs: Default::default(),
                     high_water: None,
                     lifetime_changed: Default::default(),
                 }
@@ -593,6 +598,7 @@ impl Store {
             db: store,
             high_water: None,
             signals: Arc::default(),
+            routing: Arc::default(),
             event_reads: Arc::default(),
             #[cfg(test)]
             write_transactions: Arc::default(),
@@ -654,19 +660,22 @@ impl Store {
             self.write_transactions.fetch_add(1, Ordering::SeqCst);
             crate::step_cost::add(|totals| totals.store_write_transactions += 1);
         }
-        let (value, appended) = self.db.with_conn_fenced(|tx| {
+        let (value, appended, finished) = self.db.with_conn_fenced(|tx| {
             let mut handle = Tx {
                 tx,
                 session_ref,
                 events: Vec::new(),
+                finished_runs: Default::default(),
                 high_water: self.high_water.as_deref(),
                 lifetime_changed: Default::default(),
             };
             let value = f(&mut handle)?;
             let lifetime = handle.lifetime_changed.get();
+            let finished = handle.finished_runs.take();
             let appended = handle.flush()?;
-            Ok((value, appended || lifetime))
+            Ok((value, appended || lifetime, finished))
         })?;
+        self.finish_routing(session_ref, finished);
         // `with_conn_fenced` has committed by the time it returns, so a woken subscriber
         // reads the events this write appended (or the lifetime it ended).
         if appended {
@@ -705,16 +714,19 @@ impl Store {
                     tx,
                     session_ref,
                     events: Vec::new(),
+                    finished_runs: Default::default(),
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
                 };
                 let value = f(&mut handle)?;
                 let lifetime = handle.lifetime_changed.get();
-                out = Some((value, handle.flush()? || lifetime));
+                let finished = handle.finished_runs.take();
+                out = Some((value, handle.flush()? || lifetime, finished));
                 Ok(())
             })
             .map_err(|error| crate::removals::describe(&error))?;
-        let (value, appended) = out.expect("a removal that committed ran its erase");
+        let (value, appended, finished) = out.expect("a removal that committed ran its erase");
+        self.finish_routing(session_ref, finished);
         if appended {
             self.sender(session_ref)
                 .send_modify(|n| *n = n.wrapping_add(1));
@@ -750,12 +762,26 @@ impl Store {
                 tx: &tx,
                 session_ref,
                 events: Vec::new(),
+                finished_runs: Default::default(),
                 high_water: None,
                 lifetime_changed: Default::default(),
             };
             f(&handle)
         })?)
     }
+    fn finish_routing(&self, session: &str, finished: std::collections::BTreeSet<String>) {
+        if let Some(relay) = self
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            for run in finished {
+                relay.run_finished(session, &run);
+            }
+        }
+    }
+
     pub fn last_cursor(&self, session_ref: &str) -> Result<Option<Cursor>, Error> {
         Ok(self.db.with_conn(|c| {
             c.query_row(

@@ -1,0 +1,262 @@
+use super::*;
+use std::path::PathBuf;
+use subc_client_rs::{CallError, CallOptions, ConsumerIdentity, ConsumerOptions, SubcConsumer};
+use subc_protocol::{BindIdentity, RouteTarget};
+
+#[derive(Debug)]
+enum Failure {
+    Transport,
+    Refusal(Value),
+}
+
+fn failure(error: CallError) -> Failure {
+    if let Some(body) = error.route_open_refusal() {
+        return Failure::Refusal(json!({"code":body.code,"detail":body.detail}));
+    }
+    match error {
+        CallError::Module(body) => Failure::Refusal(json!({"code":body.code,"detail":body.detail})),
+        CallError::CapabilityUnprovided { .. }
+        | CallError::CapabilityAmbiguous { .. }
+        | CallError::InvalidCapabilityIdentifier { .. } => Failure::Refusal(Value::Null),
+        _ => Failure::Transport,
+    }
+}
+
+// Tests replace the consumer API boundary, including the route arguments, rather
+// than maintaining another implementation of the daemon's framing protocol.
+#[async_trait]
+trait Connection: Send + Sync {
+    async fn resolve_provider(&self) -> Result<String, Failure>;
+    async fn call(
+        &self,
+        target: RouteTarget,
+        binding: BindIdentity,
+        body: Vec<u8>,
+        options: CallOptions,
+    ) -> Result<Vec<u8>, Failure>;
+}
+
+#[async_trait]
+impl Connection for SubcConsumer {
+    async fn resolve_provider(&self) -> Result<String, Failure> {
+        SubcConsumer::resolve_provider(self, "routing/v1")
+            .await
+            .map_err(failure)
+    }
+    async fn call(
+        &self,
+        target: RouteTarget,
+        binding: BindIdentity,
+        body: Vec<u8>,
+        options: CallOptions,
+    ) -> Result<Vec<u8>, Failure> {
+        SubcConsumer::call(self, target, binding, body, options)
+            .await
+            .map_err(failure)
+    }
+}
+
+#[async_trait]
+trait Connect: Send + Sync {
+    async fn connect(&self) -> Result<Arc<dyn Connection>, Failure>;
+}
+
+struct DaemonConnector(PathBuf);
+#[async_trait]
+impl Connect for DaemonConnector {
+    async fn connect(&self) -> Result<Arc<dyn Connection>, Failure> {
+        let consumer = SubcConsumer::connect(
+            &self.0,
+            ConsumerOptions {
+                handshake_timeout: TIMEOUT,
+                call_timeout: TIMEOUT,
+                ..ConsumerOptions::default()
+            },
+        )
+        .await
+        .map_err(|_| Failure::Transport)?;
+        Ok(Arc::new(consumer))
+    }
+}
+
+#[derive(Default)]
+struct Cached {
+    connection: Option<Arc<dyn Connection>>,
+    provider: Option<String>,
+}
+
+pub(super) struct Live {
+    root: PathBuf,
+    identity: Option<ConsumerIdentity>,
+    connector: Box<dyn Connect>,
+    cached: Mutex<Cached>,
+    connecting: tokio::sync::Mutex<()>,
+    discovering: tokio::sync::Mutex<()>,
+}
+
+// The relay's whole-call timeout cancels discovery or the call future. Treat
+// cancellation like a transport failure so a timed-out consumer is not reused.
+struct InFlight<'a> {
+    live: &'a Live,
+    connection: Arc<dyn Connection>,
+    armed: bool,
+}
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.live.evict(&self.connection);
+        }
+    }
+}
+
+impl Live {
+    pub(super) fn new(
+        connection: PathBuf,
+        root: PathBuf,
+        nonce: Option<&subc_os::LaunchNonce>,
+    ) -> Self {
+        Self {
+            root,
+            identity: nonce.map(|nonce| ConsumerIdentity {
+                module_id: crate::MODULE_ID.into(),
+                launch_nonce: nonce.value().into(),
+            }),
+            connector: Box::new(DaemonConnector(connection)),
+            cached: Mutex::new(Cached::default()),
+            connecting: tokio::sync::Mutex::new(()),
+            discovering: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    async fn connection(&self) -> Result<Arc<dyn Connection>, Failure> {
+        if let Some(connection) = self
+            .cached
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .connection
+            .clone()
+        {
+            return Ok(connection);
+        }
+        let _connecting = self.connecting.lock().await;
+        if let Some(connection) = self
+            .cached
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .connection
+            .clone()
+        {
+            return Ok(connection);
+        }
+        let connection = self.connector.connect().await?;
+        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        cached.connection = Some(connection.clone());
+        cached.provider = None;
+        Ok(connection)
+    }
+
+    fn evict(&self, connection: &Arc<dyn Connection>) {
+        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        // An old in-flight failure must not discard a consumer connected later.
+        if cached
+            .connection
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, connection))
+        {
+            *cached = Cached::default();
+        }
+    }
+
+    fn forget_provider(&self, connection: &Arc<dyn Connection>, module: &str) {
+        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        if cached
+            .connection
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, connection))
+            && cached.provider.as_deref() == Some(module)
+        {
+            cached.provider = None;
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for Live {
+    async fn discover(&self) -> Option<String> {
+        self.identity.as_ref()?;
+        let _discovering = self.discovering.lock().await;
+        let connection = self.connection().await.ok()?;
+        if let Some(module) = self
+            .cached
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .provider
+            .clone()
+        {
+            return Some(module);
+        }
+        let mut flight = InFlight {
+            live: self,
+            connection: connection.clone(),
+            armed: true,
+        };
+        let result = connection.resolve_provider().await;
+        flight.armed = matches!(&result, Err(Failure::Transport));
+        let module = result.ok()?;
+        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        if cached
+            .connection
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &connection))
+        {
+            cached.provider = Some(module.clone());
+        }
+        Some(module)
+    }
+
+    async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, Value> {
+        let identity = self.identity.clone().ok_or(Value::Null)?;
+        let connection = self.connection().await.map_err(|_| Value::Null)?;
+        let mut flight = InFlight {
+            live: self,
+            connection: connection.clone(),
+            armed: true,
+        };
+        // SubcConsumer::call is unscoped. Only the runner's launch identity is
+        // supplied; no caller override or client-owned scope is forwarded.
+        let result = connection
+            .call(
+                RouteTarget::ManagementSurface {
+                    module_id: module.into(),
+                },
+                BindIdentity::new(self.root.clone(), "thalamus-harness", "account-routing"),
+                json!({"method":method,"params":params})
+                    .to_string()
+                    .into_bytes(),
+                CallOptions {
+                    consumer_identity: Some(identity),
+                    timeout: TIMEOUT,
+                    ..CallOptions::default()
+                },
+            )
+            .await;
+        flight.armed = matches!(&result, Err(Failure::Transport));
+        let reply = result.map_err(|error| match error {
+            Failure::Refusal(body) => {
+                if body["code"] == "unknown_module" {
+                    self.forget_provider(&connection, module);
+                }
+                body
+            }
+            Failure::Transport => Value::Null,
+        })?;
+        let body: Value = serde_json::from_slice(&reply).map_err(|_| Value::Null)?;
+        if body.as_object().is_none_or(|o| o.len() != 1) {
+            return Err(Value::Null);
+        }
+        body.get("result").cloned().ok_or(Value::Null)
+    }
+}
+
+#[cfg(test)]
+mod tests;

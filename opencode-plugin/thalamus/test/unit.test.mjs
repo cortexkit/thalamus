@@ -58,6 +58,75 @@ function created(b, sessionID = "ses_test") {
   b.hooks.event({ event: { type: "session.created", properties: { info: { id: sessionID } } } });
 }
 
+test("routing relays account choices and reports only for a served runner session", async (t) => {
+  let reported;
+  const reportArrived = new Promise((resolve) => { reported = resolve; });
+  const module = await moduleFor(t, (req, _res, body) => {
+    if (req.url === "/bridge/v2/routing") {
+      if (body.op === "report") reported(body);
+      return { choice: { account_id: "a", credential_id: "c" } };
+    }
+    return { runner_managed: true };
+  });
+  const b = bridge(module.url);
+  const routing = globalThis[Symbol.for("cortexkit.routing")];
+  assert.equal(routing("ses_test"), null);
+  created(b);
+  await b.idle();
+  assert.equal(routing("not_served"), null);
+  const handle = routing("ses_test");
+  assert.deepEqual(await handle.accountFor({ provider: "anthropic", modelId: "opus" }),
+    { account_id: "a", credential_id: "c" });
+  const request = module.requests.find((r) => r.path === "/bridge/v2/routing");
+  assert.equal(request.body.session_id, "ses_test");
+  assert.equal(request.body.provider, "anthropic");
+  assert.equal(request.body.model, "opus");
+  assert.equal(request.headers.authorization, "Bearer private-test-token");
+  assert.equal(handle.report({ account_id: "a", outcome: "served", headers: {} }), undefined);
+  assert.equal((await reportArrived).sequence, 1);
+  assert.doesNotThrow(() => handle.report({ toJSON() { throw Error("bad report"); } }));
+  b.hooks.event({ event: { type: "session.deleted", properties: { info: { id: "ses_test" } } } });
+  assert.equal(routing("ses_test"), null);
+  assert.equal(await handle.accountFor({ provider: "anthropic", modelId: "opus" }), null);
+});
+
+test("routing accountFor resolves null after two seconds without an answer", async (t) => {
+  const module = await moduleFor(t, (req) => req.url === "/bridge/v2/routing" ? null : { runner_managed: true });
+  const b = bridge(module.url);
+  created(b);
+  await b.idle();
+  const handle = globalThis[Symbol.for("cortexkit.routing")]("ses_test");
+  const started = performance.now();
+  assert.equal(await handle.accountFor({ provider: "anthropic", modelId: "opus" }), null);
+  assert(performance.now() - started >= 1900);
+  assert(performance.now() - started < 3000);
+  assert.doesNotThrow(() => handle.report({ account_id: "a", outcome: "auth_failed" }));
+});
+
+test("routing refuses non-runner sessions and swallows transport and decode failures", async (t) => {
+  const ordinary = await moduleFor(t);
+  const unserved = bridge(ordinary.url);
+  created(unserved);
+  await unserved.idle();
+  assert.equal(globalThis[Symbol.for("cortexkit.routing")]("ses_test"), null);
+  let mode = "null";
+  const module = await moduleFor(t, (req, res) => {
+    if (req.url !== "/bridge/v2/routing") return { runner_managed: true };
+    if (mode === "null") return { choice: null };
+    if (mode === "malformed") return { choice: { account_id: 3 } };
+    res.writeHead(503); res.end(); return null;
+  });
+  const b = bridge(module.url);
+  created(b);
+  await b.idle();
+  const handle = globalThis[Symbol.for("cortexkit.routing")]("ses_test");
+  for (mode of ["null", "malformed", "unavailable"]) {
+    assert.equal(await handle.accountFor({ provider: "anthropic", modelId: "opus" }), null);
+    assert.equal(handle.report({ account_id: "a", outcome: "auth_failed" }), undefined);
+  }
+  assert.equal(await handle.accountFor(null), null);
+});
+
 for (const { name, config, refused } of [
   { name: "absent_auto_compaction_refuses", config: { compaction: { prune: false } }, refused: true },
   { name: "enabled_auto_compaction_refuses", config: { compaction: { auto: true, prune: false } }, refused: true },
