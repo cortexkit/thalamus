@@ -115,7 +115,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           node pi-extension/thalamus/check.mjs
-          node --test pi-extension/thalamus/test/unit.test.mjs pi-extension/thalamus/test/mc-ui.test.mjs pi-extension/thalamus/test/lifecycle.test.mjs pi-extension/mc-ui/grammar.test.mjs
+          node --test pi-extension/thalamus/test/*.test.mjs pi-extension/mc-ui/grammar.test.mjs
 
       - name: Claude reminder probe helper tests
         if: ${{ !cancelled() }}
@@ -126,7 +126,7 @@ jobs:
         run: |
           node --version
           node opencode-plugin/thalamus/check.mjs
-          node --test opencode-plugin/thalamus/test/unit.test.mjs opencode-plugin/thalamus/test/native-tools.test.mjs opencode-plugin/thalamus/test/transport.test.mjs opencode-plugin/thalamus/test/bridge-v2.test.mjs opencode-plugin/thalamus/test/native-tools-v2.test.mjs opencode-plugin/thalamus/test/mc-ui.test.mjs opencode-plugin/thalamus/mc-ui/grammar.test.mjs opencode-plugin/thalamus/test/shim.test.mjs opencode-plugin/thalamus/test/tool-gate.test.mjs
+          node --test opencode-plugin/thalamus/test/*.test.mjs opencode-plugin/thalamus/mc-ui/grammar.test.mjs
 
       # nextest runs the whole integration slice INCLUDING the #[ignore]'d real-daemon
       # e2es (--run-ignored=all), so the P0 supervision + byte-honest-forward gate and
