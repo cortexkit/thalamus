@@ -1,6 +1,7 @@
 //! Harness-specific extraction at the ingest boundary. Stored rows, not codecs, serve
 //! ordinary reads; the decoded facts travel with each new entry through its writers.
 mod opencode;
+mod pi;
 
 use crate::compaction::opencode::{MessageFacts, PartShapes};
 use crate::runner::{media, usage::EntryFacts, SessionRecord};
@@ -15,9 +16,9 @@ pub(crate) trait EntryCodec: Sync {
     fn describe(&self, value: &Value, tag_rendered: bool) -> Description;
 }
 
-pub(crate) struct NativePart<'a> {
+pub(crate) struct NativePart {
     pub wire: usize,
-    pub id: &'a str,
+    pub id: String,
     pub digest: String,
 }
 
@@ -31,7 +32,7 @@ pub(crate) struct DecodedEntry<'a> {
     pub semantic_digest: String,
     pub content_digest: String,
     pub delivered_as: Option<String>,
-    pub native_parts: Option<Vec<NativePart<'a>>>,
+    pub native_parts: Option<Vec<NativePart>>,
     pub(in crate::runner) run_facts: EntryFacts,
     pub compaction_facts: MessageFacts,
     pub part_shapes: PartShapes,
@@ -43,6 +44,7 @@ pub(crate) struct DecodedEntry<'a> {
 pub(crate) fn for_profile(profile: &str) -> rusqlite::Result<&'static dyn EntryCodec> {
     match profile {
         crate::compaction::SERIALIZER_PROFILE => Ok(&opencode::OpenCode),
+        crate::compaction::PI_SERIALIZER_PROFILE => Ok(&pi::Pi),
         _ => Err(rusqlite::Error::InvalidParameterName(
             "unsupported_serializer_profile".into(),
         )),

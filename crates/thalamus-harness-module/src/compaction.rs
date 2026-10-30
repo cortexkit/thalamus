@@ -9,6 +9,7 @@ pub mod consumer;
 #[cfg(feature = "runner-crash-hooks")]
 pub(crate) mod model_capture;
 pub mod opencode;
+pub(crate) mod pi;
 pub mod publisher;
 pub mod service;
 pub mod source;
