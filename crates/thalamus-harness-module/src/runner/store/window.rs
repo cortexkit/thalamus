@@ -283,19 +283,38 @@ impl Tx<'_> {
         cut: Option<&WindowCut>,
     ) -> rusqlite::Result<Vec<Assigned>> {
         self.require_window_session()?;
+        let values: Vec<serde_json::Value> = inputs
+            .iter()
+            .map(|input| serde_json::from_str(input.entry.raw))
+            .collect::<Result<_, _>>()
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let codec = super::entry_codec::for_session(session)?;
+        let decoded: Vec<_> = values.iter().map(|value| codec.decode(value)).collect();
+        self.ingest_decoded_window(session, inputs, &decoded, cut)
+    }
+
+    pub(crate) fn ingest_decoded_window(
+        &self,
+        session: &SessionRecord,
+        inputs: &[WindowInput<'_>],
+        decoded: &[super::entry_codec::DecodedEntry<'_>],
+        cut: Option<&WindowCut>,
+    ) -> rusqlite::Result<Vec<Assigned>> {
+        if inputs.len() != decoded.len() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        self.require_window_session()?;
         let lineage = &session.lineage;
         let mut assigned = Vec::with_capacity(inputs.len());
         let crash_edits = self.crash_edits()?;
         let mut messages = Vec::with_capacity(inputs.len());
-        for input in inputs {
-            let value: serde_json::Value = serde_json::from_str(input.entry.raw)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-            let mid = value["info"]["id"]
-                .as_str()
+        for (input, entry) in inputs.iter().zip(decoded) {
+            let mid = entry
+                .mid
                 .filter(|mid| !mid.is_empty())
                 .ok_or(rusqlite::Error::InvalidQuery)?
                 .to_owned();
-            messages.push((mid, value, input));
+            messages.push((mid, entry, input));
         }
         let (_, state) = self.transport()?;
         let pending = state["native_pending"]
@@ -323,20 +342,20 @@ impl Tx<'_> {
                 outside.insert((fence["created"].as_u64().unwrap_or(0), mid.as_str()));
             }
         }
-        for (position, (mid, value, input)) in messages.iter().enumerate() {
+        for (position, (mid, entry, input)) in messages.iter().enumerate() {
             let mid = mid.as_str();
+            let value = entry.value;
             if crash_edits.iter().any(|edit| edit.mid == mid) {
-                self.refresh_crash_positions(&[serde_json::value::RawValue::from_string(
-                    input.entry.raw.to_owned(),
-                )
-                .map_err(|_| rusqlite::Error::InvalidQuery)?])?;
+                for part in entry.native_parts.iter().flatten() {
+                    self.tx.execute("UPDATE harness_runner_crash_edit SET native_position=CASE WHEN content_digest IS NULL OR content_digest=?5 THEN ?4 ELSE NULL END WHERE session_ref=?1 AND native_mid=?2 AND part_key=?3", params![self.session_ref,mid,part.id,part.wire,part.digest])?;
+                }
             }
             if let Some(existing) = self.message_assignment(mid)? {
                 assigned.push(existing);
                 continue;
             }
-            let created = value["info"]["time"]["created"].as_u64().unwrap_or(0);
-            let native = value["info"]["thalamus_delivery"]["mode"] != "tool_result";
+            let created = entry.created;
+            let native = entry.native;
             // A response follows its parent input even when native creation
             // timestamps tie; that unfinished response cannot fence its parent.
             let blocked = native
@@ -352,12 +371,7 @@ impl Tx<'_> {
                         .is_some_and(|key| key.0 == 0 || created == 0 || *key < (created, mid)));
             if blocked {
                 for (id, message, _) in &messages[position..] {
-                    self.defer_native_input(
-                        id,
-                        message,
-                        message["info"]["role"] != "assistant"
-                            || message["info"]["time"]["completed"].is_number(),
-                    )?;
+                    self.defer_native_input(id, message.value, message.settled)?;
                 }
                 break;
             }
@@ -372,7 +386,7 @@ impl Tx<'_> {
                 self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,next])?;
                 self.tx.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,?2,?3) ON CONFLICT(session_ref,lineage) DO UPDATE SET first_ordinal=excluded.first_ordinal", params![self.session_ref,lineage,next])?;
             }
-            self.insert_entry(session, value, input.entry, &crash_edits)?;
+            self.insert_entry(session, entry, input.entry, &crash_edits)?;
             if let (Some(hints), Some(run_id)) = (&self.step_hints, input.entry.run_id) {
                 let cancelled = self
                     .run_state::<super::super::RunRecord>(run_id)

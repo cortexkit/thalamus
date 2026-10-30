@@ -457,6 +457,41 @@ async fn steady_step_reads_only_new_entries() {
 }
 
 #[tokio::test]
+async fn codec_decodes_each_entry_once_at_ingest() {
+    let f = fixture();
+    let (started, parent) = active(&f).await;
+    let messages: Vec<_> = (0..2)
+        .map(|index| json!({"info":{"id":format!("codec-{index}"),"role":"assistant","parentID":parent,"time":{"created":2,"completed":3}},"parts":[{"id":format!("codec-text-{index}"),"type":"text","text":"frozen bytes"}]}))
+        .collect();
+    store::entry_codec::take_decodes();
+    batch(&f, messages.clone(), vec![]).await;
+    assert_eq!(store::entry_codec::take_decodes(), 2, "first batch");
+    batch(&f, messages, vec![]).await;
+    assert_eq!(store::entry_codec::take_decodes(), 2, "replayed batch");
+    batch(&f, vec![], vec![]).await;
+    assert_eq!(store::entry_codec::take_decodes(), 0, "empty batch");
+
+    for media in ["inline", "descriptors", "blocks"] {
+        let page = call(&f, "session.read", json!({"from_ordinal":0,"media":media})).await;
+        assert!(
+            page["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["mid"] == "codec-1"),
+            "{page}"
+        );
+    }
+    call(&f, "run.status", json!({"run_id":started["run_id"]})).await;
+    call(&f, "run.result", json!({"run_id":started["run_id"]})).await;
+    assert_eq!(
+        store::entry_codec::take_decodes(),
+        0,
+        "reads must use stored facts, not decode entries again"
+    );
+}
+
+#[tokio::test]
 async fn native_steer_retract_before_staging_never_posts() {
     let f = fixture();
     active(&f).await;
