@@ -692,25 +692,31 @@ async fn role_replies_leave_the_module_wrapped_in_one_result_member() {
 }
 
 #[tokio::test]
-async fn unadvertised_output_refs_refuse_plans_before_writes() {
+async fn malformed_output_refs_refuse_plans_before_writes() {
     let f = fixture();
-    assert!(!GROUPS.contains(&cortexkit_role_llm_runner::capabilities::OUTPUT_REFS));
+    assert!(GROUPS.contains(&cortexkit_role_llm_runner::capabilities::OUTPUT_REFS));
     let before = writes(&f);
     for method in ["session.send", "session.refresh", "session.adopt"] {
-        for value in [true, false] {
-            let refusal = f.call(&owner(), method, json!({"prompt":"not sent","send_id":"no-output-refs","plan":{"items":[{"output_refs":value}]}})).await.unwrap_err();
-            assert_eq!(refusal.code, errors::INVALID_PARAMS);
-            assert_eq!(refusal.detail.unwrap()["field"], "plan.items[].output_refs");
-            assert_eq!(writes(&f), before);
-            assert_eq!(f.host.history_reads.load(Ordering::SeqCst), 0);
+        for value in [json!(null), json!("true"), json!(1)] {
+            for list in [
+                "items",
+                "tool_items",
+                "system_text_items",
+                "step_transform_items",
+            ] {
+                let refusal = f.call(&owner(), method, json!({"prompt":"not sent","send_id":"no-output-refs","plan":{(list):[{"output_refs":value}]}})).await.unwrap_err();
+                assert_eq!(refusal.code, errors::INVALID_PARAMS);
+                assert_eq!(refusal.detail.unwrap()["field"], "plan.items[].output_refs");
+                assert_eq!(writes(&f), before);
+                assert_eq!(f.host.history_reads.load(Ordering::SeqCst), 0);
+            }
         }
     }
     for method in ["session.output_refs", "session.output_ref_read"] {
-        assert!(!OPS.contains(&method));
+        assert!(OPS.contains(&method));
         assert!(serves(method, Some(&json!({}))));
         let refusal = f.call(&owner(), method, json!({})).await.unwrap_err();
-        assert_eq!(refusal.code, errors::INVALID_PARAMS);
-        assert_eq!(refusal.detail.unwrap()["field"], "method");
+        assert_eq!(refusal.code, "unknown_ref");
         assert_eq!(writes(&f), before);
     }
 }

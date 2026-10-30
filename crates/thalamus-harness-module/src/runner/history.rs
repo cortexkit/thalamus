@@ -738,7 +738,8 @@ impl Runner {
                             .and_then(|run| stamps.get(&run.run_id).cloned().flatten());
                     }
                     self.store.snapshot(&reference, |tx| {
-                        super::call_identity::display(tx, &entry.message, &mut row)
+                        super::call_identity::display(tx, &entry.message, &mut row)?;
+                        super::output_refs::display(tx, &entry.mid, &mut row)
                     })?;
                     Ok::<_, Refusal>(row)
                 })

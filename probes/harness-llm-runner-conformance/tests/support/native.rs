@@ -407,6 +407,29 @@ pub async fn revert(root: &Path, name: &str, mid: &str) -> Result<(), HarnessErr
     revert_native(&api, mid).await
 }
 
+/// Remove an old native output, leaving later reference-bearing replies intact.
+pub async fn renumber_output_refs(root: &Path, name: &str) -> Result<(), HarnessError> {
+    let api = HostApi::open(root, name)?;
+    let messages = api.request("GET", "message", "").await?;
+    let mid = messages
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|message| {
+            message["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|part| part["type"] == "tool")
+        })
+        .and_then(|message| message["info"]["id"].as_str())
+        .ok_or_else(|| error("no native output to remove"))?;
+    if api.request("DELETE", &format!("message/{mid}"), "").await? != json!(true) {
+        return Err(error("native message deletion was not acknowledged"));
+    }
+    Ok(())
+}
+
 async fn public_value<R: RunnerRoute + ?Sized>(
     route: &R,
     method: &str,

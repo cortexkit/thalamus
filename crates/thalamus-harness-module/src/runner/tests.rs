@@ -2344,3 +2344,5 @@ mod compaction_counters;
 
 #[path = "tests_media.rs"]
 mod media_reads;
+#[path = "tests_output_refs.rs"]
+mod output_references;

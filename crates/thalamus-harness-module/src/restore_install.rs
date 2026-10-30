@@ -22,6 +22,10 @@ pub const BINARY: &str = "ck-thalamus-harness";
 pub(crate) fn chains() -> Vec<(&'static str, &'static [Migration])> {
     vec![
         (
+            crate::runner::store::output_refs::NAMESPACE,
+            crate::runner::store::output_refs::MIGRATIONS,
+        ),
+        (
             crate::runner::store::call_identity::NAMESPACE,
             crate::runner::store::call_identity::MIGRATIONS,
         ),

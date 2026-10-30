@@ -8,7 +8,8 @@ use cortexkit_role_harness::{
     Harness, HarnessError, KillPoint, KillReport, PointDeclaration, RouteStamp, ScopeStamp, Trigger,
 };
 use cortexkit_role_llm_runner_conformance::{
-    Capability, LlmRunnerSubject, ModelRequestObservation, Script, ToolResultObservation,
+    Capability, LlmRunnerSubject, ModelRequestObservation, RunnerRoute as _, Script, ScriptedPart,
+    ScriptedTurn, ToolResultObservation,
 };
 use cortexkit_test_support::ckdev_binary;
 use serde_json::{json, Map, Value};
@@ -155,6 +156,17 @@ fn stamp(id: &str) -> RouteStamp {
 
 fn error(e: impl std::fmt::Display) -> HarnessError {
     HarnessError::new(e.to_string())
+}
+
+async fn fixture_call(
+    route: &route::Route,
+    method: &str,
+    params: Value,
+) -> Result<Value, HarnessError> {
+    match route.request(method, params).await {
+        Ok(cortexkit_role_llm_runner_conformance::Reply::Response(value)) => Ok(value),
+        other => Err(error(format!("{method}: {other:?}"))),
+    }
 }
 fn json_file(path: &Path, value: &Value) -> Result<(), HarnessError> {
     std::fs::write(path, value.to_string()).map_err(error)
@@ -1089,6 +1101,103 @@ impl LlmRunnerSubject for Subject {
             Map::new()
         }
     }
+    fn output_refs_fields(&self, session: &str) -> Result<Map<String, Value>, HarnessError> {
+        let mut fields = self.send_fields(session, true);
+        fields["plan"]["render_tags"] = json!(true);
+        fields["plan"]["tool_items"][0]["output_refs"] = json!(true);
+        fields["plan"]["tool_items"][0]["params"]["output_refs"] = json!(true);
+        if session.contains("output_refs_compaction") {
+            let mut state = self.model.shared.0.lock().unwrap();
+            let script = state.compaction.entry(session.to_owned()).or_default();
+            script.answer = Some(
+                json!({"answer":"ready","initial":{"compaction_id":"output-refs","version":1,"range":{"from":0,"to":0},"replacement":[{"info":{"role":"user"},"parts":[{"type":"text","text":"output references fixture"}]}]}}),
+            );
+            script.released = usize::MAX;
+            fields["plan"]["compaction_item"] = json!({"provider":COMPACTION_PROVIDER});
+        }
+        Ok(fields)
+    }
+    async fn install_output_ref_held(
+        &self,
+        _handle: &Instance,
+        _session: &str,
+        _placeholder: &str,
+    ) -> Result<String, HarnessError> {
+        // Our driver keeps a held call running until its late result arrives, so
+        // the model never sees a numbered placeholder it could reference.
+        Err(error(
+            "held calls remain running; no model-visible placeholder",
+        ))
+    }
+    async fn renumber_output_refs(
+        &self,
+        handle: &Instance,
+        session: &str,
+    ) -> Result<(), HarnessError> {
+        let route = self
+            .bound_root(&handle.root, session, &self.owner_stamp())
+            .await?;
+        let before = fixture_call(&route, "session.head", json!({})).await?;
+        native::renumber_output_refs(&handle.root, session).await?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let after = fixture_call(&route, "session.head", json!({})).await?;
+                if after["lineage_id"] != before["lineage_id"] {
+                    return Ok::<_, HarnessError>(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| error("native removal did not change the lineage"))?
+    }
+    async fn compact_in_host(&self, handle: &Instance, session: &str) -> Result<(), HarnessError> {
+        let route = self
+            .bound_root(&handle.root, session, &self.owner_stamp())
+            .await?;
+        let page = fixture_call(
+            &route,
+            "session.read",
+            json!({"limit":1000,"max_bytes":3_000_000}),
+        )
+        .await?;
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        let path = kit_bus::publish_output_ref_cut(&root, session, &page)?;
+        self.bus.known(&root)?.announce(&root, &path).await?;
+        self.install_script(
+            session,
+            Script {
+                turns: vec![
+                    ScriptedTurn::default(),
+                    ScriptedTurn::default(),
+                    ScriptedTurn::default(),
+                    ScriptedTurn::new(vec![ScriptedPart::Text(
+                        "after output reference cut".into(),
+                    )]),
+                ],
+            },
+        )
+        .await?;
+        fixture_call(
+            &route,
+            "session.send",
+            json!({"send_id":"output-ref-cut","prompt":"apply the provider cut"}),
+        )
+        .await?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let head = fixture_call(&route, "session.head", json!({})).await?;
+                if head["first_ordinal"].as_u64().unwrap_or(0)
+                    > page["first_ordinal"].as_u64().unwrap_or(0)
+                {
+                    return Ok::<_, HarnessError>(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| error("provider cut did not activate in the native window"))?
+    }
     async fn install_compaction_setup(
         &self,
         session: &str,
@@ -1462,6 +1571,8 @@ fn declared_groups_are_exactly_the_runner_advertised_ones() {
     assert_eq!(
         unmatched,
         [
+            // Output-reference cases inspect role.describe directly, without a Capability variant.
+            "output_refs",
             "call_identity",
             "held_calls",
             "run_cancel_by_interrupt",

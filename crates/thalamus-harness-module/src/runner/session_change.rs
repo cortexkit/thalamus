@@ -366,8 +366,18 @@ impl Runner {
             },
         );
         let now = self.now();
-        self.store
-            .write(&session_ref, |tx| tx.put_session(&session, now))?;
+        self.store.write(&session_ref, |tx| {
+            tx.put_output_ref_catalog(
+                &session
+                    .change
+                    .pending
+                    .as_ref()
+                    .expect("accepted plan")
+                    .plan_identity,
+                &admitted.reference_slots,
+            )?;
+            tx.put_session(&session, now)
+        })?;
         Box::pin(self.apply_change(&session_ref, &mut guard)).await?;
         Ok(answer)
     }

@@ -58,6 +58,7 @@ pub struct PlanItem {
     pub preset: Option<String>,
     pub params: Map<String, Value>,
     pub optional: bool,
+    pub output_refs: bool,
 }
 
 /// A decoded plan that passed every check admission can make without a provider.
@@ -81,6 +82,7 @@ pub struct PlanSpec {
 /// selection per tool item, and the baseline to freeze.
 #[derive(Clone, Debug)]
 pub struct Admitted {
+    pub(crate) reference_slots: super::output_refs::Catalog,
     pub system: Option<String>,
     pub selections: Vec<Selection>,
     /// Tool names per provider, in model-facing order, as the fetch answered them.
@@ -92,6 +94,19 @@ pub struct Admitted {
 
 fn invalid(field: impl Into<String>) -> Refusal {
     Refusal::invalid(field)
+}
+
+pub(crate) fn check_output_refs(plan: &Value) -> Result<(), Refusal> {
+    let advertised = super::GROUPS.contains(&cortexkit_role_llm_runner::capabilities::OUTPUT_REFS);
+    cortexkit_role_llm_runner::output_refs::check_plan(plan, advertised).map_err(invalid)?;
+    for list in ["tool_items", "system_text_items", "step_transform_items"] {
+        cortexkit_role_llm_runner::output_refs::check_plan(
+            &json!({"items":plan.get(list)}),
+            advertised,
+        )
+        .map_err(invalid)?;
+    }
+    Ok(())
 }
 
 /// SHA-256 over the JCS bytes of the whole plan as received: the identity `plan_drift`
@@ -115,10 +130,12 @@ fn items(
     for (index, item) in array.iter().enumerate() {
         let at = format!("{field}[{index}]");
         let object = item.as_object().ok_or_else(|| invalid(&at))?;
-        if let Some(name) = object
-            .keys()
-            .find(|k| !matches!(k.as_str(), "provider" | "preset" | "params" | "optional"))
-        {
+        if let Some(name) = object.keys().find(|k| {
+            !matches!(
+                k.as_str(),
+                "provider" | "preset" | "params" | "optional" | "output_refs"
+            )
+        }) {
             return Err(invalid(format!("{at}.{name}")));
         }
         let provider = object
@@ -151,6 +168,10 @@ fn items(
             preset,
             params: params.clone(),
             optional,
+            output_refs: object
+                .get("output_refs")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         });
     }
     Ok(out)
@@ -330,6 +351,7 @@ impl PlanSpec {
     /// Decode `plan` and make every check that needs no provider. `compaction_declared`
     /// is whether this runner hosts a compaction provider for the session.
     pub fn decode(plan: &Map<String, Value>, compaction_declared: bool) -> Result<Self, Refusal> {
+        check_output_refs(&Value::Object(plan.clone()))?;
         const MEMBERS: &[&str] = &[
             "tool_items",
             "system_text_items",
@@ -493,6 +515,7 @@ pub async fn fetch(
         }
     };
     let mut tools: Vec<(String, Vec<String>)> = Vec::new();
+    let mut reference_slots = super::output_refs::Catalog::new();
     let mut items = Vec::new();
     let mut absent = Vec::new();
     let mut differences = Vec::new();
@@ -551,6 +574,21 @@ pub async fn fetch(
             );
         }
         let answer = fetched.catalog;
+        if item.output_refs {
+            for tool in &answer.tools {
+                reference_slots.insert(
+                    tool.name.clone(),
+                    tool.reference_slots
+                        .iter()
+                        .map(|slot| {
+                            cortexkit_role_llm_runner::output_refs::ReferenceSlot::new(
+                                &slot.name, &slot.kind,
+                            )
+                        })
+                        .collect(),
+                );
+            }
+        }
         if let Some(index) = text_index {
             combined.insert(index, answer.system_text.clone());
         }
@@ -711,6 +749,7 @@ pub async fn fetch(
         baseline.user_commands = commands;
     }
     Ok(Admitted {
+        reference_slots,
         system: (!texts.is_empty()).then(|| texts.join(SYSTEM_JOIN)),
         selections: plan
             .tool_items
