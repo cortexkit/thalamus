@@ -1,14 +1,114 @@
 use super::*;
 use std::path::PathBuf;
-use subc_client_rs::ConsumerIdentity;
-use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Priority, RouteTarget};
-use subc_transport::{auth::authenticate_client, connection_file, read_frame, write_frame};
+use subc_client_rs::{CallError, CallOptions, ConsumerIdentity, ConsumerOptions, SubcConsumer};
+use subc_protocol::{BindIdentity, RouteTarget};
+
+#[derive(Debug)]
+enum Failure {
+    Transport,
+    Refusal(Value),
+}
+
+fn failure(error: CallError) -> Failure {
+    if let Some(body) = error.route_open_refusal() {
+        return Failure::Refusal(json!({"code":body.code,"detail":body.detail}));
+    }
+    match error {
+        CallError::Module(body) => Failure::Refusal(json!({"code":body.code,"detail":body.detail})),
+        CallError::CapabilityUnprovided { .. }
+        | CallError::CapabilityAmbiguous { .. }
+        | CallError::InvalidCapabilityIdentifier { .. } => Failure::Refusal(Value::Null),
+        _ => Failure::Transport,
+    }
+}
+
+// Tests replace the consumer API boundary, including the route arguments, rather
+// than maintaining another implementation of the daemon's framing protocol.
+#[async_trait]
+trait Connection: Send + Sync {
+    async fn resolve_provider(&self) -> Result<String, Failure>;
+    async fn call(
+        &self,
+        target: RouteTarget,
+        binding: BindIdentity,
+        body: Vec<u8>,
+        options: CallOptions,
+    ) -> Result<Vec<u8>, Failure>;
+}
+
+#[async_trait]
+impl Connection for SubcConsumer {
+    async fn resolve_provider(&self) -> Result<String, Failure> {
+        SubcConsumer::resolve_provider(self, "routing/v1")
+            .await
+            .map_err(failure)
+    }
+    async fn call(
+        &self,
+        target: RouteTarget,
+        binding: BindIdentity,
+        body: Vec<u8>,
+        options: CallOptions,
+    ) -> Result<Vec<u8>, Failure> {
+        SubcConsumer::call(self, target, binding, body, options)
+            .await
+            .map_err(failure)
+    }
+}
+
+#[async_trait]
+trait Connect: Send + Sync {
+    async fn connect(&self) -> Result<Arc<dyn Connection>, Failure>;
+}
+
+struct DaemonConnector(PathBuf);
+#[async_trait]
+impl Connect for DaemonConnector {
+    async fn connect(&self) -> Result<Arc<dyn Connection>, Failure> {
+        let consumer = SubcConsumer::connect(
+            &self.0,
+            ConsumerOptions {
+                handshake_timeout: TIMEOUT,
+                call_timeout: TIMEOUT,
+                ..ConsumerOptions::default()
+            },
+        )
+        .await
+        .map_err(|_| Failure::Transport)?;
+        Ok(Arc::new(consumer))
+    }
+}
+
+#[derive(Default)]
+struct Cached {
+    connection: Option<Arc<dyn Connection>>,
+    provider: Option<String>,
+}
 
 pub(super) struct Live {
-    connection: PathBuf,
     root: PathBuf,
     identity: Option<ConsumerIdentity>,
+    connector: Box<dyn Connect>,
+    cached: Mutex<Cached>,
+    connecting: tokio::sync::Mutex<()>,
+    discovering: tokio::sync::Mutex<()>,
 }
+
+// The relay's whole-call timeout cancels discovery or the call future. Treat
+// cancellation like a transport failure so a timed-out consumer is not reused.
+struct InFlight<'a> {
+    live: &'a Live,
+    connection: Arc<dyn Connection>,
+    armed: bool,
+}
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.live.evict(&self.connection);
+        }
+    }
+}
+
 impl Live {
     pub(super) fn new(
         connection: PathBuf,
@@ -16,238 +116,147 @@ impl Live {
         nonce: Option<&subc_os::LaunchNonce>,
     ) -> Self {
         Self {
-            connection,
             root,
             identity: nonce.map(|nonce| ConsumerIdentity {
                 module_id: crate::MODULE_ID.into(),
                 launch_nonce: nonce.value().into(),
             }),
+            connector: Box::new(DaemonConnector(connection)),
+            cached: Mutex::new(Cached::default()),
+            connecting: tokio::sync::Mutex::new(()),
+            discovering: tokio::sync::Mutex::new(()),
         }
     }
 
-    async fn connect(&self) -> Option<tokio::net::TcpStream> {
-        self.identity.as_ref()?;
-        let config = connection_file::read(&self.connection).ok()?;
-        let endpoint = config.endpoints.first()?;
-        let mut stream = tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port))
-            .await
-            .ok()?;
-        authenticate_client(&mut stream, &config, TIMEOUT)
-            .await
-            .ok()?;
-        Some(stream)
-    }
-}
-
-fn provider(catalog: &Value) -> Option<String> {
-    let modules = catalog["modules"].as_array()?;
-    let mut providers = modules.iter().filter(|row| {
-        row["capabilities"]["provides"]
-            .as_array()
-            .is_some_and(|caps| caps.iter().any(|c| c == "routing/v1"))
-    });
-    let module = providers.next()?["module_id"].as_str()?.to_owned();
-    if providers.next().is_some() {
-        None
-    } else {
-        Some(module)
-    }
-}
-
-fn frame(ty: FrameType, channel: u16, epoch: u32, corr: u64, body: Vec<u8>) -> Option<Frame> {
-    Frame::build(
-        ty,
-        Flags::new(false, Priority::Interactive, false),
-        channel,
-        epoch,
-        corr,
-        body,
-    )
-    .ok()
-}
-
-async fn exchange(stream: &mut tokio::net::TcpStream, request: Frame) -> Result<Value, Value> {
-    write_frame(stream, &request)
-        .await
-        .map_err(|_| Value::Null)?;
-    loop {
-        let reply = read_frame(stream)
-            .await
-            .map_err(|_| Value::Null)?
-            .ok_or(Value::Null)?;
-        if reply.header.ty == FrameType::Ping {
-            let pong = frame(
-                FrameType::Pong,
-                reply.header.channel,
-                reply.header.epoch,
-                reply.header.corr,
-                vec![],
-            )
-            .ok_or(Value::Null)?;
-            write_frame(stream, &pong).await.map_err(|_| Value::Null)?;
-        } else if reply.header.channel == request.header.channel
-            && reply.header.epoch == request.header.epoch
-            && reply.header.corr == request.header.corr
+    async fn connection(&self) -> Result<Arc<dyn Connection>, Failure> {
+        if let Some(connection) = self
+            .cached
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .connection
+            .clone()
         {
-            let value = serde_json::from_slice(&reply.body).map_err(|_| Value::Null)?;
-            return match reply.header.ty {
-                FrameType::Response => Ok(value),
-                FrameType::Error => Err(value),
-                _ => Err(Value::Null),
-            };
+            return Ok(connection);
+        }
+        let _connecting = self.connecting.lock().await;
+        if let Some(connection) = self
+            .cached
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .connection
+            .clone()
+        {
+            return Ok(connection);
+        }
+        let connection = self.connector.connect().await?;
+        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        cached.connection = Some(connection.clone());
+        cached.provider = None;
+        Ok(connection)
+    }
+
+    fn evict(&self, connection: &Arc<dyn Connection>) {
+        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        // An old in-flight failure must not discard a consumer connected later.
+        if cached
+            .connection
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, connection))
+        {
+            *cached = Cached::default();
         }
     }
-}
 
-async fn call_stream(
-    stream: &mut tokio::net::TcpStream,
-    root: &std::path::Path,
-    identity: ConsumerIdentity,
-    module: &str,
-    method: &str,
-    params: Value,
-) -> Result<Value, Value> {
-    // The launch nonce proves this module's identity to the daemon. Omit scope
-    // and caller overrides so the provider sees the runner module, not its client.
-    let open = json!({"op":"route.open", "target":RouteTarget::ManagementSurface { module_id:module.into() },
-        "identity":BindIdentity::new(root.to_path_buf(), "thalamus-harness", "account-routing"), "consumer_identity":identity});
-    let route = exchange(
-        stream,
-        frame(FrameType::Request, 0, 0, 1, open.to_string().into_bytes()).ok_or(Value::Null)?,
-    )
-    .await?;
-    let channel = route["route_channel"]
-        .as_u64()
-        .and_then(|n| u16::try_from(n).ok())
-        .filter(|n| *n != 0)
-        .ok_or(Value::Null)?;
-    let epoch = route["route_epoch"]
-        .as_u64()
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or(Value::Null)?;
-    let body = json!({"method":method,"params":params});
-    let reply = exchange(
-        stream,
-        frame(
-            FrameType::Request,
-            channel,
-            epoch,
-            2,
-            body.to_string().into_bytes(),
-        )
-        .ok_or(Value::Null)?,
-    )
-    .await?;
-    if reply.as_object().is_none_or(|o| o.len() != 1) {
-        return Err(Value::Null);
+    fn forget_provider(&self, connection: &Arc<dyn Connection>, module: &str) {
+        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        if cached
+            .connection
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, connection))
+            && cached.provider.as_deref() == Some(module)
+        {
+            cached.provider = None;
+        }
     }
-    reply.get("result").cloned().ok_or(Value::Null)
 }
 
 #[async_trait]
 impl Provider for Live {
     async fn discover(&self) -> Option<String> {
-        let mut stream = self.connect().await?;
-        let catalog = exchange(
-            &mut stream,
-            frame(
-                FrameType::Request,
-                0,
-                0,
-                1,
-                br#"{"op":"catalog.list"}"#.to_vec(),
-            )?,
-        )
-        .await
-        .ok()?;
-        provider(&catalog)
+        self.identity.as_ref()?;
+        let _discovering = self.discovering.lock().await;
+        let connection = self.connection().await.ok()?;
+        if let Some(module) = self
+            .cached
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .provider
+            .clone()
+        {
+            return Some(module);
+        }
+        let mut flight = InFlight {
+            live: self,
+            connection: connection.clone(),
+            armed: true,
+        };
+        let result = connection.resolve_provider().await;
+        flight.armed = matches!(&result, Err(Failure::Transport));
+        let module = result.ok()?;
+        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        if cached
+            .connection
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &connection))
+        {
+            cached.provider = Some(module.clone());
+        }
+        Some(module)
     }
 
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, Value> {
         let identity = self.identity.clone().ok_or(Value::Null)?;
-        let mut stream = self.connect().await.ok_or(Value::Null)?;
-        call_stream(&mut stream, &self.root, identity, module, method, params).await
+        let connection = self.connection().await.map_err(|_| Value::Null)?;
+        let mut flight = InFlight {
+            live: self,
+            connection: connection.clone(),
+            armed: true,
+        };
+        // SubcConsumer::call is unscoped. Only the runner's launch identity is
+        // supplied; no caller override or client-owned scope is forwarded.
+        let result = connection
+            .call(
+                RouteTarget::ManagementSurface {
+                    module_id: module.into(),
+                },
+                BindIdentity::new(self.root.clone(), "thalamus-harness", "account-routing"),
+                json!({"method":method,"params":params})
+                    .to_string()
+                    .into_bytes(),
+                CallOptions {
+                    consumer_identity: Some(identity),
+                    timeout: TIMEOUT,
+                    ..CallOptions::default()
+                },
+            )
+            .await;
+        flight.armed = matches!(&result, Err(Failure::Transport));
+        let reply = result.map_err(|error| match error {
+            Failure::Refusal(body) => {
+                if body["code"] == "unknown_module" {
+                    self.forget_provider(&connection, module);
+                }
+                body
+            }
+            Failure::Transport => Value::Null,
+        })?;
+        let body: Value = serde_json::from_slice(&reply).map_err(|_| Value::Null)?;
+        if body.as_object().is_none_or(|o| o.len() != 1) {
+            return Err(Value::Null);
+        }
+        body.get("result").cloned().ok_or(Value::Null)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn provider_receives_attested_runner_route_without_scope_or_caller() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let client = tokio::spawn(async move {
-            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-            call_stream(&mut stream, std::path::Path::new("/project"), ConsumerIdentity {
-                module_id: crate::MODULE_ID.into(), launch_nonce: "launch-proof".into(),
-            }, "router", "route.account_for", json!({"provider":"anthropic","model":"opus","conversation_key":"s","admission_id":"id"})).await
-        });
-        let (mut server, _) = listener.accept().await.unwrap();
-        let open = read_frame(&mut server).await.unwrap().unwrap();
-        let body: Value = serde_json::from_slice(&open.body).unwrap();
-        assert_eq!(
-            body["target"],
-            json!({"kind":"management_surface","module_id":"router"})
-        );
-        assert_eq!(
-            body["consumer_identity"],
-            json!({"module_id":crate::MODULE_ID,"launch_nonce":"launch-proof"})
-        );
-        assert!(body.get("scope").is_none());
-        assert!(body.get("caller").is_none());
-        write_frame(
-            &mut server,
-            &frame(
-                FrameType::Response,
-                0,
-                0,
-                open.header.corr,
-                json!({"route_channel":7,"route_epoch":1})
-                    .to_string()
-                    .into_bytes(),
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        let request = read_frame(&mut server).await.unwrap().unwrap();
-        assert_eq!(request.header.channel, 7);
-        let body: Value = serde_json::from_slice(&request.body).unwrap();
-        assert_eq!(body["method"], "route.account_for");
-        assert!(body["params"].get("caller").is_none());
-        write_frame(
-            &mut server,
-            &frame(
-                FrameType::Error,
-                7,
-                1,
-                request.header.corr,
-                json!({"code":"account_hold","message":"wait","detail":{"until_ms":5000}})
-                    .to_string()
-                    .into_bytes(),
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            client.await.unwrap().unwrap_err()["detail"]["until_ms"],
-            5000
-        );
-    }
-    #[test]
-    fn catalog_requires_exactly_one_capability_provider() {
-        assert_eq!(provider(&json!({"modules":[]})), None);
-        let row = json!({"module_id":"router","capabilities":{"provides":["routing/v1"]}});
-        assert_eq!(
-            provider(&json!({"modules":[row.clone()]})),
-            Some("router".into())
-        );
-        assert_eq!(provider(&json!({"modules":[row.clone(),row]})), None);
-        assert_eq!(
-            provider(&json!({"modules":[{"module_id":"router","roles":[{"role":"routing"}]}]})),
-            None
-        );
-    }
-}
+mod tests;
