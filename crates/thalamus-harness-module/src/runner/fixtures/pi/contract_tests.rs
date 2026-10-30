@@ -1,4 +1,4 @@
-use cortexkit_role_llm_runner::serializer_profile::top_level_part_count;
+use cortexkit_role_llm_runner::serializer_profile::{pi_session_projection, top_level_part_count};
 use serde_json::{json, Value};
 
 #[test]
@@ -20,7 +20,10 @@ fn pi_fixtures_match_contract_part_counts() {
         ("entry-022", "user", 1),
         ("entry-023", "assistant", 1),
     ];
-    const REFUSAL: &str = "pi wrapped message content must be a string, array or text_ref";
+    // Rows off the active branch still count by the contract's per-row rule: a shell run
+    // the model saw is one part, a `!!` run it never saw is none, and an extension's
+    // message counts its content.
+    const OFF_BRANCH: &[(&str, usize)] = &[("entry-011", 1), ("entry-012", 1), ("entry-013", 0)];
     let provenance: Value = serde_json::from_str(include_str!("provenance.json")).unwrap();
     for (version, fixture, extension_copy) in [
         (
@@ -49,8 +52,8 @@ fn pi_fixtures_match_contract_part_counts() {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(entries.len(), 25, "{version}: incomplete recording");
-        let mut accepted = Vec::new();
-        let mut refused = Vec::new();
+        let mut counted = Vec::new();
+        let mut not_messages = Vec::new();
         for entry in &entries {
             let id = entry["id"].as_str().unwrap();
             if let Some((_, role, count)) = EXPECTED.iter().find(|row| row.0 == id) {
@@ -61,32 +64,86 @@ fn pi_fixtures_match_contract_part_counts() {
                     Ok(*count),
                     "{version}: {id}"
                 );
-                accepted.push(id);
-            } else {
-                // Pins today's contract; flip when the Pi profile learns bashExecution.
+                counted.push(id);
+            } else if let Some((_, count)) = OFF_BRANCH.iter().find(|row| row.0 == id) {
                 assert_eq!(
                     top_level_part_count("pi", entry),
-                    Err(REFUSAL.to_owned()),
+                    Ok(*count),
                     "{version}: {id}"
                 );
-                refused.push(entry["type"].as_str().unwrap());
+                counted.push(id);
+            } else {
+                assert!(
+                    top_level_part_count("pi", entry).is_err(),
+                    "{version}: {id} is not a message"
+                );
+                not_messages.push(entry["type"].as_str().unwrap());
             }
         }
-        assert_eq!(accepted.len(), EXPECTED.len(), "{version}");
         assert_eq!(
-            refused,
+            counted.len(),
+            EXPECTED.len() + OFF_BRANCH.len(),
+            "{version}"
+        );
+        assert_eq!(
+            not_messages,
             [
                 "session",
                 "model_change",
                 "thinking_level_change",
                 "model_change",
-                "custom_message",
-                "message",
-                "message",
                 "context_edit",
                 "compaction",
                 "label",
             ],
+            "{version}"
+        );
+
+        // The recording switched branches at entry-016 (its parent is entry-005), so the
+        // active branch runs from the last entry, the label, back through entry-016 to the
+        // start. Messages on it take dense ordinals; Pi's own compaction takes none and is
+        // the native cut, keeping entry-019 and everything after it.
+        let projection = pi_session_projection(&entries).unwrap();
+        assert_eq!(
+            projection.leaf_id.as_deref(),
+            Some("entry-024"),
+            "{version}"
+        );
+        let ordinals: Vec<(&str, u64, usize)> = projection
+            .entries
+            .iter()
+            .map(|entry| (entry.entry_id.as_str(), entry.ordinal, entry.part_count))
+            .collect();
+        assert_eq!(
+            ordinals,
+            [
+                ("entry-003", 0, 1),
+                ("entry-004", 1, 1),
+                ("entry-005", 2, 1),
+                ("entry-016", 3, 1),
+                ("entry-017", 4, 1),
+                ("entry-018", 5, 1),
+                ("entry-019", 6, 1),
+                ("entry-022", 7, 1),
+                ("entry-023", 8, 1),
+            ],
+            "{version}"
+        );
+        let cut = projection.native_cut.as_ref().unwrap();
+        assert_eq!(
+            (
+                cut.entry_id.as_str(),
+                cut.first_kept_entry_id.as_str(),
+                cut.first_kept_ordinal
+            ),
+            ("entry-021", "entry-019", 6),
+            "{version}"
+        );
+        // entry-020 edits entry-019, so the model sees the replacement, not the stored text.
+        let edited = &projection.entries[6];
+        assert_eq!(
+            edited.projected_content,
+            json!([{"type": "text", "text": "Fixture edited assistant text."}]),
             "{version}"
         );
 
