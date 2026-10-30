@@ -86,6 +86,45 @@ struct HostApi {
     authorization: String,
 }
 
+fn host_state_directory(module_root: &Path, launch: &str) -> Result<PathBuf, HarnessError> {
+    // The manager creates runner workers at opencode-sessions/<launch>. Existing
+    // sessions can retain <module_root>/<launch>; their native paths are not moved.
+    let worker = module_root.join("opencode-sessions").join(launch);
+    let directory = if worker.try_exists().map_err(error)? {
+        worker
+    } else {
+        module_root.join(launch)
+    };
+    directory.canonicalize().map_err(|cause| {
+        error(format!(
+            "private host state {}: {cause}",
+            directory.display()
+        ))
+    })
+}
+
+#[test]
+fn native_hooks_find_worker_state_under_the_managers_billing_root() {
+    let root = tempfile::tempdir().unwrap();
+    let module_root = root.path().join("data/cortexkit/thalamus-harness");
+    let worker = module_root.join("opencode-sessions/launch-worker");
+    let head = module_root.join("launch-head-ses_native");
+    std::fs::create_dir_all(&worker).unwrap();
+    std::fs::create_dir_all(&head).unwrap();
+    assert!(!module_root.join("launch-worker").exists());
+    assert_eq!(
+        host_state_directory(&module_root, "launch-worker").unwrap(),
+        worker.canonicalize().unwrap()
+    );
+    assert_eq!(
+        host_state_directory(&module_root, "launch-head-ses_native").unwrap(),
+        head.canonicalize().unwrap()
+    );
+    let missing = host_state_directory(&module_root, "launch-missing").unwrap_err();
+    assert!(missing.message.contains("private host state"));
+    assert!(missing.message.contains("launch-missing"));
+}
+
 fn inventory_host(
     module_root: &Path,
     state_dir: &Path,
@@ -196,7 +235,7 @@ impl HostApi {
         }
         // The directory label and inventory launch nonce are independent ids.
         let module_root = root.join("data/cortexkit/thalamus-harness");
-        let state_dir = module_root.join(launch).canonicalize().map_err(error)?;
+        let state_dir = host_state_directory(&module_root, launch)?;
         let host = inventory_host(&module_root, &state_dir)?;
         let process = thalamus_harness_module::process_identity::read_identity(host.process.pid)
             .map_err(error)?;

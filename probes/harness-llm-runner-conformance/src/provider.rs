@@ -68,6 +68,19 @@ async fn tool(arguments: Value) -> Result<Value, Box<dyn std::error::Error + Sen
     Ok(post("/tool", &arguments).await?.1)
 }
 
+fn scripted_tool_result(result: Value) -> Value {
+    if let Some(result) = result.get(MCP_RESULT) {
+        return result.clone();
+    }
+    // A scripted string is the tool's text, not a JSON string literal. Quoting it
+    // changes both the stored bytes and the offsets that reference reads expose.
+    let text = result
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| result.to_string());
+    json!({"content":[{"type":"text","text":text}],"isError":false})
+}
+
 /// The scripted compaction provider's answer to one request on its route, or `None`
 /// when the call must fail without an answer.
 async fn compaction(body: &Value, route_identity: &Value) -> Option<Value> {
@@ -356,13 +369,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 catalog
             } else if body["name"] == "conformance_echo" {
                 match tool(json!({"native_call":body,"bind":bind})).await {
-                    // A scripted result that is itself a tool result (an image, or a
-                    // structured result) goes out exactly as scripted, so the host stores
-                    // it in its own result slots rather than as echoed text.
-                    Ok(result) if result.get(MCP_RESULT).is_some() => result[MCP_RESULT].clone(),
-                    Ok(result) => {
-                        json!({"content":[{"type":"text","text":result.to_string()}],"isError":false})
-                    }
+                    Ok(result) => scripted_tool_result(result),
                     Err(error) => {
                         json!({"content":[{"type":"text","text":error.to_string()}],"isError":true})
                     }
@@ -392,7 +399,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 #[cfg(test)]
 mod tests {
-    use super::http_body;
+    use super::{http_body, scripted_tool_result, MCP_RESULT};
+    use serde_json::json;
+
+    #[test]
+    fn scripted_string_outputs_keep_exact_bytes_and_marker_prefixes() {
+        for text in [
+            "stored-output-marker".to_owned(),
+            "stored-output-marker\n\"quoted\" \\ tail".into(),
+            format!("stored-output-marker{}", "x".repeat(1_048_576)),
+        ] {
+            let reply = scripted_tool_result(json!(text));
+            let stored = reply["content"][0]["text"].as_str().unwrap();
+            assert_eq!(stored.as_bytes(), text.as_bytes());
+            assert!(stored.starts_with("stored-output-marker"));
+            assert_eq!(stored.len(), text.len());
+        }
+    }
+
+    #[test]
+    fn scripted_objects_stay_json_and_explicit_mcp_results_stay_verbatim() {
+        let object = json!({"marker":"object","number":7});
+        assert_eq!(
+            scripted_tool_result(object.clone())["content"][0]["text"],
+            object.to_string()
+        );
+        let mcp = json!({"content":[{"type":"image","mimeType":"image/png","data":"aW1hZ2U="}],"structuredContent":{"sidecar":true}});
+        assert_eq!(scripted_tool_result(json!({(MCP_RESULT):mcp})), mcp);
+    }
 
     #[test]
     fn a_chunked_response_body_is_joined_before_it_is_parsed() {

@@ -26,6 +26,14 @@ use std::{
 /// (`src/provider.rs`, `MCP_RESULT`) answers verbatim as the MCP tool result.
 const MCP_RESULT: &str = "conformance_mcp_result";
 
+fn output_refs_provider(session: &str) -> Option<&'static str> {
+    // OpenAI content deltas merge adjacent text parts. The shared scanner samples
+    // include unfinished code fences, so their text-part boundaries must survive.
+    session
+        .contains("output_refs_shared_samples")
+        .then_some(ANTHROPIC_PROVIDER)
+}
+
 /// A scripted result the provider answers as an MCP tool result holding one PNG image.
 fn image_result(bytes: &[u8]) -> Value {
     let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
@@ -1103,6 +1111,9 @@ impl LlmRunnerSubject for Subject {
     }
     fn output_refs_fields(&self, session: &str) -> Result<Map<String, Value>, HarnessError> {
         let mut fields = self.send_fields(session, true);
+        if let Some(provider) = output_refs_provider(session) {
+            fields["model"]["provider"] = json!(provider);
+        }
         fields["plan"]["render_tags"] = json!(true);
         fields["plan"]["tool_items"][0]["output_refs"] = json!(true);
         fields["plan"]["tool_items"][0]["params"]["output_refs"] = json!(true);
@@ -1602,6 +1613,53 @@ fn declared_groups_are_exactly_the_runner_advertised_ones() {
     // The runner hosts a compaction provider, so the compaction group is declared.
     assert!(advertised(groups).contains(&Capability::Compaction));
     assert!(advertised(groups).contains(&Capability::UserCommands));
+}
+
+#[test]
+fn output_refs_shared_samples_keep_reply_text_parts_separate() {
+    // cortexkit-rich-ui-syntax's refs-scan-samples-v1.json cases[6] and cases[7]:
+    // concatenation turns the next fenced block into inline Markdown and changes
+    // its reference from 9 to 8.
+    let turn = ScriptedTurn::new(vec![
+        ScriptedPart::Text("``a `$$tc(6)` inside`` then $$tc(7)".into()),
+        ScriptedPart::Text("```\nexample $$tc(8)\n```\nAfter the fence: $$tc(9)".into()),
+    ]);
+    let mut parts = std::collections::BTreeMap::<usize, String>::new();
+    if output_refs_provider("output_refs_shared_samples-session") == Some(ANTHROPIC_PROVIDER) {
+        for (event, data) in model::anthropic_events(&turn, false) {
+            if event == "content_block_delta" && data["delta"]["type"] == "text_delta" {
+                parts
+                    .entry(data["index"].as_u64().unwrap() as usize)
+                    .or_default()
+                    .push_str(data["delta"]["text"].as_str().unwrap());
+            }
+        }
+    } else {
+        for chunk in model::chunks(&turn, false) {
+            if let Some(text) = chunk["choices"][0]["delta"]["content"].as_str() {
+                parts.entry(0).or_default().push_str(text);
+            }
+        }
+    }
+    let mut resolution = cortexkit_role_llm_runner::output_refs::Resolution::new();
+    let mut serial = 0;
+    for text in parts.values() {
+        resolution.reply(text, &std::collections::BTreeMap::new(), &mut || {
+            serial += 1;
+            format!("reference-{serial}")
+        });
+    }
+    let tags: Vec<_> = resolution
+        .records
+        .iter()
+        .filter_map(|record| record.tag.as_deref())
+        .collect();
+    assert_eq!(
+        tags,
+        ["7", "9"],
+        "scripted model merged independent scanner sample text parts"
+    );
+    assert_eq!(parts.len(), 2);
 }
 
 #[test]
