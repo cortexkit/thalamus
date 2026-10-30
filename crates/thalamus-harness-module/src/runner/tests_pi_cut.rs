@@ -654,3 +654,16 @@ async fn pi_cut_confirm_requires_matching_activating_identity() {
     assert_eq!(h.lineage(), h.old);
     assert_eq!(h.changes(), 0);
 }
+
+/// Pi's extension activates a cut by its id, so the watch names the ready cut.
+#[tokio::test]
+async fn a_ready_pi_cut_is_named_on_the_watch() {
+    let h = Rig::prepared().await;
+    let state = h
+        .runner
+        .store
+        .snapshot(&h.reference, |tx| Ok(tx.transport()?.1))
+        .unwrap();
+    assert_eq!(state["cut_ready"], true);
+    assert_eq!(state["cut_id"], "pi-cut");
+}

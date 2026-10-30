@@ -1,4 +1,5 @@
 import { registerHead } from "./bootstrap.mjs";
+import { createCut } from "./cut.mjs";
 import { createDeliveryWindow, registerDeliveries } from "./deliver.mjs";
 import { loadPiRenderer } from "./render.mjs";
 import { registerPlanTools } from "./tools.mjs";
@@ -16,6 +17,7 @@ export function registerManagedHead(pi, {
   const head = registerHead(pi, headOptions);
   const renderers = new Map();
   const windows = new Map();
+  const cuts = new Map();
   const states = new Map();
   const managed = {
     session(id) {
@@ -38,8 +40,16 @@ export function registerManagedHead(pi, {
   });
 
   function create({ pi: host, sessionID, connection, initial }) {
-    const window = createDeliveryWindow({
+    // The cut and the window refer to each other: the cut waits on the window's queue
+    // and installs the successor line in it; the window asks the cut which compaction
+    // entries are its own.
+    let window;
+    const cut = createCut({ connection, onError,
+      window: { queue: { idle: () => window.queue.idle() }, install: (state) => window.install(state) } });
+    cut.install(initial ?? {});
+    window = createDeliveryWindow({
       pi: host, initial, renderer: renderers.get(sessionID), onError,
+      isOwnCompaction: (entry) => cut.isOwnCompaction(entry),
       client: {
         // The shared queue sends each message as its encoded text; the connector
         // takes the request as one value.
@@ -52,6 +62,7 @@ export function registerManagedHead(pi, {
       confirmInterrupt: ({ id }) => connection.claim({ id }),
     });
     windows.set(sessionID, window);
+    cuts.set(sessionID, cut);
     return window;
   }
 
@@ -71,6 +82,7 @@ export function registerManagedHead(pi, {
           if (!Number.isSafeInteger(reply.seq) || reply.seq <= seq) continue;
           seq = reply.seq;
           windows.get(sessionID)?.install(reply);
+          cuts.get(sessionID)?.install(reply);
           await receive(reply);
         } catch (error) {
           if (closed) break;
@@ -83,7 +95,20 @@ export function registerManagedHead(pi, {
     return () => { closed = true; };
   }
 
+  // An appended cut is confirmed before the window hands anything newer over, so this
+  // context handler is registered ahead of the window's own.
+  async function settleCut(ctx) {
+    const cut = cuts.get(ctx.sessionManager.getSessionId());
+    if (cut) await cut.settle(ctx.sessionManager).catch(onError);
+  }
+  pi.on("context", (_event, ctx) => settleCut(ctx));
   registerDeliveries(pi, { head: managed, create, subscribe, onError });
+  // Registered after the window's turn_end handler, so the turn's entries are handed
+  // over before a cut is activated. A run's end confirms an appended cut too.
+  const boundary = (event, ctx) => cuts.get(ctx.sessionManager.getSessionId())?.boundary(event);
+  pi.on("turn_end", boundary);
+  pi.on("agent_before_settle", boundary);
+  pi.on("agent_settled", (_event, ctx) => settleCut(ctx));
   // Registered after the renderer's session_start handler above, so the plan's tools
   // install only for a session that is fully attached.
   registerPlanTools(pi, { session: (id) => managed.session(id), onError });
@@ -104,6 +129,7 @@ export function registerManagedHead(pi, {
     const id = ctx.sessionManager.getSessionId();
     renderers.delete(id);
     windows.delete(id);
+    cuts.delete(id);
     states.delete(id);
   });
   return managed;

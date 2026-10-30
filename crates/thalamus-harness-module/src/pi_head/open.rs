@@ -363,6 +363,18 @@ impl Endpoint {
                 return Ok(json!({"accepted":false,"reason":error.code,"detail":error.detail}))
             }
         };
+        if let Err(reason) = self
+            .runner
+            .pi_cut_on_open(
+                &reference,
+                crate::runner::pi_cut::CutOpen {
+                    newest_compaction: request.newest_compaction.clone(),
+                },
+            )
+            .await
+        {
+            return Ok(json!({"accepted":false,"reason":reason}));
+        }
         let mut reply = self
             .transport
             .request(&reference, shim_v4::OPEN, json!({}))

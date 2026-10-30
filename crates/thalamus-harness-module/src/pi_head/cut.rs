@@ -600,6 +600,8 @@ impl Runner {
             tx.put_prepared_cut(pending)?;
             let (_, mut state) = tx.transport()?;
             state["cut_ready"] = json!(pending.ready);
+            // Pi's extension names the cut it activates, so the watch carries its id.
+            state["cut_id"] = json!(pending.ready.then_some(&pending.cut_id));
             state["view_dirty"] = json!(!pending.ready);
             tx.put_transport(&state)
         }).map_err(unreadable!())?;

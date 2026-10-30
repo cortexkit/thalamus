@@ -198,6 +198,10 @@ export function createHeadConnector({
     // reply limit, so the caller passes the deadline.
     tool: (payload, deadline) => routePath("/pi/tools/execute", payload, deadline),
     cancelTool: (payload) => routePath("/pi/tools/cancel", payload),
+    // Pi's native cut: activate a prepared cut at a turn boundary, then confirm the
+    // compaction entry Pi appended for it.
+    cutActivate: (payload) => routePath("/pi/cut/activate", payload),
+    cutConfirm: (payload) => routePath("/pi/cut/confirm", payload),
     // A fresh open of the same session. The module keeps the session credential,
     // and the reply is its current state, as a probe after an outage needs.
     async reopen() {

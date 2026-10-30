@@ -64,6 +64,11 @@ pub struct OpenRequest {
     pub cwd: String,
     pub pi_version: String,
     pub model: Model,
+    /// The newest compaction Thalamus had Pi write on Pi's current leaf path, found by
+    /// the extension when it attaches. The open settles a cut a restart interrupted:
+    /// one Pi appended is confirmed, one it never appended is rolled back.
+    #[serde(default)]
+    pub newest_compaction: Option<crate::runner::pi_cut::CompactionReport>,
 }
 
 impl OpenRequest {
