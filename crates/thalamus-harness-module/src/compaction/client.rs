@@ -87,7 +87,11 @@ impl Transport for SubcTransport {
             .map_err(|error| {
                 // The caller only distinguishes "unavailable"; the daemon's or provider's
                 // own reason is kept in the log for diagnosis.
-                tracing::warn!(target: "compaction", reason = "provider_call_failed", provider = %self.provider, error = %error, "compaction provider call failed");
+                if self.provider == "astrocyte" {
+                    tracing::info!(target: "runner", reason = "provider_call_failed", provider = %self.provider, error = %error, "billing watermark provider call failed");
+                } else {
+                    tracing::warn!(target: "compaction", reason = "provider_call_failed", provider = %self.provider, error = %error, "compaction provider call failed");
+                }
                 Error::Unavailable
             })
     }
@@ -104,6 +108,14 @@ pub struct SubcRoutes {
     consumer: tokio::sync::OnceCell<(Arc<SubcConsumer>, ConsumerIdentity)>,
 }
 impl SubcRoutes {
+    pub(crate) fn transport(self: &Arc<Self>, provider: &str, root: PathBuf) -> Arc<dyn Transport> {
+        Arc::new(LazyTransport {
+            routes: self.clone(),
+            provider: provider.to_owned(),
+            root,
+            project_id: None,
+        })
+    }
     pub fn new(connection_file: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             connection_file,

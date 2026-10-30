@@ -239,6 +239,12 @@ impl Health {
         let r = self.readiness.read().unwrap_or_else(|p| p.into_inner());
         let control = (!self.control.load(Ordering::Relaxed))
             .then_some("daemon control disconnected".to_string());
+        let billing = self
+            .runner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade()
+            .and_then(|runner| runner.billing_health_reason());
         let detail = [
             &r.store,
             &r.lease,
@@ -247,6 +253,7 @@ impl Health {
             &r.host,
             &r.bridge,
             &r.observation,
+            &billing,
         ]
         .into_iter()
         .find_map(|e| e.clone());
@@ -266,6 +273,7 @@ impl Health {
             "control":component(&control),
             "host_readiness":component(&r.host),"bridge_handshake":component(&r.bridge),
             "observation_quality":component(&r.observation),
+            "opencode_billing":component(&billing),
         },"sessions":r.sessions,"observations":self.observed.load(Ordering::Relaxed)});
         if r.native_tools_configured {
             metrics["components"]["native_tools"] = json!({"configured":true,"offered":r.native_sessions.values().any(|s| s["offered"] == true),"sessions":r.native_sessions});

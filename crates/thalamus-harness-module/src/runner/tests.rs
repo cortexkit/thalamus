@@ -70,6 +70,8 @@ mod view_tag_vectors;
 mod window_events;
 
 use super::*;
+#[path = "tests_billing.rs"]
+mod billing;
 use fakes::*;
 use sha2::Digest;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1792,6 +1794,9 @@ async fn real_opencode1_llm_runner_session() {
         None,
     )
     .unwrap();
+    runner
+        .enable_billing(&root, Some(billing::covered_transport()))
+        .unwrap();
     manager.set_runner(&runner);
     let _watcher = runner.spawn_watcher();
     let project = root.join("project");
@@ -1844,6 +1849,17 @@ async fn real_opencode1_llm_runner_session() {
     .await
     .unwrap_or_else(|refusal| panic!("admission refused: {refusal:?}; {:?}", health.report()));
     let first = run_of(json!({"prompt": "Say hello.", "send_id": "real-1", "model": model})).await;
+    let published: Value =
+        serde_json::from_slice(&std::fs::read(root.join("opencode-sessions/roots.json")).unwrap())
+            .unwrap();
+    let published_path = std::path::PathBuf::from(published["roots"][0]["path"].as_str().unwrap());
+    assert!(
+        published_path.starts_with(root.join("opencode-sessions")),
+        "{published}"
+    );
+    assert!(published_path.join("opencode.db").is_file(), "{published}");
+    assert_eq!(published["roots"][0]["state"], "active");
+    assert_eq!(published["roots"][0]["owner_principal"], "prefrontal-core");
     assert!(first["baseline"].is_object());
     let run = first["run_id"].clone();
     call("session.send", json!({"prompt": "Also say goodbye.", "send_id": "real-2", "delivery": "steer", "model": model}))

@@ -2066,6 +2066,9 @@ impl Runner {
     /// One pass over every session: refresh the ones with work outstanding, and expire
     /// or finish deleting the ones past their retention.
     pub async fn sweep(&self) {
+        if let Err(error) = self.publish_billing(None) {
+            tracing::info!(target: "runner", %error, "OpenCode billing roots publication will retry on the next retention sweep");
+        }
         if let Err(error) = self.recover_pending().await {
             tracing::warn!(target: "runner", reason = "recovery_scan_failed", error = %error, "session recovery scan will retry from the watcher");
         }
