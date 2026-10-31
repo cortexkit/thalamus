@@ -1,19 +1,20 @@
-//! Each entry's descriptor record, written with the entry and read by `media:
-//! "descriptors"` pages instead of the entry's body, and the media index: one row per
+//! Each entry's descriptor record, written with the entry and read with the entry's
+//! body by `media: "descriptors"` pages, and the media index: one row per
 //! byte-backed media payload of a stored message, so a `session.media_read` finds a
 //! digest without decoding or hashing stored message bodies.
 use super::{encode, entries::visit_media, params, OptionalExtension, Tx};
 use crate::runner::media::{MediaPart, StoredPart};
 use cortexkit_store::SqliteStore;
-use thalamus_runner_core::media::Described;
+use thalamus_runner_core::media::{Described, Payload, Reference};
 
 pub(crate) const INDEX_NAMESPACE: &str = "runner_media";
 pub(crate) const INDEX_VERSION: u32 = 1;
 
 /// The media index is keyed by message id, not by how or where entries are stored. Its
-/// first version also indexes every entry stored before it from that entry's descriptor
-/// record, whose `base` holds each media payload's reference at its own path; an entry
-/// without a record gets its rows when a read computes the record.
+/// first version also indexed every entry stored before it from that entry's descriptor
+/// record, whose `base` held each media payload's reference at its own path (records in
+/// that form now sit in `harness_runner_entry_media_legacy` until [`convert_legacy`]
+/// converts them); an entry without a record gets its rows when a read computes it.
 pub(crate) fn enable_index(db: &SqliteStore) -> Result<(), crate::Error> {
     if db
         .migrate(
@@ -24,7 +25,7 @@ pub(crate) fn enable_index(db: &SqliteStore) -> Result<(), crate::Error> {
                 INSERT OR IGNORE INTO harness_runner_media
                     SELECT m.session_ref, m.lineage, json_extract(j.value,'$.sha256'), e.mid, j.fullkey,
                            json_extract(j.value,'$.mime'), json_extract(j.value,'$.byte_size')
-                    FROM harness_runner_entry_media m
+                    FROM harness_runner_entry_media_legacy m
                     JOIN harness_runner_entry e
                       ON e.session_ref = m.session_ref AND e.lineage = m.lineage AND e.ordinal = m.ordinal,
                     json_tree(m.base) j
@@ -36,6 +37,106 @@ pub(crate) fn enable_index(db: &SqliteStore) -> Result<(), crate::Error> {
         return Err("runner media index schema ahead".into());
     }
     Ok(())
+}
+
+/// Convert descriptor records written while records kept a described copy of each
+/// message (`harness_runner_entry_media_legacy`): every reference that copy carried
+/// becomes a stored reference at its own pointer, and the old fallback references are
+/// kept, so each record describes its message exactly as before. Runs at start-up in
+/// bounded batches and drops the old table once it is empty.
+pub(crate) fn convert_legacy(db: &SqliteStore) -> Result<(), crate::Error> {
+    let present: bool = db.with_conn(|c| {
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runner_entry_media_legacy')",
+            [],
+            |r| r.get(0),
+        )
+    })?;
+    if !present {
+        return Ok(());
+    }
+    let mut converted = 0usize;
+    loop {
+        let done = db.with_conn_fenced(|tx| {
+            let rows = tx
+                .prepare("SELECT session_ref, lineage, ordinal, digest, parts, optional, base FROM harness_runner_entry_media_legacy LIMIT 256")?
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, u64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if rows.is_empty() {
+                tx.execute_batch("DROP TABLE harness_runner_entry_media_legacy")?;
+                return Ok(true);
+            }
+            for (session_ref, lineage, ordinal, digest, parts, optional, base) in rows {
+                let base: serde_json::Value =
+                    serde_json::from_str(&base).map_err(|e| corrupt(6, e))?;
+                let optional: Vec<Payload> =
+                    serde_json::from_str(&optional).map_err(|e| corrupt(5, e))?;
+                let mut stored = Vec::new();
+                references(&base, String::new(), &mut stored);
+                stored.extend(optional);
+                let stored = Described {
+                    digest: digest.clone(),
+                    part_digests: Vec::new(),
+                    base: serde_json::Value::Null,
+                    optional: Vec::new(),
+                    forced: stored,
+                }
+                .stored();
+                tx.execute(
+                    "INSERT OR IGNORE INTO harness_runner_entry_media(session_ref,lineage,ordinal,digest,parts,payloads) VALUES (?1,?2,?3,?4,?5,?6)",
+                    params![session_ref, lineage, ordinal, digest, parts, encode(&stored)?],
+                )?;
+                tx.execute(
+                    "DELETE FROM harness_runner_entry_media_legacy WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+                    params![session_ref, lineage, ordinal],
+                )?;
+                converted += 1;
+            }
+            Ok(false)
+        })?;
+        if done {
+            tracing::info!(target: "runner", converted, "descriptor records converted to stored references");
+            return Ok(());
+        }
+    }
+}
+
+/// Every payload reference in a described message, with the pointer it sits at.
+fn references(value: &serde_json::Value, at: String, out: &mut Vec<Payload>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let kind = map.get("type").and_then(serde_json::Value::as_str);
+            if matches!(kind, Some("media_ref" | "text_ref" | "args_ref" | "reasoning_ref")) {
+                if let Ok(reference) = serde_json::from_value::<Reference>(value.clone()) {
+                    out.push(Payload {
+                        pointer: at,
+                        required: kind == Some("media_ref"),
+                        reference,
+                    });
+                    return;
+                }
+            }
+            for (key, inner) in map {
+                references(inner, thalamus_runner_core::media::pointer(&at, key), out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (index, inner) in items.iter().enumerate() {
+                references(inner, format!("{at}/{index}"), out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// What a descriptors read loads for one entry: the envelope members it needs from the
@@ -98,8 +199,9 @@ impl Tx<'_> {
             .optional()
     }
 
-    /// Store `ordinal`'s descriptor record. A record already there is kept: entries are
-    /// immutable, so it was computed from the same bytes.
+    /// Store `ordinal`'s descriptor record: the digests and the payload references
+    /// computed at intake, never a described copy of the message. A record already
+    /// there is kept: entries are immutable, so it was computed from the same bytes.
     pub(crate) fn put_entry_media(
         &self,
         lineage: &str,
@@ -107,64 +209,97 @@ impl Tx<'_> {
         described: &Described,
         parts: &[StoredPart],
     ) -> rusqlite::Result<()> {
-        let base = encode(&described.base)?;
-        let optional = encode(&described.optional)?;
+        let payloads = encode(&described.stored())?;
         let parts = encode(&parts)?;
         self.tx.execute(
             "INSERT OR IGNORE INTO harness_runner_entry_media
-                (session_ref,lineage,ordinal,digest,parts,optional,base_bytes,base)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![
-                self.session_ref,
-                lineage,
-                ordinal,
-                described.digest,
-                parts,
-                optional,
-                base.len(),
-                base
-            ],
+                (session_ref,lineage,ordinal,digest,parts,payloads)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![self.session_ref, lineage, ordinal, described.digest, parts, payloads],
         )?;
         Ok(())
     }
 
     /// `ordinal`'s envelope members and descriptor record, or `None` when the entry has
-    /// no descriptor record (an entry stored before records existed).
+    /// no record (an entry stored before records existed). With `rebuild`, the described
+    /// message is rebuilt from the message (read back from the harness when the runner
+    /// doesn't hold it) and the stored references; without it only the digests and part
+    /// kinds are loaded and `described.base` is null.
     pub(crate) fn described_entry(
         &self,
+        codec: &dyn super::entry_codec::EntryCodec,
         lineage: &str,
         ordinal: u64,
+        rebuild: bool,
     ) -> rusqlite::Result<Option<DescribedEntry>> {
-        self.tx
+        let record = self
+            .tx
             .query_row(
-                "SELECT e.ordinal, e.written_at, e.run_id, e.delivered_as,
-                        m.digest, m.parts, m.optional, m.base
-                 FROM harness_runner_entry e JOIN harness_runner_entry_media m
-                   ON m.session_ref=e.session_ref AND m.lineage=e.lineage AND m.ordinal=e.ordinal
-                 WHERE e.session_ref=?1 AND e.lineage=?2 AND e.ordinal=?3",
+                "SELECT digest, parts, payloads FROM harness_runner_entry_media
+                 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
                 params![self.session_ref, lineage, ordinal],
                 |row| {
-                    let parts: String = row.get(5)?;
-                    let optional: String = row.get(6)?;
-                    let base: String = row.get(7)?;
-                    visit_media(parts.len() + optional.len() + base.len());
-                    let digest: String = row.get(4)?;
-                    Ok(DescribedEntry {
-                        ordinal: row.get(0)?,
-                        written_at: row.get(1)?,
-                        run_id: row.get(2)?,
-                        delivered_as: row.get(3)?,
-                        parts: serde_json::from_str(&parts).map_err(|e| corrupt(5, e))?,
-                        described: Described {
-                            digest: digest.clone(),
-                            part_digests: Vec::new(),
-                            base: serde_json::from_str(&base).map_err(|e| corrupt(7, e))?,
-                            optional: serde_json::from_str(&optional).map_err(|e| corrupt(6, e))?,
-                        },
-                        digest,
-                    })
+                    let digest: String = row.get(0)?;
+                    let parts: String = row.get(1)?;
+                    let payloads: String = row.get(2)?;
+                    visit_media(parts.len() + payloads.len());
+                    Ok((digest, parts, payloads))
                 },
             )
-            .optional()
+            .optional()?;
+        let Some((digest, parts, payloads)) = record else {
+            return Ok(None);
+        };
+        if !rebuild {
+            let envelope = self.tx.query_row(
+                "SELECT written_at, run_id, delivered_as FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+                params![self.session_ref, lineage, ordinal],
+                |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
+            ).optional()?;
+            let Some((written_at, run_id, delivered_as)) = envelope else {
+                return Ok(None);
+            };
+            return Ok(Some(DescribedEntry {
+                ordinal,
+                written_at,
+                run_id,
+                delivered_as,
+                parts: serde_json::from_str(&parts).map_err(|e| corrupt(4, e))?,
+                described: Described {
+                    digest: digest.clone(),
+                    part_digests: Vec::new(),
+                    base: serde_json::Value::Null,
+                    optional: Vec::new(),
+                    forced: Vec::new(),
+                },
+                digest,
+            }));
+        }
+        let Some(entry) = self.entry_at(lineage, ordinal)? else {
+            return Ok(None);
+        };
+        let message: serde_json::Value = serde_json::from_str(&entry.raw).map_err(|e| corrupt(0, e))?;
+        let exposed = codec.exposed(&message, entry.tag_rendered);
+        let described = Described::rebuild(
+            digest.clone(),
+            &exposed,
+            serde_json::from_str(&payloads).map_err(|e| corrupt(5, e))?,
+        )
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                5,
+                rusqlite::types::Type::Text,
+                error.into(),
+            )
+        })?;
+        Ok(Some(DescribedEntry {
+            ordinal: entry.ordinal,
+            written_at: entry.written_at,
+            run_id: entry.run_id,
+            delivered_as: entry.delivered_as,
+            parts: serde_json::from_str(&parts).map_err(|e| corrupt(4, e))?,
+            described,
+            digest,
+        }))
     }
 }

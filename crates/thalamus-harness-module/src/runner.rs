@@ -577,6 +577,10 @@ pub(crate) struct SessionRecord {
     pub launch: host::Launch,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<SessionHandle>,
+    /// Where the host keeps this session's messages, learned when it launched. Kept
+    /// while the host is stopped: the runner reads message bodies from there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<store::harness_content::ContentLocator>,
     /// The private process was stopped without ending its retained native session.
     #[serde(default)]
     pub parked: bool,
@@ -791,6 +795,9 @@ pub struct Runner {
     views: std::sync::RwLock<Option<Arc<dyn crate::compaction::consumer::Consumer>>>,
     recovery: Mutex<events::Recovery>,
     recovery_changed: tokio::sync::Notify,
+    /// Sessions whose held message bodies were already checked against the harness's
+    /// store in this process; see [`Runner::release_held`].
+    released: Mutex<std::collections::HashSet<String>>,
     recovery_priority: tokio::sync::Notify,
     relaunch_slots: tokio::sync::Semaphore,
     command_tasks: user_commands::Tasks,
@@ -978,6 +985,7 @@ impl Runner {
             views: std::sync::RwLock::new(None),
             recovery: Mutex::new(events::Recovery::default()),
             recovery_changed: tokio::sync::Notify::new(),
+            released: Default::default(),
             recovery_priority: tokio::sync::Notify::new(),
             relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),

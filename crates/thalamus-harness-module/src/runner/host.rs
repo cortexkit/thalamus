@@ -62,6 +62,8 @@ pub struct Launched {
     /// the launch's own model, or the host's configured default when the launch named
     /// none.
     pub model: Option<OpenModel>,
+    /// Where the host keeps this session's messages, when it knows.
+    pub content: Option<crate::runner::store::harness_content::ContentLocator>,
 }
 
 /// Which per-send run limits the host can enforce for a new run. A limit the host
@@ -281,12 +283,22 @@ impl Host for crate::opencode::Manager {
             .map_err(|_| json!({"ok":false,"error":"invalid_open_reply"}))?;
         let registrations =
             serde_json::from_value(reply["native_tools"].clone()).unwrap_or_default();
+        let session: SessionHandle = session;
+        // A host whose database can't be found yet still runs; its messages stay held
+        // by the runner until a later launch records where they live.
+        let content = self
+            .content_locator(key, &session.id)
+            .await
+            .inspect_err(|error| tracing::warn!(target: "runner", %error, "the host's message store was not found"))
+            .ok()
+            .flatten();
         Ok(Launched {
             session,
             registrations,
             // The same selection `open_managed` made for this host: it wrote this model
             // into the host's private config and puts it on every OpenCode 1 prompt.
             model: self.effective_model(launch.model.as_ref()),
+            content,
         })
     }
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {

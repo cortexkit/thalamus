@@ -1020,6 +1020,7 @@ impl Runner {
             key,
             launch,
             host: Some(launched.session),
+            content: launched.content,
             registrations: launched.registrations,
             plan_identity,
             senders: delivery::plan_senders(&object)?,

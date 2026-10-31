@@ -28,6 +28,7 @@ pub(crate) mod compaction_facts;
 #[allow(dead_code)]
 pub(crate) mod entries;
 pub(crate) mod entry_codec;
+pub(crate) mod harness_content;
 pub(crate) mod media;
 pub(crate) mod model_digest;
 pub(crate) mod output_refs;
@@ -45,6 +46,8 @@ pub(crate) struct Store {
     pub(super) step_publisher:
         Arc<std::sync::RwLock<Option<Arc<crate::session_events::Publisher>>>>,
     high_water: Option<Arc<thalamus_high_water::HighWater>>,
+    /// Readers of each session's harness store, from which host messages are read back.
+    pub(crate) content: Arc<harness_content::ContentSources>,
     /// Per session: a counter bumped after each committed write that appended events.
     signals: Arc<Mutex<HashMap<String, watch::Sender<u64>>>>,
     /// How many times the event log was read, so tests can prove an idle subscription
@@ -61,6 +64,12 @@ pub(crate) struct Tx<'a> {
     step_hints: Option<std::cell::RefCell<Vec<crate::session_events::Notice>>>,
     finished_runs: std::cell::RefCell<std::collections::BTreeSet<String>>,
     high_water: Option<&'a thalamus_high_water::HighWater>,
+    /// Where host message bodies are read back from; `None` only for the removals
+    /// journal's replay, which reads no message.
+    content: Option<&'a harness_content::ContentSources>,
+    /// Host message bodies this transaction stored, so its own later reads of them
+    /// don't go back to the harness.
+    fresh: std::cell::RefCell<std::collections::HashMap<String, String>>,
     /// Set when this transaction ended or retired the session's lifetime. The writer
     /// signals the session's watchers after the commit even when no event was appended,
     /// so a waiting window watch can publish the tool gate's denial without delay.
@@ -106,6 +115,8 @@ impl<'a> Tx<'a> {
             finished_runs: Default::default(),
             high_water: None,
             lifetime_changed: Default::default(),
+            content: None,
+            fresh: Default::default(),
         }
     }
 }
@@ -261,6 +272,11 @@ impl Tx<'_> {
             handle
                 .admit(self.tx, thalamus_high_water::LINEAGES.name, count)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        }
+        if !next["content"].is_null() && next["content"] != old["content"] {
+            let locator = serde_json::from_value(next["content"].clone())
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            self.put_content_locator(&locator)?;
         }
         self.tx.execute(
             "INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES (?1,?2,?3)
@@ -547,6 +563,7 @@ impl Store {
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
         thalamus_harness::ledger::llm_runner::enable(&store)?;
         thalamus_harness::ledger::llm_runner::enable_window(&store)?;
+        let content = Arc::new(harness_content::ContentSources::default());
         store.with_conn(|conn| {
             let invalid: bool = conn.query_row("SELECT EXISTS(
                 SELECT 1 FROM harness_runner_lineage l LEFT JOIN harness_runner_window w USING(session_ref,lineage)
@@ -575,6 +592,8 @@ impl Store {
                     finished_runs: Default::default(),
                     high_water: None,
                     lifetime_changed: Default::default(),
+                    content: Some(&content),
+                    fresh: Default::default(),
                 }
                 .rebuild_projections(&lineage, count)
             })?;
@@ -597,6 +616,8 @@ impl Store {
                     finished_runs: Default::default(),
                     high_water: None,
                     lifetime_changed: Default::default(),
+                    content: Some(&content),
+                    fresh: Default::default(),
                 }
                 .rebuild_compaction_facts(&lineage, count)
             })?;
@@ -605,6 +626,19 @@ impl Store {
         crate::bridge::shim::migrate(&store)?;
         user_commands::enable(&store)?;
         media::enable_index(&store)?;
+        media::convert_legacy(&store)?;
+        // Rebuilding a fenced table drops its retention triggers. When any session was
+        // ever retired, put them back before anything writes.
+        let fenced: bool = store.with_conn(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name LIKE 'retention\\_%' ESCAPE '\\')",
+                [],
+                |r| r.get(0),
+            )
+        })?;
+        if fenced {
+            store.with_conn_fenced(|tx| Tx::detached(tx, "").install_retention_fences())?;
+        }
         uploads::enable(&store)?;
         session_usage::enable(&store)?;
         model_digest::enable(&store)?;
@@ -612,6 +646,7 @@ impl Store {
         output_refs::enable(&store)?;
         Ok(Self {
             db: store,
+            content,
             high_water: None,
             signals: Arc::default(),
             routing: Arc::default(),
@@ -691,6 +726,8 @@ impl Store {
                 finished_runs: Default::default(),
                 high_water: self.high_water.as_deref(),
                 lifetime_changed: Default::default(),
+                content: Some(&self.content),
+                fresh: Default::default(),
             };
             let value = f(&mut handle)?;
             let lifetime = handle.lifetime_changed.get();
@@ -749,6 +786,8 @@ impl Store {
                     finished_runs: Default::default(),
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
+                    content: Some(&self.content),
+                    fresh: Default::default(),
                 };
                 let value = f(&mut handle)?;
                 let lifetime = handle.lifetime_changed.get();
@@ -798,6 +837,8 @@ impl Store {
                 finished_runs: Default::default(),
                 high_water: None,
                 lifetime_changed: Default::default(),
+                content: Some(&self.content),
+                fresh: Default::default(),
             };
             f(&handle)
         })?)

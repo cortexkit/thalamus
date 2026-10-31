@@ -111,6 +111,7 @@ impl Runner {
                 frozen.insert("model".into(), request.recorded_model());
                 super::rich_ui::freeze(&mut frozen, admitted.rich_ui.as_ref());
                 let record = SessionRecord {
+                    content: None,
                     harness: "pi".into(),
                     project_root: request.cwd.clone(),
                     session: request.session_id.clone(),

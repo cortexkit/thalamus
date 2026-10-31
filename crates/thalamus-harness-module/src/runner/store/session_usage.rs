@@ -76,15 +76,20 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// The newest user message the lineage holds, as stored: one row, never history.
+    /// The newest user message the lineage holds, as served: one row, never history.
     pub(crate) fn newest_user_raw(&self, lineage: &str) -> rusqlite::Result<Option<String>> {
-        self.tx
+        let entry = self
+            .tx
             .query_row(
-                "SELECT raw FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND role='user' ORDER BY ordinal DESC LIMIT 1",
+                &format!(
+                    "SELECT {} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND role='user' ORDER BY ordinal DESC LIMIT 1",
+                    super::entries::COLUMNS
+                ),
                 params![self.session_ref, lineage],
-                |row| row.get(0),
+                super::entries::extract,
             )
-            .optional()
+            .optional()?;
+        Ok(self.hydrate_one(entry)?.map(|entry| entry.raw))
     }
 
     /// The session's spend so far, or `None` before its first counted step.

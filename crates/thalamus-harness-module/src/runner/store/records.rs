@@ -578,7 +578,7 @@ impl Tx<'_> {
         &self,
         lineage: &str,
     ) -> rusqlite::Result<Option<super::entries::Entry>> {
-        self.tx.query_row(&format!("SELECT {} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND origin='host' ORDER BY ordinal DESC LIMIT 1",super::entries::COLUMNS),params![self.session_ref,lineage],super::entries::extract).optional()
+        self.tx.query_row(&format!("SELECT {} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND origin='host' ORDER BY ordinal DESC LIMIT 1",super::entries::COLUMNS),params![self.session_ref,lineage],super::entries::extract).optional().and_then(|e| self.hydrate_one(e))
     }
     pub(crate) fn owned_ranges(&self, lineage: &str) -> rusqlite::Result<Vec<(u64, u64)>> {
         let mut query=self.tx.prepare("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND origin='runner' ORDER BY ordinal")?;

@@ -64,7 +64,7 @@ impl Tx<'_> {
         lineage: &str,
         run: &str,
     ) -> rusqlite::Result<Option<super::entries::Entry>> {
-        self.tx.query_row(&format!("SELECT {} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 AND role='assistant' ORDER BY ordinal DESC LIMIT 1", super::entries::COLUMNS), params![self.session_ref,lineage,run], super::entries::extract).optional()
+        self.tx.query_row(&format!("SELECT {} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 AND role='assistant' ORDER BY ordinal DESC LIMIT 1", super::entries::COLUMNS), params![self.session_ref,lineage,run], super::entries::extract).optional().and_then(|e| self.hydrate_one(e))
     }
     pub(crate) fn window_is_open(&self) -> rusqlite::Result<bool> {
         self.tx.query_row(
@@ -1405,5 +1405,174 @@ mod tests {
             steps[0].counters
         );
         assert_eq!(steps[0].counters.store_rows_written, 2);
+    }
+
+    /// A stand-in OpenCode 1 database holding `messages` for native session `session`,
+    /// in OpenCode's layout: a message row's data without `id` and `sessionID`, a part
+    /// row's data without `id`, `sessionID` and `messageID`. The connection stays open
+    /// (and the database in WAL mode) so a test can change rows the way the host does.
+    fn harness_database(
+        dir: &std::path::Path,
+        session: &str,
+        messages: &[Value],
+    ) -> (std::path::PathBuf, rusqlite::Connection) {
+        let path = dir.join("opencode.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE session(id TEXT PRIMARY KEY);
+             CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);
+             CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, data TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO session VALUES (?1)", [session]).unwrap();
+        for message in messages {
+            let mut info = message["info"].clone();
+            let id = info["id"].as_str().unwrap().to_owned();
+            info.as_object_mut().unwrap().remove("id");
+            info.as_object_mut().unwrap().remove("sessionID");
+            conn.execute(
+                "INSERT INTO message VALUES (?1,?2,1,?3)",
+                rusqlite::params![id, session, info.to_string()],
+            )
+            .unwrap();
+            for part in message["parts"].as_array().unwrap() {
+                let mut data = part.clone();
+                let part_id = data["id"].as_str().unwrap().to_owned();
+                for key in ["id", "sessionID", "messageID"] {
+                    data.as_object_mut().unwrap().remove(key);
+                }
+                conn.execute(
+                    "INSERT INTO part VALUES (?1,?2,?3,?4)",
+                    rusqlite::params![part_id, id, session, data.to_string()],
+                )
+                .unwrap();
+            }
+        }
+        (path, conn)
+    }
+
+    /// A message as the plugin reports it: OpenCode's reader shape, with the session id
+    /// on the message and the session and message ids on every part.
+    fn hosted(mid: &str, role: &str, text: &str) -> Value {
+        json!({"info":{"id":mid,"sessionID":"ses_hosted","role":role,"time":{"created":1,"completed":2},"finish":"stop"},
+               "parts":[{"id":format!("part-{mid}"),"sessionID":"ses_hosted","messageID":mid,"type":"text","text":text}]})
+    }
+
+    fn page(store: &Store, session: &SessionRecord) -> rusqlite::Result<Vec<Value>> {
+        let page = store
+            .snapshot(&session.key, |tx| {
+                tx.entry_page(&session.lineage, super::super::entries::PageFrom::Range(0), 50, usize::MAX)
+            })
+            .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
+        Ok(page
+            .entries
+            .iter()
+            .map(|entry| serde_json::from_str(&entry.raw).unwrap())
+            .collect())
+    }
+
+    fn held_bodies(store: &Store, session: &SessionRecord) -> Vec<(String, bool, bool)> {
+        store
+            .snapshot(&session.key, |tx| {
+                tx.tx
+                    .prepare("SELECT mid, raw IS NOT NULL, served_unstripped FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal")?
+                    .query_map(params![session.key, session.lineage], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect()
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_hosted_message_is_read_back_from_the_harness_and_checked_against_its_digest() {
+        let (f, s) = setup().await;
+        let dir = tempfile::tempdir().unwrap();
+        let user = hosted("m-user", "user", "hello");
+        let reply = hosted("m-reply", "assistant", "hi");
+        let (database, harness) = harness_database(dir.path(), "ses_hosted", &[user.clone(), reply.clone()]);
+        let locator = super::super::harness_content::ContentLocator::Opencode {
+            database,
+            session: "ses_hosted".into(),
+        };
+        f.runner
+            .store
+            .write(&s.key, |tx| tx.put_content_locator(&locator))
+            .unwrap();
+        ingest(&f.runner.store, &s, &[user.clone(), reply.clone()], None);
+        // The runner keeps index rows only: the harness holds both bodies.
+        assert_eq!(
+            held_bodies(&f.runner.store, &s),
+            vec![("m-user".into(), false, false), ("m-reply".into(), false, false)]
+        );
+        assert_eq!(page(&f.runner.store, &s).unwrap(), vec![user.clone(), reply.clone()]);
+
+        // OpenCode adds the turn's changed files to the user message when the turn ends.
+        // That member is on the strip list, so the served message doesn't change.
+        harness
+            .execute("UPDATE message SET data=json_set(data,'$.summary',json('{\"diffs\":[]}')) WHERE id='m-user'", [])
+            .unwrap();
+        assert_eq!(page(&f.runner.store, &s).unwrap(), vec![user, reply]);
+
+        // Any other change to a numbered message is refused, never served under its id.
+        harness
+            .execute("UPDATE part SET data=json_set(data,'$.text','edited') WHERE message_id='m-reply'", [])
+            .unwrap();
+        let refused = page(&f.runner.store, &s).unwrap_err().to_string();
+        assert!(refused.contains("served_bytes_changed"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn held_bodies_the_harness_stores_the_same_way_are_released() {
+        let (f, s) = setup().await;
+        // Taken in before the session's harness store was known: the runner holds them.
+        let user = hosted("m-user", "user", "hello");
+        let reply = hosted("m-reply", "assistant", "hi");
+        ingest(&f.runner.store, &s, &[user.clone(), reply.clone()], None);
+        assert_eq!(
+            held_bodies(&f.runner.store, &s),
+            vec![("m-user".into(), true, false), ("m-reply".into(), true, false)]
+        );
+        // An older build stored and served the user message with the summary OpenCode
+        // had already added when it was taken in.
+        let mut served = user.clone();
+        served["info"]["summary"] = json!({"diffs": []});
+        f.runner
+            .store
+            .write(&s.key, |tx| {
+                tx.tx.execute(
+                    "UPDATE harness_runner_entry SET raw=?3, raw_bytes=?4, entry_digest=?5 WHERE session_ref=?1 AND mid=?2",
+                    params![s.key, "m-user", served.to_string(), served.to_string().len(), super::super::transcript::digest(&served)],
+                )
+            })
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (database, _harness) =
+            harness_database(dir.path(), "ses_hosted", &[served.clone(), reply.clone()]);
+        let locator = super::super::harness_content::ContentLocator::Opencode {
+            database,
+            session: "ses_hosted".into(),
+        };
+        let codec =
+            super::super::entry_codec::for_profile(crate::compaction::SERIALIZER_PROFILE).unwrap();
+        let batch = f
+            .runner
+            .store
+            .write(&s.key, |tx| {
+                tx.put_content_locator(&locator)?;
+                tx.release_held(codec, None, 256)
+            })
+            .unwrap();
+        // The fixture's first send stored a message on the session's original lineage
+        // that this stand-in database doesn't hold: it stays held.
+        assert_eq!(
+            batch,
+            super::super::entries::Released { next: None, released: 2, kept: 1 }
+        );
+        // The user message was served with its summary, so it keeps serving it.
+        assert_eq!(
+            held_bodies(&f.runner.store, &s),
+            vec![("m-user".into(), false, true), ("m-reply".into(), false, false)]
+        );
+        assert_eq!(page(&f.runner.store, &s).unwrap(), vec![served, reply]);
     }
 }

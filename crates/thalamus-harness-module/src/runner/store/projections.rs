@@ -94,6 +94,7 @@ impl Tx<'_> {
         let entries = query
             .query_map(params![self.session_ref, lineage, mid], extract)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let entries = self.hydrate(entries)?;
         if entries.is_empty() {
             return Ok(());
         }
@@ -238,6 +239,7 @@ impl Tx<'_> {
             let entries = statement
                 .query_map(params![self.session_ref, lineage, run_id], extract)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let entries = self.hydrate(entries)?;
             let mut facts_of_run = RunFacts::default();
             for entry in &entries {
                 facts_of_run.fold(entry.ordinal, facts(&parse(&entry.raw)?));
@@ -263,9 +265,10 @@ impl Tx<'_> {
                 "SELECT {COLUMNS} FROM harness_runner_entry
                  WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3 ORDER BY ordinal"
             ))?;
-            let mut rows = statement.query(params![self.session_ref, lineage, count])?;
-            while let Some(row) = rows.next()? {
-                let entry = extract(row)?;
+            let entries = statement
+                .query_map(params![self.session_ref, lineage, count], extract)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for entry in self.hydrate(entries)? {
                 #[cfg(test)]
                 visit(|v| v.rebuild_rows += 1);
                 if let Some(run_id) = &entry.run_id {
@@ -310,6 +313,7 @@ impl Tx<'_> {
                 extract,
             )
             .optional()
+            .and_then(|e| self.hydrate_one(e))
     }
 
     /// The lineage's newest assistant entry, found through the role index: the only body
@@ -325,6 +329,7 @@ impl Tx<'_> {
                 extract,
             )
             .optional()
+            .and_then(|e| self.hydrate_one(e))
     }
 
     /// An entry's ordinal and whether the runner wrote it (a send delivered with a tool

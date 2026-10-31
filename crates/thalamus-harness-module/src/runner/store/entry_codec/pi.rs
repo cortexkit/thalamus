@@ -19,6 +19,10 @@ use thalamus_runner_core::{
 pub(super) struct Pi;
 
 impl EntryCodec for Pi {
+    fn profile(&self) -> &'static str {
+        crate::compaction::PI_SERIALIZER_PROFILE
+    }
+
     fn decode<'a>(&self, value: &'a Value) -> DecodedEntry<'a> {
         #[cfg(test)]
         super::DECODES.set(super::DECODES.get() + 1);
@@ -106,6 +110,10 @@ impl EntryCodec for Pi {
             created: created.unwrap_or(0),
             settled,
         }
+    }
+
+    fn exposed(&self, value: &Value, tag_rendered: bool) -> Value {
+        pi::exposed(value, tag_rendered)
     }
 
     fn describe(&self, value: &Value, tag_rendered: bool) -> super::Description {

@@ -9,6 +9,10 @@ use thalamus_runner_core::media::{self, Described, Payload};
 pub(super) struct OpenCode;
 
 impl EntryCodec for OpenCode {
+    fn profile(&self) -> &'static str {
+        crate::compaction::SERIALIZER_PROFILE
+    }
+
     fn decode<'a>(&self, value: &'a Value) -> DecodedEntry<'a> {
         #[cfg(test)]
         super::DECODES.set(super::DECODES.get() + 1);
@@ -54,6 +58,11 @@ impl EntryCodec for OpenCode {
             settled: value["info"]["role"] != "assistant"
                 || value["info"]["time"]["completed"].is_number(),
         }
+    }
+
+    fn exposed(&self, message: &Value, tag_rendered: bool) -> Value {
+        crate::compaction::opencode::exposed(message, tag_rendered)
+            .unwrap_or_else(|| message.clone())
     }
 
     fn describe(

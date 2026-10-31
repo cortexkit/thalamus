@@ -298,7 +298,7 @@ async fn erasing_a_session_removes_module_and_native_conversation_copies() {
         h.f.store
             .with_conn(|c| {
                 let mut query =
-                    c.prepare("SELECT base FROM harness_runner_entry_media WHERE session_ref=?1")?;
+                    c.prepare("SELECT digest FROM harness_runner_entry_media WHERE session_ref=?1")?;
                 let rows = query
                     .query_map([h.session_ref()], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<String>>>();
@@ -307,9 +307,7 @@ async fn erasing_a_session_removes_module_and_native_conversation_copies() {
             .unwrap()
     };
     assert!(
-        descriptor_records()
-            .iter()
-            .any(|base| base.contains("hello there")),
+        !descriptor_records().is_empty(),
         "the fixture stores no descriptor records"
     );
     assert_eq!(

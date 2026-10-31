@@ -42,6 +42,7 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_usage_step",
     "harness_runner_session_usage",
     "harness_runner_model_digest",
+    "harness_runner_content_source",
 ];
 
 pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {
@@ -118,6 +119,45 @@ impl Tx<'_> {
             )?;
         }
         thalamus_runner_core::retention::retire(self.tx, self.session_ref)?;
+        self.install_retention_fences()
+    }
+
+    pub fn cleanup_pending(&self, lineage: &str) -> rusqlite::Result<[bool; 3]> {
+        self.tx.query_row("SELECT compaction,shim,host FROM harness_runner_cleanup WHERE session_ref=?1 AND lineage=?2", params![self.session_ref, lineage], |r| Ok([r.get(0)?,r.get(1)?,r.get(2)?]))
+    }
+
+    pub fn cleanup_done(&self, lineage: &str, component: &str) -> rusqlite::Result<()> {
+        assert!(["compaction", "shim", "host"].contains(&component));
+        self.tx.execute(&format!("UPDATE harness_runner_cleanup SET {component}=0 WHERE session_ref=?1 AND lineage=?2"), params![self.session_ref, lineage])?;
+        Ok(())
+    }
+
+    pub fn erase_session_tables(&self) -> rusqlite::Result<()> {
+        for table in CONTENT_TABLES {
+            // The removals journal replays this erase onto restored copies of the store,
+            // before migrations run; a copy older than a table has nothing in it.
+            let exists: bool = self.tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [table],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                continue;
+            }
+            self.tx.execute(
+                &format!("DELETE FROM {table} WHERE session_ref=?1"),
+                [self.session_ref],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Tx<'_> {
+    /// Install the write fences that keep any writer off a retired session's rows. They
+    /// are one trigger per table, covering every retired session, so installing them is
+    /// idempotent; start-up reinstalls them after a migration rebuilt a fenced table.
+    pub(crate) fn install_retention_fences(&self) -> rusqlite::Result<()> {
         // Transaction-level fences cover journal and ledger writers that do not take
         // the runner lock, including handles opened before the tombstone committed.
         let mut tables = vec![
@@ -163,36 +203,6 @@ impl Tx<'_> {
             }
         }
         self.tx.execute_batch("CREATE TRIGGER IF NOT EXISTS retention_session_update BEFORE UPDATE ON harness_runner_session WHEN json_extract(NEW.record,'$.expired_at') IS NULL AND EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=NEW.session_ref AND lineage=json_extract(NEW.record,'$.lineage')) BEGIN SELECT RAISE(ABORT,'retired session writer'); END;")?;
-        Ok(())
-    }
-
-    pub fn cleanup_pending(&self, lineage: &str) -> rusqlite::Result<[bool; 3]> {
-        self.tx.query_row("SELECT compaction,shim,host FROM harness_runner_cleanup WHERE session_ref=?1 AND lineage=?2", params![self.session_ref, lineage], |r| Ok([r.get(0)?,r.get(1)?,r.get(2)?]))
-    }
-
-    pub fn cleanup_done(&self, lineage: &str, component: &str) -> rusqlite::Result<()> {
-        assert!(["compaction", "shim", "host"].contains(&component));
-        self.tx.execute(&format!("UPDATE harness_runner_cleanup SET {component}=0 WHERE session_ref=?1 AND lineage=?2"), params![self.session_ref, lineage])?;
-        Ok(())
-    }
-
-    pub fn erase_session_tables(&self) -> rusqlite::Result<()> {
-        for table in CONTENT_TABLES {
-            // The removals journal replays this erase onto restored copies of the store,
-            // before migrations run; a copy older than a table has nothing in it.
-            let exists: bool = self.tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                [table],
-                |r| r.get(0),
-            )?;
-            if !exists {
-                continue;
-            }
-            self.tx.execute(
-                &format!("DELETE FROM {table} WHERE session_ref=?1"),
-                [self.session_ref],
-            )?;
-        }
         Ok(())
     }
 }

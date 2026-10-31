@@ -66,8 +66,10 @@ impl Tx<'_> {
                 (0, None)
             };
             // Descriptor records already freeze the tag classifier's result. Reading
-            // them avoids reparsing every old body at each model step.
-            let mut query = self.tx.prepare("SELECT e.mid,j.value,p.native_id,json_extract(m.base,'$.info.thalamus_delivery.call_key') FROM harness_runner_entry e JOIN harness_runner_entry_media m USING(session_ref,lineage,ordinal),json_each(m.parts) j LEFT JOIN harness_runner_entry_part p ON p.session_ref=e.session_ref AND p.lineage=e.lineage AND p.mid=e.mid AND p.wire_part=json_extract(j.value,'$.part') WHERE e.session_ref=?1 AND e.lineage=?2 AND e.ordinal <= (SELECT ordinal FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?3) ORDER BY e.ordinal,CAST(j.key AS INTEGER)")?;
+            // them avoids reparsing every old body at each model step. A call key sits
+            // only on a tool result the runner delivered itself, whose body the runner
+            // keeps (the harness never stores it).
+            let mut query = self.tx.prepare("SELECT e.mid,j.value,p.native_id,json_extract(e.raw,'$.info.thalamus_delivery.call_key') FROM harness_runner_entry e JOIN harness_runner_entry_media m USING(session_ref,lineage,ordinal),json_each(m.parts) j LEFT JOIN harness_runner_entry_part p ON p.session_ref=e.session_ref AND p.lineage=e.lineage AND p.mid=e.mid AND p.wire_part=json_extract(j.value,'$.part') WHERE e.session_ref=?1 AND e.lineage=?2 AND e.ordinal <= (SELECT ordinal FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?3) ORDER BY e.ordinal,CAST(j.key AS INTEGER)")?;
             let mut parts = Vec::new();
             let mut carriers = std::collections::BTreeMap::new();
             for row in

@@ -406,17 +406,20 @@ async fn a_descriptors_page_of_a_long_image_session_reads_no_entry_body() {
         assert_eq!(image["sha256"], digests[n], "image {n}");
         assert_eq!(image["byte_size"], 512 * 1024);
     }
+    // The runner keeps no described copy: each served entry's message is read once
+    // (from the harness's store, or the runner's own copy while it holds one) and its
+    // stored references are applied. No other entry is read.
     assert_eq!(
-        (visits.body_rows, visits.body_bytes),
-        (observe.body_rows, observe.body_bytes),
-        "a descriptors page read entry bodies of its own"
+        visits.body_rows,
+        observe.body_rows + IMAGES,
+        "a descriptors page read entries it doesn't serve"
     );
     assert_eq!(
         visits.media_rows, IMAGES,
         "one descriptor record per served entry"
     );
-    // Each record is the described message: a few hundred bytes per image entry, never
-    // the half-megabyte payload it describes.
+    // Each record holds digests and references: a few hundred bytes per image entry,
+    // never the half-megabyte payload it describes.
     assert!(
         visits.media_bytes < IMAGES * 4096,
         "descriptor records carried payload bytes: {visits:?}"

@@ -208,9 +208,10 @@ impl Tx<'_> {
             "SELECT {COLUMNS} FROM harness_runner_entry
              WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3 AND ordinal>=?4 ORDER BY ordinal"
         ))?;
-        let mut rows = statement.query(params![self.session_ref, lineage, count, first])?;
-        while let Some(row) = rows.next()? {
-            let entry = extract(row)?;
+        let entries = statement
+            .query_map(params![self.session_ref, lineage, count, first], extract)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for entry in self.hydrate(entries)? {
             #[cfg(test)]
             visit(|v| v.rebuild_rows += 1);
             let message = parse(&entry.raw)?;
@@ -390,6 +391,7 @@ impl Tx<'_> {
         let entries: Vec<Entry> = statement
             .query_map(params![self.session_ref, lineage, from, to], extract)?
             .collect::<rusqlite::Result<_>>()?;
+        let entries = self.hydrate(entries)?;
         let catalog = self.entry_catalog(lineage)?;
         let retained = self.window_len(lineage)?;
         let dense = retained == catalog.entry_count - catalog.first_ordinal;

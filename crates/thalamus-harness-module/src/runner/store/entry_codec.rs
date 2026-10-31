@@ -12,7 +12,12 @@ pub(crate) type Description =
     Result<(Described, Vec<media::StoredPart>, Vec<media::MediaPart>), String>;
 
 pub(crate) trait EntryCodec: Sync {
+    /// The serializer profile whose strip list gives this harness's served form.
+    fn profile(&self) -> &'static str;
     fn decode<'a>(&self, value: &'a Value) -> DecodedEntry<'a>;
+    /// The message a read serves before descriptors: tag notation the model wrote taken
+    /// out of its replies when its run rendered tags.
+    fn exposed(&self, value: &Value, tag_rendered: bool) -> Value;
     fn describe(&self, value: &Value, tag_rendered: bool) -> Description;
 }
 

@@ -727,6 +727,7 @@ impl Runner {
                 match registration_difference(&pending.tools, &launched.registrations) {
                     None => {
                         session.host = Some(launched.session);
+                        session.content = launched.content.or(session.content.take());
                         session.host_model = launched.model;
                         return Ok(launched.registrations);
                     }

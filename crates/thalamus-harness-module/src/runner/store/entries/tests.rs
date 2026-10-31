@@ -905,7 +905,14 @@ fn expected_shapes() -> Vec<(String, u64, crate::compaction::opencode::PartShape
 /// The stored descriptor record of `lineage`'s entry at `ordinal`, as JSON for comparison.
 fn record(store: &Store, lineage: &str, ordinal: u64) -> Option<serde_json::Value> {
     store
-        .snapshot("session", |tx| tx.described_entry(lineage, ordinal))
+        .snapshot("session", |tx| {
+            tx.described_entry(
+                crate::runner::store::entry_codec::for_profile(crate::compaction::SERIALIZER_PROFILE)?,
+                lineage,
+                ordinal,
+                true,
+            )
+        })
         .unwrap()
         .map(|found| {
             serde_json::json!({"digest": found.digest, "parts": found.parts,
@@ -914,9 +921,21 @@ fn record(store: &Store, lineage: &str, ordinal: u64) -> Option<serde_json::Valu
 }
 
 #[test]
-fn an_appended_entry_stores_its_descriptor_record_and_reading_it_loads_no_body() {
+fn an_appended_entry_stores_its_descriptor_record_without_a_copy_of_the_message() {
     let (_, store) = fixture();
     append_steps(&store, "lineage", &[("a", 3)]);
+    // The record keeps digests and payload references only, never the described
+    // message: this small message has no payload to reference.
+    let payloads: String = store
+        .snapshot("session", |tx| {
+            tx.tx.query_row(
+                "SELECT payloads FROM harness_runner_entry_media WHERE lineage='lineage' AND ordinal=0",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(payloads, "[]");
     take_visits();
     let found = record(&store, "lineage", 0).expect("intake stores the record");
     let visits = take_visits();
@@ -925,8 +944,9 @@ fn an_appended_entry_stores_its_descriptor_record_and_reading_it_loads_no_body()
         found["digest"],
         cortexkit_role_llm_runner::content_digest::content_digest(&inline)
     );
+    // Reading rebuilds the described message from the message itself.
     assert_eq!(found["base"], inline);
-    assert_eq!((visits.body_rows, visits.media_rows), (0, 1));
+    assert_eq!((visits.body_rows, visits.media_rows), (1, 1));
 }
 
 #[test]

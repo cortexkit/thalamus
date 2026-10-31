@@ -577,6 +577,7 @@ impl Runner {
             ));
         }
         session.host = Some(launched.session);
+        session.content = launched.content.or(session.content.take());
         session.host_model = launched.model;
         session.launches += 1;
         Ok(())
@@ -2223,11 +2224,59 @@ impl Runner {
             if let Err(error) = self.park_if_idle(&session_ref, &mut _guard).await {
                 tracing::warn!(target: "runner", %error, "idle private host stop will retry");
             }
+            self.release_held(&session_ref, &session);
             if self.cut_work_pending(&session_ref).unwrap_or(false) {
                 drop(_guard.take());
                 let _ = self.prepare_window(&session_ref).await;
             }
         }
+    }
+
+    /// Once per session and process, once the session's harness store is known: drop
+    /// every message body the runner still holds that the harness stores the same way.
+    /// Bodies stored before the runner read messages back from the harness, or while
+    /// it didn't yet know where they live, are released here; a failed pass retries on
+    /// the next sweep.
+    fn release_held(&self, session_ref: &str, session: &SessionRecord) {
+        if session.content.is_none()
+            || self
+                .released
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(session_ref)
+        {
+            return;
+        }
+        let Ok(codec) = store::entry_codec::for_session(session) else {
+            return;
+        };
+        let (mut released, mut kept, mut after) = (0, 0, None);
+        loop {
+            match self
+                .store
+                .write(session_ref, |tx| tx.release_held(codec, after.take(), 256))
+            {
+                Ok(batch) => {
+                    released += batch.released;
+                    kept += batch.kept;
+                    match batch.next {
+                        Some(next) => after = Some(next),
+                        None => break,
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(target: "runner", session = session_ref, %error, "releasing held message bodies will retry");
+                    return;
+                }
+            }
+        }
+        if released > 0 || kept > 0 {
+            tracing::info!(target: "runner", session = session_ref, released, kept, "held message bodies checked against the harness's store");
+        }
+        self.released
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_ref.to_owned());
     }
 
     /// Run [`Runner::sweep`] whenever a receipt changes, and at least every second.

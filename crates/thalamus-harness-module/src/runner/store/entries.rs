@@ -17,6 +17,12 @@ pub(crate) enum EntryError {
     Invalid(&'static str),
     UnknownLineage,
     UnknownMid,
+    /// The harness's store no longer holds a host message the runner numbered.
+    ContentMissing { mid: String },
+    /// A host message's served form no longer has the digest taken at intake.
+    ServedBytesChanged { mid: String },
+    /// The harness's store couldn't be read.
+    ContentUnreadable(String),
 }
 impl std::fmt::Display for EntryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -29,6 +35,9 @@ impl std::fmt::Display for EntryError {
             Self::Invalid(reason) => write!(f, "invalid_entry: {reason}"),
             Self::UnknownLineage => f.write_str("unknown_lineage"),
             Self::UnknownMid => f.write_str("unknown_mid"),
+            Self::ContentMissing { mid } => write!(f, "content_missing: the harness no longer holds message {mid}"),
+            Self::ServedBytesChanged { mid } => write!(f, "served_bytes_changed: message {mid} changed in the harness's store"),
+            Self::ContentUnreadable(error) => write!(f, "content_unreadable: {error}"),
         }
     }
 }
@@ -59,6 +68,8 @@ pub(crate) struct EntryInput<'a> {
 pub(crate) struct Entry {
     pub ordinal: u64,
     pub mid: String,
+    /// The served message. A host message's body is read back from the harness's store
+    /// by [`Tx::hydrate`]; every entry a store read returns has it.
     pub raw: String,
     pub written_at: u64,
     pub role: String,
@@ -70,6 +81,17 @@ pub(crate) struct Entry {
     pub delivered_as: Option<String>,
     pub anchor_mid: Option<String>,
     pub tag_rendered: bool,
+    /// Served with the members its profile's strip list would leave out: a message
+    /// served before the list was adopted that already carried them.
+    pub served_unstripped: bool,
+}
+/// One batch of [`Tx::release_held`]: the key to continue after (`None` once every held
+/// row was visited), and how many bodies were released and kept.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Released {
+    pub next: Option<(String, u64)>,
+    pub released: usize,
+    pub kept: usize,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Catalog {
@@ -104,7 +126,8 @@ pub(crate) struct Page {
 }
 
 pub(super) const COLUMNS: &str = "ordinal, mid, raw, written_at, role, parent_mid, origin,
-                      host_semantic_digest, entry_digest, run_id, delivered_as, anchor_mid, tag_rendered";
+                      host_semantic_digest, entry_digest, run_id, delivered_as, anchor_mid, tag_rendered,
+                      served_unstripped";
 const RANGE: &str = "SELECT ordinal, raw_bytes FROM harness_runner_entry
     WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal LIMIT ?4";
 const TAIL: &str = "SELECT ordinal, raw_bytes FROM harness_runner_entry
@@ -185,8 +208,11 @@ pub(super) fn visit_media(bytes: usize) {
     let _ = bytes;
 }
 
+/// One entry row, its body still to be read back from the harness when the runner
+/// doesn't hold it (`raw` empty). Store reads pass rows through [`Tx::hydrate`].
 pub(super) fn extract(row: &Row<'_>) -> rusqlite::Result<Entry> {
-    let raw: String = row.get(2)?;
+    let raw: Option<String> = row.get(2)?;
+    let raw = raw.unwrap_or_default();
     #[cfg(test)]
     {
         visit(|v| {
@@ -197,8 +223,10 @@ pub(super) fn extract(row: &Row<'_>) -> rusqlite::Result<Entry> {
         VISITED.with(|visited| visited.borrow_mut().push(ordinal));
     }
     // Corrupt rows must not become fabricated empty messages.
-    serde_json::from_str::<Box<RawValue>>(&raw)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(e)))?;
+    if !raw.is_empty() {
+        serde_json::from_str::<Box<RawValue>>(&raw)
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, Type::Text, Box::new(e)))?;
+    }
     Ok(Entry {
         ordinal: row.get(0)?,
         mid: row.get(1)?,
@@ -213,7 +241,198 @@ pub(super) fn extract(row: &Row<'_>) -> rusqlite::Result<Entry> {
         delivered_as: row.get(10)?,
         anchor_mid: row.get(11)?,
         tag_rendered: row.get(12)?,
+        served_unstripped: row.get(13)?,
     })
+}
+
+impl Tx<'_> {
+    /// Fill in each entry's body the runner doesn't hold from the harness's store, in
+    /// one read, and check every one against the digest taken at intake. A message the
+    /// store no longer holds, or whose served form changed, is refused by name.
+    pub(crate) fn hydrate(&self, mut entries: Vec<Entry>) -> rusqlite::Result<Vec<Entry>> {
+        let mut wanted = Vec::new();
+        for (index, entry) in entries.iter_mut().enumerate() {
+            if !entry.raw.is_empty() {
+                continue;
+            }
+            if let Some(raw) = self.fresh.borrow().get(&entry.mid) {
+                entry.raw = raw.clone();
+                continue;
+            }
+            wanted.push(index);
+        }
+        if wanted.is_empty() {
+            return Ok(entries);
+        }
+        let reader = self.content_reader()?;
+        let mids: Vec<&str> = wanted.iter().map(|&i| entries[i].mid.as_str()).collect();
+        let mut found = reader
+            .messages(&mids)
+            .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
+        for index in wanted {
+            let entry = &mut entries[index];
+            let stored = found.remove(&entry.mid).ok_or_else(|| {
+                tracing::warn!(target: "runner", session = self.session_ref, mid = %entry.mid, "the harness no longer holds a numbered message");
+                refusal(EntryError::ContentMissing { mid: entry.mid.clone() })
+            })?;
+            let served = if entry.served_unstripped {
+                stored
+            } else {
+                super::harness_content::served_message(reader.profile(), stored)
+            };
+            if super::transcript::digest(&served) != entry.entry_digest {
+                tracing::warn!(target: "runner", session = self.session_ref, mid = %entry.mid, "a numbered message changed in the harness's store; refusing to serve it");
+                return Err(refusal(EntryError::ServedBytesChanged { mid: entry.mid.clone() }));
+            }
+            entry.raw = serde_json::to_string(&served)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        }
+        Ok(entries)
+    }
+
+    /// [`Self::hydrate`] for one entry.
+    pub(crate) fn hydrate_one(&self, entry: Option<Entry>) -> rusqlite::Result<Option<Entry>> {
+        match entry {
+            Some(entry) => Ok(self.hydrate(vec![entry])?.pop()),
+            None => Ok(None),
+        }
+    }
+
+    /// This session's harness reader, opened from its recorded locator.
+    fn content_reader(
+        &self,
+    ) -> rusqlite::Result<std::sync::Arc<dyn super::harness_content::HarnessContent>> {
+        let sources = self.content.ok_or_else(|| {
+            refusal(EntryError::ContentUnreadable("no harness store in this transaction".into()))
+        })?;
+        if let Some(reader) = sources.open_reader(self.session_ref) {
+            return Ok(reader);
+        }
+        let locator = self.content_locator()?.ok_or_else(|| {
+            refusal(EntryError::ContentUnreadable("no harness store recorded for the session".into()))
+        })?;
+        sources
+            .reader(self.session_ref, &locator)
+            .map_err(|error| refusal(EntryError::ContentUnreadable(error)))
+    }
+
+    /// Where this session's messages live in its harness's store, once recorded.
+    pub(crate) fn content_locator(
+        &self,
+    ) -> rusqlite::Result<Option<super::harness_content::ContentLocator>> {
+        let locator: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT locator FROM harness_runner_content_source WHERE session_ref=?1",
+                params![self.session_ref],
+                |r| r.get(0),
+            )
+            .optional()?;
+        locator
+            .map(|locator| serde_json::from_str(&locator))
+            .transpose()
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e)))
+    }
+
+    /// Hand back to the harness up to `limit` message bodies the runner still holds,
+    /// after `after` (a lineage and ordinal), in key order. A body is dropped only when
+    /// the harness holds the same message: its served form there, under the strip rule
+    /// for that message, has the digest taken at intake. A message served with members
+    /// its strip list would leave out keeps serving them (`served_unstripped`). Bodies
+    /// the harness never stores, or whose copy there differs, stay held. Returns the key
+    /// to continue after, or `None` once every held row was visited, with counts.
+    pub(crate) fn release_held(
+        &self,
+        codec: &dyn super::entry_codec::EntryCodec,
+        after: Option<(String, u64)>,
+        limit: usize,
+    ) -> rusqlite::Result<Released> {
+        let (lineage, ordinal) = after.unwrap_or_default();
+        let rows = self
+            .tx
+            .prepare(
+                "SELECT lineage, ordinal, mid, entry_digest, raw FROM harness_runner_entry
+                 WHERE session_ref=?1 AND raw IS NOT NULL AND (lineage, ordinal) > (?2, ?3)
+                 ORDER BY lineage, ordinal LIMIT ?4",
+            )?
+            .query_map(params![self.session_ref, lineage, ordinal as i64 - i64::from(lineage.is_empty()), limit], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let next = rows
+            .last()
+            .filter(|_| rows.len() == limit)
+            .map(|(lineage, ordinal, ..)| (lineage.clone(), *ordinal));
+        let mut candidates = Vec::new();
+        for (lineage, ordinal, mid, digest, raw) in rows {
+            let value: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(4, Type::Text, Box::new(e)))?;
+            if codec.decode(&value).native && super::transcript::digest(&value) == digest {
+                candidates.push((lineage, ordinal, mid, digest, value));
+            }
+        }
+        let mut released = 0;
+        let mut kept = 0;
+        if candidates.is_empty() {
+            return Ok(Released { next, released, kept });
+        }
+        let reader = self.content_reader()?;
+        let mids: Vec<&str> = candidates.iter().map(|(_, _, mid, ..)| mid.as_str()).collect();
+        let found = reader
+            .messages(&mids)
+            .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
+        for (lineage, ordinal, mid, digest, stored) in &candidates {
+            let unstripped = super::harness_content::carries_stripped(reader.profile(), stored);
+            let same = found.get(mid).is_some_and(|live| {
+                let served = if unstripped {
+                    live.clone()
+                } else {
+                    super::harness_content::served_message(reader.profile(), live.clone())
+                };
+                super::transcript::digest(&served) == *digest
+            });
+            if !same {
+                kept += 1;
+                tracing::warn!(target: "runner", session = self.session_ref, %mid, "a held message differs from the harness's copy; keeping the runner's copy");
+                continue;
+            }
+            self.tx.execute(
+                "UPDATE harness_runner_entry SET raw=NULL, served_unstripped=?4
+                 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+                params![self.session_ref, lineage, ordinal, unstripped],
+            )?;
+            released += 1;
+        }
+        Ok(Released { next, released, kept })
+    }
+
+    /// Record where this session's messages live. A changed locator replaces the old
+    /// one and drops its open reader.
+    pub(crate) fn put_content_locator(
+        &self,
+        locator: &super::harness_content::ContentLocator,
+    ) -> rusqlite::Result<()> {
+        let encoded = serde_json::to_string(locator)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let changed = self.tx.execute(
+            "INSERT INTO harness_runner_content_source(session_ref,harness,locator) VALUES (?1,?2,?3)
+             ON CONFLICT(session_ref) DO UPDATE SET harness=excluded.harness, locator=excluded.locator
+             WHERE locator IS NOT excluded.locator",
+            params![self.session_ref, locator.harness(), encoded],
+        )?;
+        if changed > 0 {
+            if let Some(sources) = self.content {
+                sources.forget(self.session_ref);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Tx<'_> {
@@ -304,6 +523,9 @@ impl Tx<'_> {
         if catalog.projection_through != Some(start) {
             self.rebuild_projections(lineage, start)?;
         }
+        // A message the harness stores is kept only as an index row once the session's
+        // harness store is known, so a read can always get its body back.
+        let readable = self.content_locator()?.is_some();
         let mut host_count = catalog.host_count;
         let mut assistant = catalog.last_assistant_ordinal;
         let mut run = catalog.latest_attributed_run.as_deref();
@@ -323,7 +545,35 @@ impl Tx<'_> {
                 .checked_add(offset as u64)
                 .filter(|n| *n < i64::MAX as u64)
                 .ok_or_else(|| refusal(EntryError::Invalid("ordinal overflow")))?;
-            let stored_raw = input.raw;
+            // The served form: the message without the members its profile's strip list
+            // leaves out. Its digest is the one every later read is checked against.
+            let codec = decoded[offset].codec;
+            let stripped = super::harness_content::carries_stripped(
+                codec.profile(),
+                decoded[offset].value,
+            )
+            .then(|| {
+                super::harness_content::served_message(codec.profile(), decoded[offset].value.clone())
+            });
+            let served_raw = match &stripped {
+                Some(served) => std::borrow::Cow::Owned(
+                    serde_json::to_string(served)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+                ),
+                None => std::borrow::Cow::Borrowed(input.raw),
+            };
+            let entry_digest = match &stripped {
+                Some(served) => std::borrow::Cow::Owned(super::transcript::digest(served)),
+                None => std::borrow::Cow::Borrowed(input.entry_digest),
+            };
+            let stored_raw = if readable && decoded[offset].native {
+                self.fresh
+                    .borrow_mut()
+                    .insert(input.mid.to_owned(), served_raw.to_string());
+                None
+            } else {
+                Some(served_raw.as_ref())
+            };
             self.tx.execute(
                 "INSERT INTO harness_runner_entry
                 (session_ref,lineage,ordinal,mid,raw,written_at,role,parent_mid,origin,
@@ -340,12 +590,12 @@ impl Tx<'_> {
                     input.parent_mid,
                     input.origin,
                     input.host_semantic_digest,
-                    input.entry_digest,
+                    entry_digest.as_ref(),
                     input.run_id,
                     input.delivered_as,
                     input.anchor_mid,
                     input.tag_rendered,
-                    stored_raw.len()
+                    served_raw.len()
                 ],
             )?;
             self.tx.execute("INSERT OR IGNORE INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4)", params![self.session_ref,input.mid,ordinal,input.written_at])?;
@@ -361,9 +611,7 @@ impl Tx<'_> {
                 lineage,
                 ordinal,
                 input.mid,
-                decoded[offset]
-                    .codec
-                    .describe(decoded[offset].value, input.tag_rendered),
+                codec.describe(stripped.as_ref().unwrap_or(decoded[offset].value), input.tag_rendered),
             );
             host_count += u64::from(input.origin == "host");
             if input.role == "assistant" {
@@ -446,15 +694,27 @@ impl Tx<'_> {
         mid: &str,
         path: &str,
     ) -> rusqlite::Result<Option<String>> {
-        let value: Option<Option<String>> = self
+        // A body the runner still holds yields just the one value; one the harness
+        // holds is read back whole first.
+        let held: Option<Option<String>> = self
             .tx
             .query_row(
-                "SELECT json_extract(raw, ?4) FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
+                "SELECT json_extract(raw, ?4) FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3 AND raw IS NOT NULL",
                 params![self.session_ref, lineage, mid, path],
                 |r| r.get(0),
             )
             .optional()?;
-        let value = value.flatten();
+        let value = match held {
+            Some(value) => value,
+            None => match self.entry_by_mid(lineage, mid)? {
+                Some(entry) => self.tx.query_row(
+                    "SELECT json_extract(?1, ?2)",
+                    params![entry.raw, path],
+                    |r| r.get(0),
+                )?,
+                None => return Ok(None),
+            },
+        };
         #[cfg(test)]
         if let Some(value) = &value {
             visit(|v| {
@@ -480,12 +740,12 @@ impl Tx<'_> {
 
     pub(crate) fn entry_by_mid(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<Entry>> {
         self.tx.query_row(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3"),
-            params![self.session_ref, lineage, mid], extract).optional()
+            params![self.session_ref, lineage, mid], extract).optional().and_then(|e| self.hydrate_one(e))
     }
 
     pub(crate) fn newest_entry(&self, lineage: &str) -> rusqlite::Result<Option<Entry>> {
         self.tx.query_row(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal DESC LIMIT 1"),
-            params![self.session_ref, lineage], extract).optional()
+            params![self.session_ref, lineage], extract).optional().and_then(|e| self.hydrate_one(e))
     }
 
     /// Size-only candidates do not materialize bodies. Fetch only the accepted range,
@@ -549,6 +809,7 @@ impl Tx<'_> {
             #[cfg(test)]
             visit(|v| v.vm_steps += statement.get_status(rusqlite::StatementStatus::VmStep));
         }
+        let entries = self.hydrate(entries)?;
         Ok(Page { catalog, entries })
     }
 
@@ -560,6 +821,7 @@ impl Tx<'_> {
         let entries: Vec<Entry> = statement
             .query_map(params![self.session_ref, lineage], extract)?
             .collect::<rusqlite::Result<_>>()?;
+        let entries = self.hydrate(entries)?;
         if entries.len() as u64 != catalog.entry_count - catalog.first_ordinal
             || entries
                 .iter()

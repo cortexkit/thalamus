@@ -48,6 +48,10 @@ pub struct Described {
     /// in the adapter's order. A read describes these only when the message would
     /// otherwise exceed its fixed budget.
     pub optional: Vec<Payload>,
+    /// The payloads [`Self::base`] has replaced, with their intake references. Kept so
+    /// [`Self::stored`] can describe the message without keeping a described copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forced: Vec<Payload>,
 }
 
 impl Described {
@@ -83,6 +87,59 @@ impl Described {
                 .collect(),
             base,
             optional,
+            forced,
+        })
+    }
+
+    /// Every payload reference this record needs, as a runner stores it without a copy
+    /// of the message: digests, sizes and names only. A text reference's `head` is a
+    /// copy of the text's start, so it is left empty and [`Self::rebuild`] cuts it again.
+    pub fn stored(&self) -> Vec<Payload> {
+        self.forced
+            .iter()
+            .chain(&self.optional)
+            .cloned()
+            .map(|mut payload| {
+                if let Reference::TextRef { head, .. } = &mut payload.reference {
+                    head.clear();
+                }
+                payload
+            })
+            .collect()
+    }
+
+    /// The record [`Self::intake`] gave for `inline`, rebuilt from the references
+    /// [`Self::stored`] kept and the message itself, with no payload hashed again: the
+    /// same payloads are replaced, each text reference gets the same head back, and the
+    /// fallback references are the same ones. `digest` is the stored message digest.
+    pub fn rebuild(digest: String, inline: &Value, stored: Vec<Payload>) -> Result<Self, String> {
+        let mut forced = Vec::new();
+        let mut optional = Vec::new();
+        for mut payload in stored {
+            if let Reference::TextRef { head, .. } = &mut payload.reference {
+                let text = inline
+                    .pointer(&payload.pointer)
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("no text at {}", payload.pointer))?;
+                let mut end = text.len().min(descriptors::TEXT_HEAD_MAX);
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                *head = text[..end].to_owned();
+            }
+            if payload.required || payload.reference.byte_size() > PART_INLINE_MAX as u64 {
+                forced.push(payload);
+            } else {
+                optional.push(payload);
+            }
+        }
+        let base = descriptors::describe(inline, &forced, usize::MAX)?;
+        Ok(Self {
+            digest,
+            part_digests: Vec::new(),
+            base,
+            optional,
+            forced,
         })
     }
 

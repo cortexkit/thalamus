@@ -743,6 +743,7 @@ impl Host for FakeHost {
             .collect();
         Ok(Launched {
             model,
+            content: None,
             session: SessionHandle {
                 id: SessionId(id),
                 host: HostHandle {

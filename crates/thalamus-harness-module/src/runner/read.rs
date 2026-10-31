@@ -643,7 +643,7 @@ impl Runner {
                 // Which Pi parts count was decided by the session's codec at intake and
                 // stored with the entry's description; OpenCode's classifier below reads
                 // OpenCode's part shapes only.
-                self.stored_description(session_ref, session, stored.ordinal)?
+                self.stored_description(session_ref, session, stored.ordinal, false)?
                     .parts
                     .iter()
                     .map(|part| {
@@ -696,7 +696,7 @@ impl Runner {
             // Blocks identify the stored message and parts with intake-time digests.
             // Inline keeps its existing envelope and does not load descriptor records.
             let found = if media == MediaMode::Blocks {
-                Some(self.stored_description(session_ref, session, stored.ordinal)?)
+                Some(self.stored_description(session_ref, session, stored.ordinal, false)?)
             } else {
                 None
             };
@@ -769,7 +769,12 @@ impl Runner {
                     && self
                         .store
                         .snapshot(session_ref, |tx| {
-                            tx.described_entry(&session.lineage, index as u64)
+                            tx.described_entry(
+                                super::store::entry_codec::for_session(session)?,
+                                &session.lineage,
+                                index as u64,
+                                true,
+                            )
                         })?
                         .is_none_or(|entry| {
                             super::attachments::has_media_refs(&entry.described.base)
@@ -901,16 +906,21 @@ impl Runner {
 
     /// Reuse intake-time digests for blocks and descriptors. Older entries acquire a
     /// descriptor record once, so later reads never hash their messages again.
+    /// `ordinal`'s descriptor record, computed once from the entry when it has none.
+    /// `rebuild` also rebuilds the described message (see `described_entry`).
     fn stored_description(
         &self,
         session_ref: &str,
         session: &SessionRecord,
         ordinal: u64,
+        rebuild: bool,
     ) -> Result<super::store::media::DescribedEntry, Refusal> {
         let lineage = &session.lineage;
+        let codec = super::store::entry_codec::for_session(session)
+            .map_err(|_| Refusal::transient("a transcript entry cannot be read right now"))?;
         match self
             .store
-            .snapshot(session_ref, |tx| tx.described_entry(lineage, ordinal))?
+            .snapshot(session_ref, |tx| tx.described_entry(codec, lineage, ordinal, rebuild))?
         {
             Some(found) => Ok(found),
             None => self
@@ -920,7 +930,7 @@ impl Runner {
                         tracing::info!(target: "runner", reason = "entry_descriptors_backfilled", ordinal, "descriptor record computed for an older entry");
                         tx.describe_entry(lineage, ordinal, &entry.mid, &entry.raw, entry.tag_rendered);
                     }
-                    tx.described_entry(lineage, ordinal)
+                    tx.described_entry(codec, lineage, ordinal, rebuild)
                 })?
                 .ok_or_else(|| {
                     tracing::warn!(target: "runner", reason = "read_entry_unreadable", ordinal, problem = "entry_descriptors_missing", "session.read page refused");
@@ -947,7 +957,7 @@ impl Runner {
             tracing::warn!(target: "runner", reason = "read_entry_unreadable", ordinal, problem, "session.read page refused");
             Refusal::transient("a transcript entry cannot be read right now")
         };
-        let found = self.stored_description(session_ref, session, ordinal)?;
+        let found = self.stored_description(session_ref, session, ordinal, true)?;
         let base = &found.described.base;
         // OpenCode keeps a message's id, role and time under `info`; a Pi journal entry
         // keeps its id at the top level and its role on the message.

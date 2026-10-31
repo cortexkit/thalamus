@@ -216,6 +216,7 @@ async fn export(args: &Args) -> Result<Exported, Error> {
         .ok_or("high-water check missing")?;
     let catalogs = CompositionCatalogs::new(&plan)?;
     let host = Arc::new(OfflineHost {
+        database: args.db.clone(),
         session: args.session.clone(),
         model: args.model.clone(),
         limits: (args.window, args.output),
@@ -452,6 +453,9 @@ impl Drop for Scratch {
 /// The copied OpenCode database standing in for the head's host: it launches nothing,
 /// answers the model's limits as OpenCode resolves them, and serves the window.
 struct OfflineHost {
+    /// The copied database: where the runner reads message bodies back from, as the
+    /// live runner reads them from the head's own database.
+    database: PathBuf,
     session: String,
     model: OpenModel,
     limits: (u64, Option<u64>),
@@ -500,6 +504,12 @@ impl Host for OfflineHost {
             },
             registrations,
             model: Some(self.model.clone()),
+            content: Some(
+                crate::runner::store::harness_content::ContentLocator::Opencode {
+                    database: self.database.clone(),
+                    session: self.session.clone(),
+                },
+            ),
         })
     }
     async fn deliver(&self, _: &str, _: DeliveryRequest) -> Result<Receipt, DeliverError> {

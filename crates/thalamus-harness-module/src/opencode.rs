@@ -1286,29 +1286,39 @@ impl Manager {
         };
         let messages = messages.to_vec();
         tokio::task::spawn_blocking(move || -> Result<(), crate::Error> {
-            for entry in std::fs::read_dir(&directory)? {
-                let path = entry?.path();
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default();
-                if !(name.starts_with("opencode") && name.ends_with(".db")) {
-                    continue;
+            let path = session_database(&directory, &native)?.ok_or("marker_database_not_found")?;
+            crate::compaction::opencode::store_messages(&path, &messages)
+        })
+        .await?
+    }
+
+    /// Where the session `caller` opened and still holds keeps its messages: the host's
+    /// database file and the native session id in it.
+    pub(crate) async fn content_locator(
+        &self,
+        caller: &str,
+        session: &SessionId,
+    ) -> Result<Option<crate::runner::store::harness_content::ContentLocator>, crate::Error> {
+        let (directory, native) = {
+            let owned = self.slot(caller).await;
+            let slot = owned.lock().await;
+            let live = slot
+                .as_ref()
+                .filter(|live| live.session.id == *session)
+                .ok_or("content_session_not_held")?;
+            let record = live.host.record().ok_or("content_host_record")?;
+            (
+                record.state_dir.join("data").join("opencode"),
+                live.session.native_id.0.clone(),
+            )
+        };
+        tokio::task::spawn_blocking(move || {
+            Ok(session_database(&directory, &native)?.map(|database| {
+                crate::runner::store::harness_content::ContentLocator::Opencode {
+                    database,
+                    session: native,
                 }
-                let holds = rusqlite::Connection::open(&path)
-                    .and_then(|conn| {
-                        conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)",
-                            [&native],
-                            |row| row.get::<_, bool>(0),
-                        )
-                    })
-                    .unwrap_or(false);
-                if holds {
-                    return crate::compaction::opencode::store_messages(&path, &messages);
-                }
-            }
-            Err("marker_database_not_found".into())
+            }))
         })
         .await?
     }
@@ -1585,6 +1595,40 @@ fn facts() -> HostFacts {
             },
         },
     }
+}
+
+/// The database in a host's data `directory` whose `session` table holds `native`. The
+/// host names its database after its release channel, so the file is found by content.
+fn session_database(
+    directory: &std::path::Path,
+    native: &str,
+) -> Result<Option<std::path::PathBuf>, crate::Error> {
+    for entry in std::fs::read_dir(directory)? {
+        let path = entry?.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if !(name.starts_with("opencode") && name.ends_with(".db")) {
+            continue;
+        }
+        let holds = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)",
+                [native],
+                |row| row.get::<_, bool>(0),
+            )
+        })
+        .unwrap_or(false);
+        if holds {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
 }
 
 // The fake OpenCode configuration is shared with the full-start test in tests.rs.

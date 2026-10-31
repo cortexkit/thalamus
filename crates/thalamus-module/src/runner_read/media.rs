@@ -257,6 +257,7 @@ pub(crate) fn load(
                 part_digests: serde_json::from_str(&parts).map_err(|e| corrupt(1, e))?,
                 optional: serde_json::from_str(&optional).map_err(|e| corrupt(2, e))?,
                 base: serde_json::from_str(&base).map_err(|e| corrupt(3, e))?,
+                forced: Vec::new(),
             })
         },
     )
