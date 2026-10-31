@@ -15,6 +15,7 @@ use serde_json::{json, Map, Value};
 use crate::Error;
 
 pub(crate) mod pages;
+pub mod pi;
 
 pub const SUBCOMMAND: &str = "export-moved-session";
 
@@ -85,7 +86,13 @@ fn parse(args: Vec<OsString>) -> Result<Args, Error> {
 
 /// Run the subcommand: 0 on success, 2 on a refusal (printed on stderr, nothing written).
 pub fn run(args: Vec<OsString>) -> i32 {
-    let outcome = if args.first().is_some_and(|step| step == "pages") {
+    let outcome = if args.first().is_some_and(|step| step == pi::STEP) {
+        pi::parse(args.into_iter().skip(1)).and_then(|args| {
+            let certificate = pi::certificate(&args.journal, &args.session, &args.cut)?;
+            write_new(&args.out.join("certificate.json"), &certificate)?;
+            Ok(certificate)
+        })
+    } else if args.first().is_some_and(|step| step == "pages") {
         pages::parse(args.into_iter().skip(1)).and_then(|parsed| {
             let out = parsed.out().to_path_buf();
             let exported = pages::run(parsed)?;

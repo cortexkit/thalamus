@@ -20,6 +20,7 @@ fn main() -> Result<(), Error> {
             "ck-thalamus-harness [--pi-heads] --subc <connection-file> | --version | --migration-chains\n\
              ck-thalamus-harness restore-install <restored-db> [--into <dir>]\n\
              ck-thalamus-harness export-moved-session certificate --db <opencode.db> --session <id> --cut <mid> --out <dir>\n\
+             ck-thalamus-harness export-moved-session pi-certificate --journal <session.jsonl> --session <id> --cut <entry> --out <dir>\n\
              ck-thalamus-harness export-moved-session pages --db <applied opencode.db> --session <id> --cut <mid> --tag-checkpoint <n> --plan <plan.json> --model <provider/model> [--variant <v>] --window <tokens> [--output <tokens>] --project-root <dir> --store <harness store.db> --out <dir>"
         ),
         Command::ExportMovedSession(args) => {
