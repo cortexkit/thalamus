@@ -2280,3 +2280,58 @@ async fn a_moved_head_opens_with_its_view_pending_until_its_history_is_stored() 
             .unwrap_or_else(|refusal| panic!("the open was refused: {refusal}"));
     assert_eq!(opened.fields["view_pending"], true, "{:?}", opened.fields);
 }
+
+/// A window state built while a cut commits pairs the cut's lineage with the cut's tag
+/// checkpoint. The checkpoint used to be read before the state's transaction, so a cut
+/// committing in between gave the plugin the new lineage with the old line's numbering,
+/// and the model saw a kept message's tag renumbered from 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_state_built_across_a_cut_carries_that_cuts_checkpoint() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let key = h.session_ref();
+    let mut user = row("msg_signed_user");
+    user["info"]["model"] = json!({"providerID":"p","modelID":"m"});
+    user["info"]["agent"] = json!("agent");
+    user["info"]["time"]["created"] = json!(100);
+    h.f.host.push_raw(&user.to_string());
+    h.f.host.push_raw(&json!({"info":{"id":"msg_signed","role":"assistant","parentID":"msg_signed_user","finish":"tool-calls","time":{"created":101,"completed":102}},"parts":[{"id":"signed","type":"reasoning","text":"thinking","metadata":{"signature":"signed"}}]}).to_string());
+    h.f.observe(&key).await;
+    h.f.runner.open(&key).await.unwrap();
+    let view = h.summary_view(1, 0, true).await;
+    h.deliver(&view).await;
+    assert_eq!(h.compaction().engine(&key).unwrap().applied(), None);
+    h.f.host.answer(&h.f.host.only(), "turn completed", None);
+    h.f.observe(&key).await;
+    h.mc.hold_setup.store(true, Ordering::SeqCst);
+    tokio::select! {
+        answer = h.f.runner.hold(&key, 0) => { answer.unwrap(); }
+        _ = h.mc.setup_started.notified() => panic!("the hold waited for cut preparation"),
+    }
+    assert!(h.mc.hold_setup.swap(false, Ordering::SeqCst));
+    assert_eq!(
+        h.compaction().marker_due(&key).unwrap(),
+        Some((1, "cut1".into(), 0))
+    );
+    let ready = h.f.runner.watch(&key, 0).await.unwrap();
+    assert_eq!(ready.fields.get("cut_ready"), Some(&json!(true)));
+    h.f.runner.hold(&key, 0).await.unwrap();
+    let (reached_tx, reached) = std::sync::mpsc::channel();
+    let (resume, resume_rx) = std::sync::mpsc::channel();
+    let runner = h.f.runner.clone();
+    let building = key.clone();
+    let build = tokio::task::spawn_blocking(move || {
+        super::window::WINDOW_STATE_PAUSE.with(|pause| pause.set(Some((reached_tx, resume_rx))));
+        runner.window_state(&building, None).unwrap()
+    });
+    tokio::task::spawn_blocking(move || reached.recv().unwrap())
+        .await
+        .unwrap();
+    let activated = h.f.runner.cut(&key).await.unwrap();
+    let checkpoint = activated["checkpoint"].as_u64().unwrap();
+    assert!(checkpoint > 0, "{activated}");
+    resume.send(()).unwrap();
+    let (_, state) = build.await.unwrap();
+    assert_eq!(state.fields["lineage"], activated["lineage"]);
+    assert_eq!(state.fields["checkpoint"], json!(checkpoint), "{:?}", state.fields);
+}
