@@ -571,6 +571,10 @@ pub(super) fn record_message(
     if !recorded.is_object() {
         recorded = json!({"tools":{}});
     }
+    // The role decides whether this entry can hold the session off a run boundary.
+    if let Some(role) = message["info"]["role"].as_str() {
+        recorded["role"] = json!(role);
+    }
     if recorded["started"] != true {
         message_control(tx, json!({"type":"message_started","mid":mid}));
         recorded["started"] = json!(true);

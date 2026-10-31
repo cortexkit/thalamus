@@ -546,11 +546,10 @@ impl Runner {
                     })
                     && !tx.has_unsettled_sends()?
                     && !tx.commands_pending()?
-                    && tx.live_source_mids()?.is_empty()
+                    && !tx.sources_in_flight()?
                     && tx.pending_call_mids()?.is_empty()
                     && tx.prepared_cut::<Value>()?.is_none()
                     && no_entries(&transport["native_pending"])
-                    && no_entries(&transport["live_controls"])
                     && transport["cut_ready"] != true)
             })
         };

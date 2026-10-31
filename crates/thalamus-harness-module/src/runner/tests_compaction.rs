@@ -2811,3 +2811,30 @@ async fn the_window_open_applies_a_due_view_or_leaves_it_pending() {
         opened.fields["view"]
     );
 }
+
+/// The provider may read the session while it builds a due view, so the window open
+/// fetches it without the session's lock: a `session.read` made while `view.get` is
+/// outstanding answers at once, and the open then applies the view.
+#[tokio::test]
+async fn a_read_during_the_due_view_fetch_is_not_held_by_the_open() {
+    use crate::bridge::shim_v4::WindowIngest;
+    let h = hosted();
+    h.admit().await;
+    let view = h.summary_view(2, 1, false).await;
+    mark_view_due(&h, &view);
+    h.mc.views.lock().unwrap().insert(2, view);
+    h.mc.hold_view.store(true, Ordering::SeqCst);
+    let key = h.session_ref();
+    let runner = h.f.runner.clone();
+    let open = tokio::spawn(async move { runner.open(&key).await });
+    h.mc.view_started.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), h.read())
+        .await
+        .expect("session.read waited on the open's view fetch");
+    h.mc.view_release.notify_one();
+    let opened = open.await.unwrap().expect("the open was refused");
+    assert_eq!(opened.fields["view_pending"], false, "{:?}", opened.fields);
+    assert!(json!(opened.fields["view"])
+        .to_string()
+        .contains("summary v2"));
+}

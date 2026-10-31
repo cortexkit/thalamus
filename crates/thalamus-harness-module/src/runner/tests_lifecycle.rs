@@ -170,6 +170,38 @@ async fn quiescence_requires_complete_and_settled_window_evidence() {
     }
 }
 
+/// A user message OpenCode stored but no batch took in yet is complete: its live entry
+/// only records that its start was announced. A step refused before any batch leaves
+/// that entry in place, and it must not keep the session off a run boundary, or no plan
+/// change would ever apply. An assistant message, or an entry whose role isn't
+/// recorded, still does.
+#[tokio::test]
+async fn a_user_message_not_yet_taken_in_does_not_hold_off_a_run_boundary() {
+    for (role, blocks) in [
+        (Some("user"), false),
+        (Some("assistant"), true),
+        (None, true),
+    ] {
+        let h = finished().await;
+        let reference = key();
+        h.f.runner
+            .store
+            .write(&reference, |tx| {
+                let mut info = json!({"id":"msg_not_taken_in"});
+                if let Some(role) = role {
+                    info["role"] = json!(role);
+                }
+                crate::runner::subscribe::record_message(
+                    tx,
+                    &json!({"info":info,"parts":[]}),
+                    false,
+                )
+            })
+            .unwrap();
+        assert_eq!(!h.f.runner.quiescent(&reference), blocks, "{role:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_native_held_call_blocks_parking_even_after_the_run_ended() {
     let h = finished().await;

@@ -278,34 +278,67 @@ impl Runner {
             && !self.host_captured(session_ref, &session);
         // A view Setup named as due must be applied before any render: without it the
         // window would render only Setup's initial view in front of the whole history.
+        // The fetch runs without the session's lock, because the provider may read this
+        // session through `session.read` while it builds the view; the answer is applied
+        // under the lock against the session as it is then.
         if let (Some(compaction), Some(record), false, false) = (
             self.compaction(),
             session.compaction.as_ref(),
             setup_held,
             view_pending,
         ) {
-            let source = self
-                .compaction_source(session_ref, &session)
-                .map_err(unreadable!())?;
             let project_root = super::canonical_root(std::path::Path::new(&session.project_root))
                 .map_err(|_| "project_root_unresolved")?;
-            let applied = compaction
-                .apply_window_due_view(
-                    crate::compaction::service::StepInput {
-                        lin: super::compaction::lineage_of(session_ref, &session, source.as_ref()),
-                        project: crate::compaction::service::Project {
-                            root: &project_root,
-                            id: session.project_id(),
-                        },
-                    },
+            let pending = compaction
+                .pending_due_view(
+                    session_ref,
                     record,
+                    crate::compaction::service::Project {
+                        root: &project_root,
+                        id: session.project_id(),
+                    },
                 )
-                .await
                 .map_err(unreadable!())?;
-            if !applied {
-                tracing::warn!(target: "thalamus-harness.compaction", session = session_ref,
-                    "the view Setup named as due is not applied; the window waits for it");
-                view_pending = true;
+            if let Some((due, client)) = pending {
+                let fetched = self
+                    .session_io_identity(
+                        session_ref,
+                        &mut _guard,
+                        crate::compaction::service::fetch_due_view(session_ref, &client, &due),
+                    )
+                    .await;
+                let applied = match fetched {
+                    Ok(Some(view)) => {
+                        session = self
+                            .session(session_ref)
+                            .map_err(unreadable!())?
+                            .ok_or("session_missing")?;
+                        let source = self
+                            .compaction_source(session_ref, &session)
+                            .map_err(unreadable!())?;
+                        compaction
+                            .intake_due_view(
+                                &super::compaction::lineage_of(
+                                    session_ref,
+                                    &session,
+                                    source.as_ref(),
+                                ),
+                                &view,
+                                &due,
+                            )
+                            .map_err(unreadable!())?
+                    }
+                    Ok(None) => false,
+                    // The session moved on while the view was fetched; the plugin's next
+                    // open fetches it again for the session as it is then.
+                    Err(error) if super::io_phase::stale(&error) => false,
+                    Err(error) => return Err((unreadable!())(error)),
+                };
+                if !applied {
+                    tracing::warn!(target: "thalamus-harness.compaction", session = session_ref,
+                        "the view Setup named as due is not applied; the window waits for it");
+                    view_pending = true;
+                }
             }
         }
         if let (Some(compaction), Some(mut record), false, false) = (

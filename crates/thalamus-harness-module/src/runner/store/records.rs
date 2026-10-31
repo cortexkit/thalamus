@@ -250,6 +250,20 @@ impl Tx<'_> {
         Ok(mids.into_iter().collect())
     }
 
+    /// Whether any source is still in flight for a run boundary: a live tool call, an
+    /// unfinished native message, or a live entry for anything but a user message. A
+    /// user message is complete once OpenCode stores it; its entry only records that its
+    /// start was announced until a batch takes it in, and a step refused before any
+    /// batch can leave it there for good. An entry whose role isn't recorded still
+    /// counts.
+    pub(crate) fn sources_in_flight(&self) -> rusqlite::Result<bool> {
+        let rows: bool = self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_live_call WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM harness_runner_native_pending WHERE session_ref=?1)", [self.session_ref], |row| row.get(0))?;
+        Ok(rows
+            || self.transport()?.1["live_controls"]
+                .as_object()
+                .is_some_and(|controls| controls.values().any(|entry| entry["role"] != "user")))
+    }
+
     pub(crate) fn source_retired(&self, mid: &str) -> rusqlite::Result<bool> {
         self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_retired_source WHERE session_ref=?1 AND mid=?2)",params![self.session_ref,mid],|row|row.get(0))
     }

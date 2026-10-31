@@ -114,6 +114,40 @@ pub use super::contract::setup::{ViewDue, VIEW_DUE_UNAPPLIED};
 /// wait for.
 pub const VIEW_DUE_MAX_MS: u64 = 30_000;
 
+fn due_applied(engine: &Engine, due: &ViewDue) -> bool {
+    engine
+        .applied()
+        .is_some_and(|(version, _)| version >= due.version)
+}
+
+/// Fetch the view a Setup named as due, bounded by [`VIEW_DUE_MAX_MS`]. A failed fetch
+/// is logged and answers `None`.
+pub(crate) async fn fetch_due_view(
+    session_ref: &str,
+    client: &Client,
+    due: &ViewDue,
+) -> Option<CompactionView> {
+    match client
+        .view(
+            &ViewGetRequest::new(session_ref, due.version),
+            Duration::from_millis(VIEW_DUE_MAX_MS),
+        )
+        .await
+    {
+        Ok(ViewGetAnswer::View { view, .. }) => Some(view),
+        other => {
+            let fetched = if other.is_ok() {
+                "refused"
+            } else {
+                "unavailable"
+            };
+            tracing::warn!(target: "compaction", session = session_ref, version = due.version,
+                fetched, "the view Setup named as due was not fetched");
+            None
+        }
+    }
+}
+
 /// A moved session's adoption cut: its lineage starts at `message_count`, and
 /// `session.head.cut` reports `head_cut`, the last message the move folded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -599,29 +633,6 @@ impl Compaction {
         record: &mut SessionCompaction,
     ) -> Result<Rendered, crate::Error> {
         self.render_window(lin, record, true)
-    }
-
-    /// Fetches and applies the view Setup named as due, if it isn't applied yet, so
-    /// the window's next render carries it. A window session renders its steps in the
-    /// plugin from the view the open or watch delivered; no step reaches
-    /// [`Compaction::step`], so this is where the due view is applied for it. False
-    /// means the view could not be applied, and no step may render without it.
-    pub(crate) async fn apply_window_due_view(
-        &self,
-        input: StepInput<'_>,
-        record: &SessionCompaction,
-    ) -> Result<bool, crate::Error> {
-        let Some(due) = record
-            .setup
-            .as_ref()
-            .and_then(|setup| setup.view_due.clone())
-        else {
-            return Ok(true);
-        };
-        let engine = self.engine(input.lin.session_ref)?;
-        let client = self.routes.client(&record.item.provider, input.project);
-        self.apply_due_view(&engine, &input.lin, &client, &due)
-            .await
     }
 
     fn render_window(
@@ -2208,9 +2219,8 @@ impl Compaction {
     }
 
     /// Whether the view a Setup named as due is applied, fetching and applying it first
-    /// when it is not. The fetch is bounded by [`VIEW_DUE_MAX_MS`]; a view that does not
-    /// arrive, carries another version or digest, or is not taken as `apply` leaves it due
-    /// for the next step to try again.
+    /// when it is not. A view that does not arrive, carries another version or digest,
+    /// or is not taken as `apply` leaves it due for the next step to try again.
     async fn apply_due_view(
         &self,
         engine: &Engine,
@@ -2218,31 +2228,52 @@ impl Compaction {
         client: &Client,
         due: &ViewDue,
     ) -> Result<bool, crate::Error> {
-        if engine
-            .applied()
-            .is_some_and(|(version, _)| version >= due.version)
-        {
+        if due_applied(engine, due) {
             return Ok(true);
         }
-        let view = match client
-            .view(
-                &ViewGetRequest::new(lin.session_ref, due.version),
-                Duration::from_millis(VIEW_DUE_MAX_MS),
-            )
-            .await
-        {
-            Ok(ViewGetAnswer::View { view, .. }) => view,
-            other => {
-                let fetched = if other.is_ok() {
-                    "refused"
-                } else {
-                    "unavailable"
-                };
-                tracing::warn!(target: "compaction", session = lin.session_ref, version = due.version,
-                    fetched, "the view Setup named as due was not fetched");
-                return Ok(false);
-            }
+        match fetch_due_view(lin.session_ref, client, due).await {
+            Some(view) => self.intake_due_view(lin, &view, due),
+            None => Ok(false),
+        }
+    }
+
+    /// The view a Setup named as due and not yet applied, with the client that fetches
+    /// it. Fetching touches no session state, so the window open runs it without the
+    /// session's lock: the provider may read the session while it builds the view.
+    pub(crate) fn pending_due_view(
+        &self,
+        session_ref: &str,
+        record: &SessionCompaction,
+        project: Project<'_>,
+    ) -> Result<Option<(ViewDue, Client)>, crate::Error> {
+        let Some(due) = record
+            .setup
+            .as_ref()
+            .and_then(|setup| setup.view_due.clone())
+        else {
+            return Ok(None);
         };
+        if due_applied(self.engine(session_ref)?.as_ref(), &due) {
+            return Ok(None);
+        }
+        Ok(Some((
+            due,
+            self.routes.client(&record.item.provider, project),
+        )))
+    }
+
+    /// Apply a fetched due view, if it is the one Setup named and the engine takes it as
+    /// `apply`. Answers whether it applied.
+    pub(crate) fn intake_due_view(
+        &self,
+        lin: &Lineage<'_>,
+        view: &CompactionView,
+        due: &ViewDue,
+    ) -> Result<bool, crate::Error> {
+        let engine = self.engine(lin.session_ref)?;
+        if due_applied(&engine, due) {
+            return Ok(true);
+        }
         if view.view_version != due.version || view.digest != due.digest {
             tracing::warn!(target: "compaction", session = lin.session_ref, version = due.version,
                 "the fetched view is not the one Setup named as due");
@@ -2250,8 +2281,8 @@ impl Compaction {
         }
         let outcome = engine
             .intake_window_from(
-                &ViewReady::for_view(&view),
-                &view,
+                &ViewReady::for_view(view),
+                view,
                 lin.lineage,
                 lin.source,
                 0,
@@ -2264,7 +2295,7 @@ impl Compaction {
             return Ok(false);
         }
         if view.cut.is_none() {
-            self.remember_view_ttl(lin.session_ref, &view)?;
+            self.remember_view_ttl(lin.session_ref, view)?;
         }
         Ok(true)
     }
