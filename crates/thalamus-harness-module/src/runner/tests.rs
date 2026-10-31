@@ -830,6 +830,7 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
     );
     assert_eq!(decoded.steer_receipt(), "confirm");
     assert_eq!(value["extensions"], json!(["harness.host_start"]));
+    assert_eq!(value["step_hooks"], json!(["pre_user"]));
     // Every op listed is one this module answers, and every op a declared group needs
     // is listed.
     for (group, ops) in cortexkit_role_llm_runner::capabilities::GROUPS {
@@ -1636,7 +1637,8 @@ async fn plan_admission_refusals_write_nothing() {
                 p["plan"]["step_transform_items"] = json!([{"provider": "magic-context"}])
             }),
             "invalid_params",
-            json!({"field": "plan.step_transform_items"}),
+            // An item without its frozen subscriptions is malformed.
+            json!({"field": "plan.step_transform_items[0]"}),
         ),
         (
             Box::new(|_, p| p["plan"]["composition_digest"] = json!("0".repeat(64))),

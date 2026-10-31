@@ -1,0 +1,419 @@
+//! Step-transform providers (`step-transform-provider/v1`): the plan's
+//! `step_transform_items`, checked against each provider's current declaration when
+//! the plan is admitted, and their `pre_user` hooks, called on a prompt before the
+//! record holding it is written.
+//!
+//! Only `pre_user` is served. A plan subscribing any other hook is refused by name, so
+//! a provider never believes a hook runs that this runner doesn't call.
+use super::Refusal;
+use crate::compaction::client::Client;
+use cortexkit_role_step_transform_provider::{
+    answer::{apply_ops, check_answer, HookAnswer},
+    hook::{HookCall, Subject},
+    subscription::{
+        check_item_with_optional_preset, Declaration, DeclareRequest, Hook, OnUnavailable,
+        Subscription,
+    },
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::time::Duration;
+
+/// The longest a single hook call may take, whatever the provider's budget says.
+const ENGINE_HOOK_CAP_MS: u64 = 5_000;
+/// How long admission waits for one provider's `transform.declare`.
+const DECLARE_BUDGET: Duration = Duration::from_secs(5);
+
+/// One plan item: a provider with its preset, params and frozen subscriptions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StepItem {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub params: Map<String, Value>,
+    pub subscriptions: Vec<Subscription>,
+}
+
+fn invalid_item(index: usize, member: &str) -> Refusal {
+    Refusal::invalid(format!("plan.step_transform_items[{index}]{member}"))
+}
+
+/// Decode the plan's `step_transform_items`, refusing a malformed item or a hook this
+/// runner doesn't call.
+pub(crate) fn decode(plan: &Map<String, Value>) -> Result<Vec<StepItem>, Refusal> {
+    let items = plan
+        .get("step_transform_items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Refusal::invalid("plan.step_transform_items"))?;
+    let mut out = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let item: StepItem =
+            serde_json::from_value(item.clone()).map_err(|_| invalid_item(index, ""))?;
+        if item.provider.is_empty() {
+            return Err(invalid_item(index, ".provider"));
+        }
+        for (at, subscription) in item.subscriptions.iter().enumerate() {
+            if subscription.hook != Hook::PreUser {
+                return Err(invalid_item(index, &format!(".subscriptions[{at}].hook")));
+            }
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+/// Check each item's frozen subscriptions against its provider's current declaration,
+/// as `step-transform-provider/v1` §4 requires at admission. `reduction_owner` is the
+/// plan's compaction provider, the one module allowed to `replace`.
+pub(crate) async fn admit(
+    items: &[StepItem],
+    client: impl Fn(&str) -> Option<Client>,
+    composition: &Map<String, Value>,
+    reduction_owner: Option<&str>,
+) -> Result<(), Refusal> {
+    for (index, item) in items.iter().enumerate() {
+        let client = client(&item.provider).ok_or_else(|| unavailable(&item.provider))?;
+        let mut request =
+            DeclareRequest::new(item.params.clone()).with_composition(composition.clone());
+        if let Some(preset) = &item.preset {
+            request = request.with_preset(preset.clone());
+        }
+        let answer = client
+            .step_transform("transform.declare", &request, DECLARE_BUDGET)
+            .await
+            .map_err(|_| unavailable(&item.provider))?;
+        let declaration: Declaration =
+            serde_json::from_value(answer).map_err(|_| unavailable(&item.provider))?;
+        check_item_with_optional_preset(
+            index,
+            &item.provider,
+            item.preset.as_deref(),
+            Some(&declaration),
+            &item.subscriptions,
+            reduction_owner,
+        )
+        .map_err(|refusal| {
+            let body = refusal.refusal_body();
+            Refusal::new(
+                body["code"].as_str().unwrap_or("invalid_params"),
+                "a step-transform item does not fit its provider's declaration",
+                body.get("detail").cloned(),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn unavailable(provider: &str) -> Refusal {
+    Refusal::new(
+        "provider_unavailable",
+        "a step-transform provider did not answer its declaration",
+        Some(json!({"provider": provider})),
+    )
+}
+
+/// What a prompt's `pre_user` hooks need about its session.
+pub(crate) struct PreUser<'a> {
+    /// The runner's name for the session, the one Setup sends.
+    pub session: &'a str,
+    pub harness: &'a str,
+    /// Absent only for the first message of a session nothing has been written to.
+    pub lineage: Option<&'a str>,
+    /// `queue`, `steer` or `interrupt` for a sent prompt; absent for a person's own turn.
+    pub delivery: Option<&'a str>,
+}
+
+/// Run every `pre_user` subscription in plan order over `blocks`, each seeing the
+/// previous one's output, and return the new blocks. A hook that is unavailable, too
+/// slow, or answers outside its subscription passes the blocks on unchanged under
+/// `on_unavailable: pass`; under `refuse` the prompt is refused `pre_user_unavailable`.
+pub(crate) async fn pre_user(
+    items: &[StepItem],
+    client: impl Fn(&str) -> Option<Client>,
+    context: PreUser<'_>,
+    mut blocks: Vec<String>,
+) -> Result<Vec<String>, Refusal> {
+    for item in items {
+        for subscription in item
+            .subscriptions
+            .iter()
+            .filter(|s| s.hook == Hook::PreUser)
+        {
+            let subject = Subject::PreUser {
+                blocks: blocks.clone(),
+                mark: None,
+                delivery: context.delivery.map(str::to_owned),
+            };
+            let mut call = HookCall::new(context.session, context.harness, subject.clone())
+                .with_item(item.preset.clone(), item.params.clone());
+            if let Some(lineage) = context.lineage {
+                call = call.with_lineage(lineage);
+            }
+            let budget = Duration::from_millis(subscription.budget_ms.min(ENGINE_HOOK_CAP_MS));
+            let answer = match client(&item.provider) {
+                Some(client) => client
+                    .step_transform("transform.hook", &call, budget)
+                    .await
+                    .ok()
+                    .and_then(|answer| serde_json::from_value::<HookAnswer>(answer).ok()),
+                None => None,
+            };
+            let applied = answer.and_then(|answer| {
+                check_answer(&subject, &subscription.ops, None, &answer).ok()?;
+                match answer {
+                    HookAnswer::Ops { ops } => apply_ops(&blocks, &ops).ok(),
+                    _ => Some(blocks.clone()),
+                }
+            });
+            match applied {
+                Some(next) => blocks = next,
+                None if subscription.on_unavailable == OnUnavailable::Refuse => {
+                    return Err(Refusal::new(
+                        "pre_user_unavailable",
+                        "a pre_user hook was unavailable",
+                        Some(json!({"provider": item.provider})),
+                    ));
+                }
+                None => {
+                    tracing::info!(target: "runner", provider = %item.provider, session = context.session,
+                        "a pre_user hook was unavailable; the prompt passes unchanged");
+                }
+            }
+        }
+    }
+    Ok(blocks)
+}
+
+impl super::Runner {
+    /// Routes to step-transform providers for a session in `project_root`, the same
+    /// module-level routes Setup uses. None when this module reaches no providers.
+    fn step_clients(
+        &self,
+        project_root: &str,
+        project_id: Option<&str>,
+    ) -> impl Fn(&str) -> Option<Client> {
+        let compaction = self.compaction();
+        let root = super::canonical_root(std::path::Path::new(project_root)).ok();
+        let project_id = project_id.map(str::to_owned);
+        move |provider| {
+            let (compaction, root) = (compaction.as_ref()?, root.as_deref()?);
+            Some(compaction.provider_client(
+                provider,
+                crate::compaction::service::Project {
+                    root,
+                    id: project_id.as_deref(),
+                },
+            ))
+        }
+    }
+
+    /// Admission's check of the plan's step-transform items against their providers.
+    pub(super) async fn admit_step_items(
+        &self,
+        spec: &super::plan::PlanSpec,
+        project_root: &str,
+        project_id: Option<&str>,
+    ) -> Result<(), Refusal> {
+        if spec.step_items.is_empty() {
+            return Ok(());
+        }
+        admit(
+            &spec.step_items,
+            self.step_clients(project_root, project_id),
+            &spec.composition,
+            spec.compaction.as_ref().map(|item| item.provider.as_str()),
+        )
+        .await
+    }
+
+    /// `prompt` after the session's `pre_user` hooks, as one text block.
+    pub(super) async fn pre_user_prompt(
+        &self,
+        session: &super::SessionRecord,
+        prompt: String,
+        delivery: Option<&str>,
+    ) -> Result<String, Refusal> {
+        if session.step_items.is_empty() {
+            return Ok(prompt);
+        }
+        let blocks = pre_user(
+            &session.step_items,
+            self.step_clients(&session.project_root, session.project_id()),
+            PreUser {
+                session: &session.session,
+                harness: &session.harness,
+                lineage: Some(&session.lineage),
+                delivery,
+            },
+            vec![prompt],
+        )
+        .await?;
+        Ok(blocks.into_iter().next().unwrap_or_default())
+    }
+
+    /// The text blocks of a message a person typed into the session's own host, after
+    /// the session's `pre_user` hooks. The host's plugin asks this before the host
+    /// stores the message, and the host's store holds the result, so it runs once.
+    pub(crate) async fn pre_user_typed(
+        &self,
+        session_ref: &str,
+        blocks: Vec<String>,
+    ) -> Result<Vec<String>, Refusal> {
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(blocks);
+        };
+        if session.step_items.is_empty() {
+            return Ok(blocks);
+        }
+        pre_user(
+            &session.step_items,
+            self.step_clients(&session.project_root, session.project_id()),
+            PreUser {
+                session: &session.session,
+                harness: &session.harness,
+                lineage: Some(&session.lineage),
+                delivery: None,
+            },
+            blocks,
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compaction::client::{Error, Transport};
+    use std::sync::{Arc, Mutex};
+
+    /// A provider answering every `transform.hook` with `answer`, recording each request.
+    struct Provider {
+        answer: Option<Value>,
+        seen: Mutex<Vec<Value>>,
+    }
+    #[async_trait::async_trait]
+    impl Transport for Provider {
+        async fn request(&self, body: Vec<u8>, _: Duration) -> Result<Vec<u8>, Error> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&body).unwrap());
+            match &self.answer {
+                Some(answer) => Ok(serde_json::to_vec(&json!({"result": answer})).unwrap()),
+                None => Err(Error::Unavailable),
+            }
+        }
+    }
+
+    fn item(on_unavailable: &str) -> StepItem {
+        serde_json::from_value(json!({
+            "provider": "magic-context",
+            "preset": "head",
+            "params": {},
+            "subscriptions": [{"hook": "pre_user", "ops": ["prepend", "append"],
+                "on_unavailable": on_unavailable, "budget_ms": 1500}],
+        }))
+        .unwrap()
+    }
+
+    fn context() -> PreUser<'static> {
+        PreUser {
+            session: "ses_1",
+            harness: "opencode",
+            lineage: Some("lin_1"),
+            delivery: Some("queue"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prepend_and_an_append_reach_the_prompt() {
+        let provider = Arc::new(Provider {
+            answer: Some(json!({"answer": "ops", "ops": [
+                {"op": "prepend", "block": 0, "text": "<!-- +15m --> "},
+                {"op": "append", "block": 0, "text": "\n\nmemory hit"},
+            ]})),
+            seen: Mutex::default(),
+        });
+        let transport: Arc<dyn Transport> = provider.clone();
+        let blocks = pre_user(
+            &[item("pass")],
+            |_| Some(Client::new(transport.clone())),
+            context(),
+            vec!["hello".into()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocks, ["<!-- +15m --> hello\n\nmemory hit"]);
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen[0]["method"], "transform.hook");
+        assert_eq!(seen[0]["params"]["hook"], "pre_user");
+        assert_eq!(seen[0]["params"]["blocks"], json!(["hello"]));
+        assert_eq!(seen[0]["params"]["session"], "ses_1");
+        assert_eq!(seen[0]["params"]["preset"], "head");
+        assert_eq!(seen[0]["params"]["delivery"], "queue");
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_hook_passes_or_refuses_as_planned() {
+        let transport: Arc<dyn Transport> = Arc::new(Provider {
+            answer: None,
+            seen: Mutex::default(),
+        });
+        let passed = pre_user(
+            &[item("pass")],
+            |_| Some(Client::new(transport.clone())),
+            context(),
+            vec!["hello".into()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(passed, ["hello"]);
+        let refused = pre_user(
+            &[item("refuse")],
+            |_| Some(Client::new(transport.clone())),
+            context(),
+            vec!["hello".into()],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, "pre_user_unavailable");
+    }
+
+    #[tokio::test]
+    async fn an_answer_outside_the_subscription_passes_the_prompt_unchanged() {
+        // `replace` was never subscribed.
+        let transport: Arc<dyn Transport> = Arc::new(Provider {
+            answer: Some(
+                json!({"answer": "ops", "ops": [{"op": "replace", "block": 0, "value": "x"}]}),
+            ),
+            seen: Mutex::default(),
+        });
+        let blocks = pre_user(
+            &[item("pass")],
+            |_| Some(Client::new(transport.clone())),
+            context(),
+            vec!["hello".into()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocks, ["hello"]);
+    }
+
+    #[test]
+    fn a_plan_subscribing_a_hook_this_runner_does_not_call_is_refused() {
+        let plan = json!({"step_transform_items": [{"provider": "p", "params": {},
+            "subscriptions": [{"hook": "post_assistant", "ops": ["append"],
+                "on_unavailable": "pass", "budget_ms": 100}]}]});
+        let refusal = decode(plan.as_object().unwrap()).unwrap_err();
+        assert!(
+            serde_json::to_string(&refusal.detail)
+                .unwrap()
+                .contains("subscriptions[0].hook"),
+            "{refusal:?}"
+        );
+        let plan = json!({"step_transform_items": [item("pass")]});
+        assert_eq!(decode(plan.as_object().unwrap()).unwrap(), [item("pass")]);
+    }
+}

@@ -1246,3 +1246,49 @@ test("v4 initial open accepts absent or null caps and a false final-step default
     assert.equal(shim.toolRefusal(SESSION), null);
   }
 });
+
+// A message typed into the host passes the module's pre_user route before OpenCode
+// stores it: its text parts take the hooks' output, other parts stay, and the runner's
+// own prompts (ids it reserved) and a failed route leave the message as written.
+test("a typed message takes the module's pre_user output before OpenCode stores it", async (t) => {
+  const seen = [];
+  let answer = (body) => ({ blocks: body.blocks.map((text) => `<!-- +15m --> ${text}`) });
+  const service = await httpServer(async (request, response, body) => {
+    assert.equal(request.url, "/bridge/v4/shim/pre_user");
+    seen.push(body);
+    const reply = answer(body);
+    if (reply === null) { response.writeHead(503); response.end("{}"); return; }
+    json(response, { protocol_version: 4, request_id: body.request_id, ...reply });
+  });
+  t.after(() => service.close());
+  const settings = { origin: service.url, token: "private-test-token" };
+  const shim = createShim({ connect: () => ({}) });
+  const typed = (id) => ({
+    message: { id, sessionID: SESSION, role: "user" },
+    parts: [
+      { id: "p0", type: "text", text: "first" },
+      { id: "p1", type: "file", url: "file:///x" },
+      { id: "p2", type: "text", text: "context", synthetic: true },
+      { id: "p3", type: "text", text: "second" },
+    ],
+  });
+  const output = typed("msg_typed");
+  await shim.preUser(settings, { sessionID: SESSION }, output);
+  assert.deepEqual(seen[0].blocks, ["first", "second"]);
+  assert.equal(seen[0].session_id, SESSION);
+  assert.deepEqual(output.parts.map((part) => part.text ?? part.url),
+    ["<!-- +15m --> first", "file:///x", "context", "<!-- +15m --> second"]);
+  // The runner's own prompt passed its hooks before it reached the host.
+  const runner = typed("msg_abc_thalamus_v1_s");
+  await shim.preUser(settings, { sessionID: SESSION }, runner);
+  assert.equal(seen.length, 1);
+  assert.equal(runner.parts[0].text, "first");
+  // A route failure leaves the message as typed; a `refuse` hook refuses it.
+  answer = () => null;
+  const failed = typed("msg_failed");
+  await shim.preUser(settings, { sessionID: SESSION }, failed);
+  assert.equal(failed.parts[0].text, "first");
+  answer = () => ({ refused: "pre_user_unavailable" });
+  await assert.rejects(shim.preUser(settings, { sessionID: SESSION }, typed("msg_refused")),
+    (error) => error.code === "pre_user_unavailable");
+});

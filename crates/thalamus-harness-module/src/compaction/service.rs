@@ -353,6 +353,14 @@ pub trait Routes: Send + Sync {
     fn client(&self, provider: &str, project: Project<'_>) -> Client;
 }
 
+impl Compaction {
+    /// A module-level route to `provider` for `project`, the one Setup uses; step-transform
+    /// providers are reached on it too.
+    pub(crate) fn provider_client(&self, provider: &str, project: Project<'_>) -> Client {
+        self.routes.client(provider, project)
+    }
+}
+
 /// What a model step renders: the shim's view version and the edits it applies.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rendered {

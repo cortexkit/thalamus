@@ -267,9 +267,12 @@ export function createBridge({ env = process.env, now = () => performance.now(),
       if (sessionID !== undefined && sessionID !== null) observe("event", sessionID, { event });
       if (event?.type === "session.deleted") sessions.delete(sessionID);
     },
-    "chat.message"(input, output) {
+    async "chat.message"(input, output) {
       startAdmission(input?.sessionID);
-      if (sessions.get(input?.sessionID)?.runnerManaged === true) shim.message(settings, input, output);
+      if (sessions.get(input?.sessionID)?.runnerManaged === true) {
+        await shim.preUser(settings, input, output);
+        shim.message(settings, input, output);
+      }
       observe("chat.message", input?.sessionID, { input, output });
     },
     async "chat.params"(input, output) {

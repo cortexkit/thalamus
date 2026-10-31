@@ -294,7 +294,8 @@ fn role_describe_reply_is_pinned() {
             "max_bytes": {"default": 1048576, "maximum": 3145728},
             "steer_receipt": "confirm",
             "retention": {"max_seconds": 31536000, "delete_within_ms": 300000},
-            "extensions": ["harness.host_start"]
+            "extensions": ["harness.host_start"],
+            "step_hooks": ["pre_user"]
         })
     );
 }

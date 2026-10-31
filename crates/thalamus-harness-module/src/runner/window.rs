@@ -122,6 +122,14 @@ impl WindowIngest for std::sync::Weak<Runner> {
             .await
     }
 
+    async fn pre_user(
+        &self,
+        session: &str,
+        blocks: Vec<String>,
+    ) -> Result<Vec<String>, &'static str> {
+        WindowIngest::pre_user(&*self.upgrade().ok_or("shim_unavailable")?, session, blocks).await
+    }
+
     async fn hold(&self, session: &str, estimate: u64) -> Result<Value, &'static str> {
         self.upgrade()
             .ok_or("shim_unavailable")?
@@ -634,6 +642,21 @@ impl WindowIngest for Runner {
     }
     async fn cut(&self, session: &str) -> Result<Value, &'static str> {
         self.activate_cut(session).await
+    }
+    async fn pre_user(
+        &self,
+        session_ref: &str,
+        blocks: Vec<String>,
+    ) -> Result<Vec<String>, &'static str> {
+        self.pre_user_typed(session_ref, blocks)
+            .await
+            .map_err(|refusal| {
+                if refusal.code == "pre_user_unavailable" {
+                    "pre_user_unavailable"
+                } else {
+                    "shim_unavailable"
+                }
+            })
     }
     async fn ride(
         &self,

@@ -50,6 +50,7 @@ subc-transport = { workspace = true }
 subc-client-rs = { workspace = true }
 subc-os = { workspace = true }
 cortexkit-role-tool-provider = { workspace = true }
+cortexkit-role-step-transform-provider = { workspace = true }
 cortexkit-paths = { workspace = true }
 cortexkit-bus-naming = "=0.2.0"
 cortexkit-bus-nats = "=0.3.0"

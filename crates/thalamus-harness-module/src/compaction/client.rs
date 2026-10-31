@@ -196,6 +196,23 @@ impl Client {
         serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)
     }
 
+    /// A `step-transform-provider/v1` op on this provider's route. Its answer may come
+    /// bare or as the role reply `{"result": answer}`.
+    pub(crate) async fn step_transform<P: Serialize + Sync>(
+        &self,
+        method: &str,
+        params: &P,
+        budget: Duration,
+    ) -> Result<Value, Error> {
+        let answer: Value = self.call(method, params, budget).await?;
+        Ok(match answer {
+            Value::Object(mut object) if object.len() == 1 && object.contains_key("result") => {
+                object.remove("result").unwrap_or(Value::Null)
+            }
+            other => other,
+        })
+    }
+
     pub(crate) fn setup_bytes(request: &SetupRequest) -> Result<Vec<u8>, Error> {
         serde_json::to_vec(&OpRequest::new("compaction.setup", request))
             .map_err(|_| Error::Malformed)

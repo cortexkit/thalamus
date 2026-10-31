@@ -87,6 +87,7 @@ impl Runner {
                         .for_root(std::path::Path::new(&request.cwd))
                         .unwrap_or(provider);
                     let admitted = plan::fetch(&spec, &provider, &selected.scope).await?;
+                    self.admit_step_items(&spec, &request.cwd, None).await?;
                     Ok::<_, Refusal>((selected, spec, admitted))
                 };
                 let (selected, spec, admitted) =
@@ -183,6 +184,7 @@ impl Runner {
                     ended_reason: None,
                     head: true,
                     change: Default::default(),
+                    step_items: spec.step_items.clone(),
                 };
                 // A head Magic Context moved in starts numbering at its certified count,
                 // and its Setup need not wait for the window's start: the extension has

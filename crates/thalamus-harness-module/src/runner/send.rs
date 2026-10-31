@@ -621,6 +621,20 @@ impl Runner {
                 record = None;
             }
         }
+        // A prompt to a running session passes the plan's `pre_user` hooks before the
+        // record holding it is written, and only once: a retried send was answered from
+        // that record above.
+        let prompt = match &record {
+            Some(session) if !session.step_items.is_empty() => {
+                self.session_io_host(
+                    &session_ref,
+                    &mut _guard,
+                    self.pre_user_prompt(session, prompt, Some(delivery.as_str())),
+                )
+                .await??
+            }
+            _ => prompt,
+        };
         match record {
             None => {
                 self.admit(
@@ -800,6 +814,7 @@ impl Runner {
         let mut render_tags = false;
         let mut interactive = true;
         let limits = super::run_params::parse(&object)?;
+        let mut step_items = Vec::new();
         let (admitted, plan_identity) = match &plan {
             None => (None, None),
             Some(plan) => {
@@ -839,6 +854,13 @@ impl Runner {
                 let admitted = self
                     .session_io(session_ref, guard, plan::fetch(&spec, &provider, scope))
                     .await??;
+                self.session_io(
+                    session_ref,
+                    guard,
+                    self.admit_step_items(&spec, &project_root, None),
+                )
+                .await??;
+                step_items = spec.step_items.clone();
                 bootstrap.system = admitted.system.clone();
                 (Some(admitted), Some(spec.identity))
             }
@@ -1022,6 +1044,7 @@ impl Runner {
             head: head.is_some(),
             awaiting_adopt: head.is_some(),
             change: Default::default(),
+            step_items,
         };
         if head.is_some() {
             // Host start applies the plan and starts the host; it writes no message and

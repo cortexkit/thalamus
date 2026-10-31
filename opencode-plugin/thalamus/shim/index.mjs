@@ -3,6 +3,7 @@
 // in batches off the model step, and each step renders the cached window.
 import { failure, within } from "../transport.mjs";
 import { shimEnvelope, shimExchange } from "./transport.mjs";
+import { shimEnvelope as windowEnvelope } from "./neutral/transport.mjs";
 import { stockTitleSystem } from "../opencode-title.mjs";
 import { createWindow } from "./window.mjs";
 import { createPersistence } from "./persist.mjs";
@@ -243,6 +244,12 @@ function stepBudget(state, frame) {
     state.stepFinal = state.sentSteps >= limits.maxSteps;
   } else state.stepFinal = limits?.finalStep === true;
 }
+
+// The runner reserves ids for the prompts it hands the host: `_thalamus_v1_s` and
+// `_thalamus_v1_j` after OpenCode's own id.
+const RUNNER_INPUT_MARK = "_thalamus_v1_";
+// How long a typed message may wait for its pre_user hooks before it is stored as typed.
+export const PRE_USER_DEADLINE_MS = 3_000;
 
 export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDGET_MS, report = () => {},
   connect, numberParts, cleanModelText, exposeModelText, cost, postEvents, stateDirectory, persistence = createPersistence } = {}) {
@@ -602,6 +609,30 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
         const opened = state.tail.then(() => windowRun(settings, sessionID, null, state, null));
         state.tail = opened.catch((error) => { state.error = error; });
       }
+    },
+    // A message the person typed into the host passes the session's pre_user hooks
+    // before OpenCode stores it, so OpenCode's own store holds the result and the hooks
+    // run once. The runner's own prompts carry an id it reserved and passed them
+    // already. Block n is the n-th text part the person wrote; other parts are left as
+    // they are. Any failure leaves the message as typed, except a hook planned
+    // `refuse`, which refuses the message.
+    async preUser(settings, input, output) {
+      const info = output?.message;
+      if (typeof input?.sessionID !== "string" || info?.role !== "user" || !Array.isArray(output?.parts)) return;
+      if (typeof info.id === "string" && info.id.includes(RUNNER_INPUT_MARK)) return;
+      const parts = output.parts.filter((part) => part?.type === "text" && !part.synthetic && !part.ignored && typeof part.text === "string");
+      if (!parts.length) return;
+      const request = { ...windowEnvelope(input.sessionID), blocks: parts.map((part) => part.text), deadline_ms: PRE_USER_DEADLINE_MS };
+      let reply;
+      try {
+        reply = await shimExchange(settings, "/bridge/v4/shim/pre_user", request, JSON.stringify(request), now() + PRE_USER_DEADLINE_MS + 1_000, now);
+      } catch {
+        return;
+      }
+      if (reply?.refused === "pre_user_unavailable") throw failure("pre_user_unavailable");
+      const blocks = reply?.blocks;
+      if (!Array.isArray(blocks) || blocks.length !== parts.length || !blocks.every((block) => typeof block === "string")) return;
+      parts.forEach((part, index) => { part.text = blocks[index]; });
     },
     cacheParams: (input, output) => rides.params(input, output),
     // The system hook can precede /bridge/v2/admit's reply. Retain its system

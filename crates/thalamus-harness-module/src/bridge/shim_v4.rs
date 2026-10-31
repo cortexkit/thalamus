@@ -63,6 +63,11 @@ pub const CHUNK: &str = "/bridge/v4/shim/chunk";
 pub const WATCH: &str = "/bridge/v4/shim/watch";
 pub const RIDE: &str = "/bridge/v4/shim/ride";
 pub const EVENTS: &str = "/bridge/v4/shim/events";
+/// A message the person typed into the host, passed through the session's `pre_user`
+/// hooks before the host stores it.
+pub const PRE_USER: &str = "/bridge/v4/shim/pre_user";
+/// The most text blocks a typed message may name to `PRE_USER`.
+const MAX_PRE_USER_BLOCKS: usize = 256;
 pub const MAX_MESSAGE_BYTES: u64 = 256 * 1024 * 1024;
 pub const CHUNK_BYTES: usize = 1024 * 1024 - 4096;
 /// The message id the plugin binds an uploaded `steps` array to on the chunk route.
@@ -360,6 +365,15 @@ pub trait WindowIngest: Send + Sync {
     /// Rebuild opportunities never make an otherwise usable view unavailable.
     async fn ride(&self, _session: &str, _request: RewriteRide) -> Result<Value, &'static str> {
         Ok(json!({"nothing":true}))
+    }
+    /// A typed message's text blocks after the session's `pre_user` hooks. An ingest
+    /// without hooks returns them unchanged.
+    async fn pre_user(
+        &self,
+        _session: &str,
+        blocks: Vec<String>,
+    ) -> Result<Vec<String>, &'static str> {
+        Ok(blocks)
     }
     /// The session record's lifetime facts for the tool gate, read without its
     /// transcript; `Ok(None)` when no record exists. An ingest that cannot answer
@@ -751,6 +765,31 @@ impl Transport {
                 match tokio::time::timeout(budget, ingest.ride(session, request)).await {
                     Ok(Ok(answer)) => Ok(answer),
                     _ => Ok(json!({"nothing":true})),
+                }
+            }
+            PRE_USER => {
+                let blocks: Vec<String> = serde_json::from_value(value["blocks"].clone())
+                    .map_err(|_| "invalid_request")?;
+                let deadline = value["deadline_ms"].as_u64().ok_or("invalid_request")?;
+                if blocks.len() > MAX_PRE_USER_BLOCKS || deadline == 0 || deadline > 10_000 {
+                    return Err("invalid_request");
+                }
+                match tokio::time::timeout(
+                    Duration::from_millis(deadline),
+                    ingest.pre_user(session, blocks),
+                )
+                .await
+                {
+                    Ok(Ok(blocks)) => Ok(json!({"blocks": blocks})),
+                    // A hook planned `refuse` was unavailable: the host must not store the
+                    // message as typed.
+                    Ok(Err("pre_user_unavailable")) => {
+                        Ok(json!({"refused": "pre_user_unavailable"}))
+                    }
+                    Ok(Err(error)) => Err(error),
+                    // The module's own hook calls are bounded by their budgets; a deadline
+                    // passed here leaves the message as typed.
+                    Err(_) => Ok(json!({"blocks": null})),
                 }
             }
             "/bridge/v4/shim/hold" => {

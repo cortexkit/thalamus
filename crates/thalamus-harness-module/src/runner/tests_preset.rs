@@ -227,9 +227,9 @@ async fn a_preset_less_plan_runs_a_step() {
 }
 
 #[tokio::test]
-async fn step_transform_item_preset_is_still_refused_by_field() {
-    // Hooks are undeclared, so every step transform is refused as a list; a preset-less
-    // one is refused by that same field, never by the item's `preset`.
+async fn a_step_transform_item_without_subscriptions_is_refused_by_its_index() {
+    // A planned item carries its frozen subscriptions; one without them is malformed,
+    // whether or not it names a preset, and is refused before anything is fetched.
     for preset in [Some("worker"), None] {
         let f = fixture();
         let mut plan = worker_plan();
@@ -244,7 +244,7 @@ async fn step_transform_item_preset_is_still_refused_by_field() {
         assert_eq!(refusal.code, errors::INVALID_PARAMS);
         assert_eq!(
             refusal.detail.unwrap()["field"],
-            "plan.step_transform_items",
+            "plan.step_transform_items[0]",
             "{preset:?}"
         );
         assert_eq!(f.sessions_written(), 0);

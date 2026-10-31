@@ -103,6 +103,8 @@ pub struct PlanSpec {
     /// without a compaction provider. Frozen with the plan.
     pub render_tags: bool,
     pub interactive: bool,
+    /// The plan's step-transform items, checked against their providers at admission.
+    pub(crate) step_items: Vec<super::step_transform::StepItem>,
 }
 
 /// What a plan admits to: the joined system text, one module-named native-tool
@@ -417,14 +419,7 @@ impl PlanSpec {
         // `check_plan` above refuses `render_tags: true` to a runner without `tags`.
         // This runner tags every session, so the member needs no compaction provider.
         let compaction = compaction_item(plan, composition, render_tags)?;
-        let steps = plan
-            .get("step_transform_items")
-            .and_then(Value::as_array)
-            .ok_or_else(|| invalid("plan.step_transform_items"))?;
-        if !steps.is_empty() {
-            // Hooks are not declared, so no step transform could ever run.
-            return Err(invalid("plan.step_transform_items"));
-        }
+        let step_items = super::step_transform::decode(plan)?;
         // `tool-provider/v1` §3 takes a catalog request's `preset` as optional, so items
         // name one or none. A preset-less `system_text` item is checked against the daemon
         // catalog before any fetch ([`fetch`]).
@@ -467,6 +462,7 @@ impl PlanSpec {
             compaction,
             render_tags,
             interactive,
+            step_items,
         })
     }
 

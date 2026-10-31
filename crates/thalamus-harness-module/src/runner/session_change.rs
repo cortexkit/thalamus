@@ -103,6 +103,9 @@ pub(crate) struct PendingPlan {
     pub baseline: Baseline,
     #[serde(default)]
     pub senders: Vec<PlanSender>,
+    /// The new plan's step-transform items.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_items: Vec<super::step_transform::StepItem>,
     /// Whether applying it changes the host's tools, and so restarts the host.
     pub tools_changed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,6 +326,12 @@ impl Runner {
                 plan::fetch(&spec, &provider, &scope),
             )
             .await??;
+        self.session_io_host(
+            &session_ref,
+            &mut guard,
+            self.admit_step_items(&spec, &session.project_root, session.project_id()),
+        )
+        .await??;
         let senders = super::delivery::validate_senders(&request.plan)?;
         // The fetch ran without the session's guard: start again from its record.
         let Some(mut session) = self.owned(binding)? else {
@@ -357,6 +366,7 @@ impl Runner {
             tools: admitted.tools.clone(),
             baseline: admitted.baseline.clone(),
             senders,
+            step_items: spec.step_items.clone(),
             tools_changed,
             failure: None,
             required: request.required(),
@@ -620,6 +630,7 @@ impl Runner {
         super::rich_ui::freeze(&mut session.frozen, pending.rich_ui.as_ref());
         session.plan_identity = Some(pending.plan_identity.clone());
         session.senders = pending.senders.clone();
+        session.step_items = pending.step_items.clone();
         // Later Setups describe the plan in effect.
         if let (Some(compaction), Some(composition)) = (
             session.compaction.as_mut(),

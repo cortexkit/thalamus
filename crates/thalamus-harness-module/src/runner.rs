@@ -46,6 +46,7 @@ mod send;
 mod session_change;
 mod session_lock;
 mod step_events;
+mod step_transform;
 pub(crate) mod store;
 mod structured;
 mod subscribe;
@@ -326,6 +327,9 @@ pub fn serves(method: &str, _params: Option<&Value>) -> bool {
     OPS.contains(&method) || UNSERVED_OPS.contains(&method) || method == HOST_START_EXTENSION
 }
 
+/// The step-transform hooks this runner calls (`role.describe.step_hooks`).
+pub const STEP_HOOKS: &[&str] = &["pre_user"];
+
 /// The `role.describe` answer: a build-level description, the same for every session.
 pub fn describe() -> Value {
     describe_with(host::RunLimitSupport::default())
@@ -349,6 +353,10 @@ pub fn served_describe() -> Value {
 pub fn describe_with(limits: host::RunLimitSupport) -> Value {
     let mut value = serde_json::to_value(describe_contract(limits)).expect("role.describe is JSON");
     value["extensions"] = json!([HOST_START_EXTENSION]);
+    // The step-transform hooks this runner calls for every session: `pre_user`, on every
+    // prompt it writes and every message a person types into its host. A planner adds
+    // a step item only when each hook it subscribes is listed here.
+    value["step_hooks"] = json!(STEP_HOOKS);
     value
 }
 
@@ -646,6 +654,10 @@ pub(crate) struct SessionRecord {
     /// inline would grow each of those futures.
     #[serde(default, skip_serializing_if = "session_change::ChangeState::is_empty")]
     pub change: Box<session_change::ChangeState>,
+    /// The plan's step-transform items in effect; each prompt passes their `pre_user`
+    /// hooks before it is written. Absent when the plan has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) step_items: Vec<step_transform::StepItem>,
 }
 impl SessionRecord {
     fn project_id(&self) -> Option<&str> {

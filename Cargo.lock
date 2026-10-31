@@ -452,6 +452,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-role-step-transform-provider"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3077cc319f069ab37713ef96a52fae682f551c949c3d712a5690cf30fe62845"
+dependencies = [
+ "cortexkit-role-llm-runner",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cortexkit-role-tool-provider"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2281,6 +2292,7 @@ dependencies = [
  "cortexkit-role-agent-data",
  "cortexkit-role-llm-runner",
  "cortexkit-role-routing",
+ "cortexkit-role-step-transform-provider",
  "cortexkit-role-tool-provider",
  "cortexkit-store",
  "cortexkit-store-types",
