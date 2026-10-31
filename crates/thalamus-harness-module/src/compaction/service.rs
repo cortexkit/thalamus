@@ -598,6 +598,29 @@ impl Compaction {
         self.render_window(lin, record, true)
     }
 
+    /// Fetches and applies the view Setup named as due, if it isn't applied yet, so
+    /// the window's next render carries it. A window session renders its steps in the
+    /// plugin from the view the open or watch delivered; no step reaches
+    /// [`Compaction::step`], so this is where the due view is applied for it. False
+    /// means the view could not be applied, and no step may render without it.
+    pub(crate) async fn apply_window_due_view(
+        &self,
+        input: StepInput<'_>,
+        record: &SessionCompaction,
+    ) -> Result<bool, crate::Error> {
+        let Some(due) = record
+            .setup
+            .as_ref()
+            .and_then(|setup| setup.view_due.clone())
+        else {
+            return Ok(true);
+        };
+        let engine = self.engine(input.lin.session_ref)?;
+        let client = self.routes.client(&record.item.provider, input.project);
+        self.apply_due_view(&engine, &input.lin, &client, &due)
+            .await
+    }
+
     fn render_window(
         &self,
         lin: Lineage<'_>,

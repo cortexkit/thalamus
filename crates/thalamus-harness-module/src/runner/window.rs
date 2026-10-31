@@ -272,10 +272,42 @@ impl Runner {
         // reports the history OpenCode held, so a view's edits name messages the store
         // can't find yet. The open answers without a view and says it is pending; the
         // plugin sends that batch, opens again, and renders the view before the step.
-        let view_pending = session.compaction.is_some()
+        let mut view_pending = session.compaction.is_some()
             && !setup_held
             && session.head
             && !self.host_captured(session_ref, &session);
+        // A view Setup named as due must be applied before any render: without it the
+        // window would render only Setup's initial view in front of the whole history.
+        if let (Some(compaction), Some(record), false, false) = (
+            self.compaction(),
+            session.compaction.as_ref(),
+            setup_held,
+            view_pending,
+        ) {
+            let source = self
+                .compaction_source(session_ref, &session)
+                .map_err(unreadable!())?;
+            let project_root = super::canonical_root(std::path::Path::new(&session.project_root))
+                .map_err(|_| "project_root_unresolved")?;
+            let applied = compaction
+                .apply_window_due_view(
+                    crate::compaction::service::StepInput {
+                        lin: super::compaction::lineage_of(session_ref, &session, source.as_ref()),
+                        project: crate::compaction::service::Project {
+                            root: &project_root,
+                            id: session.project_id(),
+                        },
+                    },
+                    record,
+                )
+                .await
+                .map_err(unreadable!())?;
+            if !applied {
+                tracing::warn!(target: "thalamus-harness.compaction", session = session_ref,
+                    "the view Setup named as due is not applied; the window waits for it");
+                view_pending = true;
+            }
+        }
         if let (Some(compaction), Some(mut record), false, false) = (
             self.compaction(),
             session.compaction.clone(),

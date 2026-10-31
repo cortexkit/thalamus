@@ -2707,3 +2707,30 @@ async fn committed_view_wakes_window_watch_without_a_model_step() {
         .to_string()
         .contains("summary v1"));
 }
+
+/// A window session renders its steps in the plugin from the view its open delivers, and
+/// no step reaches the compaction step path. So the open fetches and applies a view
+/// Setup named as due before it renders; one it can't apply leaves the view pending
+/// rather than rendering `initial` in front of the whole history.
+#[tokio::test]
+async fn the_window_open_applies_a_due_view_or_leaves_it_pending() {
+    use crate::bridge::shim_v4::WindowIngest;
+    let h = hosted();
+    h.admit().await;
+    let view = h.summary_view(2, 1, false).await;
+    mark_view_due(&h, &view);
+    let key = h.session_ref();
+    let pending = h.f.runner.open(&key).await.expect("the open was refused");
+    assert_eq!(pending.fields["view_pending"], true, "{:?}", pending.fields);
+    assert!(!json!(pending.fields).to_string().contains("summary v2"));
+    h.mc.views.lock().unwrap().insert(2, view);
+    let opened = h.f.runner.open(&key).await.expect("the open was refused");
+    assert_eq!(opened.fields["view_pending"], false, "{:?}", opened.fields);
+    assert!(
+        json!(opened.fields["view"])
+            .to_string()
+            .contains("summary v2"),
+        "the open's view lacks the due view: {}",
+        opened.fields["view"]
+    );
+}
