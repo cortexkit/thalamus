@@ -189,7 +189,8 @@ pub struct LostFloors {
 
 /// A refused or failed Setup: how the run that needed it ends.
 /// A Setup the provider refused as invalid (`invalid_params`). The same request would be
-/// refused again, so it settles for its lineage and is never resent.
+/// refused again, so the refusal is final for this lineage and the request is not sent
+/// again; the lineage keeps the refusal as its Setup outcome.
 pub(crate) const SETUP_REFUSED_BY_PROVIDER: &str = "provider_refused";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
