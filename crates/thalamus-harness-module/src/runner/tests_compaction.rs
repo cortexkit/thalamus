@@ -850,10 +850,10 @@ fn mark_view_due(h: &Hosted, view: &CompactionView) {
         .setup
         .as_mut()
         .unwrap()
-        .view_due = Some(crate::compaction::service::ViewDue {
-        version: view.view_version,
-        digest: view.digest.clone(),
-    });
+        .view_due = Some(crate::compaction::service::ViewDue::new(
+        view.view_version,
+        view.digest.clone(),
+    ));
     h.f.runner
         .store
         .write(&key, |tx| tx.put_session(&session, 0))
@@ -898,6 +898,82 @@ async fn a_due_view_is_fetched_and_applied_before_the_step_renders() {
             .filter(|c| c["method"] == "view.get")
             .count(),
         1
+    );
+}
+
+/// A plan change that only lists different tools keeps the compaction item's provider,
+/// preset, params and tag rendering, so it is accepted, and it carries the new
+/// composition for later Setups. A different preset is still refused by name.
+#[tokio::test]
+async fn a_tool_change_is_not_a_compaction_change() {
+    let h = hosted();
+    h.admit().await;
+    let mut tools = plan();
+    tools["composition"]["providers"][0]["tools"][0]["capabilities"]
+        .as_array_mut()
+        .unwrap()
+        // Capabilities are listed in bytewise order, and this one sorts first.
+        .insert(0, json!("aft:extra/v1"));
+    // The plan states its composition's digest, so the changed list states a new one.
+    tools["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &tools["composition"]
+    )
+    .unwrap());
+    h.f.call(
+        &owner(),
+        "session.refresh",
+        json!({"plan": tools, "policy": "on_prefix_rebuild", "generation": 1}),
+    )
+    .await
+    .expect("a change of tools alone is accepted");
+    let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
+    assert_eq!(
+        session
+            .change
+            .pending
+            .unwrap()
+            .compaction_composition
+            .as_ref(),
+        tools["composition"].as_object()
+    );
+    let mut preset = plan();
+    preset["compaction_item"]["preset"] = json!("another");
+    let error =
+        h.f.call(
+            &owner(),
+            "session.refresh",
+            json!({"plan": preset, "policy": "on_prefix_rebuild", "generation": 2}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.detail.unwrap()["problem"], "fixed_member_changed");
+}
+
+/// Setup asks for due views with the runner's wait bound, and a ready answer that names
+/// one is recorded with the session's Setup, so its steps hold for that view.
+#[tokio::test]
+async fn setup_asks_for_due_views_and_records_the_one_named() {
+    let h = hosted();
+    let digest = "a".repeat(64);
+    *h.mc.setup.lock().unwrap() = Some(json!({"answer":"ready",
+        "initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},
+            "replacement":[{"info":{"role":"user"},"parts":[{"type":"text","text":"memory head"}]}]},
+        "view_due":{"version":2,"digest":digest}}));
+    h.admit().await;
+    let setups: Vec<_> =
+        h.mc.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c["method"] == "compaction.setup")
+            .map(|c| c["params"]["view_due_max_ms"].clone())
+            .collect();
+    assert_eq!(setups, [json!(crate::compaction::service::VIEW_DUE_MAX_MS)]);
+    let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
+    let setup = session.compaction.unwrap().setup.unwrap();
+    assert_eq!(
+        setup.view_due,
+        Some(crate::compaction::service::ViewDue::new(2, digest))
     );
 }
 

@@ -106,19 +106,13 @@ pub struct Setup {
     pub view_due: Option<ViewDue>,
 }
 
-/// The view a Setup answer named as due: its version and the view's own digest.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ViewDue {
-    pub version: u64,
-    pub digest: String,
-}
+/// The view a Setup answer named as due, and the run-ending reason when it does not apply.
+pub use super::contract::setup::{ViewDue, VIEW_DUE_UNAPPLIED};
 
 /// How long a model step waits for a due view to be fetched and applied. Setup asks the
-/// provider for this bound, so it never names a view the runner would not wait for.
+/// provider for due views with this bound, so it never names one the runner would not
+/// wait for.
 pub const VIEW_DUE_MAX_MS: u64 = 30_000;
-
-/// The step refusal, and run-ending reason, when a due view did not apply in time.
-pub const VIEW_DUE_UNAPPLIED: &str = "view_due_unapplied";
 
 /// A moved session's adoption cut: its lineage starts at `message_count`, and
 /// `session.head.cut` reports `head_cut`, the last message the move folded.
@@ -1330,11 +1324,10 @@ impl Compaction {
                     (self.clock)(),
                 )
                 .with_item(record.item.preset.clone(), params.clone())
-                .with_model_details(
-                    input.variant.map(str::to_owned),
-                    window,
-                    output,
-                );
+                .with_model_details(input.variant.map(str::to_owned), window, output)
+                // A moved session's prepared window can be too large for one Setup reply,
+                // so the provider may publish it as a view and name it due instead.
+                .with_view_due_max_ms(VIEW_DUE_MAX_MS);
                 if let Some(lineage) = input.lineage {
                     request = request.with_lineage(lineage);
                 }
@@ -1487,7 +1480,7 @@ impl Compaction {
             cache_ttl: answer.cache_ttl().cloned(),
             ceiling: answer.ceiling().cloned(),
             adoption,
-            view_due: None,
+            view_due: answer.view_due().cloned(),
         })
     }
 }

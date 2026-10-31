@@ -115,6 +115,29 @@ pub(crate) struct PendingPlan {
     /// change applies carry it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
+    /// The new plan's composition, which the compaction item carries to every later
+    /// Setup. Only the item's provider, preset, params and tag rendering are fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_composition: Option<Map<String, Value>>,
+}
+
+/// Whether two compaction items agree on what a session keeps for its life: the
+/// provider, its preset and params, and whether tags are rendered. The composition is
+/// not one of them: it lists every provider's tools, which a change may replace.
+fn same_fixed_members(
+    new: Option<&crate::compaction::service::Item>,
+    current: Option<&crate::compaction::service::Item>,
+) -> bool {
+    match (new, current) {
+        (None, None) => true,
+        (Some(new), Some(current)) => {
+            new.provider == current.provider
+                && new.preset == current.preset
+                && new.params == current.params
+                && new.render_tags == current.render_tags
+        }
+        _ => false,
+    }
 }
 
 /// A failed restart attempt for the pending change. The runner relaunches the host on the
@@ -266,7 +289,7 @@ impl Runner {
         let interactive = self
             .store
             .snapshot(&session_ref, |tx| tx.commands_interactive())?;
-        if spec.compaction.as_ref() != current_compaction
+        if !same_fixed_members(spec.compaction.as_ref(), current_compaction)
             || spec.render_tags != session.render_tags
             || interactive.is_some_and(|interactive| interactive != spec.interactive)
         {
@@ -338,6 +361,10 @@ impl Runner {
             failure: None,
             required: request.required(),
             rich_ui: admitted.rich_ui.clone(),
+            compaction_composition: spec
+                .compaction
+                .as_ref()
+                .map(|item| item.composition.clone()),
         };
         let run_in_progress = !self.quiescent(&session_ref);
         let applies_from_next_run = ready(&session, &pending);
@@ -585,6 +612,13 @@ impl Runner {
         super::rich_ui::freeze(&mut session.frozen, pending.rich_ui.as_ref());
         session.plan_identity = Some(pending.plan_identity.clone());
         session.senders = pending.senders.clone();
+        // Later Setups describe the plan in effect.
+        if let (Some(compaction), Some(composition)) = (
+            session.compaction.as_mut(),
+            pending.compaction_composition.as_ref(),
+        ) {
+            compaction.item.composition = composition.clone();
+        }
         let generations = (session.baseline.accepted_generation, pending.generation);
         let rungs = session.baseline.rungs.clone();
         let capabilities = session.baseline.session_capabilities.clone();
