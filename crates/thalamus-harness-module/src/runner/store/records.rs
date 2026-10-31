@@ -328,9 +328,14 @@ impl Tx<'_> {
                 message,
                 message["info"]["time"]["completed"].is_number(),
             )?;
-        } else {
+        } else if !message["info"]["role"].is_null() {
             self.forget_pending_native(mid)?;
         }
+        // A report carrying only one of a message's parts (a tool part's update, with
+        // no role) says nothing about whether the message has finished. OpenCode keeps
+        // updating a running call's title and metadata, so forgetting here would drop the
+        // fence of an assistant still running and let a later message take its ordinal
+        // ahead of it.
         Ok(())
     }
 
