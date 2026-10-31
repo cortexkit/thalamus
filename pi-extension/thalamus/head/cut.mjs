@@ -31,6 +31,25 @@ export function newestCompaction(manager) {
   return null;
 }
 
+// `details.cortexkit_checkpoint` on the in-effect compaction entry (the newest on Pi's
+// current leaf path), whoever wrote it. A head Magic Context moved in from standalone
+// carries its adoption cut there; the module starts the head's numbering at it.
+export function movedCheckpoint(manager) {
+  const visited = new Set();
+  let id = manager.getLeafId();
+  while (id !== null && id !== undefined && !visited.has(id)) {
+    visited.add(id);
+    const entry = manager.getEntry(id);
+    if (!entry) break;
+    if (entry.type === "compaction") {
+      const checkpoint = entry.details?.cortexkit_checkpoint;
+      return checkpoint && typeof checkpoint === "object" ? checkpoint : null;
+    }
+    id = entry.parentId;
+  }
+  return null;
+}
+
 export function createCut({ connection, window, deadlineMs = CUT_DEADLINE_MS, onError = () => {} }) {
   let ready = null;
   let activated = null;

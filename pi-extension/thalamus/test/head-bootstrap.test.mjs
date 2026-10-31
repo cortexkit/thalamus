@@ -82,7 +82,7 @@ test("supported_versions_attach_with_project_metadata_without_persona", async ()
     const f = fixture({ version });
     await Promise.all([f.start(), f.start()]);
     assert.deepEqual(f.opens, [{ session_id: "person-session", session_file: "/project/person-session.jsonl", cwd: "/project",
-      pi_version: version, newest_compaction: null, model: { provider: "test", id: "test-model", api: "test-api", context_window: 100_000, max_output_tokens: 16_000 } }]);
+      pi_version: version, newest_compaction: null, moved_checkpoint: null, model: { provider: "test", id: "test-model", api: "test-api", context_window: 100_000, max_output_tokens: 16_000 } }]);
     assert.equal(f.head.session("person-session").initial, f.initial);
     assert.equal(f.connections(), 1);
     assert.equal(f.notices.length, 0);

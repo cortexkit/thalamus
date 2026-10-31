@@ -69,6 +69,11 @@ pub struct OpenRequest {
     /// one Pi appended is confirmed, one it never appended is rolled back.
     #[serde(default)]
     pub newest_compaction: Option<crate::runner::pi_cut::CompactionReport>,
+    /// `details.cortexkit_checkpoint` on the in-effect compaction entry, whoever wrote
+    /// it. A head Magic Context moved in from standalone carries its adoption cut here,
+    /// and the session's first open starts numbering at it.
+    #[serde(default)]
+    pub moved_checkpoint: Option<serde_json::Value>,
 }
 
 impl OpenRequest {

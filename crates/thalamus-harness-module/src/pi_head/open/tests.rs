@@ -850,3 +850,31 @@ async fn a_model_picked_in_pi_becomes_the_sessions_model() {
         json!({"provider":"test","model":"third-model"})
     );
 }
+
+/// A head Magic Context moved in reports its certified checkpoint on first open, and
+/// the session's window starts at that count, so its first message takes it. A
+/// checkpoint written for another session is a fork's copy and anchors nothing.
+#[tokio::test]
+async fn a_moved_pi_head_starts_numbering_at_its_certified_count() {
+    let f = fixture();
+    let head_cut = json!({"mid":"entry-017","digest":"d".repeat(64),"written_at":7});
+    let mut moved = payload("pi-moved");
+    moved["moved_checkpoint"] = json!({"tag_checkpoint":40,"session":"pi-moved",
+        "message_count":5,"head_cut":head_cut});
+    let (_, reply) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, moved)
+        .await;
+    assert_ne!(reply["accepted"], false, "{reply}");
+    let first = |session: &str| f.endpoint.runner.window_start_for_test(&reference(session));
+    assert_eq!(first("pi-moved"), (5, Some(5)));
+    let mut fork = payload("pi-fork");
+    fork["moved_checkpoint"] = json!({"tag_checkpoint":40,"session":"pi-moved",
+        "message_count":5,"head_cut":head_cut});
+    let (_, reply) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, fork)
+        .await;
+    assert_ne!(reply["accepted"], false, "{reply}");
+    assert_eq!(first("pi-fork"), (0, None));
+}

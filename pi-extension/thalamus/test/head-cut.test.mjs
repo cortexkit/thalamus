@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createCut, newestCompaction } from "../head/cut.mjs";
+import { createCut, movedCheckpoint, newestCompaction } from "../head/cut.mjs";
 import { FakeSessionManager, message } from "./fake-pi.mjs";
 
 const successor = { lineage: "line-2", first_ordinal: 1, view: { view_version: 3, edits: [] } };
@@ -93,4 +93,18 @@ test("newest_compaction_reports_only_thalamus_entries_on_the_leaf_path", () => {
   append(manager, draft, "c1");
   manager.append(message("m2", "c1", "user", "later"));
   assert.deepEqual(newestCompaction(manager), { cut_id: "cut-1", entry_id: "c1" });
+});
+
+test("moved_checkpoint_reads_only_the_in_effect_compaction", () => {
+  const manager = new FakeSessionManager([message("m0")]);
+  assert.equal(movedCheckpoint(manager), null);
+  const key = { tag_checkpoint: 40, session: "s", message_count: 12,
+    head_cut: { mid: "folded", digest: "d".repeat(64), written_at: 7 } };
+  append(manager, { type: "compaction", summary: "moved", firstKeptEntryId: null,
+    details: { cortexkit: { legacy: true }, cortexkit_checkpoint: key } }, "moved");
+  manager.append(message("m1", "moved", "user", "after the move"));
+  assert.deepEqual(movedCheckpoint(manager), key);
+  // A later compaction without the member is the one in effect: nothing to report.
+  append(manager, { type: "compaction", summary: "pi's own", firstKeptEntryId: null }, "later");
+  assert.equal(movedCheckpoint(manager), null);
 });
