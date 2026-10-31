@@ -164,6 +164,8 @@ fn wake_on_outcome(wake: Arc<tokio::sync::Notify>) -> thalamus_harness::ledger::
 pub const GROUPS: &[&str] = &[
     groups::OUTPUT_REFS,
     groups::APP_READERS,
+    groups::SENDER_SUCCESSION,
+    groups::READ_DISPLAY_FACTS,
     groups::CALL_IDENTITY,
     groups::TRANSCRIPT_READS,
     groups::HOST_HISTORY,
@@ -280,6 +282,8 @@ pub const GROUPS_PI: &[&str] = &[
     groups::HOST_HISTORY,
     groups::HISTORY_DISPLAY,
     groups::APP_READERS,
+    groups::SENDER_SUCCESSION,
+    groups::READ_DISPLAY_FACTS,
 ];
 pub const OPS_PI: &[&str] = &[
     ops::ROLE_DESCRIBE,

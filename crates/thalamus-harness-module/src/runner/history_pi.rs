@@ -376,9 +376,9 @@ impl Runner {
             (to - from) as usize,
             MAX_BYTES_MAXIMUM as usize,
             media,
-            // History entries carry no stamp; a display row takes its run's stamp in
-            // the display encoding.
-            false,
+            // History entries carry no stamp or display facts; a display row takes its
+            // run's stamp in the display encoding.
+            super::read::ReadOptions::default(),
         )?;
         let page: Value =
             serde_json::from_str(&page).map_err(|_| Refusal::transient("window page unavailable"))?;

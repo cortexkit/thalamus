@@ -264,5 +264,8 @@ pub(super) fn plan_readers(object: &Map<String, Value>) -> Result<Option<Vec<Str
 }
 
 pub(super) fn validate_senders(plan: &Map<String, Value>) -> Result<Vec<PlanSender>, Refusal> {
+    // Before the ordinary check, so a refusal names the particular `succeeds` member.
+    cortexkit_role_llm_runner::sender_succession::check_plan(plan, super::GROUPS)
+        .map_err(Refusal::invalid)?;
     order::plan_senders(plan).map_err(Refusal::invalid)
 }
