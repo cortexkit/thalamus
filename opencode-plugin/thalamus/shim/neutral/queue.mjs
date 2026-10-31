@@ -30,7 +30,13 @@ export function stampRender(step, copy = step) {
 // The hook hands over references, not copies. Only the drain measures messages,
 // builds bounded batches, or asks the window to replay a discarded suffix.
 export function createQueue({ client, acknowledge = () => {}, push = () => {}, cost = null,
-  messageID, modelDigest, parentMid, schedule = setImmediate, retryMs = 100 }) {
+  messageID, modelDigest, parentMid, editOf, schedule = setImmediate, retryMs = 100 }) {
+  // A harness whose journal edits earlier messages (Pi's context_edit) names the edit in
+  // force for each message it reports; the module applies it before storing the message.
+  const editField = (message) => {
+    const edit = editOf?.(message);
+    return edit ? { edit } : {};
+  };
   let bounds = { queue_bytes: QUEUE_BYTES, queue_messages: QUEUE_MESSAGES,
     chunk_bytes: CHUNK_BYTES, max_message_bytes: MAX_MESSAGE_BYTES };
   let cursor = null;
@@ -161,7 +167,8 @@ export function createQueue({ client, acknowledge = () => {}, push = () => {}, c
               // digest describes what the module will store for them.
               ...(entry.live === true || entry.point_read === true ? {} : { model_digest: entry.model_digest ?? modelDigest(message) }),
               tags: entry.tags ?? [],
-              ...(typeof entry.tag_rendered === "boolean" ? { tag_rendered: entry.tag_rendered } : {}), message };
+              ...(typeof entry.tag_rendered === "boolean" ? { tag_rendered: entry.tag_rendered } : {}),
+              ...editField(message), message };
             if (raw.length > bounds.max_message_bytes) {
               if (bounded.length) break;
               bounded.push({ item: { ...item, message: undefined, message_bytes: raw.length }, raw: null });

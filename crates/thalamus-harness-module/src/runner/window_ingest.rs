@@ -38,6 +38,11 @@ impl Runner {
         if session.parked {
             return Err("host_parked");
         }
+        if session.harness == "pi" {
+            for message in &mut batch.messages {
+                pi_served(message)?;
+            }
+        }
         if batch.resync.is_some() {
             let ack = self
                 .resync_window(session_ref, session, &batch, guard)
@@ -154,6 +159,7 @@ impl Runner {
                 mid,
                 digest: store::transcript::digest(&message),
                 model_digest: None,
+                edit: None,
                 message,
                 tags: vec![],
                 tag_rendered: None,
@@ -961,5 +967,81 @@ mod adoption_tests {
         assert!(marker_key_adoption(&marker(no_cut), "ses_me").is_none());
         let plain = json!({"info":{"id":"m","role":"user"},"parts":[{"type":"text","text":"hi"}]});
         assert!(marker_key_adoption(&plain, "ses_me").is_none());
+    }
+}
+
+/// A Pi entry as the runner stores and serves it: the entry with the active path's last
+/// `context_edit` of it applied, the replacement content standing in for its own (or
+/// removed, for a null replacement). That body, not the journal line, is what its parts,
+/// tags and digest describe, and what the model sees. An unedited entry is unchanged.
+fn pi_served(message: &mut crate::bridge::shim_v4::Message) -> Result<(), &'static str> {
+    use cortexkit_role_llm_runner::serializer_profile::{pi_served_body, PiEdit};
+    let Some(edit) = message.edit.take() else {
+        return Ok(());
+    };
+    if message.live
+        || message.point_read
+        || edit["type"] != "context_edit"
+        || edit["targetId"].as_str() != Some(message.mid.as_str())
+    {
+        return Err("invalid_message");
+    }
+    let applied = if edit["replacement"].is_null() {
+        PiEdit::Removed
+    } else {
+        PiEdit::Replaced(&edit["replacement"])
+    };
+    let served = pi_served_body(&message.message, applied).map_err(|_| "invalid_message")?;
+    message.digest = store::transcript::digest(&served);
+    message.message = served;
+    message.model_digest = None;
+    Ok(())
+}
+
+#[cfg(test)]
+mod pi_served_tests {
+    use super::*;
+    use crate::bridge::shim_v4::Message;
+
+    fn reported(entry: Value, edit: Option<Value>) -> Message {
+        Message {
+            mid: entry["id"].as_str().unwrap().to_owned(),
+            live: false,
+            point_read: false,
+            tag_rendered: None,
+            digest: store::transcript::digest(&entry),
+            model_digest: None,
+            edit,
+            tags: vec![],
+            message: entry,
+        }
+    }
+
+    fn user(id: &str, text: &str) -> Value {
+        json!({"type": "message", "id": id, "parentId": null, "timestamp": "2026-10-31T10:00:00.000Z",
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
+    }
+
+    /// The module stores what the model sees: the entry with its last edit applied, and
+    /// the digest of that body, so a read back from the journal under the same edit
+    /// matches it.
+    #[test]
+    fn a_pi_entry_is_stored_with_its_last_edit_applied() {
+        let edit = json!({"type": "context_edit", "id": "e", "parentId": "u", "targetId": "u",
+            "replacement": {"content": [{"type": "text", "text": "edited"}]}});
+        let mut message = reported(user("u", "original"), Some(edit));
+        pi_served(&mut message).unwrap();
+        assert_eq!(message.message, user("u", "edited"));
+        assert_eq!(message.digest, store::transcript::digest(&user("u", "edited")));
+        assert!(message.edit.is_none());
+
+        let mut plain = reported(user("p", "plain"), None);
+        pi_served(&mut plain).unwrap();
+        assert_eq!(plain.message, user("p", "plain"), "an unedited entry is stored as reported");
+
+        // An edit naming another entry is refused, never applied to this one.
+        let other = json!({"type": "context_edit", "id": "e", "parentId": "u", "targetId": "x",
+            "replacement": null});
+        assert_eq!(pi_served(&mut reported(user("u", "original"), Some(other))), Err("invalid_message"));
     }
 }

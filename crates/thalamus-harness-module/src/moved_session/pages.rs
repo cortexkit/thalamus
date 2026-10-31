@@ -297,6 +297,7 @@ async fn export(args: &Args) -> Result<Exported, Error> {
                 tag_rendered: Some(render_tags),
                 digest: crate::runner::store::transcript::digest(message),
                 model_digest: None,
+                edit: None,
                 tags: Vec::new(),
                 message: message.clone(),
             })

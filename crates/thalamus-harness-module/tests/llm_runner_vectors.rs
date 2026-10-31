@@ -55,6 +55,7 @@ impl Setup {
                 tag_rendered: None,
                 digest: String::new(),
                 model_digest: None,
+                edit: None,
                 tags: vec![],
                 message,
             })

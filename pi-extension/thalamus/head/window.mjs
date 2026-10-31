@@ -25,6 +25,8 @@ export function createWindow({ client, initial, persist = () => {}, isOwnCompact
   let positions = new Map();
   let parents = new Map();
   let renderEvidence = new Map();
+  // Target id to the active path's last context_edit of it, from the latest snapshot.
+  let edits = new Map();
   let run = { rendered: false };
   const writers = new WeakMap();
   renderer?.install(initial);
@@ -49,7 +51,7 @@ export function createWindow({ client, initial, persist = () => {}, isOwnCompact
   }
 
   const queue = createQueue({ ...queueOptions, client, messageID: (entry) => entry.id,
-    modelDigest: digest, parentMid, acknowledge });
+    modelDigest: digest, parentMid, editOf: (entry) => edits.get(entry.id), acknowledge });
   queue.configure(initial);
 
   function replay(acked) {
@@ -64,6 +66,7 @@ export function createWindow({ client, initial, persist = () => {}, isOwnCompact
   // names the retained start, so an old session's discarded prefix stays cold.
   function snapshot(manager) {
     const reverse = [];
+    const nextEdits = new Map();
     const visited = new Set();
     let id = manager.getLeafId();
     let kept;
@@ -73,6 +76,8 @@ export function createWindow({ client, initial, persist = () => {}, isOwnCompact
       const entry = manager.getEntry(id);
       if (!entry) break;
       reverse.push(entry);
+      // Walking back from the leaf, the first edit of a target met is the path's last.
+      if (entry.type === "context_edit" && !nextEdits.has(entry.targetId)) nextEdits.set(entry.targetId, entry);
       if (kept === undefined && entry.type === "compaction") {
         kept = entry.firstKeptEntryId;
         if (kept === null) break;
@@ -92,6 +97,7 @@ export function createWindow({ client, initial, persist = () => {}, isOwnCompact
       before = entry.parentId;
     }
     parents = new Map();
+    edits = nextEdits;
     parentAnchor = parent;
     entries = [];
     positions = new Map();

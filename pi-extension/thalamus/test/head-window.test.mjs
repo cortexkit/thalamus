@@ -79,6 +79,23 @@ for (const [name, change] of [
   });
 }
 
+// The module stores an edited entry with its edit applied, so the resync after an edit
+// sends each edited entry with the active path's last edit of it, and only that one.
+test("a_resync_after_an_edit_sends_the_last_edit_with_its_entry", async (t) => {
+  const r = rig(t);
+  await r.start();
+  r.manager.append({ type: "context_edit", id: "e1", parentId: "m2", targetId: "m0", replacement: { content: "first" } });
+  const last = { type: "context_edit", id: "e2", parentId: "e1", targetId: "m0", replacement: { content: "last" } };
+  r.manager.append(last);
+  assert.equal(r.window.context({}, r.manager).reason, "context_edit");
+  await r.window.queue.idle();
+  const [resync] = r.batches.filter((batch) => batch.resync);
+  const sent = new Map(resync.messages.map((item) => [item.mid, item]));
+  assert.deepEqual(sent.get("m0").edit, last);
+  assert.equal(sent.get("m1").edit, undefined);
+  assert.equal(sent.get("m2").edit, undefined);
+});
+
 test("tree_before_cursor_resyncs_without_any_array_difference", async (t) => {
   const r = rig(t);
   const pi = fakePi();

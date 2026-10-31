@@ -246,6 +246,7 @@ async fn pi_bad_timestamp_is_refused_as_transcript_unreadable() {
                     tag_rendered: Some(false),
                     digest: store::transcript::digest(&row),
                     model_digest: None,
+                    edit: None,
                     tags: vec![],
                     message: row,
                 }],

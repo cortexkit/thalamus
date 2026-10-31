@@ -493,6 +493,7 @@ fn an_armed_point_stops_the_runner_right_after_its_durable_write() {
                             mid: message["info"]["id"].as_str().unwrap().to_owned(),
                             digest: store::transcript::digest(&message),
                             model_digest: None,
+                            edit: None,
                             message,
                             live: false,
                             point_read: true,

@@ -246,6 +246,10 @@ pub struct Message {
     /// computed it (`shim/digest.mjs`). Absent from older plugins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_digest: Option<String>,
+    /// Pi only: the `context_edit` entry the active path last applied to this entry. The
+    /// module stores and serves the entry with it applied (its served body).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<Value>,
     pub tags: Vec<Tag>,
     pub message: Value,
 }
