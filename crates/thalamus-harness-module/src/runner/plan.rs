@@ -105,6 +105,9 @@ pub struct PlanSpec {
     pub interactive: bool,
     /// The plan's step-transform items, checked against their providers at admission.
     pub(crate) step_items: Vec<super::step_transform::StepItem>,
+    /// The modules the plan names as readers (llm-runner `app_readers`): with a list,
+    /// only they, the owner and the compaction provider read the session.
+    pub readers: Option<Vec<String>>,
 }
 
 /// What a plan admits to: the joined system text, one module-named native-tool
@@ -391,11 +394,14 @@ impl PlanSpec {
             "senders",
             "render_tags",
             "interactive",
+            "readers",
         ];
         if let Some(name) = plan.keys().find(|k| !MEMBERS.contains(&k.as_str())) {
             return Err(invalid(format!("plan.{name}")));
         }
         super::delivery::validate_senders(plan)?;
+        cortexkit_role_llm_runner::app_readers::check_plan(plan, super::GROUPS).map_err(invalid)?;
+        let readers = cortexkit_role_llm_runner::app_readers::plan_readers(plan).map_err(invalid)?;
         let interactive =
             cortexkit_role_llm_runner::user_commands::check_interactive(plan).map_err(invalid)?;
         cortexkit_role_llm_runner::tags::check_plan(plan, super::GROUPS).map_err(invalid)?;
@@ -461,6 +467,7 @@ impl PlanSpec {
             render_tags,
             interactive,
             step_items,
+            readers,
         })
     }
 

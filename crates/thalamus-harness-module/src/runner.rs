@@ -163,6 +163,7 @@ fn wake_on_outcome(wake: Arc<tokio::sync::Notify>) -> thalamus_harness::ledger::
 /// The capability groups this runner declares.
 pub const GROUPS: &[&str] = &[
     groups::OUTPUT_REFS,
+    groups::APP_READERS,
     groups::CALL_IDENTITY,
     groups::TRANSCRIPT_READS,
     groups::HOST_HISTORY,
@@ -278,6 +279,7 @@ pub const GROUPS_PI: &[&str] = &[
     groups::TRANSCRIPT_READS,
     groups::HOST_HISTORY,
     groups::HISTORY_DISPLAY,
+    groups::APP_READERS,
 ];
 pub const OPS_PI: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -620,6 +622,10 @@ pub(crate) struct SessionRecord {
     pub plan_identity: Option<String>,
     #[serde(default)]
     pub senders: Vec<cortexkit_role_llm_runner::delivery_order::PlanSender>,
+    /// The plan's readers (llm-runner `app_readers`), from the latest accepted plan like
+    /// `senders`. Absent keeps this runner's own read admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readers: Option<Vec<String>>,
     pub baseline: Baseline,
     pub admission_send_id: String,
     /// Send members frozen at admission, which later sends must repeat or omit.

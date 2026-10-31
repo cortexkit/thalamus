@@ -1024,6 +1024,7 @@ impl Runner {
             registrations: launched.registrations,
             plan_identity,
             senders: delivery::plan_senders(&object)?,
+            readers: delivery::plan_readers(&object)?,
             baseline,
             admission_send_id: send_id.clone(),
             frozen,

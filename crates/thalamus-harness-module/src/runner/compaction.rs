@@ -73,6 +73,16 @@ const PROVIDER_OPS: &[&str] = &[
     ops::SESSION_RESOLVE,
 ];
 
+/// The session reads a plan's `readers` list governs (llm-runner `app_readers`);
+/// `role.describe` is admitted before any session check.
+const APP_READ_OPS: &[&str] = &[
+    ops::SESSION_HEAD,
+    ops::SESSION_READ,
+    ops::SESSION_HISTORY,
+    ops::RUN_STATUS,
+    ops::SESSION_SUBSCRIBE,
+];
+
 /// The ops that read a session's state rather than act on it. A non-owner refused one
 /// of these learns only that it was refused, never who owns the session.
 const READ_OPS: &[&str] = &[
@@ -270,6 +280,34 @@ impl Runner {
         };
         if session.owner.admits(binding) {
             return window();
+        }
+        // A plan naming readers decides its six session reads (llm-runner `app_readers`):
+        // only the listed modules besides the owner, admitted above, and the compaction
+        // provider, whose own check below still applies. Thalamus's own app reader is one
+        // more module here, read only when listed. Other ops keep their own rules.
+        if let Some(readers) = &session.readers {
+            if APP_READ_OPS.contains(&method) {
+                let plan = json!({"readers": readers,
+                    "compaction_item": session.provider.as_ref().map(|provider| json!({"provider": provider}))});
+                // The owner was admitted above, so no caller is the owner here.
+                let admitted = cortexkit_role_llm_runner::app_readers::admit(
+                    plan.as_object().expect("plan is an object"),
+                    None,
+                    module,
+                    "",
+                    method,
+                    cortexkit_role_llm_runner::app_readers::ReadAdmission::new(false),
+                )
+                .map_err(Refusal::invalid)?;
+                if !admitted {
+                    tracing::info!(target: "runner", method, caller = %module,
+                        "session read refused: caller is not among the plan's readers");
+                    return Err(Refusal::not_owner(None));
+                }
+                if session.provider.as_deref() != Some(module.as_str()) {
+                    return window();
+                }
+            }
         }
         // A daemon-attested bind under the session's exact scope epoch has already
         // checked the carrier's principal and target grant. ScopeStamp intentionally

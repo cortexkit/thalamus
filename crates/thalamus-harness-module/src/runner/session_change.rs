@@ -107,6 +107,9 @@ pub(crate) struct PendingPlan {
     pub baseline: Baseline,
     #[serde(default)]
     pub senders: Vec<PlanSender>,
+    /// The new plan's readers (llm-runner `app_readers`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readers: Option<Vec<String>>,
     /// The new plan's step-transform items.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_items: Vec<super::step_transform::StepItem>,
@@ -381,6 +384,7 @@ impl Runner {
             tools: admitted.tools.clone(),
             baseline: admitted.baseline.clone(),
             senders,
+            readers: spec.readers.clone(),
             step_items: spec.step_items.clone(),
             tools_changed,
             tools_digest: Some(admitted.tools_digest.clone()),
@@ -407,6 +411,11 @@ impl Runner {
             generation: request.generation,
             policy: request.policy.clone(),
         });
+        // Who may send to and read the session follows the latest accepted plan at once,
+        // even mid-run (llm-runner `session.refresh`); the rest of the plan waits for its
+        // rung's point. Sends already admitted under the earlier list stand.
+        session.senders = pending.senders.clone();
+        session.readers = pending.readers.clone();
         session.change.pending = Some(pending);
         remember(
             &mut session.change.refreshes,
@@ -652,6 +661,7 @@ impl Runner {
         super::rich_ui::freeze(&mut session.frozen, pending.rich_ui.as_ref());
         session.plan_identity = Some(pending.plan_identity.clone());
         session.senders = pending.senders.clone();
+        session.readers = pending.readers.clone();
         session.step_items = pending.step_items.clone();
         // Later Setups describe the plan in effect.
         if let (Some(compaction), Some(composition)) = (

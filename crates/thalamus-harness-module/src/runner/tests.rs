@@ -4,6 +4,8 @@ use crate as hm;
 mod admission;
 #[path = "tests_attachments.rs"]
 mod attachments;
+#[path = "tests_app_readers.rs"]
+mod app_readers;
 #[path = "tests_compaction.rs"]
 mod compaction_tests;
 #[path = "tests_035.rs"]

@@ -16,6 +16,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "transcript_reads",
         "host_history",
         "history_display",
+        "app_readers",
     ];
     assert_eq!(GROUPS_PI, declared);
     let mut capabilities: Vec<String> =
