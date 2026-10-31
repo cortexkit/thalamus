@@ -210,6 +210,51 @@ pub(super) fn loop_finished(last: &Row, latest_user: Option<&str>) -> bool {
         && latest_user.is_some_and(|mid| last.parent.as_deref() == Some(mid))
 }
 
+/// What a `session.read` asks for beside each entry, never inside its message: the
+/// writing run's rich UI stamp (`include_rich_ui`) and the entry's display facts
+/// (`include_display_facts`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ReadOptions {
+    pub rich_ui: bool,
+    pub display_facts: bool,
+}
+
+/// Each tool call's stored times, in call order (llm-runner `read_display_facts`). An
+/// OpenCode tool part keeps its call's start and end in `state.time`, keyed by the
+/// provider's `callID` as display rows are. Pi stores no per-call times, so its calls
+/// carry only their ids. A missing time stays absent, never taken from another clock.
+fn tool_times(harness: &str, message: &Value) -> Vec<cortexkit_role_llm_runner::read::ToolTime> {
+    use cortexkit_role_llm_runner::read::ToolTime;
+    if harness == "pi" {
+        return message["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "toolCall")
+            .filter_map(|block| block["id"].as_str())
+            .map(ToolTime::new)
+            .collect();
+    }
+    message["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["type"] == "tool")
+        .filter_map(|part| part["callID"].as_str().map(|id| (part, id)))
+        .map(|(part, id)| {
+            let time = &part["state"]["time"];
+            let mut call = ToolTime::new(id);
+            if let Some(start) = time["start"].as_u64() {
+                call = call.with_started_at(start);
+            }
+            if let Some(end) = time["end"].as_u64() {
+                call = call.with_finished_at(end);
+            }
+            call
+        })
+        .collect()
+}
+
 #[derive(Serialize)]
 pub(super) struct Entry<'a> {
     pub ordinal: u64,
@@ -226,6 +271,13 @@ pub(super) struct Entry<'a> {
     /// only when the read asks for it (`include_rich_ui`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
+    /// The client id a sent user message carried, as on its display row, served only
+    /// when the read asks for display facts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<String>,
+    /// Each tool call's stored times, served only when the read asks for display facts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
     /// One `{part, tag}` row per part, numbered or not. Within one lineage a part's
     /// number never changes.
     pub tags: Vec<cortexkit_role_llm_runner::tags::PartTag>,
@@ -436,8 +488,12 @@ impl Runner {
                 "view",
                 "media",
                 "include_rich_ui",
+                "include_display_facts",
             ],
         )?;
+        request
+            .check_display_facts(super::GROUPS)
+            .map_err(Refusal::invalid)?;
         // Refuses `view: "model"` with descriptors by naming `media`, before any read.
         let mode = request.mode().map_err(Refusal::invalid)?;
         if request.view == Some(ReadView::Model) {
@@ -474,7 +530,10 @@ impl Runner {
             limit,
             cap,
             request.media.unwrap_or_default(),
-            request.include_rich_ui,
+            ReadOptions {
+                rich_ui: request.include_rich_ui,
+                display_facts: request.include_display_facts,
+            },
         )
     }
 
@@ -494,7 +553,7 @@ impl Runner {
         limit: usize,
         cap: usize,
         media: MediaMode,
-        include_rich_ui: bool,
+        options: ReadOptions,
     ) -> Result<String, Refusal> {
         let head = self.store.last_cursor(session_ref)?;
         let catalog = self
@@ -566,7 +625,7 @@ impl Runner {
             Refusal,
         > {
             match run_id {
-                Some(run_id) if include_rich_ui && role == "assistant" => stamp_of(run_id),
+                Some(run_id) if options.rich_ui && role == "assistant" => stamp_of(run_id),
                 _ => Ok(None),
             }
         };
@@ -687,6 +746,18 @@ impl Runner {
                 None => None,
             };
             let rich_ui = entry_stamp(stored.run_id.as_ref(), &row.role)?;
+            let client_message_id = if options.display_facts && row.role == "user" {
+                self.store
+                    .snapshot(session_ref, |tx| tx.message_send_facts(&row.id))?
+                    .1
+            } else {
+                None
+            };
+            let tool_times = if options.display_facts {
+                tool_times(&session.harness, &message)
+            } else {
+                Vec::new()
+            };
             let delivered_as = stored
                 .delivered_as
                 .as_deref()
@@ -716,6 +787,8 @@ impl Runner {
                 })?,
                 run,
                 rich_ui,
+                client_message_id,
+                tool_times,
                 tags,
                 message: exposed.as_deref().unwrap_or(&row.raw),
                 digest: found.as_ref().map(|found| found.digest.as_str()),
@@ -816,6 +889,7 @@ impl Runner {
                     &tag_rows,
                     &final_of,
                     &entry_stamp,
+                    options.display_facts,
                 ),
                 _ => encode(&fetch(index)?),
             }
@@ -934,6 +1008,7 @@ impl Runner {
     /// intake, the fixed-budget fallback applied with references hashed at intake, and
     /// the stored content digests. The entry's body is read only when it has no record
     /// yet, to compute and store that record once.
+    #[allow(clippy::too_many_arguments)]
     fn described(
         &self,
         session_ref: &str,
@@ -942,6 +1017,7 @@ impl Runner {
         tag_rows: &TagRows<'_>,
         final_of: &dyn Fn(&str) -> Result<Option<u64>, Refusal>,
         entry_stamp: &EntryStamp<'_>,
+        display_facts: bool,
     ) -> Result<String, Refusal> {
         let unreadable = |problem: &str| {
             tracing::warn!(target: "runner", reason = "read_entry_unreadable", ordinal, problem, "session.read page refused");
@@ -999,6 +1075,20 @@ impl Runner {
         }
         .unwrap_or_default();
         let rich_ui = entry_stamp(found.run_id.as_ref(), role)?;
+        // The described message keeps each tool part's times and call ids: intake
+        // replaces only media and large strings.
+        let client_message_id = if display_facts && role == "user" {
+            self.store
+                .snapshot(session_ref, |tx| tx.message_send_facts(mid))?
+                .1
+        } else {
+            None
+        };
+        let tool_times = if display_facts {
+            tool_times(&session.harness, base)
+        } else {
+            Vec::new()
+        };
         let pi_time = pi.then(|| json!({"created": found.written_at}));
         let mut entry = Entry {
             ordinal: found.ordinal,
@@ -1012,6 +1102,8 @@ impl Runner {
             })?,
             run,
             rich_ui,
+            client_message_id,
+            tool_times,
             tags,
             message: &placeholder,
             digest: Some(&found.digest),

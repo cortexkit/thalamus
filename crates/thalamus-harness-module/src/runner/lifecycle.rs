@@ -103,6 +103,9 @@ impl Runner {
                 let lineage_no = self.store.lineage_floor().saturating_add(1);
                 let lineage = format!("lin_{}", uuid::Uuid::new_v4().simple());
                 let key = format!("runner:{reference}:{lineage_no}");
+                // Core's plan names the modules that may send to and read this head, as it
+                // does for a session a send creates.
+                let senders = super::delivery::validate_senders(&selected.plan)?;
                 let mut frozen = Map::new();
                 frozen.insert("plan".into(), Value::Object(selected.plan));
                 frozen.insert("pi_tools".into(), json!(admitted.tool_definitions));
@@ -158,7 +161,8 @@ impl Runner {
                     restore_recovery: false,
                     registrations: vec![],
                     plan_identity: Some(spec.identity),
-                    senders: vec![],
+                    senders,
+                    readers: spec.readers.clone(),
                     baseline: admitted.baseline,
                     admission_send_id: String::new(),
                     frozen,

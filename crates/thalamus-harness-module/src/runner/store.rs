@@ -71,6 +71,8 @@ pub(crate) struct Admission {
     pub scope: Option<crate::management::SessionScope>,
     pub owner: super::Owner,
     pub senders: Vec<cortexkit_role_llm_runner::delivery_order::PlanSender>,
+    /// The plan's readers (llm-runner `app_readers`), when it names any.
+    pub readers: Option<Vec<String>>,
     pub provider: Option<String>,
     /// A host-started head no adoption has taken over yet (`SessionRecord::awaiting_adopt`).
     pub awaiting_adopt: bool,
@@ -127,7 +129,8 @@ impl Tx<'_> {
                         json_extract(record, '$.senders'),
                         json_extract(record, '$.compaction.item.provider'),
                         json_extract(record, '$.awaiting_adopt'),
-                        json_extract(record, '$.launch.scope')
+                        json_extract(record, '$.launch.scope'),
+                        json_extract(record, '$.readers')
                  FROM harness_runner_session WHERE session_ref=?1",
                 [self.session_ref],
                 |row| {
@@ -145,6 +148,11 @@ impl Tx<'_> {
                             .map(decode)
                             .transpose()?
                             .unwrap_or_default(),
+                        readers: row
+                            .get::<_, Option<String>>(5)?
+                            .as_deref()
+                            .map(decode)
+                            .transpose()?,
                         provider: row.get(2)?,
                         awaiting_adopt: row.get::<_, Option<bool>>(3)?.unwrap_or(false),
                     })

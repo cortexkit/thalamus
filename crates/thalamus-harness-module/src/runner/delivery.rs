@@ -251,6 +251,21 @@ pub(super) fn plan_senders(object: &Map<String, Value>) -> Result<Vec<PlanSender
         .map(Option::unwrap_or_default)
 }
 
+/// The send's plan's `readers` list (llm-runner `app_readers`); absent when the plan
+/// names none or the send carries no plan.
+pub(super) fn plan_readers(object: &Map<String, Value>) -> Result<Option<Vec<String>>, Refusal> {
+    match object.get("plan").filter(|p| !p.is_null()) {
+        Some(plan) => cortexkit_role_llm_runner::app_readers::plan_readers(
+            plan.as_object().ok_or_else(|| Refusal::invalid("plan"))?,
+        )
+        .map_err(Refusal::invalid),
+        None => Ok(None),
+    }
+}
+
 pub(super) fn validate_senders(plan: &Map<String, Value>) -> Result<Vec<PlanSender>, Refusal> {
+    // Before the ordinary check, so a refusal names the particular `succeeds` member.
+    cortexkit_role_llm_runner::sender_succession::check_plan(plan, super::GROUPS)
+        .map_err(Refusal::invalid)?;
     order::plan_senders(plan).map_err(Refusal::invalid)
 }

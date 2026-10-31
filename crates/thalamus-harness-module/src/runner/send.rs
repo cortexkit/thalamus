@@ -116,14 +116,17 @@ pub(super) fn client_message_id(object: &Map<String, Value>) -> Result<Option<St
         .map_err(Refusal::invalid)
 }
 
+/// A delivery's deadline is not part of a send's identity (llm-runner 0.7.42): a retry
+/// that computed a later deadline still matches, and keeps the one first accepted.
+const DEADLINE_FIELD: &str = "expires_at_ms";
+
 /// The digest of every member that makes up a send's identity. `delivery` is part of it,
 /// with an absent value meaning `queue`.
 fn field_digests(object: &Map<String, Value>) -> Result<BTreeMap<String, String>, Refusal> {
     let mut fields = BTreeMap::new();
-    for (name, value) in object
-        .iter()
-        .filter(|(k, v)| k.as_str() != "send_id" && !v.is_null())
-    {
+    for (name, value) in object.iter().filter(|(k, v)| {
+        !matches!(k.as_str(), "send_id" | DEADLINE_FIELD) && !v.is_null()
+    }) {
         fields.insert(name.clone(), digest(name, value)?);
     }
     if !fields.contains_key("delivery") {
@@ -134,8 +137,10 @@ fn field_digests(object: &Map<String, Value>) -> Result<BTreeMap<String, String>
 
 /// The first member, by name, whose digest differs between two sends.
 fn reused_field(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Option<String> {
+    // Records stored before deadlines left the comparison still hold one.
     old.keys()
         .chain(new.keys())
+        .filter(|k| k.as_str() != DEADLINE_FIELD)
         .filter(|k| old.get(*k) != new.get(*k))
         .min()
         .cloned()
@@ -307,7 +312,20 @@ impl Runner {
         let session_ref = binding.session_ref()?;
         let caller = delivery::sender(binding)?;
         let send_id = json!([caller, wire_send_id]).to_string();
+        // A sender the plan names as succeeding another checks that predecessor's record
+        // for the same key first, one hop only (llm-runner `sender_succession`). A found
+        // record decides: the caller compares payloads with it as with its own.
+        let predecessor = session.and_then(|session| {
+            cortexkit_role_llm_runner::sender_succession::predecessor(&session.senders, &caller)
+                .map(|module| json!([module, wire_send_id]).to_string())
+        });
         Ok(self.store.snapshot(&session_ref, |tx| {
+            if let Some(predecessor) = &predecessor {
+                let send: Option<SendRecord> = tx.send(predecessor)?;
+                if send.is_some() {
+                    return Ok(send);
+                }
+            }
             let send: Option<SendRecord> = tx.send(&send_id)?;
             if send.is_some() || !session.is_some_and(|s| s.owner.admits(binding)) {
                 return Ok(send);
@@ -1023,6 +1041,7 @@ impl Runner {
             registrations: launched.registrations,
             plan_identity,
             senders: delivery::plan_senders(&object)?,
+            readers: delivery::plan_readers(&object)?,
             baseline,
             admission_send_id: send_id.clone(),
             frozen,

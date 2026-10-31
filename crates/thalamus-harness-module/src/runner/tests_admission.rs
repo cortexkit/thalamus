@@ -702,15 +702,17 @@ async fn malformed_output_refs_refuse_plans_before_writes() {
     let before = writes(&f);
     for method in ["session.send", "session.refresh", "session.adopt"] {
         for value in [json!(null), json!("true"), json!(1)] {
-            for list in [
-                "items",
-                "tool_items",
-                "system_text_items",
-                "step_transform_items",
+            use cortexkit_role_llm_runner::output_refs::{
+                PLAN_FIELD, STEP_TRANSFORM_PLAN_FIELD, SYSTEM_TEXT_PLAN_FIELD,
+            };
+            for (list, field) in [
+                ("tool_items", PLAN_FIELD),
+                ("system_text_items", SYSTEM_TEXT_PLAN_FIELD),
+                ("step_transform_items", STEP_TRANSFORM_PLAN_FIELD),
             ] {
                 let refusal = f.call(&owner(), method, json!({"prompt":"not sent","send_id":"no-output-refs","plan":{(list):[{"output_refs":value}]}})).await.unwrap_err();
                 assert_eq!(refusal.code, errors::INVALID_PARAMS);
-                assert_eq!(refusal.detail.unwrap()["field"], "plan.items[].output_refs");
+                assert_eq!(refusal.detail.unwrap()["field"], field, "{list}");
                 assert_eq!(writes(&f), before);
                 assert_eq!(f.host.history_reads.load(Ordering::SeqCst), 0);
             }

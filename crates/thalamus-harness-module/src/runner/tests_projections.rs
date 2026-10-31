@@ -174,6 +174,8 @@ fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Resul
                 is_final: finals.get(run_id) == Some(&(index as u64)),
             }),
             rich_ui: None,
+            client_message_id: None,
+            tool_times: Vec::new(),
             tags,
             message: exposed.as_deref().unwrap_or(&row.raw),
             digest: Some(&digest),
@@ -434,7 +436,7 @@ fn page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Result<Str
         limit,
         cap,
         cortexkit_role_llm_runner::read::MediaMode::Blocks,
-        false,
+        super::read::ReadOptions::default(),
     )
 }
 
