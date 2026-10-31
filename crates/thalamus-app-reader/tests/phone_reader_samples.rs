@@ -1127,3 +1127,43 @@ fn each_message_and_the_run_end_with_display_end() {
         "frames arrive in order, none lost"
     );
 }
+
+/// A refused send's `detail` says whether to resend; the recorded resend under the same
+/// `clientMessageId` landed once. Its README lists each file.
+#[test]
+fn the_runner_refused_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-runner-refused-v1", 21);
+}
+
+#[test]
+fn a_resend_under_the_same_id_lands_once_and_refusals_carry_their_class() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/phone-reader-runner-refused-v1");
+    let read = |name: &str| -> serde_json::Value {
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap();
+        value.get("result").cloned().unwrap_or(value)
+    };
+    let (first, again) = (read("01-send.json"), read("03-send-again-same-id.json"));
+    assert_eq!(first["duplicate"], false);
+    assert_eq!(again["duplicate"], true);
+    assert_eq!(first["effectId"], again["effectId"]);
+    assert_eq!(first["clientMessageId"], again["clientMessageId"]);
+    for (name, class) in [
+        ("06-runner-refused-transient.synthetic.json", "transient"),
+        (
+            "07-runner-refused-transient-wait.synthetic.json",
+            "transient",
+        ),
+        ("08-runner-refused-final.synthetic.json", "final"),
+    ] {
+        let refusal = read(name);
+        assert_eq!(refusal["code"], "runner_refused", "{name}");
+        assert_eq!(refusal["detail"]["class"], class, "{name}");
+        assert!(refusal["detail"]["runnerCode"].is_string(), "{name}");
+    }
+    assert_eq!(
+        read("07-runner-refused-transient-wait.synthetic.json")["detail"]["retryAfterMs"],
+        1500
+    );
+}

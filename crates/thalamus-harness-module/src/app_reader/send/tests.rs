@@ -1529,3 +1529,43 @@ async fn stop_is_unsupported_without_the_runner_group_and_checks_its_request() {
         assert_eq!(refusal.detail, Some(json!({"field": field})));
     }
 }
+
+/// The published synthetic refusals in `phone-reader-runner-refused-v1` are exactly what
+/// this mapping answers for those runner refusals.
+#[test]
+fn the_published_runner_refused_samples_match_the_mapping() {
+    let published = |name: &str| -> Value {
+        let path = format!(
+            "{}/../thalamus-app-reader/test-vectors/phone-reader-runner-refused-v1/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+    let unavailable = "a required plan item could not be fetched";
+    for (name, code, message, detail) in [
+        (
+            "06-runner-refused-transient.synthetic.json",
+            "fetch_unavailable",
+            unavailable,
+            json!({"provider": "aft", "reason": "timeout"}),
+        ),
+        (
+            "07-runner-refused-transient-wait.synthetic.json",
+            "fetch_unavailable",
+            unavailable,
+            json!({"provider": "aft", "reason": "timeout", "retry_after_secs": 1.5}),
+        ),
+        (
+            "08-runner-refused-final.synthetic.json",
+            "session_ended",
+            "plan_stale",
+            Value::Null,
+        ),
+    ] {
+        let detail = (!detail.is_null()).then_some(detail);
+        let refusal = super::refused(code, message, detail.as_ref());
+        let wire = json!({"kind": "moduleError", "code": refusal.code,
+            "message": refusal.message, "detail": refusal.detail});
+        assert_eq!(wire, published(name), "{name}");
+    }
+}
