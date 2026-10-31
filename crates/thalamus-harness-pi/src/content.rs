@@ -1,0 +1,431 @@
+//! Point reads of Pi entries from the session's own JSONL journal, so the runner keeps no
+//! copy of an entry Pi already stores. Read-only: Pi is the only writer of its journal.
+//!
+//! Pi appends one JSON line per entry and rewrites the whole file only when it writes the
+//! header of an empty file, migrates a file from an older format on load, or starts a new
+//! file for a branch. The active path is the `parentId` chain from the leaf, the last
+//! entry in file order. Lines off that chain belong to abandoned branches and are never
+//! served.
+//!
+//! The index holds, for entries on the active path walked so far, each entry's byte
+//! offset, and for each target the offset of the active path's last `context_edit`. It is
+//! built backward from the end of the file only as far as reads need, so a read near the
+//! leaf never touches older history, and grows forward with Pi's appends. Any sign that
+//! the file was rewritten (it got shorter, its header or creation time changed, an
+//! indexed line no longer names its entry) or that the leaf moved to another branch drops
+//! the index and rebuilds it from the end.
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+const BLOCK_BYTES: usize = 64 << 10;
+const MAX_LINE_BYTES: usize = 64 << 20;
+
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    /// The file isn't this session's journal, or a line isn't a Pi entry.
+    Invalid(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "Pi journal unreadable: {error}"),
+            Self::Invalid(reason) => write!(f, "Pi journal invalid: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// An entry as served for reading: its stored JSON, and the stored JSON of the active
+/// path's last `context_edit` that targets it, if any.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub entry: Value,
+    pub last_edit: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct Fields {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(rename = "parentId", default)]
+    parent_id: Option<String>,
+    #[serde(rename = "targetId", default)]
+    target_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Identity {
+    header: Vec<u8>,
+    created: Option<SystemTime>,
+}
+
+#[derive(Default)]
+struct Index {
+    identity: Option<Identity>,
+    /// End of the last complete line the index covers.
+    end: u64,
+    /// The newest entry on the active path.
+    leaf: Option<String>,
+    on_path: HashMap<String, u64>,
+    /// Target id to the offset of the active path's last edit of it.
+    edits: HashMap<String, u64>,
+    /// Where a backward walk resumes: the oldest walked entry's offset and the parent it
+    /// still needs. `None` once the walk reached the root.
+    frontier: Option<(u64, String)>,
+}
+
+/// One session's journal, read on demand.
+pub struct Journal {
+    path: PathBuf,
+    session: String,
+    index: Index,
+    /// One block of the file, kept for the length of one lookup so a walk or a run of
+    /// neighbouring entries reads each byte once.
+    cache_start: u64,
+    cache: Vec<u8>,
+    /// Bytes read from the file, for the cost test.
+    bytes_read: u64,
+}
+
+impl Journal {
+    pub fn new(path: &Path, session: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            session: session.to_owned(),
+            index: Index::default(),
+            cache_start: 0,
+            cache: Vec::new(),
+            bytes_read: 0,
+        }
+    }
+
+    pub fn bytes_read(&self) -> u64 {
+        self.bytes_read
+    }
+
+    /// The named entries on the active path, each with the active path's last edit of
+    /// it. An id the active path doesn't hold is absent from the answer.
+    pub fn entries(&mut self, ids: &[&str]) -> Result<HashMap<String, Found>, Error> {
+        match self.lookup(ids) {
+            Err(Rewritten) => {
+                // An indexed line no longer names its entry: the file was rewritten.
+                self.index = Index::default();
+                self.lookup(ids).map_err(|_| {
+                    Error::Invalid("journal changed while it was being read".into())
+                })?
+            }
+            Ok(result) => result,
+        }
+    }
+
+    fn lookup(&mut self, ids: &[&str]) -> Result<Result<HashMap<String, Found>, Error>, Rewritten> {
+        let mut file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) => return Ok(Err(error.into())),
+        };
+        // The file may have changed since the last lookup.
+        self.cache.clear();
+        if let Err(error) = self.refresh(&mut file) {
+            return Ok(Err(error));
+        }
+        let wanted: HashSet<&str> = ids.iter().copied().collect();
+        if let Err(error) = self.walk_back(&mut file, &wanted) {
+            return Ok(Err(error));
+        }
+        let mut out = HashMap::new();
+        for id in wanted {
+            let Some(&offset) = self.index.on_path.get(id) else {
+                continue;
+            };
+            let entry = match self.read_entry(&mut file, offset) {
+                Ok(entry) => entry,
+                Err(error) => return Ok(Err(error)),
+            };
+            if entry["id"].as_str() != Some(id) {
+                return Err(Rewritten);
+            }
+            let last_edit = match self.index.edits.get(id).copied() {
+                Some(at) => {
+                    let edit = match self.read_entry(&mut file, at) {
+                        Ok(edit) => edit,
+                        Err(error) => return Ok(Err(error)),
+                    };
+                    if edit["type"] != "context_edit" || edit["targetId"].as_str() != Some(id) {
+                        return Err(Rewritten);
+                    }
+                    Some(edit)
+                }
+                None => None,
+            };
+            out.insert(id.to_owned(), Found { entry, last_edit });
+        }
+        Ok(Ok(out))
+    }
+
+    /// Bring the index up to the file as it is now: rebuild it if the file was rewritten,
+    /// otherwise take in the lines appended since.
+    fn refresh(&mut self, file: &mut File) -> Result<(), Error> {
+        let metadata = file.metadata()?;
+        let length = metadata.len();
+        let header = self.line_from(file, 0)?.map(|(line, _)| line).unwrap_or_default();
+        let header_value: Value = serde_json::from_slice(&header)
+            .map_err(|_| Error::Invalid("no session header".into()))?;
+        if header_value["type"] != "session" || header_value["id"].as_str() != Some(&self.session)
+        {
+            return Err(Error::Invalid("the file isn't this session's journal".into()));
+        }
+        let identity = Identity {
+            header,
+            created: metadata.created().ok(),
+        };
+        if self.index.identity.as_ref() != Some(&identity) || length < self.index.end {
+            self.index = Index {
+                identity: Some(identity),
+                ..Index::default()
+            };
+            return self.start_from_end(file, length);
+        }
+        // Lines appended since: each must extend the active path from its leaf. Anything
+        // else (a branch switch) rebuilds the index from the new end.
+        let mut at = self.index.end;
+        while let Some((line, next)) = self.line_from(file, at)? {
+            if next > length {
+                break;
+            }
+            if let Some(fields) = parse(&line)? {
+                if fields.kind != "session" {
+                    let id = fields.id.clone().unwrap_or_default();
+                    if fields.parent_id != self.index.leaf {
+                        self.index = Index {
+                            identity: self.index.identity.take(),
+                            ..Index::default()
+                        };
+                        return self.start_from_end(file, length);
+                    }
+                    if fields.kind == "context_edit" {
+                        if let Some(target) = fields.target_id {
+                            self.index.edits.insert(target, at);
+                        }
+                    }
+                    self.index.on_path.insert(id.clone(), at);
+                    self.index.leaf = Some(id);
+                }
+            }
+            at = next;
+            self.index.end = next;
+        }
+        Ok(())
+    }
+
+    /// Start a fresh index at the last complete entry, the leaf.
+    fn start_from_end(&mut self, file: &mut File, length: u64) -> Result<(), Error> {
+        let mut end = self.complete_end(file, length)?;
+        self.index.end = end;
+        while let Some((offset, line)) = self.line_before(file, end)? {
+            end = offset;
+            let Some(fields) = parse(&line)? else {
+                continue;
+            };
+            if fields.kind == "session" {
+                break;
+            }
+            let id = fields.id.clone().unwrap_or_default();
+            self.index.on_path.insert(id.clone(), offset);
+            if fields.kind == "context_edit" {
+                if let Some(target) = fields.target_id {
+                    self.index.edits.insert(target, offset);
+                }
+            }
+            self.index.leaf = Some(id);
+            self.index.frontier = fields.parent_id.map(|parent| (offset, parent));
+            break;
+        }
+        Ok(())
+    }
+
+    /// Walk the active path backward until every wanted id is indexed or the path ends.
+    fn walk_back(&mut self, file: &mut File, wanted: &HashSet<&str>) -> Result<(), Error> {
+        let missing = |index: &Index| wanted.iter().any(|id| !index.on_path.contains_key(*id));
+        while missing(&self.index) {
+            let Some((mut end, want)) = self.index.frontier.clone() else {
+                return Ok(());
+            };
+            let mut found = false;
+            while let Some((offset, line)) = self.line_before(file, end)? {
+                end = offset;
+                let Some(fields) = parse(&line)? else {
+                    continue;
+                };
+                if fields.id.as_deref() != Some(want.as_str()) {
+                    continue;
+                }
+                self.index.on_path.insert(want.clone(), offset);
+                // Walking backward, the first edit of a target met is the path's last.
+                if fields.kind == "context_edit" {
+                    if let Some(target) = fields.target_id {
+                        self.index.edits.entry(target).or_insert(offset);
+                    }
+                }
+                self.index.frontier = fields.parent_id.map(|parent| (offset, parent));
+                found = true;
+                break;
+            }
+            if !found {
+                return Err(Error::Invalid(format!(
+                    "entry {want} named as a parent is not in the journal"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn read_entry(&mut self, file: &mut File, offset: u64) -> Result<Value, Error> {
+        let (line, _) = self
+            .line_from(file, offset)?
+            .ok_or_else(|| Error::Invalid("an indexed line is past the end".into()))?;
+        serde_json::from_slice(&line).map_err(|_| Error::Invalid("an entry isn't JSON".into()))
+    }
+
+    /// The line starting at `offset` without its newline, and the offset after it; `None`
+    /// when no complete line starts there (a torn append is never read).
+    fn line_from(&mut self, file: &mut File, offset: u64) -> Result<Option<(Vec<u8>, u64)>, Error> {
+        let mut line = Vec::new();
+        let mut at = offset;
+        loop {
+            let (block_start, block) = self.block_from(file, at)?;
+            let skip = (at - block_start) as usize;
+            if skip >= block.len() {
+                return Ok(None);
+            }
+            let bytes = &block[skip..];
+            if let Some(newline) = bytes.iter().position(|b| *b == b'\n') {
+                line.extend_from_slice(&bytes[..newline]);
+                let next = offset + line.len() as u64 + 1;
+                return Ok(Some((line, next)));
+            }
+            line.extend_from_slice(bytes);
+            at += bytes.len() as u64;
+            if line.len() > MAX_LINE_BYTES {
+                return Err(Error::Invalid("an entry is larger than 64 MiB".into()));
+            }
+        }
+    }
+
+    /// The end of the last complete line at or before `length`.
+    fn complete_end(&mut self, file: &mut File, length: u64) -> Result<u64, Error> {
+        let mut end = length;
+        while end > 0 {
+            let (block_start, block) = self.block_before(file, end)?;
+            if let Some(at) = block.iter().rposition(|b| *b == b'\n') {
+                return Ok(block_start + at as u64 + 1);
+            }
+            end = block_start;
+        }
+        Ok(0)
+    }
+
+    /// The complete line ending just before `end` (which follows a newline), and its
+    /// start offset.
+    fn line_before(&mut self, file: &mut File, end: u64) -> Result<Option<(u64, Vec<u8>)>, Error> {
+        if end == 0 {
+            return Ok(None);
+        }
+        // `end - 1` is the newline closing the line; find the newline before it.
+        let content_end = end - 1;
+        let mut search_end = content_end;
+        let line_start = loop {
+            if search_end == 0 {
+                break 0;
+            }
+            let (block_start, block) = self.block_before(file, search_end)?;
+            if let Some(at) = block.iter().rposition(|b| *b == b'\n') {
+                break block_start + at as u64 + 1;
+            }
+            if content_end - block_start > MAX_LINE_BYTES as u64 {
+                return Err(Error::Invalid("an entry is larger than 64 MiB".into()));
+            }
+            search_end = block_start;
+        };
+        let mut line = Vec::with_capacity((content_end - line_start) as usize);
+        let mut at = line_start;
+        while at < content_end {
+            let (block_start, block) = self.block_from(file, at)?;
+            let skip = (at - block_start) as usize;
+            let take = (block.len() - skip).min((content_end - at) as usize);
+            if take == 0 {
+                return Err(Error::Invalid("the journal ended inside a line".into()));
+            }
+            line.extend_from_slice(&block[skip..skip + take]);
+            at += take as u64;
+        }
+        Ok(Some((line_start, line)))
+    }
+
+    /// Cached bytes from `at` onward: the cache when it covers `at`, else a block read
+    /// starting there. Empty at the end of the file.
+    fn block_from(&mut self, file: &mut File, at: u64) -> Result<(u64, &[u8]), Error> {
+        let covered = at >= self.cache_start && at < self.cache_start + self.cache.len() as u64;
+        if !covered {
+            self.load(file, at, at + BLOCK_BYTES as u64)?;
+        }
+        Ok((self.cache_start, &self.cache))
+    }
+
+    /// Cached bytes ending at `end`: the cache when it covers the byte before `end`, else
+    /// a block read ending there.
+    fn block_before(&mut self, file: &mut File, end: u64) -> Result<(u64, &[u8]), Error> {
+        let covered = end > self.cache_start && end <= self.cache_start + self.cache.len() as u64;
+        if !covered {
+            self.load(file, end.saturating_sub(BLOCK_BYTES as u64), end)?;
+        }
+        let len = (end - self.cache_start) as usize;
+        Ok((self.cache_start, &self.cache[..len]))
+    }
+
+    fn load(&mut self, file: &mut File, from: u64, to: u64) -> Result<(), Error> {
+        self.cache.resize((to - from) as usize, 0);
+        file.seek(SeekFrom::Start(from))?;
+        let mut filled = 0;
+        while filled < self.cache.len() {
+            let read = file.read(&mut self.cache[filled..])?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        self.cache.truncate(filled);
+        self.cache_start = from;
+        self.bytes_read += filled as u64;
+        Ok(())
+    }
+}
+
+struct Rewritten;
+
+fn parse(line: &[u8]) -> Result<Option<Fields>, Error> {
+    if line.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    serde_json::from_slice(line)
+        .map(Some)
+        .map_err(|_| Error::Invalid("a line isn't a Pi entry".into()))
+}
+
+#[cfg(test)]
+mod tests;

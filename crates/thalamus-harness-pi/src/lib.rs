@@ -11,6 +11,7 @@
 //! version check, process identity and the stop ladder), `rpc` is the JSONL client over
 //! that child's stdio, and `supervised` supplies host lifecycle control for the generic runner.
 
+pub mod content;
 pub mod history;
 #[cfg(unix)]
 pub mod host;

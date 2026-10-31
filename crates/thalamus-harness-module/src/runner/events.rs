@@ -2273,10 +2273,19 @@ impl Runner {
         if released > 0 || kept > 0 {
             tracing::info!(target: "runner", session = session_ref, released, kept, "held message bodies checked against the harness's store");
         }
-        self.released
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(session_ref.to_owned());
+        // A harness that may report a message before storing it (Pi) leaves new bodies
+        // held at intake, so its sessions are checked again on every sweep. The held
+        // index keeps that check to the rows still held.
+        if session
+            .content
+            .as_ref()
+            .is_some_and(|locator| locator.stored_before_report())
+        {
+            self.released
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(session_ref.to_owned());
+        }
     }
 
     /// Run [`Runner::sweep`] whenever a receipt changes, and at least every second.

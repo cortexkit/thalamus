@@ -20,12 +20,27 @@ use std::sync::{Arc, Mutex};
 pub enum ContentLocator {
     /// An OpenCode 1 database file and the native session id inside it.
     Opencode { database: PathBuf, session: String },
+    /// A Pi session's JSONL journal and the session id its header names.
+    Pi { file: PathBuf, session: String },
 }
 
 impl ContentLocator {
     pub(crate) fn harness(&self) -> &'static str {
         match self {
             Self::Opencode { .. } => "opencode",
+            Self::Pi { .. } => "pi",
+        }
+    }
+
+    /// Whether the harness has stored a message by the time it reports it. OpenCode
+    /// writes a message's rows before its plugin sees it finished. Pi writes nothing to
+    /// a new session's journal until the session's first assistant message, so a
+    /// message it reports may not be on disk yet: the runner keeps such a body until
+    /// the journal holds the same message.
+    pub(crate) fn stored_before_report(&self) -> bool {
+        match self {
+            Self::Opencode { .. } => true,
+            Self::Pi { .. } => false,
         }
     }
 }
@@ -84,6 +99,9 @@ impl ContentSources {
             ContentLocator::Opencode { database, session } => {
                 Arc::new(OpenCode::new(database.clone(), session.clone()))
             }
+            ContentLocator::Pi { file, session } => Arc::new(PiJournal {
+                journal: Mutex::new(thalamus_harness_pi::content::Journal::new(file, session)),
+            }),
         };
         open.insert(session_ref.to_owned(), reader.clone());
         Ok(reader)
@@ -192,6 +210,41 @@ impl HarnessContent for OpenCode {
     }
 }
 
+/// Pi: entries in the session's JSONL journal, on its active path. A read serves an
+/// entry as the contract's `pi_served_body` gives it under the active path's last
+/// `context_edit` of it, the same body a runner serves for it.
+struct PiJournal {
+    journal: Mutex<thalamus_harness_pi::content::Journal>,
+}
+
+impl HarnessContent for PiJournal {
+    fn profile(&self) -> &'static str {
+        crate::compaction::PI_SERIALIZER_PROFILE
+    }
+
+    fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {
+        use cortexkit_role_llm_runner::serializer_profile::{pi_served_body, PiEdit};
+        let found = self
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries(mids)
+            .map_err(|error| format!("harness store unreadable: {error}"))?;
+        let mut out = HashMap::with_capacity(found.len());
+        for (id, found) in found {
+            let edit = match &found.last_edit {
+                None => PiEdit::None,
+                Some(edit) if edit["replacement"].is_null() => PiEdit::Removed,
+                Some(edit) => PiEdit::Replaced(&edit["replacement"]),
+            };
+            let served = pi_served_body(&found.entry, edit)
+                .map_err(|error| format!("Pi entry {id} unreadable: {error}"))?;
+            out.insert(id, served);
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,5 +262,34 @@ mod tests {
         // Other profiles strip nothing, and a profile the contract doesn't name is refused.
         assert_eq!(served_message("pi", &user).unwrap(), user);
         assert!(served_message("unknown-profile", &user).is_err());
+    }
+
+    /// A Pi session's entries come back from its journal as the contract serves them:
+    /// unedited entries exactly as stored, an edited one under the active path's last edit.
+    #[test]
+    fn pi_entries_are_read_from_the_journal_under_their_last_edit() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("session.jsonl");
+        let user = json!({"type":"message","id":"u","parentId":null,"timestamp":"2026-10-31T10:00:00.000Z",
+            "message":{"role":"user","content":[{"type":"text","text":"hello"}]}});
+        let reply = json!({"type":"message","id":"a","parentId":"u","timestamp":"2026-10-31T10:00:01.000Z",
+            "message":{"role":"assistant","content":[{"type":"text","text":"hi"}],"stopReason":"stop"}});
+        let edit = json!({"type":"context_edit","id":"e","parentId":"a","targetId":"u",
+            "replacement":{"content":[{"type":"text","text":"edited"}]}});
+        let mut out = std::fs::File::create(&file).unwrap();
+        for line in [json!({"type":"session","version":3,"id":"pi-1","cwd":"/p"}), user.clone(), reply.clone(), edit] {
+            writeln!(out, "{line}").unwrap();
+        }
+        let locator = ContentLocator::Pi { file, session: "pi-1".into() };
+        assert!(!locator.stored_before_report());
+        let reader = ContentSources::default().reader("ref", &locator).unwrap();
+        assert_eq!(reader.profile(), "pi");
+        let found = reader.messages(&["u", "a", "absent"]).unwrap();
+        assert_eq!(found["a"], reply, "an unedited entry is served as stored");
+        let mut edited = user;
+        edited["message"]["content"] = json!([{"type":"text","text":"edited"}]);
+        assert_eq!(found["u"], edited);
+        assert!(!found.contains_key("absent"));
     }
 }

@@ -70,7 +70,8 @@ impl Runner {
                     return Err(Refusal::invalid("session_id"));
                 }
                 // Pi may have restarted on another model since the session froze one.
-                self.record_pi_model(&reference, record, &request.model)?
+                let record = self.record_pi_model(&reference, record, &request.model)?;
+                self.record_pi_journal(&reference, record, request)?
             }
             None => {
                 let fetch = async {
@@ -111,7 +112,7 @@ impl Runner {
                 frozen.insert("model".into(), request.recorded_model());
                 super::rich_ui::freeze(&mut frozen, admitted.rich_ui.as_ref());
                 let record = SessionRecord {
-                    content: None,
+                    content: pi_journal(request),
                     harness: "pi".into(),
                     project_root: request.cwd.clone(),
                     session: request.session_id.clone(),
@@ -264,6 +265,24 @@ impl Runner {
         record.frozen.insert("model".into(), recorded);
         record.launch.model = Some(model.model.clone());
         record.host_model = Some(model.model.clone());
+        self.store
+            .write(reference, |tx| tx.put_session(&record, self.now()))?;
+        Ok(record)
+    }
+
+    /// Record where Pi keeps this session's entries, when the attach names another file
+    /// than the one recorded (Pi moved or the session was resumed from a copy).
+    fn record_pi_journal(
+        &self,
+        reference: &str,
+        mut record: SessionRecord,
+        request: &crate::pi_head::OpenRequest,
+    ) -> Result<SessionRecord, Refusal> {
+        let journal = pi_journal(request);
+        if journal.is_none() || record.content == journal {
+            return Ok(record);
+        }
+        record.content = journal;
         self.store
             .write(reference, |tx| tx.put_session(&record, self.now()))?;
         Ok(record)
@@ -772,4 +791,17 @@ impl Runner {
         }
         Ok(())
     }
+}
+
+/// Where Pi keeps an attached session's entries: the journal the extension reported, when
+/// it names an absolute file.
+fn pi_journal(
+    request: &crate::pi_head::OpenRequest,
+) -> Option<super::store::harness_content::ContentLocator> {
+    let file = std::path::PathBuf::from(&request.session_file);
+    file.is_absolute()
+        .then(|| super::store::harness_content::ContentLocator::Pi {
+            file,
+            session: request.session_id.clone(),
+        })
 }

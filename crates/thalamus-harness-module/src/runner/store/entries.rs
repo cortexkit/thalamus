@@ -521,8 +521,12 @@ impl Tx<'_> {
             self.rebuild_projections(lineage, start)?;
         }
         // A message the harness stores is kept only as an index row once the session's
-        // harness store is known, so a read can always get its body back.
-        let readable = self.content_locator()?.is_some();
+        // harness store is known, so a read can always get its body back. A harness that
+        // may report a message before storing it (Pi, see `stored_before_report`) keeps
+        // its bodies held until the release pass finds the same message there.
+        let readable = self
+            .content_locator()?
+            .is_some_and(|locator| locator.stored_before_report());
         let mut host_count = catalog.host_count;
         let mut assistant = catalog.last_assistant_ordinal;
         let mut run = catalog.latest_attributed_run.as_deref();
