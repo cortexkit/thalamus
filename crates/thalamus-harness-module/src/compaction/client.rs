@@ -20,8 +20,9 @@ pub enum Error {
     Invalid(String),
 }
 
-/// A module-level, unscoped compaction route. Tests substitute this boundary, not
-/// the contract decoder, so unknown answer names are exercised on the real path.
+/// A compaction route: under the session's scope when it has one, otherwise
+/// module-level. Tests substitute this boundary, not the contract decoder, so unknown
+/// answer names are exercised on the real path.
 #[async_trait]
 pub trait Transport: Send + Sync {
     async fn request(&self, body: Vec<u8>, budget: Duration) -> Result<Vec<u8>, Error>;
@@ -33,6 +34,7 @@ pub struct SubcTransport {
     provider: String,
     identity: ConsumerIdentity,
     project_id: Option<String>,
+    scope: Option<crate::management::SessionScope>,
 }
 
 fn shared_compaction_binding(root: &std::path::Path, project_id: Option<&str>) -> BindIdentity {
@@ -49,6 +51,7 @@ impl SubcTransport {
         provider: String,
         identity: ConsumerIdentity,
         project_id: Option<String>,
+        scope: Option<crate::management::SessionScope>,
     ) -> Self {
         Self {
             consumer,
@@ -56,6 +59,7 @@ impl SubcTransport {
             provider,
             identity,
             project_id,
+            scope,
         }
     }
 }
@@ -70,21 +74,32 @@ impl Transport for SubcTransport {
                     "COMPACTION_SETUP_RPC_DISPATCH");
             }
         }
-        self.consumer
-            .call(
-                RouteTarget::ToolProvider {
-                    module_id: self.provider.clone(),
-                },
-                shared_compaction_binding(&self.root, self.project_id.as_deref()),
-                body,
-                CallOptions {
-                    timeout: budget,
-                    consumer_identity: Some(self.identity.clone()),
-                    ..CallOptions::default()
-                },
-            )
-            .await
-            .map_err(|error| {
+        let target = RouteTarget::ToolProvider {
+            module_id: self.provider.clone(),
+        };
+        let binding = shared_compaction_binding(&self.root, self.project_id.as_deref());
+        let options = CallOptions {
+            timeout: budget,
+            consumer_identity: Some(self.identity.clone()),
+            ..CallOptions::default()
+        };
+        let reply = match &self.scope {
+            // A hosted session's routes open under its scope, which lists this module as
+            // a carrier: the provider then takes the session's project from the scope
+            // stamp, never from the bind. The client caches the route per scope.
+            Some(scope) => {
+                match self
+                    .consumer
+                    .open_route_scoped(target, binding, scope.selector(), options.clone())
+                    .await
+                {
+                    Ok(route) => self.consumer.request(&route, body, options).await,
+                    Err(error) => Err(error),
+                }
+            }
+            None => self.consumer.call(target, binding, body, options).await,
+        };
+        reply.map_err(|error| {
                 // The caller only distinguishes "unavailable"; the daemon's or provider's
                 // own reason is kept in the log for diagnosis.
                 if self.provider == "astrocyte" {
@@ -114,6 +129,7 @@ impl SubcRoutes {
             provider: provider.to_owned(),
             root,
             project_id: None,
+            scope: None,
         })
     }
     pub fn new(connection_file: PathBuf) -> Arc<Self> {
@@ -129,6 +145,7 @@ struct LazyTransport {
     provider: String,
     root: PathBuf,
     project_id: Option<String>,
+    scope: Option<crate::management::SessionScope>,
 }
 #[async_trait]
 impl Transport for LazyTransport {
@@ -162,6 +179,7 @@ impl Transport for LazyTransport {
             self.provider.clone(),
             identity.clone(),
             self.project_id.clone(),
+            self.scope.clone(),
         )
         .request(body, budget)
         .await
@@ -174,6 +192,7 @@ impl super::service::Routes for Arc<SubcRoutes> {
             provider: provider.to_owned(),
             root: PathBuf::from(project.root),
             project_id: project.id.map(str::to_owned),
+            scope: project.scope.cloned(),
         }))
     }
 }

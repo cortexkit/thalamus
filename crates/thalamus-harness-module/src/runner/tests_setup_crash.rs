@@ -106,6 +106,7 @@ async fn setup_replay_child() {
                     project: Project {
                         root: root_text,
                         id: None,
+                        scope: None,
                     },
                     model: "fake/model",
                     variant: None,

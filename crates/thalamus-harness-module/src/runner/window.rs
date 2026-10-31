@@ -304,6 +304,7 @@ impl Runner {
                     crate::compaction::service::Project {
                         root: &project_root,
                         id: session.project_id(),
+                        scope: session.launch.scope.as_ref(),
                     },
                 )
                 .map_err(unreadable!())?;
@@ -699,6 +700,7 @@ impl WindowIngest for Runner {
                     crate::compaction::service::Project {
                         root: &session.project_root,
                         id: session.project_id(),
+                        scope: session.launch.scope.as_ref(),
                     },
                     &request,
                 ),

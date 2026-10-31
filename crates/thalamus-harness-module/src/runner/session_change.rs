@@ -344,7 +344,7 @@ impl Runner {
         self.session_io_host(
             &session_ref,
             &mut guard,
-            self.admit_step_items(&spec, &session.project_root, session.project_id()),
+            self.admit_step_items(&spec, &session.project_root, session.launch.scope.as_ref()),
         )
         .await??;
         let senders = super::delivery::validate_senders(&request.plan)?;

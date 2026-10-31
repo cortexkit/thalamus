@@ -346,6 +346,10 @@ impl NativeCutCommit {
 pub struct Project<'a> {
     pub root: &'a str,
     pub id: Option<&'a str>,
+    /// The session's scope. With one, the route opens under it as a carrier, so the
+    /// provider takes the session's project from the scope stamp; without one (plan
+    /// admission, before a session exists) the route is module-level.
+    pub scope: Option<&'a crate::management::SessionScope>,
 }
 
 /// The provider route a session's provider is reached on.
@@ -2595,6 +2599,7 @@ mod rewrite_tests {
             project: Project {
                 root: "/root",
                 id: None,
+                scope: None,
             },
         }
     }
@@ -2645,6 +2650,7 @@ mod rewrite_tests {
             input.project = Project {
                 root: "/session-folder",
                 id,
+                scope: None,
             };
             compaction
                 .rewrite_ride(

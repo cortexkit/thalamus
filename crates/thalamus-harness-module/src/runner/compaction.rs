@@ -493,6 +493,7 @@ impl Runner {
                     project: Project {
                         root: &root,
                         id: session.project_id(),
+                        scope: session.launch.scope.as_ref(),
                     },
                     model: &model,
                     variant: session.launch.variant.as_deref(),
@@ -1021,6 +1022,7 @@ impl Runner {
                     project: Project {
                         root: &project_root,
                         id: session.project_id(),
+                        scope: session.launch.scope.as_ref(),
                     },
                 },
                 &mut record,
@@ -1235,6 +1237,7 @@ impl Runner {
                             Project {
                                 root: &project_root,
                                 id: session.project_id(),
+                                scope: session.launch.scope.as_ref(),
                             },
                         )
                         .await?;

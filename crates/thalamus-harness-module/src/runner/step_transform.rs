@@ -202,18 +202,19 @@ impl super::Runner {
     fn step_clients(
         &self,
         project_root: &str,
-        project_id: Option<&str>,
+        scope: Option<&crate::management::SessionScope>,
     ) -> impl Fn(&str) -> Option<Client> {
         let compaction = self.compaction();
         let root = super::canonical_root(std::path::Path::new(project_root)).ok();
-        let project_id = project_id.map(str::to_owned);
+        let scope = scope.cloned();
         move |provider| {
             let (compaction, root) = (compaction.as_ref()?, root.as_deref()?);
             Some(compaction.provider_client(
                 provider,
                 crate::compaction::service::Project {
                     root,
-                    id: project_id.as_deref(),
+                    id: scope.as_ref().and_then(|scope| scope.project_id.as_deref()),
+                    scope: scope.as_ref(),
                 },
             ))
         }
@@ -224,14 +225,14 @@ impl super::Runner {
         &self,
         spec: &super::plan::PlanSpec,
         project_root: &str,
-        project_id: Option<&str>,
+        scope: Option<&crate::management::SessionScope>,
     ) -> Result<(), Refusal> {
         if spec.step_items.is_empty() {
             return Ok(());
         }
         admit(
             &spec.step_items,
-            self.step_clients(project_root, project_id),
+            self.step_clients(project_root, scope),
             &spec.composition,
             spec.compaction.as_ref().map(|item| item.provider.as_str()),
         )
@@ -250,7 +251,7 @@ impl super::Runner {
         }
         let blocks = pre_user(
             &session.step_items,
-            self.step_clients(&session.project_root, session.project_id()),
+            self.step_clients(&session.project_root, session.launch.scope.as_ref()),
             PreUser {
                 session: &session.session,
                 harness: &session.harness,
@@ -279,7 +280,7 @@ impl super::Runner {
         }
         pre_user(
             &session.step_items,
-            self.step_clients(&session.project_root, session.project_id()),
+            self.step_clients(&session.project_root, session.launch.scope.as_ref()),
             PreUser {
                 session: &session.session,
                 harness: &session.harness,

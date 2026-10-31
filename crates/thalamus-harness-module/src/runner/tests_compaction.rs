@@ -29,6 +29,9 @@ pub(super) struct Mc {
     pub calls: Mutex<Vec<Value>>,
     pub roots: Mutex<Vec<String>>,
     pub project_ids: Mutex<Vec<Option<String>>>,
+    /// The scope each route was opened under: `(owner, ref, epoch)`, or `None` for a
+    /// module-level route.
+    pub scopes: Mutex<Vec<Option<(String, String, u64)>>>,
     pub setup: Mutex<Option<Value>>,
     pub views: Mutex<BTreeMap<u64, CompactionView>>,
     pub ride: Mutex<Option<Value>>,
@@ -102,6 +105,11 @@ impl Routes for McRoutes {
             .lock()
             .unwrap()
             .push(project.id.map(str::to_owned));
+        self.0.scopes.lock().unwrap().push(
+            project
+                .scope
+                .map(|scope| (format!("{:?}", scope.owner), scope.scope_ref.clone(), scope.epoch)),
+        );
         Client::new(Arc::new(McTransport(self.0.clone())))
     }
 }
@@ -342,7 +350,7 @@ async fn assert_session_project(binding: &Binding, expected: &str, expected_id: 
     let mut provider = binding.clone();
     provider.identity.harness = crate::compaction::RUNNER_BIND_HARNESS.into();
     assert_eq!(provider.session_ref().unwrap(), expected_ref);
-    if binding.stamp.is_some() {
+    if let Some(stamp) = &binding.stamp {
         assert_eq!(
             h.f.provider.roots.lock().unwrap().as_slice(),
             [std::path::Path::new(expected)]
@@ -354,6 +362,12 @@ async fn assert_session_project(binding: &Binding, expected: &str, expected_id: 
         assert_eq!(
             h.mc.project_ids.lock().unwrap().as_slice(),
             [expected_id.map(str::to_owned)]
+        );
+        // Setup opens its route under the session's own scope, where this module is a
+        // carrier, so the provider takes the project from the scope stamp.
+        assert_eq!(
+            h.mc.scopes.lock().unwrap().as_slice(),
+            [Some((format!("{:?}", stamp.owner), stamp.scope_ref.clone(), stamp.scope_epoch))]
         );
         let route = crate::native_tools::route_open_body(
             std::path::Path::new(&record.launch.project_root),
