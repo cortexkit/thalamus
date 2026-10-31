@@ -1018,3 +1018,41 @@ fn a_moved_head_pages_back_past_its_cut_by_cursor() {
     assert!(second.last().unwrap() < first.first().unwrap());
     assert!(first.last().unwrap() < &ids(&numbered)[0]);
 }
+
+/// A phone message to a worker whose run is cancelled first. Its README lists what
+/// each step shows.
+#[test]
+fn the_steer_run_ended_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-steer-run-ended-v1", 18);
+}
+
+/// The message waits as `queued` while its run is active, and once the run ends
+/// without taking it, reads `unsent` with reason `run_ended`, on details and the page.
+#[test]
+fn a_message_whose_run_ends_first_reads_unsent_run_ended() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/phone-reader-steer-run-ended-v1");
+    let read = |name: &str| -> serde_json::Value {
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap();
+        value.get("result").cloned().unwrap_or(value)
+    };
+    let sent = read("81-send.request.json")["clientMessageId"].clone();
+    assert!(sent.is_string());
+    for name in ["82-details-queued.json", "83-newest-page-queued.json"] {
+        let reply = read(name);
+        assert_eq!(reply["lastRun"]["state"], "active", "{name}");
+        let queued = &reply["queuedSends"][0];
+        assert_eq!(queued["clientMessageId"], sent, "{name}");
+        assert_eq!(queued["state"], "queued", "{name}");
+    }
+    for name in ["84-details-unsent.json", "85-newest-page-unsent.json"] {
+        let reply = read(name);
+        assert_eq!(reply["lastRun"]["state"], "interrupted", "{name}");
+        let unsent = &reply["queuedSends"][0];
+        assert_eq!(unsent["clientMessageId"], sent, "{name}");
+        assert_eq!(unsent["state"], "unsent", "{name}");
+        assert_eq!(unsent["reason"], "run_ended", "{name}");
+        assert!(unsent["endedAtMs"].as_u64().is_some(), "{name}");
+    }
+}
