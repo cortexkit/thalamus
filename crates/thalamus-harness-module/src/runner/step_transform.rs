@@ -152,6 +152,7 @@ pub(crate) async fn pre_user(
                 call = call.with_lineage(lineage);
             }
             let budget = Duration::from_millis(subscription.budget_ms.min(ENGINE_HOOK_CAP_MS));
+            let started = std::time::Instant::now();
             let answer = match client(&item.provider) {
                 Some(client) => client
                     .step_transform("transform.hook", &call, budget)
@@ -160,6 +161,15 @@ pub(crate) async fn pre_user(
                     .and_then(|answer| serde_json::from_value::<HookAnswer>(answer).ok()),
                 None => None,
             };
+            // One line per call, so an operator can tell a hook that ran and passed from
+            // one that was never called.
+            let answered = match &answer {
+                Some(HookAnswer::Ops { ops }) => format!("ops:{}", ops.len()),
+                Some(_) => "pass".to_owned(),
+                None => "unavailable".to_owned(),
+            };
+            tracing::info!(target: "runner", provider = %item.provider, session = context.session,
+                answered, elapsed_ms = started.elapsed().as_millis() as u64, "pre_user hook called");
             let applied = answer.and_then(|answer| {
                 check_answer(&subject, &subscription.ops, None, &answer).ok()?;
                 match answer {
