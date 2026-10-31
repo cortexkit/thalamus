@@ -59,12 +59,15 @@ use cortexkit_role_llm_runner::tags::{ResolveReply, ResolveRequest};
 pub const RUNNER_ROLE: &str = "llm-runner";
 pub const RUNNER_ROLE_VERSION: &str = "v1";
 
-/// The ops a compaction provider may call on its `runner`-bound route.
+/// The ops a compaction provider may call on its `runner`-bound route. All read:
+/// `session.history` serves the host's messages before the first numbered one, which
+/// the provider needs to expand a range below the cut.
 const PROVIDER_OPS: &[&str] = &[
     ops::SESSION_OUTPUT_REFS,
     ops::SESSION_OUTPUT_REF_READ,
     ops::ROLE_DESCRIBE,
     ops::SESSION_READ,
+    ops::SESSION_HISTORY,
     ops::SESSION_MEDIA_READ,
     ops::SESSION_HEAD,
     ops::SESSION_RESOLVE,
@@ -344,6 +347,10 @@ impl Runner {
             .is_some_and(|v| v == RUNNER_ROLE_VERSION);
         let provider = session.provider.as_deref();
         if !PROVIDER_OPS.contains(&method) || !declared || provider != Some(module.as_str()) {
+            // The log names the caller and the op, so a refused provider or sender can be
+            // diagnosed; the refusal itself still names nobody.
+            tracing::info!(target: "runner", method, caller = %module, runner_role_declared = declared,
+                is_provider = provider == Some(module.as_str()), "session operation refused: caller is not the owner");
             // A refused read names nobody: the owner's principal would tell a stranger
             // who runs the session. The owner-only operations the contract lists keep
             // the owner in their refusal's detail.

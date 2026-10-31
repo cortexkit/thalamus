@@ -1228,17 +1228,6 @@ impl Runner {
         Ok(record)
     }
 
-    /// The bound session's record for its owner or for this module's own app reader,
-    /// which `admit_session` lets observe it.
-    fn owned_or_app_reader(&self, binding: &Binding) -> Result<Option<SessionRecord>, Refusal> {
-        match binding.attested() {
-            Some(Principal::Reserved { module_id }) if module_id == crate::MODULE_ID => {
-                self.session(&binding.session_ref()?)
-            }
-            _ => self.owned(binding),
-        }
-    }
-
     /// The bound session's record, after the caller passed the owner check.
     fn owned(&self, binding: &Binding) -> Result<Option<SessionRecord>, Refusal> {
         let record = self.session(&binding.session_ref()?)?;
