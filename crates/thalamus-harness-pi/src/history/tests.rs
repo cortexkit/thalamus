@@ -262,3 +262,75 @@ fn foreign_headers_and_complete_corrupt_lines_are_refused() {
         Err(Error::InvalidEntry)
     ));
 }
+
+/// Extension messages and branch summaries take ordinals, so a history page lists them
+/// beside conversation messages; control entries stay out.
+#[test]
+fn custom_messages_and_branch_summaries_are_counted() {
+    let f = Fixture::new(&format!(
+        "{}{}{}{}{}",
+        message("root", None, "root"),
+        "{\"type\":\"custom_message\",\"id\":\"custom\",\"parentId\":\"root\",\"customType\":\"cortexkit:notice\",\"content\":\"hi\",\"display\":true}\n",
+        "{\"type\":\"model_change\",\"id\":\"model\",\"parentId\":\"custom\"}\n",
+        "{\"type\":\"branch_summary\",\"id\":\"branch\",\"parentId\":\"model\",\"fromId\":\"root\",\"summary\":\"s\"}\n",
+        message("window", Some("branch"), "window"),
+    ));
+    let mut reader = f.reader();
+    let anchor = reader.cursor("window").unwrap().unwrap();
+    let page = reader.page(&anchor, 10).unwrap();
+    assert_eq!(ids(&page), ["root", "custom", "branch"]);
+    assert!(reader.message(&anchor, "branch").unwrap().is_some());
+    assert!(reader.message(&anchor, "model").unwrap().is_none());
+}
+
+/// A session with no window pages from Pi's leaf, the journal's last entry, inclusive.
+#[test]
+fn a_page_through_the_leaf_includes_it() {
+    let f = Fixture::new(&format!(
+        "{}{}{}",
+        message("root", None, "root"),
+        message("middle", Some("root"), "middle"),
+        message("leaf", Some("middle"), "leaf"),
+    ));
+    let mut reader = f.reader();
+    let leaf = reader.leaf().unwrap().unwrap();
+    assert_eq!(leaf.entry_id, "leaf");
+    let page = reader.page_through(&leaf, 2).unwrap();
+    assert_eq!(ids(&page), ["middle", "leaf"]);
+    assert!(page.more);
+    assert!(Fixture::new("").reader().leaf().unwrap().is_none());
+}
+
+/// A forward read returns the entries just after its anchor, oldest first, up to the
+/// window's start, skipping abandoned branches; a gap past its bound is refused.
+#[test]
+fn forward_reads_return_the_entries_just_after_the_anchor() {
+    let mut body = message("e0", None, "e0");
+    for index in 1..10 {
+        body.push_str(&message(&format!("e{index}"), Some(&format!("e{}", index - 1)), "x"));
+    }
+    body.push_str(&message("abandoned", Some("e4"), "old branch"));
+    let f = Fixture::new(&body);
+    let mut reader = f.reader();
+    let window = reader.cursor("e9").unwrap().unwrap();
+    let e3 = reader.cursor("e3").unwrap().unwrap();
+    let page = reader.after(&window, false, &e3, false, 2, 100).unwrap();
+    assert_eq!(ids(&page), ["e4", "e5"]);
+    assert!(page.more, "e6 to e8 remain before the window");
+    let page = reader.after(&window, false, &e3, true, 2, 100).unwrap();
+    assert_eq!(ids(&page), ["e3", "e4"]);
+    let page = reader.after(&window, false, &e3, false, 10, 100).unwrap();
+    assert_eq!(ids(&page), ["e4", "e5", "e6", "e7", "e8"]);
+    assert!(!page.more);
+    let page = reader.after(&window, true, &e3, false, 10, 100).unwrap();
+    assert_eq!(ids(&page).last(), Some(&"e9"));
+    assert!(matches!(
+        reader.after(&window, false, &e3, false, 2, 3),
+        Err(Error::TooFar)
+    ));
+    let abandoned = reader.cursor("abandoned").unwrap().unwrap();
+    assert!(matches!(
+        reader.after(&window, false, &abandoned, false, 2, 100),
+        Err(Error::CursorExpired)
+    ));
+}

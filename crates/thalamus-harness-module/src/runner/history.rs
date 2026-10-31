@@ -98,14 +98,14 @@ fn fingerprint(row: &Value) -> String {
     )
 }
 
-fn unknown_mid() -> Refusal {
+pub(super) fn unknown_mid() -> Refusal {
     Refusal::new(
         errors::UNKNOWN_MID,
         "no such message in the surviving history",
         None,
     )
 }
-fn expired_cursor() -> Refusal {
+pub(super) fn expired_cursor() -> Refusal {
     Refusal::new(
         errors::CURSOR_EXPIRED,
         "the history cursor no longer names surviving history",
@@ -504,6 +504,13 @@ impl Runner {
             .or_else(|| self.expiry(&reference, &session))
         {
             return Err(Refusal::expired(at));
+        }
+        // A harness that pages its own history (Pi) serves the part before the window
+        // under its own cursors; the paging below is OpenCode 1's.
+        if store::entry_codec::for_session(&session)
+            .is_ok_and(|codec| codec.profile() == crate::compaction::PI_SERIALIZER_PROFILE)
+        {
+            return self.native_history(&reference, &session, request).await;
         }
         let limit = request.limit.unwrap_or(50).clamp(1, PAGE_LIMIT as u64) as usize;
         let cap = request

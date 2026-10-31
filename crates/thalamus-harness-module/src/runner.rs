@@ -23,6 +23,7 @@ mod delivery;
 mod directives;
 mod events;
 mod history;
+mod history_pi;
 pub mod host;
 mod io_phase;
 mod lifecycle;
@@ -61,6 +62,8 @@ pub(crate) use tests::fakes as test_fakes;
 #[cfg(test)]
 #[path = "runner/tests_pi_cut.rs"]
 mod tests_pi_cut;
+#[cfg(test)]
+mod tests_pi_history;
 #[cfg(test)]
 mod tests_pi_identity;
 #[cfg(test)]

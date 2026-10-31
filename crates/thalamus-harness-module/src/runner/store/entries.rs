@@ -291,7 +291,7 @@ impl Tx<'_> {
     }
 
     /// This session's harness reader, opened from its recorded locator.
-    fn content_reader(
+    pub(crate) fn content_reader(
         &self,
     ) -> rusqlite::Result<std::sync::Arc<dyn super::harness_content::HarnessContent>> {
         let sources = self.content.ok_or_else(|| {

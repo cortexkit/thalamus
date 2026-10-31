@@ -25,7 +25,6 @@ use thalamus_harness::{
     read_surface::{ReadError, Usage},
 };
 
-pub mod history;
 
 /// The encoding recorded with a Pi landing: the receipt's message id is the id of
 /// the Pi session entry that stored the delivery, and there is no part id.
@@ -55,8 +54,9 @@ pub struct Model {
     pub max_output_tokens: Option<u64>,
 }
 
-/// The file path is only metadata for a future history reader; attachment never
-/// opens it. Persona selection belongs to the installation's plan source.
+/// Attachment never opens the session file: the runner records it as where the
+/// session's entries live and reads them from there when it needs them. Persona
+/// selection belongs to the installation's plan source.
 #[derive(Clone, Debug, Deserialize)]
 pub struct OpenRequest {
     pub session_id: String,
@@ -116,7 +116,6 @@ struct Attached {
     state: HostState,
     usage: Option<Usage>,
     context_tokens: Option<u64>,
-    history: Option<history::Binding>,
 }
 
 #[cfg(test)]
@@ -207,9 +206,6 @@ impl PiHeadHost {
         *self.liveness.write().unwrap() = Some(liveness);
     }
 
-    /// Register an already-running Pi. Its read-only history source is bound
-    /// separately. `reference` is the runner session reference, distinct
-    /// from its host key. Reattachment retains all unconfirmed durable controls.
     /// Replace an attached session's model after the person picks another in Pi,
     /// keeping its state, usage and history.
     pub fn set_model(&self, key: &str, model: Model) -> Result<(), crate::Error> {
@@ -219,6 +215,8 @@ impl PiHeadHost {
         Ok(())
     }
 
+    /// Register an already-running Pi. `reference` is the runner session reference,
+    /// distinct from its host key. Reattachment retains all unconfirmed durable controls.
     pub fn attach(
         &self,
         key: &str,
@@ -246,7 +244,6 @@ impl PiHeadHost {
                 state: HostState::Unknown,
                 usage: None,
                 context_tokens: None,
-                history: None,
             },
         );
         Ok(())
@@ -594,36 +591,6 @@ impl Host for PiHeadHost {
         _session: &SessionId,
     ) -> Result<Vec<Box<RawValue>>, ReadError> {
         Err(ReadError::Unsupported)
-    }
-
-    async fn history_page(
-        &self,
-        key: &str,
-        session: &SessionId,
-        before: Option<&str>,
-        limit: usize,
-    ) -> Result<(Vec<Box<RawValue>>, bool), ReadError> {
-        self.read_history_page(key, session, before, limit)
-            .await
-            .map(|page| {
-                (
-                    page.entries.into_iter().map(|entry| entry.raw).collect(),
-                    page.more,
-                )
-            })
-            .map_err(history::read_error)
-    }
-
-    async fn history_message(
-        &self,
-        key: &str,
-        session: &SessionId,
-        mid: &str,
-    ) -> Result<Option<Box<RawValue>>, ReadError> {
-        self.read_history_message(key, session, mid)
-            .await
-            .map(|entry| entry.map(|entry| entry.raw))
-            .map_err(history::read_error)
     }
 
     async fn state(

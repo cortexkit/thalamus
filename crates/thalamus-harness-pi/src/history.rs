@@ -1,5 +1,6 @@
 //! On-demand, read-only history of Pi's append-only JSONL journal. The window's
-//! first entry, not the last physical line, chooses the branch to walk.
+//! first entry, not the last physical line, chooses the branch to walk; a session
+//! with no window walks from Pi's own leaf, the journal's last entry.
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
 use std::{
@@ -43,6 +44,8 @@ pub enum Error {
     InvalidLimit,
     EntryTooLarge,
     CursorExpired,
+    /// A forward read would have walked past its bound of counted entries.
+    TooFar,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -53,6 +56,7 @@ impl std::fmt::Display for Error {
             Self::InvalidLimit => f.write_str("invalid history limit"),
             Self::EntryTooLarge => f.write_str("Pi history entry too large"),
             Self::CursorExpired => f.write_str("cursor_expired"),
+            Self::TooFar => f.write_str("history seek too far"),
         }
     }
 }
@@ -68,7 +72,15 @@ pub struct Entry {
     pub cursor: Cursor,
     pub raw: Box<RawValue>,
     parent_id: Option<String>,
-    message: bool,
+    counted: bool,
+}
+
+/// Entry kinds that take a message ordinal under llm-runner's Pi counting rule:
+/// conversation messages, extension messages and branch summaries. The rest
+/// (session info, model and thinking changes, labels, compactions, context edits)
+/// are control entries a history page leaves out.
+fn counted(kind: &str) -> bool {
+    matches!(kind, "message" | "custom_message" | "branch_summary")
 }
 
 /// Entries are oldest first, in parent-chain order, without control records.
@@ -216,7 +228,7 @@ impl HistoryReader {
             },
             raw: RawValue::from_string(raw).map_err(|_| Error::InvalidEntry)?,
             parent_id: fields.parent_id,
-            message: fields.kind == "message",
+            counted: counted(&fields.kind),
         }))
     }
 
@@ -261,18 +273,44 @@ impl HistoryReader {
         Err(Error::CursorExpired)
     }
 
+    /// The journal's last committed entry, which is Pi's leaf: the active path ends
+    /// there. None for a journal holding only its header.
+    pub fn leaf(&mut self) -> Result<Option<Cursor>, Error> {
+        let mut end = self.length;
+        while let Some((offset, raw)) = self.previous_line(&mut end)? {
+            if let Some(entry) = self.entry(offset, raw)? {
+                return Ok(Some(entry.cursor));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Up to `limit` counted entries before `before` on its chain, oldest first.
     pub fn page(&mut self, before: &Cursor, limit: usize) -> Result<Page, Error> {
+        let anchor = self.validate(before)?;
+        self.walk(anchor, false, limit)
+    }
+
+    /// Up to `limit` counted entries ending with `through` itself, oldest first.
+    pub fn page_through(&mut self, through: &Cursor, limit: usize) -> Result<Page, Error> {
+        let anchor = self.validate(through)?;
+        self.walk(anchor, true, limit)
+    }
+
+    fn walk(&mut self, start: Entry, include_start: bool, limit: usize) -> Result<Page, Error> {
         if limit == 0 || limit > MAX_PAGE_ENTRIES {
             return Err(Error::InvalidLimit);
         }
-        let anchor = self.validate(before)?;
-        let mut offset = anchor.cursor.offset;
-        let mut parent_id = anchor.parent_id;
+        let mut offset = start.cursor.offset;
+        let mut parent_id = start.parent_id.clone();
         let mut entries = Vec::new();
+        if include_start && start.counted {
+            entries.push(start);
+        }
         while let Some(parent) = self.parent(offset, parent_id.as_deref())? {
             offset = parent.cursor.offset;
             parent_id = parent.parent_id.clone();
-            if parent.message {
+            if parent.counted {
                 if entries.len() == limit {
                     entries.reverse();
                     return Ok(Page {
@@ -290,13 +328,65 @@ impl HistoryReader {
         })
     }
 
+    /// Up to `limit` counted entries after `after` (and `after` itself when
+    /// `inclusive`) on the chain that ends at `end`, oldest first. `end` itself is
+    /// included only when `include_end`. `more` says counted entries remain between
+    /// the last returned one and `end`. The journal links entries only to their
+    /// parents, so the read walks back from `end` to `after`; a walk that passes
+    /// `max_entries` counted entries before reaching `after` is refused as `TooFar`,
+    /// and an `after` that isn't on the chain as `CursorExpired`.
+    pub fn after(
+        &mut self,
+        end: &Cursor,
+        include_end: bool,
+        after: &Cursor,
+        inclusive: bool,
+        limit: usize,
+        max_entries: usize,
+    ) -> Result<Page, Error> {
+        if limit == 0 || limit > MAX_PAGE_ENTRIES {
+            return Err(Error::InvalidLimit);
+        }
+        self.validate(after)?;
+        let mut current = self.validate(end)?;
+        let mut include = include_end;
+        // Newest first while walking; only the `limit` oldest before `after` are kept.
+        let mut kept = std::collections::VecDeque::with_capacity(limit + 1);
+        let mut more = false;
+        let mut walked = 0usize;
+        loop {
+            let reached = current.cursor.entry_id == after.entry_id;
+            let (offset, parent_id) = (current.cursor.offset, current.parent_id.clone());
+            if current.counted && (if reached { inclusive } else { include }) {
+                walked += 1;
+                if walked > max_entries {
+                    return Err(Error::TooFar);
+                }
+                kept.push_back(current);
+                if kept.len() > limit {
+                    kept.pop_front();
+                    more = true;
+                }
+            }
+            if reached {
+                let mut entries: Vec<Entry> = kept.into_iter().collect();
+                entries.reverse();
+                return Ok(Page { entries, more });
+            }
+            include = true;
+            current = self
+                .parent(offset, parent_id.as_deref())?
+                .ok_or(Error::CursorExpired)?;
+        }
+    }
+
     /// Point lookup on the first window entry's ancestor chain, inclusive of the
     /// anchor. An abandoned branch can never satisfy a point read.
     pub fn message(&mut self, anchor: &Cursor, mid: &str) -> Result<Option<Entry>, Error> {
         let mut current = self.validate(anchor)?;
         loop {
             if current.cursor.entry_id == mid {
-                return Ok(current.message.then_some(current));
+                return Ok(current.counted.then_some(current));
             }
             let Some(parent) = self.parent(current.cursor.offset, current.parent_id.as_deref())?
             else {

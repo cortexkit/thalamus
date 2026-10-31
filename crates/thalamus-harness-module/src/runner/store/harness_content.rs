@@ -45,6 +45,34 @@ impl ContentLocator {
     }
 }
 
+/// One message of a session's history before the runner's window, as the harness
+/// stores it, with the harness's own cursor for its position.
+pub(crate) struct NativeRow {
+    pub value: Value,
+    /// Opaque to the runner: only the same harness reader interprets it.
+    pub cursor: String,
+}
+
+/// History rows oldest first, and whether more lie beyond them in the read's direction.
+pub(crate) struct NativeRows {
+    pub rows: Vec<NativeRow>,
+    pub more: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum NativeHistoryError {
+    /// This harness's reader pages history some other way.
+    Unsupported,
+    /// The cursor names a position the harness no longer has, such as after a rewrite.
+    CursorExpired,
+    /// A forward read would have walked past its bound.
+    TooFar,
+    Unreadable(String),
+}
+
+/// How far back a forward read may walk from the window to its anchor, in messages.
+pub(crate) const NATIVE_SEEK_ENTRIES: usize = 20_000;
+
 /// Reads one session's messages from its harness's store.
 pub(crate) trait HarnessContent: Send + Sync {
     /// Each named message as the harness stores it, before the strip list, keyed by
@@ -52,6 +80,39 @@ pub(crate) trait HarnessContent: Send + Sync {
     fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String>;
     /// The serializer profile whose strip list gives a message's served form.
     fn profile(&self) -> &'static str;
+    /// Up to `limit` history messages before `before` (a cursor this reader gave), or
+    /// before the window's first message `window_first` when `before` is absent, or
+    /// ending at the session's newest message when the session has no window yet.
+    /// Rows are as the harness stores them, oldest first.
+    fn history_before(
+        &self,
+        _window_first: Option<&str>,
+        _before: Option<&str>,
+        _limit: usize,
+    ) -> Result<NativeRows, NativeHistoryError> {
+        Err(NativeHistoryError::Unsupported)
+    }
+    /// Up to `limit` history messages after the one at `after` (and that one too when
+    /// `inclusive`), stopping before the window's first message, or at the session's
+    /// newest message when it has no window. Oldest first.
+    fn history_after(
+        &self,
+        _window_first: Option<&str>,
+        _after: &str,
+        _inclusive: bool,
+        _limit: usize,
+    ) -> Result<NativeRows, NativeHistoryError> {
+        Err(NativeHistoryError::Unsupported)
+    }
+    /// `mid` with its cursor, when it is on the session's history at or before the
+    /// window's first message (or its newest message, without a window).
+    fn history_point(
+        &self,
+        _window_first: Option<&str>,
+        _mid: &str,
+    ) -> Result<Option<NativeRow>, NativeHistoryError> {
+        Err(NativeHistoryError::Unsupported)
+    }
 }
 
 /// A message's served form under `profile`'s strip list (the contract's
@@ -101,6 +162,8 @@ impl ContentSources {
             }
             ContentLocator::Pi { file, session } => Arc::new(PiJournal {
                 journal: Mutex::new(thalamus_harness_pi::content::Journal::new(file, session)),
+                file: file.clone(),
+                session: session.clone(),
             }),
         };
         open.insert(session_ref.to_owned(), reader.clone());
@@ -217,11 +280,113 @@ impl HarnessContent for OpenCode {
 /// `serializer_profile::pi_served_body`).
 struct PiJournal {
     journal: Mutex<thalamus_harness_pi::content::Journal>,
+    file: PathBuf,
+    session: String,
+}
+
+impl PiJournal {
+    /// History follows the active path back from the window's first entry, or from Pi's
+    /// leaf when the session has no window. Rows are raw journal entries: an edit Pi
+    /// applies to what the model sees doesn't change what the person wrote.
+    fn history<T>(
+        &self,
+        read: impl FnOnce(
+            &mut thalamus_harness_pi::history::HistoryReader,
+        ) -> Result<T, thalamus_harness_pi::history::Error>,
+    ) -> Result<T, NativeHistoryError> {
+        use thalamus_harness_pi::history::{Error, HistoryReader};
+        let result = HistoryReader::open(&self.file, &self.session).and_then(|mut reader| read(&mut reader));
+        result.map_err(|error| match error {
+            Error::CursorExpired => NativeHistoryError::CursorExpired,
+            Error::TooFar => NativeHistoryError::TooFar,
+            other => NativeHistoryError::Unreadable(other.to_string()),
+        })
+    }
+}
+
+fn pi_rows(page: thalamus_harness_pi::history::Page) -> Result<NativeRows, NativeHistoryError> {
+    let rows = page
+        .entries
+        .into_iter()
+        .map(pi_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(NativeRows { rows, more: page.more })
+}
+
+fn pi_row(entry: thalamus_harness_pi::history::Entry) -> Result<NativeRow, NativeHistoryError> {
+    let unreadable = |_| NativeHistoryError::Unreadable("Pi history entry unreadable".into());
+    Ok(NativeRow {
+        value: serde_json::from_str(entry.raw.get()).map_err(unreadable)?,
+        cursor: serde_json::to_string(&entry.cursor).map_err(unreadable)?,
+    })
+}
+
+fn pi_cursor(text: &str) -> Result<thalamus_harness_pi::history::Cursor, NativeHistoryError> {
+    serde_json::from_str(text).map_err(|_| NativeHistoryError::CursorExpired)
 }
 
 impl HarnessContent for PiJournal {
     fn profile(&self) -> &'static str {
         crate::compaction::PI_SERIALIZER_PROFILE
+    }
+
+    fn history_before(
+        &self,
+        window_first: Option<&str>,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<NativeRows, NativeHistoryError> {
+        use thalamus_harness_pi::history::Error;
+        let before = before.map(pi_cursor).transpose()?;
+        let page = self.history(|reader| match (&before, window_first) {
+            (Some(before), _) => reader.page(before, limit),
+            (None, Some(first)) => {
+                let first = reader.cursor(first)?.ok_or(Error::CursorExpired)?;
+                reader.page(&first, limit)
+            }
+            (None, None) => match reader.leaf()? {
+                Some(leaf) => reader.page_through(&leaf, limit),
+                None => Ok(thalamus_harness_pi::history::Page { entries: vec![], more: false }),
+            },
+        })?;
+        pi_rows(page)
+    }
+
+    fn history_after(
+        &self,
+        window_first: Option<&str>,
+        after: &str,
+        inclusive: bool,
+        limit: usize,
+    ) -> Result<NativeRows, NativeHistoryError> {
+        use thalamus_harness_pi::history::Error;
+        let after = pi_cursor(after)?;
+        let page = self.history(|reader| {
+            let (end, include_end) = match window_first {
+                Some(first) => (reader.cursor(first)?.ok_or(Error::CursorExpired)?, false),
+                None => (reader.leaf()?.ok_or(Error::CursorExpired)?, true),
+            };
+            reader.after(&end, include_end, &after, inclusive, limit, NATIVE_SEEK_ENTRIES)
+        })?;
+        pi_rows(page)
+    }
+
+    fn history_point(
+        &self,
+        window_first: Option<&str>,
+        mid: &str,
+    ) -> Result<Option<NativeRow>, NativeHistoryError> {
+        let entry = self.history(|reader| {
+            let anchor = match window_first {
+                Some(first) => reader.cursor(first)?,
+                None => reader.leaf()?,
+            };
+            match anchor {
+                Some(anchor) => reader.message(&anchor, mid),
+                None => Ok(None),
+            }
+        })?;
+        entry.map(pi_row).transpose()
     }
 
     fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {
