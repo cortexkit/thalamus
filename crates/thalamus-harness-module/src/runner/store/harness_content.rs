@@ -211,8 +211,10 @@ impl HarnessContent for OpenCode {
 }
 
 /// Pi: entries in the session's JSONL journal, on its active path. A read serves an
-/// entry as the contract's `pi_served_body` gives it under the active path's last
-/// `context_edit` of it, the same body a runner serves for it.
+/// entry with the active path's last `context_edit` of it applied, if one exists: the
+/// edit's replacement content stands in for the entry's own, and a null replacement
+/// removes it. That is the body every runner serves for a Pi entry (llm-runner's
+/// `serializer_profile::pi_served_body`).
 struct PiJournal {
     journal: Mutex<thalamus_harness_pi::content::Journal>,
 }
