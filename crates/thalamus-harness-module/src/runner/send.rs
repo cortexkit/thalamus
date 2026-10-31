@@ -1185,6 +1185,30 @@ impl Runner {
                 binding.stamp.as_ref(),
             );
         }
+        // The owner can publish its scope again at a new epoch (to give it a project id,
+        // say). The runner opens every route for the session under the recorded scope, so
+        // it follows the owner's newer epoch of the same scope, never another scope or an
+        // older epoch.
+        let rescoped = session
+            .owner
+            .admits(binding)
+            .then(|| newer_scope(session.launch.scope.as_ref(), binding.stamp.as_ref()))
+            .flatten();
+        if let Some(scope) = &rescoped {
+            tracing::info!(target: "runner", session_ref, epoch = scope.epoch,
+                project_id = scope.project_id.as_deref().unwrap_or(""), "session follows its scope's new epoch");
+            session.launch.scope = Some(scope.clone());
+            if let Some(host) = session.host.clone() {
+                if let Ok(selected) = self.host_for(&session) {
+                    let key = session.key.clone();
+                    let scope = scope.clone();
+                    self.session_io(session_ref, guard, async move {
+                        selected.rescope(&key, &host.id, &scope).await;
+                    })
+                    .await?;
+                }
+            }
+        }
         self.accept(
             session_ref,
             session,
@@ -1237,8 +1261,10 @@ impl Runner {
         // rows before a legacy steer chooses whether to join or start another run.
         if !first {
             let retention = session.retention;
-            // The send may have just learned the session's agent (see `follow`).
+            // The send may have just learned the session's agent or a newer scope epoch
+            // (see `follow`).
             let agent = session.launch.agent.take();
+            let scope = session.launch.scope.clone();
             if delivery == "steer" && ordered.is_none() {
                 Box::pin(self.refresh_ended_turn(session_ref, guard)).await?;
             }
@@ -1248,6 +1274,15 @@ impl Runner {
                 .ok_or_else(|| Refusal::transient("session record missing"))?;
             session.retention = retention;
             session.launch.agent = session.launch.agent.take().or(agent);
+            if scope.as_ref().is_some_and(|scope| {
+                session.launch.scope.as_ref().is_some_and(|stored| {
+                    stored.owner == scope.owner
+                        && stored.scope_ref == scope.scope_ref
+                        && scope.epoch > stored.epoch
+                })
+            }) {
+                session.launch.scope = scope;
+            }
             session.last_activity = self.now();
         }
         let setup_failed = self
@@ -1969,4 +2004,21 @@ pub(super) fn delivered_for(
         }
         ReceiptState::Accepted | ReceiptState::HandedToHost => None,
     }
+}
+
+/// `stamp`'s scope when it is a newer epoch of `recorded`: the same owner and ref.
+fn newer_scope(
+    recorded: Option<&crate::management::SessionScope>,
+    stamp: Option<&subc_protocol::scope::ScopeStamp>,
+) -> Option<crate::management::SessionScope> {
+    let (recorded, stamp) = (recorded?, stamp?);
+    (recorded.owner == stamp.owner
+        && recorded.scope_ref == stamp.scope_ref
+        && stamp.scope_epoch > recorded.epoch)
+        .then(|| crate::management::SessionScope {
+            owner: stamp.owner.clone(),
+            scope_ref: stamp.scope_ref.clone(),
+            epoch: stamp.scope_epoch,
+            project_id: stamp.project_id.clone(),
+        })
 }

@@ -33,6 +33,9 @@ pub(super) struct Mc {
     /// module-level route.
     pub scopes: Mutex<Vec<Option<(String, String, u64)>>>,
     pub setup: Mutex<Option<Value>>,
+    /// When set, `compaction.setup` is refused as a module error with this code, as a
+    /// provider refuses a request it finds invalid.
+    pub refuse_setup: Mutex<Option<String>>,
     pub views: Mutex<BTreeMap<u64, CompactionView>>,
     pub ride: Mutex<Option<Value>>,
     pub down: AtomicBool,
@@ -58,6 +61,12 @@ impl Transport for McTransport {
                 json!({"majors":[{"version":"compaction-provider/v1","ops":crate::compaction::contract::REQUIRED_OPS}],"implementation_version":"test","capabilities":[]})
             }
             "compaction.setup" => {
+                if let Some(code) = self.0.refuse_setup.lock().unwrap().clone() {
+                    return Err(ClientError::Refused {
+                        code,
+                        message: "async setup plan is frozen".into(),
+                    });
+                }
                 if self.0.hold_setup.swap(false, Ordering::SeqCst) {
                     self.0.setup_started.notify_one();
                     self.0.setup_release.notified().await;
@@ -396,6 +405,40 @@ async fn scope_workdir_wins_for_runner_routes_launch_and_setup() {
     binding.stamp.as_mut().unwrap().project_id = Some("project-from-scope".into());
     binding.identity.project_id = Some("untrusted-bind-project".into());
     assert_session_project(&binding, "/tmp/session-workdir", Some("project-from-scope")).await;
+}
+
+/// An owner that publishes its scope again at a newer epoch carries it on its next send,
+/// and the session follows it: every route the runner opens for the session uses the
+/// recorded scope. Another scope, or an older epoch, never changes it.
+#[tokio::test]
+async fn a_session_follows_its_owners_newer_scope_epoch() {
+    let h = hosted();
+    h.admit().await;
+    let epoch = |h: &Hosted| {
+        let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
+        let scope = session.launch.scope.unwrap();
+        (scope.epoch, scope.project_id)
+    };
+    assert_eq!(epoch(&h), (1, None));
+
+    let mut newer = owner();
+    newer.stamp.as_mut().unwrap().scope_epoch = 2;
+    newer.stamp.as_mut().unwrap().project_id = Some("pj-new".into());
+    h.f.call(&newer, "session.send", send("again", "second"))
+        .await
+        .unwrap();
+    assert_eq!(epoch(&h), (2, Some("pj-new".into())));
+
+    // An older epoch, or another scope's stamp, leaves the recorded scope alone.
+    h.f.call(&owner(), "session.send", send("older", "third"))
+        .await
+        .unwrap();
+    assert_eq!(epoch(&h), (2, Some("pj-new".into())));
+    let mut other = newer.clone();
+    other.stamp.as_mut().unwrap().scope_ref = "another-scope".into();
+    other.stamp.as_mut().unwrap().scope_epoch = 3;
+    let _ = h.f.call(&other, "session.send", send("other", "fourth")).await;
+    assert_eq!(epoch(&h), (2, Some("pj-new".into())));
 }
 
 #[tokio::test]

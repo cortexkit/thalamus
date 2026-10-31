@@ -18,6 +18,9 @@ pub enum Error {
     Malformed,
     Describe(Vec<String>),
     Invalid(String),
+    /// The provider refused the request itself as invalid (`invalid_params`). Sending
+    /// the same request again can't change that, so callers stop retrying it.
+    Refused { code: String, message: String },
 }
 
 /// A compaction route: under the session's scope when it has one, otherwise
@@ -101,8 +104,15 @@ impl Transport for SubcTransport {
             None => self.consumer.call(target, binding, body, options).await,
         };
         reply.map_err(|error| {
-                // The caller only distinguishes "unavailable"; the daemon's or provider's
-                // own reason is kept in the log for diagnosis.
+                // A provider's own `invalid_params` is definitive. Everything else, the
+                // daemon's failures and any other provider code included, reads as
+                // unavailable and may be retried; the reason is kept in the log.
+                if let subc_client_rs::CallError::Module(body) = &error {
+                    if body.code == "invalid_params" {
+                        tracing::warn!(target: "compaction", reason = "provider_refused", provider = %self.provider, code = %body.code, message = %body.message, "compaction provider refused the request");
+                        return Error::Refused { code: body.code.clone(), message: body.message.clone() };
+                    }
+                }
                 if self.provider == "astrocyte" {
                     tracing::info!(target: "runner", reason = "provider_call_failed", provider = %self.provider, error = %error, "billing watermark provider call failed");
                 } else {
@@ -381,6 +391,10 @@ impl Client {
             }
             Err(Error::Invalid(_)) => {
                 refused("invalid_answer");
+                Ok(RideAnswer::nothing())
+            }
+            Err(Error::Refused { .. }) => {
+                refused("provider_refused");
                 Ok(RideAnswer::nothing())
             }
             Err(_) => {

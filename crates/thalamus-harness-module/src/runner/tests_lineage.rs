@@ -2018,6 +2018,68 @@ async fn checkpoint_on_descent_and_unknown_cut_do_not_retry_the_lineage() {
     }
 }
 
+/// A Setup the provider refuses as invalid is sent once per lineage, never resent: the
+/// same bytes would be refused again, and resending them at every preparation flooded
+/// the provider with thousands of identical calls.
+#[tokio::test]
+async fn a_setup_the_provider_refuses_as_invalid_is_not_resent() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    h.read().await;
+    *h.mc.refuse_setup.lock().unwrap() = Some("invalid_params".into());
+    let mut values: Vec<Value> = h.f.host.session(|session| {
+        session
+            .rows
+            .iter()
+            .map(|raw| serde_json::from_str(raw).unwrap())
+            .collect()
+    });
+    values[1]["parts"][0]["text"] = json!("rewritten");
+    let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
+    let setups = || {
+        h.mc.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call["method"] == "compaction.setup")
+            .count()
+    };
+    let before = setups();
+    let refused = h
+        .f
+        .runner
+        .batch(
+            &h.session_ref(),
+            Batch {
+                lineage: session.lineage,
+                base: None,
+                messages: vec![],
+                steps: vec![],
+                refusal: None,
+                resync: Some(json!({"reason":"removed","messages":values})),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused, "compaction_setup_failed");
+    assert_eq!(setups(), before + 1, "the refused Setup was sent once");
+    let mut failed = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
+    let failure = failed.setup_failure.clone().unwrap();
+    assert_eq!(failure.reason, "provider_refused");
+    assert_eq!(failure.provider_code.as_deref(), Some("invalid_params"));
+    let mut guard = Some(h.f.runner.lock(&h.session_ref()).await);
+    for _ in 0..3 {
+        assert!(h
+            .f
+            .runner
+            .ensure_setup_guarded(&h.session_ref(), &mut failed, &mut guard)
+            .await
+            .unwrap()
+            .is_err());
+    }
+    assert_eq!(setups(), before + 1, "a refused Setup was resent");
+}
+
 /// A moved session's Setup checkpoint carries its adoption cut: the lineage starts at
 /// `message_count`, its first counted message takes that ordinal, and `session.head`
 /// reports the certified `head_cut` (llm-runner §4.3, §9.6).

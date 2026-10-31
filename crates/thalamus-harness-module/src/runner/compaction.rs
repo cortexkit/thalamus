@@ -188,6 +188,7 @@ pub(crate) fn terminal_setup_reason(reason: &str) -> bool {
         "checkpoint_on_descent"
             | ADOPTION_MISMATCH
             | crate::compaction::service::MESSAGE_CHECKPOINT_INCOMPLETE
+            | crate::compaction::service::SETUP_REFUSED_BY_PROVIDER
     )
 }
 

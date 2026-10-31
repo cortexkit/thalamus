@@ -1361,6 +1361,22 @@ impl Manager {
     }
 
     /// The newest prompt this session's host refused before its first model step.
+    /// Move a live host's tool lane and UI route to `scope`, a newer epoch of the scope
+    /// it runs under. A host that isn't live, or runs another session, is left alone:
+    /// its next open carries the session's recorded scope.
+    pub(crate) async fn rescope(
+        &self,
+        caller: &str,
+        session: &SessionId,
+        scope: &crate::management::SessionScope,
+    ) {
+        let owned = self.slot(caller).await;
+        let mut slot = owned.lock().await;
+        if let Some(live) = slot.as_mut().filter(|live| live.session.id == *session) {
+            self.refresh_scope(live, Some(scope)).await;
+        }
+    }
+
     pub(crate) async fn refused_prompt(
         &self,
         caller: &str,

@@ -188,6 +188,10 @@ pub struct LostFloors {
 }
 
 /// A refused or failed Setup: how the run that needed it ends.
+/// A Setup the provider refused as invalid (`invalid_params`). The same request would be
+/// refused again, so it settles for its lineage and is never resent.
+pub(crate) const SETUP_REFUSED_BY_PROVIDER: &str = "provider_refused";
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SetupFailure {
     /// The role code: the refusal's code, or `compaction_unavailable`.
@@ -1424,7 +1428,16 @@ impl Compaction {
                 let bytes = client
                     .send_raw(&intent.request, SETUP_BUDGET)
                     .await
-                    .map_err(|error| unavailable(format!("compaction.setup failed: {error:?}")))?;
+                    .map_err(|error| match error {
+                        // The provider refused this exact request as invalid: settle it
+                        // for its lineage instead of resending the same bytes.
+                        ClientError::Refused { code, .. } => SetupFailure {
+                            code: cortexkit_role_llm_runner::errors::provider_codes::COMPACTION_UNAVAILABLE.into(),
+                            reason: SETUP_REFUSED_BY_PROVIDER.into(),
+                            provider_code: Some(code),
+                        },
+                        error => unavailable(format!("compaction.setup failed: {error:?}")),
+                    })?;
                 let answer = Client::decode_setup(&request, &bytes)
                     .map_err(|error| unavailable(format!("compaction.setup failed: {error:?}")))?;
                 if answer.initial().is_some() {

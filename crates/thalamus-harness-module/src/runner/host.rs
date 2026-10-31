@@ -112,6 +112,9 @@ pub trait Host: Send + Sync {
     async fn refused_prompt(&self, _key: &str, _session: &SessionId) -> Option<(String, Value)> {
         None
     }
+    /// Move a live host to a newer epoch of its session's scope. Hosts that open no
+    /// routes of their own under the scope ignore it.
+    async fn rescope(&self, _key: &str, _session: &SessionId, _scope: &SessionScope) {}
     /// Whether this host can run a model of `provider`. A host that can't would refuse
     /// the prompt only after the send was admitted, so admission asks first.
     fn serves_provider(&self, _provider: &str) -> bool {
@@ -256,6 +259,9 @@ impl Host for crate::opencode::Manager {
     }
     async fn refused_prompt(&self, key: &str, session: &SessionId) -> Option<(String, Value)> {
         crate::opencode::Manager::refused_prompt(self, key, session).await
+    }
+    async fn rescope(&self, key: &str, session: &SessionId, scope: &SessionScope) {
+        crate::opencode::Manager::rescope(self, key, session, scope).await
     }
     async fn launch(
         &self,
