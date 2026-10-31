@@ -131,17 +131,11 @@ fn invalid(field: impl Into<String>) -> Refusal {
     Refusal::invalid(field)
 }
 
+/// The contract's `output_refs` check walks every item list of a plan, and the
+/// compaction item, in one call.
 pub(crate) fn check_output_refs(plan: &Value) -> Result<(), Refusal> {
     let advertised = super::GROUPS.contains(&cortexkit_role_llm_runner::capabilities::OUTPUT_REFS);
-    cortexkit_role_llm_runner::output_refs::check_plan(plan, advertised).map_err(invalid)?;
-    for list in ["tool_items", "system_text_items", "step_transform_items"] {
-        cortexkit_role_llm_runner::output_refs::check_plan(
-            &json!({"items":plan.get(list)}),
-            advertised,
-        )
-        .map_err(invalid)?;
-    }
-    Ok(())
+    cortexkit_role_llm_runner::output_refs::check_plan(plan, advertised).map_err(invalid)
 }
 
 /// SHA-256 over the JCS bytes of the whole plan as received: the identity `plan_drift`

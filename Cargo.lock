@@ -430,9 +430,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.7.37"
+version = "0.7.40"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8a53c571b88a770b329b22dbc3bc9229ec2ed0e4f98f01d62c4704e8c4150e7"
+checksum = "dab0b49c87f3a01e9772975314841748c53c149acde37d936bc8be014a59061e"
 dependencies = [
  "cortexkit-rich-ui-syntax",
  "serde",
