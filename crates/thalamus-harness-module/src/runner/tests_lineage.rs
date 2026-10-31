@@ -2438,3 +2438,63 @@ async fn an_unavailable_cut_setup_is_called_once_per_send() {
         "the cut didn't activate"
     );
 }
+
+/// A native removal on a session whose bodies live only in OpenCode's database (the
+/// runner keeps index rows) starts a new history line. The removed message is already
+/// gone from that database, so deciding what changed must not read it back.
+#[tokio::test]
+async fn a_native_removal_of_a_body_only_the_harness_holds_starts_a_new_line() {
+    let f = fixture();
+    f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let key = owner().session_ref().unwrap();
+    let native = f.host.session(|s| s.native.clone());
+    let user: Value = f.host.session(|s| serde_json::from_str(&s.rows[0]).unwrap());
+    // Messages as the plugin reports them: OpenCode's reader shape.
+    let shaped = |id: &str| {
+        json!({"info":{"id":id,"sessionID":native,"role":"user","time":{"created":1_000_000}},
+               "parts":[{"id":format!("{id}-text"),"sessionID":native,"messageID":id,"type":"text","text":id}]})
+    };
+    let (kept, removed) = (shaped("kept"), shaped("removed"));
+    let dir = tempfile::tempdir().unwrap();
+    let (database, harness) = store::harness_content::test_database(
+        dir.path(),
+        &native,
+        &[user.clone(), kept.clone(), removed.clone()],
+    );
+    f.runner
+        .store
+        .write(&key, |tx| {
+            tx.put_content_locator(&store::harness_content::ContentLocator::Opencode {
+                database,
+                session: native.clone(),
+            })
+        })
+        .unwrap();
+    f.host.push_raw(&kept.to_string());
+    f.host.push_raw(&removed.to_string());
+    f.observe(&key).await;
+    let before = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert_eq!(before["messages"].as_array().unwrap().len(), 3, "{before}");
+    // OpenCode deletes the message and its parts, then reports the removal.
+    harness
+        .execute("DELETE FROM part WHERE message_id='removed'", [])
+        .unwrap();
+    harness
+        .execute("DELETE FROM message WHERE id='removed'", [])
+        .unwrap();
+    resync(&f, vec![user, kept]).await;
+    let after = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert_ne!(
+        after["lineage_id"], before["lineage_id"],
+        "the removal didn't start a new history line"
+    );
+    let mids: Vec<_> = after["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["mid"].clone())
+        .collect();
+    assert!(!mids.contains(&json!("removed")), "{after}");
+}

@@ -413,6 +413,52 @@ impl HarnessContent for PiJournal {
 }
 
 #[cfg(test)]
+/// A stand-in OpenCode 1 database holding `messages` for native session `session`,
+/// in OpenCode's layout: a message row's data without `id` and `sessionID`, a part
+/// row's data without `id`, `sessionID` and `messageID`. The connection stays open
+/// (and the database in WAL mode) so a test can change rows the way the host does.
+pub(crate) fn test_database(
+    dir: &std::path::Path,
+    session: &str,
+    messages: &[Value],
+) -> (std::path::PathBuf, rusqlite::Connection) {
+    let path = dir.join("opencode.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE session(id TEXT PRIMARY KEY);
+         CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);
+         CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, data TEXT NOT NULL);",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO session VALUES (?1)", [session]).unwrap();
+    for message in messages {
+        let mut info = message["info"].clone();
+        let id = info["id"].as_str().unwrap().to_owned();
+        info.as_object_mut().unwrap().remove("id");
+        info.as_object_mut().unwrap().remove("sessionID");
+        conn.execute(
+            "INSERT INTO message VALUES (?1,?2,1,?3)",
+            rusqlite::params![id, session, info.to_string()],
+        )
+        .unwrap();
+        for part in message["parts"].as_array().unwrap() {
+            let mut data = part.clone();
+            let part_id = data["id"].as_str().unwrap().to_owned();
+            for key in ["id", "sessionID", "messageID"] {
+                data.as_object_mut().unwrap().remove(key);
+            }
+            conn.execute(
+                "INSERT INTO part VALUES (?1,?2,?3,?4)",
+                rusqlite::params![part_id, id, session, data.to_string()],
+            )
+            .unwrap();
+        }
+    }
+    (path, conn)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

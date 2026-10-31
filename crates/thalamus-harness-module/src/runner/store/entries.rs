@@ -813,12 +813,23 @@ impl Tx<'_> {
     /// Read the retained window for an explicit rebuild, never pre-cut content.
     /// Ordinary ingest uses point lookups instead of materializing this window.
     pub(crate) fn full_entry_snapshot(&self, lineage: &str) -> rusqlite::Result<Page> {
+        let page = self.full_entry_index(lineage)?;
+        Ok(Page {
+            catalog: page.catalog,
+            entries: self.hydrate(page.entries)?,
+        })
+    }
+
+    /// [`Self::full_entry_snapshot`] without reading bodies back from the harness: an
+    /// entry the runner holds no body for keeps an empty `raw`. For a caller comparing
+    /// the line with the harness's current copy, which may no longer hold a message it
+    /// deleted.
+    pub(crate) fn full_entry_index(&self, lineage: &str) -> rusqlite::Result<Page> {
         let catalog = self.entry_catalog(lineage)?;
         let mut statement = self.tx.prepare(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal"))?;
         let entries: Vec<Entry> = statement
             .query_map(params![self.session_ref, lineage], extract)?
             .collect::<rusqlite::Result<_>>()?;
-        let entries = self.hydrate(entries)?;
         if entries.len() as u64 != catalog.entry_count - catalog.first_ordinal
             || entries
                 .iter()

@@ -26,8 +26,16 @@ pub(super) fn replace(
         return Ok(());
     }
     // Compare bodies from snapshot.entries and snapshot.history, including when a
-    // revert restores earlier content; do not use runner_compaction_part_map.
-    let before = window(snapshot.entries.iter().map(|entry| entry.raw.as_str()))?;
+    // revert restores earlier content; do not use runner_compaction_part_map. An entry
+    // with no body is one the harness no longer holds the same way, so nothing of it is
+    // retained.
+    let before = window(
+        snapshot
+            .entries
+            .iter()
+            .filter(|entry| !entry.raw.is_empty())
+            .map(|entry| entry.raw.as_str()),
+    )?;
     let after = window(snapshot.history.iter().map(String::as_str))?;
     let before_by_mid: std::collections::BTreeMap<_, _> = before
         .iter()

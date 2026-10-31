@@ -1284,20 +1284,42 @@ impl Runner {
             )
             .await
             .map_err(|_| "reopen")??;
-        let (entries, previous_cut) = self
+        let (mut entries, previous_cut) = self
             .store
             .snapshot(session_ref, |tx| {
                 Ok((
-                    tx.full_entry_snapshot(&old_lineage)?.entries,
+                    tx.full_entry_index(&old_lineage)?.entries,
                     tx.window_cut(&old_lineage)?,
                 ))
             })
             .map_err(unreadable!())?;
+        // A body the runner doesn't hold can't be read back from the harness here: a
+        // removal has already deleted messages from its store. A surviving message is
+        // the same one exactly when its served form in the host's current window has
+        // the digest taken at intake, so that form stands in for its body; a message
+        // that is gone or changed keeps no body and matches nothing.
+        if let Some(profile) = crate::compaction::serializer_profile(&session.harness) {
+            let current: std::collections::BTreeMap<_, _> = raws
+                .iter()
+                .map(|raw| serde_json::from_str::<Value>(raw).expect("batch JSON"))
+                .filter_map(|row| Some((row["info"]["id"].as_str()?.to_owned(), row)))
+                .collect();
+            for entry in entries.iter_mut().filter(|entry| entry.raw.is_empty()) {
+                if let Some(served) = current.get(&entry.mid).and_then(|row| {
+                    store::harness_content::served_message(profile, row)
+                        .ok()
+                        .filter(|served| store::transcript::digest(served) == entry.entry_digest)
+                }) {
+                    entry.raw = served.to_string();
+                }
+            }
+        }
         // OpenCode may add summaries or usage metadata after an entry finished.
         // Surviving messages keep their first-seen info across a removal; changed
         // parts still participate in prefix comparison and rewriting.
         let first_seen: std::collections::BTreeMap<_, _> = entries
             .iter()
+            .filter(|entry| !entry.raw.is_empty())
             .map(|entry| {
                 let row: Value = serde_json::from_str(&entry.raw).map_err(unreadable!())?;
                 Ok((entry.mid.as_str(), row["info"].clone()))

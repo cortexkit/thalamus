@@ -8,6 +8,8 @@ mod attachments;
 mod app_readers;
 #[path = "tests_042.rs"]
 mod contract_042;
+#[path = "tests_nocopy_dryrun.rs"]
+mod nocopy_dryrun;
 #[path = "tests_compaction.rs"]
 mod compaction_tests;
 #[path = "tests_035.rs"]
