@@ -363,8 +363,8 @@ async fn assert_session_project(binding: &Binding, expected: &str, expected_id: 
             h.mc.project_ids.lock().unwrap().as_slice(),
             [expected_id.map(str::to_owned)]
         );
-        // Setup opens its route under the session's own scope, where this module is a
-        // carrier, so the provider takes the project from the scope stamp.
+        // Setup opens its route under the session's own scope, so the provider gets the
+        // project from that scope.
         assert_eq!(
             h.mc.scopes.lock().unwrap().as_slice(),
             [Some((format!("{:?}", stamp.owner), stamp.scope_ref.clone(), stamp.scope_epoch))]

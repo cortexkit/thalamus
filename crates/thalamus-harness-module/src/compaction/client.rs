@@ -21,8 +21,8 @@ pub enum Error {
 }
 
 /// A compaction route: under the session's scope when it has one, otherwise
-/// module-level. Tests substitute this boundary, not the contract decoder, so unknown
-/// answer names are exercised on the real path.
+/// module-level. Tests substitute this transport, not the response decoding, so
+/// unknown answer names are exercised by the real decoder.
 #[async_trait]
 pub trait Transport: Send + Sync {
     async fn request(&self, body: Vec<u8>, budget: Duration) -> Result<Vec<u8>, Error>;
@@ -84,9 +84,10 @@ impl Transport for SubcTransport {
             ..CallOptions::default()
         };
         let reply = match &self.scope {
-            // A hosted session's routes open under its scope, which lists this module as
-            // a carrier: the provider then takes the session's project from the scope
-            // stamp, never from the bind. The client caches the route per scope.
+            // A hosted session's route opens under that session's scope (the session's
+            // owner allows this module to call providers for it). The provider gets the
+            // session's project from that scope, not from the route's binding, and the
+            // client caches the route per scope.
             Some(scope) => {
                 match self
                     .consumer
