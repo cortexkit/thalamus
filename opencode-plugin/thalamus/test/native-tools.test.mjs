@@ -136,7 +136,7 @@ test("a native catalog without module identity fails closed", async (t) => {
   assert.equal(module.requests.filter((r) => r.path.endsWith("/execute")).length, 0);
 });
 
-test("native first-party images and sidecars reach OpenCode result slots", async (t) => {
+test("native images reach OpenCode result slots, and structured content is not stored", async (t) => {
   const { bridge } = await fixture(t, () => ({ result: { outcome: "completed", result: {
     content: [{ type: "text", text: "image preview" }, { type: "image", mimeType: "image/png", data: "aW1hZ2U=" }],
     structuredContent: { success: true, image: "fixture" },
@@ -144,8 +144,16 @@ test("native first-party images and sidecars reach OpenCode result slots", async
   const result = await bridge.hooks.tool.read.execute({ filePath: "fixture.png" }, { sessionID: "ses_host", callID: "call_image" });
   assert.deepEqual(result, {
     output: "image preview", attachments: [{ type: "file", mime: "image/png", url: "data:image/png;base64,aW1hZ2U=" }],
-    metadata: { aft: { success: true, image: "fixture" } },
   });
+});
+
+test("a text reply's structured content is not stored with the result", async (t) => {
+  const { bridge } = await fixture(t, () => ({ result: { outcome: "completed", result: {
+    content: [{ type: "text", text: "edited" }],
+    structuredContent: { success: true, diff: "--- a/file\n+++ b/file" },
+  } } }));
+  const result = await bridge.hooks.tool.read.execute({ filePath: "file" }, { sessionID: "ses_host", callID: "call_edit" });
+  assert.equal(result, "edited");
 });
 
 test("interleaved native media preserves order without duplicating payload bytes", async (t) => {

@@ -174,18 +174,18 @@ function renderResult(result) {
     const output = result.content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
     const attachments = result.content.filter((part) => part.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string")
       .map((part) => ({ type: "file", mime: part.mimeType, url: `data:${part.mimeType};base64,${part.data}` }));
-    // First-party AFT replies can include images and structured sidecars. Keep
-    // them in the host's result slots instead of degrading the reply to text.
-    if (attachments.length || result.structuredContent !== undefined) {
-      const metadata = { aft: result.structuredContent };
+    // A reply's images go in the host's attachment slot rather than being degraded to
+    // text. Its `structuredContent` is not kept: the model never reads it, nothing
+    // serves it from the stored message, and some tools put whole file diffs in it.
+    if (attachments.length) {
       // OpenCode stores output text separately from files. Keep interleaved order
       // without copying image bytes, so history readers can render the same sequence.
       let image = 0;
       const order = result.content.flatMap((part) => part.type === "text" ? [{ text: part.text }]
         : part.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string" ? [{ attachment: image++ }] : []);
       const firstImage = order.findIndex((part) => part.attachment !== undefined);
-      if (firstImage >= 0 && order.slice(firstImage + 1).some((part) => part.text !== undefined)) metadata.media_order = order;
-      return { output, attachments, metadata };
+      const interleaved = firstImage >= 0 && order.slice(firstImage + 1).some((part) => part.text !== undefined);
+      return interleaved ? { output, attachments, metadata: { media_order: order } } : { output, attachments };
     }
     return output;
   }

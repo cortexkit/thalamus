@@ -72,7 +72,6 @@ test("native results map into OpenCode 2 content, with images as file parts", as
   } } }));
   assert.deepEqual(await host.editor().get("read").execute({ filePath: "fixture.png" }, context("call_image")), {
     content: [{ type: "text", text: "image preview" }, { type: "file", uri: "data:image/png;base64,aW1hZ2U=", mime: "image/png" }],
-    metadata: { aft: { success: true } },
   });
   assert.throws(() => toolResultV2(undefined), { message: "invalid_reply" });
   assert.deepEqual(toolResultV2({ output: "plain" }), { content: [{ type: "text", text: "plain" }] });

@@ -24,9 +24,10 @@
 //! - every other string in the message is text and may become a nested `text_ref`: a
 //!   text part's `text`, a tool's `state.output`, `state.error`, and every string under
 //!   `state.metadata`, at any depth. That is how one OpenCode tool result carries several
-//!   payloads: OpenCode stores a tool's text as the single `state.output` string, and our
-//!   plugin stores a module tool's structured result (its MCP `structuredContent`) under
-//!   `state.metadata.aft`, so each large string there is described separately. Member
+//!   payloads: OpenCode stores a tool's text as the single `state.output` string, and
+//!   messages written by older plugins, or moved in from a person's own OpenCode, can
+//!   carry a tool's structured result under `state.metadata` (the `aft` member, file
+//!   diffs), so each large string there is described separately. Member
 //!   names that identify or pair a value ([`thalamus_runner_core::media::STRUCTURAL`]) are never described.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
