@@ -532,16 +532,12 @@ impl Runner {
             .map_err(|_| super::recovery::Failure::transient("recovery_shutdown"))?;
         let mut launch = session.launch.clone();
         frozen_selections(&mut launch.selections, &session.registrations);
-        launch.open_id = {
-            use sha2::{Digest, Sha256};
-            let digest = Sha256::digest(format!(
-                "{session_ref}:{}:{}",
-                session.lineage_no, session.launches
-            ));
-            let mut bytes = [0u8; 16];
-            bytes.copy_from_slice(&digest[..16]);
-            uuid::Builder::from_random_bytes(bytes).into_uuid()
-        };
+        launch.open_id = relaunch_open_id(
+            session_ref,
+            session.lineage_no,
+            session.launches,
+            &launch.selections,
+        );
         let launched = self
             .host
             .launch(&session.key, &launch, None)
@@ -2283,4 +2279,54 @@ fn same_registrations(
         out
     };
     key(launched) == key(frozen)
+}
+
+/// The open id of a relaunch. A retried relaunch of the same launch reuses it, so the
+/// host already started for it is found instead of a second one. The tools it selects
+/// are part of the launch: a relaunch that narrows them is a different open, and must
+/// not collide with the id a refused earlier attempt left in the ledger.
+fn relaunch_open_id(
+    session_ref: &str,
+    lineage_no: u64,
+    launches: u64,
+    selections: &[crate::native_tools::Selection],
+) -> uuid::Uuid {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(format!("{session_ref}:{lineage_no}:{launches}"));
+    hasher.update(serde_json::to_vec(selections).unwrap_or_default());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_random_bytes(bytes).into_uuid()
+}
+
+#[cfg(test)]
+mod relaunch_open_id_tests {
+    use super::*;
+    use crate::native_tools::{All, Allow, Selection};
+
+    fn selection(allow: Allow) -> Selection {
+        Selection {
+            preset: Some("head".into()),
+            params: None,
+            allow,
+            module_id: "core".into(),
+        }
+    }
+
+    /// The same launch keeps its id across retries; narrowing its tools gives a new one.
+    #[test]
+    fn a_relaunch_with_other_tools_gets_another_open_id() {
+        let all = [selection(Allow::All(All::All))];
+        let named = [selection(Allow::Names(vec!["ask".into()]))];
+        assert_eq!(
+            relaunch_open_id("s", 1, 2, &all),
+            relaunch_open_id("s", 1, 2, &all)
+        );
+        assert_ne!(
+            relaunch_open_id("s", 1, 2, &all),
+            relaunch_open_id("s", 1, 2, &named)
+        );
+    }
 }
