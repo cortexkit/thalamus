@@ -245,6 +245,7 @@ impl Endpoint {
                 return self.push(reference, session, path, &value)
             }
             shim_v4::PI_STATE => return self.state(reference, session, &value).await,
+            shim_v4::PI_MODEL => return self.model(reference, &value).await,
             shim_v4::PI_TOOLS_EXECUTE | shim_v4::PI_TOOLS_CANCEL => {
                 return self.tool(reference, session, path, &value).await
             }
@@ -299,6 +300,25 @@ impl Endpoint {
         Ok(json!({}))
     }
 
+    async fn model(&self, reference: &str, value: &Value) -> Result<Value, &'static str> {
+        known_limits(&value["model"])?;
+        let model: crate::pi_head::Model =
+            serde_json::from_value(value["model"].clone()).map_err(|_| "invalid_request")?;
+        self.runner
+            .pi_model_selected(reference, &model)
+            .await
+            .map_err(|_| "shim_unavailable")?;
+        let record = self
+            .runner
+            .session(reference)
+            .map_err(|_| "shim_unavailable")?
+            .ok_or("session_missing")?;
+        self.host
+            .set_model(&record.key, model)
+            .map_err(|_| "not_admitted")?;
+        Ok(json!({}))
+    }
+
     /// The extension's claim on a pushed delivery or interrupt, and its report of the
     /// entry Pi stored a claimed delivery as.
     fn push(
@@ -336,13 +356,7 @@ impl Endpoint {
     }
 
     async fn open(&self, value: Value) -> Result<Value, &'static str> {
-        if !["context_window", "max_output_tokens"].iter().all(|field| {
-            value["model"][*field]
-                .as_u64()
-                .is_some_and(|limit| limit > 0)
-        }) {
-            return Err("model_limits_unknown");
-        }
+        known_limits(&value["model"])?;
         let request: OpenRequest = serde_json::from_value(value).map_err(|_| "invalid_request")?;
         if !matches!(request.pi_version.as_str(), "1.3.0" | "1.4.0")
             || request.cwd.is_empty()
@@ -531,6 +545,19 @@ pub async fn listen(endpoint: Arc<Endpoint>, discovery: PathBuf) -> Result<Liste
         discovery,
         published,
     })
+}
+
+/// A model is taken only with both of Pi's limits, so the runner never guesses a
+/// window or an output cap.
+fn known_limits(model: &Value) -> Result<(), &'static str> {
+    if ["context_window", "max_output_tokens"]
+        .iter()
+        .all(|field| model[*field].as_u64().is_some_and(|limit| limit > 0))
+    {
+        Ok(())
+    } else {
+        Err("model_limits_unknown")
+    }
 }
 
 #[cfg(test)]

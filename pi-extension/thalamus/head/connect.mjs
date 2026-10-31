@@ -194,6 +194,8 @@ export function createHeadConnector({
     // Reports whether Pi's agent loop is running, so the module can end runs and
     // offer queued deliveries once Pi settles.
     state: (payload) => routePath("/pi/state", payload),
+    // The model the person picked in Pi, which becomes the session's model.
+    model: (payload) => routePath("/pi/model", payload),
     // Runs one plan tool call in the module. A call may take as long as its tool's own
     // reply limit, so the caller passes the deadline.
     tool: (payload, deadline) => routePath("/pi/tools/execute", payload, deadline),

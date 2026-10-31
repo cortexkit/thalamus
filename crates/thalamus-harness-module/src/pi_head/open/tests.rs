@@ -808,3 +808,45 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     let _ = mock.kill();
     let _ = mock.wait();
 }
+
+/// Pi chooses a head's model, so a model the person picks there becomes the session's:
+/// the route records it, and a reattach after a restart on another model does too.
+#[tokio::test]
+async fn a_model_picked_in_pi_becomes_the_sessions_model() {
+    let f = fixture();
+    let opened = open(&f, "pi-one").await;
+    let token = opened["session_token"].as_str().unwrap().to_owned();
+    let model_of = |f: &Fixture| {
+        f.endpoint
+            .runner
+            .session(&reference("pi-one"))
+            .unwrap()
+            .unwrap()
+            .frozen["model"]
+            .clone()
+    };
+    assert_eq!(model_of(&f), json!({"provider":"test","model":"pi-model"}));
+    let mut picked = payload("pi-one");
+    picked["model"] =
+        json!({"provider":"test","id":"other-model","context_window":2000,"max_output_tokens":300});
+    let (status, reply) = f.endpoint.exchange(&token, shim_v4::PI_MODEL, picked).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(reply["accepted"], false, "{reply}");
+    assert_eq!(
+        model_of(&f),
+        json!({"provider":"test","model":"other-model"})
+    );
+    // Pi restarted on a third model: the reattach records it.
+    let mut reopen = payload("pi-one");
+    reopen["model"] =
+        json!({"provider":"test","id":"third-model","context_window":3000,"max_output_tokens":400});
+    let (_, reply) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, reopen)
+        .await;
+    assert_ne!(reply["accepted"], false, "{reply}");
+    assert_eq!(
+        model_of(&f),
+        json!({"provider":"test","model":"third-model"})
+    );
+}

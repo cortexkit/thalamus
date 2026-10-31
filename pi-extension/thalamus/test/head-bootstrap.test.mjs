@@ -38,6 +38,7 @@ function fixture({ version = "1.3.0", settings = safe(), tools = [], commands = 
   const hooks = new Map();
   const notices = [];
   const opens = [];
+  const models = [];
   let connections = 0;
   let closes = 0;
   let aborts = 0;
@@ -54,10 +55,11 @@ function fixture({ version = "1.3.0", settings = safe(), tools = [], commands = 
   const initial = { lineage: "head-lineage", first_ordinal: 0, system_text: "core's project plan", tools: [] };
   const options = { readVersion: async () => { if (readError) throw readError; return version; }, connect: () => {
     connections++;
-    return { open: async (payload) => { opens.push(payload); if (connectError) throw connectError; return initial; }, close: () => { closes++; } };
+    return { open: async (payload) => { opens.push(payload); if (connectError) throw connectError; return initial; },
+      model: async (payload) => { models.push(payload); }, close: () => { closes++; } };
   } };
   const head = register(pi, options);
-  return { pi, ctx, head, tools, commands, notices, opens, initial, start: () => hooks.get("session_start")({}, ctx),
+  return { pi, ctx, head, tools, commands, notices, opens, models, initial, start: () => hooks.get("session_start")({}, ctx),
     hooks, connections: () => connections, closes: () => closes, aborts: () => aborts };
 }
 
@@ -71,7 +73,8 @@ async function refused(f, reason) {
   assert.match(f.notices[0].message, reason);
   assert.equal(f.notices[0].level, "warning");
   assert.equal(f.aborts(), 0, "a refused head must continue as plain Pi");
-  assert.deepEqual([...f.hooks.keys()], ["session_start", "session_shutdown"], "unmanaged Pi must have no turn fences");
+  // The model hook only reports to an attached session, so it is no turn fence.
+  assert.deepEqual([...f.hooks.keys()], ["session_start", "model_select", "session_shutdown"], "unmanaged Pi must have no turn fences");
 }
 
 test("supported_versions_attach_with_project_metadata_without_persona", async () => {
@@ -87,6 +90,20 @@ test("supported_versions_attach_with_project_metadata_without_persona", async ()
     assert.equal(f.head.session("person-session"), undefined);
     assert.equal(f.closes(), 1);
   }
+});
+
+test("a_model_picked_in_pi_is_reported_to_the_module", async () => {
+  const f = fixture();
+  await f.start();
+  const picked = { provider: "anthropic", id: "claude-sonnet-5-5", api: "anthropic-messages", contextWindow: 200_000, maxTokens: 64_000 };
+  await f.hooks.get("model_select")({ model: picked }, f.ctx);
+  assert.deepEqual(f.models, [{ model: { provider: "anthropic", id: "claude-sonnet-5-5", api: "anthropic-messages",
+    context_window: 200_000, max_output_tokens: 64_000 } }]);
+  // An unattached session reports nothing.
+  const unmanaged = fixture({ version: "0.9.0" });
+  await unmanaged.start();
+  await unmanaged.hooks.get("model_select")({ model: picked }, unmanaged.ctx);
+  assert.deepEqual(unmanaged.models, []);
 });
 
 test("unsupported_versions_do_not_attach", async () => {

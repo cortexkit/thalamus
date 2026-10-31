@@ -69,7 +69,8 @@ impl Runner {
                 {
                     return Err(Refusal::invalid("session_id"));
                 }
-                record
+                // Pi may have restarted on another model since the session froze one.
+                self.record_pi_model(&reference, record, &request.model)?
             }
             None => {
                 let fetch = async {
@@ -214,6 +215,40 @@ impl Runner {
             reference,
             json!({"system_text": record.launch.bootstrap.system, "tools": record.frozen.get("pi_tools").cloned().unwrap_or(json!([]))}),
         ))
+    }
+
+    /// The person picked another model in Pi. Pi, not the runner, chooses the model a
+    /// head runs on, so the session takes it as its model: a send naming it is
+    /// accepted, one naming the old model is refused, and `session.head` names it.
+    pub(crate) async fn pi_model_selected(
+        &self,
+        reference: &str,
+        model: &crate::pi_head::Model,
+    ) -> Result<(), Refusal> {
+        let _gate = self.send_gate(reference).await;
+        let record = self
+            .session(reference)?
+            .ok_or_else(|| Refusal::invalid("session_id"))?;
+        self.record_pi_model(reference, record, model)?;
+        Ok(())
+    }
+
+    fn record_pi_model(
+        &self,
+        reference: &str,
+        mut record: SessionRecord,
+        model: &crate::pi_head::Model,
+    ) -> Result<SessionRecord, Refusal> {
+        let recorded = json!({"provider": model.model.provider, "model": model.model.id});
+        if record.frozen.get("model") == Some(&recorded) {
+            return Ok(record);
+        }
+        record.frozen.insert("model".into(), recorded);
+        record.launch.model = Some(model.model.clone());
+        record.host_model = Some(model.model.clone());
+        self.store
+            .write(reference, |tx| tx.put_session(&record, self.now()))?;
+        Ok(record)
     }
 
     /// Events already delivered off-step reset the watchdog, including streaming deltas.

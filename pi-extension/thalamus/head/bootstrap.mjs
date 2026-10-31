@@ -56,6 +56,17 @@ export function magicContextSignal(pi, settings) {
   return null;
 }
 
+// The model and limits Pi reports for a session, in the shape the module records.
+function reportedModel(model) {
+  return model ? {
+    provider: model.provider, id: model.id, api: model.api,
+    ...(Number.isInteger(model.contextWindow) && model.contextWindow > 0
+      ? { context_window: model.contextWindow } : {}),
+    ...(Number.isInteger(model.maxTokens) && model.maxTokens > 0
+      ? { max_output_tokens: model.maxTokens } : {}),
+  } : null;
+}
+
 export function registerHead(pi, { readVersion = readPiVersion, connect = createHeadConnector } = {}) {
   const sessions = new Map();
   function warn(ctx, message) {
@@ -98,13 +109,7 @@ export function registerHead(pi, { readVersion = readPiVersion, connect = create
         const initial = await connection.open({
           session_id: id, session_file: file, cwd: ctx.cwd, pi_version: version,
           newest_compaction: newestCompaction(ctx.sessionManager),
-          model: ctx.model ? {
-            provider: ctx.model.provider, id: ctx.model.id, api: ctx.model.api,
-            ...(Number.isInteger(ctx.model.contextWindow) && ctx.model.contextWindow > 0
-              ? { context_window: ctx.model.contextWindow } : {}),
-            ...(Number.isInteger(ctx.model.maxTokens) && ctx.model.maxTokens > 0
-              ? { max_output_tokens: ctx.model.maxTokens } : {}),
-          } : null,
+          model: reportedModel(ctx.model),
         });
         if (sessions.get(id) !== session) { connection.close(); return; }
         session.connection = connection;
@@ -122,6 +127,24 @@ export function registerHead(pi, { readVersion = readPiVersion, connect = create
       }
     })();
     return session.opening;
+  });
+  // Pi, not the runner, chooses the model a head runs on. The module records the
+  // person's pick, so core's next send can name it and `session.head` reports it.
+  // A failed report surfaces on the next send as a refused model, never silently.
+  pi.on("model_select", async (event, ctx) => {
+    let id;
+    try { id = ctx.sessionManager.getSessionId(); } catch { return; }
+    const session = sessions.get(id);
+    if (!session) return;
+    await session.opening;
+    const model = reportedModel(event.model);
+    if (!session.connection || !model) return;
+    try {
+      await session.connection.model({ model });
+    } catch (error) {
+      const code = typeof error?.code === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(error.code) ? ` (${error.code})` : "";
+      ctx.ui.notify(`Thalamus could not record the model change${code}; sends naming the new model will be refused until Pi reattaches.`, "warning");
+    }
   });
   pi.on("session_shutdown", (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();

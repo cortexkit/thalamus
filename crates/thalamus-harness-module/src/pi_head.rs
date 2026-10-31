@@ -205,6 +205,15 @@ impl PiHeadHost {
     /// Register an already-running Pi. Its read-only history source is bound
     /// separately. `reference` is the runner session reference, distinct
     /// from its host key. Reattachment retains all unconfirmed durable controls.
+    /// Replace an attached session's model after the person picks another in Pi,
+    /// keeping its state, usage and history.
+    pub fn set_model(&self, key: &str, model: Model) -> Result<(), crate::Error> {
+        let mut attached = self.attached.lock().unwrap();
+        let current = attached.get_mut(key).ok_or("pi_head_detached")?;
+        current.model = model;
+        Ok(())
+    }
+
     pub fn attach(
         &self,
         key: &str,
