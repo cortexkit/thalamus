@@ -107,6 +107,11 @@ pub trait Host: Send + Sync {
     fn run_limit_support(&self) -> RunLimitSupport {
         RunLimitSupport::default()
     }
+    /// Whether this host can run a model of `provider`. A host that can't would refuse
+    /// the prompt only after the send was admitted, so admission asks first.
+    fn serves_provider(&self, _provider: &str) -> bool {
+        true
+    }
     /// A runner-decided stop supplied by the views engine, never a provider overflow.
     /// Hosts without views have no measured ceiling and must not invent one.
     async fn context_ceiling(
@@ -240,6 +245,9 @@ impl Host for crate::opencode::Manager {
     }
     fn run_limit_support(&self) -> RunLimitSupport {
         crate::opencode::Manager::run_limit_support(self)
+    }
+    fn serves_provider(&self, provider: &str) -> bool {
+        crate::opencode::Manager::serves_provider(self, provider)
     }
     async fn launch(
         &self,

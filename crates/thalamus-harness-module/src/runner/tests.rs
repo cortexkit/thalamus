@@ -946,6 +946,35 @@ async fn send_id_replays_the_same_send_and_refuses_another_payload_without_writi
     assert_eq!(f.sessions_written(), before, "a refused send wrote");
 }
 
+/// A host refuses a prompt naming a provider it doesn't load only after the send was
+/// admitted, and the run then waits on a turn that never starts. So admission refuses
+/// that send by name, writing nothing and launching no host.
+#[tokio::test]
+async fn a_send_naming_a_provider_the_host_does_not_load_is_refused() {
+    let f = fixture();
+    f.host
+        .unserved_providers
+        .lock()
+        .unwrap()
+        .push("google".into());
+    let mut historian = send("summarize", "a");
+    historian["model"] = json!({"provider": "google", "model": "antigravity-claude-sonnet-5-5"});
+    let error = f
+        .call(&owner(), "session.send", historian)
+        .await
+        .expect_err("a send naming an unloaded provider was admitted");
+    assert_eq!(error.code, "invalid_params");
+    assert_eq!(
+        error.detail,
+        Some(json!({"field": "model", "provider": "google"}))
+    );
+    assert_eq!(f.sessions_written(), 0, "a refused send wrote");
+    assert!(f.host.launches.lock().unwrap().is_empty());
+    f.call(&owner(), "session.send", send("summarize", "b"))
+        .await
+        .expect("a provider the host loads is admitted");
+}
+
 #[tokio::test]
 async fn only_an_attested_owner_sends_and_reads_the_baseline() {
     let f = fixture();

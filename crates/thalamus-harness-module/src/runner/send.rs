@@ -751,6 +751,19 @@ impl Runner {
     ) -> Result<Value, Refusal> {
         let selected_host = self.host_for_harness(binding.harness())?;
         let (model, variant) = parse_model(object.get("model"))?;
+        if let Some(model) = model
+            .as_ref()
+            .filter(|model| !selected_host.serves_provider(&model.provider))
+        {
+            return Err(Refusal::new(
+                errors::INVALID_PARAMS,
+                &format!(
+                    "this runner's hosts don't load the provider {}",
+                    model.provider
+                ),
+                Some(json!({"field": "model", "provider": model.provider})),
+            ));
+        }
         let mut bootstrap = bootstrap(&object)?;
         let plan = match object.get("plan") {
             None | Some(Value::Null) => None,

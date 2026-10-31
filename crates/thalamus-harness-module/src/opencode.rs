@@ -407,6 +407,21 @@ impl Manager {
     /// The host's private config then names it, and the OpenCode 1 runner puts it on
     /// every prompt it sends. `None` when neither names
     /// one; OpenCode would then pick a model the module cannot know.
+    /// Whether this module's hosts load `provider`. OpenCode loads only the providers
+    /// its config's `enabled_providers` lists, when it lists any, and refuses a prompt
+    /// naming any other with "Model not found".
+    pub(crate) fn serves_provider(&self, provider: &str) -> bool {
+        match self
+            .config
+            .providers
+            .get("enabled_providers")
+            .and_then(Value::as_array)
+        {
+            Some(enabled) => enabled.iter().any(|name| name == provider),
+            None => true,
+        }
+    }
+
     pub(crate) fn effective_model(
         &self,
         requested: Option<&crate::management::OpenModel>,
