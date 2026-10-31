@@ -1117,6 +1117,112 @@ async fn setup_asks_for_due_views_and_records_the_one_named() {
     );
 }
 
+/// Setup declares `view_pending` beside its due-view bound, and a ready answer promising
+/// a view by version is recorded with the session's Setup.
+#[tokio::test]
+async fn setup_declares_view_pending_and_records_a_promise() {
+    let h = hosted();
+    *h.mc.setup.lock().unwrap() = Some(json!({"answer":"ready",
+        "initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},
+            "replacement":[{"info":{"role":"user"},"parts":[{"type":"text","text":"memory head"}]}]},
+        "view_pending":{"version":2}}));
+    h.admit().await;
+    let setup_params: Vec<_> =
+        h.mc.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c["method"] == "compaction.setup")
+            .map(|c| c["params"].clone())
+            .collect();
+    assert_eq!(setup_params.len(), 1);
+    assert_eq!(setup_params[0]["view_features"], json!(["view_pending"]));
+    assert_eq!(
+        setup_params[0]["view_due_max_ms"],
+        json!(crate::compaction::service::VIEW_DUE_MAX_MS)
+    );
+    let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
+    let setup = session.compaction.unwrap().setup.unwrap();
+    assert_eq!(
+        setup.view_pending,
+        Some(crate::compaction::service::ViewPending::new(2))
+    );
+}
+
+/// A ready answer naming both a due and a pending view, or a pending version 0, fails
+/// Setup by the contract's check, so nothing is recorded.
+#[tokio::test]
+async fn a_malformed_view_promise_fails_setup() {
+    for answer in [
+        json!({"view_pending":{"version":0}}),
+        json!({"view_pending":{"version":2},"view_due":{"version":2,"digest":"a".repeat(64)}}),
+    ] {
+        let h = hosted();
+        let mut ready = json!({"answer":"ready",
+            "initial":{"compaction_id":"head","version":1,"range":{"from":0,"to":0},
+                "replacement":[{"info":{"role":"user"},"parts":[{"type":"text","text":"memory head"}]}]}});
+        for (key, value) in answer.as_object().unwrap() {
+            ready[key] = value.clone();
+        }
+        *h.mc.setup.lock().unwrap() = Some(ready);
+        let mut params = send("hello there", "first");
+        params["plan"] = plan();
+        let _ = h.f.call(&owner(), "session.send", params).await;
+        let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
+        assert!(
+            session.compaction.unwrap().setup.is_none(),
+            "a malformed promise was recorded: {answer}"
+        );
+        let failure = session.setup_failure.expect("Setup failed");
+        assert!(failure.reason.contains("view_pending"), "{failure:?}");
+    }
+}
+
+/// A promised view is held like a due view: the step is refused until exactly that
+/// version is published for this session, never rendering `initial`, and a view of
+/// another session under that version is refused even though no digest was announced.
+#[tokio::test]
+async fn a_pending_view_is_held_until_this_sessions_version_is_published() {
+    let h = hosted();
+    h.admit().await;
+    let view = h.summary_view(2, 1, false).await;
+    let key = h.session_ref();
+    let mut session = h.f.runner.session(&key).unwrap().unwrap();
+    session
+        .compaction
+        .as_mut()
+        .unwrap()
+        .setup
+        .as_mut()
+        .unwrap()
+        .view_pending = Some(crate::compaction::service::ViewPending::new(view.view_version));
+    h.f.runner
+        .store
+        .write(&key, |tx| tx.put_session(&session, 0))
+        .unwrap();
+    // Not published yet: refused, never rendered on `initial`.
+    assert!(matches!(
+        h.step().await,
+        StepOutcome::Unavailable(reason) if reason == crate::compaction::service::VIEW_DUE_UNAPPLIED
+    ));
+    // Another session's view under the promised version: refused.
+    // Its own digest is recomputed, so only the session check can refuse it.
+    let mut other = view.clone();
+    other.session_ref = "another-session".into();
+    other.digest = other.compute_digest();
+    h.mc.views.lock().unwrap().insert(2, other);
+    assert!(matches!(
+        h.step().await,
+        StepOutcome::Unavailable(reason) if reason == crate::compaction::service::VIEW_DUE_UNAPPLIED
+    ));
+    // This session's view: applied and sent.
+    h.mc.views.lock().unwrap().insert(2, view);
+    assert_eq!(
+        replaced_text(&h.step().await).as_deref(),
+        Some("summary v2")
+    );
+}
+
 /// A due view that cannot be fetched, or is not the one named, refuses the step by
 /// name and never falls back to `initial`; it stays due, so the next step retries.
 #[tokio::test]

@@ -336,13 +336,34 @@ impl Relay {
             }
             Some("exhausted") => {
                 counters.exhausted.fetch_add(1, Ordering::Relaxed);
-                let Some(window) = report["window"].as_str() else {
-                    return;
+                // `window` is the limit's span; `pool` names the part of the account it
+                // covers, in routing's own pool names, and no pool means the whole
+                // account (routing's `account_limit_exhausted`). A report naming any
+                // other span, or a pool outside routing's name alphabet, is dropped:
+                // routing would read an unusable pool as the whole account.
+                let limit_window = match report["window"].as_str() {
+                    Some("5h") => "five_hour",
+                    Some("7d") => "seven_day",
+                    other => {
+                        tracing::warn!(target: "routing", window = ?other, "dropped an exhausted report naming no known limit window");
+                        return;
+                    }
                 };
-                let mut fields =
-                    json!({"limit_window": if window == "5h" { "five_hour" } else { "seven_day" }});
-                if !matches!(window, "5h" | "7d") {
-                    fields["pool"] = json!(window.to_ascii_lowercase());
+                let mut fields = json!({"limit_window": limit_window});
+                match report.get("pool") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(pool))
+                        if (1..=64).contains(&pool.len())
+                            && pool.bytes().all(|b| {
+                                b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)
+                            }) =>
+                    {
+                        fields["pool"] = json!(pool);
+                    }
+                    Some(other) => {
+                        tracing::warn!(target: "routing", pool = %other, "dropped an exhausted report naming an unusable pool");
+                        return;
+                    }
                 }
                 if let Some(reset) = report["resets_at"].as_u64() {
                     fields["resets_at_ms"] = json!(reset);
