@@ -572,6 +572,7 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
         .ok_or("high-water check missing")?;
     health.high_water(high_water.report().metrics());
     crate::high_water::start_top_up(&high_water);
+    health.storage(None);
     let pi_host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone())?);
     // Plans come from core and their tools from the providers they name, both reached
     // through the daemon under this module's own attested identity.

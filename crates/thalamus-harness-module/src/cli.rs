@@ -54,8 +54,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
             }
             _ => return Err(format!("unknown argument: {}", arg.to_string_lossy()).into()),
         };
-        if command.replace(next).is_some() {
-            return Err("choose exactly one command".into());
+        if let Some(earlier) = command.replace(next) {
+            // The daemon appends `--subc <file>` itself, so a module entry that also
+            // lists it reaches here twice; name it so the entry can be fixed.
+            return Err(match earlier {
+                Command::Run(_) => "--subc given more than once".into(),
+                _ => "choose exactly one command".into(),
+            });
         }
     }
     match (command, pi_heads) {
@@ -263,6 +268,13 @@ mod tests {
         assert_eq!(
             parse(["--subc", "x"].map(OsString::from)).unwrap(),
             Command::Run("x".into())
+        );
+        // The daemon appends `--subc` itself; a module entry that lists it too is named.
+        assert_eq!(
+            parse(["--pi-heads", "--subc", "x", "--subc", "x"].map(OsString::from))
+                .unwrap_err()
+                .to_string(),
+            "--subc given more than once"
         );
         // The subcommand hands everything after it to its own closed parser.
         assert_eq!(
