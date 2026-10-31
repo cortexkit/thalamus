@@ -227,16 +227,31 @@ async fn exhausted_maps_all_windows_and_optional_reset() {
     relay
         .account_for("s", "r", "anthropic", "opus", || 100)
         .await;
-    for (seq, window) in ["5h", "7d", "FaBlE"].into_iter().enumerate() {
-        relay.report(
-            "s",
-            seq as u64 + 1,
-            &json!({"account_id":"a","outcome":"exhausted","window":window,"resets_at":9000}),
-        );
+    for (seq, (window, pool)) in [("5h", None), ("7d", None), ("5h", Some("non-gemini"))]
+        .into_iter()
+        .enumerate()
+    {
+        let mut report = json!({"account_id":"a","outcome":"exhausted","window":window,"resets_at":9000});
+        if let Some(pool) = pool {
+            report["pool"] = json!(pool);
+        }
+        relay.report("s", seq as u64 + 1, &report);
     }
+    // A combined window string is not a window, and a pool outside routing's name
+    // alphabet would read as the whole account: nothing reaches routing for either.
     relay.report(
         "s",
         4,
+        &json!({"account_id":"a","outcome":"exhausted","window":"non-gemini:5h"}),
+    );
+    relay.report(
+        "s",
+        5,
+        &json!({"account_id":"a","outcome":"exhausted","window":"5h","pool":"Non Gemini"}),
+    );
+    relay.report(
+        "s",
+        6,
         &json!({"account_id":"a","outcome":"exhausted","window":"7d"}),
     );
     let o = fake.observations(4).await;
@@ -248,8 +263,8 @@ async fn exhausted_maps_all_windows_and_optional_reset() {
     assert_eq!(o[1]["limit_window"], "seven_day");
     assert!(o[0].get("pool").is_none());
     assert!(o[1].get("pool").is_none());
-    assert_eq!(o[2]["limit_window"], "seven_day");
-    assert_eq!(o[2]["pool"], "fable");
+    assert_eq!(o[2]["limit_window"], "five_hour");
+    assert_eq!(o[2]["pool"], "non-gemini");
     assert_eq!(o[2]["resets_at_ms"], 9000);
     assert_eq!(o[2]["resets_at_source"], "header");
     assert!(o[3].get("resets_at_ms").is_none());
