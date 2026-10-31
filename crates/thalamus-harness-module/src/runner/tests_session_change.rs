@@ -89,6 +89,28 @@ async fn an_immediate_persona_change_applies_at_the_boundary_without_a_restart()
     f.call(&owner(), "session.send", next).await.unwrap();
 }
 
+/// A change that leaves every tool definition and the system text as they were
+/// applies without restarting the host and sends no ride, though the providers' catalog
+/// digests moved: a provider may fold the plan's composition into its digest.
+#[tokio::test]
+async fn a_change_with_the_same_definitions_neither_restarts_nor_rides() {
+    let (f, reference) = idle_session().await;
+    for module in ["aft", "prefrontal-core"] {
+        (f.provider.catalog_salt.lock().unwrap()).insert(module.into(), "-moved".into());
+    }
+    let mut plan = worker_plan();
+    plan["senders"] = json!([{"module": "magic-context"}]);
+    let reply = f
+        .call(&owner(), "session.refresh", refresh(plan, "immediately", 1))
+        .await
+        .unwrap();
+    assert_eq!(reply["accepted_generation"], 1, "{reply}");
+    let after = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(after.baseline.applied_generation, 1);
+    assert_eq!(f.host.launches.lock().unwrap().len(), 1, "no restart");
+    assert!(!after.change.ride_due, "no ride for an unchanged surface");
+}
+
 /// A deferred change waits for its rung, while both plans count as current; a flush
 /// applies it at the next boundary.
 #[tokio::test]

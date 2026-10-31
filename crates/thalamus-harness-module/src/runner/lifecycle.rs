@@ -106,6 +106,7 @@ impl Runner {
                 let mut frozen = Map::new();
                 frozen.insert("plan".into(), Value::Object(selected.plan));
                 frozen.insert("pi_tools".into(), json!(admitted.tool_definitions));
+                let tools_digest = admitted.tools_digest.clone();
                 // Core records the attach's model and repeats it on every send.
                 frozen.insert("model".into(), request.recorded_model());
                 super::rich_ui::freeze(&mut frozen, admitted.rich_ui.as_ref());
@@ -183,7 +184,10 @@ impl Runner {
                     awaiting_adopt: true,
                     ended_reason: None,
                     head: true,
-                    change: Default::default(),
+                    change: Box::new(super::session_change::ChangeState {
+                        tools_digest: Some(tools_digest),
+                        ..Default::default()
+                    }),
                     step_items: spec.step_items.clone(),
                 };
                 // A head Magic Context moved in starts numbering at its certified count,

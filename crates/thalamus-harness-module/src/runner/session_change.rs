@@ -77,6 +77,10 @@ pub(crate) struct ChangeState {
     /// compaction provider fold for a rebuild that doesn't happen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ride_due: bool,
+    /// The plan in effect's `Admitted::tools_digest`: what the host registered. Absent
+    /// for a session admitted before it was kept, whose changes compare catalog digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_digest: Option<String>,
 }
 
 impl ChangeState {
@@ -108,6 +112,9 @@ pub(crate) struct PendingPlan {
     pub step_items: Vec<super::step_transform::StepItem>,
     /// Whether applying it changes the host's tools, and so restarts the host.
     pub tools_changed: bool,
+    /// The new plan's `Admitted::tools_digest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<ApplyFailure>,
     /// A required change: if its restart fails, a run ends `error` with
@@ -231,9 +238,17 @@ fn changes(session: &SessionRecord, admitted: &plan::Admitted) -> (bool, bool) {
             .map(|item| (item.provider.clone(), item.item_digest.clone()))
             .collect()
     };
+    // A provider's catalog digest may cover the plan's composition, so a change to
+    // another item (a step item, say) moves it while every definition stays the same.
+    // The definitions the host registers decide; the catalog digests only stand in
+    // for a session admitted before they were kept.
+    let definitions = match &session.change.tools_digest {
+        Some(digest) => digest != &admitted.tools_digest,
+        None => tool_digests(&session.baseline) != tool_digests(&admitted.baseline),
+    };
     let tools = session.launch.selections != admitted.selections
         || session.baseline.tool_names != admitted.baseline.tool_names
-        || tool_digests(&session.baseline) != tool_digests(&admitted.baseline);
+        || definitions;
     let system = session.launch.bootstrap.system != admitted.system;
     (tools, system)
 }
@@ -368,6 +383,7 @@ impl Runner {
             senders,
             step_items: spec.step_items.clone(),
             tools_changed,
+            tools_digest: Some(admitted.tools_digest.clone()),
             failure: None,
             required: request.required(),
             rich_ui: admitted.rich_ui.clone(),
@@ -625,6 +641,12 @@ impl Runner {
                 }
             }
         }
+        let system_changed = session.launch.bootstrap.system != pending.system;
+        // A change that leaves the tools and system text as they were sends the model
+        // the same prefix, so the frozen prefix stays and no ride reaches the
+        // compaction provider; a flush still rebuilds the prefix.
+        let surface_changed = pending.tools_changed || system_changed;
+        let drop_prefix = surface_changed || session.change.flush_requested;
         session.launch.bootstrap.system = pending.system.clone();
         session.launch.selections = pending.selections.clone();
         super::rich_ui::freeze(&mut session.frozen, pending.rich_ui.as_ref());
@@ -652,12 +674,17 @@ impl Runner {
         session.baseline.pending = None;
         session.baseline.rungs = rungs;
         session.baseline.session_capabilities = capabilities;
+        if pending.tools_digest.is_some() {
+            session.change.tools_digest = pending.tools_digest.clone();
+        }
         session.change.pending = None;
         session.change.flush_requested = false;
-        session.change.ride_due = true;
+        session.change.ride_due |= surface_changed;
         let now = self.now();
         self.store.write(session_ref, |tx| {
-            tx.drop_system_prefix()?;
+            if drop_prefix {
+                tx.drop_system_prefix()?;
+            }
             tx.put_session(&session, now)?;
             tx.event(
                 json!({"event": "plan_applied", "generation": pending.generation,

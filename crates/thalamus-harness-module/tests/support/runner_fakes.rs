@@ -66,6 +66,9 @@ pub struct FakeProvider {
     pub rich_ui: Mutex<BTreeMap<String, Value>>,
     /// Modules whose manifest declares `system-text-default/v1`.
     pub system_text_default: Mutex<BTreeSet<String>>,
+    /// Per module, a suffix on its catalog digest: a provider whose digest covers the
+    /// composition moves it for a plan change that leaves every tool definition alone.
+    pub catalog_salt: Mutex<BTreeMap<String, String>>,
 }
 
 impl FakeProvider {
@@ -212,8 +215,12 @@ impl Route for FakeRoute {
                 tools.retain(|(name, _)| name != dropped);
             }
         }
-        let mut answer =
-            json!({"generation": "fake", "catalog_digest": format!("catalog-{}", self.module)});
+        let salt = (self.provider.catalog_salt.lock().unwrap())
+            .get(&self.module)
+            .cloned()
+            .unwrap_or_default();
+        let mut answer = json!({"generation": "fake",
+            "catalog_digest": format!("catalog-{}{salt}", self.module)});
         if let Some(commands) = self.provider.commands.lock().unwrap().get(&self.module) {
             answer["user_commands"] = commands.clone();
         }

@@ -118,6 +118,10 @@ pub struct Admitted {
     pub tools: Vec<(String, Vec<String>)>,
     /// Definitions from the same fetch that supplied the frozen baseline.
     pub tool_definitions: Vec<Value>,
+    /// SHA-256 over the JCS bytes of `tool_definitions`: what the host registers. A
+    /// provider's catalog digest may move with the plan's composition while every
+    /// definition stays the same, so a plan change compares this instead.
+    pub tools_digest: String,
     pub baseline: Baseline,
     /// The rich UI stamp the fetched system-text answers agree on, if any declares one.
     pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
@@ -794,6 +798,8 @@ pub async fn fetch(
             })
             .collect(),
         tools,
+        tools_digest: composition_digest(&Value::Array(tool_definitions.clone()))
+            .map_err(|_| invalid("tools"))?,
         tool_definitions,
         baseline,
         rich_ui,

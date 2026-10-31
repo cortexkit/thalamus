@@ -954,6 +954,9 @@ impl Runner {
             .as_ref()
             .map(|admitted| admitted.reference_slots.clone())
             .unwrap_or_default();
+        let tools_digest = admitted
+            .as_ref()
+            .map(|admitted| admitted.tools_digest.clone());
         let mut baseline = match admitted {
             Some(admitted) => admitted.baseline,
             None => Baseline::plan_less(
@@ -1043,7 +1046,10 @@ impl Runner {
             ended_reason: None,
             head: head.is_some(),
             awaiting_adopt: head.is_some(),
-            change: Default::default(),
+            change: Box::new(super::session_change::ChangeState {
+                tools_digest,
+                ..Default::default()
+            }),
             step_items,
         };
         if head.is_some() {
