@@ -1206,8 +1206,38 @@ fn refused(code: &str, message: &str, detail: Option<&Value>) -> SendRefusal {
         "delivery_unsupported" => SendRefusal::new(codes::UNSUPPORTED, said),
         "run_paused" => SendRefusal::new("run_paused", said),
         "context_ceiling" => SendRefusal::new("context_ceiling", said),
-        _ => SendRefusal::new("runner_refused", said),
+        _ => {
+            let mut refusal = SendRefusal::new("runner_refused", said);
+            refusal.detail = Some(runner_refused_detail(code, detail));
+            refusal
+        }
     }
+}
+
+/// What the app needs to decide whether to resend a `runner_refused` send under the
+/// same `clientMessageId`: `class` is `transient` when the runner contract says the
+/// same request may succeed later (`errors::is_retryable`) and `final` otherwise,
+/// `runnerCode` is the runner's own code, and `retryAfterMs` is the wait the runner
+/// named, when it named one.
+fn runner_refused_detail(code: &str, detail: Option<&Value>) -> Value {
+    let class = if cortexkit_role_llm_runner::errors::is_retryable(code) {
+        "transient"
+    } else {
+        "final"
+    };
+    let mut out = json!({"class": class, "runnerCode": code});
+    let wait_ms = detail.and_then(|detail| {
+        detail["retry_after_ms"].as_u64().or_else(|| {
+            detail["retry_after_secs"]
+                .as_f64()
+                .filter(|secs| secs.is_finite() && *secs >= 0.0)
+                .map(|secs| (secs * 1000.0).ceil() as u64)
+        })
+    });
+    if let Some(wait_ms) = wait_ms {
+        out["retryAfterMs"] = json!(wait_ms);
+    }
+    out
 }
 
 pub mod stop;

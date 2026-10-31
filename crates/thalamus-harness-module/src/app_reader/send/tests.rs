@@ -923,6 +923,33 @@ async fn runner_refusals_reach_the_app_by_code_and_nothing_is_recorded() {
     }
     assert!(f.receipts.get("s", "m1", START).unwrap().is_none());
     assert!(f.runner.written().is_empty());
+    // `runner_refused` says whether the same send may succeed later, with the runner's
+    // own code and any wait it named, so the app resends only a transient refusal.
+    for (scripted, detail) in [
+        (
+            FakeRunner::refuse("pre_user_unavailable", None),
+            json!({"class": "final", "runnerCode": "pre_user_unavailable"}),
+        ),
+        (
+            FakeRunner::refuse("transient", None),
+            json!({"class": "transient", "runnerCode": "transient"}),
+        ),
+        (
+            Err(RunnerError::Refused {
+                code: "fetch_unavailable".into(),
+                message: "refused".into(),
+                detail: Some(json!({"provider": "aft", "retry_after_secs": 1.5})),
+            }),
+            json!({"class": "transient", "runnerCode": "fetch_unavailable", "retryAfterMs": 1500}),
+        ),
+    ] {
+        f.runner.scripted.lock().unwrap().push_back(scripted);
+        let refusal = f.sender.send(message("m1", "hello")).await.unwrap_err();
+        assert_eq!(
+            (refusal.code, refusal.detail),
+            ("runner_refused", Some(detail))
+        );
+    }
     // A lost route is safe to resend: the key is derived from the app's id.
     f.runner.unreachable.store(true, Ordering::SeqCst);
     let lost = f.sender.send(message("m1", "hello")).await.unwrap();

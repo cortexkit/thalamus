@@ -1187,7 +1187,14 @@ impl Runner {
             ops::SESSION_HISTORY => self.history(binding, &params).await,
             ops::SESSION_RESOLVE => text(self.resolve(binding, &params).await?),
             HOST_START_EXTENSION => text(self.host_start(binding, &params).await?),
-            ops::SESSION_REFRESH => text(self.refresh(binding, &params).await?),
+            ops::SESSION_REFRESH => text(self.refresh(binding, &params).await.inspect_err(
+                |refusal| {
+                    // A refused plan change otherwise leaves no trace here: the owner sees
+                    // only the reply.
+                    tracing::warn!(target: "runner", code = %refusal.code, detail = ?refusal.detail,
+                    generation = ?params.get("generation"), "a plan change was refused");
+                },
+            )?),
             ops::SESSION_REFRESH_POLICY => text(self.refresh_policy(binding, &params).await?),
             ops::SESSION_FLUSH_PREFIX => text(self.flush_prefix(binding, &params).await?),
             // Subscriptions stream; the wire serves them through `subscribe`.
