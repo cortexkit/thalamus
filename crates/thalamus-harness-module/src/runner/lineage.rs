@@ -219,12 +219,15 @@ impl Runner {
         }
     }
 
-    /// A Setup the provider refused ends the run that needed it, and the next send calls
-    /// it once more (compaction-provider §4, §10). Within a send it is never resent: the
-    /// same request would be refused again. A new send therefore clears that refusal from
-    /// the session and from a prepared cut's line, so this send's Setup runs once again.
-    /// Failures no retry fixes (a checkpoint on descent, an unknown cut, an adoption
-    /// mismatch) stay settled for their line.
+    /// A Setup is called at most once per run (compaction-provider §4, §10). One the
+    /// provider refused ends the run that needed it; a prepared cut's Setup that failed
+    /// for any reason, such as the provider not answering, leaves the run on its current
+    /// line (see `finish_cut_setup`). Either way the next run calls it once more. A send
+    /// made while no run is active therefore clears those failures from the session and
+    /// from a prepared cut's line, so the run it starts calls Setup again; a send into a
+    /// running run, such as a steer, leaves them settled. Failures no retry fixes (a
+    /// checkpoint on descent, an unknown cut, an adoption mismatch, an incomplete
+    /// checkpoint) stay settled for their line.
     pub(super) fn retry_refused_setup(
         &self,
         session_ref: &str,
@@ -232,9 +235,20 @@ impl Runner {
     ) -> Result<(), Refusal> {
         let refused = |session: &SessionRecord| {
             session.setup_failure.as_ref().is_some_and(|failure| {
-                failure.reason == crate::compaction::service::SETUP_REFUSED_BY_PROVIDER
+                failure.code != "unknown_cut"
+                    && (failure.reason == crate::compaction::service::SETUP_REFUSED_BY_PROVIDER
+                        || !super::compaction::terminal_setup_reason(&failure.reason))
             })
         };
+        let running = self.store.snapshot(session_ref, |tx| {
+            Ok(tx
+                .live_runs::<super::RunRecord>()?
+                .iter()
+                .any(|run| run.state == "active" || run.state == "pending"))
+        })?;
+        if running {
+            return Ok(());
+        }
         if refused(session) {
             session.setup_lineage = None;
             session.setup_failure = None;
@@ -591,6 +605,11 @@ impl Runner {
         };
         if let Some(failure) = &pending.session.setup_failure {
             tracing::warn!(target: "thalamus-harness.compaction", code = %failure.code, reason = %failure.reason, "cut Setup not ready");
+            // The run stays on its current line, so a failed cut Setup is called at most
+            // once per run: every view render reaches this path, and a transient failure
+            // retried here called the provider again as soon as the last call failed.
+            // The next run's send clears it (`retry_refused_setup`).
+            pending.session.setup_lineage = Some(pending.session.lineage.clone());
         }
         let Some(current) = self.session(session_ref).map_err(unreadable!())? else {
             return Ok(());

@@ -36,6 +36,9 @@ pub(super) struct Mc {
     /// When set, `compaction.setup` is refused as a module error with this code, as a
     /// provider refuses a request it finds invalid.
     pub refuse_setup: Mutex<Option<String>>,
+    /// When set, `compaction.setup` fails as unavailable, as a provider does that
+    /// answers nothing in time.
+    pub unavailable_setup: AtomicBool,
     pub views: Mutex<BTreeMap<u64, CompactionView>>,
     pub ride: Mutex<Option<Value>>,
     pub down: AtomicBool,
@@ -61,6 +64,9 @@ impl Transport for McTransport {
                 json!({"majors":[{"version":"compaction-provider/v1","ops":crate::compaction::contract::REQUIRED_OPS}],"implementation_version":"test","capabilities":[]})
             }
             "compaction.setup" => {
+                if self.0.unavailable_setup.load(Ordering::SeqCst) {
+                    return Err(ClientError::Unavailable);
+                }
                 if let Some(code) = self.0.refuse_setup.lock().unwrap().clone() {
                     return Err(ClientError::Refused {
                         code,

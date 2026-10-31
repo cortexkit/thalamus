@@ -2393,3 +2393,45 @@ async fn a_window_state_built_across_a_cut_carries_that_cuts_checkpoint() {
     assert_eq!(state.fields["lineage"], activated["lineage"]);
     assert_eq!(state.fields["checkpoint"], json!(checkpoint), "{:?}", state.fields);
 }
+
+/// A cut's Setup the provider doesn't answer is called once per send, not on every view
+/// render: WERNI's cut Setup was called every 12 seconds while ck-mc answered
+/// Unavailable. The next send calls it again, and the cut activates once it succeeds.
+#[tokio::test]
+async fn an_unavailable_cut_setup_is_called_once_per_send() {
+    let h = compaction_tests::hosted();
+    h.admit().await;
+    let key = h.session_ref();
+    h.f.observe(&key).await;
+    h.f.runner.open(&key).await.unwrap();
+    let setups = || {
+        h.mc.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call["method"] == "compaction.setup")
+            .count()
+    };
+    h.mc.unavailable_setup.store(true, Ordering::SeqCst);
+    let view = h.summary_view(1, 0, true).await;
+    let before = setups();
+    h.deliver(&view).await;
+    h.step().await;
+    let failed = setups();
+    assert_eq!(failed, before + 1, "the cut's Setup was not called");
+    h.deliver(&view).await;
+    h.step().await;
+    h.step().await;
+    assert_eq!(setups(), failed, "an unavailable cut Setup was called again within the send");
+    h.mc.unavailable_setup.store(false, Ordering::SeqCst);
+    h.f.call(&owner(), "session.send", send("next turn", "second"))
+        .await
+        .unwrap();
+    h.step().await;
+    assert_eq!(setups(), failed + 1, "the next send didn't call the cut's Setup again");
+    assert_eq!(
+        h.f.runner.head(&owner(), &json!({})).await.unwrap()["first_ordinal"],
+        1,
+        "the cut didn't activate"
+    );
+}
