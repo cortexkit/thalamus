@@ -105,7 +105,8 @@ async fn a_retry_with_a_later_deadline_matches() {
 
 /// Display facts ride beside the entries of a read that asks for them: a sent user
 /// message's client id, and each tool call's stored times in call order, a missing time
-/// left out. A read without the opt-in carries neither.
+/// left out, with its call key and the schema pin stored for it (llm-runner 0.7.43).
+/// A read without the opt-in carries neither.
 #[tokio::test]
 async fn display_facts_ride_beside_entries_only_when_asked() {
     let f = fixture();
@@ -133,6 +134,14 @@ async fn display_facts_ride_beside_entries_only_when_asked() {
         ]
     })
     .to_string());
+    // A module tool call's definition was pinned when it was dispatched.
+    let reference = owner().session_ref().unwrap();
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            tx.record_call_dispatch("prt_9001a", "conformance-tools", "pin-1")
+        })
+        .unwrap();
     let opted = f
         .call(&owner(), "session.read", json!({"include_display_facts": true}))
         .await
@@ -144,8 +153,9 @@ async fn display_facts_ride_beside_entries_only_when_asked() {
     assert_eq!(
         reply["tool_times"],
         json!([
-            {"tool_call_id": "call_done", "started_at": 1000, "finished_at": 1250},
-            {"tool_call_id": "call_failed", "started_at": 1300}
+            {"tool_call_id": "call_done", "started_at": 1000, "finished_at": 1250,
+             "call_key": "prt_9001a", "schema_pin": "pin-1"},
+            {"tool_call_id": "call_failed", "started_at": 1300, "call_key": "prt_9001b"}
         ]),
         "{reply}"
     );

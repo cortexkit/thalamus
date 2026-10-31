@@ -223,17 +223,25 @@ pub(super) struct ReadOptions {
 /// OpenCode tool part keeps its call's start and end in `state.time`, keyed by the
 /// provider's `callID` as display rows are. Pi stores no per-call times, so its calls
 /// carry only their ids. A missing time stays absent, never taken from another clock.
-fn tool_times(harness: &str, message: &Value) -> Vec<cortexkit_role_llm_runner::read::ToolTime> {
+/// The display facts of each tool call in `message`, in call order. On OpenCode, which
+/// declares `call_identity`, each call also carries its call key (the durable part id
+/// once the call was handed to execution) and the schema pin `pin` finds stored for that
+/// key, each left out when there is none.
+fn tool_times(
+    harness: &str,
+    message: &Value,
+    pin: &dyn Fn(&str) -> Result<Option<String>, Refusal>,
+) -> Result<Vec<cortexkit_role_llm_runner::read::ToolTime>, Refusal> {
     use cortexkit_role_llm_runner::read::ToolTime;
     if harness == "pi" {
-        return message["message"]["content"]
+        return Ok(message["message"]["content"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|block| block["type"] == "toolCall")
             .filter_map(|block| block["id"].as_str())
             .map(ToolTime::new)
-            .collect();
+            .collect());
     }
     message["parts"]
         .as_array()
@@ -250,7 +258,13 @@ fn tool_times(harness: &str, message: &Value) -> Vec<cortexkit_role_llm_runner::
             if let Some(end) = time["end"].as_u64() {
                 call = call.with_finished_at(end);
             }
-            call
+            if let Some(key) = super::call_identity::key(part) {
+                if let Some(pin) = pin(key)? {
+                    call = call.with_schema_pin(pin);
+                }
+                call = call.with_call_key(key);
+            }
+            Ok(call)
         })
         .collect()
 }
@@ -754,7 +768,12 @@ impl Runner {
                 None
             };
             let tool_times = if options.display_facts {
-                tool_times(&session.harness, &message)
+                tool_times(&session.harness, &message, &|key| {
+                    Ok(self
+                        .store
+                        .snapshot(session_ref, |tx| tx.call_dispatch(key))?
+                        .map(|(_, pin)| pin))
+                })?
             } else {
                 Vec::new()
             };
@@ -1085,7 +1104,12 @@ impl Runner {
             None
         };
         let tool_times = if display_facts {
-            tool_times(&session.harness, base)
+            tool_times(&session.harness, base, &|key| {
+                Ok(self
+                    .store
+                    .snapshot(session_ref, |tx| tx.call_dispatch(key))?
+                    .map(|(_, pin)| pin))
+            })?
         } else {
             Vec::new()
         };
