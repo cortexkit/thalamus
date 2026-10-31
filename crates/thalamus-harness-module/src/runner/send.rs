@@ -1305,6 +1305,9 @@ impl Runner {
             }
             session.last_activity = self.now();
         }
+        if !first {
+            self.retry_refused_setup(session_ref, &mut session)?;
+        }
         let setup_failed = self
             .ensure_setup_guarded(session_ref, &mut session, guard)
             .await?

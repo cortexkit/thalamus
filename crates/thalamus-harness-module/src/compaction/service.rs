@@ -104,28 +104,62 @@ pub struct Setup {
     /// model step first fetches and applies it, or is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_due: Option<ViewDue>,
+    /// A first view the provider promised by version only, to publish after the
+    /// runner's first notice for this Setup (it builds it live from that history). It is
+    /// held exactly as a due view is: `initial` is never rendered while it is outstanding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_pending: Option<ViewPending>,
 }
 
-/// The view a Setup answer named as due, and the run-ending reason when it does not apply.
-pub use super::contract::setup::{ViewDue, VIEW_DUE_UNAPPLIED};
+impl Setup {
+    /// The view this Setup requires before any model call, if any.
+    pub(crate) fn first_view(&self) -> Option<FirstView> {
+        self.view_due
+            .as_ref()
+            .map(|due| FirstView {
+                version: due.version,
+                digest: Some(due.digest.clone()),
+            })
+            .or_else(|| {
+                self.view_pending.as_ref().map(|pending| FirstView {
+                    version: pending.version,
+                    digest: None,
+                })
+            })
+    }
+}
+
+/// A view a Setup answer said must be applied before any model call: one already
+/// published (`view_due`, compared with the digest Setup announced) or one promised by
+/// version (`view_pending`, whose digest nobody announced). Either way the view's own
+/// digest is checked, and a promised view must also be this session's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FirstView {
+    pub version: u64,
+    pub digest: Option<String>,
+}
+
+/// The view a Setup answer named as due or pending, and the run-ending reason when it
+/// does not apply.
+pub use super::contract::setup::{ViewDue, ViewPending, VIEW_DUE_UNAPPLIED};
 
 /// How long a model step waits for a due view to be fetched and applied. Setup asks the
 /// provider for due views with this bound, so it never names one the runner would not
 /// wait for.
 pub const VIEW_DUE_MAX_MS: u64 = 30_000;
 
-fn due_applied(engine: &Engine, due: &ViewDue) -> bool {
+fn due_applied(engine: &Engine, due: &FirstView) -> bool {
     engine
         .applied()
         .is_some_and(|(version, _)| version >= due.version)
 }
 
-/// Fetch the view a Setup named as due, bounded by [`VIEW_DUE_MAX_MS`]. A failed fetch
-/// is logged and answers `None`.
+/// Fetch the view a Setup named as due or pending, bounded by [`VIEW_DUE_MAX_MS`]. A
+/// failed fetch is logged and answers `None`.
 pub(crate) async fn fetch_due_view(
     session_ref: &str,
     client: &Client,
-    due: &ViewDue,
+    due: &FirstView,
 ) -> Option<CompactionView> {
     match client
         .view(
@@ -1382,8 +1416,12 @@ impl Compaction {
                 .with_item(record.item.preset.clone(), params.clone())
                 .with_model_details(input.variant.map(str::to_owned), window, output)
                 // A moved session's prepared window can be too large for one Setup reply,
-                // so the provider may publish it as a view and name it due instead.
-                .with_view_due_max_ms(VIEW_DUE_MAX_MS);
+                // so the provider may publish it as a view and name it due instead, or
+                // promise one it builds after our first notice (`view_pending`).
+                .with_view_due_max_ms(VIEW_DUE_MAX_MS)
+                .with_view_features(vec![
+                    super::contract::setup::VIEW_FEATURE_VIEW_PENDING.into(),
+                ]);
                 if let Some(lineage) = input.lineage {
                     request = request.with_lineage(lineage);
                 }
@@ -1546,6 +1584,7 @@ impl Compaction {
             ceiling: answer.ceiling().cloned(),
             adoption,
             view_due: answer.view_due().cloned(),
+            view_pending: answer.view_pending().cloned(),
         })
     }
 }
@@ -2064,7 +2103,7 @@ impl Compaction {
         let client = self.routes.client(&record.item.provider, project);
         let mut state = self.state(lin.session_ref)?;
         self.learn_overhead(&mut state, &engine, &lin, &facts)?;
-        if let Some(due) = &setup.view_due {
+        if let Some(due) = &setup.first_view() {
             if !self.apply_due_view(&engine, &lin, &client, due).await? {
                 return Ok(StepOutcome::Unavailable(VIEW_DUE_UNAPPLIED));
             }
@@ -2244,15 +2283,15 @@ impl Compaction {
         })
     }
 
-    /// Whether the view a Setup named as due is applied, fetching and applying it first
-    /// when it is not. A view that does not arrive, carries another version or digest,
-    /// or is not taken as `apply` leaves it due for the next step to try again.
+    /// Whether the view a Setup named as due or pending is applied, fetching and applying
+    /// it first when it is not. A view that does not arrive, carries another version or
+    /// digest, or is not taken as `apply` leaves it due for the next step to try again.
     async fn apply_due_view(
         &self,
         engine: &Engine,
         lin: &Lineage<'_>,
         client: &Client,
-        due: &ViewDue,
+        due: &FirstView,
     ) -> Result<bool, crate::Error> {
         if due_applied(engine, due) {
             return Ok(true);
@@ -2271,12 +2310,8 @@ impl Compaction {
         session_ref: &str,
         record: &SessionCompaction,
         project: Project<'_>,
-    ) -> Result<Option<(ViewDue, Client)>, crate::Error> {
-        let Some(due) = record
-            .setup
-            .as_ref()
-            .and_then(|setup| setup.view_due.clone())
-        else {
+    ) -> Result<Option<(FirstView, Client)>, crate::Error> {
+        let Some(due) = record.setup.as_ref().and_then(Setup::first_view) else {
             return Ok(None);
         };
         if due_applied(self.engine(session_ref)?.as_ref(), &due) {
@@ -2288,19 +2323,24 @@ impl Compaction {
         )))
     }
 
-    /// Apply a fetched due view, if it is the one Setup named and the engine takes it as
-    /// `apply`. Answers whether it applied.
+    /// Apply a fetched due or pending view, if it is the one Setup named and the engine
+    /// takes it as `apply`. Answers whether it applied.
     pub(crate) fn intake_due_view(
         &self,
         lin: &Lineage<'_>,
         view: &CompactionView,
-        due: &ViewDue,
+        due: &FirstView,
     ) -> Result<bool, crate::Error> {
         let engine = self.engine(lin.session_ref)?;
         if due_applied(&engine, due) {
             return Ok(true);
         }
-        if view.view_version != due.version || view.digest != due.digest {
+        // A promised view announced no digest to compare. The engine's intake still
+        // checks the view's own digest and refuses a view of another session, the checks
+        // `view::dispose_pending` makes.
+        if view.view_version != due.version
+            || due.digest.as_ref().is_some_and(|digest| view.digest != *digest)
+        {
             tracing::warn!(target: "compaction", session = lin.session_ref, version = due.version,
                 "the fetched view is not the one Setup named as due");
             return Ok(false);

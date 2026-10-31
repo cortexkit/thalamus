@@ -299,6 +299,15 @@ impl Client {
         if answer.request_id() != request.request_id {
             return Err(Error::Invalid("request_id".into()));
         }
+        // The contract's own check of a ready answer's view members against what this
+        // request declared. A checkpoint on descent is named by the Setup path itself, and
+        // this runner asks for no ride wait, so a wait it never asked for is left unused.
+        match answer.check_for(request) {
+            Ok(())
+            | Err(super::contract::setup::CHECKPOINT_ON_DESCENT)
+            | Err(super::contract::setup::RIDE_WAIT_MS) => {}
+            Err(field) => return Err(Error::Invalid(field.into())),
+        }
         if let Some(initial) = answer.initial() {
             initial
                 .check()
