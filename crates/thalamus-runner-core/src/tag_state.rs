@@ -234,6 +234,25 @@ fn stored_number(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
 
+/// The session's stored anchor row, or `Err(())` when it still has tag rows from
+/// before anchors were stored, which [`TagStore::anchor`] refuses by name.
+#[allow(clippy::type_complexity)]
+fn stored_anchor(
+    conn: &Connection,
+    session: &str,
+) -> rusqlite::Result<Result<Option<(i64, Option<String>)>, ()>> {
+    if legacy_rows(conn, session)? {
+        return Ok(Err(()));
+    }
+    conn.query_row(
+        "SELECT checkpoint, cut_mid FROM runner_tag_anchor WHERE session_id = ?1",
+        [session],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+    )
+    .optional()
+    .map(Ok)
+}
+
 fn legacy_rows(conn: &Connection, session: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM runner_tag_part WHERE session_id = ?1)",
@@ -277,19 +296,32 @@ impl TagStore {
     /// this restored store does not know may have exposed numbers before the restore.
     pub fn anchor(&self, session: &str) -> Result<AnchorSource, TagError> {
         require("session", session)?;
+        let found = self.store.with_read(|conn| stored_anchor(conn, session))?;
+        self.resolve_anchor(session, found)
+    }
+
+    /// [`Self::anchor`] read on `conn`, a connection of the same store inside the
+    /// caller's transaction. A cut moves a session's lineage and its anchor in one
+    /// commit, so a caller that reads the lineage too must read the anchor in the same
+    /// transaction: separate reads can pair the new lineage with the old anchor. Store
+    /// errors stay `rusqlite` errors so they fail the caller's transaction.
+    pub fn anchor_on(
+        &self,
+        conn: &Connection,
+        session: &str,
+    ) -> rusqlite::Result<Result<AnchorSource, TagError>> {
+        if let Err(error) = require("session", session) {
+            return Ok(Err(error));
+        }
+        Ok(self.resolve_anchor(session, stored_anchor(conn, session)?))
+    }
+
+    fn resolve_anchor(
+        &self,
+        session: &str,
+        found: Result<Option<(i64, Option<String>)>, ()>,
+    ) -> Result<AnchorSource, TagError> {
         let floor = self.high_water.floor(crate::high_water::TAGS.name);
-        let found = self.store.with_read(|conn| {
-            if legacy_rows(conn, session)? {
-                return Ok(Err(()));
-            }
-            conn.query_row(
-                "SELECT checkpoint, cut_mid FROM runner_tag_anchor WHERE session_id = ?1",
-                [session],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
-            )
-            .optional()
-            .map(Ok)
-        })?;
         let Ok(found) = found else {
             return Err(TagError::LegacyTagRows {
                 session: session.to_owned(),

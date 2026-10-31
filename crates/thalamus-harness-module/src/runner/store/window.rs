@@ -500,6 +500,20 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// The session's tag checkpoint, read in this transaction together with the lineage
+    /// it belongs to. A cut commits both at once.
+    pub(crate) fn tag_checkpoint(
+        &self,
+        tags: &thalamus_runner_core::TagStore,
+    ) -> rusqlite::Result<u64> {
+        let anchor = tags.anchor_on(self.tx, self.session_ref)?.map_err(|error| {
+            tracing::warn!(target: "runner", %error, "tag anchor unreadable");
+            rusqlite::Error::InvalidQuery
+        })?;
+        let thalamus_runner_core::computed::AnchorSource::Stored { checkpoint, .. } = anchor;
+        Ok(checkpoint)
+    }
+
     pub(crate) fn cut_numbering_anchor(&self, checkpoint: u64) -> rusqlite::Result<()> {
         let checkpoint = i64::try_from(checkpoint).map_err(|_| rusqlite::Error::InvalidQuery)?;
         let prior: i64 = self

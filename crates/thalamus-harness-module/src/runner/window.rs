@@ -486,18 +486,21 @@ impl Runner {
             }
             mids
         };
-        let checkpoint = self
-            .compaction()
-            .map(|c| c.tags().anchor(session_ref))
-            .transpose()
-            .map_err(unreadable!())?
-            .map_or(0, |a| match a {
-                thalamus_runner_core::computed::AnchorSource::Stored { checkpoint, .. } => {
-                    checkpoint
-                }
-            });
+        let compaction = self.compaction();
+        #[cfg(test)]
+        if let Some((reached, resume)) = WINDOW_STATE_PAUSE.with(std::cell::Cell::take) {
+            reached.send(()).ok();
+            resume.recv().ok();
+        }
         self.store.write(session_ref, |tx| {
             let session: SessionRecord = tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
+            // Read with the session's lineage in one transaction: a cut moves both in one
+            // commit, and a checkpoint read before it beside a lineage read after it gave
+            // the plugin the new lineage with the old line's numbering.
+            let checkpoint = match &compaction {
+                Some(compaction) => tx.tag_checkpoint(compaction.tags())?,
+                None => 0,
+            };
             let head = tx.window_head(&session.lineage)?;
             let (_, mut state) = tx.transport()?;
             // A refusal is attached to its lineage; a rewrite is the only way to
@@ -619,6 +622,17 @@ impl Runner {
             Ok((seq, OpenState { render_tags: head.render_tags, fields }))
         }).map_err(unreadable!())
     }
+}
+
+#[cfg(test)]
+type Pause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+#[cfg(test)]
+thread_local! {
+    /// A test parks this thread's next window-state build here, just before its
+    /// transaction, and resumes it with the sender: anything the build read before its
+    /// transaction can then be overtaken by a commit made while it waits.
+    pub(super) static WINDOW_STATE_PAUSE: std::cell::Cell<Option<Pause>> = const { std::cell::Cell::new(None) };
 }
 
 #[async_trait]
