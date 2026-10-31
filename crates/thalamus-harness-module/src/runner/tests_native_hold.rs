@@ -391,6 +391,115 @@ async fn held_steer_from_event_batches_numbers_parts_in_the_order_the_model_sees
     assert_eq!(tag(&steer, "0"), "§4§");
 }
 
+/// A steer that lands while a step is still running (its tool call executing, not held)
+/// is stored after the unfinished assistant, as OpenCode orders them, even when the
+/// plugin's batch for the steer carries only the steer and the last event before it was
+/// an update of the running call: an update of one part says nothing about whether its
+/// message finished, so it must not lift the assistant's fence.
+#[tokio::test]
+async fn a_steer_during_a_running_step_waits_for_the_assistant_before_it() {
+    use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
+    let h = compaction_tests::hosted();
+    let mut opening = send("cf-running-prompt-5", "opening");
+    opening["plan"] = compaction_tests::rendering_plan();
+    h.f.call(&owner(), "session.send", opening).await.unwrap();
+    let key = owner().session_ref().unwrap();
+    let parent: Value =
+        h.f.host
+            .session(|session| serde_json::from_str(&session.rows[0]).unwrap());
+    let mut assistant = json!({"info":{"id":ASSISTANT,"role":"assistant","parentID":parent["info"]["id"],"time":{"created":parent["info"]["time"]["created"]}},"parts":[
+        {"id":"start","type":"step-start"},
+        {"id":TEXT,"type":"text","text":"cf-running-step-1"},
+        {"id":TOOL,"type":"tool","tool":"read","callID":"running","state":{"status":"running","input":{}}}]});
+    h.f.host.push_raw(&assistant.to_string());
+    forward_events(&h, &key, &assistant).await;
+    let mut native = send("cf-running-steer-7", "native-steer");
+    native["delivery"] = json!("steer");
+    h.f.call(&owner(), "session.send", native).await.unwrap();
+    let user = h
+        .f
+        .host
+        .session(|session| serde_json::from_str::<Value>(session.rows.last().unwrap()).unwrap());
+    let steer = user["info"]["id"].as_str().unwrap().to_owned();
+    forward_events(&h, &key, &user).await;
+    let lineage = h.f.runner.session(&key).unwrap().unwrap().lineage;
+    let message = |value: &Value| Message {
+        mid: value["info"]["id"].as_str().unwrap().to_owned(),
+        digest: store::transcript::digest(value),
+        model_digest: None,
+        message: value.clone(),
+        live: false,
+        point_read: false,
+        tag_rendered: Some(true),
+        tags: vec![],
+    };
+    let batch = |messages: Vec<Message>| Batch {
+        lineage: lineage.clone(),
+        base: None,
+        messages,
+        steps: vec![],
+        refusal: None,
+        resync: None,
+    };
+    // OpenCode keeps reporting the running call (its title and metadata change while
+    // it runs), so a running tool part's update can be the last event before the steer.
+    let mut running = assistant["parts"][2].clone();
+    running["messageID"] = assistant["info"]["id"].clone();
+    running["state"]["title"] = json!("reading");
+    h.f.runner
+        .ingest_events(
+            &key,
+            crate::bridge::shim_v4::EventBatch {
+                batch: vec![json!({"type":"message.part.updated","properties":{"part":running}})],
+                gap: false,
+            },
+        )
+        .await
+        .unwrap();
+    // The plugin reports the finished steer on its own: the assistant is still running.
+    let ack = h.f.runner.batch(&key, batch(vec![message(&user)])).await.unwrap();
+    assert!(
+        ack.assigned.is_empty(),
+        "the steer took an ordinal while the assistant before it was still running: {:?}",
+        ack.assigned
+    );
+    // The step finishes; the next batch carries both in OpenCode's order.
+    assistant["info"]["time"]["completed"] = json!(7);
+    assistant["info"]["finish"] = json!("tool-calls");
+    assistant["parts"][2]["state"] =
+        json!({"status":"completed","input":{},"output":"cf-running-result"});
+    {
+        let host = h.f.host.only();
+        let mut sessions = h.f.host.sessions.lock().unwrap();
+        let session = sessions.get_mut(&host).unwrap();
+        let at = session
+            .rows
+            .iter()
+            .position(|raw| serde_json::from_str::<Value>(raw).unwrap()["info"]["id"] == ASSISTANT)
+            .unwrap();
+        session.rows[at] = assistant.to_string();
+    }
+    forward_events(&h, &key, &assistant).await;
+    h.f.runner
+        .batch(&key, batch(vec![message(&assistant), message(&user)]))
+        .await
+        .unwrap();
+    let (assistant_at, steer_at) =
+        h.f.runner
+            .store
+            .snapshot(&key, |tx| {
+                Ok((
+                    tx.message_assignment(ASSISTANT)?.map(|a| a.ordinal),
+                    tx.message_assignment(&steer)?.map(|a| a.ordinal),
+                ))
+            })
+            .unwrap();
+    assert!(
+        assistant_at.is_some() && assistant_at < steer_at,
+        "the steer took a position ahead of the assistant before it: assistant {assistant_at:?}, steer {steer_at:?}"
+    );
+}
+
 #[tokio::test]
 async fn native_steer_tag_numbers_match_the_captured_model_order() {
     held_native_steer("finished").await;
