@@ -102,11 +102,12 @@ fn write_global_instructions_on_launch(
 ) -> std::thread::JoinHandle<Option<std::path::PathBuf>> {
     std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        // Worker hosts launch in the module's worker folder; heads directly in the root.
+        let folders = [root.clone(), root.join("opencode-sessions")];
         while std::time::Instant::now() < deadline {
-            let seeded = std::fs::read_dir(&root)
-                .into_iter()
-                .flatten()
-                .flatten()
+            let seeded = folders
+                .iter()
+                .flat_map(|folder| std::fs::read_dir(folder).into_iter().flatten().flatten())
                 .map(|entry| entry.path())
                 .filter(|path| {
                     path.file_name()
@@ -259,7 +260,9 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
     let expected = texts[0].to_owned();
     // The host serves the session from its private session folder; the frozen text names
     // the plan's root instead, so the model never sees the folder.
-    let created = root
+    // A worker host's folder sits in the module's worker folder.
+    let created = crate::opencode::worker_directory(&root)
+        .unwrap()
         .join(host_record.state_dir.file_name().unwrap())
         .join("work");
     for folder in [created.clone(), std::fs::canonicalize(&created).unwrap()] {
@@ -1015,7 +1018,9 @@ async fn real_opencode1_session_is_sealed_from_its_repository() {
         .unwrap()
         .unwrap();
     let (_, host_record, _) = manager.runner_test_endpoint(&record.key).await;
-    let created = root
+    // A worker host's folder sits in the module's worker folder.
+    let created = crate::opencode::worker_directory(&root)
+        .unwrap()
         .join(host_record.state_dir.file_name().unwrap())
         .join("work");
     let resolved = std::fs::canonicalize(&created).unwrap();
