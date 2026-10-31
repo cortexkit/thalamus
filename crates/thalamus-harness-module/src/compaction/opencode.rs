@@ -147,6 +147,14 @@ impl NumberingStream {
     /// Add the next stored entry. `tag_rendered` is whether the run that wrote it
     /// rendered tags.
     pub fn push(&mut self, message: &Value, tag_rendered: bool) {
+        if super::pi::is_row(message) {
+            // A Pi row's blocks render where they are stored; Pi has no delivered
+            // sends riding inside a tool result.
+            let at = self.parts.len() as u64;
+            self.parts
+                .extend(super::pi::counted(message, tag_rendered, at));
+            return;
+        }
         let mid = message["info"]["id"].as_str().unwrap_or_default();
         let role = message["info"]["role"].as_str().unwrap_or_default();
         let writer = computed::writer(tag_rendered);
@@ -672,7 +680,13 @@ fn stated_limit(text: &str) -> Option<u64> {
 /// A rough token count of what the model reads for one part: its text, a tool's
 /// input and output, or a reasoning block. Host bookkeeping such as ids and
 /// timestamps never reaches the model, so it is not counted.
-fn part_chars(part: &Value) -> usize {
+/// The characters the estimator counts for one part. Pi's blocks are counted here too
+/// (a plain-string content, `thinking`, `toolCall` and `image`), so one estimator
+/// serves both hosts' plans.
+pub(crate) fn part_chars(part: &Value) -> usize {
+    if let Some(text) = part.as_str() {
+        return text.len();
+    }
     match part["type"].as_str() {
         Some("text" | "reasoning") => part["text"].as_str().map_or(0, str::len),
         Some("tool") => {
@@ -680,14 +694,19 @@ fn part_chars(part: &Value) -> usize {
                 + part["state"]["output"].as_str().map_or(0, str::len)
         }
         Some("file") => part["url"].as_str().map_or(0, str::len),
+        Some("thinking") => part["thinking"].as_str().map_or(0, str::len),
+        Some("toolCall") => part["arguments"].to_string().len(),
+        Some("image") => part["data"].as_str().map_or(0, str::len),
         _ => 0,
     }
 }
 
 fn message_chars(message: &Value) -> usize {
-    message["parts"]
-        .as_array()
-        .map_or(0, |parts| parts.iter().map(part_chars).sum())
+    match message["parts"].as_array() {
+        Some(parts) => parts.iter().map(part_chars).sum(),
+        // A Pi row names its parts through the contract's projection.
+        None => super::pi::chars(message) as usize,
+    }
 }
 
 /// The estimated input tokens of the next request under `plan`: four characters

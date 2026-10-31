@@ -263,12 +263,40 @@ impl Tx<'_> {
 
     /// Allocate only from the catalog in the caller's session-serialized transaction.
     /// Duplicate MIDs refuse; retries must verify existing content before appending.
+    #[cfg(test)]
     pub(crate) fn append_entries(
         &self,
         lineage: &str,
         inputs: &[EntryInput<'_>],
         source: SourceCheckpoint<'_>,
     ) -> rusqlite::Result<u64> {
+        for input in inputs {
+            if input.raw.len() > MAX_ENTRY_BYTES {
+                return Err(refusal(EntryError::StorageTooLarge {
+                    bytes: input.raw.len(),
+                }));
+            }
+        }
+        let values: Vec<serde_json::Value> = inputs
+            .iter()
+            .map(|input| serde_json::from_str(input.raw))
+            .collect::<Result<_, _>>()
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let codec = super::entry_codec::for_profile(crate::compaction::SERIALIZER_PROFILE)?;
+        let decoded: Vec<_> = values.iter().map(|value| codec.decode(value)).collect();
+        self.append_decoded_entries(lineage, inputs, &decoded.iter().collect::<Vec<_>>(), source)
+    }
+
+    pub(super) fn append_decoded_entries(
+        &self,
+        lineage: &str,
+        inputs: &[EntryInput<'_>],
+        decoded: &[&super::entry_codec::DecodedEntry<'_>],
+        source: SourceCheckpoint<'_>,
+    ) -> rusqlite::Result<u64> {
+        if inputs.len() != decoded.len() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         let catalog = self.entry_catalog(lineage)?;
         let start = catalog.entry_count;
         // Summaries that do not describe exactly the entries before this append (rows
@@ -322,14 +350,21 @@ impl Tx<'_> {
             )?;
             self.tx.execute("INSERT OR IGNORE INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4)", params![self.session_ref,input.mid,ordinal,input.written_at])?;
             if let Some(run) = input.run_id {
-                self.count_step(input.mid, run, input.raw)?;
+                self.count_step_facts(input.mid, run, &decoded[offset].run_facts)?;
             }
             #[cfg(test)]
             visit(|v| {
                 v.written_rows += 1;
                 v.written_bytes += input.raw.len();
             });
-            self.describe_entry(lineage, ordinal, input.mid, input.raw, input.tag_rendered);
+            self.store_entry_description(
+                lineage,
+                ordinal,
+                input.mid,
+                decoded[offset]
+                    .codec
+                    .describe(decoded[offset].value, input.tag_rendered),
+            );
             host_count += u64::from(input.origin == "host");
             if input.role == "assistant" {
                 assistant = Some(ordinal);
@@ -341,8 +376,8 @@ impl Tx<'_> {
         }
         let count = start + inputs.len() as u64;
         self.tx.execute("UPDATE harness_runner_window SET row_count=row_count+?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,inputs.len()])?;
-        self.project_appended(lineage, start, inputs)?;
-        self.fold_compaction_facts(lineage, start, inputs)?;
+        self.project_decoded_appended(lineage, start, inputs, decoded)?;
+        self.fold_compaction_facts(lineage, start, inputs, decoded)?;
         self.tx.execute(
             "UPDATE harness_runner_lineage SET entry_count=?3, host_count=?4,
                 last_mid=?5, last_assistant_ordinal=?6, latest_attributed_run=?7,
@@ -380,6 +415,16 @@ impl Tx<'_> {
         let described = serde_json::from_str::<serde_json::Value>(raw)
             .map_err(|e| e.to_string())
             .and_then(|message| crate::runner::media::describe(&message, tag_rendered));
+        self.store_entry_description(lineage, ordinal, mid, described);
+    }
+
+    fn store_entry_description(
+        &self,
+        lineage: &str,
+        ordinal: u64,
+        mid: &str,
+        described: super::entry_codec::Description,
+    ) {
         let outcome = match described {
             Ok((described, parts, media)) => self
                 .put_entry_media(lineage, ordinal, &described, &parts)

@@ -29,6 +29,8 @@ mod lifecycle;
 mod lineage;
 pub(crate) mod media;
 mod output_refs;
+#[path = "pi_head/cut.rs"]
+pub mod pi_cut;
 pub mod plan;
 mod read;
 #[cfg(test)]
@@ -53,6 +55,15 @@ mod system_tests;
 mod test_steps;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::fakes as test_fakes;
+#[cfg(test)]
+#[path = "runner/tests_pi_cut.rs"]
+mod tests_pi_cut;
+#[cfg(test)]
+mod tests_pi_identity;
+#[cfg(test)]
+mod tests_pi_step_cost;
 mod tool_calls;
 mod tool_result;
 mod usage;
@@ -248,6 +259,64 @@ pub const OPS: &[&str] = &[
     ops::SESSION_FLUSH_PREFIX,
 ];
 
+/// Pi's optional groups, each declared once both its host and extension halves serve
+/// it on real Pi. Core adopts a person-started head with the plan it answered at attach
+/// and sends it turns in the default queue delivery; `plans` and `adopt` are what core
+/// checks at attach. Reads serve the apps and Magic Context; run and send status let
+/// any owner follow a turn.
+pub const GROUPS_PI: &[&str] = &[
+    groups::PLANS,
+    groups::ADOPT,
+    groups::QUEUE,
+    groups::SEND_STATUS,
+    groups::RUN_STATUS,
+    groups::RUN_OPS,
+    groups::TRANSCRIPT_READS,
+];
+pub const OPS_PI: &[&str] = &[
+    ops::ROLE_DESCRIBE,
+    ops::SESSION_BASELINE,
+    ops::SESSION_ADOPT,
+    ops::SESSION_SEND,
+    ops::SEND_STATUS,
+    ops::RUN_STATUS,
+    ops::RUN_RESULT,
+    ops::SESSION_READ,
+    ops::SESSION_HEAD,
+];
+
+/// Each Pi slice enables its groups here only after both halves are implemented.
+pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[
+    (groups::HOST_HISTORY, "H18"),
+    (groups::HISTORY_DISPLAY, "H19"),
+    (groups::COMPACTION, "H12/H13"),
+    (groups::TAGS, "H7a/H8b"),
+    (groups::TAG_CHECKPOINT, "H8b/H12/H13"),
+    (groups::MESSAGE_CHECKPOINT, "H12/H13"),
+    (groups::SESSION_CHANGE, "H20a/H20b"),
+    (groups::RUN_CANCEL_BY_INTERRUPT, "H9a/H14"),
+    (groups::STEER, "H14"),
+    (groups::INTERRUPT, "H9a/H14"),
+    (groups::LIVE_EVENTS, "H16"),
+];
+
+pub fn describe_pi() -> Value {
+    serde_json::to_value(
+        cortexkit_role_llm_runner::describe::RoleDescribe::new(
+            vec![Major::new(
+                cortexkit_role_llm_runner::PROVIDES,
+                OPS_PI.iter().map(|op| (*op).to_owned()).collect(),
+                "alpha",
+            )],
+            env!("CARGO_PKG_VERSION"),
+        )
+        .with_capabilities(GROUPS_PI.iter().map(|g| (*g).to_owned()).collect())
+        .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
+        .with_session_capabilities_from(groups::source::ADMISSION),
+    )
+    .expect("Pi role.describe is JSON")
+}
+
 /// Recognized role methods that must get a role refusal, not another management
 /// dialect's unknown-method reply. None is advertised until its group works.
 const UNSERVED_OPS: &[&str] = &[];
@@ -393,20 +462,27 @@ impl Binding {
     /// session, never the project folder, so every spelling of one folder names the
     /// same session. A compaction provider binds with harness `runner` and the same
     /// session id, so it gets the same reference: that harness is replaced by
-    /// `opencode`, the harness Setup reports.
+    /// `opencode`, the harness Setup reports. Pi bindings use the separate Pi module
+    /// identity rather than the OpenCode module's principal.
     pub fn session_ref(&self) -> Result<String, Refusal> {
-        let harness = if self.identity.harness == crate::compaction::RUNNER_BIND_HARNESS {
-            "opencode"
-        } else {
-            self.identity.harness.as_str()
-        };
         Ok(cortexkit_role_llm_runner::session_ref(
             &cortexkit_role_llm_runner::SessionIdentity {
-                runner: crate::MODULE_ID,
-                harness,
+                runner: if self.harness() == "pi" {
+                    crate::PI_MODULE_ID
+                } else {
+                    crate::MODULE_ID
+                },
+                harness: self.harness(),
                 session: &self.identity.session,
             },
         ))
+    }
+    fn harness(&self) -> &str {
+        if self.identity.harness == crate::compaction::RUNNER_BIND_HARNESS {
+            "opencode"
+        } else {
+            self.identity.harness.as_str()
+        }
     }
     /// The caller's daemon-attested module identity. A `direct` or unverified caller
     /// has none and can never be a session's owner.
@@ -683,10 +759,11 @@ impl RunRecord {
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 pub struct Runner {
+    mode: crate::config::ModuleMode,
     self_ref: std::sync::Weak<Runner>,
     store: Store,
     ledger: crate::management::SharedLedger,
-    host: Arc<dyn host::Host>,
+    hosts: BTreeMap<String, Arc<dyn host::Host>>,
     plans: Option<Arc<dyn Provider>>,
     billing: std::sync::RwLock<Option<Arc<billing::Billing>>>,
     locks: Mutex<BTreeMap<String, Arc<session_lock::SessionMutex>>>,
@@ -723,6 +800,9 @@ pub struct Runner {
 }
 
 impl Runner {
+    pub(crate) fn serves_method(&self, method: &str) -> bool {
+        self.mode != crate::config::ModuleMode::PiHeads || OPS_PI.contains(&method)
+    }
     /// `plans` is the tool-provider route factory plan items are fetched through; without
     /// one, a plan is refused `fetch_unavailable`.
     ///
@@ -754,6 +834,90 @@ impl Runner {
         plans: Option<Arc<dyn Provider>>,
         clock: Clock,
     ) -> Result<Arc<Self>, Error> {
+        Self::with_hosts_and_clock(
+            store,
+            high_water,
+            ledger,
+            BTreeMap::from([("opencode".to_owned(), host)]),
+            plans,
+            clock,
+        )
+    }
+
+    /// Register hosts by harness name. The registry stays fixed for this runner's lifetime.
+    pub fn with_hosts(
+        store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        ledger: crate::management::SharedLedger,
+        hosts: BTreeMap<String, Arc<dyn host::Host>>,
+        plans: Option<Arc<dyn Provider>>,
+    ) -> Result<Arc<Self>, Error> {
+        Self::with_hosts_and_clock(
+            store,
+            high_water,
+            ledger,
+            hosts,
+            plans,
+            Arc::new(|| crate::now().0),
+        )
+    }
+
+    pub fn with_hosts_and_clock(
+        store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        ledger: crate::management::SharedLedger,
+        hosts: BTreeMap<String, Arc<dyn host::Host>>,
+        plans: Option<Arc<dyn Provider>>,
+        clock: Clock,
+    ) -> Result<Arc<Self>, Error> {
+        Self::with_mode_and_clock(
+            store,
+            high_water,
+            ledger,
+            hosts,
+            plans,
+            clock,
+            crate::config::ModuleMode::OpenCode,
+        )
+    }
+
+    pub fn pi_heads(
+        store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        ledger: crate::management::SharedLedger,
+    ) -> Result<Arc<Self>, Error> {
+        let host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone())?);
+        Self::pi_heads_with(store, high_water, ledger, host, None)
+    }
+
+    pub fn pi_heads_with(
+        store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        ledger: crate::management::SharedLedger,
+        host: Arc<crate::pi_head::PiHeadHost>,
+        plans: Option<Arc<dyn Provider>>,
+    ) -> Result<Arc<Self>, Error> {
+        Self::with_mode_and_clock(
+            store,
+            high_water,
+            ledger,
+            BTreeMap::from([("pi".into(), host as Arc<dyn host::Host>)]),
+            plans,
+            Arc::new(|| crate::now().0),
+            crate::config::ModuleMode::PiHeads,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_mode_and_clock(
+        store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        ledger: crate::management::SharedLedger,
+        hosts: BTreeMap<String, Arc<dyn host::Host>>,
+        plans: Option<Arc<dyn Provider>>,
+        clock: Clock,
+        mode: crate::config::ModuleMode,
+    ) -> Result<Arc<Self>, Error> {
         let wake = Arc::new(tokio::sync::Notify::new());
         let store = Store::open(store)?.with_high_water(high_water);
         // Incomplete transfers do not survive a runner lifetime. Keep their ids
@@ -766,10 +930,11 @@ impl Runner {
         let commands_started = clock();
         let lifecycle = lifecycle::Lifecycle::from_env()?;
         Ok(Arc::new_cyclic(|weak| Self {
+            mode,
             self_ref: weak.clone(),
             store,
             ledger,
-            host,
+            hosts,
             plans,
             billing: std::sync::RwLock::new(None),
             locks: Mutex::new(BTreeMap::new()),
@@ -804,6 +969,12 @@ impl Runner {
     pub fn set_compaction(&self, compaction: Arc<crate::compaction::service::Compaction>) {
         *self.compaction.write().unwrap_or_else(|p| p.into_inner()) = Some(compaction);
     }
+    /// The provider that fetches plan catalogs and runs plan tools, when this runner
+    /// has one.
+    pub(crate) fn plan_provider(&self) -> Option<Arc<dyn Provider>> {
+        self.plans.clone()
+    }
+
     pub(crate) fn compaction(&self) -> Option<Arc<crate::compaction::service::Compaction>> {
         self.compaction
             .read()
@@ -812,6 +983,26 @@ impl Runner {
     }
     fn now(&self) -> u64 {
         (self.clock)()
+    }
+
+    fn host_for_harness(&self, harness: &str) -> Result<&Arc<dyn host::Host>, Refusal> {
+        self.hosts.get(harness).ok_or_else(|| {
+            Refusal::new(
+                errors::INVALID_PARAMS,
+                "the requested harness is not registered",
+                Some(json!({"field": "harness", "harness": harness})),
+            )
+        })
+    }
+
+    fn host_for(&self, session: &SessionRecord) -> Result<&Arc<dyn host::Host>, Error> {
+        self.hosts.get(&session.harness).ok_or_else(|| {
+            format!(
+                "no host registered for stored harness {:?}",
+                session.harness
+            )
+            .into()
+        })
     }
 
     /// Serialize session admission and sends, including duplicate send-id checks,
@@ -903,6 +1094,9 @@ impl Runner {
             return Err(Refusal::invalid("params"));
         }
         let text = |value: Value| Ok(value.to_string());
+        if !self.serves_method(method) {
+            return Err(Refusal::invalid("method"));
+        }
         self.admit_session(binding, method)?;
         if matches!(
             method,
@@ -921,7 +1115,23 @@ impl Runner {
             self.awaken(&reference).await?;
         }
         match method {
-            ops::ROLE_DESCRIBE => text(describe_with(self.host.run_limit_support())),
+            ops::ROLE_DESCRIBE => {
+                if self.mode == crate::config::ModuleMode::PiHeads {
+                    return text(describe_pi());
+                }
+                // Advertised limits must be enforced by every registered host.
+                let limits = self
+                    .hosts
+                    .values()
+                    .map(|host| host.run_limit_support())
+                    .reduce(|a, b| host::RunLimitSupport {
+                        no_tools: a.no_tools && b.no_tools,
+                        max_output_tokens: a.max_output_tokens && b.max_output_tokens,
+                        max_steps: a.max_steps && b.max_steps,
+                    })
+                    .unwrap_or_default();
+                text(describe_with(limits))
+            }
             ops::SESSION_BASELINE => text(self.baseline(binding, &params).await?),
             ops::SESSION_USER_COMMAND => text(self.user_command(binding, &params, deadline).await?),
             ops::SESSION_USER_COMMAND_STATUS => {

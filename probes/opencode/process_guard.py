@@ -116,21 +116,34 @@ def _fallback_process_identity(pid):
 _LAUNCH_IDENTITY_SECONDS = 5.0
 
 
+def _identity_once(pid, accept, exited=lambda: False):
+    """A process's identity once `accept` holds for it, or None.
+
+    A just-forked process still shows its parent's command line until exec, so a single
+    read can refuse a process that is about to run the right code. Retry until the time
+    is up, or until `exited` says the process is gone.
+    """
+    deadline = time.monotonic() + _LAUNCH_IDENTITY_SECONDS
+    while True:
+        identity = process_identity(pid)
+        if identity and accept(identity):
+            return identity
+        if exited() or time.monotonic() >= deadline:
+            return None
+        time.sleep(0.01)
+
+
 def _launched_identity(process, runtime_dir):
     """Identity of a child just started in its own session, once it runs the host command.
 
     Returns None if the child exits, or still doesn't lead its own session running code
     from runtime_dir when the time is up.
     """
-    deadline = time.monotonic() + _LAUNCH_IDENTITY_SECONDS
-    while True:
-        identity = process_identity(process.pid)
-        if (identity and identity["pgid"] == process.pid
-                and _command_points_into(identity["argv"], runtime_dir)):
-            return identity
-        if process.poll() is not None or time.monotonic() >= deadline:
-            return None
-        time.sleep(0.01)
+    return _identity_once(
+        process.pid,
+        lambda identity: identity["pgid"] == process.pid
+        and _command_points_into(identity["argv"], runtime_dir),
+        exited=lambda: process.poll() is not None)
 
 
 def process_identity(pid):
@@ -580,8 +593,8 @@ class ProcessGroupManager:
         runtime_dir = Path(runtime_dir).resolve()
         if self.private_dir != runtime_dir and self.private_dir not in runtime_dir.parents:
             raise ValueError("external process runtime must be inside its private run directory")
-        identity = process_identity(pid)
-        if not identity or not _executable_inside(identity, runtime_dir, pid):
+        identity = _identity_once(pid, lambda identity: _executable_inside(identity, runtime_dir, pid))
+        if not identity:
             raise RuntimeError("external process %d does not run code from the private runtime" % pid)
         record = {"pid": pid, "pgid": pid, "start_time": identity["start_time"],
                   "runtime_dir": str(runtime_dir), "origin": "external",

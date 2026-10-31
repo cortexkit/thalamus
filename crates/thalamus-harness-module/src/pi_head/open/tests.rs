@@ -1,0 +1,810 @@
+use super::*;
+use crate::runner::plan::{HeadPlan, HeadPlanSource};
+use crate::runner::test_fakes as fakes;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+struct Source {
+    calls: AtomicUsize,
+    compaction: AtomicBool,
+}
+#[async_trait]
+impl HeadPlanSource for Source {
+    async fn plan(
+        &self,
+        _request: &crate::pi_head::OpenRequest,
+    ) -> Result<HeadPlan, crate::runner::Refusal> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut plan: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/fetch-plan-v1/broca-worker.json"
+        ))
+        .unwrap();
+        if self.compaction.load(Ordering::SeqCst) {
+            plan["compaction_item"] = json!({"provider":"magic-context"});
+        }
+        Ok(HeadPlan {
+            plan: plan.as_object().unwrap().clone(),
+            scope: crate::management::SessionScope {
+                owner: subc_protocol::Principal::Reserved {
+                    module_id: "core".into(),
+                },
+                scope_ref: "pi-head-test".into(),
+                epoch: 1,
+                project_id: None,
+            },
+        })
+    }
+}
+struct Fixture {
+    _dir: tempfile::TempDir,
+    endpoint: Arc<Endpoint>,
+    provider: Arc<fakes::FakeProvider>,
+    source: Arc<Source>,
+    health: Arc<crate::health::Health>,
+}
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let host = Arc::new(PiHeadHost::new(ledger.clone()).unwrap());
+    let provider = fakes::FakeProvider::with_modules(&["aft", "prefrontal-core"]);
+    provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "Frozen Pi system".into());
+    let runner = Runner::pi_heads_with(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger,
+        host.clone(),
+        Some(Arc::new(fakes::ProviderHandle(provider.clone()))),
+    )
+    .unwrap();
+    let source = Arc::new(Source {
+        calls: AtomicUsize::new(0),
+        compaction: AtomicBool::new(false),
+    });
+    let health = Arc::new(crate::health::Health::default());
+    let endpoint = Endpoint::new(
+        runner,
+        host,
+        source.clone(),
+        Arc::new(HealthLiveness(health.clone())),
+    );
+    Fixture {
+        _dir: dir,
+        endpoint,
+        provider,
+        source,
+        health,
+    }
+}
+fn payload(session: &str) -> Value {
+    json!({"protocol_version":4,"request_id":uuid::Uuid::new_v4(),"session_id":session,
+        "session_file":"/must-not-be-opened/pi.jsonl","cwd":"/project","pi_version":"1.4.0",
+        "model":{"provider":"test","id":"pi-model","context_window":1000,"max_output_tokens":200}})
+}
+async fn open(f: &Fixture, session: &str) -> Value {
+    let (status, reply) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, payload(session))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(reply["accepted"], false, "{reply}");
+    reply
+}
+fn reference(session: &str) -> String {
+    cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+        runner: "thalamus-pi",
+        harness: "pi",
+        session,
+    })
+}
+
+#[tokio::test]
+async fn second_open_is_idempotent_and_refetches_nothing() {
+    let f = fixture();
+    let first = open(&f, "pi-one").await;
+    assert_eq!(f.source.calls.load(Ordering::SeqCst), 1);
+    let fetches = f.provider.requests.lock().unwrap().len();
+    assert_eq!(fetches, 2);
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "changed text".into());
+    let second = open(&f, "pi-one").await;
+    assert_eq!(
+        f.source.calls.load(Ordering::SeqCst),
+        1,
+        "second open refetched the plan"
+    );
+    assert_eq!(f.provider.requests.lock().unwrap().len(), fetches);
+    assert_eq!(first["session_token"], second["session_token"]);
+    assert_eq!(first["lineage"], second["lineage"]);
+    assert_eq!(second["system_text"], "Frozen Pi system");
+    assert_eq!(second["tools"].as_array().unwrap().len(), 8);
+    assert!(second["tools"][0]["input_schema"].is_object());
+    for field in [
+        "first_ordinal",
+        "cut",
+        "acked",
+        "view",
+        "bounds",
+        "ceiling",
+        "cache_ttl",
+        "render_tags",
+    ] {
+        assert!(second.get(field).is_some(), "missing {field}");
+    }
+    let record = f
+        .endpoint
+        .runner
+        .session(&reference("pi-one"))
+        .unwrap()
+        .unwrap();
+    assert!(record.awaiting_adopt && record.head);
+    assert_eq!(
+        record.launch.bootstrap.system.as_deref(),
+        Some("Frozen Pi system")
+    );
+    assert_eq!(
+        record.frozen["plan"]["composition_digest"],
+        json!(record.baseline.composition_digest)
+    );
+    let limits = f
+        .endpoint
+        .host
+        .model_limits(
+            &record.key,
+            &SessionId("pi-one".into()),
+            &record.host_model.unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(limits, Some((1000, Some(200))));
+}
+
+#[tokio::test]
+async fn fetch_failure_leaves_session_unattached() {
+    let f = fixture();
+    f.provider.down.lock().unwrap().insert("aft".into());
+    let (_, reply) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, payload("pi-one"))
+        .await;
+    assert_eq!(reply["reason"], "fetch_unavailable");
+    assert!(f
+        .endpoint
+        .runner
+        .session(&reference("pi-one"))
+        .unwrap()
+        .is_none());
+    assert!(f.endpoint.host.attached.lock().unwrap().is_empty());
+    assert!(f.endpoint.sessions.lock().unwrap().is_empty());
+    assert_eq!(f.health.report().2["sessions"], json!({}));
+    f.provider.down.lock().unwrap().clear();
+    open(&f, "pi-one").await;
+}
+
+#[tokio::test]
+async fn liveness_uses_bare_runner_and_detach_removes_row() {
+    let f = fixture();
+    open(&f, "pi-one").await;
+    assert_eq!(
+        f.health.report().2["sessions"]["pi-one"],
+        json!({"runner":"thalamus-pi","session":"pi-one"})
+    );
+    let record = f
+        .endpoint
+        .runner
+        .session(&reference("pi-one"))
+        .unwrap()
+        .unwrap();
+    f.endpoint
+        .host
+        .stop(&record.key, &SessionId("pi-one".into()))
+        .await
+        .unwrap();
+    assert_eq!(f.health.report().2["sessions"], json!({}));
+}
+
+#[tokio::test]
+async fn boot_token_cannot_call_non_open_route() {
+    let f = fixture();
+    open(&f, "pi-one").await;
+    let (status, _) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::EVENTS, payload("pi-one"))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn two_sessions_have_distinct_session_scoped_credentials() {
+    let f = fixture();
+    let (one, two) = tokio::join!(open(&f, "pi-one"), open(&f, "pi-two"));
+    assert_ne!(one["session_token"], two["session_token"]);
+    let token = one["session_token"].as_str().unwrap();
+    assert_eq!(token.len(), 64);
+    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+    let (status, _) = f
+        .endpoint
+        .exchange(token, shim_v4::EVENTS, payload("pi-two"))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(f.source.calls.load(Ordering::SeqCst), 2);
+    let mut events = payload("pi-one");
+    events["batch"] = json!([]);
+    assert_eq!(
+        f.endpoint.exchange(token, shim_v4::EVENTS, events).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn restart_invalidates_credentials_and_reopens_without_refetch() {
+    let f = fixture();
+    let first = open(&f, "pi-one").await;
+    let restarted = Endpoint::new(
+        f.endpoint.runner.clone(),
+        f.endpoint.host.clone(),
+        f.source.clone(),
+        Arc::new(HealthLiveness(f.health.clone())),
+    );
+    assert_ne!(f.endpoint.boot, restarted.boot);
+    let token = first["session_token"].as_str().unwrap();
+    assert_eq!(
+        restarted
+            .exchange(token, shim_v4::EVENTS, payload("pi-one"))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        restarted
+            .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, payload("pi-one"))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (_, reopened) = restarted
+        .exchange(&restarted.boot, shim_v4::PI_OPEN, payload("pi-one"))
+        .await;
+    assert_ne!(reopened["session_token"], first["session_token"]);
+    assert_eq!(reopened["system_text"], "Frozen Pi system");
+    assert_eq!(f.source.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn missing_or_invalid_model_limit_is_refused_before_fetch() {
+    let f = fixture();
+    for field in ["context_window", "max_output_tokens"] {
+        for value in [Value::Null, json!(0), json!(-1), json!(1.5)] {
+            let mut request = payload("pi-one");
+            request["model"][field] = value;
+            let (_, reply) = f
+                .endpoint
+                .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, request)
+                .await;
+            assert_eq!(reply["reason"], "model_limits_unknown");
+        }
+    }
+    assert_eq!(f.source.calls.load(Ordering::SeqCst), 0);
+    assert!(f.endpoint.host.attached.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn runtime_plan_source_fails_closed() {
+    let f = fixture();
+    let endpoint = Endpoint::new(
+        f.endpoint.runner.clone(),
+        f.endpoint.host.clone(),
+        Arc::new(crate::runner::plan::UnavailableHeadPlan),
+        Arc::new(HealthLiveness(f.health.clone())),
+    );
+    let (_, reply) = endpoint
+        .exchange(&endpoint.boot, shim_v4::PI_OPEN, payload("pi-one"))
+        .await;
+    assert_eq!(reply["reason"], "fetch_unavailable");
+    assert!(f.endpoint.host.attached.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn listener_publishes_private_discovery_and_serves_pi_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    let path = f._dir.path().join("discovery.json");
+    std::fs::write(&path, "stale").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let listener = listen(f.endpoint.clone(), path.clone()).await.unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let discovery: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let address = discovery["origin"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("http://")
+        .unwrap();
+    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+    let body = payload("pi-one").to_string();
+    let request = format!("POST /pi/open HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", discovery["token"].as_str().unwrap(), body.len());
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let reply: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(reply["session_token"].as_str().is_some());
+    assert_eq!(
+        f.endpoint
+            .exchange(&f.endpoint.boot, shim_v4::OPEN, payload("pi-one"))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    drop(listener);
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn simultaneous_opens_share_one_fetch_and_credential() {
+    let f = fixture();
+    let (first, second) = tokio::join!(open(&f, "pi-one"), open(&f, "pi-one"));
+    assert_eq!(first["session_token"], second["session_token"]);
+    assert_eq!(f.source.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(f.provider.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn watch_observes_host_pushes_in_the_shared_transport_row() {
+    let f = fixture();
+    let opened = open(&f, "pi-one").await;
+    let mut request = payload("pi-one");
+    request["after_seq"] = opened["seq"].clone();
+    let endpoint = f.endpoint.clone();
+    let token = opened["session_token"].as_str().unwrap().to_owned();
+    let watch =
+        tokio::spawn(async move { endpoint.exchange(&token, shim_v4::WATCH, request).await });
+    let record = f
+        .endpoint
+        .runner
+        .session(&reference("pi-one"))
+        .unwrap()
+        .unwrap();
+    f.endpoint
+        .host
+        .interrupt(&record.key, &SessionId("pi-one".into()))
+        .await
+        .unwrap();
+    let (_, reply) = tokio::time::timeout(std::time::Duration::from_secs(5), watch)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply["pushes"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["pushes"][0]["kind"], "interrupt");
+}
+
+#[tokio::test]
+async fn compaction_plan_without_service_reports_admission_refusal() {
+    let f = fixture();
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let (_, reply) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, payload("pi-one"))
+        .await;
+    assert_eq!(reply["accepted"], false);
+    assert_eq!(reply["reason"], "invalid_params");
+    assert_eq!(reply["detail"]["field"], "plan.compaction_item");
+    assert!(f
+        .endpoint
+        .runner
+        .session(&reference("pi-one"))
+        .unwrap()
+        .is_none());
+    assert!(f.endpoint.host.attached.lock().unwrap().is_empty());
+    assert!(f.provider.requests.lock().unwrap().is_empty());
+}
+
+/// The runner's newest transcript page for the session, or its refusal, for a failure
+/// message.
+async fn runner_read(runner: &crate::runner::Runner, core: &crate::runner::Binding) -> String {
+    let body = serde_json::to_vec(&json!({"method": "session.read", "params": {}})).unwrap();
+    match runner.dispatch(core, &body).await {
+        Ok(reply) => reply,
+        Err(refusal) => format!("{refusal:?}"),
+    }
+}
+
+/// Real Pi in head mode, with this repository's extension, against this module's Pi
+/// endpoint and a loopback stand-in for the model service (probes/pi/mock_provider.py).
+/// A person-started Pi attaches, gets the plan's system text and tools in place of its
+/// own, runs a plan tool through the module, and takes a message the module delivers.
+/// Set `PI_BIN` to the `pi` binary (1.3.0 or 1.4.0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
+    use std::io::{BufRead, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let pi = std::env::var("PI_BIN").expect("PI_BIN names the pi binary");
+    // The module's warnings, such as a refused Pi request, print with the test output.
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_test_writer()
+        .try_init();
+    let f = fixture();
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    let root = tempfile::tempdir().unwrap();
+    let discovery = root.path().join("thalamus-pi-heads.json");
+    let _listener = listen(f.endpoint.clone(), discovery.clone()).await.unwrap();
+    eprintln!("pi head test: listening");
+
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut mock = Command::new("python3")
+        .arg(repo.join("probes/pi/mock_provider.py"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut port = String::new();
+    std::io::BufReader::new(mock.stdout.take().unwrap())
+        .read_line(&mut port)
+        .unwrap();
+    let port: u16 = port.trim().parse().unwrap();
+    eprintln!("pi head test: mock up");
+    let captures = || -> Vec<Value> {
+        let body = std::process::Command::new("curl")
+            .args(["-s", &format!("http://127.0.0.1:{port}/")])
+            .output()
+            .unwrap()
+            .stdout;
+        serde_json::from_slice::<Value>(&body).unwrap()["captures"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    for name in ["home", "agent", "sessions", "work", "tmp"] {
+        std::fs::create_dir(root.path().join(name)).unwrap();
+    }
+    let agent = root.path().join("agent");
+    std::fs::write(
+        agent.join("models.json"),
+        json!({"providers": {"probe": {
+            "baseUrl": format!("http://127.0.0.1:{port}/v1"), "api": "openai-completions",
+            "apiKey": "probe-key",
+            "models": [{"id": "probe", "name": "probe", "contextWindow": 32768, "maxTokens": 1024,
+                "input": ["text"], "reasoning": false}],
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        json!({"defaultProvider": "probe", "defaultModel": "probe", "cacheWarming": "off",
+            "compaction": {"enabled": false}, "retry": {"enabled": false}, "steeringMode": "all"})
+        .to_string(),
+    )
+    .unwrap();
+    let mut child = Command::new(&pi)
+        .args(["--mode", "rpc", "--session-dir"])
+        .arg(root.path().join("sessions"))
+        .args(["--no-extensions", "--extension"])
+        .arg(repo.join("pi-extension/thalamus/index.mjs"))
+        .args([
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--no-mcp",
+            "--no-approve",
+            "--offline",
+            "--provider",
+            "probe",
+            "--model",
+            "probe",
+        ])
+        .current_dir(root.path().join("work"))
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap())
+        .env("HOME", root.path().join("home"))
+        .env("TMPDIR", root.path().join("tmp"))
+        .env("LANG", "C.UTF-8")
+        .env("PI_OFFLINE", "1")
+        .env("PI_SKIP_VERSION_CHECK", "1")
+        .env("PI_TELEMETRY", "0")
+        .env("PI_CODING_AGENT_DIR", &agent)
+        .env("THALAMUS_HEAD_DISCOVERY_FILE", &discovery)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    eprintln!("pi head test: pi spawned");
+    let (tx, rx) = mpsc::channel::<Value>();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                if tx.send(value).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let mut events: Vec<Value> = Vec::new();
+    // Reads Pi's events until one from `from` on matches, and returns its index.
+    fn wait(
+        events: &mut Vec<Value>,
+        rx: &mpsc::Receiver<Value>,
+        predicate: impl Fn(&Value) -> bool,
+        what: &str,
+        from: usize,
+    ) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(index) = events.iter().skip(from).position(&predicate) {
+                return from + index;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(event) => {
+                    if event["type"] == "extension_error" {
+                        eprintln!("pi head test: extension error {event}");
+                    }
+                    events.push(event)
+                }
+                Err(_) => panic!("timed out waiting for {what}; events: {events:?}"),
+            }
+        }
+    }
+    let mut send = |command: Value| {
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
+    };
+
+    send(json!({"id": "state", "type": "get_state"}));
+    eprintln!("pi head test: asked state");
+    let at = wait(&mut events, &rx, |e| e["id"] == "state", "get_state", 0);
+    let session = events[at]["data"]["sessionId"]
+        .as_str()
+        .expect("get_state names the session")
+        .to_owned();
+    // The extension attaches at session start: the module holds the session's credential.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !f.endpoint.sessions.lock().unwrap().contains_key(&session) {
+        if Instant::now() >= deadline {
+            // Pi reports an extension's notices and errors as events on stdout.
+            events.extend(rx.try_iter());
+            panic!(
+                "Pi never attached; discovery file present: {}; events: {}",
+                discovery.exists(),
+                serde_json::to_string(&events).unwrap()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    eprintln!("pi head test: attached");
+    let mark = events.len();
+    send(json!({"id": "tool-turn", "type": "prompt", "message": "TOOL_TURN"}));
+    wait(
+        &mut events,
+        &rx,
+        |e| e["type"] == "agent_settled",
+        "the tool turn",
+        mark,
+    );
+    let errors: Vec<_> = events[mark..]
+        .iter()
+        .filter(|e| e["type"] == "extension_error")
+        .collect();
+    assert!(errors.is_empty(), "extension errors: {errors:?}");
+
+    let requests = captures();
+    eprintln!("pi head test: tool turn settled");
+    let first = &requests.first().expect("Pi called the model")["body"];
+    let system = first["messages"][0]["content"].to_string();
+    assert!(
+        system.contains("Frozen Pi system"),
+        "the plan's system text didn't replace Pi's: {system}"
+    );
+    let mut offered: Vec<String> = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+        .collect();
+    offered.sort();
+    assert_eq!(
+        offered,
+        [
+            "ask",
+            "bash",
+            "browser_use",
+            "computer_use",
+            "edit",
+            "knowhow",
+            "read",
+            "sidekick"
+        ],
+        "Pi offered tools other than the plan's"
+    );
+    let ran: Vec<_> = f
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(module, body)| module == "aft" && body["name"] == "bash")
+        .cloned()
+        .collect();
+    assert_eq!(
+        ran.len(),
+        1,
+        "the plan tool didn't run in the module: {ran:?}"
+    );
+    let last = requests.last().unwrap()["body"]["messages"].to_string();
+    assert!(
+        last.contains("PROBE_TOOL"),
+        "the module's tool result never reached the model: {last}"
+    );
+
+    // A message the module delivers reaches Pi as a new turn and lands with Pi's entry id.
+    let record = f
+        .endpoint
+        .runner
+        .session(&reference(&session))
+        .unwrap()
+        .expect("runner session");
+    eprintln!("pi head test: tool checks passed");
+    let mark = events.len();
+    let receipt = crate::runner::host::Host::deliver(
+        f.endpoint.host.as_ref(),
+        &record.key,
+        DeliveryRequest {
+            delivery_id: DeliveryId("delivered-turn".into()),
+            session: SessionId(session.clone()),
+            class: thalamus_harness::contract::DeliveryClass::Queue,
+            origin: thalamus_harness::contract::DeliveryOrigin::Person,
+            text: "DELIVERED_TURN".into(),
+            caller: thalamus_harness::ledger::DeliveryCaller::Core,
+            hold_limit: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    wait(
+        &mut events,
+        &rx,
+        |e| e["type"] == "agent_settled",
+        "the delivered turn",
+        mark,
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let landed = loop {
+        let receipt = f
+            .endpoint
+            .host
+            .ledger()
+            .lock()
+            .unwrap()
+            .record(&DeliveryId("delivered-turn".into()))
+            .unwrap()
+            .unwrap();
+        if matches!(receipt.state, ReceiptState::Landed { .. }) {
+            break receipt;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the delivery never landed: {receipt:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        landed.host_metadata.unwrap().encoding,
+        super::PI_ENTRY_ENCODING
+    );
+    let delivered = captures().last().unwrap()["body"]["messages"].to_string();
+    assert!(delivered.contains("DELIVERED_TURN"), "{delivered}");
+    eprintln!("pi head test: delivery landed");
+
+    // Core adopts the attached head with the plan it answered at attach, sends a turn
+    // through the runner, follows it to its end and reads the transcript.
+    let core = crate::runner::Binding {
+        identity: subc_protocol::BindIdentity::new(root.path().join("work"), "pi", &session),
+        principal: Some(subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        }),
+        stamp: Some(subc_protocol::scope::ScopeStamp::new(
+            subc_protocol::Principal::Reserved {
+                module_id: "core".into(),
+            },
+            "pi-head-test",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        )),
+        role_versions: None,
+    };
+    let call = |method: &'static str, params: Value| {
+        let runner = f.endpoint.runner.clone();
+        let core = core.clone();
+        async move {
+            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+            match runner.dispatch(&core, &body).await {
+                Ok(reply) => serde_json::from_str::<Value>(&reply).unwrap(),
+                Err(refusal) => panic!("{method} refused: {refusal:?}"),
+            }
+        }
+    };
+    let plan: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/fetch-plan-v1/broca-worker.json"
+    ))
+    .unwrap();
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    // Core's own adopt shape: send_id "adopt:<plan identity>", the attach reply's plan.
+    let adopted = call(
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await;
+    eprintln!("pi head test: adopted {adopted}");
+    assert_eq!(adopted["applied_plan_digest"], json!(identity), "{adopted}");
+    let mark = events.len();
+    // Core's send shape for a head: send_id, prompt and model, in the default delivery.
+    let sent = call(
+        "session.send",
+        json!({"send_id": "core-send", "prompt": "CORE_TURN",
+            "model": {"provider": "probe", "model": "probe"}}),
+    )
+    .await;
+    eprintln!("pi head test: sent {sent}");
+    wait(
+        &mut events,
+        &rx,
+        |e| e["type"] == "agent_settled",
+        "core's turn",
+        mark,
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let run = loop {
+        let status = call("send.status", json!({"send_id": "core-send"})).await;
+        if let Some(run) = status["run_id"].as_str() {
+            let run_status = call("run.status", json!({"run_id": run})).await;
+            if run_status["state"] != "active" && run_status["state"] != "pending" {
+                break run_status;
+            }
+        }
+        if Instant::now() >= deadline {
+            let page = runner_read(&f.endpoint.runner, &core).await;
+            let host = f
+                .endpoint
+                .host
+                .watch_snapshot(&record.key, &SessionId(session.clone()));
+            panic!("core's run never ended: {status}; runner read: {page}; host watch: {host:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(run["state"], "completed", "{run}");
+    let page = call("session.read", json!({})).await;
+    let text = page.to_string();
+    for turn in ["TOOL_TURN", "DELIVERED_TURN", "CORE_TURN"] {
+        assert!(text.contains(turn), "session.read lacks {turn}: {text}");
+    }
+    let head = call("session.head", json!({})).await;
+    eprintln!("pi head test: head {head}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = mock.kill();
+    let _ = mock.wait();
+}

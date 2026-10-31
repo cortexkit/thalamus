@@ -1318,7 +1318,12 @@ async fn measure(
             if let Some(host) = &host {
                 let before = cpu_ms(std::process::id());
                 for _ in 0..probes {
-                    let _ = live.runner.host.state(&session.key, &host.id).await;
+                    let _ = live
+                        .runner
+                        .host_for(&session)
+                        .unwrap()
+                        .state(&session.key, &host.id)
+                        .await;
                 }
                 host_state.push(per_call(before));
             }

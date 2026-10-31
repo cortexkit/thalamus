@@ -48,7 +48,7 @@ fn module_identity() -> Result<ConsumerIdentity, Error> {
     let nonce =
         subc_os::launch_nonce()?.ok_or("native tools require supervised module identity")?;
     Ok(ConsumerIdentity {
-        module_id: crate::MODULE_ID.into(),
+        module_id: crate::config::ModuleMode::running().module_id().into(),
         launch_nonce: nonce.value().to_owned(),
     })
 }
@@ -181,6 +181,15 @@ pub struct SubcProvider {
     root: PathBuf,
 }
 impl SubcProvider {
+    /// A provider reaching tool modules through the daemon at `connection_file`, for a
+    /// process whose sessions each name their own project root.
+    pub fn shared(connection_file: PathBuf) -> Arc<dyn Provider> {
+        Arc::new(Self {
+            connection_file,
+            root: PathBuf::from("/"),
+        })
+    }
+
     pub fn from_config(config: &Config) -> Result<Option<Arc<dyn Provider>>, Error> {
         if !config.enabled {
             return Ok(None);
@@ -254,6 +263,38 @@ impl Provider for SubcProvider {
             module_identity().map_err(|_| Outcome::unavailable_for(module_id))?,
         )
         .await
+    }
+}
+
+/// Where a provider's own notices for a session go: to the session's host, which
+/// delivers each one as a message. The ledger refuses a notice unless this session
+/// called the provider that sent it.
+#[derive(Clone)]
+pub enum NoticeTarget {
+    OpenCode(Runner),
+    /// A person-started Pi head, by its attachment key.
+    Pi(Arc<crate::pi_head::PiHeadHost>, String),
+}
+impl From<Runner> for NoticeTarget {
+    fn from(runner: Runner) -> Self {
+        Self::OpenCode(runner)
+    }
+}
+impl From<thalamus_harness_opencode::runner::Runner> for NoticeTarget {
+    fn from(runner: thalamus_harness_opencode::runner::Runner) -> Self {
+        Self::OpenCode(runner.into())
+    }
+}
+impl NoticeTarget {
+    async fn submit(&self, session: &SessionHandle, request: DeliveryRequest) {
+        match self {
+            Self::OpenCode(runner) => {
+                let _ = runner.submit(session, request).await;
+            }
+            Self::Pi(host, key) => {
+                let _ = crate::runner::host::Host::deliver(host.as_ref(), key, request).await;
+            }
+        }
     }
 }
 
@@ -608,7 +649,7 @@ impl Lane {
     }
     pub async fn execute(
         &self,
-        runner: impl Into<Runner>,
+        runner: impl Into<NoticeTarget>,
         session: SessionHandle,
         name: &str,
         call_id: &str,
@@ -629,7 +670,7 @@ impl Lane {
     }
     pub(crate) async fn execute_identified(
         &self,
-        runner: impl Into<Runner>,
+        runner: impl Into<NoticeTarget>,
         session: SessionHandle,
         name: &str,
         identity: CallIdentity<'_>,
@@ -865,7 +906,7 @@ impl OwnerLane {
     }
     async fn execution_route(
         &self,
-        runner: Runner,
+        runner: NoticeTarget,
         session: SessionHandle,
     ) -> Result<Arc<dyn Route>, Outcome> {
         let mut slot = self.route.lock().await;
@@ -894,7 +935,7 @@ impl OwnerLane {
                 if let Some(request) = notice_request(&module_id, &session, &scope, &push) {
                     // Ledger::accept checks the persisted provider/session/scope
                     // tuple, refusing a notice unless this session called the owner.
-                    let _ = runner.submit(&session, request).await;
+                    runner.submit(&session, request).await;
                 }
             }
         });
@@ -903,7 +944,7 @@ impl OwnerLane {
     }
     pub async fn execute(
         &self,
-        runner: impl Into<Runner>,
+        runner: impl Into<NoticeTarget>,
         session: SessionHandle,
         name: &str,
         identity: CallIdentity<'_>,

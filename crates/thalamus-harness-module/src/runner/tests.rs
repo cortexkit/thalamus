@@ -15,7 +15,7 @@ mod crash_points;
 #[path = "tests_entry_authority.rs"]
 mod entry_authority;
 #[path = "../../tests/support/runner_fakes.rs"]
-pub(super) mod fakes;
+pub(crate) mod fakes;
 #[path = "tests_lifecycle.rs"]
 mod lifecycle;
 #[path = "tests_lineage.rs"]
@@ -29,10 +29,14 @@ mod moved_export;
 mod native_hold;
 #[path = "tests_parking_safety.rs"]
 mod parking_safety;
+#[path = "fixtures/pi/contract_tests.rs"]
+mod pi_fixtures;
 #[path = "tests_plugin_contract.rs"]
 mod plugin_contract;
 #[path = "tests_recovery.rs"]
 mod recovery;
+#[path = "tests_registry.rs"]
+mod registry;
 #[path = "tests_removal_sync.rs"]
 mod removal_sync;
 #[path = "tests_retention.rs"]

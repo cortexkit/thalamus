@@ -36,6 +36,10 @@ pub struct LineageFacts {
 }
 
 pub trait EntrySource: Source + Send + Sync {
+    /// The harness this source's plans are checked against.
+    fn step_harness(&self) -> super::pi::StepHarness<'_> {
+        super::pi::StepHarness::OpenCode
+    }
     fn first_ordinal(&self) -> u64 {
         self.first().unwrap_or(0)
     }

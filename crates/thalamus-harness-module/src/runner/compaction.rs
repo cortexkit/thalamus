@@ -113,6 +113,14 @@ impl std::error::Error for UnreadableEntry {}
 pub(super) fn entry(ordinal: u64, text: &str) -> Result<Value, UnreadableEntry> {
     let unreadable = |problem| UnreadableEntry { ordinal, problem };
     let message: Value = serde_json::from_str(text).map_err(|_| unreadable("not_json"))?;
+    if crate::compaction::pi::is_row(&message) {
+        // A Pi journal row: its id is top-level, and the contract's projection names
+        // its parts.
+        if message["id"].as_str().is_none_or(str::is_empty) {
+            return Err(unreadable("message_id_missing"));
+        }
+        return Ok(message);
+    }
     if message["info"]["id"].as_str().is_none_or(str::is_empty) {
         return Err(unreadable("message_id_missing"));
     }
@@ -433,8 +441,11 @@ impl Runner {
         };
         let model = format!("{}/{}", running.provider, running.id);
         let limits = if let Some(host) = &session.host {
-            match self
-                .host
+            let selected_host = match self.host_for(session) {
+                Ok(host) => host,
+                Err(error) => return (None, Err(fail(error.to_string()))),
+            };
+            match selected_host
                 .model_limits(&session.key, &host.id, &running)
                 .await
             {
@@ -477,6 +488,7 @@ impl Runner {
                 record,
                 SetupInput {
                     session_ref: reference,
+                    harness: &session.harness,
                     session: &session.session,
                     project: Project {
                         root: &root,
@@ -1236,6 +1248,15 @@ impl Runner {
                                 .as_ref()
                                 .is_some_and(|record| record.item.provider == *provider)
                             {
+                                if current.harness == "pi"
+                                    && self.pi_cut_is_activating(&session_ref)?
+                                {
+                                    // Pi may already have appended the draft returned by
+                                    // activation. Leave newer views for broker redelivery
+                                    // until confirmation or a reconnect report settles
+                                    // whether that native entry exists.
+                                    return Err("pi_cut_activating".into());
+                                }
                                 let source = self.compaction_source(&session_ref, &current)?;
                                 compaction.install_ready(
                                     delivery.ready(),

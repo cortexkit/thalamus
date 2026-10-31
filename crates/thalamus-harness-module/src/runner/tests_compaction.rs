@@ -429,6 +429,83 @@ async fn setup_passes_plan_members_verbatim_once_and_is_recorded() {
     assert_eq!(calls[0]["method"], "role.describe");
 }
 
+/// A Pi session's Setup names `pi` as its harness and serializer profile, so the provider
+/// binds it as a Pi session and decodes Pi entries; an OpenCode session on the same runner
+/// keeps `opencode` and `opencode-aisdk`.
+#[tokio::test]
+async fn pi_setup_names_pi_profile_and_harness() {
+    let f = fixture();
+    // The Pi host registers the plan's tools from the same provider, as the shared
+    // fixture's host does, so admission's tool check passes.
+    let pi = FakeHost::new(f.ledger.clone(), Some(f.provider.clone()));
+    let tick = f.clock.clone();
+    let runner = Runner::with_hosts_and_clock(
+        f.store.clone(),
+        crate::high_water::test_handle(&f.store),
+        f.ledger.clone(),
+        BTreeMap::from([
+            ("opencode".to_owned(), f.host.clone() as Arc<dyn host::Host>),
+            ("pi".to_owned(), pi.clone() as Arc<dyn host::Host>),
+        ]),
+        // The plan's tool providers, so plan admission works as in the shared fixture.
+        Some(Arc::new(ProviderHandle(f.provider.clone()))),
+        Arc::new(move || tick.load(Ordering::SeqCst)),
+    )
+    .unwrap();
+    let mc = Arc::new(Mc::default());
+    let bus = Arc::new(Bus::default());
+    let tick = f.clock.clone();
+    attach_to_runner(
+        &runner,
+        &f.store,
+        Arc::new(move || tick.load(Ordering::SeqCst)),
+        &mc,
+        &bus,
+    );
+    let mut pi_binding = owner();
+    pi_binding.identity.harness = "pi".to_owned();
+    for binding in [&owner(), &pi_binding] {
+        let mut params = send("hello", "first");
+        params["plan"] = plan();
+        let body = json!({"method": "session.send", "params": params}).to_string();
+        if let Err(refusal) = runner.dispatch(binding, body.as_bytes()).await {
+            panic!("{} send refused: {refusal:?}", binding.identity.harness);
+        }
+    }
+    let setups: Vec<Value> = mc
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c["method"] == "compaction.setup")
+        .map(|c| c["params"].clone())
+        .collect();
+    assert_eq!(setups.len(), 2, "{setups:?}");
+    assert_eq!(setups[0]["harness"], "opencode");
+    assert_eq!(setups[0]["params"]["serializer_profile"], "opencode-aisdk");
+    assert_eq!(setups[1]["harness"], "pi");
+    assert_eq!(setups[1]["params"]["serializer_profile"], "pi");
+    // A plan asking a Pi session's entries in OpenCode's profile is refused before Setup.
+    let mut params = send("hello", "first");
+    params["plan"] = plan();
+    params["plan"]["compaction_item"]["params"]["serializer_profile"] = json!("opencode-aisdk");
+    let mut other = pi_binding.clone();
+    other.identity.session = "s2".to_owned();
+    let body = json!({"method": "session.send", "params": params}).to_string();
+    runner.dispatch(&other, body.as_bytes()).await.unwrap();
+    let count = mc
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c["method"] == "compaction.setup")
+        .count();
+    assert_eq!(
+        count, 2,
+        "a Pi session must not set up in OpenCode's profile"
+    );
+}
+
 /// The run a send started, read back.
 async fn run_of(h: &Hosted, reply: &Value) -> Value {
     h.f.call(&owner(), "run.status", json!({"run_id": reply["run_id"]}))

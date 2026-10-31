@@ -1,0 +1,116 @@
+use super::*;
+
+#[test]
+fn pi_describe_lists_exactly_the_head_groups() {
+    let value = describe_pi();
+    if let Err(problems) = cortexkit_role_llm_runner::describe::check_describe(&value) {
+        panic!("Pi describe is invalid: {problems:?}");
+    }
+    let declared = [
+        "plans",
+        "adopt",
+        "queue",
+        "send_status",
+        "run_status",
+        "run_ops",
+        "transcript_reads",
+    ];
+    assert_eq!(GROUPS_PI, declared);
+    let mut capabilities: Vec<String> =
+        serde_json::from_value(value["capabilities"].clone()).unwrap();
+    capabilities.sort();
+    let mut expected: Vec<String> = declared.iter().map(|g| (*g).to_owned()).collect();
+    expected.sort();
+    assert_eq!(capabilities, expected);
+    // Every op a declared group requires is served, and nothing else beyond the
+    // contract's required ops.
+    let mut required: Vec<&str> = cortexkit_role_llm_runner::REQUIRED_OPS.to_vec();
+    for group in declared {
+        required.extend(cortexkit_role_llm_runner::capabilities::group_ops(group).unwrap());
+    }
+    required.sort();
+    required.dedup();
+    let mut served: Vec<&str> = OPS_PI.to_vec();
+    served.sort();
+    assert_eq!(served, required);
+    assert!(value.get("extensions").is_none());
+    assert_eq!(
+        PI_GROUP_OMISSIONS
+            .iter()
+            .map(|(group, _)| *group)
+            .collect::<Vec<_>>(),
+        [
+            "host_history",
+            "history_display",
+            "compaction",
+            "tags",
+            "tag_checkpoint",
+            "message_checkpoint",
+            "session_change",
+            "run_cancel_by_interrupt",
+            "steer",
+            "interrupt",
+            "live_events"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn pi_runner_registers_only_the_refusing_head_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let runner = Runner::pi_heads(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger,
+    )
+    .unwrap();
+    assert_eq!(
+        runner.hosts.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["pi"]
+    );
+    let mut binding = tests::owner();
+    binding.identity.harness = "pi".into();
+    let reference = binding.session_ref().unwrap();
+    assert_eq!(
+        reference,
+        cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+            runner: "thalamus-pi",
+            harness: "pi",
+            session: &binding.identity.session,
+        })
+    );
+    let reply = runner
+        .dispatch(&binding, br#"{"method":"role.describe","params":{}}"#)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply).unwrap(),
+        describe_pi()
+    );
+    let refusal = runner
+        .dispatch(&binding, br#"{"method":"session.adopt","params":{}}"#)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "invalid_params");
+    let launch = host::Launch {
+        session_ref: reference,
+        project_root: "/project".into(),
+        model: None,
+        variant: None,
+        bootstrap: Default::default(),
+        selections: vec![],
+        scope: None,
+        native_id: None,
+        open_id: uuid::Uuid::new_v4(),
+        no_tools: false,
+        submit: None,
+        agent: None,
+    };
+    let refused = runner.hosts["pi"]
+        .launch("key", &launch, None)
+        .await
+        .unwrap_err();
+    assert_eq!(refused["error"], "pi_head_launch_unsupported");
+    assert!(!runner.hosts.contains_key("opencode"));
+}

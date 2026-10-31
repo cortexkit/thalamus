@@ -1,3 +1,4 @@
+use crate::config::ModuleMode;
 use crate::{cli, health::Health, management::SharedLedger, Error, MODULE_ID};
 use cortexkit_store::SqliteStore;
 use cortexkit_store_types::StorageDescriptor;
@@ -51,6 +52,30 @@ fn agent_data_roles(declare_agent_data: bool) -> Vec<ProviderRole> {
 
 pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
     manifest_declaring(nonce, DECLARE_AGENT_DATA)
+}
+
+pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
+    if mode == ModuleMode::OpenCode {
+        return manifest(nonce);
+    }
+    // Pi heads claim no OpenCode reserved services, app surface or routing support.
+    ModuleManifest::builder(mode.module_id(), env!("CARGO_PKG_VERSION"))
+        .trust_tier(Some(TrustTier::FirstParty))
+        .capabilities(Some(CapabilityDeclarations { provides: vec![], requires: vec![], must_never_reach: vec![] }))
+        .provides(vec![ProviderRole::ManagementSurface {
+            operations: vec![],
+            config_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+            observability: vec![],
+            identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
+            concurrency: Concurrency::ModuleManaged,
+        }])
+        .bindings(Some(Bindings {
+            storage: StorageBinding { kind: StorageKind::Sqlite, scope: StorageScope::Project, owns_schema: true },
+            vault_grants: vec![],
+            identity: IdentityBinding { requires: vec![], optional: vec![] },
+        }))
+        .provenance(Some(cli::provenance(nonce)))
+        .build()
 }
 
 /// This runner's entry in the manifest's `role_declarations["routing/v1"]` slot, which
@@ -180,8 +205,16 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     nonce: Option<&subc_os::LaunchNonce>,
 ) -> Result<ModuleHelloAckBody, Error> {
+    handshake_for(stream, nonce, ModuleMode::OpenCode).await
+}
+
+pub async fn handshake_for<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    nonce: Option<&subc_os::LaunchNonce>,
+    mode: ModuleMode,
+) -> Result<ModuleHelloAckBody, Error> {
     let body = serde_json::to_vec(&ModuleHelloBody {
-        manifest: manifest(nonce.map(|n| n.source())),
+        manifest: manifest_for(mode, nonce.map(|n| n.source())),
         protocol_ver: PROTOCOL_VERSION,
         control_ops: Some(vec![
             subc_protocol::session::MODULE_CONTROL_OP_HEALTH_CHECK.into()
@@ -211,12 +244,19 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
 pub(crate) const OPENCODE_CONFIG_UNAVAILABLE: &str = "OpenCode configuration missing or unreadable";
 
 fn storage_descriptor(ack: &ModuleHelloAckBody) -> Result<StorageDescriptor, Error> {
+    storage_descriptor_for(ack, ModuleMode::OpenCode)
+}
+
+fn storage_descriptor_for(
+    ack: &ModuleHelloAckBody,
+    mode: ModuleMode,
+) -> Result<StorageDescriptor, Error> {
     let descriptor: StorageDescriptor = serde_json::from_value(
         ack.storage
             .clone()
             .ok_or("HELLO_ACK has no storage descriptor")?,
     )?;
-    if descriptor.module_id != MODULE_ID {
+    if descriptor.module_id != mode.module_id() {
         return Err("storage descriptor belongs to another module".into());
     }
     Ok(descriptor)
@@ -235,8 +275,23 @@ fn module_data_root(descriptor: &StorageDescriptor) -> Result<PathBuf, Error> {
 pub fn open_ledger(
     ack: &ModuleHelloAckBody,
 ) -> Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error> {
-    let descriptor = storage_descriptor(ack)?;
+    open_ledger_for(ack, ModuleMode::OpenCode)
+}
+
+pub fn open_ledger_for(
+    ack: &ModuleHelloAckBody,
+    mode: ModuleMode,
+) -> Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error> {
+    let descriptor = storage_descriptor_for(ack, mode)?;
     let root = module_data_root(&descriptor)?;
+    if mode == ModuleMode::PiHeads {
+        let paths = mode.paths(root.parent().ok_or("Pi data path has no parent")?);
+        if root != paths.data
+            || !matches!(&descriptor.backend, cortexkit_store_types::StorageBackend::Sqlite { path } if std::path::Path::new(path) == paths.store)
+        {
+            return Err("Pi storage must use thalamus-pi/store.db".into());
+        }
+    }
     // Opened with the removals journal, which replays every deletion the database has
     // not applied (a restored older copy) before anything reads it. A journal error
     // stops the start with its reason name on the storage health detail.
@@ -469,6 +524,104 @@ pub(crate) fn parse_runtime_config(bytes: &[u8]) -> Result<RuntimeConfig, Error>
 
 pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
     run_inner(connection_file_path, |_| {}).await
+}
+
+pub async fn run_mode(connection_file_path: PathBuf, mode: ModuleMode) -> Result<(), Error> {
+    mode.enter();
+    match mode {
+        ModuleMode::OpenCode => run(connection_file_path).await,
+        ModuleMode::PiHeads => run_pi_heads(connection_file_path).await,
+    }
+}
+
+async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
+    let mode = ModuleMode::PiHeads;
+    let nonce = subc_os::launch_nonce()?;
+    let connection = connection_file::read(&connection_file_path)?;
+    let endpoint = connection
+        .endpoints
+        .first()
+        .ok_or("connection file has no endpoints")?;
+    let mut stream = tokio::time::timeout(
+        HELLO_TIMEOUT,
+        TcpStream::connect(format!("{}:{}", endpoint.host, endpoint.port)),
+    )
+    .await??;
+    authenticate_client(&mut stream, &connection, Duration::from_secs(2)).await?;
+    let ack = handshake_for(&mut stream, nonce.as_ref(), mode).await?;
+    let (store, ledger, root) =
+        tokio::task::spawn_blocking(move || open_ledger_for(&ack, mode)).await??;
+    let paths = mode.paths(root.parent().ok_or("Pi data path has no parent")?);
+    // This mode never reads OpenCode's environment-selected configuration.
+    if paths.config.exists() {
+        let config: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&paths.config)?)?;
+        if !config.is_empty() {
+            return Err("Pi heads config has unknown fields".into());
+        }
+    }
+    thalamus_host_supervisor::pin_self_executable(&paths.pin, &crate::supervisor_build_identity())?;
+    let health = Arc::new(Health::default());
+    health.connected(true);
+    health.engram_catalog(crate::engram_catalog::write_pi_at_start_in(&root));
+    health.watch_lease(&store);
+    let high_water = ledger
+        .lock()
+        .map_err(|_| "ledger mutex poisoned")?
+        .high_water()
+        .ok_or("high-water check missing")?;
+    health.high_water(high_water.report().metrics());
+    crate::high_water::start_top_up(&high_water);
+    let pi_host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone())?);
+    // Plans come from core and their tools from the providers they name, both reached
+    // through the daemon under this module's own attested identity.
+    let runner = crate::runner::Runner::pi_heads_with(
+        store,
+        high_water,
+        ledger.clone(),
+        pi_host.clone(),
+        Some(crate::native_tools::SubcProvider::shared(
+            connection_file_path.clone(),
+        )),
+    )?;
+    health.runner(&runner);
+    let endpoint = crate::pi_head::open::Endpoint::new(
+        runner.clone(),
+        pi_host,
+        Arc::new(crate::pi_head::core_plan::CorePlanSource::new(
+            connection_file_path.clone(),
+            nonce.as_ref(),
+        )),
+        Arc::new(crate::pi_head::open::HealthLiveness(health.clone())),
+    );
+    let listener =
+        crate::pi_head::open::listen(endpoint, crate::pi_head::open::discovery_path()?).await?;
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
+    let mut writer_task = tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            tokio::time::timeout(WRITE_TIMEOUT, write_frame(&mut writer, &frame)).await??;
+        }
+        Ok::<_, Error>(())
+    });
+    let result = tokio::select! {
+        result = serve_with_runner(&mut reader, &tx, Some(ledger.clone()), health.clone(), None, Some(runner.clone())) => result,
+        result = &mut writer_task => match result { Ok(result) => result, Err(error) => Err(error.into()) },
+    };
+    writer_task.abort();
+    drop(listener);
+    shutdown_with_hosts(Some(&runner), async {}).await;
+    health.connected(false);
+    tokio::task::spawn_blocking(move || -> Result<(), Error> {
+        let mut ledger = ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+        ledger.restart_sweep(crate::now())?;
+        if let Some(handle) = ledger.high_water() {
+            handle.close()?;
+        }
+        Ok(())
+    })
+    .await??;
+    result
 }
 
 /// Run the normal module with an adapter-observation seam for private-bus tests.
@@ -1140,6 +1293,10 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
                         .await?;
                         continue;
                     };
+                    if !runner.serves_method(&method) {
+                        send(tx, refusal_frame(&frame, &crate::runner::Refusal::invalid("method"))?).await?;
+                        continue;
+                    }
                     let Some(identity) = binding
                         .as_ref()
                         .and_then(|(_, _, _, identity, _)| identity.clone())
