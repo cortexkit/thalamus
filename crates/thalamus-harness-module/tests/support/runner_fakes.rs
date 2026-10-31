@@ -688,16 +688,30 @@ impl Host for FakeHost {
             .iter()
             .map(|selection| {
                 let module = selection.module_id.clone();
-                let names = self
+                let offered: Vec<String> = self
                     .provider
                     .as_ref()
                     .map(|p| p.tools(&module, None).into_iter().map(|(n, _)| n).collect())
                     .unwrap_or_default();
+                // As the real native-tool lane does: a selection that names its tools
+                // registers only those, and reports the named ones the provider lacks.
+                let (names, dropped) = match &selection.allow {
+                    super::hm::native_tools::Allow::Names(allow) => (
+                        offered
+                            .into_iter()
+                            .filter(|n| allow.contains(n))
+                            .collect::<Vec<_>>(),
+                        allow.clone(),
+                    ),
+                    super::hm::native_tools::Allow::All(_) => (offered, Vec::new()),
+                };
+                let dropped: Vec<String> =
+                    dropped.into_iter().filter(|n| !names.contains(n)).collect();
                 Registration {
                     module_id: module,
                     preset: selection.preset.clone(),
                     names,
-                    dropped: vec![],
+                    dropped,
                 }
             })
             .collect();

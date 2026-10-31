@@ -212,6 +212,8 @@ impl Runner {
             }
             if let Err(failure) = resumed {
                 if failure.permanent {
+                    tracing::warn!(target: "runner", reason = %failure.reason, session_ref = reference,
+                        "a relaunch failed for good; the session is ended");
                     current.ended_reason = Some(failure.reason.clone());
                     self.store
                         .write(reference, |tx| tx.put_session(&current, self.now()))?;
@@ -253,6 +255,8 @@ impl Runner {
                 .await?
             {
                 if failure.permanent {
+                    tracing::warn!(target: "runner", reason = %failure.reason, session_ref = reference,
+                        "a relaunch failed for good; the session is ended");
                     session.ended_reason = Some(failure.reason.clone());
                     self.store
                         .write(reference, |tx| tx.put_session(&session, self.now()))?;

@@ -1330,3 +1330,39 @@ fn assert_host_refusal(refusal: &Refusal, host_error: &str, code: &str, retryabl
         assert!(refusal.message.contains("new session"));
     }
 }
+
+/// A provider that adds a tool to its preset after a session froze its tools doesn't end
+/// the session at a relaunch: the host registers the frozen names, and offering the new
+/// tool waits for the owner's plan change.
+#[tokio::test]
+async fn a_relaunch_keeps_the_frozen_tools_when_a_provider_adds_one() {
+    let mut f = fixture();
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "You are a mason.".into());
+    let mut params = send("hello", "first");
+    params["plan"] = worker_plan();
+    f.call(&owner(), "session.send", params).await.unwrap();
+    f.host.answer(&f.host.only(), "answer", None);
+    let key = owner().session_ref().unwrap();
+    f.observe(&key).await;
+    let frozen = f.runner.session(&key).unwrap().unwrap().registrations;
+    assert!(!frozen.is_empty(), "the plan registered no tools");
+    let module = frozen[0].module_id.clone();
+    f.provider
+        .extra
+        .lock()
+        .unwrap()
+        .insert(module, vec![("added_later".into(), vec![])]);
+    f.restart();
+    f.runner.recover().await.unwrap();
+    // A quiet worker parks at startup; its next send relaunches the host.
+    f.call(&owner(), "session.send", send("again", "second"))
+        .await
+        .expect("the relaunch ended the session");
+    let session = f.runner.session(&key).unwrap().unwrap();
+    assert_eq!(session.ended_reason, None, "the relaunch ended the session");
+    assert_eq!(session.registrations, frozen);
+}

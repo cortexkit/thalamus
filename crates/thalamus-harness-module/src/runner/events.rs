@@ -531,6 +531,7 @@ impl Runner {
             .await
             .map_err(|_| super::recovery::Failure::transient("recovery_shutdown"))?;
         let mut launch = session.launch.clone();
+        frozen_selections(&mut launch.selections, &session.registrations);
         launch.open_id = {
             use sha2::{Digest, Sha256};
             let digest = Sha256::digest(format!(
@@ -546,7 +547,10 @@ impl Runner {
             .launch(&session.key, &launch, None)
             .await
             .map_err(|reply| super::recovery::Failure::refusal(&reply))?;
-        if launched.registrations != session.registrations {
+        if !same_registrations(&launched.registrations, &session.registrations) {
+            tracing::warn!(target: "runner", reason = "relaunch_tools_differ", session_ref,
+                frozen = ?session.registrations, launched = ?launched.registrations,
+                "a relaunched host registered other tools than the session froze");
             self.host
                 .stop(&session.key, &launched.session.id)
                 .await
@@ -800,6 +804,8 @@ impl Runner {
             if !failure.permanent {
                 return Err(failure.into());
             }
+            tracing::warn!(target: "runner", reason = %failure.reason, session_ref,
+                "a relaunch failed for good; the session is ended");
             session.ended_reason = Some(failure.reason);
         } else {
             session.parked = false;
@@ -958,6 +964,8 @@ impl Runner {
                         }
                         return Err(error);
                     }
+                    tracing::warn!(target: "runner", reason = %failure.reason, session_ref,
+                        "a relaunch failed for good; the session is ended");
                     session.ended_reason = Some(failure.reason);
                 }
             }
@@ -2232,3 +2240,47 @@ impl Runner {
 }
 
 use std::collections::BTreeSet;
+
+/// Narrows each selection that took a provider's whole preset to the names that preset
+/// gave when the session froze its tools. A relaunch then registers the same tools even
+/// after the provider adds more to the preset; offering the new ones is a plan change
+/// the owner sends with `session.refresh`.
+fn frozen_selections(
+    selections: &mut [crate::native_tools::Selection],
+    registrations: &[crate::native_tools::Registration],
+) {
+    for selection in selections {
+        if !matches!(selection.allow, crate::native_tools::Allow::All(_)) {
+            continue;
+        }
+        if let Some(registered) = registrations
+            .iter()
+            .find(|r| r.module_id == selection.module_id && r.preset == selection.preset)
+        {
+            selection.allow = crate::native_tools::Allow::Names(registered.names.clone());
+        }
+    }
+}
+
+/// Whether a relaunch registered the same tools per provider as the session froze,
+/// whatever order the provider now lists them in.
+fn same_registrations(
+    launched: &[crate::native_tools::Registration],
+    frozen: &[crate::native_tools::Registration],
+) -> bool {
+    let key = |registrations: &[crate::native_tools::Registration]| {
+        let mut out: Vec<_> = registrations
+            .iter()
+            .map(|r| {
+                let mut names = r.names.clone();
+                names.sort();
+                let mut dropped = r.dropped.clone();
+                dropped.sort();
+                (r.module_id.clone(), r.preset.clone(), names, dropped)
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    key(launched) == key(frozen)
+}
