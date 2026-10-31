@@ -975,6 +975,62 @@ async fn a_send_naming_a_provider_the_host_does_not_load_is_refused() {
         .expect("a provider the host loads is admitted");
 }
 
+/// OpenCode refuses a prompt naming a model it doesn't know before any model step: it
+/// stores the user message, writes no answer and reports only a session error. The run
+/// ends at once as `error` with that error, not after the 5-minute idle backstop.
+#[tokio::test]
+async fn a_prompt_the_host_refused_before_any_step_ends_its_run_with_the_host_error() {
+    let f = fixture();
+    let reply = f
+        .call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    let run_id = reply["run_id"].as_str().unwrap().to_owned();
+    let only = f.host.only();
+    let user = {
+        let mut sessions = f.host.sessions.lock().unwrap();
+        let session = sessions.get_mut(&only).unwrap();
+        session.busy = false;
+        session
+            .rows
+            .iter()
+            .rev()
+            .find_map(|row| {
+                let row: Value = serde_json::from_str(row).ok()?;
+                (row["info"]["role"] == "user")
+                    .then(|| row["info"]["id"].as_str().unwrap().to_owned())
+            })
+            .expect("the prompt's user message is stored")
+    };
+    let run = || {
+        f.runner
+            .store
+            .read(&owner().session_ref().unwrap(), |tx| {
+                tx.run::<RunRecord>(&run_id)
+            })
+            .unwrap()
+            .unwrap()
+    };
+    // Idle with no answer and nothing refused: the run still waits.
+    f.runner.sweep().await;
+    assert_eq!(run().state, "active");
+    *f.host.refused.lock().unwrap() = Some((
+        user,
+        json!({"name":"ProviderModelNotFoundError","data":{"message":"Model not found: probe/no-such-model."}}),
+    ));
+    f.runner.sweep().await;
+    let ended = run();
+    assert_eq!(ended.state, "error");
+    assert!(
+        json!(ended.error)
+            .to_string()
+            .contains("Model not found: probe/no-such-model."),
+        "{:?}",
+        ended.error
+    );
+    assert_eq!(ended.end_detail, None, "it ended by the idle backstop");
+}
+
 #[tokio::test]
 async fn only_an_attested_owner_sends_and_reads_the_baseline() {
     let f = fixture();

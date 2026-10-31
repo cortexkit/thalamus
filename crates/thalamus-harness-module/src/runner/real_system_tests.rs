@@ -660,6 +660,39 @@ async fn real_opencode1_run_limits_reach_the_provider_request() {
         )
         .unwrap();
     }
+
+    // OpenCode refuses a prompt naming a model it doesn't know before any model step:
+    // it stores the user message, writes no assistant row and publishes only
+    // `session.error`. The run ends as `error` at once, never waiting for the 5-minute
+    // idle backstop.
+    let unknown = session("unknown-model");
+    let mut reply = call(
+        &runner,
+        &unknown,
+        "session.send",
+        json!({"prompt":"UNKNOWN_MODEL_TURN say hello","send_id":"a",
+            "model":{"provider":"probe","model":"no-such-model"}}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while reply["run_id"].is_null() {
+        assert!(tokio::time::Instant::now() < deadline, "no run: {reply}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        reply = call(
+            &runner,
+            &unknown,
+            "session.send",
+            json!({"prompt":"UNKNOWN_MODEL_TURN say hello","send_id":"a",
+                "model":{"provider":"probe","model":"no-such-model"}}),
+        )
+        .await;
+    }
+    let status = super::tests::settle(&runner, &unknown, &reply["run_id"], 60).await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert!(
+        requests_with(&captures().await, "UNKNOWN_MODEL_TURN").is_empty(),
+        "a refused prompt reached the model"
+    );
     manager.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
 }

@@ -107,6 +107,11 @@ pub trait Host: Send + Sync {
     fn run_limit_support(&self) -> RunLimitSupport {
         RunLimitSupport::default()
     }
+    /// The newest prompt this host refused before its first model step: the user
+    /// message it was given as, and the error the host reported. None by default.
+    async fn refused_prompt(&self, _key: &str, _session: &SessionId) -> Option<(String, Value)> {
+        None
+    }
     /// Whether this host can run a model of `provider`. A host that can't would refuse
     /// the prompt only after the send was admitted, so admission asks first.
     fn serves_provider(&self, _provider: &str) -> bool {
@@ -248,6 +253,9 @@ impl Host for crate::opencode::Manager {
     }
     fn serves_provider(&self, provider: &str) -> bool {
         crate::opencode::Manager::serves_provider(self, provider)
+    }
+    async fn refused_prompt(&self, key: &str, session: &SessionId) -> Option<(String, Value)> {
+        crate::opencode::Manager::refused_prompt(self, key, session).await
     }
     async fn launch(
         &self,

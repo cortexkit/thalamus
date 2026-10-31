@@ -439,6 +439,9 @@ pub struct FakeHost {
     /// Providers this host would refuse a prompt for, as OpenCode does for one its
     /// config doesn't enable.
     pub unserved_providers: Mutex<Vec<String>>,
+    /// A prompt this host refused before its first model step, as OpenCode does for a
+    /// model it doesn't know.
+    pub refused: Mutex<Option<(String, Value)>>,
     pub ceiling: Mutex<Option<cortexkit_role_llm_runner::errors::ContextCeilingDetail>>,
     /// The model the host runs a launch with when the launch names none, as a private
     /// host's configured default would; `None` models a host with no default.
@@ -490,6 +493,7 @@ impl FakeHost {
                 max_steps: true,
             }),
             unserved_providers: Mutex::new(Vec::new()),
+            refused: Mutex::new(None),
             ceiling: Mutex::new(None),
             default_model: Mutex::new(None),
             limits: Mutex::new(None),
@@ -593,6 +597,9 @@ impl Host for FakeHost {
     }
     fn run_limit_support(&self) -> RunLimitSupport {
         *self.run_limits.lock().unwrap()
+    }
+    async fn refused_prompt(&self, _key: &str, _session: &SessionId) -> Option<(String, Value)> {
+        self.refused.lock().unwrap().clone()
     }
     fn serves_provider(&self, provider: &str) -> bool {
         !self

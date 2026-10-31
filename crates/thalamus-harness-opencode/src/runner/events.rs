@@ -114,6 +114,21 @@ impl Runner {
         self.read_status(handle).await
     }
 
+    /// The newest prompt this session's host refused before its first model step, so a
+    /// caller waiting on that prompt can end its run with OpenCode's own error rather
+    /// than wait for an answer that never comes.
+    pub async fn refused_prompt(
+        &self,
+        handle: &SessionHandle,
+    ) -> Result<Option<RefusedPrompt>, RunnerError> {
+        let lock = self.session(handle)?;
+        let state = lock.lock().await;
+        if state.checkpoint.handle != *handle {
+            return Err(RunnerError::NotAdmitted);
+        }
+        Ok(state.checkpoint.refused.clone())
+    }
+
     pub async fn model_input(&self, provider: &str, model: &str) -> Result<Value, RunnerError> {
         let value = self
             .inner
@@ -416,7 +431,19 @@ impl Runner {
                 state.checkpoint.epoch_parent = None;
                 state.checkpoint.epoch_announced = false;
                 state.checkpoint.error = None;
+                state.checkpoint.error_detail = None;
             } else if let Some(outcome) = outcome {
+                if never_stepped && outcome == TurnOutcome::Failed {
+                    state.checkpoint.refused =
+                        state
+                            .checkpoint
+                            .epoch_parent
+                            .clone()
+                            .map(|parent| RefusedPrompt {
+                                parent,
+                                error: state.checkpoint.error_detail.clone().unwrap_or(Value::Null),
+                            });
+                }
                 self.start_epoch(state)?;
                 state.checkpoint.active = false;
                 state.checkpoint.epoch_parent = None;
@@ -467,6 +494,7 @@ impl Runner {
                 state.checkpoint.active = false;
                 state.checkpoint.epoch_announced = false;
                 state.checkpoint.error = None;
+                state.checkpoint.error_detail = None;
                 return Ok(());
             };
             if !state.checkpoint.active {
@@ -509,6 +537,7 @@ impl Runner {
         }
         if event["type"] == "session.error" {
             state.checkpoint.error = Some(error_outcome(&event["properties"]["error"]));
+            state.checkpoint.error_detail = Some(event["properties"]["error"].clone());
             self.save(&state)?;
         }
         if matches!(
@@ -553,6 +582,7 @@ impl Runner {
         match event["type"].as_str() {
             Some("session.error") => {
                 state.checkpoint.error = Some(error_outcome(&event["properties"]["error"]));
+                state.checkpoint.error_detail = Some(event["properties"]["error"].clone());
                 // A prompt refused before its first step never changes the session's
                 // status, so no idle event follows to settle the turn.
                 self.reconcile_locked(&mut state).await?;

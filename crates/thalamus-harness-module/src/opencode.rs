@@ -1360,6 +1360,19 @@ impl Manager {
             .map_err(|_| ReadError::TransportUnavailable)
     }
 
+    /// The newest prompt this session's host refused before its first model step.
+    pub(crate) async fn refused_prompt(
+        &self,
+        caller: &str,
+        session: &SessionId,
+    ) -> Option<(String, Value)> {
+        let owned = self.slot(caller).await;
+        let slot = owned.lock().await;
+        let live = slot.as_ref().filter(|live| live.session.id == *session)?;
+        let refused = live.runner.0.refused_prompt(&live.session).await.ok()??;
+        Some((refused.parent, refused.error))
+    }
+
     pub(crate) async fn model_input(
         &self,
         caller: &str,

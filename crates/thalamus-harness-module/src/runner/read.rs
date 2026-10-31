@@ -187,13 +187,16 @@ pub(super) fn outcome(
                 None,
             ));
         }
-        let message = error["data"]["message"].as_str().unwrap_or(name).to_owned();
-        return Some((
-            "error".into(),
-            Some(RunError::new("provider", message, name)),
-        ));
+        return Some(("error".into(), Some(host_error(error))));
     }
     loop_finished(last, latest_user).then(|| ("completed".into(), None))
+}
+
+/// A run's error from an error OpenCode reported: its name and, when given, its message.
+pub(super) fn host_error(error: &Value) -> RunError {
+    let name = error["name"].as_str().unwrap_or("error");
+    let message = error["data"]["message"].as_str().unwrap_or(name).to_owned();
+    RunError::new("provider", message, name)
 }
 
 /// Match OpenCode 1.18.35's packages/opencode/src/session/prompt.ts runLoop:

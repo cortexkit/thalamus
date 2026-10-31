@@ -1079,6 +1079,19 @@ impl Runner {
             Some(ceiling) => Some(ceiling),
             None => self.compaction_ceiling(session_ref),
         };
+        // A prompt the idle host refused before its first model step (an unknown model,
+        // say) has no answer to end its run, so the host's own report ends it.
+        let refused = if state == host::HostState::Idle {
+            self.session_io_host(
+                session_ref,
+                guard,
+                self.host_for(&session)?
+                    .refused_prompt(&session.key, &host.id),
+            )
+            .await?
+        } else {
+            None
+        };
         // A refused model step ends only the run it belonged to. A record whose run is no
         // longer waiting (it ended, or the lineage moved on) is dropped unused.
         let refusal = self
@@ -1898,6 +1911,21 @@ impl Runner {
                         }) && super::run_params::answered_at_limit(Some(1), &mine) =>
                         {
                             Some(("completed".to_owned(), None))
+                        }
+                        // The host refused the run's prompt before any model step: it
+                        // wrote no answer, so the run ends now with the host's error rather
+                        // than waiting for the idle backstop.
+                        None if mine.is_empty()
+                            && refused.as_ref().is_some_and(|(parent, _)| {
+                                latest_users.get(&run.run_id) == Some(parent)
+                            }) =>
+                        {
+                            Some((
+                                "error".to_owned(),
+                                refused
+                                    .as_ref()
+                                    .map(|(_, error)| super::read::host_error(error)),
+                            ))
                         }
                         // The shim refused the model step and the host went idle without
                         // an answer: the run ends with the refusal, by code.

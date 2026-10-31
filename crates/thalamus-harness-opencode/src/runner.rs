@@ -160,6 +160,21 @@ struct Checkpoint {
     epoch_announced: bool,
     #[serde(default)]
     reserved_deliveries: std::collections::BTreeSet<String>,
+    /// The error OpenCode published with the newest `session.error` of this turn, kept
+    /// beside `error` so a refused prompt can be reported by its cause.
+    #[serde(default)]
+    error_detail: Option<Value>,
+    /// The newest prompt OpenCode refused before its first model step.
+    #[serde(default)]
+    refused: Option<RefusedPrompt>,
+}
+
+/// A prompt OpenCode refused before its first model step (an unknown model, say): the
+/// user message it was given as, and the error OpenCode published for it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RefusedPrompt {
+    pub parent: String,
+    pub error: Value,
 }
 struct Session {
     checkpoint: Checkpoint,
@@ -692,6 +707,7 @@ impl Runner {
         state.checkpoint.epoch += 1;
         state.checkpoint.status = SessionStatus::Busy;
         state.checkpoint.error = None;
+        state.checkpoint.error_detail = None;
         state.checkpoint.epoch_announced = false;
         state.checkpoint.epoch_parent = None;
         self.save(state)

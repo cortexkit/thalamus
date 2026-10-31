@@ -101,6 +101,8 @@ impl Runner {
                 assistant_baseline: baseline,
                 epoch_parent: None,
                 epoch_announced: false,
+                error_detail: None,
+                refused: None,
             }
         };
         let (events, _) = broadcast::channel(256);
