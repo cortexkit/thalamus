@@ -30,6 +30,10 @@ export const STEP_BUDGET_MS = 30_000;
 // builds a smaller view; the open names the budget that covers that hold. Never more
 // than this: the ceiling wait is at most 300 s, plus a ride and the step itself.
 export const MAX_STEP_BUDGET_MS = 340_000;
+// How long a step waits for its batch to be stored and the view it must carry to be
+// rendered, when the open said the view is pending. Matches the bound the runner sends
+// Setup for a due view.
+const VIEW_PENDING_WAIT_MS = 30_000;
 // Every shim refusal carries this one reason; the cause stays in `detail`.
 export const REFUSAL_REASON = "runner_view_unavailable";
 const MARKER = "THALAMUS_MODEL_SEND_REFUSED";
@@ -391,6 +395,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
                if (Object.hasOwn(change, "cut_ready")) state.cutReady = change.cut_ready === true;
               if (Object.hasOwn(change, "native_run_ids")) state.nativeRunIds = change.native_run_ids === true;
               if (Object.hasOwn(change, "capture_first")) state.captureFirst = change.capture_first === true;
+              if (Object.hasOwn(change, "view_pending")) state.viewPending = change.view_pending === true;
               if (Object.hasOwn(change, "native_unlimited")) state.serverUnlimited = change.native_unlimited === true;
              if (change.reason === "message_too_large") state.refusal = { reason: change.reason };
             if (change.reopen) { state.reopen = true; return; }
@@ -486,11 +491,11 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
       if (Array.isArray(messages) && !state.markerSent) {
         state.markerSent = true;
         await state.opening;
-        await state.connection.open(windowMarker(messages), true).then((reply) => state.window.push(reply));
+        await state.connection.open(windowMarker(messages), true).then((reply) => { state.viewPending = reply.view_pending === true; state.window.push(reply); });
       }
       if (state.reopen) {
         state.reopen = false;
-        await state.connection.open().then((reply) => state.window.push(reply));
+        await state.connection.open().then((reply) => { state.viewPending = reply.view_pending === true; state.window.push(reply); });
       }
        if (state.error) throw state.error;
         if (!state.window) throw failure("invalid_reply");
@@ -522,7 +527,7 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
              state.window.installCut(messages, cut);
            }
          }
-         const batch = refusal ? { lineage: state.window.lineage, messages: [], steps: [], refusal } : state.window.step(messages, (frame) => stepBudget(state, frame));
+         let batch = refusal ? { lineage: state.window.lineage, messages: [], steps: [], refusal } : state.window.step(messages, (frame) => stepBudget(state, frame));
          restoreTransientParts(messages, transient);
           if (nativeMids) for (const step of batch.steps ?? []) if (step.model_input) step.model_input.native_mids = nativeMids;
          if (cutDeclined) for (const step of batch.steps ?? []) step.cut_declined = true;
@@ -535,6 +540,19 @@ export function createShim({ now = () => performance.now(), budgetMs = STEP_BUDG
           state.durableSteers = [...state.window.steerReceipts];
         }
         state.enqueue(batch, refusal, !refusal);
+        if (!refusal && state.viewPending) {
+          // A head moved in with its history already written holds none of it in the
+          // runner's store until this step's batch reports OpenCode's array, so the view
+          // its Setup named can't be rendered yet: its edits name messages not stored.
+          // The open said so (`view_pending`). Send this step's batch, open again, and
+          // render the view now, so the unreduced window never reaches the model.
+          cost?.awaitedInHook?.increment();
+          await within(state.connection.synchronize(), now() + VIEW_PENDING_WAIT_MS, now);
+          if (state.error) throw state.error;
+          if (state.viewPending) throw failure("view_due_unapplied");
+          batch = state.window.refresh(messages);
+          state.enqueue(batch);
+        }
         const policy = state.ceiling?.policy ?? state.ceiling;
         if (!refusal && policy && Number.isFinite(state.contextWindow) && batch.estimate >= state.contextWindow * policy.at_share) {
           cost?.awaitedInHook?.increment();

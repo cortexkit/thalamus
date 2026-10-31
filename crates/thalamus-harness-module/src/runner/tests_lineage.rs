@@ -2181,3 +2181,37 @@ async fn head_and_read_answer_while_setup_is_outstanding() {
     assert!(head.is_ok(), "{head:?}");
     assert!(read.is_ok(), "{read:?}");
 }
+
+/// A moved head holds none of its history in the store until its plugin's first step
+/// batch reports it, so a view whose edits name those messages can't be rendered yet.
+/// The open answers without a view and says the view is pending, instead of refusing,
+/// so the plugin can send that batch and open again before its first model step.
+#[tokio::test]
+async fn a_moved_head_opens_with_its_view_pending_until_its_history_is_stored() {
+    let h = compaction_tests::hosted();
+    let head_cut = json!({"mid":"folded","digest":"d".repeat(64),"written_at":7});
+    *h.mc.setup.lock().unwrap() = Some(json!({"answer":"ready",
+        "initial":{"compaction_id":"head","version":1,"range":{"from":42,"to":43},
+            "replacement":[{"info":{"role":"user"},"parts":[{"type":"text","text":"summary"}]}]},
+        "checkpoint":{"tag_checkpoint":500,"cut":"marker","message_count":42,"head_cut":head_cut}}));
+    let start = json!({"send_id":"start", "plan":compaction_tests::plan(),
+        "model":{"provider":"p","model":"m"}});
+    h.f.call(&owner(), HOST_START_EXTENSION, start)
+        .await
+        .unwrap();
+    let key = h.session_ref();
+    let session = h.f.runner.session(&key).unwrap().unwrap();
+    let native = session.host.as_ref().unwrap().native_id.0.clone();
+    let marker_key =
+        json!({"tag_checkpoint":500,"session":native,"message_count":42,"head_cut":head_cut});
+    h.f.runner
+        .window_marker(&key, Some(marker_key))
+        .await
+        .unwrap();
+    let opened =
+        h.f.runner
+            .open(&key)
+            .await
+            .unwrap_or_else(|refusal| panic!("the open was refused: {refusal}"));
+    assert_eq!(opened.fields["view_pending"], true, "{:?}", opened.fields);
+}

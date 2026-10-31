@@ -268,9 +268,20 @@ impl Runner {
         // next open, carrying the window's marker, runs Setup and renders it.
         let setup_held = session.compaction.is_some()
             && session.setup_lineage.as_ref() != Some(&session.lineage);
-        if let (Some(compaction), Some(mut record), false) =
-            (self.compaction(), session.compaction.clone(), setup_held)
-        {
+        // A head holds no messages in the store until its plugin's first step batch
+        // reports the history OpenCode held, so a view's edits name messages the store
+        // can't find yet. The open answers without a view and says it is pending; the
+        // plugin sends that batch, opens again, and renders the view before the step.
+        let view_pending = session.compaction.is_some()
+            && !setup_held
+            && session.head
+            && !self.host_captured(session_ref, &session);
+        if let (Some(compaction), Some(mut record), false, false) = (
+            self.compaction(),
+            session.compaction.clone(),
+            setup_held,
+            view_pending,
+        ) {
             let source = self
                 .compaction_source(session_ref, &session)
                 .map_err(unreadable!())?;
@@ -319,6 +330,7 @@ impl Runner {
                 }
                 state["lineage"] = json!(session.lineage);
                 state["view_dirty"] = json!(false);
+                state["view_pending"] = json!(view_pending);
                 #[cfg(feature = "runner-crash-hooks")]
                 {
                     state["capture_source"] = json!(capture_source);

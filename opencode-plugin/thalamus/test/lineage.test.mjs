@@ -548,3 +548,48 @@ test("only_an_open_before_the_first_step_brings_digests_to_compare", () => {
   window.step(structuredClone(edited));
   assert.deepEqual(resyncs, []);
 });
+
+// A head moved in with its history already written holds none of it in the runner's
+// store until its first step's batch reports OpenCode's array, so the open says the
+// view is pending. That step sends its batch, opens again through `synchronize`, and
+// the request leaves carrying the view, never the unreduced window.
+test("a_pending_view_is_rendered_before_the_first_step_leaves", async () => {
+  const head = user("memory");
+  const view = { view_version: 1, edits: [{ op: "replace", from: 0, to: 2, messages: [head] }] };
+  const order = [];
+  const shim = createShim({ connect: (_settings, _session, { acknowledge, push }) => ({
+    open: async () => ({ ...initial, view_pending: true }),
+    enqueue(batch) {
+      order.push(`batch:${batch.messages.length}`);
+      acknowledge({ accepted: true, assigned: batch.messages.map((message, i) => ({ mid: message.mid, ordinal: i })) });
+    },
+    synchronize: async () => {
+      order.push("synchronize");
+      const state = { ...initial, view_pending: false, view };
+      push(state);
+      return state;
+    },
+    close() {},
+  }) });
+  try {
+    const messages = [user("a"), user("b"), user("c")];
+    await shim.step({}, "pending-view", messages);
+    assert.equal(order[0], "batch:3", "the step's batch went first");
+    assert.equal(order[1], "synchronize", "the step opened again after its batch");
+    assert.deepEqual(messages.map((message) => message.info.id), ["memory", "c"], "the view was not rendered");
+  } finally { shim.forget("pending-view"); }
+});
+
+test("a_pending_view_that_never_arrives_refuses_the_step", async () => {
+  const shim = createShim({ connect: (_settings, _session, { acknowledge }) => ({
+    open: async () => ({ ...initial, view_pending: true }),
+    enqueue(batch) { acknowledge({ accepted: true, assigned: batch.messages.map((message, i) => ({ mid: message.mid, ordinal: i })) }); },
+    synchronize: async () => ({ ...initial, view_pending: true }),
+    close() {},
+  }) });
+  try {
+    const refused = await shim.step({}, "pending-never", [user("a")]).then(() => null, (error) => error);
+    assert.equal(refused?.message, "THALAMUS_MODEL_SEND_REFUSED");
+    assert.equal(refused?.detail ?? refused?.reason, "view_due_unapplied", `${refused?.reason} ${refused?.detail}`);
+  } finally { shim.forget("pending-never"); }
+});
