@@ -957,3 +957,64 @@ fn the_recorded_head_reply_is_stamped_live_and_stored() {
         "display_end"
     );
 }
+
+/// Paging back past a moved head's cut. Its README lists what each page shows.
+#[test]
+fn the_head_history_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-head-history-v1", 3);
+}
+
+/// The oldest numbered page starts at the cut and hands over a cursor, not an ordinal.
+/// Older pages are unnumbered, oldest first, joined without gaps, and never claim the
+/// start while a cursor remains.
+#[test]
+fn a_moved_head_pages_back_past_its_cut_by_cursor() {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/phone-reader-head-history-v1");
+    let read = |name: &str| -> serde_json::Value {
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap();
+        value.get("result").cloned().unwrap_or(value)
+    };
+    let ids = |page: &serde_json::Value| -> Vec<String> {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["messageId"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let numbered = read("01-oldest-numbered-page.json");
+    let ordinals: Vec<u64> = numbered["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["ordinal"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ordinals, (5337..5400).collect::<Vec<_>>());
+    assert!(numbered.get("nextBeforeOrdinal").is_none());
+    assert!(numbered["nextBeforeCursor"].is_string());
+    for name in [
+        "02-before-cursor-page-1.json",
+        "03-before-cursor-page-2.json",
+    ] {
+        let page = read(name);
+        assert_eq!(page["messages"].as_array().unwrap().len(), 50, "{name}");
+        assert!(
+            page["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row.get("ordinal").is_none()),
+            "{name}"
+        );
+        assert!(page["nextBeforeCursor"].is_string(), "{name}");
+        assert!(page.get("reachedStart").is_none(), "{name}");
+    }
+    let first = ids(&read("02-before-cursor-page-1.json"));
+    let second = ids(&read("03-before-cursor-page-2.json"));
+    assert!(first.last().unwrap().starts_with("msg_0cd8d2c7e001"));
+    // OpenCode message ids sort by creation, so each older page ends before the next one starts.
+    assert!(second.last().unwrap() < first.first().unwrap());
+    assert!(first.last().unwrap() < &ids(&numbered)[0]);
+}
