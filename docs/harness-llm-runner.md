@@ -38,6 +38,7 @@ management dialect is gone, and any method not listed here or in the
 | `retention` | `max_seconds` 31,536,000 (one year), `delete_within_ms` 300,000 |
 | `step_events` | `granularity: "per_completed_step"`, `history_key: "harness"` |
 | `extensions` | `["harness.host_start"]`. Not part of the role: it starts a head's host for an existing native OpenCode session and applies the head's plan, which `session.adopt` then confirms. |
+| `step_hooks` | `["pre_user"]`. The step-transform hooks the runner calls for every session: `pre_user` runs on every prompt the runner writes and on every message a person types into the host, before it is stored. A plan subscribing any other hook is refused `invalid_params` naming it. |
 
 Not declared, and therefore refused: `input_token_cap`, `model_view` and
 `dispatch_attribution`. Finished calls carry their dispatch attribution, but unfinished
