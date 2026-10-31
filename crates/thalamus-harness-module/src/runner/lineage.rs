@@ -219,6 +219,49 @@ impl Runner {
         }
     }
 
+    /// A Setup the provider refused ends the run that needed it, and the next send calls
+    /// it once more (compaction-provider §4, §10). Within a send it is never resent: the
+    /// same request would be refused again. A new send therefore clears that refusal from
+    /// the session and from a prepared cut's line, so this send's Setup runs once again.
+    /// Failures no retry fixes (a checkpoint on descent, an unknown cut, an adoption
+    /// mismatch) stay settled for their line.
+    pub(super) fn retry_refused_setup(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+    ) -> Result<(), Refusal> {
+        let refused = |session: &SessionRecord| {
+            session.setup_failure.as_ref().is_some_and(|failure| {
+                failure.reason == crate::compaction::service::SETUP_REFUSED_BY_PROVIDER
+            })
+        };
+        if refused(session) {
+            session.setup_lineage = None;
+            session.setup_failure = None;
+        }
+        let now = self.now();
+        self.store.write(session_ref, |tx| {
+            // Setup reads the stored record again before it runs, so clear it there too.
+            let stored: Option<SessionRecord> = tx.session()?;
+            if let Some(mut stored) =
+                stored.filter(|stored| stored.lineage == session.lineage && refused(stored))
+            {
+                stored.setup_lineage = None;
+                stored.setup_failure = None;
+                tx.put_session(&stored, now)?;
+            }
+            if let Some(mut pending) = tx.prepared_cut::<PreparedCut>()? {
+                if refused(&pending.session) {
+                    pending.session.setup_lineage = None;
+                    pending.session.setup_failure = None;
+                    tx.put_prepared_cut(&pending)?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Prepare the next lineage without changing what an in-flight request sees.
     /// Provider calls finish here, before a transform can attempt marker installation.
     pub(super) async fn prepare_cut(
