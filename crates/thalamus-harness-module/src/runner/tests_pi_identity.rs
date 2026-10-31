@@ -14,6 +14,8 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "run_status",
         "run_ops",
         "transcript_reads",
+        "host_history",
+        "history_display",
     ];
     assert_eq!(GROUPS_PI, declared);
     let mut capabilities: Vec<String> =
@@ -40,8 +42,6 @@ fn pi_describe_lists_exactly_the_head_groups() {
             .map(|(group, _)| *group)
             .collect::<Vec<_>>(),
         [
-            "host_history",
-            "history_display",
             "compaction",
             "tags",
             "tag_checkpoint",

@@ -398,8 +398,8 @@ impl Runner {
     }
 
     /// History rows before the window, as the harness stores them, decoded by the
-    /// session's entry codec. A row the runner numbered in an earlier history line keeps
-    /// that ordinal; the runner never numbers history on demand.
+    /// session's entry codec. A row the runner already gave an ordinal keeps it; the
+    /// runner never assigns one while serving history.
     fn native_entries(
         &self,
         reference: &str,

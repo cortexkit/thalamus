@@ -459,4 +459,44 @@ mod tests {
         assert_eq!(found["u"], edited);
         assert!(!found.contains_key("absent"));
     }
+
+    /// History before the window, read from a real Pi 1.4.0 journal: the active path back
+    /// from the window's first entry, past a context edit and a compaction, skipping the
+    /// abandoned branch and control entries, under cursors the same reader resumes from.
+    #[test]
+    fn pi_history_pages_a_recorded_journal_along_its_active_path() {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/runner/fixtures/pi/pi-1.4.0.jsonl");
+        let locator = ContentLocator::Pi {
+            file,
+            session: "00000000-0000-4000-8000-000000000001".into(),
+        };
+        let reader = ContentSources::default().reader("ref", &locator).unwrap();
+        let ids = |rows: &NativeRows| -> Vec<String> {
+            rows.rows.iter().map(|row| row.value["id"].as_str().unwrap().to_owned()).collect()
+        };
+        let newest = reader.history_before(Some("entry-022"), None, 4).unwrap();
+        assert_eq!(ids(&newest), ["entry-016", "entry-017", "entry-018", "entry-019"]);
+        assert!(newest.more);
+        let older = reader
+            .history_before(Some("entry-022"), Some(&newest.rows[0].cursor), 4)
+            .unwrap();
+        assert_eq!(ids(&older), ["entry-003", "entry-004", "entry-005"]);
+        assert!(!older.more);
+        let forward = reader
+            .history_after(Some("entry-022"), &older.rows[2].cursor, false, 10)
+            .unwrap();
+        assert_eq!(ids(&forward), ["entry-016", "entry-017", "entry-018", "entry-019"]);
+        assert!(!forward.more);
+        assert!(reader.history_point(Some("entry-022"), "entry-009").unwrap().is_none(), "the abandoned branch");
+        assert!(reader.history_point(Some("entry-022"), "entry-020").unwrap().is_none(), "a context edit");
+        let point = reader.history_point(Some("entry-022"), "entry-017").unwrap().unwrap();
+        assert_eq!(point.value["id"], "entry-017");
+        // No window yet: the whole path through Pi's leaf, whose own label entry is control.
+        let whole = reader.history_before(None, None, 20).unwrap();
+        assert_eq!(
+            ids(&whole),
+            ["entry-003", "entry-004", "entry-005", "entry-016", "entry-017", "entry-018", "entry-019", "entry-022", "entry-023"]
+        );
+    }
 }

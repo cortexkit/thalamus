@@ -276,6 +276,8 @@ pub const GROUPS_PI: &[&str] = &[
     groups::RUN_STATUS,
     groups::RUN_OPS,
     groups::TRANSCRIPT_READS,
+    groups::HOST_HISTORY,
+    groups::HISTORY_DISPLAY,
 ];
 pub const OPS_PI: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -287,12 +289,11 @@ pub const OPS_PI: &[&str] = &[
     ops::RUN_RESULT,
     ops::SESSION_READ,
     ops::SESSION_HEAD,
+    ops::SESSION_HISTORY,
 ];
 
 /// Each Pi slice enables its groups here only after both halves are implemented.
 pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[
-    (groups::HOST_HISTORY, "H18"),
-    (groups::HISTORY_DISPLAY, "H19"),
     (groups::COMPACTION, "H12/H13"),
     (groups::TAGS, "H7a/H8b"),
     (groups::TAG_CHECKPOINT, "H8b/H12/H13"),

@@ -216,7 +216,8 @@ impl PiHeadHost {
     }
 
     /// Register an already-running Pi. `reference` is the runner session reference,
-    /// distinct from its host key. Reattachment retains all unconfirmed durable controls.
+    /// distinct from its host key. Reattaching keeps every push Pi hasn't confirmed yet
+    /// (a delivered message or an interrupt), so the new connection offers it again.
     pub fn attach(
         &self,
         key: &str,

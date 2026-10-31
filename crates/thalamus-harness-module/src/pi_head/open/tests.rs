@@ -802,6 +802,29 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     }
     let head = call("session.head", json!({})).await;
     eprintln!("pi head test: head {head}");
+    // The apps page the same transcript through session.history, raw and as display rows.
+    let read_ids: Vec<Value> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["mid"].clone())
+        .collect();
+    let history = call("session.history", json!({"limit": 200})).await;
+    let history_ids: Vec<Value> = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["mid"].clone())
+        .collect();
+    assert_eq!(history_ids, read_ids, "session.history and session.read list different entries: {history}");
+    let display = call("session.history", json!({"limit": 200, "form": "display"})).await;
+    let text = display.to_string();
+    for turn in ["TOOL_TURN", "DELIVERED_TURN", "CORE_TURN"] {
+        assert!(text.contains(turn), "display rows lack {turn}: {text}");
+    }
+    let older = call("session.history", json!({"before_mid": read_ids.last().unwrap(), "limit": 1})).await;
+    assert_eq!(older["messages"].as_array().unwrap().len(), 1, "{older}");
+    eprintln!("pi head test: history pages match session.read");
 
     let _ = child.kill();
     let _ = child.wait();
