@@ -1040,9 +1040,6 @@ impl Engine {
         }
         if full {
             plan::apply_strips(&mut plan, strips.as_ref().unwrap_or(&cache.strips));
-            if let Some(numbering) = input.tags.numbering() {
-                plan::render_drops(&mut plan, reads.all()?, numbering, input.harness);
-            }
         }
         if retag {
             cache.tag_edits.clear();

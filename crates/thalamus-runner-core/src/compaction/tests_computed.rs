@@ -1,5 +1,5 @@
 //! The engine rendering computed tag numbers: kept text gets its number, a dropped
-//! counted part keeps its number behind a placeholder, an image-only tool result shows
+//! counted part is left out but keeps its number, an image-only tool result shows
 //! its label, and the model's text is numbered on every provider and cleaned by who
 //! wrote it.
 use super::*;
@@ -96,11 +96,11 @@ fn an_applied_view_tags_new_tail_parts_without_changing_its_version() {
     );
 }
 
-/// A dropped counted part renders `[dropped §N§]` in its own place, under its own
-/// key: the parts after it keep their numbers, and a dropped tool result keeps the
-/// part (and with it the call it answers), only its text replaced.
+/// A dropped counted part is left out of the request. Its number stays allocated, so
+/// the parts after it keep theirs. A provider that wants the model to see a
+/// placeholder sends one as the part's bytes.
 #[test]
-fn computed_drop_keeps_placeholder_number() {
+fn a_dropped_part_is_left_out_and_keeps_its_number() {
     let dir = scratch();
     let db = open(dir.path());
     let engine = crate::test_support::engine(db, SESSION).unwrap();
@@ -124,7 +124,10 @@ fn computed_drop_keeps_placeholder_number() {
     assert_eq!(
         plan_of(tagged(&engine, &transcript, &numbers)),
         vec![
-            replace("m1", "call", "[dropped §2§]"),
+            Edit::RemovePart {
+                mid: "m1".into(),
+                part: "call".into(),
+            },
             prepend("m0", "p0", 1),
             prepend("m2", "p2", 3),
         ]
