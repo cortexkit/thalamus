@@ -182,22 +182,29 @@ fn lineage_and_mids(page: &Value) -> (String, Vec<String>) {
     )
 }
 
-#[test]
-fn store_reads_match_the_complete_list_across_appends_views_and_restart() {
-    // Driving both sources through the runner's step futures nests deeply enough to
-    // overflow a debug build's default 2 MiB test-thread stack.
+/// Runs a test that drives both sources through the runner's step futures on a 16 MiB
+/// stack: in a debug build that nesting overflows the default 2 MiB test thread.
+fn on_deep_stack<F>(test: fn() -> F)
+where
+    F: std::future::Future<Output = ()> + 'static,
+{
     std::thread::Builder::new()
         .stack_size(16 << 20)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(store_reads_match_across_appends_views_and_restart())
+                .block_on(test())
         })
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn store_reads_match_the_complete_list_across_appends_views_and_restart() {
+    on_deep_stack(store_reads_match_across_appends_views_and_restart);
 }
 
 async fn store_reads_match_across_appends_views_and_restart() {
@@ -382,8 +389,12 @@ async fn store_reads_match_the_complete_list_for_tag_only_and_untagged_sessions(
     }
 }
 
-#[tokio::test]
-async fn store_reads_match_the_complete_list_across_a_host_edit_a_crash_cut_and_a_native_cut() {
+#[test]
+fn store_reads_match_the_complete_list_across_a_host_edit_a_crash_cut_and_a_native_cut() {
+    on_deep_stack(store_reads_match_across_a_host_edit_a_crash_cut_and_a_native_cut);
+}
+
+async fn store_reads_match_across_a_host_edit_a_crash_cut_and_a_native_cut() {
     let mut pair = Pair::new();
     both!(pair, |h| h.admit().await);
     send_turn(&pair, "second", "second").await;
