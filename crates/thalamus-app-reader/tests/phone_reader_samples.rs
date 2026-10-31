@@ -1056,3 +1056,74 @@ fn a_message_whose_run_ends_first_reads_unsent_run_ended() {
         assert!(unsent["endedAtMs"].as_u64().is_some(), "{name}");
     }
 }
+
+/// One OpenCode head run's live display with two messages. Its README lists what each
+/// notice shows.
+#[test]
+fn the_display_end_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/phone-reader-display-end-v1", 52);
+}
+
+/// A stored message's live words end with `display_end`, never a gap: alone for the
+/// first message, in one notice with its own words for the second, and once more,
+/// alone, when the run finishes.
+#[test]
+fn each_message_and_the_run_end_with_display_end() {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/phone-reader-display-end-v1");
+    let notice = |n: usize| -> Vec<(serde_json::Value, String, String)> {
+        let value: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join(format!("02-display-watch.notice-{n}.json"))).unwrap(),
+        )
+        .unwrap();
+        let value = value.get("result").cloned().unwrap_or(value);
+        // A watch's first notice is the baseline, one `{seq, frame}`; later ones carry
+        // `frames`.
+        let frames = match value["frames"].as_array() {
+            Some(frames) => frames.clone(),
+            None => vec![value.clone()],
+        };
+        frames
+            .iter()
+            .map(|frame| {
+                (
+                    frame["seq"].clone(),
+                    frame["frame"]["kind"].as_str().unwrap().to_owned(),
+                    frame["frame"]["messageID"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned(),
+                )
+            })
+            .collect()
+    };
+    let kinds = |n: usize| {
+        notice(n)
+            .into_iter()
+            .map(|(_, kind, _)| kind)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(1), ["display_gap"]);
+    for n in 2..=5 {
+        assert_eq!(kinds(n), ["display"], "notice {n}");
+    }
+    assert_eq!(kinds(6), ["display_end"]);
+    assert_eq!(kinds(7), ["display", "display_end"]);
+    assert_eq!(kinds(8), ["display_end"]);
+    let first = &notice(2)[0].2;
+    let second = &notice(7)[0].2;
+    assert!(!first.is_empty() && !second.is_empty());
+    assert_ne!(first, second, "the closing sentence is its own message");
+    for n in 3..=5 {
+        assert_eq!(&notice(n)[0].2, first, "notice {n}");
+    }
+    let seqs: Vec<_> = (2..=8)
+        .flat_map(notice)
+        .map(|(seq, _, _)| seq.as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        seqs,
+        (2..=9).collect::<Vec<_>>(),
+        "frames arrive in order, none lost"
+    );
+}
