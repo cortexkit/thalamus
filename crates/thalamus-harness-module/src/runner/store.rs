@@ -39,6 +39,30 @@ pub(crate) mod transcript;
 pub(crate) mod uploads;
 pub(crate) mod window;
 
+/// The store library reports a failed transaction by its text alone. A message the
+/// harness changed under a served id must reach the runner's refusal by name, so the
+/// typed error is noted on its way out of the transaction and restored afterwards.
+fn served_change<T>(
+    seen: &std::cell::RefCell<Option<String>>,
+    result: rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    if let Err(rusqlite::Error::ToSqlConversionFailure(inner)) = &result {
+        if let Some(entries::EntryError::ServedBytesChanged { mid }) =
+            inner.downcast_ref::<entries::EntryError>()
+        {
+            *seen.borrow_mut() = Some(mid.clone());
+        }
+    }
+    result
+}
+
+fn typed_store_error(changed: Option<String>, error: cortexkit_store::StoreError) -> Error {
+    match changed {
+        Some(mid) => Box::new(entries::EntryError::ServedBytesChanged { mid }),
+        None => error.into(),
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Store {
     db: Arc<SqliteStore>,
@@ -717,7 +741,10 @@ impl Store {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let (value, appended, finished, hints) = self.db.with_conn_fenced(|tx| {
+        let changed = std::cell::RefCell::new(None);
+        let (value, appended, finished, hints) = self
+            .db
+            .with_conn_fenced(|tx| {
             let mut handle = Tx {
                 tx,
                 session_ref,
@@ -729,13 +756,14 @@ impl Store {
                 content: Some(&self.content),
                 fresh: Default::default(),
             };
-            let value = f(&mut handle)?;
+            let value = served_change(&changed, f(&mut handle))?;
             let lifetime = handle.lifetime_changed.get();
             let finished = handle.finished_runs.take();
             let hints = handle.step_hints.as_ref().map(|hints| hints.take());
             let appended = handle.flush()?;
             Ok((value, appended || lifetime, finished, hints))
-        })?;
+        })
+            .map_err(|error| typed_store_error(changed.into_inner(), error))?;
         // The transaction has committed. Queueing a hint performs no store or bus I/O.
         if let (Some(publisher), Some(mut hints)) = (publisher, hints) {
             hints.sort_by_key(crate::session_events::Notice::step_position);
@@ -827,7 +855,8 @@ impl Store {
         session_ref: &str,
         f: impl FnOnce(&Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
-        Ok(self.db.with_conn(|connection| {
+        let changed = std::cell::RefCell::new(None);
+        self.db.with_conn(|connection| {
             let tx = connection.unchecked_transaction()?;
             let handle = Tx {
                 tx: &tx,
@@ -840,8 +869,9 @@ impl Store {
                 content: Some(&self.content),
                 fresh: Default::default(),
             };
-            f(&handle)
-        })?)
+            served_change(&changed, f(&handle))
+        })
+        .map_err(|error| typed_store_error(changed.into_inner(), error))
     }
     fn finish_routing(&self, session: &str, finished: std::collections::BTreeSet<String>) {
         if let Some(relay) = self

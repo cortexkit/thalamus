@@ -1459,12 +1459,13 @@ mod tests {
                "parts":[{"id":format!("part-{mid}"),"sessionID":"ses_hosted","messageID":mid,"type":"text","text":text}]})
     }
 
-    fn page(store: &Store, session: &SessionRecord) -> rusqlite::Result<Vec<Value>> {
+    /// The lineage's entries as served, or the refusal the runner answers a read with.
+    fn page(store: &Store, session: &SessionRecord) -> Result<Vec<Value>, crate::runner::Refusal> {
         let page = store
             .snapshot(&session.key, |tx| {
                 tx.entry_page(&session.lineage, super::super::entries::PageFrom::Range(0), 50, usize::MAX)
             })
-            .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
+            .map_err(crate::runner::Refusal::from)?;
         Ok(page
             .entries
             .iter()
@@ -1472,12 +1473,12 @@ mod tests {
             .collect())
     }
 
-    fn held_bodies(store: &Store, session: &SessionRecord) -> Vec<(String, bool, bool)> {
+    fn held_bodies(store: &Store, session: &SessionRecord) -> Vec<(String, bool)> {
         store
             .snapshot(&session.key, |tx| {
                 tx.tx
-                    .prepare("SELECT mid, raw IS NOT NULL, served_unstripped FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal")?
-                    .query_map(params![session.key, session.lineage], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .prepare("SELECT mid, raw IS NOT NULL FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal")?
+                    .query_map(params![session.key, session.lineage], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect()
             })
             .unwrap()
@@ -1502,7 +1503,7 @@ mod tests {
         // The runner keeps index rows only: the harness holds both bodies.
         assert_eq!(
             held_bodies(&f.runner.store, &s),
-            vec![("m-user".into(), false, false), ("m-reply".into(), false, false)]
+            vec![("m-user".into(), false), ("m-reply".into(), false)]
         );
         assert_eq!(page(&f.runner.store, &s).unwrap(), vec![user.clone(), reply.clone()]);
 
@@ -1517,8 +1518,10 @@ mod tests {
         harness
             .execute("UPDATE part SET data=json_set(data,'$.text','edited') WHERE message_id='m-reply'", [])
             .unwrap();
-        let refused = page(&f.runner.store, &s).unwrap_err().to_string();
-        assert!(refused.contains("served_bytes_changed"), "{refused}");
+        // The refusal names the message and nothing else (no digests).
+        let refused = page(&f.runner.store, &s).unwrap_err();
+        assert_eq!(refused.code, "served_bytes_changed", "{refused:?}");
+        assert_eq!(refused.detail, Some(json!({"mid": "m-reply"})));
     }
 
     #[tokio::test]
@@ -1530,7 +1533,7 @@ mod tests {
         ingest(&f.runner.store, &s, &[user.clone(), reply.clone()], None);
         assert_eq!(
             held_bodies(&f.runner.store, &s),
-            vec![("m-user".into(), true, false), ("m-reply".into(), true, false)]
+            vec![("m-user".into(), true), ("m-reply".into(), true)]
         );
         // An older build stored and served the user message with the summary OpenCode
         // had already added when it was taken in.
@@ -1562,16 +1565,16 @@ mod tests {
                 tx.release_held(codec, None, 256)
             })
             .unwrap();
-        // The fixture's first send stored a message on the session's original lineage
-        // that this stand-in database doesn't hold: it stays held.
+        // The user message was served with its summary, so its body stays held: OpenCode
+        // may still rewrite the summary, and the digest can't restore it. The fixture's
+        // first send also stored a message this stand-in database doesn't hold.
         assert_eq!(
             batch,
-            super::super::entries::Released { next: None, released: 2, kept: 1 }
+            super::super::entries::Released { next: None, released: 1, kept: 2 }
         );
-        // The user message was served with its summary, so it keeps serving it.
         assert_eq!(
             held_bodies(&f.runner.store, &s),
-            vec![("m-user".into(), false, true), ("m-reply".into(), false, false)]
+            vec![("m-user".into(), true), ("m-reply".into(), false)]
         );
         assert_eq!(page(&f.runner.store, &s).unwrap(), vec![served, reply]);
     }

@@ -81,9 +81,6 @@ pub(crate) struct Entry {
     pub delivered_as: Option<String>,
     pub anchor_mid: Option<String>,
     pub tag_rendered: bool,
-    /// Served with the members its profile's strip list would leave out: a message
-    /// served before the list was adopted that already carried them.
-    pub served_unstripped: bool,
 }
 /// One batch of [`Tx::release_held`]: the key to continue after (`None` once every held
 /// row was visited), and how many bodies were released and kept.
@@ -126,8 +123,7 @@ pub(crate) struct Page {
 }
 
 pub(super) const COLUMNS: &str = "ordinal, mid, raw, written_at, role, parent_mid, origin,
-                      host_semantic_digest, entry_digest, run_id, delivered_as, anchor_mid, tag_rendered,
-                      served_unstripped";
+                      host_semantic_digest, entry_digest, run_id, delivered_as, anchor_mid, tag_rendered";
 const RANGE: &str = "SELECT ordinal, raw_bytes FROM harness_runner_entry
     WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal LIMIT ?4";
 const TAIL: &str = "SELECT ordinal, raw_bytes FROM harness_runner_entry
@@ -241,7 +237,6 @@ pub(super) fn extract(row: &Row<'_>) -> rusqlite::Result<Entry> {
         delivered_as: row.get(10)?,
         anchor_mid: row.get(11)?,
         tag_rendered: row.get(12)?,
-        served_unstripped: row.get(13)?,
     })
 }
 
@@ -275,11 +270,8 @@ impl Tx<'_> {
                 tracing::warn!(target: "runner", session = self.session_ref, mid = %entry.mid, "the harness no longer holds a numbered message");
                 refusal(EntryError::ContentMissing { mid: entry.mid.clone() })
             })?;
-            let served = if entry.served_unstripped {
-                stored
-            } else {
-                super::harness_content::served_message(reader.profile(), stored)
-            };
+            let served = super::harness_content::served_message(reader.profile(), &stored)
+                .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
             if super::transcript::digest(&served) != entry.entry_digest {
                 tracing::warn!(target: "runner", session = self.session_ref, mid = %entry.mid, "a numbered message changed in the harness's store; refusing to serve it");
                 return Err(refusal(EntryError::ServedBytesChanged { mid: entry.mid.clone() }));
@@ -338,8 +330,8 @@ impl Tx<'_> {
     /// after `after` (a lineage and ordinal), in key order. A body is dropped only when
     /// the harness holds the same message: its served form there, under the strip rule
     /// for that message, has the digest taken at intake. A message served with members
-    /// its strip list would leave out keeps serving them (`served_unstripped`). Bodies
-    /// the harness never stores, or whose copy there differs, stay held. Returns the key
+    /// its strip list now leaves out stays held, as do bodies the harness never stores
+    /// and bodies whose copy there differs. Returns the key
     /// to continue after, or `None` once every held row was visited, with counts.
     pub(crate) fn release_held(
         &self,
@@ -388,14 +380,19 @@ impl Tx<'_> {
             .messages(&mids)
             .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
         for (lineage, ordinal, mid, digest, stored) in &candidates {
-            let unstripped = super::harness_content::carries_stripped(reader.profile(), stored);
+            // A message served with a member its profile now strips keeps its body: the
+            // host may still rewrite that member, and a digest only detects the change,
+            // it can't restore what was served.
+            if super::harness_content::carries_stripped(reader.profile(), stored)
+                .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?
+            {
+                kept += 1;
+                tracing::info!(target: "runner", session = self.session_ref, %mid, "a message served before its strip list was adopted keeps its body");
+                continue;
+            }
             let same = found.get(mid).is_some_and(|live| {
-                let served = if unstripped {
-                    live.clone()
-                } else {
-                    super::harness_content::served_message(reader.profile(), live.clone())
-                };
-                super::transcript::digest(&served) == *digest
+                super::harness_content::served_message(reader.profile(), live)
+                    .is_ok_and(|served| super::transcript::digest(&served) == *digest)
             });
             if !same {
                 kept += 1;
@@ -403,9 +400,9 @@ impl Tx<'_> {
                 continue;
             }
             self.tx.execute(
-                "UPDATE harness_runner_entry SET raw=NULL, served_unstripped=?4
+                "UPDATE harness_runner_entry SET raw=NULL
                  WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
-                params![self.session_ref, lineage, ordinal, unstripped],
+                params![self.session_ref, lineage, ordinal],
             )?;
             released += 1;
         }
@@ -548,13 +545,9 @@ impl Tx<'_> {
             // The served form: the message without the members its profile's strip list
             // leaves out. Its digest is the one every later read is checked against.
             let codec = decoded[offset].codec;
-            let stripped = super::harness_content::carries_stripped(
-                codec.profile(),
-                decoded[offset].value,
-            )
-            .then(|| {
-                super::harness_content::served_message(codec.profile(), decoded[offset].value.clone())
-            });
+            let stripped = super::harness_content::served_message(codec.profile(), decoded[offset].value)
+                .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
+            let stripped = (&stripped != decoded[offset].value).then_some(stripped);
             let served_raw = match &stripped {
                 Some(served) => std::borrow::Cow::Owned(
                     serde_json::to_string(served)

@@ -2,11 +2,9 @@
 -- row keeps its identity, numbering, digests and size; its body is read back from the
 -- harness's own store and checked against `entry_digest`. `raw` stays only on messages
 -- the runner wrote itself that the harness never stores, and on messages not yet checked
--- against the harness (each is released once its check passes).
---
--- `served_unstripped` marks a message served before its profile's strip list was adopted
--- that already carried a listed member when the runner took it in: it keeps serving the
--- bytes it was served with, so a mid always stands for one set of served bytes.
+-- against the harness (each is released once its check passes). A message served before
+-- its profile's strip list was adopted that carried a listed member keeps its body here,
+-- since the host may still rewrite that member.
 CREATE TABLE harness_runner_entry_next (
     session_ref TEXT NOT NULL, lineage TEXT NOT NULL,
     ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
@@ -16,7 +14,6 @@ CREATE TABLE harness_runner_entry_next (
     host_semantic_digest TEXT NOT NULL, entry_digest TEXT NOT NULL,
     run_id TEXT, delivered_as TEXT, anchor_mid TEXT,
     tag_rendered INTEGER NOT NULL CHECK (tag_rendered IN (0, 1)),
-    served_unstripped INTEGER NOT NULL DEFAULT 0 CHECK (served_unstripped IN (0, 1)),
     raw_bytes INTEGER NOT NULL CHECK (raw_bytes > 0),
     raw TEXT CHECK (raw IS NULL OR length(CAST(raw AS BLOB)) = raw_bytes),
     PRIMARY KEY (session_ref, lineage, ordinal)
@@ -24,10 +21,10 @@ CREATE TABLE harness_runner_entry_next (
 INSERT INTO harness_runner_entry_next
     (session_ref, lineage, ordinal, mid, written_at, role, parent_mid, origin,
      host_semantic_digest, entry_digest, run_id, delivered_as, anchor_mid, tag_rendered,
-     served_unstripped, raw_bytes, raw)
+     raw_bytes, raw)
 SELECT session_ref, lineage, ordinal, mid, written_at, role, parent_mid, origin,
        host_semantic_digest, entry_digest, run_id, delivered_as, anchor_mid, tag_rendered,
-       0, raw_bytes, raw
+       raw_bytes, raw
 FROM harness_runner_entry;
 DROP TABLE harness_runner_entry;
 ALTER TABLE harness_runner_entry_next RENAME TO harness_runner_entry;

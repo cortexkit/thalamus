@@ -441,6 +441,24 @@ impl Refusal {
 }
 impl From<Error> for Refusal {
     fn from(error: Error) -> Self {
+        // A message the harness changed under a served id is refused by name, with only
+        // its id, so the caller reads it again under a new lineage instead of retrying.
+        let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error.as_ref());
+        while let Some(current) = source {
+            if let Some(store::entries::EntryError::ServedBytesChanged { mid }) =
+                current.downcast_ref::<store::entries::EntryError>()
+            {
+                return Self::new(
+                    errors::SERVED_BYTES_CHANGED,
+                    "a message changed in the harness's store since it was served",
+                    serde_json::to_value(errors::ServedBytesChangedDetail::new(mid.clone())).ok(),
+                );
+            }
+            source = match current.downcast_ref::<rusqlite::Error>() {
+                Some(rusqlite::Error::ToSqlConversionFailure(inner)) => Some(inner.as_ref()),
+                _ => current.source(),
+            };
+        }
         Self::transient(&error.to_string())
     }
 }

@@ -39,35 +39,19 @@ pub(crate) trait HarnessContent: Send + Sync {
     fn profile(&self) -> &'static str;
 }
 
-/// A message's served form under `profile`'s strip list: the stored message without the
-/// members the harness adds after the fact for its own bookkeeping.
-///
-/// `opencode-aisdk` lists one member: OpenCode 1 adds the files a turn changed to that
-/// turn's user message (`info.summary`) when the turn ends (`session/summary.ts`), and
-/// never sends it to the model. Every other profile lists nothing, so any change to a
-/// stored message there is refused rather than guessed at.
-pub(crate) fn served_message(profile: &str, mut message: Value) -> Value {
-    strip(profile, &mut message);
-    message
+/// A message's served form under `profile`'s strip list (the contract's
+/// `served_bytes::served_body` for a message ingested since the list was adopted): the
+/// stored message without the members the harness adds after the fact for its own
+/// bookkeeping. A profile the contract doesn't name is refused, so a session is never
+/// rebuilt by the wrong rule.
+pub(crate) fn served_message(profile: &str, message: &Value) -> Result<Value, String> {
+    cortexkit_role_llm_runner::served_bytes::served_body(profile, message, true)
+        .map_err(|error| error.to_string())
 }
 
 /// Whether `message` carries a member `profile`'s strip list leaves out.
-pub(crate) fn carries_stripped(profile: &str, message: &Value) -> bool {
-    let mut copy = message.clone();
-    strip(profile, &mut copy)
-}
-
-fn strip(profile: &str, message: &mut Value) -> bool {
-    match profile {
-        "opencode-aisdk" => {
-            let info = &mut message["info"];
-            info["role"] == "user"
-                && info
-                    .as_object_mut()
-                    .is_some_and(|info| info.remove("summary").is_some())
-        }
-        _ => false,
-    }
+pub(crate) fn carries_stripped(profile: &str, message: &Value) -> Result<bool, String> {
+    Ok(served_message(profile, message)? != *message)
 }
 
 /// Open readers, one per session, so a read doesn't reopen the harness's database.
@@ -215,14 +199,15 @@ mod tests {
     #[test]
     fn the_opencode_strip_list_leaves_out_only_a_user_messages_summary() {
         let user = json!({"info": {"id": "m1", "role": "user", "summary": {"diffs": []}}, "parts": []});
-        let served = served_message("opencode-aisdk", user.clone());
+        let served = served_message("opencode-aisdk", &user).unwrap();
         assert_eq!(served, json!({"info": {"id": "m1", "role": "user"}, "parts": []}));
-        assert!(carries_stripped("opencode-aisdk", &user));
+        assert!(carries_stripped("opencode-aisdk", &user).unwrap());
         // An assistant's summary flag is model-visible bookkeeping OpenCode set itself.
         let assistant = json!({"info": {"id": "m2", "role": "assistant", "summary": true}, "parts": []});
-        assert_eq!(served_message("opencode-aisdk", assistant.clone()), assistant);
-        assert!(!carries_stripped("opencode-aisdk", &assistant));
-        // Other profiles strip nothing.
-        assert_eq!(served_message("pi", user.clone()), user);
+        assert_eq!(served_message("opencode-aisdk", &assistant).unwrap(), assistant);
+        assert!(!carries_stripped("opencode-aisdk", &assistant).unwrap());
+        // Other profiles strip nothing, and a profile the contract doesn't name is refused.
+        assert_eq!(served_message("pi", &user).unwrap(), user);
+        assert!(served_message("unknown-profile", &user).is_err());
     }
 }
