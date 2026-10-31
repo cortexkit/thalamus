@@ -489,7 +489,10 @@ impl Runner {
     ) -> Result<String, Refusal> {
         let mode = request.mode().map_err(Refusal::invalid)?;
         let reference = binding.session_ref()?;
-        let Some(session) = self.owned_or_app_reader(binding)? else {
+        // The role gate already admitted this caller for `session.history` (the owner,
+        // Thalamus's app reader, or the session's compaction provider), as it does for
+        // `session.read`.
+        let Some(session) = self.session(&reference)? else {
             return Ok(serde_json::to_string(&HistoryPage::no_lineage()).expect("page is JSON"));
         };
         let session = self

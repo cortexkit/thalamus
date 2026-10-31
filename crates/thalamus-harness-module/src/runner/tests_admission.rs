@@ -206,6 +206,10 @@ async fn provider_reads_only(harness: &str) {
             .await
             .unwrap();
     assert_eq!(resolved["content"], "hello there");
+    // The provider expands ranges below the cut through the host's own history.
+    h.f.call(&binding, "session.history", json!({"limit": 1}))
+        .await
+        .expect("the recorded provider must read the host's history");
     for (method, params) in [
         ("session.send", send("forbidden", "provider-send")),
         ("session.baseline", json!({})),
