@@ -52,6 +52,10 @@ CORPUS_REPLAYS = {
     # THALAMUS_DRYRUN_STORE and THALAMUS_DRYRUN_HEADS: copies of a live harness store and of
     # its heads' OpenCode databases, which exist only on the machine that runs those heads.
     "thalamus-harness-module runner::tests::nocopy_dryrun::dry_run_no_copy_on_a_store_copy",
+    # THALAMUS_EXPORT_STORE (a copy of a live harness store), THALAMUS_EXPORT_SESSION,
+    # THALAMUS_EXPORT_LINEAGE and THALAMUS_EXPORT_OUT: a session's head and reads exported
+    # from that copy, for a provider rehearsing on the live session.
+    "thalamus-harness-module runner::tests::export_reads::export_reads_from_a_store_copy",
 }
 
 # Ignored lib tests that drive a real third-party program CI doesn't install. Each reads
