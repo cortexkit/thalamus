@@ -48,10 +48,11 @@ test("attach_replay_orders_controls_before_display_reset_and_absolute_parts", as
     { type: "text_delta", mid: "assistant-entry", part: "0", delta: "Hello" },
     { type: "reasoning_delta", mid: "assistant-entry", part: "2", delta: "Thinking" },
   ]);
+  const replayed = r.frames().filter((item) => item.kind === "control").length;
   r.posts.length = 0;
   r.events.attach();
   await r.drain();
-  assert.equal(r.frames().filter((item) => item.kind === "control").length, 2,
+  assert.equal(r.frames().filter((item) => item.kind === "control").length, replayed,
     "replaying must not add controls to the next replay");
   r.events.close();
 });
@@ -155,17 +156,66 @@ test("messages_wait_for_persisted_ids_without_matching_equal_text", async () => 
   r.events.messageStart({ message: reply });
   update(r.events, reply, 0, "reply");
   await r.drain();
-  assert.deepEqual(types(r.frames()), []);
+  // Live text never waits for an id; the controls do.
+  assert.deepEqual(types(r.frames()), ["text_delta"]);
+  const live = r.frames()[0].event.live_id;
+  assert.match(live, /^live-/);
+  assert.equal(r.frames()[0].event.mid, undefined);
   r.events.bind(second, "second");
   r.events.turnEnd({ message: reply, messageEntryId: "reply" });
   await r.drain();
-  assert.deepEqual(types(r.frames()), [], "later ids cannot reorder earlier messages");
+  assert.deepEqual(types(r.frames()), ["text_delta"], "later ids cannot reorder earlier messages");
   r.ids.set(first, "first");
   r.events.turnEnd({ message: reply, messageEntryId: "reply" });
   await r.drain();
   assert.deepEqual(r.frames().filter((item) => item.event.mid).map((item) => item.event.mid),
-    ["first", "first", "second", "second", "reply", "reply"]);
+    ["first", "first", "second", "second", "reply"]);
+  assert.deepEqual(r.frames().at(-1).event, { type: "message_started", mid: "reply", live_id: live });
   assert.throws(() => r.events.bind(first, "different"), /pi_message_identity_changed/);
+  r.events.close();
+});
+
+test("a_reply_streams_under_a_live_id_until_stored_across_pis_start_and_end_objects", async () => {
+  const r = rig();
+  const start = assistant(), partial = assistant(), final = assistant();
+  r.events.agentStart();
+  r.events.messageStart({ message: start });
+  update(r.events, partial, 0, "Hel");
+  update(r.events, partial, 0, "lo");
+  r.events.messageEnd({ message: final });
+  await r.drain();
+  const deltas = r.frames().filter((item) => item.kind === "display");
+  assert.deepEqual(deltas.map(({ event }) => event.delta), ["Hel", "lo"]);
+  const live = deltas[0].event.live_id;
+  assert.match(live, /^live-/);
+  assert.ok(deltas.every(({ event }) => event.live_id === live && event.mid === undefined));
+  assert.equal(r.frames().some((item) => item.kind === "control"), false, "no control before the id");
+  // Pi stores the final object; its id turns up at the next event.
+  r.ids.set(final, "reply-entry");
+  r.events.toolStart({ toolCallId: "call", toolName: "read", args: {} }, {});
+  await r.drain();
+  const controls = r.frames().filter((item) => item.kind === "control").map(({ event }) => event);
+  assert.deepEqual(controls.slice(0, 2), [
+    { type: "message_started", mid: "reply-entry", live_id: live },
+    { type: "message_finished", mid: "reply-entry" },
+  ]);
+  assert.equal(controls[2].type, "tool_started");
+  assert.equal(controls[2].mid, "reply-entry");
+  r.events.close();
+});
+
+test("a_reply_pi_never_stores_ends_with_a_reset_and_reports_nothing", async () => {
+  const r = rig(), message = assistant();
+  r.events.agentStart();
+  r.events.messageStart({ message });
+  update(r.events, message, 0, "partial");
+  r.events.messageEnd({ message });
+  r.events.agentSettled({ aborted: true }, {});
+  await r.drain();
+  assert.deepEqual(types(r.frames()), ["text_delta", "display_reset"]);
+  assert.equal(r.frames().some((item) => item.kind === "control"), false);
+  // The next run starts cleanly.
+  r.events.agentStart();
   r.events.close();
 });
 
