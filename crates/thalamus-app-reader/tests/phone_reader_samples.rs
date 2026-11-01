@@ -1247,3 +1247,59 @@ fn pi_live_text_moves_from_its_live_id_to_the_stored_message() {
         );
     }
 }
+
+/// The corrected Pi page set. Its README lists what each file shows and what changed
+/// from v1.
+#[test]
+fn the_pi_runner_page_samples_v2_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/runner-pages-pi-v2", 8);
+}
+
+/// In both v2 streams, core's run starts before the reply streams and ends after the
+/// reply finishes. A reader that didn't ask for live ids sees no `live_id` at all; one
+/// that asked gets the reply's words under one, then `message_started` naming it.
+#[test]
+fn pi_runs_bracket_their_reply_and_live_ids_reach_only_readers_that_asked() {
+    use cortexkit_role_llm_runner::live::LiveEvent;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/runner-pages-pi-v2");
+    let frames = |name: &str| -> Vec<serde_json::Value> {
+        serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap()
+    };
+    let at = |stream: &[serde_json::Value], test: &dyn Fn(&serde_json::Value) -> bool| {
+        stream.iter().position(|frame| test(&frame["event"]))
+    };
+    for (name, opted) in [
+        ("07-subscribe-live-ids.json", true),
+        ("08-subscribe-plain.json", false),
+    ] {
+        let stream = frames(name);
+        for frame in &stream {
+            if let Some(event) = frame.get("event") {
+                LiveEvent::decode_strict(event).unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            }
+        }
+        let run_start = at(&stream, &|e| e["type"] == "run_started").expect("run_started");
+        let run_end = at(&stream, &|e| e["type"] == "run_finished").expect("run_finished");
+        let first_text = at(&stream, &|e| e["type"] == "text_delta").expect("live text");
+        let reply_end = stream
+            .iter()
+            .rposition(|frame| frame["event"]["type"] == "message_finished")
+            .expect("the reply's message_finished");
+        assert!(
+            run_start < first_text && reply_end < run_end,
+            "{name}: the run doesn't bracket its reply"
+        );
+        let live_ids = stream
+            .iter()
+            .filter(|frame| frame["event"].get("live_id").is_some())
+            .count();
+        if opted {
+            assert!(live_ids >= 2, "{name}: no live text under a live id");
+        } else {
+            assert_eq!(
+                live_ids, 0,
+                "{name}: a reader that didn't ask got a live id"
+            );
+        }
+    }
+}
