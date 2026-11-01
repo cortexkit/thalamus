@@ -292,7 +292,16 @@ impl Runner {
         // keeps today's place, after the page's controls.
         let controls: Vec<(Option<u64>, Value)> = result
             .into_iter()
-            .map(|mut event| (take_order(&mut event), event))
+            .map(|mut event| {
+                // A `message_started` names the `live_id` its words streamed under only to
+                // a subscriber that asked for live ids (runner contract `live_ids`).
+                if !subscription.live_ids {
+                    if let Some(event) = event.get_mut("event").and_then(Value::as_object_mut) {
+                        event.remove("live_id");
+                    }
+                }
+                (take_order(&mut event), event)
+            })
             .collect();
         let mut displays: Vec<(u64, Value)> = Vec::new();
         if replay_done && !subscription.invalidated {
@@ -1497,7 +1506,7 @@ mod display_state_tests {
         assert_eq!(
             seen(f.runner.poll(&mut plain).unwrap()),
             vec![
-                json!(["message_started", "reply", "live-1", null]),
+                json!(["message_started", "reply", null, null]),
                 json!(["text_delta", "reply", null, "Hello"]),
                 json!(["message_finished", "reply", null, null]),
             ]

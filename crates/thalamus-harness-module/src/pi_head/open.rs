@@ -241,8 +241,15 @@ impl Endpoint {
         value: Value,
     ) -> Result<Value, &'static str> {
         match path {
-            shim_v4::PI_PUSH_CLAIM | shim_v4::PI_PUSH_LANDED => {
-                return self.push(reference, session, path, &value)
+            shim_v4::PI_PUSH_CLAIM => return self.push(reference, session, path, &value),
+            // Pi has no event stream the runner follows, so the reports that can start or
+            // end a run make it look again, as a state report does: a landed delivery,
+            // and each batch of stored entries (a prompt's entry starts its run, a final
+            // answer's entry ends it).
+            shim_v4::PI_PUSH_LANDED => {
+                let landed = self.push(reference, session, path, &value)?;
+                self.runner.host_reported(reference).await;
+                return Ok(landed);
             }
             shim_v4::PI_STATE => return self.state(reference, session, &value).await,
             shim_v4::PI_MODEL => return self.model(reference, &value).await,
@@ -253,6 +260,11 @@ impl Endpoint {
                 return self.runner.pi_cut_dispatch(reference, path, value).await
             }
             shim_v4::WATCH => {}
+            shim_v4::BATCH => {
+                let stored = self.transport.request(reference, path, value).await?;
+                self.runner.host_reported(reference).await;
+                return Ok(stored);
+            }
             _ => return self.transport.request(reference, path, value).await,
         }
         let record = self

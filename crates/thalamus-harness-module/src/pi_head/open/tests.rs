@@ -774,9 +774,11 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
         .unwrap_or_else(|refusal| panic!("subscribe refused: {refusal:?}"));
     let mark = events.len();
     // Core's send shape for a head: send_id, prompt and model, in the default delivery.
+    // The stand-in model answers this turn slowly, in two pieces, as a real one does, so
+    // the turn's run start, lifecycle and live text spread out the way they do live.
     let sent = call(
         "session.send",
-        json!({"send_id": "core-send", "prompt": "CORE_TURN",
+        json!({"send_id": "core-send", "prompt": "CORE_TURN SLOW_TURN",
             "model": {"provider": "probe", "model": "probe"}}),
     )
     .await;
@@ -904,9 +906,8 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     assert!(
         plain_frames
             .iter()
-            .all(|frame| frame["event"].get("live_id").is_none()
-                || frame["event"]["type"] == "message_started"),
-        "a reader that didn't ask got live-id text: {plain_frames:?}"
+            .all(|frame| frame["event"].get("live_id").is_none()),
+        "a reader that didn't ask got a live id: {plain_frames:?}"
     );
     let plain_words: String = plain_frames
         .iter()
@@ -930,6 +931,20 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
         assert!(
             reply_end < run_end,
             "the run ended before its reply: {frames:?}"
+        );
+        // Core's run starts when its prompt lands, before the reply streams.
+        let run_start = frames
+            .iter()
+            .rposition(|frame| frame["event"]["type"] == "run_started")
+            .unwrap_or_else(|| panic!("no run_started: {frames:?}"));
+        let reply_start = position(frames, &|e| {
+            e["type"] == "message_started" && e["mid"] == reply
+        })
+        .unwrap();
+        let first_text = position(frames, &|e| e["type"] == "text_delta").unwrap_or(reply_start);
+        assert!(
+            run_start < reply_start.min(first_text),
+            "the run started after its reply streamed: {frames:?}"
         );
         let cursors: Vec<(u64, u64)> = frames
             .iter()

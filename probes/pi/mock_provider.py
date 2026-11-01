@@ -5,6 +5,7 @@ Pi's `openai-completions` API streams `/v1/chat/completions` requests. This serv
 every request body it receives, so a probe can count model calls and read exactly what Pi
 sent, and answers from markers in the newest user text:
 
+- `SLOW_TURN`: the plain-text answer comes after half a second, in two pieces 0.3 s apart.
 - `TOOL_TURN`: while the newest message is that user text, the answer is a `bash` tool call
   (`printf PROBE_TOOL`); once a tool result follows it the answer is plain text `PROBE_DONE`.
 - `GATE_DENY`: as `TOOL_TURN`, but the command prints `PROBE_GATE`, which the probe
@@ -24,6 +25,7 @@ probe act while a turn is provably in flight. Nothing here contacts a real model
 Run directly to serve on an ephemeral port (printed on stdout); probe.py imports it instead.
 """
 import json
+import time
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -104,9 +106,25 @@ class Mock(BaseHTTPRequestHandler):
                 "index": 0, "id": "call_probe_%d" % len(Mock.requests), "type": "function",
                 "function": {"name": "bash", "arguments": json.dumps({"command": command})}}]}
             finish = "tool_calls"
+        # `SLOW_TURN` answers like a real model: after a pause, its text in two pieces
+        # with a gap, so the host's lifecycle and live text spread over the turn.
+        slow = "SLOW_TURN" in newest_user and isinstance(delta.get("content"), str)
+        if slow:
+            time.sleep(0.5)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if slow:
+            text = delta["content"]
+            first = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1, "model": "probe",
+                     "choices": [{"index": 0, "delta": {**delta, "content": text[:6]}, "finish_reason": None}]}
+            try:
+                self.wfile.write(("data: " + json.dumps(first) + "\n\n").encode())
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            time.sleep(0.3)
+            delta = {"content": text[6:]}
         chunk = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1, "model": "probe",
                  "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
         end = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1, "model": "probe",
