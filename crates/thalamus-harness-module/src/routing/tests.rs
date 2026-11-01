@@ -231,7 +231,8 @@ async fn exhausted_maps_all_windows_and_optional_reset() {
         .into_iter()
         .enumerate()
     {
-        let mut report = json!({"account_id":"a","outcome":"exhausted","window":window,"resets_at":9000});
+        let mut report =
+            json!({"account_id":"a","outcome":"exhausted","window":window,"resets_at":9000});
         if let Some(pool) = pool {
             report["pool"] = json!(pool);
         }

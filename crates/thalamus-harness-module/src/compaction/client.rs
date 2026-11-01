@@ -20,7 +20,10 @@ pub enum Error {
     Invalid(String),
     /// The provider refused the request itself as invalid (`invalid_params`). Sending
     /// the same request again can't change that, so callers stop retrying it.
-    Refused { code: String, message: String },
+    Refused {
+        code: String,
+        message: String,
+    },
 }
 
 /// A compaction route: under the session's scope when it has one, otherwise

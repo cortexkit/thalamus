@@ -457,7 +457,11 @@ async fn a_steer_during_a_running_step_waits_for_the_assistant_before_it() {
         .await
         .unwrap();
     // The plugin reports the finished steer on its own: the assistant is still running.
-    let ack = h.f.runner.batch(&key, batch(vec![message(&user)])).await.unwrap();
+    let ack =
+        h.f.runner
+            .batch(&key, batch(vec![message(&user)]))
+            .await
+            .unwrap();
     assert!(
         ack.assigned.is_empty(),
         "the steer took an ordinal while the assistant before it was still running: {:?}",

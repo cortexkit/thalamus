@@ -124,9 +124,10 @@ const DEADLINE_FIELD: &str = "expires_at_ms";
 /// with an absent value meaning `queue`.
 fn field_digests(object: &Map<String, Value>) -> Result<BTreeMap<String, String>, Refusal> {
     let mut fields = BTreeMap::new();
-    for (name, value) in object.iter().filter(|(k, v)| {
-        !matches!(k.as_str(), "send_id" | DEADLINE_FIELD) && !v.is_null()
-    }) {
+    for (name, value) in object
+        .iter()
+        .filter(|(k, v)| !matches!(k.as_str(), "send_id" | DEADLINE_FIELD) && !v.is_null())
+    {
         fields.insert(name.clone(), digest(name, value)?);
     }
     if !fields.contains_key("delivery") {

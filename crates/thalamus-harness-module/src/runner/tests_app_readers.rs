@@ -10,7 +10,12 @@ fn ordered(id: &str, modes: Value) -> Value {
 async fn reads(f: &Fixture, caller: &Binding) -> Vec<Result<(), String>> {
     let mut out = Vec::new();
     for method in ["session.read", "session.head", "session.history"] {
-        out.push(f.call(caller, method, json!({})).await.map(|_| ()).map_err(|e| e.code));
+        out.push(
+            f.call(caller, method, json!({}))
+                .await
+                .map(|_| ())
+                .map_err(|e| e.code),
+        );
     }
     out
 }
@@ -40,10 +45,20 @@ async fn readers_restrict_session_reads_to_listed_modules() {
     assert!(all_ok(&reads(&f, &owner()).await));
     assert!(all_ok(&reads(&f, &binding_as("occipital")).await));
     assert!(all_refused(&reads(&f, &binding_as("aft")).await));
-    assert!(all_refused(&reads(&f, &binding_as("magic-context")).await), "a sender reads only when listed");
-    assert!(all_refused(&reads(&f, &binding_as(crate::MODULE_ID)).await), "Thalamus's own reader reads only when listed");
+    assert!(
+        all_refused(&reads(&f, &binding_as("magic-context")).await),
+        "a sender reads only when listed"
+    );
+    assert!(
+        all_refused(&reads(&f, &binding_as(crate::MODULE_ID)).await),
+        "Thalamus's own reader reads only when listed"
+    );
     let refused = f
-        .call(&binding_as("occipital"), "session.send", ordered("app-1", json!(["steer"])))
+        .call(
+            &binding_as("occipital"),
+            "session.send",
+            ordered("app-1", json!(["steer"])),
+        )
         .await
         .unwrap_err();
     assert_eq!(refused.code, "scope_owner_mismatch");
@@ -71,7 +86,12 @@ async fn without_readers_admission_is_unchanged() {
 async fn malformed_readers_are_refused_by_name() {
     let f = fixture();
     let before = f.sessions_written();
-    for readers in [json!(null), json!("occipital"), json!([1]), json!(["a", "a"])] {
+    for readers in [
+        json!(null),
+        json!("occipital"),
+        json!([1]),
+        json!(["a", "a"]),
+    ] {
         let mut first = send("hello", "first");
         let mut plan = worker_plan();
         plan["readers"] = readers;
@@ -95,7 +115,11 @@ async fn a_deferred_refresh_names_its_senders_and_readers_at_acceptance() {
     let reference = owner().session_ref().unwrap();
     f.observe(&reference).await;
     let refused = f
-        .call(&binding_as("occipital"), "session.send", ordered("app-1", json!(["steer"])))
+        .call(
+            &binding_as("occipital"),
+            "session.send",
+            ordered("app-1", json!(["steer"])),
+        )
         .await
         .unwrap_err();
     assert_eq!(refused.code, "scope_owner_mismatch");
@@ -111,11 +135,21 @@ async fn a_deferred_refresh_names_its_senders_and_readers_at_acceptance() {
         .await
         .unwrap();
     assert_eq!(reply["applies_from_next_run"], false, "{reply}");
-    let baseline = f.call(&owner(), "session.baseline", json!({})).await.unwrap();
-    assert_eq!(baseline["baseline"]["applied_generation"], 0, "the change is still pending");
-    f.call(&binding_as("occipital"), "session.send", ordered("app-1", json!(["steer"])))
+    let baseline = f
+        .call(&owner(), "session.baseline", json!({}))
         .await
         .unwrap();
+    assert_eq!(
+        baseline["baseline"]["applied_generation"], 0,
+        "the change is still pending"
+    );
+    f.call(
+        &binding_as("occipital"),
+        "session.send",
+        ordered("app-1", json!(["steer"])),
+    )
+    .await
+    .unwrap();
     assert!(all_ok(&reads(&f, &binding_as("occipital")).await));
     assert!(all_refused(&reads(&f, &binding_as(crate::MODULE_ID)).await));
 }

@@ -2045,22 +2045,21 @@ async fn a_setup_the_provider_refuses_as_invalid_is_not_resent() {
             .count()
     };
     let before = setups();
-    let refused = h
-        .f
-        .runner
-        .batch(
-            &h.session_ref(),
-            Batch {
-                lineage: session.lineage,
-                base: None,
-                messages: vec![],
-                steps: vec![],
-                refusal: None,
-                resync: Some(json!({"reason":"removed","messages":values})),
-            },
-        )
-        .await
-        .unwrap_err();
+    let refused =
+        h.f.runner
+            .batch(
+                &h.session_ref(),
+                Batch {
+                    lineage: session.lineage,
+                    base: None,
+                    messages: vec![],
+                    steps: vec![],
+                    refusal: None,
+                    resync: Some(json!({"reason":"removed","messages":values})),
+                },
+            )
+            .await
+            .unwrap_err();
     assert_eq!(refused, "compaction_setup_failed");
     assert_eq!(setups(), before + 1, "the refused Setup was sent once");
     let mut failed = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
@@ -2084,9 +2083,17 @@ async fn a_setup_the_provider_refuses_as_invalid_is_not_resent() {
     h.f.call(&owner(), "session.send", send("next turn", "second"))
         .await
         .unwrap();
-    assert_eq!(setups(), before + 2, "the next send didn't call Setup again");
+    assert_eq!(
+        setups(),
+        before + 2,
+        "the next send didn't call Setup again"
+    );
     let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
-    assert!(session.setup_failure.is_none(), "{:?}", session.setup_failure);
+    assert!(
+        session.setup_failure.is_none(),
+        "{:?}",
+        session.setup_failure
+    );
 }
 
 /// A cut's Setup the provider refuses is sent once, never again within the same send,
@@ -2114,26 +2121,33 @@ async fn a_refused_cut_setup_is_called_again_at_the_next_send() {
     h.step().await;
     let refused = setups();
     assert_eq!(refused, before + 1, "the cut's Setup was not called");
-    let prepared: Value = h
-        .f
-        .runner
-        .store
-        .snapshot(&key, |tx| tx.prepared_cut::<Value>())
-        .unwrap()
-        .unwrap();
+    let prepared: Value =
+        h.f.runner
+            .store
+            .snapshot(&key, |tx| tx.prepared_cut::<Value>())
+            .unwrap()
+            .unwrap();
     assert_eq!(
         prepared["session"]["setup_failure"]["reason"], "provider_refused",
         "{prepared}"
     );
     h.step().await;
     h.step().await;
-    assert_eq!(setups(), refused, "a refused cut Setup was resent within the send");
+    assert_eq!(
+        setups(),
+        refused,
+        "a refused cut Setup was resent within the send"
+    );
     *h.mc.refuse_setup.lock().unwrap() = None;
     h.f.call(&owner(), "session.send", send("next turn", "second"))
         .await
         .unwrap();
     h.step().await;
-    assert_eq!(setups(), refused + 1, "the next send didn't call the cut's Setup again");
+    assert_eq!(
+        setups(),
+        refused + 1,
+        "the next send didn't call the cut's Setup again"
+    );
     assert_eq!(
         h.f.runner.head(&owner(), &json!({})).await.unwrap()["first_ordinal"],
         1,
@@ -2391,7 +2405,12 @@ async fn a_window_state_built_across_a_cut_carries_that_cuts_checkpoint() {
     resume.send(()).unwrap();
     let (_, state) = build.await.unwrap();
     assert_eq!(state.fields["lineage"], activated["lineage"]);
-    assert_eq!(state.fields["checkpoint"], json!(checkpoint), "{:?}", state.fields);
+    assert_eq!(
+        state.fields["checkpoint"],
+        json!(checkpoint),
+        "{:?}",
+        state.fields
+    );
 }
 
 /// A cut's Setup the provider doesn't answer is called once per send, not on every view
@@ -2422,13 +2441,21 @@ async fn an_unavailable_cut_setup_is_called_once_per_send() {
     h.deliver(&view).await;
     h.step().await;
     h.step().await;
-    assert_eq!(setups(), failed, "an unavailable cut Setup was called again within the send");
+    assert_eq!(
+        setups(),
+        failed,
+        "an unavailable cut Setup was called again within the send"
+    );
     h.mc.unavailable_setup.store(false, Ordering::SeqCst);
     h.f.call(&owner(), "session.send", send("next turn", "second"))
         .await
         .unwrap();
     h.step().await;
-    assert_eq!(setups(), failed + 1, "the next send didn't call the cut's Setup again");
+    assert_eq!(
+        setups(),
+        failed + 1,
+        "the next send didn't call the cut's Setup again"
+    );
     assert_eq!(
         h.f.runner.head(&owner(), &json!({})).await.unwrap()["first_ordinal"],
         1,
