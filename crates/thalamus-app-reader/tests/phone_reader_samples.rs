@@ -1167,3 +1167,83 @@ fn a_resend_under_the_same_id_lands_once_and_refusals_carry_their_class() {
         1500
     );
 }
+
+/// A Pi head's runner replies, recorded from real Pi 1.4.0. Its README lists what each
+/// file shows.
+#[test]
+fn the_pi_runner_page_samples_are_complete_and_their_checksums_verify() {
+    verify_published_set("test-vectors/runner-pages-pi-v1", 8);
+}
+
+/// A reader that asks for live ids gets a Pi reply's words under a `live_id` before
+/// Pi stores it, then the `message_started` naming that `live_id` and the stored
+/// `mid`; a reader that didn't ask gets no `live_id` text, and the words under the
+/// stored `mid` after it. Every frame decodes as a contract event, and cursors rise.
+#[test]
+fn pi_live_text_moves_from_its_live_id_to_the_stored_message() {
+    use cortexkit_role_llm_runner::live::LiveEvent;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-vectors/runner-pages-pi-v1");
+    let frames = |name: &str| -> Vec<serde_json::Value> {
+        serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap()
+    };
+    for name in ["07-subscribe-live-ids.json", "08-subscribe-plain.json"] {
+        let stream = frames(name);
+        for frame in &stream {
+            if let Some(event) = frame.get("event") {
+                LiveEvent::decode_strict(event).unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            }
+        }
+        let cursors: Vec<(u64, u64)> = stream
+            .iter()
+            .filter_map(|frame| {
+                Some((
+                    frame["cursor"]["wal_seq"].as_u64()?,
+                    frame["cursor"]["sub_index"].as_u64()?,
+                ))
+            })
+            .collect();
+        assert!(
+            cursors.windows(2).all(|pair| pair[0] < pair[1]),
+            "{name}: cursors went back"
+        );
+    }
+    let opted = frames("07-subscribe-live-ids.json");
+    let mut moved = 0;
+    for (at, frame) in opted.iter().enumerate() {
+        let event = &frame["event"];
+        if event["type"] != "text_delta" {
+            continue;
+        }
+        let live_id = event["live_id"]
+            .as_str()
+            .expect("live text is keyed by live_id");
+        assert!(event.get("mid").is_none(), "{event}");
+        let started = opted[at..]
+            .iter()
+            .find(|later| {
+                later["event"]["type"] == "message_started" && later["event"]["live_id"] == live_id
+            })
+            .expect("a message_started names the live_id after its words");
+        assert!(started["event"]["mid"].is_string());
+        moved += 1;
+    }
+    assert!(moved >= 1, "no live text in the opted-in stream");
+    let plain = frames("08-subscribe-plain.json");
+    for (at, frame) in plain.iter().enumerate() {
+        let event = &frame["event"];
+        if event["type"] != "text_delta" {
+            continue;
+        }
+        assert!(event.get("live_id").is_none(), "{event}");
+        let mid = event["mid"]
+            .as_str()
+            .expect("plain live text is keyed by mid");
+        assert!(
+            plain[..at]
+                .iter()
+                .any(|earlier| earlier["event"]["type"] == "message_started"
+                    && earlier["event"]["mid"] == mid),
+            "plain words came before their message_started"
+        );
+    }
+}
