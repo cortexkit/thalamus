@@ -827,7 +827,7 @@ the member, before any send is recorded. There is no generic fallback to `queue`
 | `message_senders` | served | A sent user message's display row names the sending module and the send's `client_message_id` from its `message_started` on. The OpenCode runner names a send's message before OpenCode writes it, and holds every user message's start until the message is stored. On Pi, a user message's start also waits for the extension to report which delivery wrote it |
 | `live_ids` | served on Pi | Pi names a message only when it stores it, so its live text goes out under a `live_id` until then, to a subscriber that asks with `live_ids: true`; `message_started` names both ids. A subscriber that doesn't ask gets the words under the stored `mid` once known. OpenCode names every message at creation, so its runner refuses the ask by name |
 | `model_view` | later | Served with the views wiring; `view: model` currently refuses naming `view` |
-| `steer` | served | Native OpenCode steer |
+| `steer` | served | Native OpenCode steer. On Pi, which names an entry only when it stores it, the steer goes to the extension as a delivery it claims and hands to Pi as a steer |
 | `queue` | served | Next idle turn |
 | `interrupt` | served | Durable send, cancellation, next turn |
 | `plans` | served | Frozen scoped tools/system text and named senders/templates |

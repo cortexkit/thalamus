@@ -302,6 +302,9 @@ pub const GROUPS_PI: &[&str] = &[
     // runner holds that start until Pi has stored the message and the extension has
     // reported which delivery, if any, wrote it.
     groups::MESSAGE_SENDERS,
+    // A steer joins the running turn: Pi takes it as a delivery its extension claims
+    // and hands to Pi's model loop as a steer.
+    groups::STEER,
 ];
 pub const OPS_PI: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -325,7 +328,6 @@ pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[
     (groups::MESSAGE_CHECKPOINT, "H12/H13"),
     (groups::SESSION_CHANGE, "H20a/H20b"),
     (groups::RUN_CANCEL_BY_INTERRUPT, "H9a/H14"),
-    (groups::STEER, "H14"),
     (groups::INTERRUPT, "H9a/H14"),
 ];
 

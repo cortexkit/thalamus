@@ -514,6 +514,12 @@ impl Host for PiHeadHost {
         )
     }
 
+    /// Pi assigns an entry's id only when it appends it, so a steer can't have its ids
+    /// reserved: it goes to the extension as a push, like any delivery.
+    fn steer_handoff(&self) -> crate::runner::host::SteerHandoff {
+        crate::runner::host::SteerHandoff::Delivered
+    }
+
     async fn prepare_ids(
         &self,
         key: &str,

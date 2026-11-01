@@ -1309,6 +1309,25 @@ impl Runner {
                     .as_deref()
                     .and_then(|prompt| Self::delivery_request(&session, send, prompt))
                 {
+                    let host = self.host_for(&session)?.clone();
+                    if host.steer_handoff() == host::SteerHandoff::Delivered {
+                        // The host claims the delivery before its model loop sees it, so a
+                        // steer requeued meanwhile (its run ended) is withdrawn, never
+                        // handed. Once offered, it is not offered again.
+                        if self
+                            .session_io(session_ref, guard, host.deliver(&session.key, request))
+                            .await?
+                            .is_ok()
+                        {
+                            if let Some(order) = send.ordered.as_mut() {
+                                order.staged = true;
+                            }
+                            self.store
+                                .write(session_ref, |tx| tx.put_send(&send.send_id, send))?;
+                            changed_sends.push(index);
+                        }
+                        continue;
+                    }
                     if let Ok(receipt) = self
                         .session_io(
                             session_ref,

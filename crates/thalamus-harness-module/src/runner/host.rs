@@ -92,8 +92,24 @@ pub enum MarkerWrite {
     Deferred(Value),
 }
 
+/// How a host takes a steer for its running turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SteerHandoff {
+    /// The runner reserves the steer's message ids up front; the host's plugin stages
+    /// the steer and posts it at the next step boundary.
+    Staged,
+    /// The host names a message only when it stores it, so ids can't be reserved: the
+    /// steer goes to the host as a delivery, which the host claims before handing it to
+    /// the model loop and then reports where it landed.
+    Delivered,
+}
+
 #[async_trait]
 pub trait Host: Send + Sync {
+    /// How this host takes a steer for its running turn.
+    fn steer_handoff(&self) -> SteerHandoff {
+        SteerHandoff::Staged
+    }
     async fn model_input(
         &self,
         _key: &str,

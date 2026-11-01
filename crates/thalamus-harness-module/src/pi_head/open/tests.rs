@@ -819,6 +819,14 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
         "core's prompt started before its row named its sender: {prompt_row}"
     );
     eprintln!("pi head test: core's prompt row at message_started {prompt_row}");
+    // Core steers its running turn: the steer joins that run, and Pi answers it within
+    // the same run (runner contract `steer`).
+    let steered = call(
+        "session.send",
+        json!({"send_id": "core-steer", "prompt": "STEER_TURN", "delivery": ["steer"]}),
+    )
+    .await;
+    eprintln!("pi head test: steered {steered}");
     wait(
         &mut events,
         &rx,
@@ -846,11 +854,17 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
     assert_eq!(run["state"], "completed", "{run}");
+    let sent_status = call("send.status", json!({"send_id": "core-send"})).await;
+    let steer_status = call("send.status", json!({"send_id": "core-steer"})).await;
+    assert_eq!(
+        steer_status["run_id"], sent_status["run_id"],
+        "the steer didn't join core's run: {steer_status} vs {sent_status}"
+    );
     // Pi's own `stopReason` for the turn's last step, normalized (llm-runner §6.6).
     assert_eq!(run["finish"], "stop", "{run}");
     let page = call("session.read", json!({})).await;
     let text = page.to_string();
-    for turn in ["TOOL_TURN", "DELIVERED_TURN", "CORE_TURN"] {
+    for turn in ["TOOL_TURN", "DELIVERED_TURN", "CORE_TURN", "STEER_TURN"] {
         assert!(text.contains(turn), "session.read lacks {turn}: {text}");
     }
     let head = call("session.head", json!({})).await;
@@ -875,7 +889,7 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     );
     let display = call("session.history", json!({"limit": 200, "form": "display"})).await;
     let text = display.to_string();
-    for turn in ["TOOL_TURN", "DELIVERED_TURN", "CORE_TURN"] {
+    for turn in ["TOOL_TURN", "DELIVERED_TURN", "CORE_TURN", "STEER_TURN"] {
         assert!(text.contains(turn), "display rows lack {turn}: {text}");
     }
     let older = call(
