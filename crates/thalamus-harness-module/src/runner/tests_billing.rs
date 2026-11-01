@@ -262,7 +262,10 @@ async fn a_refused_watermark_is_asked_once_a_minute() {
     f.clock.fetch_add(1_000, Ordering::SeqCst);
     f.runner.sweep().await;
     assert_eq!(astrocyte.calls.load(Ordering::SeqCst) - before, 2);
-    assert!(path.exists(), "an unreachable Astrocyte must retain the folder");
+    assert!(
+        path.exists(),
+        "an unreachable Astrocyte must retain the folder"
+    );
 }
 
 #[tokio::test]
