@@ -822,21 +822,22 @@ impl Runner {
             project_id: stamp.project_id.clone(),
         });
         // A new session runs in the folder its scope names; nothing else on the route
-        // says which project it belongs to.
-        let project_root = match binding.project_root() {
-            Some(root) => root.to_string_lossy().into_owned(),
-            None => {
-                let problem = if binding.stamp.is_none() {
-                    "scope_required"
-                } else {
-                    "workdir_required"
-                };
-                return Err(Refusal::new(
-                    errors::INVALID_PARAMS,
-                    "a new session takes its folder from the route's scope, and this route's scope names none",
-                    Some(json!({"field": "scope", "problem": problem})),
-                ));
-            }
+        // says which project it belongs to. A plan send without a scope is refused for
+        // its plan first, below.
+        let folder = binding
+            .project_root()
+            .map(|root| root.to_string_lossy().into_owned());
+        let no_folder = || {
+            let problem = if binding.stamp.is_none() {
+                "scope_required"
+            } else {
+                "workdir_required"
+            };
+            Refusal::new(
+                errors::INVALID_PARAMS,
+                "a new session takes its folder from the route's scope, and this route's scope names none",
+                Some(json!({"field": "scope", "problem": problem})),
+            )
         };
         let previous = self
             .store
@@ -869,6 +870,7 @@ impl Runner {
                         Some(json!({"field": "plan", "problem": "scope_required"})),
                     )
                 })?;
+                let project_root = folder.as_deref().ok_or_else(no_folder)?;
                 let provider = self.plans.clone().ok_or_else(|| {
                     let provider = spec
                         .tool_items
@@ -889,7 +891,7 @@ impl Runner {
                 self.session_io(
                     session_ref,
                     guard,
-                    self.admit_step_items(&spec, &project_root, None),
+                    self.admit_step_items(&spec, project_root, None),
                 )
                 .await??;
                 step_items = spec.step_items.clone();
@@ -897,6 +899,7 @@ impl Runner {
                 (Some(admitted), Some(spec.identity))
             }
         };
+        let project_root = folder.ok_or_else(no_folder)?;
         // Structured output is checked against the tools the run is offered: none with
         // `tools: []`, otherwise the plan's.
         let structured = super::structured::parse(&object)?;

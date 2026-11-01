@@ -400,8 +400,10 @@ async fn assert_session_project(binding: &Binding, expected: &str, expected_id: 
             },
         )
         .unwrap();
-        assert_eq!(route["identity"]["project_root"], expected);
-        assert_eq!(route["identity"]["project_id"], json!(expected_id));
+        // The tool route's binding names no project: the provider learns the session's
+        // folder and project from the scope the route opens under.
+        assert!(route["identity"].get("project_root").is_none(), "{route}");
+        assert!(route["identity"].get("project_id").is_none(), "{route}");
         let setups = setup_calls(&h);
         assert_eq!(setups.len(), 1);
         assert_eq!(setups[0]["params"]["session"], "s1");

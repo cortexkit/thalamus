@@ -271,7 +271,9 @@ fn project_attribution_does_not_change_scope_authority() {
         },
     )
     .unwrap();
-    assert_eq!(body["identity"]["project_id"], "opaque-project");
+    // The binding names no project: the provider learns it from the scope.
+    assert!(body["identity"].get("project_id").is_none(), "{body}");
+    assert!(body["identity"].get("project_root").is_none(), "{body}");
 }
 
 #[tokio::test]
