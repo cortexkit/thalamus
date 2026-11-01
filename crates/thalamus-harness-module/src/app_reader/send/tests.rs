@@ -1494,6 +1494,56 @@ async fn stop_cancels_the_named_run_and_answers_repeats_the_same() {
     );
 }
 
+/// Broca's real `run.status` replies with service tiers on (`service-tier-1101`): Stop
+/// reads only `state` after a cancel finds the run not active, so the applied and served
+/// tier in `usage` change nothing. An unknown tier's refusal reaches the app as a final
+/// `runner_refused`, never one to resend.
+#[tokio::test]
+async fn stop_and_refusals_read_brocas_service_tier_samples() {
+    let sample = |name: &str| -> Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../thalamus-app-reader/tests/fixtures/broca/service-tier-1101")
+            .join(name);
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+    let f = fixture(Kind::Head);
+    f.runner.captured.lock().unwrap().insert(
+        "role.describe",
+        json!({"result": {"capabilities": ["run_cancel", "delivery_order", "run_cancel_by_interrupt"]}}),
+    );
+    f.runner
+        .captured
+        .lock()
+        .unwrap()
+        .insert("run.cancel", json!({"result": "not_active"}));
+    for (index, name) in [
+        "run.status-stated.json",
+        "run.status-absent.json",
+        "run.status-conflicting.json",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let status = sample(name);
+        assert_eq!(status["result"]["state"], "completed", "{name}");
+        f.runner
+            .captured
+            .lock()
+            .unwrap()
+            .insert("run.status", status);
+        let stop = json!({"session": "s", "runId": "r0", "clientRequestId": format!("stop-{index}")});
+        assert_eq!(
+            f.sender.stop(stop).await.unwrap(),
+            json!({"state": "not_active", "runId": "r0"}),
+            "{name}"
+        );
+    }
+    let refusal = sample("unsupported-level.json");
+    let detail =
+        super::runner_refused_detail(refusal["code"].as_str().unwrap(), Some(&refusal["detail"]));
+    assert_eq!(detail, json!({"class": "final", "runnerCode": "invalid_params"}));
+}
+
 /// A runner that doesn't declare `run_cancel_by_interrupt` can't be stopped by a sender,
 /// so Stop is refused `unsupported` without calling `run.cancel`; a malformed request is
 /// refused naming its field.
