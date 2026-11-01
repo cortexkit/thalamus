@@ -49,6 +49,9 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # absent, so none can pass without the evidence it claims to check.
 CORPUS_REPLAYS = {
     "thalamus-core reduce_intercept::tests::replay_captured_anthropic_response_is_semantically_complete",
+    # THALAMUS_DRYRUN_STORE and THALAMUS_DRYRUN_HEADS: copies of a live harness store and of
+    # its heads' OpenCode databases, which exist only on the machine that runs those heads.
+    "thalamus-harness-module runner::tests::nocopy_dryrun::dry_run_no_copy_on_a_store_copy",
 }
 
 # Ignored lib tests that drive a real third-party program CI doesn't install. Each reads
