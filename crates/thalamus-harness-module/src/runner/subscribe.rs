@@ -906,6 +906,16 @@ pub(super) fn record_message(
     if let Some(role) = message["info"]["role"].as_str() {
         recorded["role"] = json!(role);
     }
+    // A user message starts only once it is stored: a reader acting on its start reads
+    // its display row by `mid`, with the sender of the send that wrote it (runner
+    // contract `message_senders`). The runner names a send's message before writing it,
+    // so the stored row already has that sender. Until then the message stays in
+    // `live_controls`, and the write that stores it sends its start and finish.
+    if recorded["role"] == "user" && tx.message_assignment(mid)?.is_none() {
+        state["live_controls"][mid] = recorded;
+        tx.put_transport(&state)?;
+        return Ok(());
+    }
     if recorded["started"] != true {
         message_control(tx, json!({"type":"message_started","mid":mid}));
         recorded["started"] = json!(true);

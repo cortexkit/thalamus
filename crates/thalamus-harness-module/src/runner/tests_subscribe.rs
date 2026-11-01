@@ -945,3 +945,55 @@ async fn a_runner_without_live_ids_refuses_the_ask_by_name() {
     assert_eq!(refused.code, errors::INVALID_PARAMS, "{refused:?}");
     assert_eq!(refused.detail, Some(json!({"field": "live_ids"})));
 }
+
+/// A user message starts only once the runner has stored it, so a reader acting on
+/// `message_started` can read its display row by `mid` (runner contract
+/// `message_senders`). The host announcing the message earlier sends nothing; storing it
+/// sends its start and finish together. (A sent message's stored row names its sender,
+/// since the runner names a send's message before the host writes it; history's
+/// `display_sender_is_joined_per_send_without_changing_raw_reads` covers that join.)
+#[tokio::test]
+async fn a_user_message_starts_only_once_stored() {
+    let f = active().await;
+    let key = owner().session_ref().unwrap();
+    let mut live = f.runner.subscribe(&owner(), &json!({})).await.unwrap();
+    // A message a person typed into the host, announced before the plugin stores it.
+    let typed = json!({"info":{"id":"typed","role":"user","time":{"created":20}},
+        "parts":[{"id":"typed-text","type":"text","text":"typed in the host"}]});
+    f.host.push_raw(&typed.to_string());
+    f.runner
+        .store
+        .write(&key, |tx| {
+            crate::runner::subscribe::record_message(tx, &typed, false)
+        })
+        .unwrap();
+    let announced = f.runner.poll(&mut live).unwrap();
+    assert!(
+        !announced
+            .iter()
+            .any(|frame| frame["event"]["mid"] == "typed"),
+        "the user message started before it was stored: {announced:?}"
+    );
+    finished(&f, typed).await;
+    let frames = f.runner.poll(&mut live).unwrap();
+    let lifecycle: Vec<&str> = frames
+        .iter()
+        .filter(|frame| frame["event"]["mid"] == "typed")
+        .filter_map(|frame| frame["event"]["type"].as_str())
+        .collect();
+    assert_eq!(
+        lifecycle,
+        ["message_started", "message_finished"],
+        "{frames:?}"
+    );
+    let row = f
+        .call(
+            &owner(),
+            "session.history",
+            json!({"from_mid": "typed", "limit": 1, "form": "display"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(row["messages"][0]["mid"], "typed", "{row}");
+    assert!(row["messages"][0]["row"].get("sender").is_none(), "{row}");
+}

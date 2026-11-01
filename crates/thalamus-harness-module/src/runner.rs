@@ -236,6 +236,10 @@ pub const GROUPS: &[&str] = &[
     // An ended run's `run.status` and `run.result` carry the normalized reason its last
     // model step finished with, from OpenCode's stored AI SDK reason.
     groups::FINISH_REASON,
+    // A sent user message's display row names the sending module from its
+    // `message_started` on: the runner names a send's message before OpenCode writes it,
+    // and holds a user message's start until that message is stored.
+    groups::MESSAGE_SENDERS,
 ];
 
 /// The role ops served, which are exactly the ops of [`GROUPS`] plus the required ones.
