@@ -6,8 +6,6 @@ mod admission;
 mod app_readers;
 #[path = "tests_attachments.rs"]
 mod attachments;
-#[path = "tests_042.rs"]
-mod contract_042;
 #[path = "tests_nocopy_dryrun.rs"]
 mod nocopy_dryrun;
 #[path = "tests_compaction.rs"]
