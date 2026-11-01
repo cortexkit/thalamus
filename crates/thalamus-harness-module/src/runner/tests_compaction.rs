@@ -2383,6 +2383,34 @@ async fn a_clean_sidecar_reopen_replays_harness_entries_without_scrubbing() {
     assert_eq!(h.read().await, before);
 }
 
+/// A restore scrub can list a session that has since expired. Continuing it after the
+/// restore must leave it retired and succeed, since the module stops starting if it fails.
+#[tokio::test]
+async fn an_expired_session_listed_after_a_restore_is_left_retired() {
+    let h = hosted();
+    h.admit().await;
+    let reference = h.session_ref();
+    h.f.runner
+        .store
+        .write(&reference, |tx| {
+            let mut session = tx.session::<SessionRecord>()?.unwrap();
+            super::retention::retire_lifetime(tx, &mut session, 1, "expired", 1)
+        })
+        .unwrap();
+    let retired = h.f.runner.session(&reference).unwrap().unwrap();
+    h.f.runner
+        .continue_after_restore(&thalamus_runner_core::high_water::LostSession {
+            session: reference.clone(),
+            generation: 2,
+            tag_floor: 0,
+            notice_seq_floor: 0,
+        })
+        .expect("continuing an expired session after a restore failed");
+    let after = h.f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(after.lineage, retired.lineage);
+    assert_eq!(after.expired_at, Some(1));
+}
+
 #[tokio::test]
 async fn a_moved_v1_session_never_renders_destination_tags() {
     let mut h = hosted();

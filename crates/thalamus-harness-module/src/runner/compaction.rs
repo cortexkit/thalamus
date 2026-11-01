@@ -827,6 +827,12 @@ impl Runner {
         let Some(mut session) = self.session(&lost.session).map_err(|e| e.message)? else {
             return Ok(());
         };
+        // An expired session's content is erased and its lineage retired, and its next
+        // send starts a fresh lineage anyway. There is nothing to continue, and a write
+        // to the retired lineage would be refused, stopping the module at every start.
+        if session.expired_at.is_some() {
+            return Ok(());
+        }
         let generation = session
             .lineage_generation
             .max(self.store.lineage_floor())
