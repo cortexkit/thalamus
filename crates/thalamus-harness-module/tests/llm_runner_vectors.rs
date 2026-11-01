@@ -122,10 +122,13 @@ fn owner() -> Binding {
     let core = Principal::Reserved {
         module_id: "prefrontal-core".into(),
     };
+    // The session's folder comes from the scope, as core's head and worker scopes give it.
+    let mut stamp = ScopeStamp::new(core.clone(), "agent-scope", 1, ScopeKind::Worker);
+    stamp.workdir = Some("/Users/worker/projects/thalamus".into());
     Binding {
         identity: BindIdentity::new("opencode", "ses_core_1"),
-        principal: Some(core.clone()),
-        stamp: Some(ScopeStamp::new(core, "agent-scope", 1, ScopeKind::Worker)),
+        principal: Some(core),
+        stamp: Some(stamp),
         role_versions: None,
     }
 }
