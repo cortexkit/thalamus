@@ -24,9 +24,7 @@ fn json(name: &str) -> Value {
     serde_json::from_slice(&std::fs::read(path(name)).unwrap()).unwrap()
 }
 
-/// Every data file `ALL-SHA256SUMS` lists is present and verifies. That file also lists
-/// itself, with the digest of an empty file, as it was hashed while being written; that
-/// line is skipped.
+/// Every file `ALL-SHA256SUMS` lists is present and verifies.
 #[test]
 fn the_contract_0748_samples_are_complete_and_their_checksums_verify() {
     let sums = std::fs::read_to_string(path("ALL-SHA256SUMS")).unwrap();
@@ -34,14 +32,11 @@ fn the_contract_0748_samples_are_complete_and_their_checksums_verify() {
     for line in sums.lines() {
         let (digest, name) = line.split_once("  ").unwrap();
         let name = name.trim_start_matches("./");
-        if name == "ALL-SHA256SUMS" {
-            continue;
-        }
         let bytes = std::fs::read(path(name)).unwrap();
         assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest, "{name}");
         count += 1;
     }
-    assert_eq!(count, 42);
+    assert_eq!(count, 46);
 }
 
 /// Every display history page decodes. The sender pages' user rows name their sender;
@@ -95,34 +90,30 @@ fn run_replies_keep_state_and_add_only_finish() {
     }
 }
 
-/// No `role.describe` sample came with the set, so the describe from Broca's
-/// `turn-system-1101` set gains the four capabilities its README names, and both
-/// describe decoders read it.
+/// Both describe decoders read Broca's describe as production serves it (optional
+/// writers off) and with every optional writer on, and see the four new groups. The
+/// head additions are a fragment of the served describe, checked by its checksum.
 #[test]
 fn both_describe_decoders_accept_the_four_new_capabilities() {
-    let mut value: Value = serde_json::from_slice(
-        &std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../thalamus-app-reader/tests/fixtures/broca/turn-system-1101/after/role-describe.response.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let value = value["result"].take();
-    let mut value = value;
-    let capabilities = value["capabilities"].as_array_mut().unwrap();
-    for group in [
-        "sender_succession",
-        "read_display_facts",
-        "finish_reason",
-        "message_senders",
+    for name in [
+        "role-describe/role_describe_reader.json",
+        "role-describe/role_describe.json",
     ] {
-        if !capabilities.iter().any(|g| g == group) {
-            capabilities.push(json!(group));
+        let value = json(name);
+        let value = value.get("result").cloned().unwrap_or(value);
+        check_describe(&value).unwrap_or_else(|error| panic!("{name} checked: {error:?}"));
+        let plain: RoleDescribe =
+            serde_json::from_value(value).unwrap_or_else(|error| panic!("{name} plain: {error}"));
+        for group in [
+            "sender_succession",
+            "read_display_facts",
+            "finish_reason",
+            "message_senders",
+        ] {
+            assert!(
+                plain.capabilities.iter().any(|g| g == group),
+                "{name}: {group}"
+            );
         }
     }
-    check_describe(&value).unwrap_or_else(|error| panic!("checked: {error:?}"));
-    let plain: RoleDescribe =
-        serde_json::from_value(value).unwrap_or_else(|error| panic!("plain: {error}"));
-    assert!(plain.capabilities.iter().any(|g| g == "message_senders"));
 }
