@@ -663,6 +663,15 @@ impl Runner {
     }
 
     #[cfg(test)]
+    pub(super) fn mark_recovery_pending(&self, session_ref: &str) {
+        self.recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending
+            .insert(session_ref.to_owned());
+    }
+
+    #[cfg(test)]
     pub(super) fn recovery_pass_active(&self) -> bool {
         let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
         state.running || state.scan_needed

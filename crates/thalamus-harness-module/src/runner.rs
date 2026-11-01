@@ -1143,7 +1143,7 @@ impl Runner {
                 plan::check_output_refs(plan)?;
             }
         }
-        if method != ops::ROLE_DESCRIBE {
+        if method != ops::ROLE_DESCRIBE && !self.reads_as_provider(binding, method) {
             self.wait_for_recovery(&binding.session_ref()?, deadline)
                 .await?;
         }
