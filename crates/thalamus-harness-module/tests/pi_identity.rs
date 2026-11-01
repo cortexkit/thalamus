@@ -37,7 +37,12 @@ fn pi_manifest_claims_no_opencode_reserved_capability() {
     assert_eq!(pi.module_id, "thalamus-pi");
     let pi = serde_json::to_value(pi).unwrap();
     let opencode = serde_json::to_value(opencode).unwrap();
-    assert_eq!(pi["capabilities"]["provides"], serde_json::json!([]));
+    // Pi claims none of OpenCode's reserved services; it only says it reads no project
+    // from a route's binding.
+    assert_eq!(
+        pi["capabilities"]["provides"],
+        serde_json::json!([subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY])
+    );
     assert!(!opencode["capabilities"]["provides"]
         .as_array()
         .unwrap()
