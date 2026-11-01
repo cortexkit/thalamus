@@ -1,6 +1,6 @@
 //! The durable window transport adapter. Rendering and ingest happen outside the
 //! model hook; a watcher wakes on committed runner or compaction changes.
-use super::{store, Runner, SessionRecord};
+use super::{Runner, SessionRecord};
 use crate::bridge::shim_v4::{Batch, BatchAck, OpenState, RewriteRide, WatchState, WindowIngest};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -508,11 +508,8 @@ impl Runner {
             if state["lineage"] != session.lineage {
                 state = json!({"lineage": session.lineage});
             }
-            let acked = if let Some(acked) = &acked_override { acked.clone() } else { json!(tx.newest_host_entry(&session.lineage)?.map(|entry| {
-                let message: Value = serde_json::from_str(&entry.raw).unwrap_or(Value::Null);
-                json!({"mid":entry.mid,"ordinal":entry.ordinal,
-                    "last_part_id":message["parts"].as_array().and_then(|p| p.last()).map(|p| &p["id"]),
-                    "last_digest":store::transcript::digest(&message)})
+            let acked = if let Some(acked) = &acked_override { acked.clone() } else { json!(tx.newest_host_ack(&session.lineage)?.map(|ack| {
+                json!({"mid":ack.mid,"ordinal":ack.ordinal,"last_part_id":ack.last_part_id,"last_digest":ack.digest})
             })) };
             let limits = super::run_params::of_session(&session.frozen);
             let mut sends = tx.live_sends::<super::SendRecord>()?;

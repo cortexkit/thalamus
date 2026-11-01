@@ -2498,3 +2498,75 @@ async fn a_native_removal_of_a_body_only_the_harness_holds_starts_a_new_line() {
         .collect();
     assert!(!mids.contains(&json!("removed")), "{after}");
 }
+
+/// A turn OpenCode deleted while only OpenCode held its bodies: the runner's next
+/// observation must notice the removal and start a new history line, instead of
+/// failing to read a body that is gone.
+#[tokio::test]
+async fn an_observation_after_the_harness_deleted_a_reply_starts_a_new_line() {
+    let f = fixture();
+    f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let key = owner().session_ref().unwrap();
+    let native = f.host.session(|s| s.native.clone());
+    let user: Value = f.host.session(|s| serde_json::from_str(&s.rows[0]).unwrap());
+    let reply = json!({"info":{"id":"msg_reply","sessionID":native,"role":"assistant","parentID":user["info"]["id"],
+                       "finish":"stop","path":{"cwd":"/project","root":"/project"},"time":{"created":2_000_000,"completed":2_000_001}},
+                       "parts":[{"id":"prt_reply","sessionID":native,"messageID":"msg_reply","type":"text","text":"done"}]});
+    let dir = tempfile::tempdir().unwrap();
+    let (database, harness) =
+        store::harness_content::test_database(dir.path(), &native, &[user.clone(), reply.clone()]);
+    f.runner
+        .store
+        .write(&key, |tx| {
+            tx.put_content_locator(&store::harness_content::ContentLocator::Opencode {
+                database,
+                session: native.clone(),
+            })
+        })
+        .unwrap();
+    // OpenCode answers the turn.
+    {
+        let id = f.host.only();
+        let mut sessions = f.host.sessions.lock().unwrap();
+        let session = sessions.get_mut(&id).unwrap();
+        session.rows.push(reply.to_string());
+        session.busy = false;
+    }
+    f.observe(&key).await;
+    let before = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    assert_eq!(before["messages"].as_array().unwrap().len(), 2, "{before}");
+    let (_, opened) = f.runner.window_state(&key, None).unwrap();
+    let acked = opened.fields["acked"].clone();
+    assert_eq!(acked["mid"], "msg_reply", "{acked}");
+    assert_eq!(acked["last_part_id"], "prt_reply", "{acked}");
+    // OpenCode deletes the reply.
+    harness
+        .execute("DELETE FROM part WHERE message_id='msg_reply'", [])
+        .unwrap();
+    harness
+        .execute("DELETE FROM message WHERE id='msg_reply'", [])
+        .unwrap();
+    {
+        let id = f.host.only();
+        f.host.sessions.lock().unwrap().get_mut(&id).unwrap().rows.pop();
+    }
+    // The plugin must still be able to open its window, or it can never report the
+    // deletion: the acknowledged position comes from the index, unchanged.
+    let (_, reopened) = f
+        .runner
+        .window_state(&key, None)
+        .expect("the window didn't open after the harness deleted its newest message");
+    assert_eq!(reopened.fields["acked"], acked);
+    f.observe(&key).await;
+    let errors = f.runner.observation_errors.lock().unwrap().get(&key).cloned();
+    let after = f.call(&owner(), "session.read", json!({})).await;
+    assert!(errors.is_none(), "the observation failed: {errors:?}");
+    let after = after.unwrap();
+    assert_ne!(
+        after["lineage_id"], before["lineage_id"],
+        "the deletion didn't start a new history line: {after}"
+    );
+    assert_eq!(after["messages"].as_array().unwrap().len(), 1, "{after}");
+}

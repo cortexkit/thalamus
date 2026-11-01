@@ -579,11 +579,31 @@ impl Tx<'_> {
             params![self.session_ref, mid], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional().map(Option::unwrap_or_default)
     }
-    pub(crate) fn newest_host_entry(
-        &self,
-        lineage: &str,
-    ) -> rusqlite::Result<Option<super::entries::Entry>> {
-        self.tx.query_row(&format!("SELECT {} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND origin='host' ORDER BY ordinal DESC LIMIT 1",super::entries::COLUMNS),params![self.session_ref,lineage],super::entries::extract).optional().and_then(|e| self.hydrate_one(e))
+    /// Where the plugin's window was last acknowledged: the newest host entry's id,
+    /// ordinal, served digest and last part id, read from the index alone. It never
+    /// reads the message body, which the harness may already have deleted: the plugin
+    /// learns of that deletion only after an open succeeds.
+    pub(crate) fn newest_host_ack(&self, lineage: &str) -> rusqlite::Result<Option<HostAck>> {
+        self.tx
+            .query_row(
+                "SELECT e.mid, e.ordinal, e.entry_digest,
+                        (SELECT p.native_id FROM harness_runner_entry_part p
+                         WHERE p.session_ref=e.session_ref AND p.lineage=e.lineage AND p.mid=e.mid
+                         ORDER BY p.wire_part DESC LIMIT 1)
+                 FROM harness_runner_entry e
+                 WHERE e.session_ref=?1 AND e.lineage=?2 AND e.origin='host'
+                 ORDER BY e.ordinal DESC LIMIT 1",
+                params![self.session_ref, lineage],
+                |row| {
+                    Ok(HostAck {
+                        mid: row.get(0)?,
+                        ordinal: row.get(1)?,
+                        digest: row.get(2)?,
+                        last_part_id: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
     }
     pub(crate) fn owned_ranges(&self, lineage: &str) -> rusqlite::Result<Vec<(u64, u64)>> {
         let mut query=self.tx.prepare("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND origin='runner' ORDER BY ordinal")?;
@@ -667,4 +687,14 @@ impl Tx<'_> {
             .map(Some)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
     }
+}
+
+/// The newest host entry as the plugin's window acknowledged it (`newest_host_ack`).
+pub(crate) struct HostAck {
+    pub mid: String,
+    pub ordinal: u64,
+    /// The served message's digest, the same digest a read checks the body against.
+    pub digest: String,
+    /// The native id of the message's last part, in the order the harness sent them.
+    pub last_part_id: Option<String>,
 }
