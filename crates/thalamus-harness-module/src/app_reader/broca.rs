@@ -1950,6 +1950,7 @@ fn expired() -> ReadError {
 
 #[cfg(test)]
 mod tests {
+    mod contract_0748_1101;
     mod held;
     mod held_status_1029;
     mod live_frames;

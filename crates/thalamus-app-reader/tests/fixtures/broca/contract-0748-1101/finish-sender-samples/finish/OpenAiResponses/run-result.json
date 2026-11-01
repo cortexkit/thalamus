@@ -1,0 +1,1 @@
+{"result":{"finish":"length","usage":{"steps":1,"unreported_steps":1,"by_model":[{"provider":"fake","model":"fake","steps":1,"unreported_steps":1}]},"run_id":"run-sid-bZHj7EG7hMHg81qy5H83P1","state":"completed","final_message":{"ordinal":1,"mid":"m1","text":"provider-limited reply"}}}

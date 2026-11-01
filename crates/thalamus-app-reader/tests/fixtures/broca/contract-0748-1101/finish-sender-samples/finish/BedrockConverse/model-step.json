@@ -1,0 +1,1 @@
+{"type":"model_step_finished","written_at_ms":1793567786002,"step_id":1,"assistant_message":{"message_id":"native-finish","content":[{"type":"text","text":"provider-limited reply"}]},"usage":{},"finish_reason":"length","raw_finish_reason":"max_tokens","retries_used":0}
