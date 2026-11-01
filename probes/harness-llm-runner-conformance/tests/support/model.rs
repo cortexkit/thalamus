@@ -225,12 +225,31 @@ pub fn chunks(turn: &ScriptedTurn, cut: bool) -> Vec<Value> {
     chunks
 }
 
-/// Whether the script reports usage on any turn. Such a session runs on the
-/// Anthropic-protocol provider ([`anthropic_events`]): OpenAI-compatible usage has no
-/// cache-write count (`@ai-sdk/openai-compatible` leaves `cacheWrite` undefined), so
-/// only the Anthropic protocol carries every scripted count to OpenCode.
+/// Whether the script reports usage or a finish reason on any turn. Such a session runs
+/// on the Anthropic-protocol provider ([`anthropic_events`]): OpenAI-compatible usage
+/// has no cache-write count (`@ai-sdk/openai-compatible` leaves `cacheWrite`
+/// undefined), so only the Anthropic protocol carries every scripted count to
+/// OpenCode, and the subject declares that protocol as its finish-reason source.
 pub fn reports_usage(script: &Script) -> bool {
-    script.turns.iter().any(|turn| turn.usage.is_some())
+    script
+        .turns
+        .iter()
+        .any(|turn| turn.usage.is_some() || turn.finish_reason.is_some())
+}
+
+/// The turn's Anthropic `stop_reason`: the length limit when the answer was cut at its
+/// cap, the scripted raw reason when the script names one, and otherwise what the
+/// content implies.
+fn stop_reason(turn: &ScriptedTurn, cut: bool, tools: bool) -> &str {
+    if cut {
+        "max_tokens"
+    } else if let Some(reason) = &turn.finish_reason {
+        reason
+    } else if tools {
+        "tool_use"
+    } else {
+        "end_turn"
+    }
 }
 
 /// The turn as an Anthropic Messages stream: `(event, data)` pairs, each part one
@@ -295,7 +314,7 @@ pub fn anthropic_events(turn: &ScriptedTurn, cut: bool) -> Vec<(&'static str, Va
     }
     events.push((
         "message_delta",
-        json!({"type":"message_delta","delta":{"stop_reason":if cut {"max_tokens"} else if tools {"tool_use"} else {"end_turn"},"stop_sequence":null},"usage":output_usage}),
+        json!({"type":"message_delta","delta":{"stop_reason":stop_reason(turn, cut, tools),"stop_sequence":null},"usage":output_usage}),
     ));
     events.push(("message_stop", json!({"type":"message_stop"})));
     events

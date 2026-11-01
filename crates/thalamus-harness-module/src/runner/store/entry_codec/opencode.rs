@@ -9,6 +9,12 @@ use thalamus_runner_core::media::{self, Described, Payload};
 pub(super) struct OpenCode;
 
 impl EntryCodec for OpenCode {
+    /// OpenCode stores only the AI SDK's normalized reason, as `finish` on each step's
+    /// assistant message.
+    fn finish_source(&self) -> Option<&'static str> {
+        Some("ai-sdk")
+    }
+
     fn decode<'a>(&self, value: &'a Value) -> DecodedEntry<'a> {
         #[cfg(test)]
         super::DECODES.set(super::DECODES.get() + 1);

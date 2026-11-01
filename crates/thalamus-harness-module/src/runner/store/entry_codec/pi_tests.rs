@@ -138,12 +138,14 @@ fn pi_complete_usage_reports_zero_cache_counts_and_model() {
 
 #[test]
 fn pi_stop_reasons_and_separate_tool_results_supply_run_facts() {
-    for (stop, finish, errored, ends_run) in [
+    // The run facts keep Pi's own reason; the normalized one comes from the contract's
+    // `pi-ai` table, where a cancel (`aborted`) is `other`, not a provider error.
+    for (stop, normalized, errored, ends_run) in [
         ("stop", "stop", false, true),
-        ("toolUse", "tool-calls", false, false),
-        ("maxTokens", "length", false, true),
+        ("toolUse", "tool_calls", false, false),
+        ("length", "length", false, true),
         ("error", "error", true, true),
-        ("aborted", "error", true, true),
+        ("aborted", "other", true, true),
     ] {
         let mut row = usage_row();
         row["message"]["stopReason"] = json!(stop);
@@ -154,7 +156,15 @@ fn pi_stop_reasons_and_separate_tool_results_supply_run_facts() {
         assert!(decoded.run_facts.step);
         assert_eq!(decoded.run_facts.completed_step, !errored);
         assert_eq!(decoded.run_facts.errored, errored);
-        assert_eq!(decoded.run_facts.finish.as_deref(), Some(finish));
+        assert_eq!(decoded.run_facts.finish.as_deref(), Some(stop));
+        let finish = cortexkit_role_llm_runner::finish::normalize(
+            Pi.finish_source().unwrap(),
+            decoded.run_facts.finish.as_deref(),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(serde_json::to_value(finish).unwrap(), normalized);
         let assistant = decoded.compaction_facts.assistant.unwrap();
         assert_eq!(assistant.ends_run, ends_run);
         assert!(assistant.sends_tool_call);

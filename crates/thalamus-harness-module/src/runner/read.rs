@@ -1478,6 +1478,11 @@ impl Runner {
                 .map(|ordinal| self.entry_row(session_ref, session, ordinal))
                 .transpose()
         })?;
+        if run.terminal() {
+            if let Some(finish) = normalized_finish(session, &facts) {
+                status = status.with_finish(finish);
+            }
+        }
         let mut value = serde_json::to_value(status).expect("run status is JSON");
         if run.terminal() {
             if let Some(finish) = &facts.final_finish {
@@ -1536,6 +1541,11 @@ impl Runner {
         }
         let facts = self.run_facts(session_ref, session, &run.run_id)?;
         result = result.with_usage(facts.usage.clone());
+        if run.terminal() {
+            if let Some(finish) = normalized_finish(session, &facts) {
+                result = result.with_finish(finish);
+            }
+        }
         // The final message is the run's newest assistant entry without an error; when
         // there is none, the run's newest entry of any role.
         let index = facts.final_assistant.or(facts.last_entry);
@@ -1584,6 +1594,21 @@ impl Runner {
         }
         Ok(serde_json::to_value(result).expect("run result is JSON"))
     }
+}
+
+/// The normalized reason the run's last model step finished with (llm-runner §6.6):
+/// the newest assistant entry's recorded reason, read through the session harness's
+/// source. Absent when no model step ran, the step recorded no reason, or the harness
+/// has no contract source. Tool calls aren't passed as emitted: the AI SDK's reason
+/// already says `tool-calls` for a step that ended with them.
+fn normalized_finish(
+    session: &SessionRecord,
+    facts: &store::projections::RunFacts,
+) -> Option<cortexkit_role_llm_runner::finish::Finish> {
+    let source = store::entry_codec::for_session(session).ok()?.finish_source()?;
+    cortexkit_role_llm_runner::finish::normalize(source, facts.final_finish.as_deref(), false)
+        .ok()
+        .flatten()
 }
 
 #[cfg(test)]

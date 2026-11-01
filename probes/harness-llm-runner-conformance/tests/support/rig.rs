@@ -1424,6 +1424,11 @@ impl LlmRunnerSubject for Subject {
             session,
         ))
     }
+    /// A script naming a finish reason runs on the Anthropic-protocol model, which emits
+    /// it as the step's `stop_reason` for OpenCode's AI SDK provider to read.
+    fn model_finish_reason_source(&self) -> Option<&'static str> {
+        Some("anthropic.messages")
+    }
     async fn model_invocations(&self, session: &str) -> Result<usize, HarnessError> {
         Ok(model::observations(&self.model.shared.0.lock().unwrap(), session).len())
     }

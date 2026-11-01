@@ -287,7 +287,7 @@ fn role_describe_reply_is_pinned() {
                 "session.adopt", "session.refresh", "session.refresh_policy", "session.flush_prefix"
             ], "stability": "alpha"}],
             "implementation_version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["output_refs", "app_readers", "sender_succession", "read_display_facts", "call_identity", "transcript_reads", "host_history", "history_display", "client_message_id", "run_ops", "run_status", "held_calls", "run_cancel", "run_cancel_by_interrupt", "queue", "steer", "interrupt", "retract", "streaming", "live_events", "step_events", "plans", "system_text_default", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "tags", "compaction", "tag_checkpoint", "message_checkpoint", "user_commands", "attachments", "adopt", "structured_output", "submit_streamed_siblings", "structured_output_per_session", "session_usage", "head_sender", "session_change", "refresh_relaunch", "rich_ui_stamp"],
+            "capabilities": ["output_refs", "app_readers", "sender_succession", "read_display_facts", "call_identity", "transcript_reads", "host_history", "history_display", "client_message_id", "run_ops", "run_status", "held_calls", "run_cancel", "run_cancel_by_interrupt", "queue", "steer", "interrupt", "retract", "streaming", "live_events", "step_events", "plans", "system_text_default", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "tags", "compaction", "tag_checkpoint", "message_checkpoint", "user_commands", "attachments", "adopt", "structured_output", "submit_streamed_siblings", "structured_output_per_session", "session_usage", "head_sender", "session_change", "refresh_relaunch", "rich_ui_stamp", "finish_reason"],
             "step_events": {"granularity": "per_completed_step", "history_key": "harness"},
             "delivery_order_modes": ["tool_result", "steer", "idle_start"],
             "session_capabilities_from": "admission",
@@ -424,7 +424,7 @@ async fn request_and_reply_vectors_are_pinned() {
     let usage = json!({"steps": 1, "unreported_steps": 1, "by_model": [{"provider": "", "model": "", "steps": 1, "unreported_steps": 1}]});
     assert_eq!(
         result,
-        json!({"run_id": run_id, "state": "completed", "final_message": {"ordinal": 1, "mid": mid, "text": "Read it."}, "usage": usage})
+        json!({"run_id": run_id, "state": "completed", "final_message": {"ordinal": 1, "mid": mid, "text": "Read it."}, "usage": usage, "finish": "stop"})
     );
     let status = call(
         &s.runner,
@@ -435,7 +435,7 @@ async fn request_and_reply_vectors_are_pinned() {
     .unwrap();
     assert_eq!(
         status,
-        json!({"state": "completed", "undelivered_steers": [], "usage": usage, "final_step_finish_reason": "stop"})
+        json!({"state": "completed", "undelivered_steers": [], "usage": usage, "finish": "stop", "final_step_finish_reason": "stop"})
     );
     let reuse = call(&s.runner, &owner(), &send("Something else.", "snd_a"))
         .await
