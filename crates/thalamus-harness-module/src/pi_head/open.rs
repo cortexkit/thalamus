@@ -249,6 +249,9 @@ impl Endpoint {
             shim_v4::PI_PUSH_LANDED => {
                 let landed = self.push(reference, session, path, &value)?;
                 self.runner.host_reported(reference).await;
+                // The delivery is now bound to its message, so a start held for its
+                // sender can go out, after the run it started.
+                self.runner.settle_held_starts(reference);
                 return Ok(landed);
             }
             shim_v4::PI_STATE => return self.state(reference, session, &value).await,

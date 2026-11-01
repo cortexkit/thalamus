@@ -760,7 +760,12 @@ fn hydrate_tool(
 ///
 /// Each control is written with `order`, its place among the live text frames, so a
 /// subscription merges the two lanes in the order the extension sent them.
-fn record_canonical(tx: &mut store::Tx<'_>, event: &Value, order: u64) -> rusqlite::Result<()> {
+fn record_canonical(
+    tx: &mut store::Tx<'_>,
+    event: &Value,
+    role: Option<&str>,
+    order: u64,
+) -> rusqlite::Result<()> {
     let control = |tx: &mut store::Tx<'_>, event: Value| {
         tx.event(json!({"event": event, "_order": order}));
     };
@@ -791,15 +796,24 @@ fn record_canonical(tx: &mut store::Tx<'_>, event: &Value, order: u64) -> rusqli
             if let Some(live_id) = canonical_live_id(event) {
                 started["live_id"] = json!(live_id);
             }
-            control(tx, started);
+            // A reader acting on a user message's start reads its row by `mid`, with the
+            // sender of the send that stored it (runner contract `message_senders`). On Pi
+            // that sender is bound when the extension reports the delivery landed, which
+            // can come after Pi stored the message: hold the start until the runner has
+            // stored the message and knows its sender, or knows no send is waiting.
+            if matches!(role, Some("user" | "custom")) && !sender_settled(tx, mid)? {
+                recorded["held"] = json!({"event": started, "order": order});
+            } else {
+                control(tx, started);
+            }
             recorded["started"] = json!(true);
         }
         "message_finished" if recorded["finished"] != true => {
-            let assigned = tx.message_assignment(mid)?;
-            tx.event(
-                json!({"event":{"type":"message_finished","mid":mid},"runner_event":"message",
-                "mid":mid,"ordinal":assigned.map(|a| a.ordinal),"_order":order}),
-            );
+            if recorded["held"].is_object() {
+                recorded["held"]["finish_order"] = json!(order);
+            } else {
+                canonical_finished(tx, mid, order)?;
+            }
             recorded["finished"] = json!(true);
         }
         "tool_started" | "tool_finished" => {
@@ -866,6 +880,62 @@ fn record_canonical(tx: &mut store::Tx<'_>, event: &Value, order: u64) -> rusqli
         _ => {}
     }
     tx.put_transport(&state)?;
+    Ok(())
+}
+
+fn canonical_finished(tx: &mut store::Tx<'_>, mid: &str, order: u64) -> rusqlite::Result<()> {
+    let assigned = tx.message_assignment(mid)?;
+    tx.event(
+        json!({"event":{"type":"message_finished","mid":mid},"runner_event":"message",
+        "mid":mid,"ordinal":assigned.map(|a| a.ordinal),"_order":order}),
+    );
+    Ok(())
+}
+
+/// Whether a user message's display row has its final sender: the runner has stored
+/// the message, and either a send is bound to it or no handed delivery is waiting for
+/// its binding (so the message came from no send, such as a person typing in the host).
+fn sender_settled(tx: &mut store::Tx<'_>, mid: &str) -> rusqlite::Result<bool> {
+    Ok(tx.message_assignment(mid)?.is_some()
+        && (tx.message_send_facts(mid)?.0.is_some() || !tx.delivery_awaiting_binding()?))
+}
+
+/// Send each held user-message start whose sender is now settled, with its finish if
+/// that arrived meanwhile. Runs after the runner stores entries and after a delivery is
+/// bound to its message. A start held while a handed delivery never lands stays held
+/// until that delivery settles.
+pub(super) fn release_held_starts(tx: &mut store::Tx<'_>) -> rusqlite::Result<()> {
+    let (_, mut state) = tx.transport()?;
+    let held: Vec<String> = state["canonical_controls"]
+        .as_object()
+        .map(|controls| {
+            controls
+                .iter()
+                .filter(|(_, recorded)| recorded["held"].is_object())
+                .map(|(mid, _)| mid.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut changed = false;
+    for mid in held {
+        if !sender_settled(tx, &mid)? {
+            continue;
+        }
+        let held = state["canonical_controls"][&mid]["held"].take();
+        let order = held["order"].as_u64().unwrap_or(0);
+        tx.event(json!({"event": held["event"], "_order": order}));
+        if let Some(finish) = held["finish_order"].as_u64() {
+            canonical_finished(tx, &mid, finish)?;
+        }
+        state["canonical_controls"][&mid]
+            .as_object_mut()
+            .expect("object")
+            .remove("held");
+        changed = true;
+    }
+    if changed {
+        tx.put_transport(&state)?;
+    }
     Ok(())
 }
 
@@ -1272,6 +1342,16 @@ impl Runner {
     /// it goes out, so a reader never sees text after the control that ended its
     /// message, nor a control ahead of text that came before it. Live text for a message
     /// already stored or retired is dropped, as on the OpenCode path.
+    /// Send the user-message starts held for their sender once a delivery is bound to
+    /// the message it wrote (runner contract `message_senders`).
+    pub(crate) fn settle_held_starts(&self, session: &str) {
+        if let Err(error) = self.store.write(session, release_held_starts) {
+            tracing::warn!(target: "thalamus-harness.events", session, %error,
+                "held user-message starts couldn't be released; the next stored entry retries");
+        }
+        self.store.window_changed(session);
+    }
+
     fn ingest_canonical(
         &self,
         session: &str,
@@ -1312,7 +1392,7 @@ impl Runner {
                             tx.put_transport(&transport)?;
                         }
                         for (frame, (order, _)) in run.iter().zip(&orders) {
-                            record_canonical(tx, &frame["event"], *order)?;
+                            record_canonical(tx, &frame["event"], frame["role"].as_str(), *order)?;
                         }
                         Ok(())
                     })
@@ -1411,13 +1491,21 @@ pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusql
         }
     }
     // A run's end closes every canonical lifecycle it left open; the next run's frames
-    // start their own.
-    if state.get("canonical_controls").is_some() {
-        state
-            .as_object_mut()
-            .expect("object")
-            .remove("canonical_controls");
-        changed = true;
+    // start their own. A held user-message start stays until its sender settles.
+    if let Some(controls) = state
+        .get_mut("canonical_controls")
+        .and_then(Value::as_object_mut)
+    {
+        let before = controls.len();
+        controls.retain(|_, recorded| recorded["held"].is_object());
+        changed |= controls.len() != before;
+        if controls.is_empty() {
+            state
+                .as_object_mut()
+                .expect("object")
+                .remove("canonical_controls");
+            changed = true;
+        }
     }
     if changed {
         tx.put_transport(&state)?;

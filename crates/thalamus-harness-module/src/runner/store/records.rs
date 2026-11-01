@@ -579,6 +579,19 @@ impl Tx<'_> {
             params![self.session_ref, mid], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional().map(Option::unwrap_or_default)
     }
+    /// Whether a send's delivery was handed to the host and isn't yet bound to the
+    /// message it wrote. Until it is, a user message the host just stored may be that
+    /// delivery's, so its sender isn't known yet (runner contract `message_senders`).
+    pub(crate) fn delivery_awaiting_binding(&self) -> rusqlite::Result<bool> {
+        self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_delivery d JOIN harness_runner_send s
+               ON s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=d.id
+             WHERE d.state='handed_to_host'
+               AND json_extract(d.receipt,'$.host_metadata.message_id') IS NULL)",
+            params![self.session_ref],
+            |row| row.get(0),
+        )
+    }
     /// Where the plugin's window was last acknowledged: the newest host entry's id,
     /// ordinal, served digest and last part id, read from the index alone. It never
     /// reads the message body, which the harness may already have deleted: the plugin

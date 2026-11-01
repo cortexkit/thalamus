@@ -783,6 +783,42 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     )
     .await;
     eprintln!("pi head test: sent {sent}");
+    // Core's prompt starts with its sender already on its row (runner contract
+    // `message_senders`): read the row by `mid` the moment its message_started arrives,
+    // before polling for anything else, as a reader acting on it would.
+    let mut plain_early: Vec<Value> = Vec::new();
+    let prompt_row = {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        'found: loop {
+            let frames = f.endpoint.runner.poll(&mut plain).unwrap();
+            for frame in &frames {
+                if frame["event"]["type"] != "message_started" {
+                    continue;
+                }
+                let mid = frame["event"]["mid"].as_str().unwrap().to_owned();
+                let row = call(
+                    "session.history",
+                    json!({"from_mid": mid, "limit": 1, "form": "display"}),
+                )
+                .await;
+                if row["messages"][0]["row"]["role"] == "user" {
+                    plain_early.extend(frames.iter().cloned());
+                    break 'found row;
+                }
+            }
+            plain_early.extend(frames);
+            assert!(
+                Instant::now() < deadline,
+                "core's prompt never started: {plain_early:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    assert_eq!(
+        prompt_row["messages"][0]["row"]["sender"], "prefrontal-core",
+        "core's prompt started before its row named its sender: {prompt_row}"
+    );
+    eprintln!("pi head test: core's prompt row at message_started {prompt_row}");
     wait(
         &mut events,
         &rx,
@@ -883,7 +919,9 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
         frames
     };
     let opted_frames = follow(&mut opted);
-    let plain_frames = follow(&mut plain);
+    // The frames read while waiting for core's prompt come first.
+    let mut plain_frames = plain_early;
+    plain_frames.extend(follow(&mut plain));
     let position = |frames: &[Value], test: &dyn Fn(&Value) -> bool| {
         frames.iter().position(|frame| test(&frame["event"]))
     };
@@ -1055,4 +1093,158 @@ async fn a_moved_pi_head_starts_numbering_at_its_certified_count() {
         .await;
     assert_ne!(reply["accepted"], false, "{reply}");
     assert_eq!(first("pi-fork"), (0, None));
+}
+
+/// A user message a send delivered starts only once the runner knows that send's
+/// sender (runner contract `message_senders`). Here Pi stores the message and the
+/// extension reports its start before reporting which delivery wrote it: the start
+/// waits for that landing report, then goes out with its finish.
+#[tokio::test]
+async fn a_delivered_user_message_starts_once_its_landing_names_the_sender() {
+    use crate::bridge::shim_v4::{Batch, EventBatch, Message, WindowIngest};
+    let f = fixture();
+    let opened = open(&f, "pi-one").await;
+    let token = opened["session_token"].as_str().unwrap().to_owned();
+    let key = reference("pi-one");
+    let core = crate::runner::Binding {
+        identity: subc_protocol::BindIdentity::new("pi", "pi-one"),
+        principal: Some(subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        }),
+        stamp: Some(subc_protocol::scope::ScopeStamp::new(
+            subc_protocol::Principal::Reserved {
+                module_id: "core".into(),
+            },
+            "pi-head-test",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        )),
+        role_versions: None,
+    };
+    let call = |method: &'static str, params: Value| {
+        let runner = f.endpoint.runner.clone();
+        let core = core.clone();
+        async move {
+            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+            match runner.dispatch(&core, &body).await {
+                Ok(reply) => serde_json::from_str::<Value>(&reply).unwrap(),
+                Err(refusal) => panic!("{method} refused: {refusal:?}"),
+            }
+        }
+    };
+    let plan: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/fetch-plan-v1/broca-worker.json"
+    ))
+    .unwrap();
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call(
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await;
+    let mut live = f
+        .endpoint
+        .runner
+        .subscribe(&core, &json!({}))
+        .await
+        .unwrap();
+    call(
+        "session.send",
+        json!({"send_id": "core-send", "prompt": "hello"}),
+    )
+    .await;
+    let mut watch = payload("pi-one");
+    watch["after_seq"] = opened["seq"].clone();
+    let (_, pushed) = f.endpoint.exchange(&token, shim_v4::WATCH, watch).await;
+    let push = pushed["pushes"][0]["id"].as_str().unwrap().to_owned();
+    // The extension's requests name their session beside the route's own fields.
+    let report = |fields: Value| {
+        let mut body = payload("pi-one");
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        body
+    };
+    let (_, claimed) = f
+        .endpoint
+        .exchange(&token, shim_v4::PI_PUSH_CLAIM, report(json!({"id": push})))
+        .await;
+    assert_eq!(claimed["claim"], "handed", "{claimed}");
+
+    // Pi stores the message, and the extension reports its start and finish.
+    let entry = json!({"type":"message","id":"entry-user","parentId":null,
+        "timestamp":"2026-11-01T12:00:00.000Z",
+        "message":{"role":"user","content":[{"type":"text","text":"hello"}],"timestamp":1793530800000u64}});
+    let lineage = f.endpoint.runner.session(&key).unwrap().unwrap().lineage;
+    f.endpoint
+        .runner
+        .batch(
+            &key,
+            Batch {
+                lineage,
+                base: None,
+                steps: vec![],
+                refusal: None,
+                resync: None,
+                messages: vec![Message {
+                    mid: "entry-user".into(),
+                    digest: crate::runner::store::transcript::digest(&entry),
+                    model_digest: None,
+                    edit: None,
+                    message: entry,
+                    tags: vec![],
+                    live: false,
+                    point_read: false,
+                    tag_rendered: Some(false),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let control = |event: Value| json!({"kind": "control", "event": event, "role": "user"});
+    f.endpoint
+        .runner
+        .events(
+            &key,
+            EventBatch {
+                batch: vec![
+                    control(json!({"type": "message_started", "mid": "entry-user"})),
+                    control(json!({"type": "message_finished", "mid": "entry-user"})),
+                ],
+                gap: false,
+            },
+        )
+        .await
+        .unwrap();
+    let lifecycle = |frames: &[Value]| -> Vec<String> {
+        frames
+            .iter()
+            .filter(|frame| frame["event"]["mid"] == "entry-user")
+            .filter_map(|frame| frame["event"]["type"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let before = f.endpoint.runner.poll(&mut live).unwrap();
+    assert!(
+        lifecycle(&before).is_empty(),
+        "the message started before its delivery named its sender: {before:?}"
+    );
+
+    // The extension reports which delivery wrote it; the start goes out now.
+    let (_, landed) = f
+        .endpoint
+        .exchange(
+            &token,
+            shim_v4::PI_PUSH_LANDED,
+            report(json!({"id": push, "entry_id": "entry-user"})),
+        )
+        .await;
+    assert!(landed.get("error").is_none(), "{landed}");
+    let after = f.endpoint.runner.poll(&mut live).unwrap();
+    assert_eq!(
+        lifecycle(&after),
+        ["message_started", "message_finished"],
+        "{after:?}"
+    );
+    // This fixture has no Pi journal to read the row from; the real-Pi test reads core's
+    // prompt row at its message_started and finds its sender there.
 }

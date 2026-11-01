@@ -634,6 +634,8 @@ impl Runner {
                         super::subscribe::record_message(tx, &message.message, true)?;
                     }
                 }
+                // A user message whose start waited for it to be stored can start now.
+                super::subscribe::release_held_starts(tx)?;
                 if let Some(through) = batch
                     .steps
                     .iter()

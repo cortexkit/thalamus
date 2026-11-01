@@ -19,7 +19,7 @@ export function createEvents({ post, identify = () => undefined, ...options }) {
   let history = [];
   let recoverDisplay = false;
   const unacked = new Map();
-  const frame = (kind, event) => ({ kind, event });
+  const frame = (kind, event, extra) => ({ kind, event, ...extra });
   const number = (item) => ({ ...item, seq: ++sequence });
 
   function prepare(item) {
@@ -113,8 +113,8 @@ export function createEvents({ post, identify = () => undefined, ...options }) {
     for (const item of snapshot()) waiting.push({ item });
     release();
   }
-  function emit(kind, event, state, replay = false) {
-    const item = frame(kind, event);
+  function emit(kind, event, state, replay = false, extra = undefined) {
+    const item = frame(kind, event, extra);
     if (kind === "control" && !replay) history.push({ item, state });
     waiting.push({ item, state });
     release();
@@ -141,7 +141,10 @@ export function createEvents({ post, identify = () => undefined, ...options }) {
         startedSent: false, ended: false, parts: new Map() };
       messages.set(message, state);
       if (message.role === "assistant") assistant = state;
-      emit("control", { type: "message_started" }, state);
+      // The frame names a user or custom message's role, beside the event: a send stores
+      // one of these, and the runner holds its start until it knows that send's sender.
+      const role = message.role === "user" || message.role === "custom" ? { role: message.role } : undefined;
+      emit("control", { type: "message_started" }, state, false, role);
     }
     bind(message, identify(message, ctx));
     return state;

@@ -298,6 +298,10 @@ pub const GROUPS_PI: &[&str] = &[
     // `live_id` until then, to subscribers that ask for it.
     groups::LIVE_EVENTS,
     groups::LIVE_IDS,
+    // A sent user message's row names its sender from its `message_started` on: the
+    // runner holds that start until Pi has stored the message and the extension has
+    // reported which delivery, if any, wrote it.
+    groups::MESSAGE_SENDERS,
 ];
 pub const OPS_PI: &[&str] = &[
     ops::ROLE_DESCRIBE,
