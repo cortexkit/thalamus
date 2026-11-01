@@ -58,11 +58,7 @@ impl super::Provider for Provider {
         authenticate_client(&mut stream, &config, Duration::from_secs(2))
             .await
             .map_err(|_| Failure::new("authenticate"))?;
-        bind(
-            stream,
-            open_body(scope, harness, session, nonce.value()),
-        )
-        .await
+        bind(stream, open_body(scope, harness, session, nonce.value())).await
     }
 }
 

@@ -577,11 +577,7 @@ fn signed_conversation() -> String {
         .replace("\"SIGNED_REASONING\"", SIGNED_REASONING)
 }
 
-async fn advance_control(
-    consumer: &SubcConsumer,
-    reference: &str,
-    action: &str,
-) -> Value {
+async fn advance_control(consumer: &SubcConsumer, reference: &str, action: &str) -> Value {
     let bytes = consumer.call(
         RouteTarget::ManagementSurface { module_id: "thalamus".into() },
         BindIdentity::new("runner", "private-replay"),

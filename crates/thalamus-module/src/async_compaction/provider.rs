@@ -49,11 +49,7 @@ pub struct RoleClient {
     bind: BindIdentity,
 }
 impl RoleClient {
-    pub fn new(
-        transport: Arc<dyn Transport>,
-        provider: String,
-        session: String,
-    ) -> Self {
+    pub fn new(transport: Arc<dyn Transport>, provider: String, session: String) -> Self {
         Self {
             transport,
             target: RouteTarget::ToolProvider {

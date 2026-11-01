@@ -379,10 +379,7 @@ pub struct LiveQueries {
     consumer: tokio::sync::Mutex<Option<Arc<SubcConsumer>>>,
 }
 impl LiveQueries {
-    pub fn new(
-        connection_file: PathBuf,
-        nonce: Option<&subc_os::LaunchNonce>,
-    ) -> Self {
+    pub fn new(connection_file: PathBuf, nonce: Option<&subc_os::LaunchNonce>) -> Self {
         Self {
             connection_file,
             options: CallOptions {

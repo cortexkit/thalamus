@@ -121,10 +121,7 @@ pub struct LiveClient<T = SubcTransport> {
     clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
 }
 impl LiveClient<SubcTransport> {
-    pub fn new(
-        connection_file: PathBuf,
-        nonce: Option<&subc_os::LaunchNonce>,
-    ) -> Self {
+    pub fn new(connection_file: PathBuf, nonce: Option<&subc_os::LaunchNonce>) -> Self {
         Self::with_transport(SubcTransport {
             connection_file,
             options: CallOptions {

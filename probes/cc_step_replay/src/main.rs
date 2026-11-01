@@ -47,8 +47,7 @@ async fn main() {
     if args[1] == "session-status" {
         let lineage_id = &args[4];
         common::wait_for_catalog(&mut stream, "thalamus", std::time::Duration::from_secs(60)).await;
-        let route =
-            common::route_open(&mut stream, "replay-control", 20).await;
+        let route = common::route_open(&mut stream, "replay-control", 20).await;
         let reply = common::raw_route_frame(
             &mut stream,
             route,
@@ -65,8 +64,7 @@ async fn main() {
             std::time::Duration::from_secs(60),
         )
         .await;
-        let route =
-            common::route_open(&mut stream, "replay-control", 10).await;
+        let route = common::route_open(&mut stream, "replay-control", 10).await;
         println!("{}", common::proxy_status(&mut stream, route, 11).await);
     } else if args[1] == "describe" || args[1] == "guidance" {
         let target = RouteTarget::ToolProvider {

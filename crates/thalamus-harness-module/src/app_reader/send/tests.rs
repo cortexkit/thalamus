@@ -1531,7 +1531,8 @@ async fn stop_and_refusals_read_brocas_service_tier_samples() {
             .lock()
             .unwrap()
             .insert("run.status", status);
-        let stop = json!({"session": "s", "runId": "r0", "clientRequestId": format!("stop-{index}")});
+        let stop =
+            json!({"session": "s", "runId": "r0", "clientRequestId": format!("stop-{index}")});
         assert_eq!(
             f.sender.stop(stop).await.unwrap(),
             json!({"state": "not_active", "runId": "r0"}),
@@ -1541,7 +1542,10 @@ async fn stop_and_refusals_read_brocas_service_tier_samples() {
     let refusal = sample("unsupported-level.json");
     let detail =
         super::runner_refused_detail(refusal["code"].as_str().unwrap(), Some(&refusal["detail"]));
-    assert_eq!(detail, json!({"class": "final", "runnerCode": "invalid_params"}));
+    assert_eq!(
+        detail,
+        json!({"class": "final", "runnerCode": "invalid_params"})
+    );
 }
 
 /// A runner that doesn't declare `run_cancel_by_interrupt` can't be stopped by a sender,

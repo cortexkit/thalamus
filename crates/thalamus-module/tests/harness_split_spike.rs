@@ -1057,10 +1057,7 @@ fn control_child_dies_when_test_panics() {
     );
 }
 
-async fn open_raw(
-    stream: &mut tokio::net::TcpStream,
-    corr: u64,
-) -> subc_protocol::Frame {
+async fn open_raw(stream: &mut tokio::net::TcpStream, corr: u64) -> subc_protocol::Frame {
     common::control_rpc(
         stream,
         corr,
@@ -1145,8 +1142,7 @@ async fn control_connection_measurement() {
         let bind_task = tokio::spawn(async move {
             let start = Instant::now();
             let frame =
-                tokio::time::timeout(Duration::from_secs(3), open_raw(&mut binds, 12))
-                    .await;
+                tokio::time::timeout(Duration::from_secs(3), open_raw(&mut binds, 12)).await;
             (
                 start.elapsed().as_micros(),
                 frame.map(|f| (f.header.ty, String::from_utf8_lossy(&f.body).into_owned())),

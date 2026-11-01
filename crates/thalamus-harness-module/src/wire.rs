@@ -244,7 +244,6 @@ pub async fn handshake_for<S: AsyncRead + AsyncWrite + Unpin>(
 /// The host-readiness reason when the OpenCode adapter has no usable configuration.
 pub(crate) const OPENCODE_CONFIG_UNAVAILABLE: &str = "OpenCode configuration missing or unreadable";
 
-
 fn storage_descriptor_for(
     ack: &ModuleHelloAckBody,
     mode: ModuleMode,

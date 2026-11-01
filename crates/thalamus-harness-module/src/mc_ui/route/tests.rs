@@ -6,12 +6,7 @@ fn scoped_ui_route_names_the_admitted_session_and_module_identity() {
         serde_json::json!({"owner":"reserved:prefrontal-core","ref":"relay-agent","epoch":11}),
     )
     .unwrap();
-    let body = subc::open_body(
-        &scope,
-        "pi",
-        "session",
-        "nonce",
-    );
+    let body = subc::open_body(&scope, "pi", "session", "nonce");
     assert_eq!(
         body["scope"],
         serde_json::json!({"owner":{"kind":"reserved","module_id":"prefrontal-core"},"ref":"relay-agent","scope_epoch":11})
@@ -32,20 +27,10 @@ fn ui_route_carries_optional_project_attribution_without_changing_the_scope() {
         serde_json::json!({"owner":"reserved:prefrontal-core","ref":"relay-agent","epoch":11}),
     )
     .unwrap();
-    let plain = subc::open_body(
-        &scope,
-        "opencode",
-        "session",
-        "nonce",
-    );
+    let plain = subc::open_body(&scope, "opencode", "session", "nonce");
     assert!(plain["identity"].get("project_id").is_none());
     scope.project_id = Some("opaque-project".into());
-    let attributed = subc::open_body(
-        &scope,
-        "opencode",
-        "session",
-        "nonce",
-    );
+    let attributed = subc::open_body(&scope, "opencode", "session", "nonce");
     assert_eq!(attributed["identity"]["project_id"], "opaque-project");
     assert_eq!(attributed["scope"], plain["scope"]);
 }

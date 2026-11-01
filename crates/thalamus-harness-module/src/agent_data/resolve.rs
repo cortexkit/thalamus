@@ -25,10 +25,7 @@ struct DaemonConnector {
     principal: Option<ConsumerIdentity>,
 }
 impl LiveLookup {
-    pub(crate) fn new(
-        connection_file: PathBuf,
-        nonce: Option<&subc_os::LaunchNonce>,
-    ) -> Self {
+    pub(crate) fn new(connection_file: PathBuf, nonce: Option<&subc_os::LaunchNonce>) -> Self {
         Self {
             connector: Box::new(DaemonConnector {
                 connection_file,

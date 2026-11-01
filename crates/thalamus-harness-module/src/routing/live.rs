@@ -109,10 +109,7 @@ impl Drop for InFlight<'_> {
 }
 
 impl Live {
-    pub(super) fn new(
-        connection: PathBuf,
-        nonce: Option<&subc_os::LaunchNonce>,
-    ) -> Self {
+    pub(super) fn new(connection: PathBuf, nonce: Option<&subc_os::LaunchNonce>) -> Self {
         Self {
             identity: nonce.map(|nonce| ConsumerIdentity {
                 module_id: crate::MODULE_ID.into(),

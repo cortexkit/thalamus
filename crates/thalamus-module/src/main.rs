@@ -1517,9 +1517,7 @@ where
                     move || {
                         let consumer = Arc::clone(&consumer);
                         let target = target.clone();
-                        async move {
-                            fetch_and_classify_attach(consumer.as_ref(), &target).await
-                        }
+                        async move { fetch_and_classify_attach(consumer.as_ref(), &target).await }
                     },
                 );
             }

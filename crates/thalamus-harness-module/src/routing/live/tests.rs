@@ -178,8 +178,7 @@ async fn provider_receives_attested_runner_route_without_scope_or_caller() {
     );
     assert_eq!(
         serde_json::to_value(&request.binding).unwrap(),
-        serde_json::to_value(BindIdentity::new("thalamus-harness", "account-routing"))
-        .unwrap()
+        serde_json::to_value(BindIdentity::new("thalamus-harness", "account-routing")).unwrap()
     );
     assert_eq!(
         request.options,

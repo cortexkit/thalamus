@@ -301,11 +301,7 @@ pub struct Route {
 }
 
 /// `route.open` the management surface; returns the bound route (channel + epoch).
-pub async fn route_open(
-    stream: &mut TcpStream,
-    session: &str,
-    corr: u64,
-) -> Route {
+pub async fn route_open(stream: &mut TcpStream, session: &str, corr: u64) -> Route {
     route_open_until(
         stream,
         session,

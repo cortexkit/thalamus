@@ -213,12 +213,7 @@ fn missing_scope_never_falls_back_to_bare_carrier() {
         module_id: crate::MODULE_ID.into(),
         launch_nonce: "test".into(),
     };
-    let result = subc_route::open_body(
-        "aft",
-        Some("ses_host"),
-        None,
-        identity,
-    );
+    let result = subc_route::open_body("aft", Some("ses_host"), None, identity);
     assert_eq!(
         result,
         Err(Outcome::SessionScopeMissing),

@@ -121,11 +121,7 @@ impl Session {
         let scope = self.scope.as_ref().ok_or(Code::SessionScopeMissing)?;
         let mut route = self.route.lock().await;
         if route.is_none() {
-            *route = Some(
-                provider
-                    .open(scope, &self.harness, session)
-                    .await?,
-            );
+            *route = Some(provider.open(scope, &self.harness, session).await?);
         }
         Ok(route.as_ref().expect("opened route").clone())
     }
