@@ -1962,6 +1962,7 @@ mod tests {
     mod session_change_1030;
     mod subscribe_flatten_1028;
     mod tool_outage_1027;
+    mod turn_system_1101;
 
     use super::super::resolve::{Entorhinal, Network, NetworkChange};
     use super::*;
