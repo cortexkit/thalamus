@@ -50,7 +50,8 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 CORPUS_REPLAYS = {
     "thalamus-core reduce_intercept::tests::replay_captured_anthropic_response_is_semantically_complete",
     # THALAMUS_DRYRUN_STORE and THALAMUS_DRYRUN_HEADS: copies of a live harness store and of
-    # its heads' OpenCode databases, which exist only on the machine that runs those heads.
+    # the OpenCode database behind each long-running agent session it hosts. Those exist only
+    # on the machine where the sessions run.
     "thalamus-harness-module runner::tests::nocopy_dryrun::dry_run_no_copy_on_a_store_copy",
     # THALAMUS_EXPORT_STORE (a copy of a live harness store), THALAMUS_EXPORT_SESSION,
     # THALAMUS_EXPORT_LINEAGE and THALAMUS_EXPORT_OUT: a session's head and reads exported
