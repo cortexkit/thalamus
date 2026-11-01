@@ -2808,7 +2808,9 @@ mod tests {
             .await
             .unwrap();
         let identity = serde_json::to_value(resolved.identity()).unwrap();
-        assert_eq!(identity["project_root"], "/workspace/resolved-project");
+        // The route to Broca binds harness and session only; the project Entorhinal
+        // records is not part of a route's binding.
+        assert!(identity.get("project_root").is_none(), "{identity}");
         assert_eq!(identity["harness"], "broca");
         assert_eq!(identity["session"], "alfonso:s1");
         let source = BrocaSource::new(resolved, FakeRoute::new());
