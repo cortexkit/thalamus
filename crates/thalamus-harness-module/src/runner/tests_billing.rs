@@ -20,11 +20,12 @@ impl Transport for Astrocyte {
             json!({"method":"watermark.get","params":{}})
         );
         self.calls.fetch_add(1, Ordering::SeqCst);
+        // The reply as Astrocyte's management surface sends it: wrapped in `result`.
         self.response
             .lock()
             .unwrap()
             .clone()
-            .map(|v| serde_json::to_vec(&v).unwrap())
+            .map(|v| serde_json::to_vec(&json!({"result": v})).unwrap())
     }
 }
 
@@ -203,18 +204,18 @@ async fn folder_survives_below_watermark_and_unreachable_until_recorded() {
         "restart must preserve the first publication timestamp"
     );
     *astrocyte.response.lock().unwrap() = Err(ProviderError::Unavailable);
-    f.clock.fetch_add(1_000, Ordering::SeqCst);
+    f.clock.fetch_add(60_000, Ordering::SeqCst);
     f.runner.sweep().await;
     assert!(
         path.exists(),
         "unreachable Astrocyte must retain the folder"
     );
     *astrocyte.response.lock().unwrap() = Ok(json!({"error":"not_a_read_source"}));
-    f.clock.fetch_add(1_000, Ordering::SeqCst);
+    f.clock.fetch_add(60_000, Ordering::SeqCst);
     f.runner.sweep().await;
     assert!(path.exists(), "refused Astrocyte must retain the folder");
     *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms":null}));
-    f.clock.fetch_add(1_000, Ordering::SeqCst);
+    f.clock.fetch_add(60_000, Ordering::SeqCst);
     f.runner.sweep().await;
     assert!(path.exists(), "null watermark must retain the folder");
     let health = crate::health::Health::default();
@@ -237,6 +238,31 @@ async fn folder_survives_below_watermark_and_unreachable_until_recorded() {
     );
     assert_eq!(roots(&f)["roots"], json!([]));
     assert!(f.runner.billing_health_reason().is_none());
+}
+
+/// An Astrocyte that keeps refusing is asked once a minute, not on every one-second
+/// watcher tick: a refused route was retried about twice a second for hours in
+/// production. The folder stays until a watermark covers it.
+#[tokio::test]
+async fn a_refused_watermark_is_asked_once_a_minute() {
+    let (f, astrocyte) = configured();
+    let (_, _, path) = start(&f).await;
+    *astrocyte.response.lock().unwrap() = Err(ProviderError::Unavailable);
+    f.clock.fetch_add(2_000, Ordering::SeqCst);
+    let before = astrocyte.calls.load(Ordering::SeqCst);
+    for _ in 0..59 {
+        f.runner.sweep().await;
+        f.clock.fetch_add(1_000, Ordering::SeqCst);
+    }
+    assert_eq!(
+        astrocyte.calls.load(Ordering::SeqCst) - before,
+        1,
+        "a refused watermark was asked again within a minute"
+    );
+    f.clock.fetch_add(1_000, Ordering::SeqCst);
+    f.runner.sweep().await;
+    assert_eq!(astrocyte.calls.load(Ordering::SeqCst) - before, 2);
+    assert!(path.exists(), "an unreachable Astrocyte must retain the folder");
 }
 
 #[tokio::test]
