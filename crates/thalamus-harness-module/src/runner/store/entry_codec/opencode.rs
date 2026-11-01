@@ -66,6 +66,19 @@ impl EntryCodec for OpenCode {
         }
     }
 
+    /// An OpenCode tool part names its call by `callID`, and its part id is the call key.
+    fn tool_call(&self, message: &Value, call: &str) -> Option<super::ToolCallRef> {
+        let part = message["parts"]
+            .as_array()?
+            .iter()
+            .find(|part| part["type"] == "tool" && part["callID"] == call)?;
+        Some(super::ToolCallRef {
+            name: part["tool"].as_str()?.to_owned(),
+            input: part["state"].get("input")?.clone(),
+            call_key: crate::runner::call_identity::key(part).map(str::to_owned),
+        })
+    }
+
     fn exposed(&self, message: &Value, tag_rendered: bool) -> Value {
         crate::compaction::opencode::exposed(message, tag_rendered)
             .unwrap_or_else(|| message.clone())

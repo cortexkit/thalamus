@@ -278,3 +278,17 @@ async fn pi_bad_timestamp_is_refused_as_transcript_unreadable() {
         })
         .unwrap();
 }
+
+/// A Pi assistant entry names each call by its `toolCall` block's id: the block gives
+/// the tool's name and arguments, and Pi has no separate call key.
+#[test]
+fn a_pi_tool_call_is_found_by_its_block_id() {
+    let entry = json!({"type": "message", "id": "e1", "message": {"role": "assistant",
+        "content": [{"type": "text", "text": "Reading"},
+                    {"type": "toolCall", "id": "call-1", "name": "read", "arguments": {"path": "a.txt"}}]}});
+    let found = Pi.tool_call(&entry, "call-1").expect("the call is found");
+    assert_eq!(found.name, "read");
+    assert_eq!(found.input, json!({"path": "a.txt"}));
+    assert!(found.call_key.is_none());
+    assert!(Pi.tool_call(&entry, "call-2").is_none());
+}

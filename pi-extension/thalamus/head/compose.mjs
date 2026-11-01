@@ -1,6 +1,7 @@
 import { registerHead } from "./bootstrap.mjs";
 import { createCut } from "./cut.mjs";
 import { createDeliveryWindow, registerDeliveries } from "./deliver.mjs";
+import { createEvents, registerEvents } from "./events.mjs";
 import { loadPiRenderer } from "./render.mjs";
 import { registerPlanTools } from "./tools.mjs";
 
@@ -10,6 +11,21 @@ import { registerPlanTools } from "./tools.mjs";
 //
 // A session counts as attached here only once its renderer has loaded too, so no
 // hook can hand a model request to a window that cannot render the module's view.
+// How many of the newest entries a live message's own entry is searched among. Pi
+// stores a message as it finishes, so its entry is at or near the leaf by then.
+const IDENTIFY_DEPTH = 8;
+
+function identifyStored(message, ctx) {
+  const manager = ctx?.sessionManager;
+  if (!manager?.getLeafEntry) return undefined;
+  let entry = manager.getLeafEntry();
+  for (let depth = 0; entry && depth < IDENTIFY_DEPTH; depth += 1) {
+    if (entry.type === "message" && entry.message === message) return entry.id;
+    entry = manager.getEntry(entry.parentId);
+  }
+  return undefined;
+}
+
 export function registerManagedHead(pi, {
   headOptions, loadRenderer = loadPiRenderer, onError = () => {}, retryMs = 100,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -112,6 +128,13 @@ export function registerManagedHead(pi, {
   // Registered after the renderer's session_start handler above, so the plan's tools
   // install only for a session that is fully attached.
   registerPlanTools(pi, { session: (id) => managed.session(id), onError });
+
+  // Live lifecycle and text for the module's subscribers. A message is named by the
+  // entry Pi stored it under: Pi keeps the very message object in that entry, so the
+  // newest few entries are searched for it by identity, never by its text.
+  registerEvents(pi, { head: managed, create: ({ connection }) => createEvents({
+    post: (payload) => connection.events(payload), identify: identifyStored,
+  }) });
 
   // Pi has no status API the module can read, so the extension reports when its
   // loop starts and settles. Reports for one session go out in order.

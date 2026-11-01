@@ -866,3 +866,64 @@ async fn call_identity_display_presence_vectors() {
         }
     }
 }
+
+fn control(event: Value) -> Value {
+    json!({"kind": "control", "event": event})
+}
+fn display(event: Value) -> Value {
+    json!({"kind": "display", "event": event})
+}
+
+/// An extension that reports its own lifecycle, as Pi's does, sends canonical frames:
+/// each control reaches subscribers once, even when the extension replays it after a
+/// reconnect, a live call carries its name and arguments, live text streams on the
+/// display, and the extension's own run frames are dropped because the runner owns runs.
+#[tokio::test]
+async fn canonical_frames_reach_subscribers_once_with_the_call_and_its_text() {
+    let f = active().await;
+    let mut live = f.runner.subscribe(&owner(), &json!({})).await.unwrap();
+    let frames = vec![
+        control(json!({"type": "run_started", "run_id": "made-up"})),
+        control(json!({"type": "message_started", "mid": "answer"})),
+        display(json!({"type": "text_delta", "mid": "answer", "part": "0", "delta": "Look"})),
+        display(json!({"type": "text_delta", "mid": "answer", "part": "0", "delta": "ing"})),
+        control(json!({"type": "tool_started", "mid": "answer", "tool_call_id": "call-1",
+            "name": "read", "arguments": "{\"path\":\"a.txt\"}", "arguments_truncated": false})),
+        control(json!({"type": "tool_finished", "mid": "answer", "tool_call_id": "call-1",
+            "outcome": "ok", "output_bytes": 12})),
+        control(json!({"type": "message_finished", "mid": "answer"})),
+    ];
+    events(&f, frames.clone(), false).await;
+    let received = f.runner.poll(&mut live).unwrap();
+    assert_contract_frames(&received);
+    assert_eq!(
+        names(&received),
+        [
+            "message_started",
+            "text_delta",
+            "text_delta",
+            "tool_started",
+            "tool_finished",
+            "message_finished"
+        ]
+    );
+    assert_eq!(received[1]["event"]["delta"], "Look");
+    assert_eq!(received[2]["event"]["delta"], "ing");
+    let started = &received[3]["event"];
+    assert_eq!(started["tool_call_id"], "call-1");
+    assert_eq!(started["name"], "read", "{started}");
+    assert_eq!(started["arguments"], "{\"path\":\"a.txt\"}", "{started}");
+    assert_eq!(received[4]["event"]["outcome"], "ok");
+
+    // A reconnect replays the run's controls: none goes out a second time.
+    let replay: Vec<Value> = frames
+        .into_iter()
+        .filter(|frame| frame["kind"] == "control")
+        .collect();
+    events(&f, replay, false).await;
+    let again = f.runner.poll(&mut live).unwrap();
+    assert!(
+        names(&again).is_empty(),
+        "replayed controls went out again: {again:?}"
+    );
+}

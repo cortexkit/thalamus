@@ -110,6 +110,20 @@ impl EntryCodec for Pi {
         }
     }
 
+    /// A Pi assistant entry holds each call as a `toolCall` content block named by its
+    /// `id`. Pi has no call key separate from that id.
+    fn tool_call(&self, value: &Value, call: &str) -> Option<super::ToolCallRef> {
+        let block = value["message"]["content"]
+            .as_array()?
+            .iter()
+            .find(|block| block["type"] == "toolCall" && block["id"] == call)?;
+        Some(super::ToolCallRef {
+            name: block["name"].as_str()?.to_owned(),
+            input: block.get("arguments")?.clone(),
+            call_key: None,
+        })
+    }
+
     fn exposed(&self, value: &Value, tag_rendered: bool) -> Value {
         pi::exposed(value, tag_rendered)
     }

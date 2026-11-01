@@ -446,6 +446,39 @@ impl DisplayState {
         }
     }
 
+    /// Take one canonical display frame (`text_delta`, `reasoning_delta` or
+    /// `display_reset`) from an extension that streams its own live text, as Pi's does.
+    /// Deltas extend the part's text as reported; a reset drops every live part, and
+    /// the extension then resends each one's whole text.
+    fn canonical(&mut self, event: &Value) {
+        match event["type"].as_str().unwrap_or("") {
+            "display_reset" => {
+                let live = !self.parts.is_empty() || !self.active.is_empty();
+                self.parts.clear();
+                self.raw.clear();
+                self.active.clear();
+                if live {
+                    let _ = self.sender.send(json!({"type":"display_reset"}));
+                }
+            }
+            kind @ ("text_delta" | "reasoning_delta") => {
+                let (Some(mid), Some(part), Some(delta)) = (
+                    event["mid"].as_str(),
+                    event["part"].as_str(),
+                    event["delta"].as_str(),
+                ) else {
+                    return;
+                };
+                let kind = kind.strip_suffix("_delta").expect("delta type");
+                let key = (mid.to_owned(), part.to_owned());
+                let raw = format!("{}{delta}", self.raw.get(&key).map_or("", String::as_str));
+                self.active.insert(mid.to_owned());
+                self.show(mid, part, kind, raw);
+            }
+            _ => {}
+        }
+    }
+
     /// Show a live part's text as the host now reports it: readers get only what
     /// extends the text they were shown, or a reset and the whole text when it no
     /// longer extends it.
@@ -527,22 +560,114 @@ fn hydrate_tool(
         };
         let message: Value = serde_json::from_str(&entry.raw)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        return Ok(message["parts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|part| part["type"] == "tool" && part["callID"] == call)
-            .and_then(|part| {
-                Some((
-                    part["tool"].as_str()?.to_owned(),
-                    part["state"].get("input")?.clone(),
-                    super::call_identity::key(part).map(str::to_owned),
-                ))
-            }));
+        let session = tx
+            .session::<SessionRecord>()?
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        return Ok(store::entry_codec::for_session(&session)?
+            .tool_call(&message, call)
+            .map(|found| (found.name, found.input, found.call_key)));
     }
     Ok(tx
         .live_tool(mid, call)?
         .map(|call| (call.name, call.args, call.call_key)))
+}
+
+/// Record one canonical control frame (`{kind: "control", event}`) from a host extension
+/// that reports its own message and tool lifecycle, as Pi's does: the same controls
+/// `record_message` derives from OpenCode's native messages. Each control goes out once
+/// per message and call, however often the extension replays it after a reconnect. The
+/// extension's own run frames are dropped, since the runner starts and ends runs.
+///
+/// This lifecycle is kept in `canonical_controls`, apart from `live_controls`, because
+/// an entry there never holds the session off a run boundary: the stored entries, not
+/// these hints, decide when a run is over. A run's end clears it.
+fn record_canonical(tx: &mut store::Tx<'_>, event: &Value) -> rusqlite::Result<()> {
+    let kind = event["type"].as_str().unwrap_or("");
+    let Some(mid) = event["mid"].as_str() else {
+        return Ok(());
+    };
+    if !matches!(
+        kind,
+        "message_started" | "message_finished" | "tool_started" | "tool_finished"
+    ) || tx.source_retired(mid)?
+    {
+        return Ok(());
+    }
+    let (_, mut state) = tx.transport()?;
+    if !state["canonical_controls"].is_object() {
+        state["canonical_controls"] = json!({});
+    }
+    let recorded = &mut state["canonical_controls"][mid];
+    if !recorded.is_object() {
+        *recorded = json!({"tools": {}});
+    }
+    match kind {
+        "message_started" if recorded["started"] != true => {
+            message_control(tx, json!({"type":"message_started","mid":mid}));
+            recorded["started"] = json!(true);
+        }
+        "message_finished" if recorded["finished"] != true => {
+            let assigned = tx.message_assignment(mid)?;
+            tx.event(json!({"event":{"type":"message_finished","mid":mid},"runner_event":"message",
+                "mid":mid,"ordinal":assigned.map(|a| a.ordinal)}));
+            recorded["finished"] = json!(true);
+        }
+        "tool_started" | "tool_finished" => {
+            let Some(call) = event["tool_call_id"].as_str() else {
+                return Ok(());
+            };
+            let position = recorded["tools"].as_object().map_or(0, |tools| tools.len()) as u32;
+            let tool = &mut recorded["tools"][call];
+            if !tool.is_object() {
+                *tool = json!({});
+            }
+            if tool["started"] != true {
+                // The call's name and arguments go to the unfinished-call table, as for
+                // OpenCode; a reader takes them from there until the message is stored.
+                let owner = tx
+                    .live_runs::<RunRecord>()?
+                    .into_iter()
+                    .rev()
+                    .find(|run| run.state == "active");
+                if let (Some(owner), Some(name)) = (owner, event["name"].as_str()) {
+                    let input = event["arguments"]
+                        .as_str()
+                        .and_then(|text| serde_json::from_str(text).ok())
+                        .unwrap_or_else(|| event["arguments"].clone());
+                    let session = tx
+                        .session::<SessionRecord>()?
+                        .ok_or(rusqlite::Error::InvalidQuery)?;
+                    let ordinal = tx.entry_catalog(&session.lineage)?.entry_count;
+                    let source = cortexkit_role_llm_runner::tool_calls::RunToolCall::new(
+                        call,
+                        name,
+                        input,
+                        "indeterminate",
+                        ordinal,
+                    )
+                    .with_position(position);
+                    tx.put_live_call(&owner.run_id, mid, &source)?;
+                    tool["run_id"] = json!(owner.run_id);
+                }
+                message_control(tx, json!({"type":"tool_started","mid":mid,"tool_call_id":call}));
+                tool["started"] = json!(true);
+            }
+            if kind == "tool_finished" && tool["finished"] != true {
+                let outcome = event["outcome"]
+                    .as_str()
+                    .filter(|outcome| {
+                        matches!(*outcome, "ok" | "error" | "cancelled" | "interrupted" | "denied")
+                    })
+                    .unwrap_or("error");
+                message_control(tx, json!({"type":"tool_finished","mid":mid,"tool_call_id":call,
+                    "outcome":outcome,"output_bytes":event["output_bytes"].as_u64().unwrap_or(0)}));
+                tool["finished"] = json!(true);
+            }
+        }
+        _ => {}
+    }
+    tx.put_transport(&state)?;
+    Ok(())
 }
 
 /// Reconstruct lifecycle controls from the same native message used by window ingest.
@@ -809,6 +934,9 @@ impl Runner {
         if !batch.batch.is_empty() || batch.gap {
             self.host_activity(session);
         }
+        if batch.batch.iter().any(|event| event["kind"].is_string()) {
+            return self.ingest_canonical(session, &record, batch);
+        }
         let mut late_text: BTreeMap<String, usize> = BTreeMap::new();
         let valid = self
             .store
@@ -921,6 +1049,78 @@ impl Runner {
         self.store.window_changed(session);
         Ok(())
     }
+
+    /// Take a batch of canonical frames (`{kind, event}`) from an extension that reports
+    /// its own lifecycle and live text, as Pi's does. Frames keep the batch's order:
+    /// each run of controls is recorded in one write before the live text that follows
+    /// it goes out, so a reader never sees text after the control that ended its
+    /// message, nor a control ahead of text that came before it. Live text for a message
+    /// already stored or retired is dropped, as on the OpenCode path.
+    fn ingest_canonical(
+        &self,
+        session: &str,
+        record: &SessionRecord,
+        batch: crate::bridge::shim_v4::EventBatch,
+    ) -> Result<(), &'static str> {
+        if batch.gap {
+            let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+            let state = states.entry(session.to_owned()).or_default();
+            let _ = state.sender.send(json!({"type":"display_gap","dropped":1}));
+        }
+        let mut late_text: BTreeMap<String, usize> = BTreeMap::new();
+        for run in batch
+            .batch
+            .chunk_by(|a, b| (a["kind"] == "control") == (b["kind"] == "control"))
+        {
+            if run[0]["kind"] == "control" {
+                self.store
+                    .write(session, |tx| {
+                        let (_, mut transport) = tx.transport()?;
+                        if transport["lineage"].is_null() {
+                            transport["lineage"] = json!(record.lineage);
+                            tx.put_transport(&transport)?;
+                        }
+                        for frame in run {
+                            record_canonical(tx, &frame["event"])?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(super::window::unreadable!())?;
+                continue;
+            }
+            let shown: Vec<&Value> = self
+                .store
+                .snapshot(session, |tx| {
+                    let mut shown = Vec::new();
+                    for frame in run.iter().filter(|frame| frame["kind"] == "display") {
+                        if let Some(mid) = frame["event"]["mid"].as_str() {
+                            let in_history = tx.message_assignment(mid)?.is_some();
+                            if in_history {
+                                *late_text.entry(mid.to_owned()).or_default() += 1;
+                            }
+                            if in_history || tx.source_retired(mid)? {
+                                continue;
+                            }
+                        }
+                        shown.push(&frame["event"]);
+                    }
+                    Ok(shown)
+                })
+                .map_err(super::window::unreadable!())?;
+            let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+            let state = states.entry(session.to_owned()).or_default();
+            state.clean_text = cleans_model_text(record);
+            for event in shown {
+                state.canonical(event);
+            }
+        }
+        for (mid, events) in late_text.into_iter().filter(|(_, events)| *events > 1) {
+            tracing::info!(target: "thalamus-harness.display", session, mid, events,
+                "live text arrived after its message finished; readers get it from the transcript");
+        }
+        self.store.window_changed(session);
+        Ok(())
+    }
 }
 
 /// A terminal run cannot leave a live tool looking as though it is still running.
@@ -943,7 +1143,12 @@ pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusql
         };
         for (mid, call) in tx.live_tool_ids(run)? {
             let key = tx.live_tool(&mid, &call)?.and_then(|call| call.call_key);
-            let previous = &mut state["live_controls"][&mid]["tools"][&call];
+            let map = if state["canonical_controls"][&mid]["tools"][&call]["started"] == true {
+                "canonical_controls"
+            } else {
+                "live_controls"
+            };
+            let previous = &mut state[map][&mid]["tools"][&call];
             if previous["started"] != true || previous["finished"] == true {
                 continue;
             }
@@ -955,6 +1160,12 @@ pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusql
             previous["finished"] = json!(true);
             changed = true;
         }
+    }
+    // A run's end closes every canonical lifecycle it left open; the next run's frames
+    // start their own.
+    if state.get("canonical_controls").is_some() {
+        state.as_object_mut().expect("object").remove("canonical_controls");
+        changed = true;
     }
     if changed {
         tx.put_transport(&state)?;

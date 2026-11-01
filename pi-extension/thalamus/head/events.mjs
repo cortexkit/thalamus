@@ -3,9 +3,10 @@ import { createEvents as createBatcher } from "../shim/events.mjs";
 const display = (frame) => frame.kind === "display";
 
 // Pi has no message entry id during message_start/update/end. Keep those events
-// behind their message object until bind() receives Pi's persisted id. The caller
-// also supplies the runner's run identity; neither identity is made up here.
-export function createEvents({ post, beginRun, identify = () => undefined, ...options }) {
+// behind their message object until bind() receives Pi's persisted id; no identity
+// is made up here. Runs aren't reported: the runner starts and ends them from the
+// entries it stores, so only message and tool lifecycle and live text go out.
+export function createEvents({ post, identify = () => undefined, ...options }) {
   let sequence = 0;
   let run;
   let assistant;
@@ -147,16 +148,11 @@ export function createEvents({ post, beginRun, identify = () => undefined, ...op
 
   return {
     queue, bind,
-    agentStart(event, ctx) {
+    agentStart() {
       if (run) return;
       if (waiting.length) throw new Error("pi_message_identity_missing");
-      const opened = beginRun(event, ctx);
-      if (typeof opened?.run_id !== "string" || !opened.run_id) throw new Error("pi_run_identity_missing");
-      run = { ...opened };
+      run = true;
       messages = new Map(); calls = new Map(); history = []; assistant = undefined;
-      const started = { type: "run_started", run_id: run.run_id };
-      if (run.send_id !== undefined) started.send_id = run.send_id;
-      emit("control", started);
     },
     messageStart(event, ctx) {
       if (!run) return;
@@ -200,11 +196,9 @@ export function createEvents({ post, beginRun, identify = () => undefined, ...op
       // persisted entries; it must not match repeated messages by their text.
       for (const message of messages.keys()) bind(message, identify(message, ctx));
     },
-    agentSettled(event, ctx) {
+    agentSettled(_event, ctx) {
       if (!run) return;
       for (const message of messages.keys()) bind(message, identify(message, ctx));
-      emit("control", { type: "run_finished", run_id: run.run_id,
-        reason: event.aborted ? "cancelled" : assistant?.message.stopReason === "error" ? "error" : "completed" });
       run = undefined;
     },
     attach() {
@@ -218,7 +212,7 @@ export function createEvents({ post, beginRun, identify = () => undefined, ...op
 }
 
 // Like registerWindow, this registrar admits only attached sessions and lets the
-// integration layer bind the opened connection to post/beginRun/identify.
+// integration layer bind the opened connection to post and identify.
 export function registerEvents(pi, { head, create }) {
   const streams = new Map();
   function active(ctx) {

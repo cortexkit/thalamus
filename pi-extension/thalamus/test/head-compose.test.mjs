@@ -8,7 +8,7 @@ const SESSION = "pi-session";
 // A connector that records every module call. Watches wait until a reply is
 // offered, the way the module holds an unchanged watch as a long poll.
 function connector({ claim = "handed", opened = {}, toolReply } = {}) {
-  const calls = { batch: [], claim: [], landed: [], state: [], tool: [] };
+  const calls = { batch: [], claim: [], landed: [], state: [], tool: [], events: [] };
   const waiters = [];
   const replies = [];
   let closed = false;
@@ -33,6 +33,7 @@ function connector({ claim = "handed", opened = {}, toolReply } = {}) {
       claim: async (payload) => { calls.claim.push(payload.id); return { claim }; },
       landed: async (payload) => { calls.landed.push(payload); return {}; },
       state: async (payload) => { calls.state.push(payload.state); return {}; },
+      events: async (payload) => { calls.events.push(...payload.batch); return { accepted: true }; },
       close() { closed = true; },
     },
   };
@@ -77,6 +78,22 @@ test("a person's turn reaches the module and Pi's loop state is reported in orde
   assert.deepEqual(reported, ["entry-1", "entry-2"]);
   await until(() => pi.module.calls.state.length === 2, "both loop states");
   assert.deepEqual(pi.module.calls.state, ["busy", "idle"]);
+  assert.deepEqual(pi.errors, []);
+});
+
+test("a turn's lifecycle reaches the module named by the entries Pi stored", async (t) => {
+  const pi = await managedPi(t);
+  pi.start("hello");
+  await pi.idle();
+  const types = () => pi.module.calls.events.filter((frame) => frame.kind === "control")
+    .map((frame) => `${frame.event.type} ${frame.event.mid}`);
+  await until(() => types().length >= 4, "the turn's controls").catch((error) => {
+    throw new Error(`${error.message}; got ${JSON.stringify(pi.module.calls.events)}, errors ${pi.errors.map(String)}`);
+  });
+  assert.deepEqual(types(), ["message_started entry-1", "message_finished entry-1",
+    "message_started entry-2", "message_finished entry-2"]);
+  assert.equal(pi.module.calls.events.some((frame) => /^run_/.test(frame.event.type)), false,
+    "runs are the runner's to report");
   assert.deepEqual(pi.errors, []);
 });
 

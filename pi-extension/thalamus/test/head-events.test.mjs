@@ -8,7 +8,6 @@ function rig(options = {}) {
   const posts = [], scheduled = [], ids = new Map();
   const events = createEvents({
     post: async (batch) => { posts.push(structuredClone(batch)); return { accepted: true }; },
-    beginRun: () => ({ run_id: "runner-run" }),
     identify: (message) => ids.get(message),
     schedule: (fn) => scheduled.push(fn), retry: (fn) => scheduled.push(fn),
     ...options,
@@ -43,9 +42,9 @@ test("attach_replay_orders_controls_before_display_reset_and_absolute_parts", as
   r.events.attach();
   await r.drain();
   assert.deepEqual(types(r.frames()), [
-    "run_started", "message_started", "display_reset", "text_delta", "reasoning_delta",
+    "message_started", "display_reset", "text_delta", "reasoning_delta",
   ]);
-  assert.deepEqual(r.frames().slice(3).map(({ event }) => event), [
+  assert.deepEqual(r.frames().slice(2).map(({ event }) => event), [
     { type: "text_delta", mid: "assistant-entry", part: "0", delta: "Hello" },
     { type: "reasoning_delta", mid: "assistant-entry", part: "2", delta: "Thinking" },
   ]);
@@ -91,7 +90,7 @@ test("control_events_survive_queue_overflow", async () => {
   await r.drain();
   assert.equal(r.posts[0].gap, true);
   assert.deepEqual(types(r.frames().filter((item) => item.kind === "control")), [
-    "run_started", "message_started", "tool_started", "tool_finished", "message_finished", "run_finished",
+    "message_started", "tool_started", "tool_finished", "message_finished",
   ]);
   assert.equal(new Set(r.frames().map((item) => item.seq)).size, r.frames().length);
   r.events.close();
@@ -104,7 +103,7 @@ test("overflow_recovers_absolute_display_after_controls", async () => {
   r.events.messageStart({ message });
   for (const text of ["a", "b", "c"]) update(r.events, message, 0, text);
   await r.drain();
-  assert.deepEqual(types(r.frames()), ["run_started", "message_started", "display_reset", "text_delta"]);
+  assert.deepEqual(types(r.frames()), ["message_started", "display_reset", "text_delta"]);
   assert.equal(r.frames().at(-1).event.delta, "abc");
   r.events.close();
 });
@@ -119,8 +118,8 @@ test("controls_exceeding_one_drain_byte_budget_are_reoffered", async () => {
   }
   await r.drain();
   const controls = r.frames().filter((item) => item.kind === "control");
-  assert.equal(controls.length, 14);
-  assert.equal(new Set(controls.map((item) => item.seq)).size, 14);
+  assert.equal(controls.length, 13);
+  assert.equal(new Set(controls.map((item) => item.seq)).size, 13);
   assert.ok(r.frames().every((item, index, all) => !index || item.seq > all[index - 1].seq));
   assert.ok(r.posts.length > 1);
   assert.equal(r.events.queue.stats().queued, 0);
@@ -156,11 +155,11 @@ test("messages_wait_for_persisted_ids_without_matching_equal_text", async () => 
   r.events.messageStart({ message: reply });
   update(r.events, reply, 0, "reply");
   await r.drain();
-  assert.deepEqual(types(r.frames()), ["run_started"]);
+  assert.deepEqual(types(r.frames()), []);
   r.events.bind(second, "second");
   r.events.turnEnd({ message: reply, messageEntryId: "reply" });
   await r.drain();
-  assert.deepEqual(types(r.frames()), ["run_started"], "later ids cannot reorder earlier messages");
+  assert.deepEqual(types(r.frames()), [], "later ids cannot reorder earlier messages");
   r.ids.set(first, "first");
   r.events.turnEnd({ message: reply, messageEntryId: "reply" });
   await r.drain();
@@ -170,37 +169,17 @@ test("messages_wait_for_persisted_ids_without_matching_equal_text", async () => 
   r.events.close();
 });
 
-test("person_run_finishes_only_after_agent_settled_not_message_tool_or_turn_end", async () => {
-  const r = rig(), message = assistant();
-  r.events.agentStart();
-  r.events.messageStart({ message });
-  r.events.toolStart({ toolCallId: "call", toolName: "read", args: {} });
-  r.events.toolEnd({ toolCallId: "call", result: { content: [] }, isError: false });
-  r.events.messageEnd({ message });
-  r.events.turnEnd({ message, messageEntryId: "a" });
-  await r.drain();
-  assert.equal(types(r.frames()).includes("run_finished"), false);
-  const started = r.frames()[0].event;
-  assert.deepEqual(started, { type: "run_started", run_id: "runner-run" });
-  assert.equal(Object.hasOwn(started, "send_id"), false);
-  r.events.agentSettled({ aborted: false });
-  r.events.agentSettled({ aborted: false });
-  await r.drain();
-  assert.deepEqual(r.frames().at(-1).event,
-    { type: "run_finished", run_id: "runner-run", reason: "completed" });
-  assert.equal(types(r.frames()).filter((type) => type === "run_finished").length, 1);
-  r.events.close();
-});
-
-test("settled_abort_and_error_are_not_reported_as_success", async () => {
-  for (const [aborted, stopReason, reason] of [[true, "aborted", "cancelled"], [false, "error", "error"]]) {
-    const r = rig(), message = { ...assistant(), stopReason };
+test("runs_are_not_reported_because_the_runner_owns_them", async () => {
+  for (const aborted of [false, true]) {
+    const r = rig(), message = assistant();
     r.events.agentStart();
     r.ids.set(message, "a");
     r.events.messageStart({ message });
+    r.events.messageEnd({ message });
+    r.events.turnEnd({ message, messageEntryId: "a" });
     r.events.agentSettled({ aborted });
     await r.drain();
-    assert.equal(r.frames().at(-1).event.reason, reason);
+    assert.deepEqual(types(r.frames()), ["message_started", "message_finished"]);
     r.events.close();
   }
 });
@@ -266,10 +245,10 @@ test("failed_posts_retry_controls_and_rebuild_display_through_shared_batching", 
   await r.drain();
   assert.equal(attempts, 3);
   assert.equal(accepted.length, 2);
-  assert.deepEqual(types(accepted[0].batch), ["run_started", "message_started"]);
+  assert.deepEqual(types(accepted[0].batch), ["message_started"]);
   assert.deepEqual(types(accepted[1].batch), ["display_reset", "text_delta"]);
   assert.deepEqual(types(accepted.flatMap((batch) => batch.batch)),
-    ["run_started", "message_started", "display_reset", "text_delta"]);
+    ["message_started", "display_reset", "text_delta"]);
   r.events.close();
 });
 
@@ -299,10 +278,9 @@ test("registrar_leaves_unattached_sessions_alone_and_replaces_and_closes_streams
   await pi.emit("turn_end", { message, messageEntryId: "a" }, ctx);
   await pi.emit("agent_end", {}, ctx);
   await created[0].drain();
-  assert.equal(types(created[0].frames()).includes("run_finished"), false);
   await pi.emit("agent_settled", { aborted: false }, ctx);
   await created[0].drain();
-  assert.equal(created[0].frames().at(-1).event.type, "run_finished");
+  assert.equal(created[0].frames().at(-1).event.type, "message_finished");
   assert.equal(created[0].attached.sessionID, "pi-session");
   assert.equal(created[0].attached.connection, session.connection);
   session = { connection: {}, initial: { lineage: "next" } };

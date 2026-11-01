@@ -86,7 +86,8 @@ export async function agentPi({ manager = new FakeSessionManager(), responses, t
   agent.subscribe(async (event) => {
     await pi.emit(event.type, event, ctx);
     if (event.type === "message_end") {
-      manager.append(message(`entry-${++serial}`, manager.getLeafId(), event.message.role, event.message.content));
+      // Pi keeps the finished message object itself in its entry.
+      manager.append({ ...message(`entry-${++serial}`, manager.getLeafId()), message: event.message });
     }
   });
   function start(text) {

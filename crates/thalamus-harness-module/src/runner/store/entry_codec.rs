@@ -25,6 +25,17 @@ pub(crate) trait EntryCodec: Sync {
     fn finish_source(&self) -> Option<&'static str> {
         None
     }
+    /// The tool call `call` names in this stored message: its tool name, its arguments
+    /// and its stable call key where the harness has one. `None` when the message holds
+    /// no such call.
+    fn tool_call(&self, value: &Value, call: &str) -> Option<ToolCallRef>;
+}
+
+/// A tool call as a stored message holds it, for describing live tool events.
+pub(crate) struct ToolCallRef {
+    pub name: String,
+    pub input: Value,
+    pub call_key: Option<String>,
 }
 
 pub(crate) struct NativePart {
