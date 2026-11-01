@@ -2,22 +2,24 @@
 use crate as hm;
 #[path = "tests_admission.rs"]
 mod admission;
-#[path = "tests_attachments.rs"]
-mod attachments;
 #[path = "tests_app_readers.rs"]
 mod app_readers;
-#[path = "tests_042.rs"]
-mod contract_042;
+#[path = "tests_attachments.rs"]
+mod attachments;
 #[path = "tests_compaction.rs"]
 mod compaction_tests;
 #[path = "tests_035.rs"]
 mod contract_035;
 #[path = "tests_036.rs"]
 mod contract_036;
+#[path = "tests_042.rs"]
+mod contract_042;
 #[path = "tests_crash.rs"]
 mod crash_points;
 #[path = "tests_entry_authority.rs"]
 mod entry_authority;
+#[path = "tests_export_reads.rs"]
+mod export_reads;
 #[path = "../../tests/support/runner_fakes.rs"]
 pub(crate) mod fakes;
 #[path = "tests_lifecycle.rs"]

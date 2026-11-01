@@ -904,6 +904,11 @@ impl Runner {
                 }
             }
             tx.put_session(&*session, now)?;
+            // A moved head's window still starts at its adoption cut, so the new lineage
+            // names the same cut in `session.head` (llm-runner §4.3).
+            if let Some(adoption) = tx.adoption(&old)? {
+                tx.set_adoption(&new, &adoption)?;
+            }
             tx.event(json!({"event": "lineage_changed", "lineage_id": new}));
             Ok(())
         })?;
