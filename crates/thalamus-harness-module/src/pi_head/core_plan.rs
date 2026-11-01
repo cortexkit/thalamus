@@ -81,7 +81,7 @@ impl HeadPlanSource for CorePlanSource {
                 RouteTarget::ManagementSurface {
                     module_id: CORE.into(),
                 },
-                BindIdentity::new(PathBuf::from(&request.cwd), "pi", &request.session_id),
+                BindIdentity::new("pi", &request.session_id),
                 serde_json::to_vec(&json!({"method": ATTACH, "params": params}))
                     .expect("request is JSON"),
                 self.options.clone(),

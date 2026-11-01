@@ -760,11 +760,7 @@ impl Manager {
             .as_ref()
             .map(|stored| &stored.session.id)
             .or(session_id);
-        let provider = self.native_provider.as_ref().map(|provider| {
-            project_root
-                .and_then(|root| provider.for_root(root))
-                .unwrap_or_else(|| provider.clone())
-        });
+        let provider = self.native_provider.clone();
         let native_tools = match (&provider, scope) {
             _ if native_policy.is_empty() => None,
             (Some(provider), Some(scope)) => Some(
@@ -810,7 +806,7 @@ impl Manager {
             let harness: String = "opencode".into();
             let route = self
                 .bridge
-                .ui_route_session(scope.cloned(), root.clone(), harness.clone());
+                .ui_route_session(scope.cloned(), harness.clone());
             launch.ui_scope(scope.cloned(), root.clone(), harness);
             launch.ui_route(route);
         }

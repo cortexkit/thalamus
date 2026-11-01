@@ -443,10 +443,9 @@ impl Bridge {
     pub(crate) fn ui_route_session(
         &self,
         scope: Option<crate::management::SessionScope>,
-        root: std::path::PathBuf,
         harness: String,
     ) -> Arc<crate::mc_ui::route::Session> {
-        self.state.ui_routes.session(scope, root, harness)
+        self.state.ui_routes.session(scope, harness)
     }
     pub fn launch_with_native_tools(
         &self,

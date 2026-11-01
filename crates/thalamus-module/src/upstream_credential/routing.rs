@@ -85,11 +85,7 @@ impl RoutingTransport for LiveRoutingTransport {
                 RouteTarget::ManagementSurface {
                     module_id: self.target.into(),
                 },
-                BindIdentity::new(
-                    self.project_root.clone(),
-                    self.harness,
-                    "credential-routing",
-                ),
+                BindIdentity::new(self.harness, "credential-routing"),
                 body,
                 self.options.clone(),
             )

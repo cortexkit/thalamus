@@ -22,7 +22,7 @@ pub fn bound_name(session: &str) -> String {
 pub fn session(root: &Path, name: &str) -> Result<Value, HarnessError> {
     let name = bound_name(name);
     let binding = thalamus_harness_module::runner::Binding {
-        identity: subc_protocol::BindIdentity::new(root.join("project"), "opencode", &name),
+        identity: subc_protocol::BindIdentity::new("opencode", &name),
         principal: None,
         stamp: None,
         role_versions: None,

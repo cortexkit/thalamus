@@ -78,13 +78,11 @@ impl LazyBrocaSources {
     pub fn live(
         connection: std::path::PathBuf,
         principal: Option<ConsumerIdentity>,
-        root: Result<std::path::PathBuf, ReadError>,
         local: Option<Arc<dyn BrocaRoutes>>,
     ) -> Self {
         Self::new(Arc::new(LiveConnector {
             connection,
             principal,
-            root,
             local,
         }))
     }
@@ -131,7 +129,6 @@ impl LazyBrocaSources {
 struct LiveConnector {
     connection: std::path::PathBuf,
     principal: Option<ConsumerIdentity>,
-    root: Result<std::path::PathBuf, ReadError>,
     local: Option<Arc<dyn BrocaRoutes>>,
 }
 
@@ -144,11 +141,10 @@ impl SourceConnector for LiveConnector {
                 "Broca reader requires the module launch nonce",
             )
         })?;
-        let root = self.root.clone()?;
         BrocaSources::live(
             &self.connection,
             principal,
-            subc_protocol::BindIdentity::new(root, crate::MODULE_ID, "app-reader"),
+            subc_protocol::BindIdentity::new(crate::MODULE_ID, "app-reader"),
         )
         .await
         .map(|sources| Arc::new(sources.with_local(self.local.clone())))
@@ -3427,11 +3423,7 @@ mod tests {
                 module_id: crate::MODULE_ID.into(),
             },
             None,
-            Some(BindIdentity::new(
-                "/workspace/device",
-                "fed-phone:test",
-                "caller",
-            )),
+            Some(BindIdentity::new("fed-phone:test", "caller")),
             None,
         );
         connection

@@ -1886,14 +1886,15 @@ async fn stale_recovery_plan_stops_the_host_and_removes_its_inventory() {
         None,
     )
     .unwrap();
-    let binding = crate::runner::Binding {
-        identity: subc_protocol::BindIdentity::new(&root.0, "opencode", "stale"),
+    let mut binding = crate::runner::Binding {
+        identity: subc_protocol::BindIdentity::new("opencode", "stale"),
         principal: Some(subc_protocol::Principal::Reserved {
             module_id: "prefrontal-core".into(),
         }),
         stamp: None,
         role_versions: None,
     };
+    binding.set_folder(&root.0);
     runner
         .dispatch(
             &binding,

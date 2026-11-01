@@ -51,11 +51,7 @@ pub struct Resolved {
 
 impl Resolved {
     pub fn identity(&self) -> BindIdentity {
-        BindIdentity::new(
-            self.project_root.clone(),
-            &self.harness,
-            &self.reference.session,
-        )
+        BindIdentity::new(&self.harness, &self.reference.session)
     }
 
     pub fn network_at(&self, written_at: Option<i64>) -> Network {

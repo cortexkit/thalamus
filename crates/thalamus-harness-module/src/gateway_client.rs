@@ -17,12 +17,11 @@ pub struct GatewayError;
 
 pub struct LiveGateway {
     connection_file: PathBuf,
-    root: PathBuf,
     options: CallOptions,
     consumer: tokio::sync::Mutex<Option<Arc<SubcConsumer>>>,
 }
 impl LiveGateway {
-    pub fn from_environment(connection_file: PathBuf, root: PathBuf) -> Result<Self, crate::Error> {
+    pub fn from_environment(connection_file: PathBuf) -> Result<Self, crate::Error> {
         let module_id = std::env::var("SUBC_MODULE_ID")?;
         if module_id != crate::MODULE_ID {
             return Err("gateway registration requires harness identity".into());
@@ -30,7 +29,6 @@ impl LiveGateway {
         let nonce = subc_os::launch_nonce()?.ok_or("gateway registration requires launch nonce")?;
         Ok(Self {
             connection_file,
-            root,
             options: CallOptions {
                 consumer_identity: Some(ConsumerIdentity {
                     module_id,
@@ -63,7 +61,7 @@ impl GatewayClient for LiveGateway {
                 RouteTarget::ManagementSurface {
                     module_id: "thalamus".into(),
                 },
-                BindIdentity::new(self.root.clone(), "claude-code", "gateway-registration"),
+                BindIdentity::new("claude-code", "gateway-registration"),
                 bytes,
                 self.options.clone(),
             )

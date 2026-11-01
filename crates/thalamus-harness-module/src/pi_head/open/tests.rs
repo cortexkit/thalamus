@@ -721,7 +721,7 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     // Core adopts the attached head with the plan it answered at attach, sends a turn
     // through the runner, follows it to its end and reads the transcript.
     let core = crate::runner::Binding {
-        identity: subc_protocol::BindIdentity::new(root.path().join("work"), "pi", &session),
+        identity: subc_protocol::BindIdentity::new("pi", &session),
         principal: Some(subc_protocol::Principal::Reserved {
             module_id: "prefrontal-core".into(),
         }),

@@ -40,7 +40,8 @@ async fn no_tools_is_honoured_at_admission_with_or_without_a_plan_and_refused_la
     // `tools: []` beside a plan: the session is admitted with its plan, and its host is
     // launched with every tool denied, the plan's tools included (§9.3.1).
     let mut planned = binding_as("prefrontal-core");
-    planned.identity = BindIdentity::new("/tmp/project", "opencode", "planned");
+    planned.identity = BindIdentity::new("opencode", "planned");
+    planned.set_folder("/tmp/project");
     let mut params = send("hello", "planned");
     params["plan"] = worker_plan();
     params["tools"] = json!([]);

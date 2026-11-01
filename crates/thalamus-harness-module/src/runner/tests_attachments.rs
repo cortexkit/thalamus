@@ -130,7 +130,7 @@ async fn uploads_from_another_session_are_exactly_unknown() {
     admit(&f, &owner()).await;
     let id = upload(&f, b"private").await;
     let other = Binding {
-        identity: BindIdentity::new("/tmp/project", "opencode", "other"),
+        identity: BindIdentity::new("opencode", "other"),
         ..owner()
     };
     admit(&f, &other).await;
@@ -290,7 +290,7 @@ async fn uploads_media_read_requires_a_history_reference() {
         );
     }
     let other = Binding {
-        identity: BindIdentity::new("/tmp/project", "opencode", "other"),
+        identity: BindIdentity::new("opencode", "other"),
         ..owner()
     };
     admit(&f, &other).await;
@@ -373,7 +373,7 @@ async fn uploads_an_image_the_host_re_encoded_stays_readable_by_both_digests() {
         errors::UNKNOWN_MEDIA
     );
     let other = Binding {
-        identity: BindIdentity::new("/tmp/project", "opencode", "other"),
+        identity: BindIdentity::new("opencode", "other"),
         ..owner()
     };
     admit(&f, &other).await;

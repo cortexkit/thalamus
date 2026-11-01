@@ -86,7 +86,6 @@ struct Cached {
 }
 
 pub(super) struct Live {
-    root: PathBuf,
     identity: Option<ConsumerIdentity>,
     connector: Box<dyn Connect>,
     cached: Mutex<Cached>,
@@ -112,11 +111,9 @@ impl Drop for InFlight<'_> {
 impl Live {
     pub(super) fn new(
         connection: PathBuf,
-        root: PathBuf,
         nonce: Option<&subc_os::LaunchNonce>,
     ) -> Self {
         Self {
-            root,
             identity: nonce.map(|nonce| ConsumerIdentity {
                 module_id: crate::MODULE_ID.into(),
                 launch_nonce: nonce.value().into(),
@@ -229,7 +226,7 @@ impl Provider for Live {
                 RouteTarget::ManagementSurface {
                     module_id: module.into(),
                 },
-                BindIdentity::new(self.root.clone(), "thalamus-harness", "account-routing"),
+                BindIdentity::new("thalamus-harness", "account-routing"),
                 json!({"method":method,"params":params})
                     .to_string()
                     .into_bytes(),

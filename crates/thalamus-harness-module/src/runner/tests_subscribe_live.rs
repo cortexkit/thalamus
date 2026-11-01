@@ -66,7 +66,8 @@ async fn real_opencode1_subscribe_streams_reasoning_and_a_tool() {
     manager.set_runner(&runner);
     let watcher = runner.spawn_watcher();
     let mut binding = owner();
-    binding.identity = BindIdentity::new(&project, "opencode", "live-events");
+    binding.identity = BindIdentity::new("opencode", "live-events");
+    binding.set_folder(&project);
     let request = json!({"method":"session.send","params":{"prompt":"LIVE_EVENTS TOOL_TURN then answer.","send_id":"stream","model":{"provider":"probe","model":"probe"},"plan":worker_plan()}});
     runner
         .dispatch(&binding, request.to_string().as_bytes())

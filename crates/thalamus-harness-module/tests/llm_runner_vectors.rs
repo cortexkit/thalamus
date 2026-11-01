@@ -123,7 +123,7 @@ fn owner() -> Binding {
         module_id: "prefrontal-core".into(),
     };
     Binding {
-        identity: BindIdentity::new("/Users/worker/projects/thalamus", "opencode", "ses_core_1"),
+        identity: BindIdentity::new("opencode", "ses_core_1"),
         principal: Some(core.clone()),
         stamp: Some(ScopeStamp::new(core, "agent-scope", 1, ScopeKind::Worker)),
         role_versions: None,

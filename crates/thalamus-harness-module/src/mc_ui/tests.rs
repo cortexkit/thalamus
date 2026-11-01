@@ -83,11 +83,9 @@ impl route::Provider for Provider {
     async fn open(
         &self,
         scope: &SessionScope,
-        root: &std::path::Path,
         harness: &str,
         session: &str,
     ) -> Result<Arc<dyn route::Route>, route::Failure> {
-        assert_eq!(root, std::path::Path::new("/admitted/project"));
         assert_eq!(harness, "opencode");
         assert_eq!(session, "session-1");
         self.0.opens.fetch_add(1, Ordering::SeqCst);
@@ -133,7 +131,7 @@ pub(crate) fn fixture() -> Fixture {
         },
     };
     let routes = route::Routes::with_provider(Arc::new(Provider(fake.clone())));
-    let route = routes.session(Some(scope), binding.root.clone(), binding.harness.clone());
+    let route = routes.session(Some(scope), binding.harness.clone());
     let workers = Workers::new(Arc::new(Outbox::open(store.clone()).unwrap()));
     let session = Session::new(binding, route.clone(), workers);
     Fixture {

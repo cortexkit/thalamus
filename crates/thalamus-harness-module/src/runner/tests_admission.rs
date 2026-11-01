@@ -30,7 +30,8 @@ async fn plan_cannot_replace_the_inert_invalid_reporter() {
 
 fn provider(harness: &str) -> Binding {
     let mut binding = binding_as("magic-context");
-    binding.identity = BindIdentity::new("/tmp/project", harness, "s1");
+    binding.identity = BindIdentity::new(harness, "s1");
+    binding.set_folder("/tmp/project");
     binding.stamp = None;
     binding.role_versions = Some(BTreeMap::from([("llm-runner".into(), "v1".into())]));
     binding
@@ -173,7 +174,8 @@ async fn another_sessions_provider_reads_are_refused_before_observation() {
     let h = compaction_tests::hosted();
     h.admit().await;
     let mut second_owner = owner();
-    second_owner.identity = BindIdentity::new("/tmp/project", "opencode", "s2");
+    second_owner.identity = BindIdentity::new("opencode", "s2");
+    second_owner.set_folder("/tmp/project");
     let mut params = send("another session", "first");
     params["plan"] = compaction_tests::plan();
     params["plan"]["compaction_item"]["provider"] = json!("other-provider");
@@ -183,7 +185,8 @@ async fn another_sessions_provider_reads_are_refused_before_observation() {
             .unwrap();
     for harness in ["opencode", "runner"] {
         let mut binding = provider(harness);
-        binding.identity = BindIdentity::new("/tmp/project", harness, "s2");
+        binding.identity = BindIdentity::new(harness, "s2");
+        binding.set_folder("/tmp/project");
         refused_reads(&h.f, &binding, &reply["run_id"]).await;
     }
 }
@@ -307,7 +310,8 @@ async fn owners_keep_every_served_session_operation() {
             .await
             .is_ok());
         let mut alias = binding.clone();
-        alias.identity = BindIdentity::new("/tmp/project", "runner", "s1");
+        alias.identity = BindIdentity::new("runner", "s1");
+        alias.set_folder("/tmp/project");
         h.f.call(&alias, "session.read", json!({})).await.unwrap();
         let next =
             h.f.call(&binding, "session.send", send("next", module))

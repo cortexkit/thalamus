@@ -91,12 +91,7 @@ impl Binding {
         Ok(())
     }
 
-    fn coordinates(&self) -> Result<(&str, &str, Option<&str>), Refusal> {
-        let root = self
-            .identity
-            .project_root
-            .to_str()
-            .ok_or_else(|| Refusal::invalid("project_root"))?;
+    fn coordinates(&self) -> Result<(&str, Option<&str>), Refusal> {
         let (session, agent) = self
             .identity
             .session
@@ -107,7 +102,7 @@ impl Binding {
         if session.is_empty() || agent.is_some_and(|id| id.is_empty() || id.contains('/')) {
             return Err(Refusal::invalid("session"));
         }
-        Ok((root, session, agent))
+        Ok((session, agent))
     }
 }
 
@@ -217,9 +212,9 @@ impl RunnerRead {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_head(&self, project_root: &str, session: &str) -> read::HeadMeta {
+    pub(crate) fn test_head(&self, session: &str) -> read::HeadMeta {
         let binding = Binding {
-            identity: BindIdentity::new(project_root, RUNNER_BIND_HARNESS, session),
+            identity: BindIdentity::new(RUNNER_BIND_HARNESS, session),
             principal: Some(Principal::Reserved {
                 module_id: PROVIDER.into(),
             }),
@@ -294,7 +289,7 @@ impl RunnerRead {
                         "expires_at_ms",
                     ],
                 )?;
-                let (_, session, agent) = binding.coordinates()?;
+                let (session, agent) = binding.coordinates()?;
                 let reference = session_ref(session, agent);
                 let reply = self
                     .reminders
@@ -306,7 +301,7 @@ impl RunnerRead {
             ops::SEND_STATUS => {
                 let request: cortexkit_role_llm_runner::send_status::SendStatusRequest =
                     decode(params, &["send_id"])?;
-                let (_, session, agent) = binding.coordinates()?;
+                let (session, agent) = binding.coordinates()?;
                 encode(&self.reminders.status(
                     &session_ref(session, agent),
                     session,
@@ -348,7 +343,7 @@ impl RunnerRead {
         request: tags::ResolveRequest,
     ) -> Result<tags::ResolveReply, Refusal> {
         let number = tags::parse_tag(&request.tag).ok_or_else(|| Refusal::invalid("tag"))?;
-        let (_, session, agent) = binding.coordinates()?;
+        let (session, agent) = binding.coordinates()?;
         let reference = session_ref(session, agent);
         let (lineage, sources) = self
             .lineage_sources(binding)?

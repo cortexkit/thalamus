@@ -187,7 +187,7 @@ pub(super) fn binding(principal: &str, harness: &str) -> RouteBinding {
             module_id: crate::MODULE_ID.into(),
         },
         None,
-        Some(BindIdentity::new("/project", harness, "caller")),
+        Some(BindIdentity::new(harness, "caller")),
         None,
     )
 }

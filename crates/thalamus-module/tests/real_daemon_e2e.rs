@@ -415,7 +415,7 @@ async fn real_daemon_descriptor_nonce_completes_hello_and_opens_route() {
     );
     let project_root = unique_temp_dir("descriptor-nonce-project");
     common::create_private_dir_all(&project_root).unwrap();
-    let channel = route_open(&mut consumer, &project_root, "descriptor-nonce", 2).await;
+    let channel = route_open(&mut consumer, "descriptor-nonce", 2).await;
     let _status = proxy_status(&mut consumer, channel, 3).await;
 }
 
@@ -433,7 +433,7 @@ async fn real_daemon_supervises_proxy_and_forwards_traffic() {
     // 2. route.open + proxy.status routes end-to-end, revealing the bound listener.
     let project_root = unique_temp_dir("thalamus-e2e-project");
     common::create_private_dir_all(&project_root).unwrap();
-    let route_channel = route_open(&mut consumer, &project_root, "sess-e2e", 1).await;
+    let route_channel = route_open(&mut consumer, "sess-e2e", 1).await;
     let status = proxy_status(&mut consumer, route_channel, 2).await;
     // This key-authenticated client presents no consumer identity to the daemon.
     assert!(
@@ -599,7 +599,7 @@ async fn real_daemon_unknown_method_returns_error_frame() {
 
     let project_root = unique_temp_dir("thalamus-e2e-err");
     common::create_private_dir_all(&project_root).unwrap();
-    let route_channel = route_open(&mut consumer, &project_root, "sess-err", 1).await;
+    let route_channel = route_open(&mut consumer, "sess-err", 1).await;
 
     let frame = common::raw_route_frame(
         &mut consumer,
@@ -918,7 +918,7 @@ async fn deferred_wrapup_binds_parent_and_delivers_machine_disposition() {
 
     let project_root = unique_temp_dir("thalamus-wrapup-e2e");
     common::create_private_dir_all(&project_root).unwrap();
-    let route = route_open(&mut consumer, &project_root, "management", 1).await;
+    let route = route_open(&mut consumer, "management", 1).await;
     let enqueued = common::raw_route_request(
         &mut consumer,
         route,
@@ -1075,7 +1075,7 @@ async fn session_resolve_returns_stable_setup_session_across_subagents_and_clear
     let project_root = unique_temp_dir("thalamus-resolve-project");
     common::create_private_dir_all(&project_root).unwrap();
     let project_root_s = project_root.to_string_lossy().to_string();
-    let route_channel = route_open(&mut consumer, &project_root, "sess-resolve", 1).await;
+    let route_channel = route_open(&mut consumer, "sess-resolve", 1).await;
     let status = proxy_status(&mut consumer, route_channel, 2).await;
     let bound_addr = status["bound_addr"].as_str().unwrap().to_string();
 
@@ -1247,7 +1247,7 @@ async fn assert_ordinary_managed_turn(
     let mut consumer = connect_consumer(&daemon.connection_file).await;
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
-    let route = route_open(&mut consumer, &daemon.rig, "only-transform", 1).await;
+    let route = route_open(&mut consumer, "only-transform", 1).await;
     let bound = wait_installed(&mut consumer, route).await;
 
     let body = cc_request_body(daemon.rig.to_str().unwrap(), "only-transform");
@@ -1563,7 +1563,7 @@ async fn the_installed_gateway_serves_the_steer_endpoints_from_its_ledger() {
     let mut consumer = connect_consumer(&daemon.connection_file).await;
     wait_for_catalog(&mut consumer, MODULE_ID, SETUP_TIMEOUT).await;
     wait_for_catalog(&mut consumer, MOCK_TRANSFORM_ID, SETUP_TIMEOUT).await;
-    let route = route_open(&mut consumer, &daemon.rig, "steers", 1).await;
+    let route = route_open(&mut consumer, "steers", 1).await;
     let bound = wait_installed(&mut consumer, route).await;
 
     let secret = std::fs::read_to_string(

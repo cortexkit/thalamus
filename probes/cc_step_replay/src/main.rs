@@ -48,7 +48,7 @@ async fn main() {
         let lineage_id = &args[4];
         common::wait_for_catalog(&mut stream, "thalamus", std::time::Duration::from_secs(60)).await;
         let route =
-            common::route_open(&mut stream, Path::new(&args[3]), "replay-control", 20).await;
+            common::route_open(&mut stream, "replay-control", 20).await;
         let reply = common::raw_route_frame(
             &mut stream,
             route,
@@ -66,14 +66,14 @@ async fn main() {
         )
         .await;
         let route =
-            common::route_open(&mut stream, Path::new(&args[3]), "replay-control", 10).await;
+            common::route_open(&mut stream, "replay-control", 10).await;
         println!("{}", common::proxy_status(&mut stream, route, 11).await);
     } else if args[1] == "describe" || args[1] == "guidance" {
         let target = RouteTarget::ToolProvider {
             module_id: "magic-context".into(),
         };
         let session = args.get(4).map(String::as_str).unwrap_or("replay-control");
-        let identity = BindIdentity::new(Path::new(&args[3]), "runner", session);
+        let identity = BindIdentity::new("runner", session);
         let open = common::control_rpc(
             &mut stream,
             20,

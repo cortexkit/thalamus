@@ -52,7 +52,6 @@ impl RoleClient {
     pub fn new(
         transport: Arc<dyn Transport>,
         provider: String,
-        project: String,
         session: String,
     ) -> Self {
         Self {
@@ -60,7 +59,7 @@ impl RoleClient {
             target: RouteTarget::ToolProvider {
                 module_id: provider,
             },
-            bind: BindIdentity::new(project, "runner", session),
+            bind: BindIdentity::new("runner", session),
         }
     }
     /// A compaction-provider op: `{method, params}` (`OpRequest`).
@@ -244,7 +243,6 @@ mod tests {
         let client = RoleClient::new(
             Arc::new(UnknownProfile),
             "magic-context".into(),
-            "/project".into(),
             "session".into(),
         );
         let request = SetupRequest::new(

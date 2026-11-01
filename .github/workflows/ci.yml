@@ -53,7 +53,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: cortexkit/subconscious
-          ref: df48674ff6c3e3bc6b95b362919326059083217f
+          ref: 3a4c32794d9ee3625c2d54208a7fbbb84bf890e2
           path: subconscious
 
       - uses: dtolnay/rust-toolchain@stable

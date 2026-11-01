@@ -280,15 +280,11 @@ pub async fn wait_for_catalog(stream: &mut TcpStream, module_id: &str, wait: Dur
     }
 }
 
-fn json_route_open(project_root: &Path, session: &str) -> Value {
+fn json_route_open(session: &str) -> Value {
     let target = RouteTarget::ManagementSurface {
         module_id: MODULE_ID.to_string(),
     };
-    let identity = BindIdentity::new(
-        project_root.to_path_buf(),
-        "thalamus-e2e".to_string(),
-        session.to_string(),
-    );
+    let identity = BindIdentity::new("thalamus-e2e".to_string(), session.to_string());
     serde_json::json!({
         "op": "route.open",
         "target": target,
@@ -307,13 +303,11 @@ pub struct Route {
 /// `route.open` the management surface; returns the bound route (channel + epoch).
 pub async fn route_open(
     stream: &mut TcpStream,
-    project_root: &Path,
     session: &str,
     corr: u64,
 ) -> Route {
     route_open_until(
         stream,
-        project_root,
         session,
         corr,
         Instant::now() + CORRELATED_REPLY_TIMEOUT,
@@ -324,12 +318,11 @@ pub async fn route_open(
 
 async fn route_open_until(
     stream: &mut TcpStream,
-    project_root: &Path,
     session: &str,
     mut corr: u64,
     deadline: Instant,
 ) -> Result<Route, String> {
-    let request = json_route_open(project_root, session);
+    let request = json_route_open(session);
     let mut last_reply = "<no reply yet>".to_owned();
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -537,7 +530,6 @@ mod route_open_retry_tests {
 
         let result = route_open_until(
             &mut client,
-            Path::new("/project"),
             "retry-test",
             40,
             Instant::now() + Duration::from_secs(30),
@@ -564,7 +556,6 @@ mod route_open_retry_tests {
 
         let error = route_open_until(
             &mut client,
-            Path::new("/project"),
             "no-retry-test",
             50,
             Instant::now() + Duration::from_secs(30),

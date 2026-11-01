@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -119,11 +118,7 @@ async fn deliver_one(
     let target = RouteTarget::ToolProvider {
         module_id: module_id.clone(),
     };
-    let identity = BindIdentity::new(
-        PathBuf::from(&claimed.project_root),
-        claimed.harness.clone(),
-        claimed.scope_key.clone(),
-    );
+    let identity = BindIdentity::new(claimed.harness.clone(), claimed.scope_key.clone());
     let timeout = Duration::from_secs(MAX_WRAPUP_REQUEST_BUDGET_SECS);
     let options = CallOptions {
         timeout,

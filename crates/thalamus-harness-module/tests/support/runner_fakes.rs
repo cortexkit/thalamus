@@ -56,7 +56,6 @@ pub struct FakeProvider {
     pub late: Mutex<Vec<Value>>,
     pub opened: Mutex<Vec<(String, Option<String>, SessionScope)>>,
     /// Every project root a session's tools were asked to be served for.
-    pub roots: Mutex<Vec<std::path::PathBuf>>,
     /// Per module, a tool its default variant leaves out: a request naming no `preset`
     /// is served without it, as a real provider serves a preset-less request its default
     /// variant (`tool-provider/v1` §3).
@@ -295,11 +294,6 @@ pub struct ProviderHandle(pub Arc<FakeProvider>);
 
 #[async_trait]
 impl Provider for ProviderHandle {
-    /// Records the root and keeps serving from the same fake.
-    fn for_root(&self, root: &std::path::Path) -> Option<Arc<dyn Provider>> {
-        self.0.roots.lock().unwrap().push(root.to_owned());
-        None
-    }
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
         Ok(self.0.modules.lock().unwrap().iter().cloned().collect())
     }

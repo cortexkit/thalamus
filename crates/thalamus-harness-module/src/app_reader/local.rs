@@ -32,11 +32,7 @@ impl LocalRoutes {
 /// session's own identity.
 fn binding(resolved: &Resolved) -> Binding {
     Binding {
-        identity: BindIdentity::new(
-            resolved.project_root.clone(),
-            &resolved.harness,
-            &resolved.reference.session,
-        ),
+        identity: BindIdentity::new(&resolved.harness, &resolved.reference.session),
         principal: Some(Principal::Reserved {
             module_id: crate::MODULE_ID.into(),
         }),

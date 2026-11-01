@@ -28,8 +28,6 @@ pub(crate) struct FakeAft {
     pub targets: std::sync::Mutex<Vec<String>>,
     pub open_errors: std::sync::Mutex<OpenErrors>,
     pub catalog_errors: std::sync::Mutex<std::collections::HashMap<String, Value>>,
-    /// Every project root the provider was asked to serve a session's tools for.
-    pub roots: std::sync::Mutex<Vec<std::path::PathBuf>>,
 }
 impl FakeAft {
     pub fn new(budget_ms: u64) -> Arc<Self> {
@@ -44,7 +42,6 @@ impl FakeAft {
             targets: std::sync::Mutex::new(vec![]),
             open_errors: std::sync::Mutex::new(Default::default()),
             catalog_errors: std::sync::Mutex::new(Default::default()),
-            roots: std::sync::Mutex::new(vec![]),
         })
     }
 }
@@ -60,12 +57,6 @@ pub(crate) fn catalog(budget_ms: u64) -> Value {
 }
 #[async_trait]
 impl Provider for FakeAft {
-    /// Records the root and keeps serving from this one fake, so every route it opens
-    /// afterwards belongs to that root.
-    fn for_root(&self, root: &std::path::Path) -> Option<Arc<dyn Provider>> {
-        self.roots.lock().unwrap().push(root.to_owned());
-        None
-    }
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
         Ok(self.modules.lock().unwrap().clone())
     }
@@ -223,7 +214,6 @@ fn missing_scope_never_falls_back_to_bare_carrier() {
         launch_nonce: "test".into(),
     };
     let result = subc_route::open_body(
-        std::path::Path::new("/project"),
         "aft",
         Some("ses_host"),
         None,
@@ -243,7 +233,6 @@ fn scoped_route_open_preserves_core_selector_and_host_identity() {
         launch_nonce: "test".into(),
     };
     let body = subc_route::open_body(
-        std::path::Path::new("/project"),
         "different-provider",
         Some("ses_host"),
         Some(&scope()),
@@ -278,7 +267,6 @@ fn project_attribution_does_not_change_scope_authority() {
     assert_eq!(original.selector(), attributed.selector());
     assert_eq!(original.ledger_id(), attributed.ledger_id());
     let body = subc_route::open_body(
-        std::path::Path::new("/project"),
         "tools",
         Some("ses_host"),
         Some(&attributed),

@@ -8,7 +8,6 @@ fn scoped_ui_route_names_the_admitted_session_and_module_identity() {
     .unwrap();
     let body = subc::open_body(
         &scope,
-        std::path::Path::new("/project"),
         "pi",
         "session",
         "nonce",
@@ -35,7 +34,6 @@ fn ui_route_carries_optional_project_attribution_without_changing_the_scope() {
     .unwrap();
     let plain = subc::open_body(
         &scope,
-        std::path::Path::new("/project"),
         "opencode",
         "session",
         "nonce",
@@ -44,7 +42,6 @@ fn ui_route_carries_optional_project_attribution_without_changing_the_scope() {
     scope.project_id = Some("opaque-project".into());
     let attributed = subc::open_body(
         &scope,
-        std::path::Path::new("/project"),
         "opencode",
         "session",
         "nonce",

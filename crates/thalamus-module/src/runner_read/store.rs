@@ -41,7 +41,7 @@ struct Page {
 }
 
 fn snapshot(conn: &Connection, binding: &Binding) -> rusqlite::Result<Option<Snapshot>> {
-    let (root, session, agent) = binding
+    let (session, agent) = binding
         .coordinates()
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
     let epoch = conn
@@ -64,9 +64,6 @@ fn snapshot(conn: &Connection, binding: &Binding) -> rusqlite::Result<Option<Sna
         return Ok(None);
     };
     let head: Head = serde_json::from_str(&encoded).map_err(|_| rusqlite::Error::InvalidQuery)?;
-    if head.project != root {
-        return Ok(None);
-    }
     let lineage = Scope {
         project: head.project,
         conversation_key: key,
@@ -195,7 +192,7 @@ impl RunnerRead {
         }
         let limit = request.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
         let cap = request.max_bytes.unwrap_or(DEFAULT_BYTES).min(MAX_BYTES) as usize;
-        let (_, session, agent) = binding.coordinates()?;
+        let (session, agent) = binding.coordinates()?;
         let session = session_ref(session, agent);
         let (snapshot, sources) = self.store.with_read(|conn| {
             let state = snapshot(conn, binding)?;

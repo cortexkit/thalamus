@@ -21,7 +21,6 @@ trait CredentialRpc: Send + Sync {
 }
 struct Credentials {
     consumer: Arc<SubcConsumer>,
-    root: PathBuf,
     nonce: String,
 }
 #[async_trait]
@@ -33,7 +32,7 @@ impl CredentialRpc for Credentials {
                 RouteTarget::ManagementSurface {
                     module_id: "ckbus".into(),
                 },
-                BindIdentity::new(self.root.clone(), crate::MODULE_ID, "session-events"),
+                BindIdentity::new(crate::MODULE_ID, "session-events"),
                 serde_json::to_vec(&json!({"method":op,"params":params}))
                     .map_err(|_| "credential_encode")?,
                 CallOptions {
@@ -73,12 +72,9 @@ pub struct LiveBus {
     connected: Mutex<Option<Connected>>,
 }
 impl LiveBus {
-    pub fn new(connection_file: PathBuf, root: PathBuf) -> Self {
+    pub fn new(connection_file: PathBuf) -> Self {
         Self {
-            factory: Arc::new(SubcNats {
-                connection_file,
-                root,
-            }),
+            factory: Arc::new(SubcNats { connection_file }),
             credentials: Mutex::new(None),
             connected: Mutex::new(None),
         }
@@ -150,7 +146,6 @@ trait Factory: Send + Sync {
 }
 struct SubcNats {
     connection_file: PathBuf,
-    root: PathBuf,
 }
 #[async_trait]
 impl Factory for SubcNats {
@@ -163,7 +158,6 @@ impl Factory for SubcNats {
             .map_err(|_| "credential_connect")?;
         Ok(Arc::new(Credentials {
             consumer: Arc::new(consumer),
-            root: self.root.clone(),
             nonce: nonce.value().into(),
         }))
     }

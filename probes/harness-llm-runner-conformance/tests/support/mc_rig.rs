@@ -559,7 +559,7 @@ sys.exit(status if status >= 0 else 128 - status)
             timeout: Duration::from_secs(5),
             ..Default::default()
         };
-        let bind = subc_protocol::BindIdentity::new(self.root.clone(), "mc-live", "observer");
+        let bind = subc_protocol::BindIdentity::new("mc-live", "observer");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let credential = loop {
             let reply = consumer

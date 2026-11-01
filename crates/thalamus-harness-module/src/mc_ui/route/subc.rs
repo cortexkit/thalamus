@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -24,13 +24,11 @@ pub(super) struct Provider {
 
 pub(super) fn open_body(
     scope: &crate::management::SessionScope,
-    root: &Path,
     harness: &str,
     session: &str,
     nonce: &str,
 ) -> serde_json::Value {
-    let mut binding = BindIdentity::new(root.to_path_buf(), harness, session);
-    binding.project_id = scope.project_id.clone();
+    let binding = BindIdentity::new(harness, session);
     json!({"op":"route.open", "target":RouteTarget::ToolProvider { module_id:"magic-context".into() },
         "identity":binding,
         "consumer_identity":{"module_id":crate::MODULE_ID,"launch_nonce":nonce},
@@ -42,7 +40,6 @@ impl super::Provider for Provider {
     async fn open(
         &self,
         scope: &crate::management::SessionScope,
-        root: &Path,
         harness: &str,
         session: &str,
     ) -> Result<Arc<dyn Route>, Failure> {
@@ -63,7 +60,7 @@ impl super::Provider for Provider {
             .map_err(|_| Failure::new("authenticate"))?;
         bind(
             stream,
-            open_body(scope, root, harness, session, nonce.value()),
+            open_body(scope, harness, session, nonce.value()),
         )
         .await
     }

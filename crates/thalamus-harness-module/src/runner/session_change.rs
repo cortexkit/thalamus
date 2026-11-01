@@ -334,9 +334,6 @@ impl Runner {
                 Some(json!({"provider": "", "reason": "unknown_module"})),
             )
         })?;
-        let provider = provider
-            .for_root(std::path::Path::new(&session.project_root))
-            .unwrap_or(provider);
         let admitted = self
             .session_io_host(
                 &session_ref,

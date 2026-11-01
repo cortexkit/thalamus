@@ -178,14 +178,12 @@ impl Invocation {
 }
 
 struct CommandRoute {
-    project_root: String,
     session: String,
     scope: Option<crate::management::SessionScope>,
 }
 impl From<&SessionRecord> for CommandRoute {
     fn from(session: &SessionRecord) -> Self {
         Self {
-            project_root: session.project_root.clone(),
             session: session.session.clone(),
             scope: session.launch.scope.clone(),
         }
@@ -680,9 +678,6 @@ impl Runner {
             .plans
             .clone()
             .ok_or_else(|| Refusal::transient("command provider unavailable"))?;
-        let provider = provider
-            .for_root(std::path::Path::new(&session.project_root))
-            .unwrap_or(provider);
         let opened = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             provider.open(module, Some(&session.session), session.scope.as_ref()),

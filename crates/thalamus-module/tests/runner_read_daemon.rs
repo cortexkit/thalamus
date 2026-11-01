@@ -72,7 +72,6 @@ impl ModuleHandler for FakeProvider {
 
 async fn run_provider() {
     let connection = PathBuf::from(std::env::var_os("RUNNER_READ_CONNECTION").unwrap());
-    let root = PathBuf::from(std::env::var_os("RUNNER_READ_PROJECT").unwrap());
     let manifest = ModuleManifest::builder("magic-context", "0.0.0")
         .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
             provides: vec!["compaction-provider/v1".into()],
@@ -100,7 +99,7 @@ async fn run_provider() {
     let target = RouteTarget::ManagementSurface {
         module_id: "thalamus".into(),
     };
-    let identity = BindIdentity::new(root, "runner", "daemon-session");
+    let identity = BindIdentity::new("runner", "daemon-session");
     let options = CallOptions {
         timeout: Duration::from_secs(5),
         route_retry_deadline: Duration::from_secs(4),
@@ -282,7 +281,7 @@ async fn gateway_provider_reads_session_over_real_daemon() {
     let answers = rig.join("answers.json");
     let configuration = json!({"version":1,"storage":{"backend":"sqlite","data_home":data},"modules":{
         "thalamus":{"program":gateway,"reserved":true,"args":[],"env":{"AIPROXY_LISTEN":"127.0.0.1:0","AIPROXY_TRANSFORM_TARGET":"","AIPROXY_STATE_DIR":rig.join("state")}},
-        "magic-context":{"program":wrapper,"reserved":true,"args":[],"env":{"RUNNER_READ_PROVIDER":"yes","RUNNER_READ_PROJECT":bind_project,"RUNNER_READ_ANSWERS":answers}}
+        "magic-context":{"program":wrapper,"reserved":true,"args":[],"env":{"RUNNER_READ_PROVIDER":"yes","RUNNER_READ_ANSWERS":answers}}
     }});
     std::fs::write(
         config.join("subc.jsonc"),
@@ -322,7 +321,7 @@ async fn gateway_provider_reads_session_over_real_daemon() {
         RouteTarget::ManagementSurface {
             module_id: "thalamus".into(),
         },
-        BindIdentity::new(&project, "runner-read-test", "status"),
+        BindIdentity::new("runner-read-test", "status"),
         "proxy.status",
         json!({}),
         CallOptions {
@@ -342,7 +341,7 @@ async fn gateway_provider_reads_session_over_real_daemon() {
         RouteTarget::ManagementSurface {
             module_id: "magic-context".into(),
         },
-        BindIdentity::new(&project, "runner", "wake-provider"),
+        BindIdentity::new("runner", "wake-provider"),
         "role.describe",
         json!({}),
         CallOptions {

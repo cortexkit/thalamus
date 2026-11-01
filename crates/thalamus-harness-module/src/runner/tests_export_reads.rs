@@ -27,7 +27,8 @@ async fn export_reads_from_a_store_copy() {
     let clock = Arc::new(AtomicU64::new(1_000_000));
     let runner = runner_on(&store, &ledger, &host, &provider, &clock);
     let mut binding = binding_as("magic-context");
-    binding.identity = BindIdentity::new("/tmp/project", "opencode", &session);
+    binding.identity = BindIdentity::new("opencode", &session);
+    binding.set_folder("/tmp/project");
     binding.stamp = None;
     binding.role_versions = Some(BTreeMap::from([("llm-runner".into(), "v1".into())]));
     let call = |method: &str, params: Value| {

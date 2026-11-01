@@ -248,7 +248,7 @@ async fn real_daemon_handshake_role_describe_and_clean_eof() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let identity = BindIdentity::new(PathBuf::from(&rig), "harness-e2e", "test-session");
+    let identity = BindIdentity::new("harness-e2e", "test-session");
     let target = RouteTarget::ManagementSurface {
         module_id: MODULE_ID.into(),
     };

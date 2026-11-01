@@ -186,7 +186,6 @@ async fn live_scenarios(connection: &Path, rig: &Path) {
     let clock = Arc::new(TestClock::default());
     let resolver = Arc::new(ClaustrumCredentialResolver::with_live_consumer_identity(
         connection.to_owned(),
-        rig.to_owned(),
         "thalamus".into(),
     ));
     let vault = Arc::new(VaultClient::new(resolver, clock.clone(), true, 120000));
@@ -254,7 +253,6 @@ async fn live_scenarios(connection: &Path, rig: &Path) {
     drop(request);
     let stats = live_call(
         connection,
-        rig,
         "claustrum",
         json!({"method":"test.stats","params":{}}),
     )
@@ -349,7 +347,6 @@ async fn live_scenarios(connection: &Path, rig: &Path) {
     // much later token expiry; wall-clock time never extends the read grant.
     live_call(
         connection,
-        rig,
         "claustrum",
         json!({"method":"test.advance","params":{"now_ms":700000}}),
     )
@@ -370,7 +367,6 @@ async fn codex_live_scenarios(connection: &Path, rig: &Path) {
     for module in ["claustrum", "prefrontal-routing"] {
         live_call(
             connection,
-            rig,
             module,
             json!({"method":"test.codex","params":{}}),
         )
@@ -381,7 +377,6 @@ async fn codex_live_scenarios(connection: &Path, rig: &Path) {
     let identity = upstream_credential::AttestedIdentity::from_environment().unwrap();
     let resolver = Arc::new(ClaustrumCredentialResolver::with_live_consumer_identity(
         connection.to_owned(),
-        rig.to_owned(),
         "thalamus".into(),
     ));
     let vault = Arc::new(VaultClient::new(resolver, clock.clone(), false, 120000));
@@ -426,7 +421,6 @@ async fn codex_live_scenarios(connection: &Path, rig: &Path) {
         .unwrap();
     let before = live_call(
         connection,
-        rig,
         "claustrum",
         json!({"method":"test.stats","params":{}}),
     )
@@ -438,7 +432,6 @@ async fn codex_live_scenarios(connection: &Path, rig: &Path) {
     assert_eq!(dispatch.access().unwrap().account_id, "a");
     let after = live_call(
         connection,
-        rig,
         "claustrum",
         json!({"method":"test.stats","params":{}}),
     )
@@ -456,7 +449,6 @@ async fn codex_live_scenarios(connection: &Path, rig: &Path) {
     );
     let after_sk = live_call(
         connection,
-        rig,
         "claustrum",
         json!({"method":"test.stats","params":{}}),
     )
@@ -470,7 +462,7 @@ async fn codex_live_scenarios(connection: &Path, rig: &Path) {
         .unwrap()
         .contains(SECRET));
 }
-async fn live_call(connection: &Path, rig: &Path, module: &str, body: Value) -> Value {
+async fn live_call(connection: &Path, module: &str, body: Value) -> Value {
     // Calls the fake modules' test-only `test.*` methods as whichever reserved module
     // this fixture runs as. `AttestedIdentity` accepts only the gateway (`thalamus`),
     // but the Codex conformance fixture runs as `thalamus-harness`, so read the
@@ -503,7 +495,7 @@ async fn live_call(connection: &Path, rig: &Path, module: &str, body: Value) -> 
             subc_protocol::RouteTarget::ManagementSurface {
                 module_id: module.into(),
             },
-            subc_protocol::BindIdentity::new(rig, "claude-code", "test-stats"),
+            subc_protocol::BindIdentity::new("claude-code", "test-stats"),
             serde_json::to_vec(&body).unwrap(),
             options,
         )
@@ -746,7 +738,7 @@ fn scan_no_secret(path: &Path) {
 
 async fn gateway_scenarios(connection: PathBuf, rig: PathBuf) {
     use thalamus_harness_module::gateway_client::{GatewayClient, LiveGateway};
-    let client = LiveGateway::from_environment(connection.clone(), rig.clone()).unwrap();
+    let client = LiveGateway::from_environment(connection.clone()).unwrap();
     let params = json!({"instance_token":"registered-daemon-token","native_session_id":"registered-daemon-session","credential_source":"claustrum","provider":"anthropic","harness":"claude-code","model":"claude-fixture","lifetime_ms":120000});
     tokio::time::timeout(Duration::from_secs(90), async {
         loop {
@@ -823,7 +815,7 @@ async fn gateway_real_daemon_harness_attested_registration() {
             subc_protocol::RouteTarget::ManagementSurface {
                 module_id: "thalamus".into(),
             },
-            subc_protocol::BindIdentity::new(rig.clone(), "thalamus-harness", "spoofed"),
+            subc_protocol::BindIdentity::new("thalamus-harness", "spoofed"),
             serde_json::to_vec(&json!({"method":"instance.register","params":{}})).unwrap(),
             Default::default(),
         )

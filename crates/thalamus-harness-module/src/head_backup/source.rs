@@ -374,7 +374,6 @@ impl<Q: Queries, R: RootResolver> HeadSource for CoreHeads<Q, R> {
 
 pub struct LiveQueries {
     connection_file: PathBuf,
-    root: PathBuf,
     options: CallOptions,
     runtime: tokio::runtime::Handle,
     consumer: tokio::sync::Mutex<Option<Arc<SubcConsumer>>>,
@@ -382,12 +381,10 @@ pub struct LiveQueries {
 impl LiveQueries {
     pub fn new(
         connection_file: PathBuf,
-        root: PathBuf,
         nonce: Option<&subc_os::LaunchNonce>,
     ) -> Self {
         Self {
             connection_file,
-            root,
             options: CallOptions {
                 consumer_identity: nonce.map(|n| ConsumerIdentity {
                     module_id: crate::MODULE_ID.into(),
@@ -421,7 +418,7 @@ impl LiveQueries {
                     RouteTarget::ManagementSurface {
                         module_id: module.into(),
                     },
-                    BindIdentity::new(self.root.clone(), crate::MODULE_ID, "head-backup"),
+                    BindIdentity::new(crate::MODULE_ID, "head-backup"),
                     serde_json::to_vec(&json!({"method":method,"params":params}))?,
                     self.options.clone(),
                 )

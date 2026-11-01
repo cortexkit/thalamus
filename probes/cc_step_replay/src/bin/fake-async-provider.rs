@@ -240,7 +240,6 @@ async fn runner_call(
 ) -> Value {
     let setup: Value =
         serde_json::from_slice(&std::fs::read(root.join("setup.json")).unwrap()).unwrap();
-    let project = std::fs::read_to_string(root.join("reminder-project")).unwrap();
     let consumer = match subc_client_rs::SubcConsumer::connect(
         connection,
         subc_client_rs::ConsumerOptions::default(),
@@ -255,7 +254,7 @@ async fn runner_call(
             subc_protocol::RouteTarget::ManagementSurface {
                 module_id: "thalamus".into(),
             },
-            subc_protocol::BindIdentity::new(project, "runner", setup["session"].as_str().unwrap()),
+            subc_protocol::BindIdentity::new("runner", setup["session"].as_str().unwrap()),
             serde_json::to_vec(&json!({"method":method,"params":params})).unwrap(),
             subc_client_rs::CallOptions {
                 consumer_identity: Some(subc_client_rs::ConsumerIdentity {

@@ -89,7 +89,6 @@ impl CredentialClients {
         let resolver =
             cortexkit_claustrum_client::ClaustrumCredentialResolver::with_live_consumer_identity(
                 config.connection_file.clone(),
-                config.project_root.clone(),
                 identity.module_id.clone(),
             );
         let vault = Arc::new(vault::VaultClient::new(

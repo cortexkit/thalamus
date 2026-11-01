@@ -59,9 +59,10 @@ pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>)
         return manifest(nonce);
     }
     // Pi heads claim no OpenCode reserved services, app surface or routing support.
+    // They read no project from a route's binding: a Pi head's folder comes from Pi.
     ModuleManifest::builder(mode.module_id(), env!("CARGO_PKG_VERSION"))
         .trust_tier(Some(TrustTier::FirstParty))
-        .capabilities(Some(CapabilityDeclarations { provides: vec![], requires: vec![], must_never_reach: vec![] }))
+        .capabilities(Some(CapabilityDeclarations { provides: vec![subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into()], requires: vec![], must_never_reach: vec![] }))
         .provides(vec![ProviderRole::ManagementSurface {
             operations: vec![],
             config_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
@@ -111,9 +112,9 @@ pub(crate) fn manifest_declaring(
         .trust_tier(Some(TrustTier::FirstParty))
         .capabilities(Some(CapabilityDeclarations {
             provides: if declare_agent_data {
-                vec![cortexkit_role_agent_data::PROVIDES.into(), subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(), subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(), subc_protocol::peer::OPERATOR_APP_CAPABILITY.into()]
+                vec![cortexkit_role_agent_data::PROVIDES.into(), subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(), subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(), subc_protocol::peer::OPERATOR_APP_CAPABILITY.into(), subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into()]
             } else {
-                vec![subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(), subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(), subc_protocol::peer::OPERATOR_APP_CAPABILITY.into()]
+                vec![subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(), subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(), subc_protocol::peer::OPERATOR_APP_CAPABILITY.into(), subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into()]
             },
             requires: vec![],
             must_never_reach: vec![],
@@ -243,9 +244,6 @@ pub async fn handshake_for<S: AsyncRead + AsyncWrite + Unpin>(
 /// The host-readiness reason when the OpenCode adapter has no usable configuration.
 pub(crate) const OPENCODE_CONFIG_UNAVAILABLE: &str = "OpenCode configuration missing or unreadable";
 
-fn storage_descriptor(ack: &ModuleHelloAckBody) -> Result<StorageDescriptor, Error> {
-    storage_descriptor_for(ack, ModuleMode::OpenCode)
-}
 
 fn storage_descriptor_for(
     ack: &ModuleHelloAckBody,
@@ -350,11 +348,7 @@ pub(crate) fn open_runtime(
         .map(|c| c.native_tools.clone());
     let head_source = backup.as_ref().filter(|c| c.enabled).map(|config| {
         use crate::head_backup::source::{CoreHeads, LiveQueries, NativeEvidence, RegistryRoots};
-        let queries = Arc::new(LiveQueries::new(
-            connection_file_path.to_path_buf(),
-            root.to_path_buf(),
-            nonce,
-        ));
+        let queries = Arc::new(LiveQueries::new(connection_file_path.to_path_buf(), nonce));
         let evidence = NativeEvidence {
             store: Some(store.clone()),
             opencode: rows.clone(),
@@ -397,7 +391,6 @@ pub(crate) fn open_runtime(
     // Session events and compaction notices share one renewable bus credential.
     let bus = Arc::new(crate::session_events::live::LiveBus::new(
         connection_file_path.to_path_buf(),
-        root.to_path_buf(),
     ));
     let runner = match (&manager, opencode1) {
         (Some(manager), Some(native_tools)) => {
@@ -424,7 +417,6 @@ pub(crate) fn open_runtime(
             runner.set_step_publisher(step_publisher);
             runner.set_routing(crate::routing::Relay::live(
                 connection_file_path.to_path_buf(),
-                root.to_path_buf(),
                 nonce,
             ));
             let routes =
@@ -432,7 +424,7 @@ pub(crate) fn open_runtime(
             runner.enable_billing(
                 root,
                 // Astrocyte serves `watermark.get` on its management surface.
-                Some(routes.management_transport("astrocyte", root.to_path_buf())),
+                Some(routes.management_transport("astrocyte")),
             )?;
             start_compaction(
                 &runner,
@@ -667,16 +659,6 @@ async fn run_inner(
         .machine_id
         .as_deref()
         .and_then(|id| subc_protocol::MachineId::parse(id).ok());
-    // The lookup bind uses this module's data directory, the same parent as its
-    // SQLite store, so it never depends on the daemon's working directory.
-    let app_root = storage_descriptor(&ack)
-        .and_then(|descriptor| module_data_root(&descriptor))
-        .map_err(|error| {
-            thalamus_app_reader::source::ReadError::new(
-                "provider_unavailable",
-                format!("Broca reader data directory unavailable: {error}"),
-            )
-        });
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
     let (ledger, manager, door, participant, runner, app_sends, uploads, agent_lookup) = match boot
     {
@@ -711,7 +693,6 @@ async fn run_inner(
             let door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync> = Arc::new(
                 crate::engram_door::EngramDoor::new(crate::engram_door::LiveClient::new(
                     connection_file_path.clone(),
-                    root.clone(),
                     nonce.as_ref(),
                 )),
             );
@@ -751,7 +732,6 @@ async fn run_inner(
                 Some(uploads),
                 Some(Arc::new(crate::agent_data::resolve::LiveLookup::new(
                     connection_file_path.clone(),
-                    root,
                     nonce.as_ref(),
                 ))
                     as Arc<dyn crate::app_reader::resolve::Entorhinal>),
@@ -792,7 +772,6 @@ async fn run_inner(
                 module_id: crate::MODULE_ID.into(),
                 launch_nonce: nonce.value().into(),
             }),
-        app_root,
         runner.as_ref().map(|runner| {
             Arc::new(crate::app_reader::local::LocalRoutes::new(Arc::downgrade(
                 runner,

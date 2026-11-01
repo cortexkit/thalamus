@@ -153,11 +153,7 @@ pub(crate) async fn serve_frame(
             module_id: crate::MODULE_ID.into(),
         },
         None,
-        Some(BindIdentity::new(
-            "/workspace/device",
-            "phone:test",
-            "caller",
-        )),
+        Some(BindIdentity::new("phone:test", "caller")),
         None,
     );
     let (tx, mut rx) = mpsc::channel(16);
@@ -318,7 +314,7 @@ fn binding(harness: &str) -> RouteBinding {
             module_id: crate::MODULE_ID.into(),
         },
         None,
-        Some(BindIdentity::new("/project", harness, "caller")),
+        Some(BindIdentity::new(harness, "caller")),
         None,
     )
 }

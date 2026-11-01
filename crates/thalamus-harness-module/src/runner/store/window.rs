@@ -1127,7 +1127,7 @@ mod tests {
         );
         let mut binding = owner();
         binding.identity =
-            crate::runner::BindIdentity::new("/tmp/project", "opencode", "new-window-session");
+            crate::runner::BindIdentity::new("opencode", "new-window-session");
         f.call(&binding,"session.send",json!({"send_id":"fresh","prompt":"hello","model":{"provider":"anthropic","model":"claude-opus-5"}})).await.unwrap();
         let page = f.call(&binding, "session.read", json!({})).await.unwrap();
         assert!(!page["messages"].as_array().unwrap().is_empty());
@@ -1140,7 +1140,7 @@ mod tests {
         other.principal = None;
         let legacy = f.call(&other, "session.read", json!({})).await.unwrap_err();
         other.identity =
-            crate::runner::BindIdentity::new("/tmp/project", "opencode", "missing-session");
+            crate::runner::BindIdentity::new("opencode", "missing-session");
         let absent = f.call(&other, "session.read", json!({})).await.unwrap_err();
         assert_eq!(legacy.code, absent.code);
         assert_eq!(legacy.message, absent.message);

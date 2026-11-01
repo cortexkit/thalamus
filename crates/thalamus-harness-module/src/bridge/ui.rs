@@ -402,11 +402,7 @@ mod tests {
             f.session.binding.root.clone(),
             "opencode".into(),
         );
-        launch.ui_route(bridge.ui_route_session(
-            Some(scope.clone()),
-            f.session.binding.root.clone(),
-            "opencode".into(),
-        ));
+        launch.ui_route(bridge.ui_route_session(Some(scope.clone()), "opencode".into()));
         let body = client
             .request(get(&launch.token))
             .await

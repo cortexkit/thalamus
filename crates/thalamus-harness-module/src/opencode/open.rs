@@ -295,11 +295,8 @@ impl Manager {
                 let harness = "opencode".to_owned();
                 live.launch
                     .ui_scope(Some(new.clone()), root.clone(), harness.clone());
-                live.launch.ui_route(self.bridge.ui_route_session(
-                    Some(new.clone()),
-                    root,
-                    harness,
-                ));
+                live.launch
+                    .ui_route(self.bridge.ui_route_session(Some(new.clone()), harness));
                 live.scope = Some(new.clone());
             }
         }

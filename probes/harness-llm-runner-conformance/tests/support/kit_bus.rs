@@ -149,7 +149,7 @@ impl Bus {
                     subc_protocol::RouteTarget::ManagementSurface {
                         module_id: "ckbus".into(),
                     },
-                    subc_protocol::BindIdentity::new(root.to_path_buf(), "kit", "observer"),
+                    subc_protocol::BindIdentity::new("kit", "observer"),
                     json!({"method":"ckbus.credential","params":{}})
                         .to_string()
                         .into_bytes(),

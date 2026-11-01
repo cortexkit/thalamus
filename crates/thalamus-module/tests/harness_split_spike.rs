@@ -631,7 +631,7 @@ async fn real_gateway_slow_store_op_measurement() {
     })).await;
     let mut enqueue = common::connect_consumer(&daemon.connection).await;
     common::wait_for_catalog(&mut enqueue, common::MODULE_ID, common::SETUP_TIMEOUT).await;
-    let eroute = common::route_open(&mut enqueue, &daemon.path, "enqueue", 1).await;
+    let eroute = common::route_open(&mut enqueue, "enqueue", 1).await;
     let status = common::proxy_status(&mut enqueue, eroute, 2).await;
     assert_eq!(status["storage"]["descriptor_source"], "daemon");
     assert_eq!(status["storage"]["ok"], true);
@@ -655,7 +655,7 @@ async fn real_gateway_slow_store_op_measurement() {
     let addr: SocketAddr = status["bound_addr"].as_str().unwrap().parse().unwrap();
     assert_ne!(addr.port(), 8378);
     let mut query = common::connect_consumer(&daemon.connection).await;
-    let qroute = common::route_open(&mut query, &daemon.path, "query", 3).await;
+    let qroute = common::route_open(&mut query, "query", 3).await;
     let mut health = common::connect_consumer(&daemon.connection).await;
     let mut binds = common::connect_consumer(&daemon.connection).await;
     let mut lock = KillChild(Command::new("python3").args(["-u", "-c",
@@ -682,7 +682,7 @@ async fn real_gateway_slow_store_op_measurement() {
         start.elapsed().as_micros()
     );
     let start = Instant::now();
-    let _ = common::route_open(&mut binds, &daemon.path, "before-health", 12).await;
+    let _ = common::route_open(&mut binds, "before-health", 12).await;
     println!(
         "MEASURE actual/enqueue-blocked/route.open-before-health latency_us={}",
         start.elapsed().as_micros()
@@ -707,10 +707,9 @@ async fn real_gateway_slow_store_op_measurement() {
         )
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let bind_project = daemon.path.clone();
     let bind_task = tokio::spawn(async move {
         let start = Instant::now();
-        let frame = common::control_rpc(&mut binds, 15, serde_json::json!({"op":"route.open","target":subc_protocol::RouteTarget::ManagementSurface { module_id:"thalamus".into() },"identity":subc_protocol::BindIdentity::new(bind_project, "thalamus-e2e", "during-health")})).await;
+        let frame = common::control_rpc(&mut binds, 15, serde_json::json!({"op":"route.open","target":subc_protocol::RouteTarget::ManagementSurface { module_id:"thalamus".into() },"identity":subc_protocol::BindIdentity::new("thalamus-e2e", "during-health")})).await;
         (
             start.elapsed().as_micros(),
             String::from_utf8_lossy(&frame.body).into_owned(),
@@ -1060,7 +1059,6 @@ fn control_child_dies_when_test_panics() {
 
 async fn open_raw(
     stream: &mut tokio::net::TcpStream,
-    project: PathBuf,
     corr: u64,
 ) -> subc_protocol::Frame {
     common::control_rpc(
@@ -1068,7 +1066,7 @@ async fn open_raw(
         corr,
         serde_json::json!({"op":"route.open",
         "target":subc_protocol::RouteTarget::ManagementSurface { module_id:"thalamus".into() },
-        "identity":subc_protocol::BindIdentity::new(project, "thalamus-e2e", "control-spike")}),
+        "identity":subc_protocol::BindIdentity::new("thalamus-e2e", "control-spike")}),
     )
     .await
 }
@@ -1089,7 +1087,7 @@ async fn control_connection_measurement() {
         .await;
         let mut query = common::connect_consumer(&daemon.connection).await;
         common::wait_for_catalog(&mut query, common::MODULE_ID, common::SETUP_TIMEOUT).await;
-        let route = common::route_open(&mut query, &path, "query", 1).await;
+        let route = common::route_open(&mut query, "query", 1).await;
         let status = common::proxy_status(&mut query, route, 2).await;
         let addr: SocketAddr = status["bound_addr"].as_str().unwrap().parse().unwrap();
         assert_ne!(addr.port(), 8378);
@@ -1144,11 +1142,10 @@ async fn control_connection_measurement() {
                 reply.map(|f| String::from_utf8_lossy(&f.body).into_owned()),
             )
         });
-        let project = path.clone();
         let bind_task = tokio::spawn(async move {
             let start = Instant::now();
             let frame =
-                tokio::time::timeout(Duration::from_secs(3), open_raw(&mut binds, project, 12))
+                tokio::time::timeout(Duration::from_secs(3), open_raw(&mut binds, 12))
                     .await;
             (
                 start.elapsed().as_micros(),

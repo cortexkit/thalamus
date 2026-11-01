@@ -89,13 +89,13 @@ async fn wait_file(path: &Path) -> Value {
     .await
     .unwrap()
 }
-async fn status(consumer: &SubcConsumer, root: &Path) -> Value {
+async fn status(consumer: &SubcConsumer) -> Value {
     let bytes = consumer
         .call(
             RouteTarget::ManagementSurface {
                 module_id: "thalamus".into(),
             },
-            BindIdentity::new(root, "runner", "private-replay"),
+            BindIdentity::new("runner", "private-replay"),
             json!({"method":"proxy.status"}).to_string().into_bytes(),
             CallOptions::default(),
         )
@@ -155,7 +155,7 @@ async fn observer(
                     RouteTarget::ManagementSurface {
                         module_id: "ckbus".into(),
                     },
-                    BindIdentity::new(daemon.root(), "private-bus-smoke", "observer"),
+                    BindIdentity::new("private-bus-smoke", "observer"),
                     json!({"method":"ckbus.credential","params":{}})
                         .to_string()
                         .into_bytes(),
@@ -380,7 +380,7 @@ async fn check(real_mc: bool, hold_notice: bool) {
         .unwrap();
     let ready = timeout(LIMIT, async {
         loop {
-            let s = status(&consumer, daemon.root()).await;
+            let s = status(&consumer).await;
             if s["transform_installed"] == true {
                 break s;
             }
@@ -409,7 +409,7 @@ async fn check(real_mc: bool, hold_notice: bool) {
         // fails below.
         timeout(LIMIT, async {
             while !response.starts_with("HTTP/1.1 200")
-                && status(&consumer, daemon.root()).await["cc_step"]["last_setup_refusal"]
+                && status(&consumer).await["cc_step"]["last_setup_refusal"]
                     == json!({"code": "provider_busy", "provider_code": "bus_not_ready"})
             {
                 sleep(Duration::from_millis(100)).await;
@@ -422,7 +422,7 @@ async fn check(real_mc: bool, hold_notice: bool) {
     assert!(
         response.starts_with("HTTP/1.1 200"),
         "{response}\nstatus={}\n{}",
-        status(&consumer, daemon.root()).await,
+        status(&consumer).await,
         proof_logs(root.path(), &daemon)
     );
     let event = timeout(LIMIT, notices.next()).await.unwrap().unwrap();
@@ -579,13 +579,12 @@ fn signed_conversation() -> String {
 
 async fn advance_control(
     consumer: &SubcConsumer,
-    root: &Path,
     reference: &str,
     action: &str,
 ) -> Value {
     let bytes = consumer.call(
         RouteTarget::ManagementSurface { module_id: "thalamus".into() },
-        BindIdentity::new(root, "runner", "private-replay"),
+        BindIdentity::new("runner", "private-replay"),
         json!({"method":"replay.advance_notices","params":{"session_ref":reference,"action":action}}).to_string().into_bytes(),
         CallOptions::default(),
     ).await.expect("replay-harness notice control must be compiled into this gateway");
@@ -594,7 +593,7 @@ async fn advance_control(
     reply["result"].clone()
 }
 
-async fn ctx_reduce(consumer: &SubcConsumer, root: &Path, tag: u64) -> Value {
+async fn ctx_reduce(consumer: &SubcConsumer, tag: u64) -> Value {
     // This is Claude Code's MCP tool-provider route and named-request envelope,
     // not a compaction-provider management operation or a fake provider call.
     let bytes = consumer
@@ -602,7 +601,7 @@ async fn ctx_reduce(consumer: &SubcConsumer, root: &Path, tag: u64) -> Value {
             RouteTarget::ToolProvider {
                 module_id: "magic-context".into(),
             },
-            BindIdentity::new(root.canonicalize().unwrap(), "claude-code", "bus-session"),
+            BindIdentity::new("claude-code", "bus-session"),
             json!({"name":"ctx_reduce","arguments":{"drop":tag.to_string()}})
                 .to_string()
                 .into_bytes(),
@@ -895,7 +894,7 @@ async fn check_real_view(
     let boundary = if hold_notice {
         timeout(LIMIT, async {
             loop {
-                let state = advance_control(consumer, root, &notice.session_ref, "status").await;
+                let state = advance_control(consumer, &notice.session_ref, "status").await;
                 if state["session_read"]["through_ordinal"] == 0 {
                     break;
                 }
@@ -905,7 +904,7 @@ async fn check_real_view(
         .await
         .expect("Magic Context read the initial one-message conversation");
         assert_eq!(
-            advance_control(consumer, root, &notice.session_ref, "hold").await["held"],
+            advance_control(consumer, &notice.session_ref, "hold").await["held"],
             true
         );
         // The initial request records advances before its ceiling checks and
@@ -943,7 +942,7 @@ async fn check_real_view(
     let before = if hold_notice {
         assert_retained_reasoning(&forwarded);
         assert_advance_held(notices, boundary.as_ref().unwrap(), &database).await;
-        let state = advance_control(consumer, root, &notice.session_ref, "status").await;
+        let state = advance_control(consumer, &notice.session_ref, "status").await;
         assert_eq!(state["held"], true);
         // Ordinal two is the newly tagged oldest message. No successful reader
         // page has exposed it: the model has the tag, but Magic Context has not
@@ -956,11 +955,11 @@ async fn check_real_view(
     } else {
         None
     };
-    let reduced = ctx_reduce(consumer, root, oldest).await;
+    let reduced = ctx_reduce(consumer, oldest).await;
     eprintln!("ctx_reduce drop {oldest}: {reduced}");
     if let Some(before) = before {
         let answer = drop_answer(&reduced);
-        let after = advance_control(consumer, root, &notice.session_ref, "status").await;
+        let after = advance_control(consumer, &notice.session_ref, "status").await;
         assert_eq!(after["held"], true);
         assert_advance_held(notices, boundary.as_ref().unwrap(), &database).await;
         eprintln!(
@@ -976,7 +975,7 @@ async fn check_real_view(
             eprintln!("catch-up path: Magic Context read the unknown tag through gateway session.read, without the advance notice");
         }
         assert_eq!(
-            advance_control(consumer, root, &notice.session_ref, "release").await["held"],
+            advance_control(consumer, &notice.session_ref, "release").await["held"],
             false
         );
         let boundary = boundary.as_ref().unwrap();
@@ -994,7 +993,7 @@ async fn check_real_view(
         if answer == DropAnswer::Retry {
             timeout(LIMIT, async {
                 loop {
-                    let retry = ctx_reduce(consumer, root, oldest).await;
+                    let retry = ctx_reduce(consumer, oldest).await;
                     eprintln!("ctx_reduce retry after release: {retry}");
                     if drop_answer(&retry) == DropAnswer::Accepted {
                         break;

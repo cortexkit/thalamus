@@ -667,7 +667,7 @@ async fn tool_call(mc: &FakeMc, body: Value) -> Result<Value, CallError> {
         RouteTarget::ToolProvider {
             module_id: fake_mc_catalog::MODULE.into(),
         },
-        BindIdentity::new(project(), "runner", "step-session"),
+        BindIdentity::new("runner", "step-session"),
         serde_json::to_vec(&body).unwrap(),
         options,
     )
@@ -741,14 +741,13 @@ async fn compacting_preflight_lets_ctx_reduce_reach_the_authority_gate() {
 #[tokio::test]
 async fn attach_requires_the_compacting_preflight_capability() {
     let mc = FakeMc::default();
-    let root = std::env::temp_dir();
     assert_eq!(
-        crate::fetch_and_classify_attach(&mc, fake_mc_catalog::MODULE, &root).await,
+        crate::fetch_and_classify_attach(&mc, fake_mc_catalog::MODULE).await,
         crate::attach_check::AttachCheck::Ok
     );
     mc.no_compacting_preflight.store(true, Ordering::SeqCst);
     assert_eq!(
-        crate::fetch_and_classify_attach(&mc, fake_mc_catalog::MODULE, &root).await,
+        crate::fetch_and_classify_attach(&mc, fake_mc_catalog::MODULE).await,
         crate::attach_check::AttachCheck::Structural(
             "compaction_unavailable: missing tool-provider capability compacting-preflight/v1"
                 .into()
@@ -1280,7 +1279,7 @@ async fn sidecar_restore_renumbers_above_the_bound_and_skips_notices_and_lineage
     }
     let reads =
         crate::runner_read::RunnerRead::from_mids(&rig.mids, rig.inner.high_water.clone()).unwrap();
-    let lost_head = reads.test_head(project(), "step-session");
+    let lost_head = reads.test_head("step-session");
     let lost_version = lost_head.history_version.unwrap();
     assert_eq!(lost_version, lost_scope.epoch);
     rig.inner.high_water.close().unwrap();
@@ -1353,7 +1352,7 @@ async fn sidecar_restore_renumbers_above_the_bound_and_skips_notices_and_lineage
     );
     assert_eq!(unnumbered, split_tags(&before).1);
     let reads = crate::runner_read::RunnerRead::from_mids(&rig.mids, handle.clone()).unwrap();
-    let restored_head = reads.test_head(project(), "step-session");
+    let restored_head = reads.test_head("step-session");
     assert!(
         restored_head.history_version.unwrap() > lost_version,
         "restored head reused a history version it already served"

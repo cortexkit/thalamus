@@ -184,7 +184,6 @@ impl LaneInner {
         let provider = Arc::new(RoleClient::new(
             self.transport.clone(),
             self.module_id.clone(),
-            binding.project.clone(),
             binding.session.clone(),
         ));
         let runtime = Arc::new(RuntimeSession {

@@ -14,7 +14,7 @@ struct Fixture {
 
 fn binding(session: &str, principal: Option<Principal>) -> Binding {
     Binding {
-        identity: BindIdentity::new("/project", RUNNER_BIND_HARNESS, session),
+        identity: BindIdentity::new(RUNNER_BIND_HARNESS, session),
         principal,
     }
 }
@@ -763,7 +763,7 @@ fn forks_refuse_old_lineage_and_never_read_unadmitted_parent_messages() {
 }
 
 #[test]
-fn empty_sessions_identity_roots_and_subagents_are_separate() {
+fn empty_sessions_and_subagents_are_separate() {
     let fixture = Fixture::new();
     assert_eq!(fixture.page(json!({})), json!({"messages":[]}));
     assert_eq!(
@@ -775,18 +775,6 @@ fn empty_sessions_identity_roots_and_subagents_are_separate() {
         json!({"state":"not_yet"})
     );
     fixture.admit("parent");
-    let mut other = provider();
-    other.identity.project_root = "/other-project".into();
-    assert_eq!(
-        serde_json::from_slice::<Value>(
-            &fixture
-                .runner
-                .dispatch(&other, br#"{"method":"session.read"}"#)
-                .unwrap()
-        )
-        .unwrap(),
-        json!({"messages":[]})
-    );
     let sub = fixture
         .ledger
         .current_scope(
@@ -1227,13 +1215,10 @@ fn symlinked_project_root_names_one_session_for_admission_and_provider_reads() {
         })
         .unwrap();
 
-    // Read: the bind's root is what the daemon stamps, computed here with the daemon's
-    // own function rather than the gateway's.
-    let bind_root = cortexkit_paths::ProjectRootId::from_path_allowing_missing(&spelled)
-        .unwrap()
-        .into_path_buf();
+    // Read: a route's binding names no project, so the provider reaches the admitted
+    // session by its session id alone, whatever spelling Claude Code used.
     let reader = Binding {
-        identity: BindIdentity::new(&bind_root, RUNNER_BIND_HARNESS, "linked-session"),
+        identity: BindIdentity::new(RUNNER_BIND_HARNESS, "linked-session"),
         principal: provider().principal,
     };
     let page: Value = serde_json::from_slice(

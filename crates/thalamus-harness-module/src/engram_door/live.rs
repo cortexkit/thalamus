@@ -46,7 +46,6 @@ pub trait Transport: Send + Sync {
 /// attested module consumer.
 pub struct SubcTransport {
     connection_file: PathBuf,
-    root: PathBuf,
     options: CallOptions,
     runtime: tokio::runtime::Handle,
     consumer: tokio::sync::Mutex<Option<Arc<SubcConsumer>>>,
@@ -102,7 +101,7 @@ impl SubcTransport {
                     module_id: "engram".into(),
                     service_id: "session-door".into(),
                 },
-                BindIdentity::new(self.root.clone(), "thalamus-harness", "agent-data"),
+                BindIdentity::new("thalamus-harness", "agent-data"),
                 body,
                 self.call_options(timeout),
             )
@@ -124,12 +123,10 @@ pub struct LiveClient<T = SubcTransport> {
 impl LiveClient<SubcTransport> {
     pub fn new(
         connection_file: PathBuf,
-        root: PathBuf,
         nonce: Option<&subc_os::LaunchNonce>,
     ) -> Self {
         Self::with_transport(SubcTransport {
             connection_file,
-            root,
             options: CallOptions {
                 consumer_identity: nonce.map(|nonce| ConsumerIdentity {
                     module_id: crate::MODULE_ID.into(),
@@ -218,6 +215,9 @@ pub(crate) fn call_failure(error: &CallError, refusal: Option<&FrameError>) -> D
     let decides = error.code().unwrap_or("unavailable");
     let (kind, own_code) = match error {
         CallError::NotSent(_) => (CauseKind::NotSent, "door_not_sent"),
+        // The client refuses to open a route before sending anything when the daemon
+        // reports a version older than it supports, so nothing reached Engram.
+        CallError::DaemonTooOld { .. } => (CauseKind::NotSent, decides),
         CallError::OutcomeUnknown(_) => (CauseKind::OutcomeUnknown, "door_outcome_unknown"),
         CallError::Module(_) => (CauseKind::ModuleError, "door_module_error"),
         CallError::StaleRouteHandle(_) => (CauseKind::StaleRouteHandle, "door_stale_route_handle"),
@@ -398,7 +398,7 @@ mod tests {
 
     #[tokio::test]
     async fn subc_transport_passes_each_calls_deadline_to_the_consumer() {
-        let client = LiveClient::new("unused.connection".into(), "/unused".into(), None);
+        let client = LiveClient::new("unused.connection".into(), None);
         let transport = &client.transport;
         assert_eq!(transport.options.timeout, CALL_TIMEOUT);
         assert_eq!(

@@ -84,9 +84,6 @@ impl Runner {
                             None,
                         )
                     })?;
-                    let provider = provider
-                        .for_root(std::path::Path::new(&request.cwd))
-                        .unwrap_or(provider);
                     let admitted = plan::fetch(&spec, &provider, &selected.scope).await?;
                     self.admit_step_items(&spec, &request.cwd, None).await?;
                     Ok::<_, Refusal>((selected, spec, admitted))

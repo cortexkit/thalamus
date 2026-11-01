@@ -158,9 +158,6 @@ pub struct OpenedRoute {
 }
 #[async_trait]
 pub trait Provider: Send + Sync {
-    fn for_root(&self, _root: &std::path::Path) -> Option<Arc<dyn Provider>> {
-        None
-    }
     async fn modules(&self) -> Result<Vec<String>, Outcome>;
     /// Modules whose manifest declares `system-text-default/v1`: they answer a
     /// `system_text` item that names no preset with their default text. A provider
@@ -176,18 +173,15 @@ pub trait Provider: Send + Sync {
     ) -> Result<OpenedRoute, Outcome>;
 }
 
+/// Reaches tool modules through the daemon. A route names no project: each session's
+/// route opens under that session's scope, which carries its folder.
 pub struct SubcProvider {
     connection_file: PathBuf,
-    root: PathBuf,
 }
 impl SubcProvider {
-    /// A provider reaching tool modules through the daemon at `connection_file`, for a
-    /// process whose sessions each name their own project root.
+    /// A provider reaching tool modules through the daemon at `connection_file`.
     pub fn shared(connection_file: PathBuf) -> Arc<dyn Provider> {
-        Arc::new(Self {
-            connection_file,
-            root: PathBuf::from("/"),
-        })
+        Arc::new(Self { connection_file })
     }
 
     pub fn from_config(config: &Config) -> Result<Option<Arc<dyn Provider>>, Error> {
@@ -203,10 +197,6 @@ impl SubcProvider {
         };
         Ok(Some(Arc::new(Self {
             connection_file: absolute(&config.connection_file)?,
-            root: config
-                .project_root
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("/")),
         })))
     }
 }
@@ -214,13 +204,12 @@ mod subc_route;
 /// Build the route-open request sent to a tool provider.
 #[doc(hidden)]
 pub fn route_open_body(
-    root: &std::path::Path,
     module_id: &str,
     native_session_id: Option<&str>,
     scope: Option<&crate::management::SessionScope>,
     identity: ConsumerIdentity,
 ) -> Result<Value, Outcome> {
-    subc_route::open_body(root, module_id, native_session_id, scope, identity)
+    subc_route::open_body(module_id, native_session_id, scope, identity)
 }
 /// The reason a provider's reply holds the call, when the reply is a held reply
 /// this harness should wait on. Only a tool that answers in `tool-result/v1` can
@@ -233,12 +222,6 @@ fn held_reason<'a>(tool: &CatalogTool, reply: &'a Value) -> Option<&'a str> {
 }
 #[async_trait]
 impl Provider for SubcProvider {
-    fn for_root(&self, root: &std::path::Path) -> Option<Arc<dyn Provider>> {
-        Some(Arc::new(Self {
-            connection_file: self.connection_file.clone(),
-            root: root.to_owned(),
-        }))
-    }
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
         subc_route::modules(&self.connection_file).await
     }
@@ -256,7 +239,6 @@ impl Provider for SubcProvider {
         }
         subc_route::open(
             &self.connection_file,
-            &self.root,
             module_id,
             session,
             scope,

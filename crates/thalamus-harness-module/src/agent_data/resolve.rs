@@ -22,19 +22,16 @@ pub(crate) struct LiveLookup {
 }
 struct DaemonConnector {
     connection_file: PathBuf,
-    root: PathBuf,
     principal: Option<ConsumerIdentity>,
 }
 impl LiveLookup {
     pub(crate) fn new(
         connection_file: PathBuf,
-        root: PathBuf,
         nonce: Option<&subc_os::LaunchNonce>,
     ) -> Self {
         Self {
             connector: Box::new(DaemonConnector {
                 connection_file,
-                root,
                 principal: nonce.map(|nonce| ConsumerIdentity {
                     module_id: crate::MODULE_ID.into(),
                     launch_nonce: nonce.value().into(),
@@ -56,11 +53,7 @@ impl Connect for DaemonConnector {
                     .await
                     .map_err(|e| ReadError::new("provider_unavailable", e.to_string()))?,
             ),
-            identity: subc_protocol::BindIdentity::new(
-                self.root.clone(),
-                crate::MODULE_ID,
-                "agent-data",
-            ),
+            identity: subc_protocol::BindIdentity::new(crate::MODULE_ID, "agent-data"),
             principal,
         })))
     }

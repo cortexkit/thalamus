@@ -214,7 +214,8 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
     .unwrap();
     manager.set_runner(&runner);
     let mut binding = owner();
-    binding.identity = BindIdentity::new(&project, "opencode", "system-proof");
+    binding.identity = BindIdentity::new("opencode", "system-proof");
+    binding.set_folder(&project);
     turn(&runner, &binding, "first", true).await;
     let record = runner
         .session(&binding.session_ref().unwrap())
@@ -353,7 +354,8 @@ async fn real_opencode1_frozen_system_and_fail_closed() {
         [expected.as_str(), expected.as_str(), expected.as_str()]
     );
     let mut planless = binding.clone();
-    planless.identity = BindIdentity::new(&project, "opencode", "system-proof-no-plan");
+    planless.identity = BindIdentity::new("opencode", "system-proof-no-plan");
+    planless.set_folder(&project);
     turn(&runner, &planless, "without-plan", false).await;
     let planless_frozen: String = store
         .with_conn(|c| {
@@ -549,7 +551,8 @@ async fn real_opencode1_run_limits_reach_the_provider_request() {
     manager.set_runner(&runner);
     let session = |name: &str| {
         let mut binding = owner();
-        binding.identity = BindIdentity::new(&project, "opencode", name);
+        binding.identity = BindIdentity::new("opencode", name);
+        binding.set_folder(&project);
         binding
     };
     let url = format!("http://127.0.0.1:{port}/");
@@ -765,7 +768,8 @@ async fn real_opencode1_asks_for_the_catalog_output_limit_up_to_128000() {
         .unwrap();
         manager.set_runner(&runner);
         let mut binding = owner();
-        binding.identity = BindIdentity::new(&project, "opencode", "output-cap");
+        binding.identity = BindIdentity::new("opencode", "output-cap");
+        binding.set_folder(&project);
         let marker = format!("OUTPUT_CAP_TURN_{catalog_output}");
         let (_, status) = run_to_end(
             &runner,
@@ -1000,7 +1004,8 @@ async fn real_opencode1_session_is_sealed_from_its_repository() {
     .unwrap();
     manager.set_runner(&runner);
     let mut binding = owner();
-    binding.identity = BindIdentity::new(&repo, "opencode", "sealed-repository");
+    binding.identity = BindIdentity::new("opencode", "sealed-repository");
+    binding.set_folder(&repo);
     let mut first = json!({"prompt":"TOOL_TURN run the probe tool", "send_id":"a"});
     first["plan"] = super::tests::worker_plan();
     let (_, status) = run_to_end(&runner, &binding, first).await;
@@ -1120,17 +1125,6 @@ async fn real_opencode1_session_is_sealed_from_its_repository() {
         !calls.iter().any(|(_, body)| body["name"] == "todowrite"),
         "the absent tool executed"
     );
-    let roots: Vec<std::path::PathBuf> = plans
-        .roots
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|r| std::fs::canonicalize(r).unwrap())
-        .collect();
-    assert!(
-        !roots.is_empty() && roots.iter().all(|r| r == &repo),
-        "the plan's tool route was not rooted at the repository: {roots:?}"
-    );
 
     // The absent tool's call came back to the model as an error result naming it.
     let answered = main_steps
@@ -1246,7 +1240,8 @@ async fn real_opencode1_large_module_tool_result_is_not_truncated() {
     .unwrap();
     manager.set_runner(&runner);
     let mut binding = owner();
-    binding.identity = BindIdentity::new(&root, "opencode", "large-tool-result");
+    binding.identity = BindIdentity::new("opencode", "large-tool-result");
+    binding.set_folder(&root);
     let mut request =
         json!({"prompt":"TOOL_TURN LARGE_MODULE_TOOL_PROBE", "send_id":"large-output"});
     request["plan"] = super::tests::worker_plan();
@@ -1373,7 +1368,8 @@ async fn real_opencode1_submit_result_ends_the_run_with_the_validated_value() {
     .unwrap();
     manager.set_runner(&runner);
     let mut binding = owner();
-    binding.identity = BindIdentity::new(&root, "opencode", "submit-result");
+    binding.identity = BindIdentity::new("opencode", "submit-result");
+    binding.set_folder(&root);
     let schema = json!({"type":"object","properties":{"verdict":{"enum":["pass","fail"]}},"required":["verdict"],"additionalProperties":false});
     let mut request = json!({"prompt":"SUBMIT_TURN decide", "send_id":"submit",
         "structured_output":{"mode":"submit_tool","schema":schema}});
@@ -1526,7 +1522,8 @@ async fn real_opencode1_re_encoded_image_attachment_completes_and_stays_readable
     )
     .unwrap();
     let mut binding = owner();
-    binding.identity = BindIdentity::new(&root, "opencode", "re-encoded-image");
+    binding.identity = BindIdentity::new("opencode", "re-encoded-image");
+    binding.set_folder(&root);
     manager.set_runner(&runner);
     let (_, status) = run_to_end(
         &runner,
@@ -1950,7 +1947,8 @@ async fn real_opencode1_head_instance_resumes_a_seeded_session() {
     .unwrap();
     manager.set_runner(&runner);
     let mut binding = owner();
-    binding.identity = BindIdentity::new(&project, "opencode", &native);
+    binding.identity = BindIdentity::new("opencode", &native);
+    binding.set_folder(&project);
     async fn assert_turn_events(manager: &crate::opencode::Manager, turns: usize) {
         let publisher = manager.session_events.as_ref().unwrap();
         // The host writes its user-message summary after the model loop returns.

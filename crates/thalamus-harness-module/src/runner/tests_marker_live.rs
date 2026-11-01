@@ -80,11 +80,7 @@ pub(super) async fn prove_window_and_paging(
     manager.set_runner(runner);
     let _watcher = runner.spawn_watcher();
     let mut binding = original_binding.clone();
-    binding.identity = BindIdentity::new(
-        Path::new(&binding.identity.project_root),
-        "opencode",
-        "logical-marker-proof",
-    );
+    binding.identity = BindIdentity::new("opencode", "logical-marker-proof");
     let reference = binding.session_ref().unwrap();
     let mc = Arc::new(compaction_tests::Mc::default());
     let bus = Arc::new(compaction_tests::Bus::default());

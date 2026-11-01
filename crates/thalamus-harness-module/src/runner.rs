@@ -489,14 +489,30 @@ pub struct Binding {
     pub role_versions: Option<BTreeMap<String, String>>,
 }
 impl Binding {
-    /// The scope owner chooses the session folder. Older daemons omit it, so their
-    /// routes keep using the bound project root.
-    pub fn project_root(&self) -> &std::path::Path {
+    /// Give new sessions on this route `folder`, as a scope owner does through the
+    /// scope's folder. A binding without a scope gets a worker scope owned by core.
+    #[cfg(test)]
+    pub(crate) fn set_folder(&mut self, folder: impl AsRef<std::path::Path>) {
+        let stamp = self.stamp.get_or_insert_with(|| {
+            ScopeStamp::new(
+                Principal::Reserved {
+                    module_id: "prefrontal-core".into(),
+                },
+                "agent-scope",
+                1,
+                subc_protocol::scope::ScopeKind::Worker,
+            )
+        });
+        stamp.workdir = Some(folder.as_ref().to_string_lossy().into_owned());
+    }
+
+    /// The session folder the scope's owner chose. A route's binding names no project,
+    /// so a route whose scope gives no folder has none.
+    pub fn project_root(&self) -> Option<&std::path::Path> {
         self.stamp
             .as_ref()
             .and_then(|stamp| stamp.workdir.as_deref())
             .map(std::path::Path::new)
-            .unwrap_or(&self.identity.project_root)
     }
 
     /// The session reference (llm-runner contract §14.1, crate 0.7.0 and later; not

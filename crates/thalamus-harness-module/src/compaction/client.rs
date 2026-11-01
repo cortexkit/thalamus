@@ -44,37 +44,31 @@ pub enum Surface {
 
 pub struct SubcTransport {
     consumer: Arc<SubcConsumer>,
-    root: PathBuf,
     provider: String,
     surface: Surface,
     identity: ConsumerIdentity,
-    project_id: Option<String>,
     scope: Option<crate::management::SessionScope>,
 }
 
-fn shared_compaction_binding(root: &std::path::Path, project_id: Option<&str>) -> BindIdentity {
+/// The route's binding names no project: a provider learns a hosted session's project
+/// from the scope its route opens under, and the shared route has none.
+fn shared_compaction_binding() -> BindIdentity {
     // Setup supplies the actual session. This module-level route is shared
     // across sessions, so it must not attest a different non-empty session.
-    let mut binding = BindIdentity::new(root, super::RUNNER_BIND_HARNESS, "");
-    binding.project_id = project_id.map(str::to_owned);
-    binding
+    BindIdentity::new(super::RUNNER_BIND_HARNESS, "")
 }
 impl SubcTransport {
     pub fn new(
         consumer: Arc<SubcConsumer>,
-        root: PathBuf,
         provider: String,
         identity: ConsumerIdentity,
-        project_id: Option<String>,
         scope: Option<crate::management::SessionScope>,
     ) -> Self {
         Self {
             consumer,
-            root,
             provider,
             surface: Surface::Provider,
             identity,
-            project_id,
             scope,
         }
     }
@@ -98,7 +92,7 @@ impl Transport for SubcTransport {
                 module_id: self.provider.clone(),
             },
         };
-        let binding = shared_compaction_binding(&self.root, self.project_id.as_deref());
+        let binding = shared_compaction_binding();
         let options = CallOptions {
             timeout: budget,
             consumer_identity: Some(self.identity.clone()),
@@ -153,17 +147,11 @@ pub struct SubcRoutes {
 }
 impl SubcRoutes {
     /// A route to `module`'s management surface, for module-level queries.
-    pub(crate) fn management_transport(
-        self: &Arc<Self>,
-        module: &str,
-        root: PathBuf,
-    ) -> Arc<dyn Transport> {
+    pub(crate) fn management_transport(self: &Arc<Self>, module: &str) -> Arc<dyn Transport> {
         Arc::new(LazyTransport {
             routes: self.clone(),
             provider: module.to_owned(),
             surface: Surface::Management,
-            root,
-            project_id: None,
             scope: None,
         })
     }
@@ -179,8 +167,6 @@ struct LazyTransport {
     routes: Arc<SubcRoutes>,
     provider: String,
     surface: Surface,
-    root: PathBuf,
-    project_id: Option<String>,
     scope: Option<crate::management::SessionScope>,
 }
 #[async_trait]
@@ -211,10 +197,8 @@ impl Transport for LazyTransport {
             .await?;
         let mut transport = SubcTransport::new(
             consumer.clone(),
-            self.root.clone(),
             self.provider.clone(),
             identity.clone(),
-            self.project_id.clone(),
             self.scope.clone(),
         );
         transport.surface = self.surface;
@@ -227,8 +211,6 @@ impl super::service::Routes for Arc<SubcRoutes> {
             routes: self.clone(),
             provider: provider.to_owned(),
             surface: Surface::Provider,
-            root: PathBuf::from(project.root),
-            project_id: project.id.map(str::to_owned),
             scope: project.scope.cloned(),
         }))
     }
@@ -832,18 +814,9 @@ mod tests {
     }
     #[test]
     fn shared_compaction_route_binds_no_session() {
-        let binding = shared_compaction_binding(std::path::Path::new("/project"), None);
-        assert_eq!(binding.project_root, std::path::PathBuf::from("/project"));
+        let binding = shared_compaction_binding();
         assert_eq!(binding.harness, "runner");
         assert!(binding.session.is_empty());
         assert!(!setup_request().session.is_empty());
-    }
-    #[test]
-    fn compaction_binding_carries_optional_project_attribution() {
-        for project_id in [None, Some("opaque-project")] {
-            let binding = shared_compaction_binding(std::path::Path::new("/project"), project_id);
-            assert_eq!(binding.project_id.as_deref(), project_id);
-            assert!(binding.session.is_empty());
-        }
     }
 }

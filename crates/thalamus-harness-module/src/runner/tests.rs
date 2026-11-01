@@ -765,8 +765,8 @@ fn principal(module: &str) -> Principal {
 }
 
 pub(super) fn binding_as(module: &str) -> Binding {
-    Binding {
-        identity: BindIdentity::new("/tmp/project", "opencode", "s1"),
+    let mut binding = Binding {
+        identity: BindIdentity::new("opencode", "s1"),
         principal: Some(principal(module)),
         stamp: Some(ScopeStamp::new(
             principal("prefrontal-core"),
@@ -775,7 +775,9 @@ pub(super) fn binding_as(module: &str) -> Binding {
             ScopeKind::Worker,
         )),
         role_versions: None,
-    }
+    };
+    binding.set_folder("/tmp/project");
+    binding
 }
 pub(super) fn owner() -> Binding {
     binding_as("prefrontal-core")
@@ -1556,7 +1558,8 @@ async fn retention_is_lower_only_and_an_expired_lineage_reads_expired_then_resta
 async fn a_second_session_expires_after_the_first_installed_the_retirement_fences() {
     let f = fixture();
     let mut other = owner();
-    other.identity = BindIdentity::new("/tmp/project", "opencode", "s2");
+    other.identity = BindIdentity::new("opencode", "s2");
+    other.set_folder("/tmp/project");
     for (binding, id) in [(&owner(), "a"), (&other, "b")] {
         let mut first = send("hello", id);
         first["retention"] = json!(60);
@@ -1952,7 +1955,8 @@ async fn real_opencode1_llm_runner_session() {
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
     let mut binding = owner();
-    binding.identity = BindIdentity::new(&project, "opencode", "real-session");
+    binding.identity = BindIdentity::new("opencode", "real-session");
+    binding.set_folder(&project);
     let call = |method: &'static str, params: Value| {
         let runner = runner.clone();
         let binding = binding.clone();
@@ -2186,7 +2190,8 @@ async fn the_send_model_variant_reaches_every_opencode_prompt() {
     )
     .unwrap();
     let mut binding = owner();
-    binding.identity = BindIdentity::new(&project, "opencode", "variant-session");
+    binding.identity = BindIdentity::new("opencode", "variant-session");
+    binding.set_folder(&project);
     let model = json!({"provider": "anthropic", "model": "claude-opus-5", "variant": "max"});
     let body = json!({"method": "session.send", "params": {"prompt": "first", "send_id": "v1", "model": model}}).to_string();
     runner.dispatch(&binding, body.as_bytes()).await.unwrap();

@@ -707,7 +707,7 @@ async fn internal_service_route_is_declared_and_admission_is_daemon_stamped() {
         (7u16, json!({"kind":"reserved","module_id":"entorhinal"})),
         (8, Value::Null),
     ] {
-        let bind = json!({"op":"route.bind","route_channel":channel,"epoch":1,"identity":BindIdentity::new(fixture.root.clone(), "test", "session"),"principal":principal,"target":RouteTarget::InternalService { module_id: crate::MODULE_ID.into(), service_id: cortexkit_role_agent_data::SERVICE_ID.into() }});
+        let bind = json!({"op":"route.bind","route_channel":channel,"epoch":1,"identity":BindIdentity::new("test", "session"),"principal":principal,"target":RouteTarget::InternalService { module_id: crate::MODULE_ID.into(), service_id: cortexkit_role_agent_data::SERVICE_ID.into() }});
         write_frame(
             &mut client,
             &Frame::build(

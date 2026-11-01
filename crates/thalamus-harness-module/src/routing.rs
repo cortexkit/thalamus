@@ -87,10 +87,9 @@ pub(crate) struct Relay {
 impl Relay {
     pub(crate) fn live(
         connection: std::path::PathBuf,
-        root: std::path::PathBuf,
         nonce: Option<&subc_os::LaunchNonce>,
     ) -> Arc<Self> {
-        Self::new(Arc::new(live::Live::new(connection, root, nonce)))
+        Self::new(Arc::new(live::Live::new(connection, nonce)))
     }
 
     pub(crate) fn new(provider: Arc<dyn Provider>) -> Arc<Self> {

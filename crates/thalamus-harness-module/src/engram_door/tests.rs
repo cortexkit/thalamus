@@ -685,7 +685,7 @@ fn door_verifies_baseline_and_refuses_an_advanced_durable_end() {
 
 #[tokio::test]
 async fn live_client_without_attestation_never_falls_back_to_direct() {
-    let client = LiveClient::new("must-not-open.connection".into(), "/unused".into(), None);
+    let client = LiveClient::new("must-not-open.connection".into(), None);
     let code = tokio::task::spawn_blocking(move || {
         client
             .call("session.cover", json!({"sessionRef":SESSION}))

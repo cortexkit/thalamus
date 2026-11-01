@@ -222,19 +222,13 @@ fn terminal(frame: Frame) -> Result<Value, Outcome> {
 }
 
 pub(super) fn open_body(
-    root: &Path,
     module_id: &str,
     session: Option<&str>,
     scope: Option<&crate::management::SessionScope>,
     identity: ConsumerIdentity,
 ) -> Result<Value, Outcome> {
     let scope = scope.ok_or(Outcome::SessionScopeMissing)?;
-    let mut binding = BindIdentity::new(
-        root.to_path_buf(),
-        "opencode",
-        session.unwrap_or("catalog-preflight"),
-    );
-    binding.project_id = scope.project_id.clone();
+    let binding = BindIdentity::new("opencode", session.unwrap_or("catalog-preflight"));
     Ok(
         json!({"op":"route.open","target":RouteTarget::ToolProvider { module_id: module_id.into() },
         "identity":binding, "consumer_identity":identity,
@@ -243,13 +237,12 @@ pub(super) fn open_body(
 }
 pub(super) async fn open(
     connection: &Path,
-    root: &Path,
     module_id: &str,
     session: Option<&str>,
     scope: Option<&crate::management::SessionScope>,
     identity: ConsumerIdentity,
 ) -> Result<OpenedRoute, Outcome> {
-    let body = open_body(root, module_id, session, scope, identity)?;
+    let body = open_body(module_id, session, scope, identity)?;
     let result = timeout(Duration::from_millis(DISCOVERY_MS), async {
         let config = connection_file::read(connection).map_err(|_| Outcome::unavailable())?;
         let endpoint = config.endpoints.first().ok_or_else(Outcome::unavailable)?;

@@ -37,7 +37,6 @@ pub(crate) trait Provider: Send + Sync {
     async fn open(
         &self,
         scope: &SessionScope,
-        root: &std::path::Path,
         harness: &str,
         session: &str,
     ) -> Result<Arc<dyn Route>, Failure>;
@@ -79,13 +78,11 @@ impl Routes {
     pub(crate) fn session(
         self: &Arc<Self>,
         scope: Option<SessionScope>,
-        root: PathBuf,
         harness: String,
     ) -> Arc<Session> {
         Arc::new(Session {
             routes: self.clone(),
             scope,
-            root,
             harness,
             route: Mutex::new(None),
             diagnostics: Arc::new(Diagnostics::default()),
@@ -96,7 +93,6 @@ impl Routes {
 pub(crate) struct Session {
     routes: Arc<Routes>,
     scope: Option<SessionScope>,
-    root: PathBuf,
     harness: String,
     route: Mutex<Option<Arc<dyn Route>>>,
     diagnostics: Arc<Diagnostics>,
@@ -127,7 +123,7 @@ impl Session {
         if route.is_none() {
             *route = Some(
                 provider
-                    .open(scope, &self.root, &self.harness, session)
+                    .open(scope, &self.harness, session)
                     .await?,
             );
         }

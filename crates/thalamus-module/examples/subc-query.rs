@@ -90,8 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&response)?);
         }
         QueryAction::Route { target, request } => {
-            let project_root = std::env::current_dir()?;
-            let route = open_route(&mut stream, &project_root, target).await?;
+            let route = open_route(&mut stream, target).await?;
             let response = route_request(&mut stream, route, 2, request).await?;
             let result = response.get("result").unwrap_or(&response);
             println!("{}", serde_json::to_string_pretty(result)?);
@@ -117,17 +116,12 @@ struct Route {
 
 async fn open_route(
     stream: &mut TcpStream,
-    project_root: &std::path::Path,
     target: RouteTarget,
 ) -> Result<Route, Box<dyn std::error::Error>> {
     let request = json!({
         "op": "route.open",
         "target": target,
-        "identity": BindIdentity::new(
-            project_root.to_path_buf(),
-            "thalamus-verify".to_string(),
-            "thalamus-verify".to_string(),
-        ),
+        "identity": BindIdentity::new("thalamus-verify".to_string(), "thalamus-verify".to_string()),
     });
     let frame = control_request(stream, 1, request).await?;
     let value = response_json(frame)?;

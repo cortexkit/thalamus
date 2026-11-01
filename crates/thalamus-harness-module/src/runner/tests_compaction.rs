@@ -373,10 +373,6 @@ async fn assert_session_project(binding: &Binding, expected: &str, expected_id: 
     assert_eq!(provider.session_ref().unwrap(), expected_ref);
     if let Some(stamp) = &binding.stamp {
         assert_eq!(
-            h.f.provider.roots.lock().unwrap().as_slice(),
-            [std::path::Path::new(expected)]
-        );
-        assert_eq!(
             h.mc.roots.lock().unwrap().as_slice(),
             [canonical_root(std::path::Path::new(expected)).unwrap()]
         );
@@ -395,7 +391,6 @@ async fn assert_session_project(binding: &Binding, expected: &str, expected_id: 
             ))]
         );
         let route = crate::native_tools::route_open_body(
-            std::path::Path::new(&record.launch.project_root),
             "tools",
             Some("ses_host"),
             record.launch.scope.as_ref(),
@@ -419,7 +414,6 @@ async fn scope_workdir_wins_for_runner_routes_launch_and_setup() {
     let mut binding = owner();
     binding.stamp.as_mut().unwrap().workdir = Some("/tmp/session-workdir".into());
     binding.stamp.as_mut().unwrap().project_id = Some("project-from-scope".into());
-    binding.identity.project_id = Some("untrusted-bind-project".into());
     assert_session_project(&binding, "/tmp/session-workdir", Some("project-from-scope")).await;
 }
 
@@ -459,21 +453,36 @@ async fn a_session_follows_its_owners_newer_scope_epoch() {
     assert_eq!(epoch(&h), (2, Some("pj-new".into())));
 }
 
+/// A route's binding names no project, so a new session whose scope gives no folder,
+/// or which has no scope at all, has nowhere to run: the send is refused by name and no
+/// host launches.
 #[tokio::test]
-async fn missing_scope_fields_fall_back_to_bind_project_root() {
-    let mut binding = owner();
-    binding.identity.project_id = Some("untrusted-bind-project".into());
-    // Decode the old wire shape rather than relying on a constructor's defaults.
-    binding.stamp = Some(
-        serde_json::from_value(json!({
-            "owner": principal("prefrontal-core"), "ref": "agent-scope",
-            "scope_epoch": 1, "kind": "worker", "owner_authorized": false
-        }))
-        .unwrap(),
-    );
-    assert_session_project(&binding, "/tmp/project", None).await;
-    binding.stamp = None;
-    assert_session_project(&binding, "/tmp/project", None).await;
+async fn a_new_session_without_a_scope_folder_is_refused_by_name() {
+    // The old wire shape, without the folder, decoded rather than built, so no
+    // constructor default fills it in.
+    let stamp: ScopeStamp = serde_json::from_value(json!({
+        "owner": principal("prefrontal-core"), "ref": "agent-scope",
+        "scope_epoch": 1, "kind": "worker", "owner_authorized": false
+    }))
+    .unwrap();
+    for (stamp, problem) in [(Some(stamp), "workdir_required"), (None, "scope_required")] {
+        let h = hosted();
+        let mut binding = owner();
+        binding.stamp = stamp;
+        let mut params = send("hello", "first");
+        if binding.stamp.is_some() {
+            params["plan"] = plan();
+        }
+        let refused =
+            h.f.call(&binding, "session.send", params)
+                .await
+                .unwrap_err();
+        assert_eq!(refused.code, errors::INVALID_PARAMS, "{refused:?}");
+        let detail = refused.detail.unwrap();
+        assert_eq!(detail["field"], "scope");
+        assert_eq!(detail["problem"], problem);
+        assert!(h.f.host.launches.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1900,7 +1909,8 @@ async fn host_edit_recomputes_numbers_on_a_new_lineage_and_announces_descent() {
 
 fn provider_route(module: &str, versions: Option<&[(&str, &str)]>) -> Binding {
     let mut binding = binding_as(module);
-    binding.identity = BindIdentity::new("/tmp/project", "runner", "s1");
+    binding.identity = BindIdentity::new("runner", "s1");
+    binding.set_folder("/tmp/project");
     binding.stamp = None;
     binding.role_versions = versions.map(|v| {
         v.iter()
@@ -1971,7 +1981,8 @@ async fn symlinked_root_shares_the_daemons_canonical_session_identity() {
     let link = dir.path().join("link");
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let mut admitted = owner();
-    admitted.identity = BindIdentity::new(&link, "opencode", "s1");
+    admitted.identity = BindIdentity::new("opencode", "s1");
+    admitted.set_folder(&link);
     let mut params = send("hello there", "first");
     params["plan"] = plan();
     h.f.call(&admitted, "session.send", params).await.unwrap();
@@ -1998,7 +2009,8 @@ async fn symlinked_root_shares_the_daemons_canonical_session_identity() {
     // spelling or the original symlinked one.
     for root in [&canonical, &link] {
         let mut route = provider_route("magic-context", Some(&[("llm-runner", "v1")]));
-        route.identity = BindIdentity::new(root, "runner", "s1");
+        route.identity = BindIdentity::new("runner", "s1");
+        route.set_folder(root);
         assert_eq!(route.session_ref().unwrap(), expected);
         let read = h.f.call(&route, "session.read", json!({})).await.unwrap();
         assert_eq!(read["lineage_id"], page["lineage_id"]);

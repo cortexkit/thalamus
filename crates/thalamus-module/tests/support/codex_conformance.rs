@@ -5,7 +5,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) async fn bridge(connection: PathBuf, rig: PathBuf) {
     use thalamus_harness_module::gateway_client::{GatewayClient, LiveGateway};
-    let client = Arc::new(LiveGateway::from_environment(connection.clone(), rig.clone()).unwrap());
+    let client = Arc::new(LiveGateway::from_environment(connection.clone()).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     assert_ne!(port, 9999);
@@ -16,7 +16,7 @@ pub(super) async fn bridge(connection: PathBuf, rig: PathBuf) {
     .unwrap();
     loop {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let (client, connection, rig) = (client.clone(), connection.clone(), rig.clone());
+        let (client, connection) = (client.clone(), connection.clone());
         tokio::spawn(async move {
             let exchange = async {
                 let mut header = Vec::new();
@@ -40,7 +40,7 @@ pub(super) async fn bridge(connection: PathBuf, rig: PathBuf) {
                 let result = if let Some(module) = request["module"].as_str() {
                     assert!(matches!(module, "claustrum" | "prefrontal-routing"));
                     assert!(request["method"].as_str().unwrap().starts_with("test."));
-                    live_call(&connection, &rig, module, request.clone()).await
+                    live_call(&connection, module, request.clone()).await
                 } else {
                     match client
                         .call(
@@ -188,7 +188,7 @@ async fn real_codex_gateway_conformance() {
     let bridge = ready(&rig.join("bridge-ready.json")).await;
     let mut consumer = common::connect_consumer(&rig.join("runtime/subc-connection.json")).await;
     common::wait_for_catalog(&mut consumer, "thalamus", Duration::from_secs(60)).await;
-    let route = common::route_open(&mut consumer, &rig, "codex-conformance", 77).await;
+    let route = common::route_open(&mut consumer, "codex-conformance", 77).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut corr = 78;
     let status = loop {

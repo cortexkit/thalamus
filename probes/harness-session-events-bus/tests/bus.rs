@@ -126,7 +126,7 @@ mod session_events {
                     timeout: Duration::from_secs(5),
                     ..Default::default()
                 };
-                let identity = BindIdentity::new(daemon.root(), "private-bus-smoke", "observer");
+                let identity = BindIdentity::new("private-bus-smoke", "observer");
                 let deadline = Instant::now() + LIMIT;
                 let credential = loop {
                     let reply = consumer

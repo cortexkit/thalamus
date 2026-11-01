@@ -821,7 +821,23 @@ impl Runner {
             epoch: stamp.scope_epoch,
             project_id: stamp.project_id.clone(),
         });
-        let project_root = binding.project_root().to_string_lossy().into_owned();
+        // A new session runs in the folder its scope names; nothing else on the route
+        // says which project it belongs to.
+        let project_root = match binding.project_root() {
+            Some(root) => root.to_string_lossy().into_owned(),
+            None => {
+                let problem = if binding.stamp.is_none() {
+                    "scope_required"
+                } else {
+                    "workdir_required"
+                };
+                return Err(Refusal::new(
+                    errors::INVALID_PARAMS,
+                    "a new session takes its folder from the route's scope, and this route's scope names none",
+                    Some(json!({"field": "scope", "problem": problem})),
+                ));
+            }
+        };
         let previous = self
             .store
             .read(session_ref, |tx| tx.session::<SessionRecord>())?;
@@ -867,9 +883,6 @@ impl Runner {
                         Some(json!({"provider": provider, "reason": "unknown_module"})),
                     )
                 })?;
-                let provider = provider
-                    .for_root(std::path::Path::new(&project_root))
-                    .unwrap_or(provider);
                 let admitted = self
                     .session_io(session_ref, guard, plan::fetch(&spec, &provider, scope))
                     .await??;

@@ -564,7 +564,8 @@ async fn start_head(
         .map_err(|e| format!("copy the seeded database into the head folder: {e}"))?;
     let mut manifest = manifest;
     manifest["copy_seconds"] = json!(copied.elapsed().as_secs_f64());
-    live.binding.identity = BindIdentity::new(&project, "opencode", &native);
+    live.binding.identity = BindIdentity::new("opencode", &native);
+    live.binding.set_folder(&project);
     let start = call(
         &live.runner,
         &live.binding,
@@ -757,7 +758,8 @@ async fn start(repo: &Path, params: &Params, n: u64, root: PathBuf) -> Live {
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
     let mut binding = owner();
-    binding.identity = BindIdentity::new(&project, "opencode", format!("scaling-{n}"));
+    binding.identity = BindIdentity::new("opencode", format!("scaling-{n}"));
+    binding.set_folder(&project);
     Live {
         _model: Kill(model),
         model_url,

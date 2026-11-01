@@ -8,9 +8,9 @@ use super::*;
 
 /// The runner session the launch serves, keyed as the runner keys it: through the
 /// binding's own session reference, never a computed or invented one.
-fn runner_session(root: &std::path::Path) -> String {
+fn runner_session() -> String {
     crate::runner::Binding {
-        identity: subc_protocol::BindIdentity::new(root, "opencode", "native-gate"),
+        identity: subc_protocol::BindIdentity::new("opencode", "native-gate"),
         principal: Some(subc_protocol::Principal::Reserved {
             module_id: "prefrontal-core".into(),
         }),
@@ -67,7 +67,7 @@ async fn fixture(record: Option<Value>) -> Fixture {
     )
     .unwrap();
     manager.set_runner(&runner);
-    let session_ref = runner_session(&root.0);
+    let session_ref = runner_session();
     manager
         .slot("caller")
         .await

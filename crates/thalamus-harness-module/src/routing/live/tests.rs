@@ -117,7 +117,6 @@ fn live(connections: Vec<Result<Arc<dyn Connection>, Failure>>) -> (Arc<Live>, A
     let calls = Arc::new(AtomicUsize::new(0));
     (
         Arc::new(Live {
-            root: PathBuf::from("/project"),
             identity: Some(ConsumerIdentity {
                 module_id: crate::MODULE_ID.into(),
                 launch_nonce: "launch-proof".into(),
@@ -179,11 +178,7 @@ async fn provider_receives_attested_runner_route_without_scope_or_caller() {
     );
     assert_eq!(
         serde_json::to_value(&request.binding).unwrap(),
-        serde_json::to_value(BindIdentity::new(
-            PathBuf::from("/project"),
-            "thalamus-harness",
-            "account-routing"
-        ))
+        serde_json::to_value(BindIdentity::new("thalamus-harness", "account-routing"))
         .unwrap()
     );
     assert_eq!(

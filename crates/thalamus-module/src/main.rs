@@ -1510,7 +1510,6 @@ where
                 }
                 status.set_value_leg(ValueLeg::Installed, None);
                 let target = target.to_string();
-                let probe_root = config.state_dir.clone();
                 _attach_recheck = spawn_attach_recheck(
                     &attach,
                     Arc::clone(&status),
@@ -1518,9 +1517,8 @@ where
                     move || {
                         let consumer = Arc::clone(&consumer);
                         let target = target.clone();
-                        let probe_root = probe_root.clone();
                         async move {
-                            fetch_and_classify_attach(consumer.as_ref(), &target, &probe_root).await
+                            fetch_and_classify_attach(consumer.as_ref(), &target).await
                         }
                     },
                 );
@@ -1710,7 +1708,7 @@ async fn install_pipeline(
                 attach_check: None,
             })?,
     );
-    let attach = fetch_and_classify_attach(consumer.as_ref(), target, &config.state_dir).await;
+    let attach = fetch_and_classify_attach(consumer.as_ref(), target).await;
     if let AttachCheck::Structural(reason) = &attach {
         return Err(InstallFailure::structural_attach(reason, attach.clone()));
     }
@@ -1721,7 +1719,6 @@ async fn install_pipeline(
     })?;
     let bus = Arc::new(async_compaction::bus::LiveBus::new(
         consumer.clone(),
-        config.state_dir.clone(),
         nonce.value().into(),
     ));
     let wake = spawn_command_worker(consumer.clone(), target.into(), commands.clone());
@@ -1917,6 +1914,9 @@ fn structural_attach_call_error(error: &CallError) -> Option<String> {
         | CallError::OutcomeUnknown(_)
         | CallError::SubscriptionBackpressure(_)
         | CallError::StaleRouteHandle(_) => None,
+        // An older daemon is replaced at the next daemon cut, so the gateway keeps
+        // retrying rather than stopping management for the life of the process.
+        CallError::DaemonTooOld { .. } => None,
         // Capability-resolution failures come only from the SDK's provider resolver,
         // which this probe does not use: it names its target module directly. Should one
         // ever arrive it says nothing about whether this build can talk to the peer, so it
@@ -1938,7 +1938,6 @@ fn structural_attach_call_error(error: &CallError) -> Option<String> {
 async fn fetch_and_classify_attach(
     consumer: &dyn async_compaction::provider::Transport,
     target: &str,
-    probe_root: &std::path::Path,
 ) -> AttachCheck {
     let compaction = match serde_json::to_vec(&async_compaction::contract::OpRequest::new(
         "role.describe",
@@ -1947,7 +1946,7 @@ async fn fetch_and_classify_attach(
         Ok(body) => body,
         Err(error) => return AttachCheck::Structural(format!("role.describe encoding: {error}")),
     };
-    let check = describe_attach(consumer, target, probe_root, compaction, |bytes| {
+    let check = describe_attach(consumer, target, compaction, |bytes| {
         attach_check::classify_describe(bytes)
     })
     .await;
@@ -1961,7 +1960,7 @@ async fn fetch_and_classify_attach(
         Ok(body) => body,
         Err(error) => return AttachCheck::Structural(format!("role.describe encoding: {error}")),
     };
-    describe_attach(consumer, target, probe_root, tool, |bytes| {
+    describe_attach(consumer, target, tool, |bytes| {
         attach_check::classify_tool_describe(bytes)
     })
     .await
@@ -1972,7 +1971,6 @@ async fn fetch_and_classify_attach(
 async fn describe_attach(
     consumer: &dyn async_compaction::provider::Transport,
     target: &str,
-    probe_root: &std::path::Path,
     body: Vec<u8>,
     classify: impl Fn(&[u8]) -> AttachCheck,
 ) -> AttachCheck {
@@ -1996,7 +1994,7 @@ async fn describe_attach(
         match consumer
             .call(
                 target.clone(),
-                BindIdentity::new(probe_root, "runner", "thalamus-attach-probe"),
+                BindIdentity::new("runner", "thalamus-attach-probe"),
                 body.clone(),
                 options,
             )
@@ -2727,7 +2725,11 @@ fn manifest(module_id: &str, nonce_source: Option<subc_os::LaunchNonceSource>) -
     ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
         .trust_tier(Some(TrustTier::FirstParty))
         .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
-            provides: vec![cortexkit_role_llm_runner::PROVIDES.into()],
+            // No operation reads a project from a route's binding.
+            provides: vec![
+                cortexkit_role_llm_runner::PROVIDES.into(),
+                subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),
+            ],
             requires: vec![],
             must_never_reach: vec![],
         }))

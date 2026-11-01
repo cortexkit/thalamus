@@ -7,7 +7,7 @@ use cortexkit_bus_nats::{ConnectConfig, NatsConnection};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use subc_client_rs::{CallOptions, ConsumerIdentity, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::sync::Mutex;
@@ -30,16 +30,14 @@ struct Connection {
 /// exported to this process, and credential bodies are never logged or stored.
 pub struct LiveBus {
     consumer: Arc<SubcConsumer>,
-    root: PathBuf,
     nonce: String,
     connection: Mutex<Option<Connection>>,
     pending: Mutex<HashMap<String, async_nats::jetstream::Message>>,
 }
 impl LiveBus {
-    pub fn new(consumer: Arc<SubcConsumer>, root: PathBuf, nonce: String) -> Self {
+    pub fn new(consumer: Arc<SubcConsumer>, nonce: String) -> Self {
         Self {
             consumer,
-            root,
             nonce,
             connection: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
@@ -48,7 +46,6 @@ impl LiveBus {
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
         credential_rpc(
             self.consumer.clone(),
-            self.root.clone(),
             self.nonce.clone(),
             method.into(),
             params,
@@ -89,18 +86,15 @@ impl LiveBus {
         }
         let public = credential.credential_public.clone();
         let consumer = self.consumer.clone();
-        let root = self.root.clone();
         let launch = self.nonce.clone();
         let options = async_nats::ConnectOptions::with_jwt(credential.jwt.clone(), move |nonce| {
             let consumer = consumer.clone();
-            let root = root.clone();
             let launch = launch.clone();
             let public = public.clone();
             // async-nats requires a Sync future; the RPC future is Send only.
             let task = tokio::spawn(async move {
                 let value = credential_rpc(
                     consumer,
-                    root,
                     launch,
                     "ckbus.nonce_sign".into(),
                     json!({"credential_public":public,"nonce_b64":STANDARD.encode(nonce)}),
@@ -138,7 +132,6 @@ impl LiveBus {
 
 async fn credential_rpc(
     consumer: Arc<SubcConsumer>,
-    root: PathBuf,
     nonce: String,
     method: String,
     params: Value,
@@ -148,7 +141,7 @@ async fn credential_rpc(
             RouteTarget::ManagementSurface {
                 module_id: "ckbus".into(),
             },
-            BindIdentity::new(root, "thalamus", "compaction"),
+            BindIdentity::new("thalamus", "compaction"),
             serde_json::to_vec(&json!({"method":method,"params":params}))
                 .map_err(|_| "credential_encode")?,
             CallOptions {

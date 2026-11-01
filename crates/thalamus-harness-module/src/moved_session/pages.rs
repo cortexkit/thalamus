@@ -406,7 +406,7 @@ fn binding(project_root: &Path, session: &str) -> crate::runner::Binding {
     let mut stamp = ScopeStamp::new(owner.clone(), "export-moved-session", 1, ScopeKind::Head);
     stamp.workdir = Some(root.clone());
     crate::runner::Binding {
-        identity: subc_protocol::BindIdentity::new(&root, "opencode", session),
+        identity: subc_protocol::BindIdentity::new("opencode", session),
         principal: Some(owner),
         stamp: Some(stamp),
         role_versions: None,
