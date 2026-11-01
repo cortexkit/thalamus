@@ -1615,7 +1615,9 @@ fn normalized_finish(
     session: &SessionRecord,
     facts: &store::projections::RunFacts,
 ) -> Option<cortexkit_role_llm_runner::finish::Finish> {
-    let source = store::entry_codec::for_session(session).ok()?.finish_source()?;
+    let source = store::entry_codec::for_session(session)
+        .ok()?
+        .finish_source()?;
     cortexkit_role_llm_runner::finish::normalize(source, facts.final_finish.as_deref(), false)
         .ok()
         .flatten()

@@ -307,7 +307,11 @@ fn a_page_through_the_leaf_includes_it() {
 fn forward_reads_return_the_entries_just_after_the_anchor() {
     let mut body = message("e0", None, "e0");
     for index in 1..10 {
-        body.push_str(&message(&format!("e{index}"), Some(&format!("e{}", index - 1)), "x"));
+        body.push_str(&message(
+            &format!("e{index}"),
+            Some(&format!("e{}", index - 1)),
+            "x",
+        ));
     }
     body.push_str(&message("abandoned", Some("e4"), "old branch"));
     let f = Fixture::new(&body);

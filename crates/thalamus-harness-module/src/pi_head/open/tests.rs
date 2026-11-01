@@ -818,13 +818,20 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
         .iter()
         .map(|m| m["mid"].clone())
         .collect();
-    assert_eq!(history_ids, read_ids, "session.history and session.read list different entries: {history}");
+    assert_eq!(
+        history_ids, read_ids,
+        "session.history and session.read list different entries: {history}"
+    );
     let display = call("session.history", json!({"limit": 200, "form": "display"})).await;
     let text = display.to_string();
     for turn in ["TOOL_TURN", "DELIVERED_TURN", "CORE_TURN"] {
         assert!(text.contains(turn), "display rows lack {turn}: {text}");
     }
-    let older = call("session.history", json!({"before_mid": read_ids.last().unwrap(), "limit": 1})).await;
+    let older = call(
+        "session.history",
+        json!({"before_mid": read_ids.last().unwrap(), "limit": 1}),
+    )
+    .await;
     assert_eq!(older["messages"].as_array().unwrap().len(), 1, "{older}");
     eprintln!("pi head test: history pages match session.read");
 

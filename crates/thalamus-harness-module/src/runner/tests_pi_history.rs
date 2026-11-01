@@ -29,11 +29,22 @@ impl Rig {
         for index in 0..10u32 {
             let parent = (index > 0).then(|| format!("e{}", index - 1));
             let role = if index % 2 == 0 { "user" } else { "assistant" };
-            rows.push(entry(&format!("e{index}"), parent.as_deref(), role, &format!("text {index}"), index));
+            rows.push(entry(
+                &format!("e{index}"),
+                parent.as_deref(),
+                role,
+                &format!("text {index}"),
+                index,
+            ));
         }
         let abandoned = entry("abandoned", Some("e2"), "user", "old branch", 30);
         let mut out = std::fs::File::create(&file).unwrap();
-        writeln!(out, "{}", json!({"type":"session","version":3,"id":"pi-history","cwd":"/p"})).unwrap();
+        writeln!(
+            out,
+            "{}",
+            json!({"type":"session","version":3,"id":"pi-history","cwd":"/p"})
+        )
+        .unwrap();
         for row in rows.iter().take(4) {
             writeln!(out, "{row}").unwrap();
         }
@@ -45,11 +56,19 @@ impl Rig {
 
         let f = tests::fixture();
         let owner = tests::owner();
-        f.call(&owner, "session.send", json!({"prompt":"template","send_id":"template",
-            "model":{"provider":"anthropic","model":"claude-opus-5"}}))
-            .await
+        f.call(
+            &owner,
+            "session.send",
+            json!({"prompt":"template","send_id":"template",
+            "model":{"provider":"anthropic","model":"claude-opus-5"}}),
+        )
+        .await
+        .unwrap();
+        let mut session = f
+            .runner
+            .session(&owner.session_ref().unwrap())
+            .unwrap()
             .unwrap();
-        let mut session = f.runner.session(&owner.session_ref().unwrap()).unwrap().unwrap();
         let mut binding = owner;
         binding.identity.harness = "pi".into();
         let reference = binding.session_ref().unwrap();
@@ -106,11 +125,17 @@ impl Rig {
             },
         )
         .unwrap();
-        Self { _dir: dir, _f: f, runner, binding }
+        Self {
+            _dir: dir,
+            _f: f,
+            runner,
+            binding,
+        }
     }
 
     async fn history(&self, params: Value) -> Result<Value, Refusal> {
-        let body = serde_json::to_vec(&json!({"method": "session.history", "params": params})).unwrap();
+        let body =
+            serde_json::to_vec(&json!({"method": "session.history", "params": params})).unwrap();
         let reply = self.runner.dispatch(&self.binding, &body).await?;
         Ok(serde_json::from_str(&reply).unwrap())
     }
@@ -143,21 +168,41 @@ async fn history_pages_back_through_the_journal_and_forward_again() {
     assert_eq!(ids(&newest), ["e7", "e8", "e9"]);
     assert_eq!(ordinals(&newest), [Some(2), Some(3), Some(4)]);
     assert!(newest["newer"].is_null());
-    let window_start = rig.history(json!({"cursor": newest["older"], "limit": 3})).await.unwrap();
+    let window_start = rig
+        .history(json!({"cursor": newest["older"], "limit": 3}))
+        .await
+        .unwrap();
     assert_eq!(ids(&window_start), ["e5", "e6"]);
     let native = rig
         .history(json!({"cursor": window_start["older"], "limit": 3}))
         .await
         .unwrap();
-    assert_eq!(ids(&native), ["e2", "e3", "e4"], "the abandoned branch is not on the path");
-    assert_eq!(ordinals(&native), [None, None, None], "history before the window is never numbered on demand");
-    let oldest = rig.history(json!({"cursor": native["older"], "limit": 3})).await.unwrap();
+    assert_eq!(
+        ids(&native),
+        ["e2", "e3", "e4"],
+        "the abandoned branch is not on the path"
+    );
+    assert_eq!(
+        ordinals(&native),
+        [None, None, None],
+        "history before the window is never numbered on demand"
+    );
+    let oldest = rig
+        .history(json!({"cursor": native["older"], "limit": 3}))
+        .await
+        .unwrap();
     assert_eq!(ids(&oldest), ["e0", "e1"]);
     assert!(oldest["older"].is_null());
     // Forward again: the rest of the journal before the window, then the window.
-    let forward = rig.history(json!({"cursor": oldest["newer"], "limit": 3})).await.unwrap();
+    let forward = rig
+        .history(json!({"cursor": oldest["newer"], "limit": 3}))
+        .await
+        .unwrap();
     assert_eq!(ids(&forward), ["e2", "e3", "e4"]);
-    let into_window = rig.history(json!({"cursor": forward["newer"], "limit": 3})).await.unwrap();
+    let into_window = rig
+        .history(json!({"cursor": forward["newer"], "limit": 3}))
+        .await
+        .unwrap();
     assert_eq!(ids(&into_window), ["e5", "e6", "e7"]);
     assert_eq!(ordinals(&into_window), [Some(0), Some(1), Some(2)]);
 }
@@ -167,15 +212,30 @@ async fn history_pages_back_through_the_journal_and_forward_again() {
 #[tokio::test]
 async fn history_anchors_resolve_in_the_window_and_before_it() {
     let rig = Rig::new().await;
-    let from = rig.history(json!({"from_mid": "e1", "limit": 3})).await.unwrap();
+    let from = rig
+        .history(json!({"from_mid": "e1", "limit": 3}))
+        .await
+        .unwrap();
     assert_eq!(ids(&from), ["e1", "e2", "e3"]);
-    let before = rig.history(json!({"before_mid": "e6", "limit": 3})).await.unwrap();
+    let before = rig
+        .history(json!({"before_mid": "e6", "limit": 3}))
+        .await
+        .unwrap();
     assert_eq!(ids(&before), ["e5"]);
-    let before_native = rig.history(json!({"before_mid": "e3", "limit": 3})).await.unwrap();
+    let before_native = rig
+        .history(json!({"before_mid": "e3", "limit": 3}))
+        .await
+        .unwrap();
     assert_eq!(ids(&before_native), ["e0", "e1", "e2"]);
-    let from_ordinal = rig.history(json!({"from_ordinal": 3, "limit": 3})).await.unwrap();
+    let from_ordinal = rig
+        .history(json!({"from_ordinal": 3, "limit": 3}))
+        .await
+        .unwrap();
     assert_eq!(ids(&from_ordinal), ["e8", "e9"]);
-    let refused = rig.history(json!({"from_mid": "abandoned"})).await.unwrap_err();
+    let refused = rig
+        .history(json!({"from_mid": "abandoned"}))
+        .await
+        .unwrap_err();
     assert_eq!(refused.code, errors::UNKNOWN_MID);
 }
 

@@ -131,23 +131,29 @@ impl Runner {
             HistoryMode::Newest => None,
             HistoryMode::Cursor(text) => {
                 let decoded = Cursor::decode(text)?;
-                if decoded.session != reference || decoded.history_version != session.history_version {
+                if decoded.session != reference
+                    || decoded.history_version != session.history_version
+                {
                     return Err(super::history::expired_cursor());
                 }
                 Some(decoded.step)
             }
-            HistoryMode::FromMid(mid) => {
-                Some(self.native_anchor(reference, &window, &reader, mid, true).await?)
-            }
-            HistoryMode::BeforeMid(mid) => {
-                Some(self.native_anchor(reference, &window, &reader, mid, false).await?)
-            }
-            HistoryMode::FromOrdinal(n) => {
-                Some(self.ordinal_anchor(reference, &window, &reader, n, true).await?)
-            }
-            HistoryMode::BeforeOrdinal(n) => {
-                Some(self.ordinal_anchor(reference, &window, &reader, n, false).await?)
-            }
+            HistoryMode::FromMid(mid) => Some(
+                self.native_anchor(reference, &window, &reader, mid, true)
+                    .await?,
+            ),
+            HistoryMode::BeforeMid(mid) => Some(
+                self.native_anchor(reference, &window, &reader, mid, false)
+                    .await?,
+            ),
+            HistoryMode::FromOrdinal(n) => Some(
+                self.ordinal_anchor(reference, &window, &reader, n, true)
+                    .await?,
+            ),
+            HistoryMode::BeforeOrdinal(n) => Some(
+                self.ordinal_anchor(reference, &window, &reader, n, false)
+                    .await?,
+            ),
         };
         let forward = matches!(
             step,
@@ -159,8 +165,11 @@ impl Runner {
         // Whether a window page that reaches the window's start has history before it.
         let mut before_window: Option<bool> = None;
         loop {
-            let mut page = HistoryPage::new(&window.lineage, entries.iter().map(|(e, _)| e.clone()).collect())
-                .with_history_version(session.history_version);
+            let mut page = HistoryPage::new(
+                &window.lineage,
+                entries.iter().map(|(e, _)| e.clone()).collect(),
+            )
+            .with_history_version(session.history_version);
             if let Some((_, at)) = entries.first() {
                 page.older = match at {
                     At::Window(ordinal) if *ordinal > window.first => {
@@ -172,7 +181,9 @@ impl Runner {
                             None => {
                                 let first = window.first_mid.clone();
                                 let exists = !self
-                                    .read_native(&reader, move |r| r.history_before(first.as_deref(), None, 1))
+                                    .read_native(&reader, move |r| {
+                                        r.history_before(first.as_deref(), None, 1)
+                                    })
                                     .await?
                                     .rows
                                     .is_empty();
@@ -182,7 +193,11 @@ impl Runner {
                         };
                         exists.then(|| cursor(Step::NativeBefore { before: None }))
                     }
-                    At::Native(c) => older_more.then(|| cursor(Step::NativeBefore { before: Some(c.clone()) })),
+                    At::Native(c) => older_more.then(|| {
+                        cursor(Step::NativeBefore {
+                            before: Some(c.clone()),
+                        })
+                    }),
                 };
             }
             if let Some((_, at)) = entries.last() {
@@ -243,7 +258,13 @@ impl Runner {
             .ok_or_else(unknown)?;
         self.native_anchor(reference, window, reader, &mid, forward)
             .await
-            .map_err(|e| if e.code == errors::UNKNOWN_MID { unknown() } else { e })
+            .map_err(|e| {
+                if e.code == errors::UNKNOWN_MID {
+                    unknown()
+                } else {
+                    e
+                }
+            })
     }
 
     /// Where a page anchored at `mid` starts: in the window by ordinal, or in the history
@@ -304,14 +325,17 @@ impl Runner {
             None => {
                 if window.count <= window.first {
                     let exists = !self
-                        .read_native(reader, move |r| r.history_before(first_mid.as_deref(), None, 1))
+                        .read_native(reader, move |r| {
+                            r.history_before(first_mid.as_deref(), None, 1)
+                        })
                         .await?
                         .rows
                         .is_empty();
                     return Ok((Vec::new(), exists, false));
                 }
                 let start = window.count.saturating_sub(limit as u64).max(window.first);
-                let entries = self.window_entries(reference, session, start, window.count, media)?;
+                let entries =
+                    self.window_entries(reference, session, start, window.count, media)?;
                 Ok((entries, true, false))
             }
             Some(Step::WindowBefore { before }) => {
@@ -333,10 +357,16 @@ impl Runner {
             Some(Step::NativeBefore { before }) => {
                 let bounded = before.is_some() || window.count > window.first;
                 let rows = self
-                    .read_native(reader, move |r| r.history_before(first_mid.as_deref(), before.as_deref(), limit))
+                    .read_native(reader, move |r| {
+                        r.history_before(first_mid.as_deref(), before.as_deref(), limit)
+                    })
                     .await?;
                 let older = rows.more;
-                Ok((self.native_entries(reference, session, rows, request)?, older, bounded))
+                Ok((
+                    self.native_entries(reference, session, rows, request)?,
+                    older,
+                    bounded,
+                ))
             }
             Some(Step::NativeAfter { after, inclusive }) => {
                 let rows = self
@@ -347,11 +377,16 @@ impl Runner {
                 if rows.rows.is_empty() && !rows.more && window.count > window.first {
                     // Nothing between the anchor and the window: the window comes next.
                     let end = (window.first + limit as u64).min(window.count);
-                    let entries = self.window_entries(reference, session, window.first, end, media)?;
+                    let entries =
+                        self.window_entries(reference, session, window.first, end, media)?;
                     return Ok((entries, true, true));
                 }
                 let newer = rows.more || window.count > window.first;
-                Ok((self.native_entries(reference, session, rows, request)?, true, newer))
+                Ok((
+                    self.native_entries(reference, session, rows, request)?,
+                    true,
+                    newer,
+                ))
             }
         }
     }
@@ -380,8 +415,8 @@ impl Runner {
             // run's stamp in the display encoding.
             super::read::ReadOptions::default(),
         )?;
-        let page: Value =
-            serde_json::from_str(&page).map_err(|_| Refusal::transient("window page unavailable"))?;
+        let page: Value = serde_json::from_str(&page)
+            .map_err(|_| Refusal::transient("window page unavailable"))?;
         let mut entries = Vec::new();
         for message in page["messages"].as_array().into_iter().flatten() {
             let entry: ReadMessage = serde_json::from_value(message.clone())
@@ -466,7 +501,9 @@ impl Runner {
             if let Some(run) = &entry.run {
                 row.rich_ui = self
                     .store
-                    .snapshot(reference, |tx| tx.run_summary::<super::read::RunMeta>(&run.run_id))?
+                    .snapshot(reference, |tx| {
+                        tx.run_summary::<super::read::RunMeta>(&run.run_id)
+                    })?
                     .and_then(|run| run.rich_ui);
             }
             Ok::<_, Refusal>(row)

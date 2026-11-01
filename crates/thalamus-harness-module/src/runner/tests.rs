@@ -6,8 +6,6 @@ mod admission;
 mod app_readers;
 #[path = "tests_attachments.rs"]
 mod attachments;
-#[path = "tests_nocopy_dryrun.rs"]
-mod nocopy_dryrun;
 #[path = "tests_compaction.rs"]
 mod compaction_tests;
 #[path = "tests_035.rs"]
@@ -35,6 +33,8 @@ mod marker_live;
 mod moved_export;
 #[path = "tests_native_hold.rs"]
 mod native_hold;
+#[path = "tests_nocopy_dryrun.rs"]
+mod nocopy_dryrun;
 #[path = "tests_parking_safety.rs"]
 mod parking_safety;
 #[path = "fixtures/pi/contract_tests.rs"]

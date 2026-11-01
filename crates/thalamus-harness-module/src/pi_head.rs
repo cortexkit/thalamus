@@ -25,7 +25,6 @@ use thalamus_harness::{
     read_surface::{ReadError, Usage},
 };
 
-
 /// The encoding recorded with a Pi landing: the receipt's message id is the id of
 /// the Pi session entry that stored the delivery, and there is no part id.
 pub const PI_ENTRY_ENCODING: &str = "pi-entry-v1";

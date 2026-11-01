@@ -379,8 +379,7 @@ fn full_finish(
         .zip(attribution)
         .rev()
         .find(|(r, a)| a.as_deref() == Some(&run.run_id) && r.role == "assistant")?;
-    cortexkit_role_llm_runner::finish::normalize("ai-sdk", last.finish.as_deref(), false)
-        .unwrap()
+    cortexkit_role_llm_runner::finish::normalize("ai-sdk", last.finish.as_deref(), false).unwrap()
 }
 
 /// `run.result` as the full-history reader answered it, after observation.

@@ -116,7 +116,10 @@ fn references(value: &serde_json::Value, at: String, out: &mut Vec<Payload>) {
     match value {
         serde_json::Value::Object(map) => {
             let kind = map.get("type").and_then(serde_json::Value::as_str);
-            if matches!(kind, Some("media_ref" | "text_ref" | "args_ref" | "reasoning_ref")) {
+            if matches!(
+                kind,
+                Some("media_ref" | "text_ref" | "args_ref" | "reasoning_ref")
+            ) {
                 if let Ok(reference) = serde_json::from_value::<Reference>(value.clone()) {
                     out.push(Payload {
                         pointer: at,
@@ -215,7 +218,14 @@ impl Tx<'_> {
             "INSERT OR IGNORE INTO harness_runner_entry_media
                 (session_ref,lineage,ordinal,digest,parts,payloads)
              VALUES (?1,?2,?3,?4,?5,?6)",
-            params![self.session_ref, lineage, ordinal, described.digest, parts, payloads],
+            params![
+                self.session_ref,
+                lineage,
+                ordinal,
+                described.digest,
+                parts,
+                payloads
+            ],
         )?;
         Ok(())
     }
@@ -278,7 +288,8 @@ impl Tx<'_> {
         let Some(entry) = self.entry_at(lineage, ordinal)? else {
             return Ok(None);
         };
-        let message: serde_json::Value = serde_json::from_str(&entry.raw).map_err(|e| corrupt(0, e))?;
+        let message: serde_json::Value =
+            serde_json::from_str(&entry.raw).map_err(|e| corrupt(0, e))?;
         let exposed = codec.exposed(&message, entry.tag_rendered);
         let described = Described::rebuild(
             digest.clone(),
@@ -286,11 +297,7 @@ impl Tx<'_> {
             serde_json::from_str(&payloads).map_err(|e| corrupt(5, e))?,
         )
         .map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                5,
-                rusqlite::types::Type::Text,
-                error.into(),
-            )
+            rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, error.into())
         })?;
         Ok(Some(DescribedEntry {
             ordinal: entry.ordinal,

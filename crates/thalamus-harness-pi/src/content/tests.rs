@@ -43,13 +43,46 @@ fn reads_active_path_entries_with_their_last_edit_and_never_an_abandoned_branch(
     let first = edit("e1", "b", "a", json!({"content": "first"}));
     let last = edit("e2", "e1", "a", json!({"content": "last"}));
     let c = message("c", Some("e2"), "three");
-    write(&path, &[header(), a.clone(), x.clone(), x_edit, b.clone(), first, last.clone(), c.clone()]);
+    write(
+        &path,
+        &[
+            header(),
+            a.clone(),
+            x.clone(),
+            x_edit,
+            b.clone(),
+            first,
+            last.clone(),
+            c.clone(),
+        ],
+    );
     let mut journal = Journal::new(&path, SESSION);
     let found = journal.entries(&["a", "b", "c", "x", "missing"]).unwrap();
-    assert_eq!(found["a"], Found { entry: a, last_edit: Some(last) });
-    assert_eq!(found["b"], Found { entry: b, last_edit: None });
-    assert_eq!(found["c"], Found { entry: c, last_edit: None });
-    assert!(!found.contains_key("x"), "an abandoned branch's entry was served");
+    assert_eq!(
+        found["a"],
+        Found {
+            entry: a,
+            last_edit: Some(last)
+        }
+    );
+    assert_eq!(
+        found["b"],
+        Found {
+            entry: b,
+            last_edit: None
+        }
+    );
+    assert_eq!(
+        found["c"],
+        Found {
+            entry: c,
+            last_edit: None
+        }
+    );
+    assert!(
+        !found.contains_key("x"),
+        "an abandoned branch's entry was served"
+    );
     assert!(!found.contains_key("missing"));
 }
 
@@ -69,7 +102,10 @@ fn appends_extend_the_path_and_a_branch_switch_rebuilds_it() {
     let d = message("d", Some("a"), "branch");
     append(&path, std::slice::from_ref(&d));
     let found = journal.entries(&["a", "b", "c", "d"]).unwrap();
-    assert_eq!(found.keys().map(String::as_str).collect::<HashSet<_>>(), HashSet::from(["a", "d"]));
+    assert_eq!(
+        found.keys().map(String::as_str).collect::<HashSet<_>>(),
+        HashSet::from(["a", "d"])
+    );
 }
 
 #[test]
@@ -98,7 +134,10 @@ fn a_torn_last_line_is_not_read() {
     let path = dir.path().join("session.jsonl");
     let a = message("a", None, "one");
     write(&path, &[header(), a.clone()]);
-    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
     write!(file, "{}", message("b", Some("a"), "torn")).unwrap();
     let mut journal = Journal::new(&path, SESSION);
     let found = journal.entries(&["a", "b"]).unwrap();

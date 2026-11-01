@@ -108,5 +108,8 @@ fn dry_run_no_copy_on_a_store_copy() {
         );
         problems += differ + refused;
     }
-    assert_eq!(problems, 0, "some messages did not read back as the store held them");
+    assert_eq!(
+        problems, 0,
+        "some messages did not read back as the store held them"
+    );
 }

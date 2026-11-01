@@ -12,15 +12,24 @@ pub(crate) const MAX_PAGE_ENTRIES: usize = 500;
 
 #[derive(Debug)]
 pub(crate) enum EntryError {
-    ReplyTooLarge { bytes: usize, cap: usize },
-    StorageTooLarge { bytes: usize },
+    ReplyTooLarge {
+        bytes: usize,
+        cap: usize,
+    },
+    StorageTooLarge {
+        bytes: usize,
+    },
     Invalid(&'static str),
     UnknownLineage,
     UnknownMid,
     /// The harness's store no longer holds a host message the runner numbered.
-    ContentMissing { mid: String },
+    ContentMissing {
+        mid: String,
+    },
     /// A host message's served form no longer has the digest taken at intake.
-    ServedBytesChanged { mid: String },
+    ServedBytesChanged {
+        mid: String,
+    },
     /// The harness's store couldn't be read.
     ContentUnreadable(String),
 }
@@ -274,7 +283,9 @@ impl Tx<'_> {
                 .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
             if super::transcript::digest(&served) != entry.entry_digest {
                 tracing::warn!(target: "runner", session = self.session_ref, mid = %entry.mid, "a numbered message changed in the harness's store; refusing to serve it");
-                return Err(refusal(EntryError::ServedBytesChanged { mid: entry.mid.clone() }));
+                return Err(refusal(EntryError::ServedBytesChanged {
+                    mid: entry.mid.clone(),
+                }));
             }
             entry.raw = serde_json::to_string(&served)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
@@ -295,13 +306,17 @@ impl Tx<'_> {
         &self,
     ) -> rusqlite::Result<std::sync::Arc<dyn super::harness_content::HarnessContent>> {
         let sources = self.content.ok_or_else(|| {
-            refusal(EntryError::ContentUnreadable("no harness store in this transaction".into()))
+            refusal(EntryError::ContentUnreadable(
+                "no harness store in this transaction".into(),
+            ))
         })?;
         if let Some(reader) = sources.open_reader(self.session_ref) {
             return Ok(reader);
         }
         let locator = self.content_locator()?.ok_or_else(|| {
-            refusal(EntryError::ContentUnreadable("no harness store recorded for the session".into()))
+            refusal(EntryError::ContentUnreadable(
+                "no harness store recorded for the session".into(),
+            ))
         })?;
         sources
             .reader(self.session_ref, &locator)
@@ -347,15 +362,23 @@ impl Tx<'_> {
                  WHERE session_ref=?1 AND raw IS NOT NULL AND (lineage, ordinal) > (?2, ?3)
                  ORDER BY lineage, ordinal LIMIT ?4",
             )?
-            .query_map(params![self.session_ref, lineage, ordinal as i64 - i64::from(lineage.is_empty()), limit], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, u64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })?
+            .query_map(
+                params![
+                    self.session_ref,
+                    lineage,
+                    ordinal as i64 - i64::from(lineage.is_empty()),
+                    limit
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, u64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let next = rows
             .last()
@@ -363,8 +386,9 @@ impl Tx<'_> {
             .map(|(lineage, ordinal, ..)| (lineage.clone(), *ordinal));
         let mut candidates = Vec::new();
         for (lineage, ordinal, mid, digest, raw) in rows {
-            let value: serde_json::Value = serde_json::from_str(&raw)
-                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(4, Type::Text, Box::new(e)))?;
+            let value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(4, Type::Text, Box::new(e))
+            })?;
             if codec.decode(&value).native && super::transcript::digest(&value) == digest {
                 candidates.push((lineage, ordinal, mid, digest, value));
             }
@@ -372,10 +396,17 @@ impl Tx<'_> {
         let mut released = 0;
         let mut kept = 0;
         if candidates.is_empty() {
-            return Ok(Released { next, released, kept });
+            return Ok(Released {
+                next,
+                released,
+                kept,
+            });
         }
         let reader = self.content_reader()?;
-        let mids: Vec<&str> = candidates.iter().map(|(_, _, mid, ..)| mid.as_str()).collect();
+        let mids: Vec<&str> = candidates
+            .iter()
+            .map(|(_, _, mid, ..)| mid.as_str())
+            .collect();
         let found = reader
             .messages(&mids)
             .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
@@ -406,7 +437,11 @@ impl Tx<'_> {
             )?;
             released += 1;
         }
-        Ok(Released { next, released, kept })
+        Ok(Released {
+            next,
+            released,
+            kept,
+        })
     }
 
     /// Record where this session's messages live. A changed locator replaces the old
@@ -549,8 +584,9 @@ impl Tx<'_> {
             // The served form: the message without the members its profile's strip list
             // leaves out. Its digest is the one every later read is checked against.
             let codec = decoded[offset].codec;
-            let stripped = super::harness_content::served_message(codec.profile(), decoded[offset].value)
-                .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
+            let stripped =
+                super::harness_content::served_message(codec.profile(), decoded[offset].value)
+                    .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
             let stripped = (&stripped != decoded[offset].value).then_some(stripped);
             let served_raw = match &stripped {
                 Some(served) => std::borrow::Cow::Owned(
@@ -608,7 +644,10 @@ impl Tx<'_> {
                 lineage,
                 ordinal,
                 input.mid,
-                codec.describe(stripped.as_ref().unwrap_or(decoded[offset].value), input.tag_rendered),
+                codec.describe(
+                    stripped.as_ref().unwrap_or(decoded[offset].value),
+                    input.tag_rendered,
+                ),
             );
             host_count += u64::from(input.origin == "host");
             if input.role == "assistant" {

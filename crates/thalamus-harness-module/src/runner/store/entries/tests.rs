@@ -907,7 +907,9 @@ fn record(store: &Store, lineage: &str, ordinal: u64) -> Option<serde_json::Valu
     store
         .snapshot("session", |tx| {
             tx.described_entry(
-                crate::runner::store::entry_codec::for_profile(crate::compaction::SERIALIZER_PROFILE)?,
+                crate::runner::store::entry_codec::for_profile(
+                    crate::compaction::SERIALIZER_PROFILE,
+                )?,
                 lineage,
                 ordinal,
                 true,

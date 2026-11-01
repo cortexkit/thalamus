@@ -297,8 +297,9 @@ async fn erasing_a_session_removes_module_and_native_conversation_copies() {
     let descriptor_records = || {
         h.f.store
             .with_conn(|c| {
-                let mut query =
-                    c.prepare("SELECT digest FROM harness_runner_entry_media WHERE session_ref=?1")?;
+                let mut query = c.prepare(
+                    "SELECT digest FROM harness_runner_entry_media WHERE session_ref=?1",
+                )?;
                 let rows = query
                     .query_map([h.session_ref()], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<String>>>();

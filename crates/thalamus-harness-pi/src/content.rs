@@ -126,9 +126,8 @@ impl Journal {
             Err(Rewritten) => {
                 // An indexed line no longer names its entry: the file was rewritten.
                 self.index = Index::default();
-                self.lookup(ids).map_err(|_| {
-                    Error::Invalid("journal changed while it was being read".into())
-                })?
+                self.lookup(ids)
+                    .map_err(|_| Error::Invalid("journal changed while it was being read".into()))?
             }
             Ok(result) => result,
         }
@@ -183,12 +182,16 @@ impl Journal {
     fn refresh(&mut self, file: &mut File) -> Result<(), Error> {
         let metadata = file.metadata()?;
         let length = metadata.len();
-        let header = self.line_from(file, 0)?.map(|(line, _)| line).unwrap_or_default();
+        let header = self
+            .line_from(file, 0)?
+            .map(|(line, _)| line)
+            .unwrap_or_default();
         let header_value: Value = serde_json::from_slice(&header)
             .map_err(|_| Error::Invalid("no session header".into()))?;
-        if header_value["type"] != "session" || header_value["id"].as_str() != Some(&self.session)
-        {
-            return Err(Error::Invalid("the file isn't this session's journal".into()));
+        if header_value["type"] != "session" || header_value["id"].as_str() != Some(&self.session) {
+            return Err(Error::Invalid(
+                "the file isn't this session's journal".into(),
+            ));
         }
         let identity = Identity {
             header,

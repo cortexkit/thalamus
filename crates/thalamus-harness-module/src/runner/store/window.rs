@@ -1434,7 +1434,12 @@ mod tests {
     fn page(store: &Store, session: &SessionRecord) -> Result<Vec<Value>, crate::runner::Refusal> {
         let page = store
             .snapshot(&session.key, |tx| {
-                tx.entry_page(&session.lineage, super::super::entries::PageFrom::Range(0), 50, usize::MAX)
+                tx.entry_page(
+                    &session.lineage,
+                    super::super::entries::PageFrom::Range(0),
+                    50,
+                    usize::MAX,
+                )
             })
             .map_err(crate::runner::Refusal::from)?;
         Ok(page
@@ -1461,7 +1466,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let user = hosted("m-user", "user", "hello");
         let reply = hosted("m-reply", "assistant", "hi");
-        let (database, harness) = super::super::harness_content::test_database(dir.path(), "ses_hosted", &[user.clone(), reply.clone()]);
+        let (database, harness) = super::super::harness_content::test_database(
+            dir.path(),
+            "ses_hosted",
+            &[user.clone(), reply.clone()],
+        );
         let locator = super::super::harness_content::ContentLocator::Opencode {
             database,
             session: "ses_hosted".into(),
@@ -1476,7 +1485,10 @@ mod tests {
             held_bodies(&f.runner.store, &s),
             vec![("m-user".into(), false), ("m-reply".into(), false)]
         );
-        assert_eq!(page(&f.runner.store, &s).unwrap(), vec![user.clone(), reply.clone()]);
+        assert_eq!(
+            page(&f.runner.store, &s).unwrap(),
+            vec![user.clone(), reply.clone()]
+        );
 
         // OpenCode adds the turn's changed files to the user message when the turn ends.
         // That member is on the strip list, so the served message doesn't change.
@@ -1487,7 +1499,10 @@ mod tests {
 
         // Any other change to a numbered message is refused, never served under its id.
         harness
-            .execute("UPDATE part SET data=json_set(data,'$.text','edited') WHERE message_id='m-reply'", [])
+            .execute(
+                "UPDATE part SET data=json_set(data,'$.text','edited') WHERE message_id='m-reply'",
+                [],
+            )
             .unwrap();
         // The refusal names the message and nothing else (no digests).
         let refused = page(&f.runner.store, &s).unwrap_err();
@@ -1520,8 +1535,11 @@ mod tests {
             })
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let (database, _harness) =
-            super::super::harness_content::test_database(dir.path(), "ses_hosted", &[served.clone(), reply.clone()]);
+        let (database, _harness) = super::super::harness_content::test_database(
+            dir.path(),
+            "ses_hosted",
+            &[served.clone(), reply.clone()],
+        );
         let locator = super::super::harness_content::ContentLocator::Opencode {
             database,
             session: "ses_hosted".into(),
@@ -1541,7 +1559,11 @@ mod tests {
         // first send also stored a message this stand-in database doesn't hold.
         assert_eq!(
             batch,
-            super::super::entries::Released { next: None, released: 1, kept: 2 }
+            super::super::entries::Released {
+                next: None,
+                released: 1,
+                kept: 2
+            }
         );
         assert_eq!(
             held_bodies(&f.runner.store, &s),

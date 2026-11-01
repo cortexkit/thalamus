@@ -2477,7 +2477,9 @@ async fn a_native_removal_of_a_body_only_the_harness_holds_starts_a_new_line() {
         .unwrap();
     let key = owner().session_ref().unwrap();
     let native = f.host.session(|s| s.native.clone());
-    let user: Value = f.host.session(|s| serde_json::from_str(&s.rows[0]).unwrap());
+    let user: Value = f
+        .host
+        .session(|s| serde_json::from_str(&s.rows[0]).unwrap());
     // Messages as the plugin reports them: OpenCode's reader shape.
     let shaped = |id: &str| {
         json!({"info":{"id":id,"sessionID":native,"role":"user","time":{"created":1_000_000}},
@@ -2537,7 +2539,9 @@ async fn an_observation_after_the_harness_deleted_a_reply_starts_a_new_line() {
         .unwrap();
     let key = owner().session_ref().unwrap();
     let native = f.host.session(|s| s.native.clone());
-    let user: Value = f.host.session(|s| serde_json::from_str(&s.rows[0]).unwrap());
+    let user: Value = f
+        .host
+        .session(|s| serde_json::from_str(&s.rows[0]).unwrap());
     let reply = json!({"info":{"id":"msg_reply","sessionID":native,"role":"assistant","parentID":user["info"]["id"],
                        "finish":"stop","path":{"cwd":"/project","root":"/project"},"time":{"created":2_000_000,"completed":2_000_001}},
                        "parts":[{"id":"prt_reply","sessionID":native,"messageID":"msg_reply","type":"text","text":"done"}]});
@@ -2577,7 +2581,14 @@ async fn an_observation_after_the_harness_deleted_a_reply_starts_a_new_line() {
         .unwrap();
     {
         let id = f.host.only();
-        f.host.sessions.lock().unwrap().get_mut(&id).unwrap().rows.pop();
+        f.host
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .rows
+            .pop();
     }
     // The plugin must still be able to open its window, or it can never report the
     // deletion: the acknowledged position comes from the index, unchanged.
@@ -2587,7 +2598,13 @@ async fn an_observation_after_the_harness_deleted_a_reply_starts_a_new_line() {
         .expect("the window didn't open after the harness deleted its newest message");
     assert_eq!(reopened.fields["acked"], acked);
     f.observe(&key).await;
-    let errors = f.runner.observation_errors.lock().unwrap().get(&key).cloned();
+    let errors = f
+        .runner
+        .observation_errors
+        .lock()
+        .unwrap()
+        .get(&key)
+        .cloned();
     let after = f.call(&owner(), "session.read", json!({})).await;
     assert!(errors.is_none(), "the observation failed: {errors:?}");
     let after = after.unwrap();

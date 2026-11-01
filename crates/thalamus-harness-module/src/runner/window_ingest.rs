@@ -1032,16 +1032,26 @@ mod pi_served_tests {
         let mut message = reported(user("u", "original"), Some(edit));
         pi_served(&mut message).unwrap();
         assert_eq!(message.message, user("u", "edited"));
-        assert_eq!(message.digest, store::transcript::digest(&user("u", "edited")));
+        assert_eq!(
+            message.digest,
+            store::transcript::digest(&user("u", "edited"))
+        );
         assert!(message.edit.is_none());
 
         let mut plain = reported(user("p", "plain"), None);
         pi_served(&mut plain).unwrap();
-        assert_eq!(plain.message, user("p", "plain"), "an unedited entry is stored as reported");
+        assert_eq!(
+            plain.message,
+            user("p", "plain"),
+            "an unedited entry is stored as reported"
+        );
 
         // An edit naming another entry is refused, never applied to this one.
         let other = json!({"type": "context_edit", "id": "e", "parentId": "u", "targetId": "x",
             "replacement": null});
-        assert_eq!(pi_served(&mut reported(user("u", "original"), Some(other))), Err("invalid_message"));
+        assert_eq!(
+            pi_served(&mut reported(user("u", "original"), Some(other))),
+            Err("invalid_message")
+        );
     }
 }

@@ -753,24 +753,24 @@ impl Store {
         let (value, appended, finished, hints) = self
             .db
             .with_conn_fenced(|tx| {
-            let mut handle = Tx {
-                tx,
-                session_ref,
-                events: Vec::new(),
-                step_hints: publisher.as_ref().map(|_| Default::default()),
-                finished_runs: Default::default(),
-                high_water: self.high_water.as_deref(),
-                lifetime_changed: Default::default(),
-                content: Some(&self.content),
-                fresh: Default::default(),
-            };
-            let value = served_change(&changed, f(&mut handle))?;
-            let lifetime = handle.lifetime_changed.get();
-            let finished = handle.finished_runs.take();
-            let hints = handle.step_hints.as_ref().map(|hints| hints.take());
-            let appended = handle.flush()?;
-            Ok((value, appended || lifetime, finished, hints))
-        })
+                let mut handle = Tx {
+                    tx,
+                    session_ref,
+                    events: Vec::new(),
+                    step_hints: publisher.as_ref().map(|_| Default::default()),
+                    finished_runs: Default::default(),
+                    high_water: self.high_water.as_deref(),
+                    lifetime_changed: Default::default(),
+                    content: Some(&self.content),
+                    fresh: Default::default(),
+                };
+                let value = served_change(&changed, f(&mut handle))?;
+                let lifetime = handle.lifetime_changed.get();
+                let finished = handle.finished_runs.take();
+                let hints = handle.step_hints.as_ref().map(|hints| hints.take());
+                let appended = handle.flush()?;
+                Ok((value, appended || lifetime, finished, hints))
+            })
             .map_err(|error| typed_store_error(changed.into_inner(), error))?;
         // The transaction has committed. Queueing a hint performs no store or bus I/O.
         if let (Some(publisher), Some(mut hints)) = (publisher, hints) {
@@ -864,22 +864,23 @@ impl Store {
         f: impl FnOnce(&Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
         let changed = std::cell::RefCell::new(None);
-        self.db.with_conn(|connection| {
-            let tx = connection.unchecked_transaction()?;
-            let handle = Tx {
-                tx: &tx,
-                session_ref,
-                events: Vec::new(),
-                step_hints: None,
-                finished_runs: Default::default(),
-                high_water: None,
-                lifetime_changed: Default::default(),
-                content: Some(&self.content),
-                fresh: Default::default(),
-            };
-            served_change(&changed, f(&handle))
-        })
-        .map_err(|error| typed_store_error(changed.into_inner(), error))
+        self.db
+            .with_conn(|connection| {
+                let tx = connection.unchecked_transaction()?;
+                let handle = Tx {
+                    tx: &tx,
+                    session_ref,
+                    events: Vec::new(),
+                    step_hints: None,
+                    finished_runs: Default::default(),
+                    high_water: None,
+                    lifetime_changed: Default::default(),
+                    content: Some(&self.content),
+                    fresh: Default::default(),
+                };
+                served_change(&changed, f(&handle))
+            })
+            .map_err(|error| typed_store_error(changed.into_inner(), error))
     }
     fn finish_routing(&self, session: &str, finished: std::collections::BTreeSet<String>) {
         if let Some(relay) = self

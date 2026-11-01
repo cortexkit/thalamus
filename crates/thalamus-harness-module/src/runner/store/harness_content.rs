@@ -295,7 +295,8 @@ impl PiJournal {
         ) -> Result<T, thalamus_harness_pi::history::Error>,
     ) -> Result<T, NativeHistoryError> {
         use thalamus_harness_pi::history::{Error, HistoryReader};
-        let result = HistoryReader::open(&self.file, &self.session).and_then(|mut reader| read(&mut reader));
+        let result =
+            HistoryReader::open(&self.file, &self.session).and_then(|mut reader| read(&mut reader));
         result.map_err(|error| match error {
             Error::CursorExpired => NativeHistoryError::CursorExpired,
             Error::TooFar => NativeHistoryError::TooFar,
@@ -310,7 +311,10 @@ fn pi_rows(page: thalamus_harness_pi::history::Page) -> Result<NativeRows, Nativ
         .into_iter()
         .map(pi_row)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(NativeRows { rows, more: page.more })
+    Ok(NativeRows {
+        rows,
+        more: page.more,
+    })
 }
 
 fn pi_row(entry: thalamus_harness_pi::history::Entry) -> Result<NativeRow, NativeHistoryError> {
@@ -346,7 +350,10 @@ impl HarnessContent for PiJournal {
             }
             (None, None) => match reader.leaf()? {
                 Some(leaf) => reader.page_through(&leaf, limit),
-                None => Ok(thalamus_harness_pi::history::Page { entries: vec![], more: false }),
+                None => Ok(thalamus_harness_pi::history::Page {
+                    entries: vec![],
+                    more: false,
+                }),
             },
         })?;
         pi_rows(page)
@@ -366,7 +373,14 @@ impl HarnessContent for PiJournal {
                 Some(first) => (reader.cursor(first)?.ok_or(Error::CursorExpired)?, false),
                 None => (reader.leaf()?.ok_or(Error::CursorExpired)?, true),
             };
-            reader.after(&end, include_end, &after, inclusive, limit, NATIVE_SEEK_ENTRIES)
+            reader.after(
+                &end,
+                include_end,
+                &after,
+                inclusive,
+                limit,
+                NATIVE_SEEK_ENTRIES,
+            )
         })?;
         pi_rows(page)
     }
@@ -431,7 +445,8 @@ pub(crate) fn test_database(
          CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, data TEXT NOT NULL);",
     )
     .unwrap();
-    conn.execute("INSERT INTO session VALUES (?1)", [session]).unwrap();
+    conn.execute("INSERT INTO session VALUES (?1)", [session])
+        .unwrap();
     for message in messages {
         let mut info = message["info"].clone();
         let id = info["id"].as_str().unwrap().to_owned();
@@ -464,13 +479,21 @@ mod tests {
 
     #[test]
     fn the_opencode_strip_list_leaves_out_only_a_user_messages_summary() {
-        let user = json!({"info": {"id": "m1", "role": "user", "summary": {"diffs": []}}, "parts": []});
+        let user =
+            json!({"info": {"id": "m1", "role": "user", "summary": {"diffs": []}}, "parts": []});
         let served = served_message("opencode-aisdk", &user).unwrap();
-        assert_eq!(served, json!({"info": {"id": "m1", "role": "user"}, "parts": []}));
+        assert_eq!(
+            served,
+            json!({"info": {"id": "m1", "role": "user"}, "parts": []})
+        );
         assert!(carries_stripped("opencode-aisdk", &user).unwrap());
         // An assistant's summary flag is model-visible bookkeeping OpenCode set itself.
-        let assistant = json!({"info": {"id": "m2", "role": "assistant", "summary": true}, "parts": []});
-        assert_eq!(served_message("opencode-aisdk", &assistant).unwrap(), assistant);
+        let assistant =
+            json!({"info": {"id": "m2", "role": "assistant", "summary": true}, "parts": []});
+        assert_eq!(
+            served_message("opencode-aisdk", &assistant).unwrap(),
+            assistant
+        );
         assert!(!carries_stripped("opencode-aisdk", &assistant).unwrap());
         // Other profiles strip nothing, and a profile the contract doesn't name is refused.
         assert_eq!(served_message("pi", &user).unwrap(), user);
@@ -491,10 +514,18 @@ mod tests {
         let edit = json!({"type":"context_edit","id":"e","parentId":"a","targetId":"u",
             "replacement":{"content":[{"type":"text","text":"edited"}]}});
         let mut out = std::fs::File::create(&file).unwrap();
-        for line in [json!({"type":"session","version":3,"id":"pi-1","cwd":"/p"}), user.clone(), reply.clone(), edit] {
+        for line in [
+            json!({"type":"session","version":3,"id":"pi-1","cwd":"/p"}),
+            user.clone(),
+            reply.clone(),
+            edit,
+        ] {
             writeln!(out, "{line}").unwrap();
         }
-        let locator = ContentLocator::Pi { file, session: "pi-1".into() };
+        let locator = ContentLocator::Pi {
+            file,
+            session: "pi-1".into(),
+        };
         assert!(!locator.stored_before_report());
         let reader = ContentSources::default().reader("ref", &locator).unwrap();
         assert_eq!(reader.profile(), "pi");
@@ -519,10 +550,16 @@ mod tests {
         };
         let reader = ContentSources::default().reader("ref", &locator).unwrap();
         let ids = |rows: &NativeRows| -> Vec<String> {
-            rows.rows.iter().map(|row| row.value["id"].as_str().unwrap().to_owned()).collect()
+            rows.rows
+                .iter()
+                .map(|row| row.value["id"].as_str().unwrap().to_owned())
+                .collect()
         };
         let newest = reader.history_before(Some("entry-022"), None, 4).unwrap();
-        assert_eq!(ids(&newest), ["entry-016", "entry-017", "entry-018", "entry-019"]);
+        assert_eq!(
+            ids(&newest),
+            ["entry-016", "entry-017", "entry-018", "entry-019"]
+        );
         assert!(newest.more);
         let older = reader
             .history_before(Some("entry-022"), Some(&newest.rows[0].cursor), 4)
@@ -532,17 +569,45 @@ mod tests {
         let forward = reader
             .history_after(Some("entry-022"), &older.rows[2].cursor, false, 10)
             .unwrap();
-        assert_eq!(ids(&forward), ["entry-016", "entry-017", "entry-018", "entry-019"]);
+        assert_eq!(
+            ids(&forward),
+            ["entry-016", "entry-017", "entry-018", "entry-019"]
+        );
         assert!(!forward.more);
-        assert!(reader.history_point(Some("entry-022"), "entry-009").unwrap().is_none(), "the abandoned branch");
-        assert!(reader.history_point(Some("entry-022"), "entry-020").unwrap().is_none(), "a context edit");
-        let point = reader.history_point(Some("entry-022"), "entry-017").unwrap().unwrap();
+        assert!(
+            reader
+                .history_point(Some("entry-022"), "entry-009")
+                .unwrap()
+                .is_none(),
+            "the abandoned branch"
+        );
+        assert!(
+            reader
+                .history_point(Some("entry-022"), "entry-020")
+                .unwrap()
+                .is_none(),
+            "a context edit"
+        );
+        let point = reader
+            .history_point(Some("entry-022"), "entry-017")
+            .unwrap()
+            .unwrap();
         assert_eq!(point.value["id"], "entry-017");
         // No window yet: the whole path through Pi's leaf, whose own label entry is control.
         let whole = reader.history_before(None, None, 20).unwrap();
         assert_eq!(
             ids(&whole),
-            ["entry-003", "entry-004", "entry-005", "entry-016", "entry-017", "entry-018", "entry-019", "entry-022", "entry-023"]
+            [
+                "entry-003",
+                "entry-004",
+                "entry-005",
+                "entry-016",
+                "entry-017",
+                "entry-018",
+                "entry-019",
+                "entry-022",
+                "entry-023"
+            ]
         );
     }
 }
