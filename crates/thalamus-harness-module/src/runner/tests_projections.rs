@@ -346,6 +346,11 @@ fn full_status(f: &Fixture, run_id: &str) -> Value {
         &run.run_id,
     ));
     status.directives = full_directives(&run, &rows, &attribution);
+    if run.terminal() {
+        if let Some(finish) = full_finish(&run, &rows, &attribution) {
+            status = status.with_finish(finish);
+        }
+    }
     let mut value = serde_json::to_value(status).unwrap();
     if run.terminal() {
         if let Some(last) = rows
@@ -360,6 +365,22 @@ fn full_status(f: &Fixture, run_id: &str) -> Value {
         }
     }
     value
+}
+
+/// The normalized finish of the run's newest assistant row, from the AI SDK reason
+/// OpenCode stores on it.
+fn full_finish(
+    run: &RunRecord,
+    rows: &[Row],
+    attribution: &[Option<String>],
+) -> Option<cortexkit_role_llm_runner::finish::Finish> {
+    let (last, _) = rows
+        .iter()
+        .zip(attribution)
+        .rev()
+        .find(|(r, a)| a.as_deref() == Some(&run.run_id) && r.role == "assistant")?;
+    cortexkit_role_llm_runner::finish::normalize("ai-sdk", last.finish.as_deref(), false)
+        .unwrap()
 }
 
 /// `run.result` as the full-history reader answered it, after observation.
@@ -398,6 +419,11 @@ fn full_result(f: &Fixture, run_id: &str) -> Value {
         &run.run_id,
     ));
     result.directives = full_directives(&run, &rows, &attribution);
+    if run.terminal() {
+        if let Some(finish) = full_finish(&run, &rows, &attribution) {
+            result = result.with_finish(finish);
+        }
+    }
     if run.state == "completed" {
         let index = rows
             .iter()
@@ -848,16 +874,69 @@ async fn usage_zero_absent_and_by_model_agree_on_status_and_result() {
     assert_eq!(result(&f, &run)["usage"], expected);
     assert_eq!(status(&f, &run)["final_step_finish_reason"], "stop");
     assert_eq!(result(&f, &run)["final_message"]["mid"], "last");
+    // The normalized reason is the last model step's, never an earlier tool step's.
+    assert_eq!(status(&f, &run)["finish"], "stop");
+    assert_eq!(result(&f, &run)["finish"], "stop");
     // A run with no finished step yet reports zero steps and no totals.
     let quiet = f
         .call(&owner(), "session.send", send("quiet", "quiet"))
         .await
         .unwrap();
     assert_parity(&f, "no steps").await;
+    let quiet = quiet["run_id"].as_str().unwrap();
     assert_eq!(
-        status(&f, quiet["run_id"].as_str().unwrap())["usage"],
+        status(&f, quiet)["usage"],
         json!({"steps": 0, "unreported_steps": 0, "by_model": []})
     );
+    // A run that hasn't ended carries no finish, and nor does a run without a step.
+    assert!(status(&f, quiet).get("finish").is_none());
+    assert!(result(&f, quiet).get("finish").is_none());
+}
+
+/// The last step's AI SDK reason maps through the contract's table: a step cut at its
+/// output cap reports `length`, a filtered one `content_filter` (llm-runner §6.6). A
+/// step OpenCode records as `unknown` never ends the run, since OpenCode keeps looping.
+#[tokio::test]
+async fn an_ended_runs_finish_is_the_last_steps_normalized_reason() {
+    let opus = ("anthropic", "claude-opus-5", None);
+    for (raw, expected) in [("length", "length"), ("content-filter", "content_filter")] {
+        let f = fixture();
+        let run = f
+            .call(&owner(), "session.send", send("hello", "first"))
+            .await
+            .unwrap();
+        let run = run["run_id"].as_str().unwrap().to_owned();
+        let parent = f.host.session(|s| {
+            serde_json::from_str::<Value>(&s.rows[0]).unwrap()["info"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        });
+        f.host.push_raw(&assistant(
+            "tool-step",
+            Some(&parent),
+            "tool-calls",
+            Some(tokens(1, 1, 0, 0, 0)),
+            opus,
+            "a",
+        ));
+        f.host.push_raw(&assistant(
+            "last",
+            Some(&parent),
+            raw,
+            Some(tokens(1, 1, 0, 0, 0)),
+            opus,
+            "cut",
+        ));
+        let id = f.host.only();
+        f.host.sessions.lock().unwrap().get_mut(&id).unwrap().busy = false;
+        assert_parity(&f, raw).await;
+        let status = status(&f, &run);
+        assert_eq!(status["state"], "completed", "{raw}: {status}");
+        assert_eq!(status["finish"], expected, "{raw}: {status}");
+        let result = result(&f, &run);
+        assert_eq!(result["finish"], expected, "{raw}: {result}");
+    }
 }
 
 #[tokio::test]

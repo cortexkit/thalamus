@@ -537,6 +537,33 @@ async fn a_plan_named_sender_reads_the_head_and_no_history() {
     refused_without_effects(&f, &binding_as("aft"), "session.head", json!({})).await;
 }
 
+/// A session's recovery may be waiting on its compaction provider's Setup, and that
+/// provider may read the session before it answers. Its reads are served at once;
+/// waiting for the same recovery would leave both waiting until each timed out. Every
+/// other caller's operation still waits.
+#[tokio::test]
+async fn the_compaction_provider_reads_a_session_whose_recovery_is_pending() {
+    let h = compaction_tests::hosted();
+    let carrier = binding_as("broca");
+    let mut first = send("owner prompt", "first");
+    first["plan"] = compaction_tests::plan();
+    h.f.call(&carrier, "session.send", first).await.unwrap();
+    h.f.runner
+        .mark_recovery_pending(&carrier.session_ref().unwrap());
+    let body = json!({"method": "session.head", "params": {}}).to_string();
+    let deadline = || tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    h.f.runner
+        .dispatch_with_deadline(&provider("opencode"), body.as_bytes(), deadline())
+        .await
+        .expect("the provider's read waited for the session's recovery");
+    let refusal =
+        h.f.runner
+            .dispatch_with_deadline(&carrier, body.as_bytes(), deadline())
+            .await
+            .unwrap_err();
+    assert_eq!(refusal.code, "transient");
+}
+
 #[tokio::test]
 async fn admission_projects_only_owner_senders_and_provider_from_stored_records() {
     let h = compaction_tests::hosted();

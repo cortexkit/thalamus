@@ -40,11 +40,19 @@ async fn a_successors_retry_matches_its_predecessors_send() {
     ]))
     .await;
     let original = f
-        .call(&binding_as("magic-context"), "session.send", steer("shared", "from the phone"))
+        .call(
+            &binding_as("magic-context"),
+            "session.send",
+            steer("shared", "from the phone"),
+        )
         .await
         .unwrap();
     let retried = f
-        .call(&binding_as("occipital"), "session.send", steer("shared", "from the phone"))
+        .call(
+            &binding_as("occipital"),
+            "session.send",
+            steer("shared", "from the phone"),
+        )
         .await
         .unwrap();
     assert_eq!(retried["state"], original["state"], "{retried}");
@@ -54,16 +62,28 @@ async fn a_successors_retry_matches_its_predecessors_send() {
         "the retry was sent again"
     );
     let refused = f
-        .call(&binding_as("occipital"), "session.send", steer("shared", "something else"))
+        .call(
+            &binding_as("occipital"),
+            "session.send",
+            steer("shared", "something else"),
+        )
         .await
         .unwrap_err();
     assert_eq!(refused.code, errors::SEND_ID_REUSE);
-    f.call(&binding_as("occipital"), "send.status", json!({"send_id": "shared"}))
-        .await
-        .unwrap();
-    f.call(&binding_as("occipital"), "session.send", steer("own", "a new message"))
-        .await
-        .unwrap();
+    f.call(
+        &binding_as("occipital"),
+        "send.status",
+        json!({"send_id": "shared"}),
+    )
+    .await
+    .unwrap();
+    f.call(
+        &binding_as("occipital"),
+        "session.send",
+        steer("own", "a new message"),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         sends_keyed(&f, "own"),
         [json!(["occipital", "own"]).to_string()]
@@ -105,7 +125,8 @@ async fn a_retry_with_a_later_deadline_matches() {
 
 /// Display facts ride beside the entries of a read that asks for them: a sent user
 /// message's client id, and each tool call's stored times in call order, a missing time
-/// left out. A read without the opt-in carries neither.
+/// left out, with its call key and the schema pin stored for it (llm-runner 0.7.43).
+/// A read without the opt-in carries neither.
 #[tokio::test]
 async fn display_facts_ride_beside_entries_only_when_asked() {
     let f = fixture();
@@ -117,24 +138,38 @@ async fn display_facts_ride_beside_entries_only_when_asked() {
         let user: Value = serde_json::from_str(s.rows.last().unwrap()).unwrap();
         (s.native.clone(), user)
     });
-    f.host.push_raw(&json!({
-        "info": {"id": "msg_9001", "sessionID": native, "role": "assistant",
-            "parentID": user["info"]["id"], "finish": "stop",
-            "path": {"cwd": "/project", "root": "/project"},
-            "time": {"created": 9001, "completed": 9001}},
-        "parts": [
-            {"id": "prt_9001a", "type": "tool", "callID": "call_done", "tool": "read",
-             "state": {"status": "completed", "input": {}, "output": "ok",
-                       "time": {"start": 1000, "end": 1250}}},
-            {"id": "prt_9001b", "type": "tool", "callID": "call_failed", "tool": "read",
-             "state": {"status": "error", "input": {}, "error": "refused",
-                       "time": {"start": 1300}}},
-            {"id": "prt_9001c", "type": "text", "text": "done"}
-        ]
-    })
-    .to_string());
+    f.host.push_raw(
+        &json!({
+            "info": {"id": "msg_9001", "sessionID": native, "role": "assistant",
+                "parentID": user["info"]["id"], "finish": "stop",
+                "path": {"cwd": "/project", "root": "/project"},
+                "time": {"created": 9001, "completed": 9001}},
+            "parts": [
+                {"id": "prt_9001a", "type": "tool", "callID": "call_done", "tool": "read",
+                 "state": {"status": "completed", "input": {}, "output": "ok",
+                           "time": {"start": 1000, "end": 1250}}},
+                {"id": "prt_9001b", "type": "tool", "callID": "call_failed", "tool": "read",
+                 "state": {"status": "error", "input": {}, "error": "refused",
+                           "time": {"start": 1300}}},
+                {"id": "prt_9001c", "type": "text", "text": "done"}
+            ]
+        })
+        .to_string(),
+    );
+    // A module tool call's definition was pinned when it was dispatched.
+    let reference = owner().session_ref().unwrap();
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            tx.record_call_dispatch("prt_9001a", "conformance-tools", "pin-1")
+        })
+        .unwrap();
     let opted = f
-        .call(&owner(), "session.read", json!({"include_display_facts": true}))
+        .call(
+            &owner(),
+            "session.read",
+            json!({"include_display_facts": true}),
+        )
         .await
         .unwrap();
     let entries = opted["messages"].as_array().unwrap();
@@ -144,8 +179,9 @@ async fn display_facts_ride_beside_entries_only_when_asked() {
     assert_eq!(
         reply["tool_times"],
         json!([
-            {"tool_call_id": "call_done", "started_at": 1000, "finished_at": 1250},
-            {"tool_call_id": "call_failed", "started_at": 1300}
+            {"tool_call_id": "call_done", "started_at": 1000, "finished_at": 1250,
+             "call_key": "prt_9001a", "schema_pin": "pin-1"},
+            {"tool_call_id": "call_failed", "started_at": 1300, "call_key": "prt_9001b"}
         ]),
         "{reply}"
     );

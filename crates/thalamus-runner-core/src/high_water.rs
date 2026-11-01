@@ -86,6 +86,19 @@ struct StateRow {
     pending: Option<u64>,
 }
 
+/// Whether retention retired `session`. Nothing of it is served again, and its fence
+/// refuses every write to its rows, so a repair leaves them as they are.
+fn retired(tx: &Transaction<'_>, session: &str) -> rusqlite::Result<bool> {
+    if !table_exists(tx, "runner_retention")? {
+        return Ok(false);
+    }
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runner_retention WHERE session=?1 AND retired=1)",
+        [session],
+        |row| row.get(0),
+    )
+}
+
 /// The runner's part of a scrub, run by [`thalamus_high_water::Opening::finish`] inside
 /// the scrub's transaction. A table this store has never created holds nothing to
 /// repair; the floors are raised all the same, so sessions created later start above
@@ -103,7 +116,9 @@ pub fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
         for (session, high_water) in rows {
             let high_water = stored(high_water);
             highest_tag = highest_tag.max(high_water);
-            if !tags.is_noop() {
+            // A retired session's tag row stays until its cleanup runs, and its retention
+            // fence refuses every write to it; its counter still bounds the floor.
+            if !tags.is_noop() && !retired(tx, &session)? {
                 tx.execute(
                     "UPDATE runner_tag_session SET high_water = ?2 WHERE session_id = ?1",
                     params![session, sql_value(tags.apply(high_water))],

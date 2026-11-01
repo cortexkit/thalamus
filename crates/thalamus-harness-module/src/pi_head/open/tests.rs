@@ -795,6 +795,8 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
     assert_eq!(run["state"], "completed", "{run}");
+    // Pi's own `stopReason` for the turn's last step, normalized (llm-runner §6.6).
+    assert_eq!(run["finish"], "stop", "{run}");
     let page = call("session.read", json!({})).await;
     let text = page.to_string();
     for turn in ["TOOL_TURN", "DELIVERED_TURN", "CORE_TURN"] {

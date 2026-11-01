@@ -398,6 +398,27 @@ impl Runner {
         window()
     }
 
+    /// Whether `binding` reads this session as its attested compaction provider. Such a
+    /// read is served from the store without waiting for the session's recovery: that
+    /// recovery may be waiting on this same provider's Setup, and a provider that reads
+    /// the session before answering would otherwise wait on it until both time out.
+    pub(super) fn reads_as_provider(&self, binding: &Binding, method: &str) -> bool {
+        if !PROVIDER_OPS.contains(&method) {
+            return false;
+        }
+        let Some(Principal::Reserved { module_id }) = binding.attested() else {
+            return false;
+        };
+        let Ok(reference) = binding.session_ref() else {
+            return false;
+        };
+        self.store
+            .snapshot(&reference, |tx| tx.admission())
+            .ok()
+            .flatten()
+            .is_some_and(|session| session.provider.as_deref() == Some(module_id.as_str()))
+    }
+
     /// Fetch Setup outside the mutation lock, then install it only for the same
     /// session identity. New messages appended to that lineage do not invalidate
     /// the immutable history prefix supplied to Setup.
@@ -827,6 +848,12 @@ impl Runner {
         let Some(mut session) = self.session(&lost.session).map_err(|e| e.message)? else {
             return Ok(());
         };
+        // An expired session's content is erased and its lineage retired, and its next
+        // send starts a fresh lineage anyway. There is nothing to continue, and a write
+        // to the retired lineage would be refused, stopping the module at every start.
+        if session.expired_at.is_some() {
+            return Ok(());
+        }
         let generation = session
             .lineage_generation
             .max(self.store.lineage_floor())
@@ -898,6 +925,11 @@ impl Runner {
                 }
             }
             tx.put_session(&*session, now)?;
+            // A moved head's window still starts at its adoption cut, so the new lineage
+            // names the same cut in `session.head` (llm-runner §4.3).
+            if let Some(adoption) = tx.adoption(&old)? {
+                tx.set_adoption(&new, &adoption)?;
+            }
             tx.event(json!({"event": "lineage_changed", "lineage_id": new}));
             Ok(())
         })?;

@@ -20,7 +20,10 @@ pub enum Error {
     Invalid(String),
     /// The provider refused the request itself as invalid (`invalid_params`). Sending
     /// the same request again can't change that, so callers stop retrying it.
-    Refused { code: String, message: String },
+    Refused {
+        code: String,
+        message: String,
+    },
 }
 
 /// A compaction route: under the session's scope when it has one, otherwise
@@ -31,10 +34,19 @@ pub trait Transport: Send + Sync {
     async fn request(&self, body: Vec<u8>, budget: Duration) -> Result<Vec<u8>, Error>;
 }
 
+/// Which of a module's surfaces a route opens: a provider's role ops (compaction,
+/// tools) or its management surface (a query such as Astrocyte's `watermark.get`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    Provider,
+    Management,
+}
+
 pub struct SubcTransport {
     consumer: Arc<SubcConsumer>,
     root: PathBuf,
     provider: String,
+    surface: Surface,
     identity: ConsumerIdentity,
     project_id: Option<String>,
     scope: Option<crate::management::SessionScope>,
@@ -60,6 +72,7 @@ impl SubcTransport {
             consumer,
             root,
             provider,
+            surface: Surface::Provider,
             identity,
             project_id,
             scope,
@@ -77,8 +90,13 @@ impl Transport for SubcTransport {
                     "COMPACTION_SETUP_RPC_DISPATCH");
             }
         }
-        let target = RouteTarget::ToolProvider {
-            module_id: self.provider.clone(),
+        let target = match self.surface {
+            Surface::Provider => RouteTarget::ToolProvider {
+                module_id: self.provider.clone(),
+            },
+            Surface::Management => RouteTarget::ManagementSurface {
+                module_id: self.provider.clone(),
+            },
         };
         let binding = shared_compaction_binding(&self.root, self.project_id.as_deref());
         let options = CallOptions {
@@ -134,10 +152,16 @@ pub struct SubcRoutes {
     consumer: tokio::sync::OnceCell<(Arc<SubcConsumer>, ConsumerIdentity)>,
 }
 impl SubcRoutes {
-    pub(crate) fn transport(self: &Arc<Self>, provider: &str, root: PathBuf) -> Arc<dyn Transport> {
+    /// A route to `module`'s management surface, for module-level queries.
+    pub(crate) fn management_transport(
+        self: &Arc<Self>,
+        module: &str,
+        root: PathBuf,
+    ) -> Arc<dyn Transport> {
         Arc::new(LazyTransport {
             routes: self.clone(),
-            provider: provider.to_owned(),
+            provider: module.to_owned(),
+            surface: Surface::Management,
             root,
             project_id: None,
             scope: None,
@@ -154,6 +178,7 @@ impl SubcRoutes {
 struct LazyTransport {
     routes: Arc<SubcRoutes>,
     provider: String,
+    surface: Surface,
     root: PathBuf,
     project_id: Option<String>,
     scope: Option<crate::management::SessionScope>,
@@ -184,16 +209,16 @@ impl Transport for LazyTransport {
                 ))
             })
             .await?;
-        SubcTransport::new(
+        let mut transport = SubcTransport::new(
             consumer.clone(),
             self.root.clone(),
             self.provider.clone(),
             identity.clone(),
             self.project_id.clone(),
             self.scope.clone(),
-        )
-        .request(body, budget)
-        .await
+        );
+        transport.surface = self.surface;
+        transport.request(body, budget).await
     }
 }
 impl super::service::Routes for Arc<SubcRoutes> {
@@ -201,6 +226,7 @@ impl super::service::Routes for Arc<SubcRoutes> {
         Client::new(Arc::new(LazyTransport {
             routes: self.clone(),
             provider: provider.to_owned(),
+            surface: Surface::Provider,
             root: PathBuf::from(project.root),
             project_id: project.id.map(str::to_owned),
             scope: project.scope.cloned(),

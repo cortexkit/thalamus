@@ -223,17 +223,25 @@ pub(super) struct ReadOptions {
 /// OpenCode tool part keeps its call's start and end in `state.time`, keyed by the
 /// provider's `callID` as display rows are. Pi stores no per-call times, so its calls
 /// carry only their ids. A missing time stays absent, never taken from another clock.
-fn tool_times(harness: &str, message: &Value) -> Vec<cortexkit_role_llm_runner::read::ToolTime> {
+/// The display facts of each tool call in `message`, in call order. On OpenCode, which
+/// declares `call_identity`, each call also carries its call key (the durable part id
+/// once the call was handed to execution) and the schema pin `pin` finds stored for that
+/// key, each left out when there is none.
+fn tool_times(
+    harness: &str,
+    message: &Value,
+    pin: &dyn Fn(&str) -> Result<Option<String>, Refusal>,
+) -> Result<Vec<cortexkit_role_llm_runner::read::ToolTime>, Refusal> {
     use cortexkit_role_llm_runner::read::ToolTime;
     if harness == "pi" {
-        return message["message"]["content"]
+        return Ok(message["message"]["content"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|block| block["type"] == "toolCall")
             .filter_map(|block| block["id"].as_str())
             .map(ToolTime::new)
-            .collect();
+            .collect());
     }
     message["parts"]
         .as_array()
@@ -250,7 +258,13 @@ fn tool_times(harness: &str, message: &Value) -> Vec<cortexkit_role_llm_runner::
             if let Some(end) = time["end"].as_u64() {
                 call = call.with_finished_at(end);
             }
-            call
+            if let Some(key) = super::call_identity::key(part) {
+                if let Some(pin) = pin(key)? {
+                    call = call.with_schema_pin(pin);
+                }
+                call = call.with_call_key(key);
+            }
+            Ok(call)
         })
         .collect()
 }
@@ -754,7 +768,12 @@ impl Runner {
                 None
             };
             let tool_times = if options.display_facts {
-                tool_times(&session.harness, &message)
+                tool_times(&session.harness, &message, &|key| {
+                    Ok(self
+                        .store
+                        .snapshot(session_ref, |tx| tx.call_dispatch(key))?
+                        .map(|(_, pin)| pin))
+                })?
             } else {
                 Vec::new()
             };
@@ -1095,7 +1114,12 @@ impl Runner {
             None
         };
         let tool_times = if display_facts {
-            tool_times(&session.harness, base)
+            tool_times(&session.harness, base, &|key| {
+                Ok(self
+                    .store
+                    .snapshot(session_ref, |tx| tx.call_dispatch(key))?
+                    .map(|(_, pin)| pin))
+            })?
         } else {
             Vec::new()
         };
@@ -1464,6 +1488,11 @@ impl Runner {
                 .map(|ordinal| self.entry_row(session_ref, session, ordinal))
                 .transpose()
         })?;
+        if run.terminal() {
+            if let Some(finish) = normalized_finish(session, &facts) {
+                status = status.with_finish(finish);
+            }
+        }
         let mut value = serde_json::to_value(status).expect("run status is JSON");
         if run.terminal() {
             if let Some(finish) = &facts.final_finish {
@@ -1522,6 +1551,11 @@ impl Runner {
         }
         let facts = self.run_facts(session_ref, session, &run.run_id)?;
         result = result.with_usage(facts.usage.clone());
+        if run.terminal() {
+            if let Some(finish) = normalized_finish(session, &facts) {
+                result = result.with_finish(finish);
+            }
+        }
         // The final message is the run's newest assistant entry without an error; when
         // there is none, the run's newest entry of any role.
         let index = facts.final_assistant.or(facts.last_entry);
@@ -1570,6 +1604,21 @@ impl Runner {
         }
         Ok(serde_json::to_value(result).expect("run result is JSON"))
     }
+}
+
+/// The normalized reason the run's last model step finished with (llm-runner §6.6):
+/// the newest assistant entry's recorded reason, read through the session harness's
+/// source. Absent when no model step ran, the step recorded no reason, or the harness
+/// has no contract source. Tool calls aren't passed as emitted: the AI SDK's reason
+/// already says `tool-calls` for a step that ended with them.
+fn normalized_finish(
+    session: &SessionRecord,
+    facts: &store::projections::RunFacts,
+) -> Option<cortexkit_role_llm_runner::finish::Finish> {
+    let source = store::entry_codec::for_session(session).ok()?.finish_source()?;
+    cortexkit_role_llm_runner::finish::normalize(source, facts.final_finish.as_deref(), false)
+        .ok()
+        .flatten()
 }
 
 #[cfg(test)]

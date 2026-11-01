@@ -34,6 +34,17 @@ pub(crate) fn open(path: &Path) -> (Arc<SqliteStore>, SharedLedger) {
     (store, ledger)
 }
 
+/// Open a store recorded under `namespace`, as a copy of a real module store is.
+pub(crate) fn open_as(path: &Path, namespace: &str) -> (Arc<SqliteStore>, SharedLedger) {
+    let mut hello = ack(path);
+    let mut storage: StorageDescriptor =
+        serde_json::from_value(hello.storage.take().unwrap()).unwrap();
+    storage.storage_namespace = namespace.into();
+    hello.storage = Some(serde_json::to_value(storage).unwrap());
+    let (store, ledger, _) = wire::open_ledger(&hello).unwrap();
+    (store, ledger)
+}
+
 /// `--migration-chains` reports exactly the chains a start records. A fresh store
 /// is opened the way a start opens it with every feature configured (the ledger,
 /// head backup with OpenCode rows, the OpenCode manager with session events, the

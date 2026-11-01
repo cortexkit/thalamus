@@ -2,10 +2,10 @@
 use crate as hm;
 #[path = "tests_admission.rs"]
 mod admission;
-#[path = "tests_attachments.rs"]
-mod attachments;
 #[path = "tests_app_readers.rs"]
 mod app_readers;
+#[path = "tests_attachments.rs"]
+mod attachments;
 #[path = "tests_042.rs"]
 mod contract_042;
 #[path = "tests_nocopy_dryrun.rs"]
@@ -16,10 +16,14 @@ mod compaction_tests;
 mod contract_035;
 #[path = "tests_036.rs"]
 mod contract_036;
+#[path = "tests_042.rs"]
+mod contract_042;
 #[path = "tests_crash.rs"]
 mod crash_points;
 #[path = "tests_entry_authority.rs"]
 mod entry_authority;
+#[path = "tests_export_reads.rs"]
+mod export_reads;
 #[path = "../../tests/support/runner_fakes.rs"]
 pub(crate) mod fakes;
 #[path = "tests_lifecycle.rs"]
@@ -1545,6 +1549,44 @@ async fn retention_is_lower_only_and_an_expired_lineage_reads_expired_then_resta
         .await
         .unwrap_err();
     assert_eq!(error.code, "lineage_changed");
+}
+
+/// Every expiry retires its session, not only the first: the first retirement installs
+/// the triggers that refuse writes to a retired lineage, and a second session's expiry
+/// still scrubs its sends and retires (a journaled replay runs the same erase on open).
+#[tokio::test]
+async fn a_second_session_expires_after_the_first_installed_the_retirement_fences() {
+    let f = fixture();
+    let mut other = owner();
+    other.identity = BindIdentity::new("/tmp/project", "opencode", "s2");
+    for (binding, id) in [(&owner(), "a"), (&other, "b")] {
+        let mut first = send("hello", id);
+        first["retention"] = json!(60);
+        f.call(binding, "session.send", first).await.unwrap();
+        f.host.answer(&f.host.only(), "done", None);
+        f.call(binding, "session.head", json!({})).await.unwrap();
+    }
+    f.clock.fetch_add(61_000, Ordering::SeqCst);
+    f.runner.sweep().await;
+    for binding in [&owner(), &other] {
+        let error = f
+            .call(binding, "session.read", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "expired");
+        let key = binding.session_ref().unwrap();
+        let tombstoned: bool = f
+            .store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=?1)",
+                    [&key],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert!(tombstoned, "session {key} was not retired");
+    }
 }
 
 pub(super) fn worker_plan() -> Value {

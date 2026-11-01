@@ -233,6 +233,9 @@ pub const GROUPS: &[&str] = &[
     // Each run copies the rich UI stamp its plan's system-text answers declare when it
     // starts, and serves it on its replies, `run_started` and the head (`rich_ui`).
     groups::RICH_UI_STAMP,
+    // An ended run's `run.status` and `run.result` carry the normalized reason its last
+    // model step finished with, from OpenCode's stored AI SDK reason.
+    groups::FINISH_REASON,
 ];
 
 /// The role ops served, which are exactly the ops of [`GROUPS`] plus the required ones.
@@ -284,6 +287,9 @@ pub const GROUPS_PI: &[&str] = &[
     groups::APP_READERS,
     groups::SENDER_SUCCESSION,
     groups::READ_DISPLAY_FACTS,
+    // Pi records each step's `stopReason`; an ended run reports it normalized through
+    // the contract's `pi-ai` source.
+    groups::FINISH_REASON,
 ];
 pub const OPS_PI: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -1173,7 +1179,7 @@ impl Runner {
                 plan::check_output_refs(plan)?;
             }
         }
-        if method != ops::ROLE_DESCRIBE {
+        if method != ops::ROLE_DESCRIBE && !self.reads_as_provider(binding, method) {
             self.wait_for_recovery(&binding.session_ref()?, deadline)
                 .await?;
         }

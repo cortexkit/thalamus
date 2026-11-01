@@ -506,10 +506,12 @@ impl Tx<'_> {
         &self,
         tags: &thalamus_runner_core::TagStore,
     ) -> rusqlite::Result<u64> {
-        let anchor = tags.anchor_on(self.tx, self.session_ref)?.map_err(|error| {
-            tracing::warn!(target: "runner", %error, "tag anchor unreadable");
-            rusqlite::Error::InvalidQuery
-        })?;
+        let anchor = tags
+            .anchor_on(self.tx, self.session_ref)?
+            .map_err(|error| {
+                tracing::warn!(target: "runner", %error, "tag anchor unreadable");
+                rusqlite::Error::InvalidQuery
+            })?;
         let thalamus_runner_core::computed::AnchorSource::Stored { checkpoint, .. } = anchor;
         Ok(checkpoint)
     }

@@ -120,11 +120,17 @@ impl Routes for McRoutes {
             .lock()
             .unwrap()
             .push(project.id.map(str::to_owned));
-        self.0.scopes.lock().unwrap().push(
-            project
-                .scope
-                .map(|scope| (format!("{:?}", scope.owner), scope.scope_ref.clone(), scope.epoch)),
-        );
+        self.0
+            .scopes
+            .lock()
+            .unwrap()
+            .push(project.scope.map(|scope| {
+                (
+                    format!("{:?}", scope.owner),
+                    scope.scope_ref.clone(),
+                    scope.epoch,
+                )
+            }));
         Client::new(Arc::new(McTransport(self.0.clone())))
     }
 }
@@ -382,7 +388,11 @@ async fn assert_session_project(binding: &Binding, expected: &str, expected_id: 
         // project from that scope.
         assert_eq!(
             h.mc.scopes.lock().unwrap().as_slice(),
-            [Some((format!("{:?}", stamp.owner), stamp.scope_ref.clone(), stamp.scope_epoch))]
+            [Some((
+                format!("{:?}", stamp.owner),
+                stamp.scope_ref.clone(),
+                stamp.scope_epoch
+            ))]
         );
         let route = crate::native_tools::route_open_body(
             std::path::Path::new(&record.launch.project_root),
@@ -443,7 +453,9 @@ async fn a_session_follows_its_owners_newer_scope_epoch() {
     let mut other = newer.clone();
     other.stamp.as_mut().unwrap().scope_ref = "another-scope".into();
     other.stamp.as_mut().unwrap().scope_epoch = 3;
-    let _ = h.f.call(&other, "session.send", send("other", "fourth")).await;
+    let _ =
+        h.f.call(&other, "session.send", send("other", "fourth"))
+            .await;
     assert_eq!(epoch(&h), (2, Some("pj-new".into())));
 }
 
@@ -1195,7 +1207,9 @@ async fn a_pending_view_is_held_until_this_sessions_version_is_published() {
         .setup
         .as_mut()
         .unwrap()
-        .view_pending = Some(crate::compaction::service::ViewPending::new(view.view_version));
+        .view_pending = Some(crate::compaction::service::ViewPending::new(
+        view.view_version,
+    ));
     h.f.runner
         .store
         .write(&key, |tx| tx.put_session(&session, 0))
@@ -2381,6 +2395,143 @@ async fn a_clean_sidecar_reopen_replays_harness_entries_without_scrubbing() {
     .unwrap();
     h.f.runner = runner;
     assert_eq!(h.read().await, before);
+}
+
+/// A restore scrub can list a session that has since expired. Continuing it after the
+/// restore must leave it retired and succeed, since the module stops starting if it fails.
+#[tokio::test]
+async fn an_expired_session_listed_after_a_restore_is_left_retired() {
+    let h = hosted();
+    h.admit().await;
+    let reference = h.session_ref();
+    h.f.runner
+        .store
+        .write(&reference, |tx| {
+            let mut session = tx.session::<SessionRecord>()?.unwrap();
+            super::retention::retire_lifetime(tx, &mut session, 1, "expired", 1)
+        })
+        .unwrap();
+    let retired = h.f.runner.session(&reference).unwrap().unwrap();
+    h.f.runner
+        .continue_after_restore(&thalamus_runner_core::high_water::LostSession {
+            session: reference.clone(),
+            generation: 2,
+            tag_floor: 0,
+            notice_seq_floor: 0,
+        })
+        .expect("continuing an expired session after a restore failed");
+    let after = h.f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(after.lineage, retired.lineage);
+    assert_eq!(after.expired_at, Some(1));
+}
+
+/// A restore check can repair a store holding a retired session whose tag row isn't
+/// erased yet: its compaction cleanup runs after retirement. The retirement fence
+/// refuses every write to that row, so the repair must leave it, or the store would
+/// never open again after a crash.
+#[tokio::test]
+async fn a_restore_repairs_a_store_holding_a_retired_session_with_its_tag_row() {
+    use thalamus_harness::ledger::{HoldLimit, Ledger};
+    use thalamus_harness::SessionId;
+    let h = hosted();
+    let handle = crate::high_water::test_handle(&h.f.store);
+    h.admit().await;
+    let reference = h.session_ref();
+    let compaction = h.compaction();
+    let exposed = compaction.tags().exposed(&reference).unwrap() + 5;
+    compaction.tags().expose(&reference, exposed).unwrap();
+    h.f.runner
+        .store
+        .write(&reference, |tx| {
+            let mut session = tx.session::<SessionRecord>()?.unwrap();
+            super::retention::retire_lifetime(tx, &mut session, 1, "expired", 1)
+        })
+        .unwrap();
+    let held: i64 =
+        h.f.store
+            .with_read(|c| {
+                c.query_row(
+                    "SELECT count(*) FROM runner_tag_session WHERE session_id=?1",
+                    [&reference],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+    assert_eq!(
+        held, 1,
+        "the retired session keeps its tag row until its cleanup"
+    );
+    let mut checkpoints = Ledger::open(h.f.store.clone(), HoldLimit(60_000))
+        .unwrap()
+        .with_high_water(handle.clone());
+    let adapter_session = SessionId("adapter-session".into());
+    checkpoints
+        .save_adapter_checkpoint("opencode", &adapter_session, &json!({"sequence":10}))
+        .unwrap();
+    let path = h.f._dir.path().join("store.db");
+    let backup = h.f._dir.path().join("older.db");
+    h.f.store
+        .with_read(|c| c.backup(rusqlite::DatabaseName::Main, &backup, None))
+        .unwrap();
+    // Numbers handed out after the backup leave the restored copy behind its sidecar,
+    // tag numbers included, so the repair raises every session's tag counter.
+    checkpoints
+        .save_adapter_checkpoint("opencode", &adapter_session, &json!({"sequence":11}))
+        .unwrap();
+    compaction
+        .tags()
+        .expose("another-session", exposed + 10)
+        .unwrap();
+    handle.close().unwrap();
+    let source = rusqlite::Connection::open(&backup).unwrap();
+    let mut destination = rusqlite::Connection::open(&path).unwrap();
+    rusqlite::backup::Backup::new(&source, &mut destination)
+        .unwrap()
+        .run_to_completion(256, std::time::Duration::ZERO, None)
+        .unwrap();
+    drop(destination);
+    let repaired = crate::high_water::open(h.f.store.clone(), &path)
+        .expect("the store didn't open after the restore");
+    assert!(repaired.report().scrubbed);
+}
+
+/// A moved head keeps naming its adoption cut after a restore moves it to a fresh
+/// lineage: its window still starts at the same message, and Magic Context checks
+/// `session.head.cut` against the move it made.
+#[tokio::test]
+async fn a_restore_keeps_a_moved_heads_adoption_cut() {
+    let h = hosted();
+    h.admit().await;
+    let reference = h.session_ref();
+    let adoption = crate::compaction::service::Adoption {
+        message_count: 0,
+        head_cut: cortexkit_role_llm_runner::read::HeadCut::new("msg_cut", "d".repeat(64), 1),
+    };
+    let lineage = h.f.runner.session(&reference).unwrap().unwrap().lineage;
+    h.f.runner
+        .store
+        .write(&reference, |tx| tx.set_adoption(&lineage, &adoption))
+        .unwrap();
+    h.f.runner
+        .continue_after_restore(&thalamus_runner_core::high_water::LostSession {
+            session: reference.clone(),
+            generation: 2,
+            tag_floor: 0,
+            notice_seq_floor: 0,
+        })
+        .unwrap();
+    let moved = h.f.runner.session(&reference).unwrap().unwrap().lineage;
+    assert_ne!(moved, lineage);
+    let kept =
+        h.f.runner
+            .store
+            .snapshot(&reference, |tx| tx.adoption(&moved))
+            .unwrap();
+    assert_eq!(
+        kept,
+        Some(adoption),
+        "the restored lineage lost its adoption cut"
+    );
 }
 
 #[tokio::test]

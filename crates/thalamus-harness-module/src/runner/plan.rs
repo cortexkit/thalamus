@@ -401,7 +401,8 @@ impl PlanSpec {
         }
         super::delivery::validate_senders(plan)?;
         cortexkit_role_llm_runner::app_readers::check_plan(plan, super::GROUPS).map_err(invalid)?;
-        let readers = cortexkit_role_llm_runner::app_readers::plan_readers(plan).map_err(invalid)?;
+        let readers =
+            cortexkit_role_llm_runner::app_readers::plan_readers(plan).map_err(invalid)?;
         let interactive =
             cortexkit_role_llm_runner::user_commands::check_interactive(plan).map_err(invalid)?;
         cortexkit_role_llm_runner::tags::check_plan(plan, super::GROUPS).map_err(invalid)?;

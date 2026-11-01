@@ -431,7 +431,8 @@ pub(crate) fn open_runtime(
                 crate::compaction::client::SubcRoutes::new(connection_file_path.to_path_buf());
             runner.enable_billing(
                 root,
-                Some(routes.transport("astrocyte", root.to_path_buf())),
+                // Astrocyte serves `watermark.get` on its management surface.
+                Some(routes.management_transport("astrocyte", root.to_path_buf())),
             )?;
             start_compaction(
                 &runner,

@@ -2339,7 +2339,10 @@ impl Compaction {
         // checks the view's own digest and refuses a view of another session, the checks
         // `view::dispose_pending` makes.
         if view.view_version != due.version
-            || due.digest.as_ref().is_some_and(|digest| view.digest != *digest)
+            || due
+                .digest
+                .as_ref()
+                .is_some_and(|digest| view.digest != *digest)
         {
             tracing::warn!(target: "compaction", session = lin.session_ref, version = due.version,
                 "the fetched view is not the one Setup named as due");

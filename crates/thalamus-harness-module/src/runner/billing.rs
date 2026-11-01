@@ -10,6 +10,10 @@ use std::{
 const GRACE_MS: u64 = 60_000;
 const OVERDUE_MS: u64 = 24 * 60 * 60 * 1000;
 const REQUEST_BUDGET: Duration = Duration::from_secs(2);
+/// How long one watermark answer serves, whatever it said. The retention watcher ticks
+/// every second, and a folder is erased only a grace period after its run, so asking
+/// once a minute delays no erasure that matters and never loops on a refusal.
+const WATERMARK_REUSE_MS: u64 = GRACE_MS;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Root {
@@ -211,12 +215,13 @@ impl Billing {
     }
 
     async fn permits(&self, done_at: u64, now: u64) -> bool {
-        // Delivery receipt changes can wake the watcher between one-second timer ticks.
-        // Share one bounded request across folders and never spin on a refusal.
+        // The watcher wakes every second and on delivery receipt changes. One answer,
+        // a refusal or an unreachable Astrocyte included, serves every folder for
+        // `WATERMARK_REUSE_MS`.
         let mut cached = self.watermark.lock().await;
         if cached
             .0
-            .is_some_and(|last| now >= last && now - last < 1_000)
+            .is_some_and(|last| now >= last && now - last < WATERMARK_REUSE_MS)
         {
             return cached
                 .1
@@ -232,10 +237,11 @@ impl Billing {
             .expect("JSON request");
         let response =
             tokio::time::timeout(REQUEST_BUDGET, transport.request(request, REQUEST_BUDGET)).await;
+        // Astrocyte's management surface wraps every answer in `result`.
         let watermark = match response {
             Ok(Ok(bytes)) => serde_json::from_slice::<Value>(&bytes)
                 .ok()
-                .and_then(|v| v["watermark_ms"].as_u64()),
+                .and_then(|v| v["result"]["watermark_ms"].as_u64()),
             _ => None,
         };
         cached.1 = watermark;

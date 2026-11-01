@@ -19,6 +19,12 @@ pub(crate) trait EntryCodec: Sync {
     /// out of its replies when its run rendered tags.
     fn exposed(&self, value: &Value, tag_rendered: bool) -> Value;
     fn describe(&self, value: &Value, tag_rendered: bool) -> Description;
+    /// The `finish::normalize` source naming how this harness records a model step's
+    /// finish reason, or `None` when the contract has no source for it, in which case
+    /// the runner reports no normalized `finish` for its sessions.
+    fn finish_source(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 pub(crate) struct NativePart {

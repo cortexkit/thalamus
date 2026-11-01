@@ -23,6 +23,11 @@ impl EntryCodec for Pi {
         crate::compaction::PI_SERIALIZER_PROFILE
     }
 
+    /// Pi records each step's `stopReason`, already normalized by its provider layer.
+    fn finish_source(&self) -> Option<&'static str> {
+        Some("pi-ai")
+    }
+
     fn decode<'a>(&self, value: &'a Value) -> DecodedEntry<'a> {
         #[cfg(test)]
         super::DECODES.set(super::DECODES.get() + 1);
@@ -91,15 +96,8 @@ impl EntryCodec for Pi {
             run_facts: EntryFacts {
                 assistant,
                 errored,
-                finish: stop.map(|stop| {
-                    match stop {
-                        "toolUse" => "tool-calls",
-                        "maxTokens" => "length",
-                        "aborted" => "error",
-                        other => other,
-                    }
-                    .to_owned()
-                }),
+                // Pi's own reason, as written; `finish::normalize("pi-ai", …)` reads it.
+                finish: stop.map(str::to_owned),
                 step: assistant && stop.is_some(),
                 completed_step: assistant && stop.is_some() && !errored,
                 provider: message["provider"].as_str().unwrap_or_default().to_owned(),

@@ -134,7 +134,6 @@ pub(crate) fn retire_lifetime(
     session.ended_reason = Some(reason.into());
     session.senders.clear();
     session.frozen.clear();
-    tx.tombstone(&session.lineage, expired_at)?;
     tx.put_session(session, now)?;
     let mut sends: Vec<SendRecord> = tx.sends()?;
     for send in &mut sends {
@@ -145,6 +144,10 @@ pub(crate) fn retire_lifetime(
         }
         tx.put_send(&send.send_id.clone(), send)?;
     }
+    // The tombstone comes after the scrubbed sends are written: once any session has
+    // retired, triggers refuse every write to a tombstoned lineage's rows, sends
+    // included, so a tombstone written first aborted every expiry after the first.
+    tx.tombstone(&session.lineage, expired_at)?;
     tx.erase_content()?;
     if let Some(host) = &session.host {
         tx.erase_held_inbox(&host.id.0)?;
