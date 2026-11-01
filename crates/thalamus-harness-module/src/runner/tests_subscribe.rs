@@ -887,10 +887,14 @@ async fn canonical_frames_reach_subscribers_once_with_the_call_and_its_text() {
         control(json!({"type": "message_started", "mid": "answer"})),
         display(json!({"type": "text_delta", "mid": "answer", "part": "0", "delta": "Look"})),
         display(json!({"type": "text_delta", "mid": "answer", "part": "0", "delta": "ing"})),
-        control(json!({"type": "tool_started", "mid": "answer", "tool_call_id": "call-1",
-            "name": "read", "arguments": "{\"path\":\"a.txt\"}", "arguments_truncated": false})),
-        control(json!({"type": "tool_finished", "mid": "answer", "tool_call_id": "call-1",
-            "outcome": "ok", "output_bytes": 12})),
+        control(
+            json!({"type": "tool_started", "mid": "answer", "tool_call_id": "call-1",
+            "name": "read", "arguments": "{\"path\":\"a.txt\"}", "arguments_truncated": false}),
+        ),
+        control(
+            json!({"type": "tool_finished", "mid": "answer", "tool_call_id": "call-1",
+            "outcome": "ok", "output_bytes": 12}),
+        ),
         control(json!({"type": "message_finished", "mid": "answer"})),
     ];
     events(&f, frames.clone(), false).await;
@@ -926,4 +930,18 @@ async fn canonical_frames_reach_subscribers_once_with_the_call_and_its_text() {
         names(&again).is_empty(),
         "replayed controls went out again: {again:?}"
     );
+}
+
+/// Only a runner that sends `live_id` accepts a subscriber's ask for it: this OpenCode
+/// session names every message when it creates it, so the ask is refused by name.
+#[tokio::test]
+async fn a_runner_without_live_ids_refuses_the_ask_by_name() {
+    let f = active().await;
+    let refused = f
+        .runner
+        .subscribe(&owner(), &json!({"live_ids": true}))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, errors::INVALID_PARAMS, "{refused:?}");
+    assert_eq!(refused.detail, Some(json!({"field": "live_ids"})));
 }

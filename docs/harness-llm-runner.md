@@ -824,6 +824,7 @@ the member, before any send is recorded. There is no generic fallback to `queue`
 | `call_identity` | supported | Display tool calls and live tool events carry the attribution key and the provider pin recorded at dispatch, never a later catalog pin |
 | `streaming` | served | Durable subscription cursors |
 | `live_events` | served | Typed lifecycle controls, coalesced display deltas and mid-turn attach replay |
+| `live_ids` | served on Pi | Pi names a message only when it stores it, so its live text goes out under a `live_id` until then, to a subscriber that asks with `live_ids: true`; `message_started` names both ids. A subscriber that doesn't ask gets the words under the stored `mid` once known. OpenCode names every message at creation, so its runner refuses the ask by name |
 | `model_view` | later | Served with the views wiring; `view: model` currently refuses naming `view` |
 | `steer` | served | Native OpenCode steer |
 | `queue` | served | Next idle turn |

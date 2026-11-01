@@ -20,6 +20,8 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "sender_succession",
         "read_display_facts",
         "finish_reason",
+        "live_events",
+        "live_ids",
     ];
     assert_eq!(GROUPS_PI, declared);
     let mut capabilities: Vec<String> =
@@ -54,7 +56,6 @@ fn pi_describe_lists_exactly_the_head_groups() {
             "run_cancel_by_interrupt",
             "steer",
             "interrupt",
-            "live_events"
         ]
     );
 }

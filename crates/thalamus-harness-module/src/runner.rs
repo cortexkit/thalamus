@@ -290,6 +290,10 @@ pub const GROUPS_PI: &[&str] = &[
     // Pi records each step's `stopReason`; an ended run reports it normalized through
     // the contract's `pi-ai` source.
     groups::FINISH_REASON,
+    // Pi names a message only when it stores it, so a reply's live text goes out under a
+    // `live_id` until then, to subscribers that ask for it.
+    groups::LIVE_EVENTS,
+    groups::LIVE_IDS,
 ];
 pub const OPS_PI: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -302,6 +306,7 @@ pub const OPS_PI: &[&str] = &[
     ops::SESSION_READ,
     ops::SESSION_HEAD,
     ops::SESSION_HISTORY,
+    ops::SESSION_SUBSCRIBE,
 ];
 
 /// Each Pi slice enables its groups here only after both halves are implemented.
@@ -314,8 +319,15 @@ pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[
     (groups::RUN_CANCEL_BY_INTERRUPT, "H9a/H14"),
     (groups::STEER, "H14"),
     (groups::INTERRUPT, "H9a/H14"),
-    (groups::LIVE_EVENTS, "H16"),
 ];
+
+/// Whether the runner serving `harness` declares `group`.
+pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
+    match harness {
+        "pi" => GROUPS_PI.contains(&group),
+        _ => GROUPS.contains(&group),
+    }
+}
 
 pub fn describe_pi() -> Value {
     serde_json::to_value(

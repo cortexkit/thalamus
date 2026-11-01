@@ -759,6 +759,19 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     .await;
     eprintln!("pi head test: adopted {adopted}");
     assert_eq!(adopted["applied_plan_digest"], json!(identity), "{adopted}");
+    // Two readers follow core's turn live: one asks for live ids, one doesn't.
+    let mut opted = f
+        .endpoint
+        .runner
+        .subscribe(&core, &json!({"live_ids": true}))
+        .await
+        .unwrap_or_else(|refusal| panic!("subscribe with live ids refused: {refusal:?}"));
+    let mut plain = f
+        .endpoint
+        .runner
+        .subscribe(&core, &json!({}))
+        .await
+        .unwrap_or_else(|refusal| panic!("subscribe refused: {refusal:?}"));
     let mark = events.len();
     // Core's send shape for a head: send_id, prompt and model, in the default delivery.
     let sent = call(
@@ -834,6 +847,124 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     .await;
     assert_eq!(older["messages"].as_array().unwrap().len(), 1, "{older}");
     eprintln!("pi head test: history pages match session.read");
+
+    // Both readers saw the turn's reply stream. The one that asked for live ids got its
+    // words under a live id before Pi stored it, then the message_started naming both;
+    // the other got the words under the stored id. Every frame is a contract event.
+    let reply = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["message"]["message"]["role"] == "assistant")
+        .and_then(|m| m["mid"].as_str())
+        .expect("the turn's reply")
+        .to_owned();
+    let follow = |subscription: &mut crate::runner::Subscription| {
+        let mut frames: Vec<Value> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            frames.extend(f.endpoint.runner.poll(subscription).unwrap());
+            if frames.iter().any(|frame| {
+                frame["event"]["type"] == "message_finished" && frame["event"]["mid"] == reply
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        for frame in &frames {
+            if let Some(event) = frame.get("event") {
+                cortexkit_role_llm_runner::live::LiveEvent::decode_strict(event)
+                    .unwrap_or_else(|error| panic!("{error:?}: {frame}"));
+            }
+        }
+        frames
+    };
+    let opted_frames = follow(&mut opted);
+    let plain_frames = follow(&mut plain);
+    let position = |frames: &[Value], test: &dyn Fn(&Value) -> bool| {
+        frames.iter().position(|frame| test(&frame["event"]))
+    };
+    let started = position(&opted_frames, &|e| {
+        e["type"] == "message_started" && e["mid"] == reply
+    })
+    .unwrap_or_else(|| panic!("no message_started for the reply: {opted_frames:?}"));
+    let live_id = opted_frames[started]["event"]["live_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the reply's message_started names no live id: {opted_frames:?}"))
+        .to_owned();
+    let first_words = position(&opted_frames, &|e| {
+        e["type"] == "text_delta" && e["live_id"] == live_id.as_str()
+    })
+    .unwrap_or_else(|| panic!("no live text under {live_id}: {opted_frames:?}"));
+    assert!(
+        first_words < started,
+        "the words came after their message_started: {opted_frames:?}"
+    );
+    assert!(
+        plain_frames
+            .iter()
+            .all(|frame| frame["event"].get("live_id").is_none()
+                || frame["event"]["type"] == "message_started"),
+        "a reader that didn't ask got live-id text: {plain_frames:?}"
+    );
+    let plain_words: String = plain_frames
+        .iter()
+        .filter(|frame| frame["event"]["type"] == "text_delta" && frame["event"]["mid"] == reply)
+        .filter_map(|frame| frame["event"]["delta"].as_str())
+        .collect();
+    assert!(plain_words.contains("PROBE_DONE"), "{plain_frames:?}");
+    // The reply's lifecycle comes before its run's end, and controls keep their durable
+    // order however the live text is placed among them.
+    for frames in [&opted_frames, &plain_frames] {
+        let reply_end = position(frames, &|e| {
+            e["type"] == "message_finished" && e["mid"] == reply
+        })
+        .unwrap_or_else(|| panic!("no message_finished for the reply: {frames:?}"));
+        // The delivered turn's run may end after the readers subscribed; core's run is
+        // the last to end.
+        let run_end = frames
+            .iter()
+            .rposition(|frame| frame["event"]["type"] == "run_finished")
+            .unwrap_or_else(|| panic!("no run_finished: {frames:?}"));
+        assert!(
+            reply_end < run_end,
+            "the run ended before its reply: {frames:?}"
+        );
+        let cursors: Vec<(u64, u64)> = frames
+            .iter()
+            .filter_map(|frame| {
+                Some((
+                    frame["cursor"]["wal_seq"].as_u64()?,
+                    frame["cursor"]["sub_index"].as_u64()?,
+                ))
+            })
+            .collect();
+        assert!(
+            cursors.windows(2).all(|pair| pair[0] < pair[1]),
+            "cursors went back: {frames:?}"
+        );
+    }
+    eprintln!("pi head test: live text streamed under a live id and moved to {reply}");
+
+    // A sample page set for app readers, written when a folder is named for it.
+    if let Ok(out) = std::env::var("THALAMUS_PI_PAGES_OUT") {
+        let out = std::path::Path::new(&out);
+        std::fs::create_dir_all(out).unwrap();
+        let facts = call("session.read", json!({"include_display_facts": true})).await;
+        for (name, value) in [
+            ("01-session-read.json", &page),
+            ("02-session-read-display-facts.json", &facts),
+            ("03-session-head.json", &head),
+            ("04-session-history.json", &history),
+            ("05-session-history-display.json", &display),
+            ("06-session-history-before.json", &older),
+            ("07-subscribe-live-ids.json", &json!(opted_frames)),
+            ("08-subscribe-plain.json", &json!(plain_frames)),
+        ] {
+            std::fs::write(out.join(name), serde_json::to_vec_pretty(value).unwrap()).unwrap();
+        }
+    }
 
     let _ = child.kill();
     let _ = child.wait();

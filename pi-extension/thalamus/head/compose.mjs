@@ -69,7 +69,13 @@ export function registerManagedHead(pi, {
       client: {
         // The shared queue sends each message as its encoded text; the connector
         // takes the request as one value.
-        batch: (request, encoded) => connection.batch({ ...request, messages: encoded.map((text) => JSON.parse(text)) }),
+        // The turn's live lifecycle and text go out before the entries that store it,
+        // so a reader never sees the run end ahead of the reply it streamed. A slow
+        // module costs at most a second here.
+        batch: async (request, encoded) => {
+          await live.events(sessionID)?.queue.flush(1000);
+          return connection.batch({ ...request, messages: encoded.map((text) => JSON.parse(text)) });
+        },
         chunk: (request) => connection.chunk(request),
         probe: () => connection.reopen(),
       },
@@ -118,6 +124,14 @@ export function registerManagedHead(pi, {
     if (cut) await cut.settle(ctx.sessionManager).catch(onError);
   }
   pi.on("context", (_event, ctx) => settleCut(ctx));
+  // Live lifecycle and text for the module's subscribers. A message is named by the
+  // entry Pi stored it under: Pi keeps the very message object in that entry, so the
+  // newest few entries are searched for it by identity, never by its text. Registered
+  // ahead of the deliveries, so at a turn's end its messages are named and their
+  // events queued before the window hands the turn's entries over.
+  const live = registerEvents(pi, { head: managed, create: ({ connection }) => createEvents({
+    post: (payload) => connection.events(payload), identify: identifyStored,
+  }) });
   registerDeliveries(pi, { head: managed, create, subscribe, onError });
   // Registered after the window's turn_end handler, so the turn's entries are handed
   // over before a cut is activated. A run's end confirms an appended cut too.
@@ -128,13 +142,6 @@ export function registerManagedHead(pi, {
   // Registered after the renderer's session_start handler above, so the plan's tools
   // install only for a session that is fully attached.
   registerPlanTools(pi, { session: (id) => managed.session(id), onError });
-
-  // Live lifecycle and text for the module's subscribers. A message is named by the
-  // entry Pi stored it under: Pi keeps the very message object in that entry, so the
-  // newest few entries are searched for it by identity, never by its text.
-  registerEvents(pi, { head: managed, create: ({ connection }) => createEvents({
-    post: (payload) => connection.events(payload), identify: identifyStored,
-  }) });
 
   // Pi has no status API the module can read, so the extension reports when its
   // loop starts and settles. Reports for one session go out in order.

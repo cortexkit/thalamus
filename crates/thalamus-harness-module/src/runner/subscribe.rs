@@ -19,6 +19,12 @@ pub struct Subscription {
     limits: Option<Limits>,
     lineage: String,
     invalidated: bool,
+    /// Whether the subscriber asked for live text of messages not stored yet, keyed by
+    /// `live_id` (runner contract `live_ids`).
+    live_ids: bool,
+    /// Where the attach snapshot falls among ordered frames: it shows the live text as
+    /// of subscribing, so ordered events before this point come before it.
+    attach_order: u64,
 }
 
 impl Runner {
@@ -29,10 +35,10 @@ impl Runner {
         params: &Value,
     ) -> Result<Subscription, Refusal> {
         self.admit_session(binding, ops::SESSION_SUBSCRIBE)?;
-        if let Some(name) = params
-            .as_object()
-            .and_then(|p| p.keys().find(|k| !matches!(k.as_str(), "from" | "limits")))
-        {
+        if let Some(name) = params.as_object().and_then(|p| {
+            p.keys()
+                .find(|k| !matches!(k.as_str(), "from" | "limits" | "live_ids"))
+        }) {
             return Err(Refusal::invalid(name.clone()));
         }
         let from = match params.get("from") {
@@ -41,6 +47,15 @@ impl Runner {
                 serde_json::from_value(value.clone()).map_err(|_| Refusal::invalid("from"))?
             }
         };
+        let live_ids = match params.get("live_ids") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(asked)) => *asked,
+            Some(_) => return Err(Refusal::invalid("live_ids")),
+        };
+        // Only a runner declaring the group sends `live_id`, so only it accepts the ask.
+        if live_ids && !super::declares_group(binding.harness(), groups::LIVE_IDS) {
+            return Err(Refusal::invalid("live_ids"));
+        }
         let session_ref = binding.session_ref()?;
         let limits = params
             .get("limits")
@@ -103,7 +118,8 @@ impl Runner {
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         let state = states.entry(session_ref.clone()).or_default();
         let display = state.sender.subscribe();
-        let attach = state.replay();
+        let attach = state.replay(live_ids);
+        let attach_order = state.order;
         Ok(Subscription {
             session_ref,
             after,
@@ -115,6 +131,8 @@ impl Runner {
             limits,
             lineage,
             invalidated: false,
+            live_ids,
+            attach_order,
         })
     }
 
@@ -266,6 +284,17 @@ impl Runner {
                 .as_ref()
                 .is_some_and(|after| after >= through)
         });
+        // The two lanes are merged in the order their events were made. Controls keep
+        // their durable order, so cursors only rise; a live frame from an extension that
+        // reports its own lifecycle carries its production order (`_order`), as its
+        // controls do, and goes out just before the first control made after it. The
+        // attach snapshot falls where the subscription opened. Unordered live text
+        // keeps today's place, after the page's controls.
+        let controls: Vec<(Option<u64>, Value)> = result
+            .into_iter()
+            .map(|mut event| (take_order(&mut event), event))
+            .collect();
+        let mut displays: Vec<(u64, Value)> = Vec::new();
         if replay_done && !subscription.invalidated {
             subscription.replay_through = None;
             let active = self
@@ -275,28 +304,72 @@ impl Runner {
                 .get(&subscription.session_ref)
                 .map(|state| state.active.clone())
                 .unwrap_or_default();
-            result.extend(
+            displays.extend(
                 std::mem::take(&mut subscription.attach)
                     .into_iter()
                     .filter(|event| event["mid"].as_str().is_none_or(|mid| active.contains(mid)))
-                    .map(|event| json!({"kind":"display","event":event})),
+                    .map(|event| {
+                        (
+                            subscription.attach_order,
+                            json!({"kind":"display","event":event}),
+                        )
+                    }),
             );
             loop {
                 match subscription.display.try_recv() {
-                    Ok(event) => {
-                        if event["mid"].as_str().is_none_or(|mid| active.contains(mid)) { result.push(json!({"kind":"display","event":event})); }
+                    Ok(mut event) => {
+                        let order = take_order(&mut event);
+                        // Text keyed by `live_id` goes only to a subscriber that asked for
+                        // it; the catch-up sent when such a message is stored goes only to
+                        // one that didn't, since the other already has those words.
+                        if event.get("live_id").is_some() && !subscription.live_ids {
+                            continue;
+                        }
+                        if event.as_object_mut().and_then(|e| e.remove("_plain")).is_some()
+                            && subscription.live_ids
+                        {
+                            continue;
+                        }
+                        // An ordered frame can't arrive after the control that ended its
+                        // message, so only unordered text needs the live-message check.
+                        if order.is_none()
+                            && !event["mid"].as_str().is_none_or(|mid| active.contains(mid))
+                        {
+                            continue;
+                        }
+                        displays.push((order.unwrap_or(u64::MAX), json!({"kind":"display","event":event})));
                     }
-                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(dropped)) => result.push(json!({"kind":"display","event":{"type":"display_gap","dropped":dropped}})),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(dropped)) => displays.push((u64::MAX, json!({"kind":"display","event":{"type":"display_gap","dropped":dropped}}))),
                     Err(_) => break,
                 }
             }
         }
+        displays.sort_by_key(|(order, _)| *order);
+        let mut displays = displays.into_iter().peekable();
+        let mut result: Vec<Value> = Vec::new();
+        for (order, control) in controls {
+            if let Some(order) = order {
+                while let Some((_, display)) = displays.next_if(|(made, _)| *made < order) {
+                    result.push(display);
+                }
+            }
+            result.push(control);
+        }
+        result.extend(displays.map(|(_, event)| event));
         for event in &mut result {
             subscription.seq += 1;
             event["seq"] = json!(subscription.seq);
         }
         Ok(result)
     }
+}
+
+/// Remove and return the production order an event was given, if any.
+fn take_order(event: &mut Value) -> Option<u64> {
+    event
+        .as_object_mut()
+        .and_then(|object| object.remove("_order"))
+        .and_then(|order| order.as_u64())
 }
 
 /// How long the live event intake may wait for its session's lock before the wait is
@@ -327,10 +400,16 @@ pub(super) struct DisplayState {
     /// the id once the message is finished into history.
     not_assistant: std::collections::BTreeSet<String>,
     source: Option<(String, u64)>,
+    /// The last production order given to an ordered live frame or control. It starts
+    /// from the clock in microseconds, so orders keep rising across a restart.
+    pub(super) order: u64,
 }
 impl Default for DisplayState {
     fn default() -> Self {
         Self {
+            order: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_micros() as u64),
             sender: tokio::sync::broadcast::channel(256).0,
             parts: BTreeMap::new(),
             raw: BTreeMap::new(),
@@ -344,7 +423,9 @@ impl Default for DisplayState {
     }
 }
 impl DisplayState {
-    fn replay(&self) -> Vec<Value> {
+    /// The live parts a new subscriber starts from. Parts of a message not stored yet,
+    /// keyed by `live_id`, go only to a subscriber that asked for them.
+    fn replay(&self, live_ids: bool) -> Vec<Value> {
         if self.active.is_empty() {
             return Vec::new();
         }
@@ -353,9 +434,14 @@ impl DisplayState {
             self.parts
                 .values()
                 .filter(|part| part["delta"].as_str().is_some_and(|s| !s.is_empty()))
+                .filter(|part| live_ids || part.get("live_id").is_none())
                 .cloned(),
         );
         replay
+    }
+    pub(super) fn next_order(&mut self) -> u64 {
+        self.order += 1;
+        self.order
     }
     fn observe(&mut self, event: &Value) {
         if let (Some(id), Some(seq)) = (
@@ -450,7 +536,10 @@ impl DisplayState {
     /// `display_reset`) from an extension that streams its own live text, as Pi's does.
     /// Deltas extend the part's text as reported; a reset drops every live part, and
     /// the extension then resends each one's whole text.
+    /// A delta names its message by `mid` or, before the message is stored, by its
+    /// `live_id`; the two never collide, so both key the same parts map.
     fn canonical(&mut self, event: &Value) {
+        let order = self.next_order();
         match event["type"].as_str().unwrap_or("") {
             "display_reset" => {
                 let live = !self.parts.is_empty() || !self.active.is_empty();
@@ -458,31 +547,96 @@ impl DisplayState {
                 self.raw.clear();
                 self.active.clear();
                 if live {
-                    let _ = self.sender.send(json!({"type":"display_reset"}));
+                    let _ = self
+                        .sender
+                        .send(json!({"type":"display_reset","_order":order}));
                 }
             }
             kind @ ("text_delta" | "reasoning_delta") => {
-                let (Some(mid), Some(part), Some(delta)) = (
-                    event["mid"].as_str(),
+                let live_id = event["live_id"]
+                    .as_str()
+                    .filter(|id| cortexkit_role_llm_runner::live::validate_live_id(id).is_ok());
+                let (Some(key), Some(part), Some(delta)) = (
+                    event["mid"].as_str().or(live_id),
                     event["part"].as_str(),
                     event["delta"].as_str(),
                 ) else {
                     return;
                 };
                 let kind = kind.strip_suffix("_delta").expect("delta type");
-                let key = (mid.to_owned(), part.to_owned());
-                let raw = format!("{}{delta}", self.raw.get(&key).map_or("", String::as_str));
-                self.active.insert(mid.to_owned());
-                self.show(mid, part, kind, raw);
+                let raw = format!(
+                    "{}{delta}",
+                    self.raw
+                        .get(&(key.to_owned(), part.to_owned()))
+                        .map_or("", String::as_str)
+                );
+                let key = key.to_owned();
+                self.active.insert(key.clone());
+                self.show_as(&key, event["mid"].is_null(), part, kind, raw, Some(order));
             }
             _ => {}
         }
+    }
+
+    /// Move a message's live parts from its `live_id` to the `mid` it was stored under.
+    /// A subscriber that asked for live ids already has those words and rekeys them on
+    /// the `message_started` naming both; one that didn't gets them now, under `mid`.
+    pub(super) fn rekey(&mut self, live_id: &str, mid: &str, order: u64) {
+        let moved: Vec<(String, String)> = self
+            .parts
+            .keys()
+            .filter(|(key, _)| key == live_id)
+            .cloned()
+            .collect();
+        for (key, part) in moved {
+            let Some(mut whole) = self.parts.remove(&(key.clone(), part.clone())) else {
+                continue;
+            };
+            if let Some(object) = whole.as_object_mut() {
+                object.remove("live_id");
+                object.insert("mid".into(), json!(mid));
+            }
+            if whole["delta"].as_str().is_some_and(|text| !text.is_empty()) {
+                let mut catch_up = whole.clone();
+                catch_up["_plain"] = json!(true);
+                catch_up["_order"] = json!(order);
+                let _ = self.sender.send(catch_up);
+            }
+            self.parts.insert((mid.to_owned(), part.clone()), whole);
+            if let Some(raw) = self.raw.remove(&(key, part.clone())) {
+                self.raw.insert((mid.to_owned(), part), raw);
+            }
+        }
+        if self.active.remove(live_id) {
+            self.active.insert(mid.to_owned());
+        }
+    }
+
+    /// A stored message's live parts are done: readers take its text from history.
+    pub(super) fn finish(&mut self, mid: &str) {
+        self.active.remove(mid);
+        self.parts.retain(|(message, _), _| message != mid);
+        self.raw.retain(|(message, _), _| message != mid);
     }
 
     /// Show a live part's text as the host now reports it: readers get only what
     /// extends the text they were shown, or a reset and the whole text when it no
     /// longer extends it.
     fn show(&mut self, mid: &str, id: &str, kind: &str, raw: String) {
+        self.show_as(mid, false, id, kind, raw, None);
+    }
+
+    /// `show` for a part keyed by `mid` or, when `live`, by a `live_id`; an ordered
+    /// frame carries its production order to the subscription's merge.
+    fn show_as(
+        &mut self,
+        mid: &str,
+        live: bool,
+        id: &str,
+        kind: &str,
+        raw: String,
+        order: Option<u64>,
+    ) {
         let key = (mid.to_owned(), id.to_owned());
         let shown = showable(&raw, kind, self.clean_text);
         let before = self
@@ -492,15 +646,28 @@ impl DisplayState {
             .unwrap_or("");
         let suffix = shown.strip_prefix(before).map(str::to_owned);
         if suffix.is_none() {
-            let _ = self.sender.send(json!({"type":"display_reset"}));
+            let mut reset = json!({"type":"display_reset"});
+            if let Some(order) = order {
+                reset["_order"] = json!(order);
+            }
+            let _ = self.sender.send(reset);
         }
         let delta = suffix.unwrap_or_else(|| shown.clone());
-        let whole = json!({"type":format!("{kind}_delta"),"message_id":"","mid":mid,"part":id,"delta":shown});
+        let mut fields = serde_json::Map::new();
+        fields.insert("type".into(), json!(format!("{kind}_delta")));
+        fields.insert("message_id".into(), json!(""));
+        fields.insert((if live { "live_id" } else { "mid" }).into(), json!(mid));
+        fields.insert("part".into(), json!(id));
+        fields.insert("delta".into(), json!(shown));
+        let whole = Value::Object(fields);
         self.parts.insert(key.clone(), whole.clone());
         self.raw.insert(key, raw);
         if !delta.is_empty() {
             let mut chunk = whole;
             chunk["delta"] = json!(delta);
+            if let Some(order) = order {
+                chunk["_order"] = json!(order);
+            }
             let _ = self.sender.send(chunk);
         }
     }
@@ -581,7 +748,13 @@ fn hydrate_tool(
 /// This lifecycle is kept in `canonical_controls`, apart from `live_controls`, because
 /// an entry there never holds the session off a run boundary: the stored entries, not
 /// these hints, decide when a run is over. A run's end clears it.
-fn record_canonical(tx: &mut store::Tx<'_>, event: &Value) -> rusqlite::Result<()> {
+///
+/// Each control is written with `order`, its place among the live text frames, so a
+/// subscription merges the two lanes in the order the extension sent them.
+fn record_canonical(tx: &mut store::Tx<'_>, event: &Value, order: u64) -> rusqlite::Result<()> {
+    let control = |tx: &mut store::Tx<'_>, event: Value| {
+        tx.event(json!({"event": event, "_order": order}));
+    };
     let kind = event["type"].as_str().unwrap_or("");
     let Some(mid) = event["mid"].as_str() else {
         return Ok(());
@@ -603,13 +776,21 @@ fn record_canonical(tx: &mut store::Tx<'_>, event: &Value) -> rusqlite::Result<(
     }
     match kind {
         "message_started" if recorded["started"] != true => {
-            message_control(tx, json!({"type":"message_started","mid":mid}));
+            // The message's live text went out under this `live_id` before Pi stored it:
+            // naming both lets a reader move those words to the stored message.
+            let mut started = json!({"type":"message_started","mid":mid});
+            if let Some(live_id) = canonical_live_id(event) {
+                started["live_id"] = json!(live_id);
+            }
+            control(tx, started);
             recorded["started"] = json!(true);
         }
         "message_finished" if recorded["finished"] != true => {
             let assigned = tx.message_assignment(mid)?;
-            tx.event(json!({"event":{"type":"message_finished","mid":mid},"runner_event":"message",
-                "mid":mid,"ordinal":assigned.map(|a| a.ordinal)}));
+            tx.event(
+                json!({"event":{"type":"message_finished","mid":mid},"runner_event":"message",
+                "mid":mid,"ordinal":assigned.map(|a| a.ordinal),"_order":order}),
+            );
             recorded["finished"] = json!(true);
         }
         "tool_started" | "tool_finished" => {
@@ -649,18 +830,27 @@ fn record_canonical(tx: &mut store::Tx<'_>, event: &Value) -> rusqlite::Result<(
                     tx.put_live_call(&owner.run_id, mid, &source)?;
                     tool["run_id"] = json!(owner.run_id);
                 }
-                message_control(tx, json!({"type":"tool_started","mid":mid,"tool_call_id":call}));
+                control(
+                    tx,
+                    json!({"type":"tool_started","mid":mid,"tool_call_id":call}),
+                );
                 tool["started"] = json!(true);
             }
             if kind == "tool_finished" && tool["finished"] != true {
                 let outcome = event["outcome"]
                     .as_str()
                     .filter(|outcome| {
-                        matches!(*outcome, "ok" | "error" | "cancelled" | "interrupted" | "denied")
+                        matches!(
+                            *outcome,
+                            "ok" | "error" | "cancelled" | "interrupted" | "denied"
+                        )
                     })
                     .unwrap_or("error");
-                message_control(tx, json!({"type":"tool_finished","mid":mid,"tool_call_id":call,
-                    "outcome":outcome,"output_bytes":event["output_bytes"].as_u64().unwrap_or(0)}));
+                control(
+                    tx,
+                    json!({"type":"tool_finished","mid":mid,"tool_call_id":call,
+                    "outcome":outcome,"output_bytes":event["output_bytes"].as_u64().unwrap_or(0)}),
+                );
                 tool["finished"] = json!(true);
             }
         }
@@ -668,6 +858,13 @@ fn record_canonical(tx: &mut store::Tx<'_>, event: &Value) -> rusqlite::Result<(
     }
     tx.put_transport(&state)?;
     Ok(())
+}
+
+/// A canonical `message_started`'s `live_id`, when it names a well-formed one.
+fn canonical_live_id(event: &Value) -> Option<&str> {
+    event["live_id"]
+        .as_str()
+        .filter(|id| cortexkit_role_llm_runner::live::validate_live_id(id).is_ok())
 }
 
 /// Reconstruct lifecycle controls from the same native message used by window ingest.
@@ -1073,6 +1270,21 @@ impl Runner {
             .chunk_by(|a, b| (a["kind"] == "control") == (b["kind"] == "control"))
         {
             if run[0]["kind"] == "control" {
+                // Each control's order, and right after a `message_started` that names a
+                // `live_id`, the order of the words it moves to the stored message.
+                let orders: Vec<(u64, Option<u64>)> = {
+                    let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+                    let state = states.entry(session.to_owned()).or_default();
+                    run.iter()
+                        .map(|frame| {
+                            let order = state.next_order();
+                            let moved = (frame["event"]["type"] == "message_started"
+                                && canonical_live_id(&frame["event"]).is_some())
+                            .then(|| state.next_order());
+                            (order, moved)
+                        })
+                        .collect()
+                };
                 self.store
                     .write(session, |tx| {
                         let (_, mut transport) = tx.transport()?;
@@ -1080,12 +1292,30 @@ impl Runner {
                             transport["lineage"] = json!(record.lineage);
                             tx.put_transport(&transport)?;
                         }
-                        for frame in run {
-                            record_canonical(tx, &frame["event"])?;
+                        for (frame, (order, _)) in run.iter().zip(&orders) {
+                            record_canonical(tx, &frame["event"], *order)?;
                         }
                         Ok(())
                     })
                     .map_err(super::window::unreadable!())?;
+                let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+                let state = states.entry(session.to_owned()).or_default();
+                for (frame, (_, moved)) in run.iter().zip(&orders) {
+                    let event = &frame["event"];
+                    let Some(mid) = event["mid"].as_str() else {
+                        continue;
+                    };
+                    match event["type"].as_str() {
+                        Some("message_started") => {
+                            if let (Some(live_id), Some(order)) = (canonical_live_id(event), moved)
+                            {
+                                state.rekey(live_id, mid, *order);
+                            }
+                        }
+                        Some("message_finished") => state.finish(mid),
+                        _ => {}
+                    }
+                }
                 continue;
             }
             let shown: Vec<&Value> = self
@@ -1164,7 +1394,10 @@ pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusql
     // A run's end closes every canonical lifecycle it left open; the next run's frames
     // start their own.
     if state.get("canonical_controls").is_some() {
-        state.as_object_mut().expect("object").remove("canonical_controls");
+        state
+            .as_object_mut()
+            .expect("object")
+            .remove("canonical_controls");
         changed = true;
     }
     if changed {
@@ -1200,6 +1433,76 @@ pub(super) fn record_legacy_message(
 #[cfg(test)]
 mod display_state_tests {
     use super::*;
+    use crate::bridge::shim_v4::WindowIngest;
+
+    /// A Pi reply streams before Pi stores it, so its words go out under a `live_id`. A
+    /// subscriber that asked for live ids gets them as they come, then moves them to the
+    /// stored message when `message_started` names both; one that didn't gets the whole
+    /// text under the stored id once it's known. Each sees its frames in the order sent.
+    #[tokio::test]
+    async fn a_live_id_reply_reaches_both_kinds_of_subscriber_in_the_order_sent() {
+        let f = super::super::tests::fixture();
+        let owner = super::super::tests::owner();
+        f.call(
+            &owner,
+            "session.send",
+            json!({"prompt":"hello","send_id":"live",
+            "model":{"provider":"anthropic","model":"claude-opus-5"}}),
+        )
+        .await
+        .unwrap();
+        let mut opted = f.runner.subscribe(&owner, &json!({})).await.unwrap();
+        opted.live_ids = true;
+        let mut plain = f.runner.subscribe(&owner, &json!({})).await.unwrap();
+        let control = |event: Value| json!({"kind":"control","event":event});
+        let display = |event: Value| json!({"kind":"display","event":event});
+        let batch = vec![
+            display(json!({"type":"text_delta","live_id":"live-1","part":"0","delta":"Hel"})),
+            display(json!({"type":"text_delta","live_id":"live-1","part":"0","delta":"lo"})),
+            control(json!({"type":"message_started","mid":"reply","live_id":"live-1"})),
+            control(json!({"type":"message_finished","mid":"reply"})),
+        ];
+        f.runner
+            .events(
+                &owner.session_ref().unwrap(),
+                crate::bridge::shim_v4::EventBatch { batch, gap: false },
+            )
+            .await
+            .unwrap();
+        let seen = |frames: Vec<Value>| -> Vec<Value> {
+            frames
+                .into_iter()
+                .map(|frame| {
+                    cortexkit_role_llm_runner::live::LiveEvent::decode_strict(&frame["event"])
+                        .unwrap_or_else(|error| panic!("{error:?}: {frame}"));
+                    let event = &frame["event"];
+                    json!([
+                        event["type"],
+                        event["mid"],
+                        event["live_id"],
+                        event["delta"]
+                    ])
+                })
+                .collect()
+        };
+        assert_eq!(
+            seen(f.runner.poll(&mut opted).unwrap()),
+            vec![
+                json!(["text_delta", null, "live-1", "Hel"]),
+                json!(["text_delta", null, "live-1", "lo"]),
+                json!(["message_started", "reply", "live-1", null]),
+                json!(["message_finished", "reply", null, null]),
+            ]
+        );
+        assert_eq!(
+            seen(f.runner.poll(&mut plain).unwrap()),
+            vec![
+                json!(["message_started", "reply", "live-1", null]),
+                json!(["text_delta", "reply", null, "Hello"]),
+                json!(["message_finished", "reply", null, null]),
+            ]
+        );
+    }
 
     fn part(source: &str, seq: u64, text: &str) -> Value {
         json!({"type":"message.part.updated","_source":{"id":source,"seq":seq},
@@ -1248,7 +1551,7 @@ mod display_state_tests {
             shown.push_str(frame["delta"].as_str().unwrap());
         }
         assert_eq!(shown, "Tides make");
-        assert_eq!(state.replay()[1]["delta"], "Tides make");
+        assert_eq!(state.replay(false)[1]["delta"], "Tides make");
         // A session that doesn't render tags shows the model's text as written.
         let mut raw = DisplayState::default();
         let mut frames = raw.sender.subscribe();

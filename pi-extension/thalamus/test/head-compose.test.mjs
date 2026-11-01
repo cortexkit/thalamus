@@ -7,8 +7,8 @@ const SESSION = "pi-session";
 
 // A connector that records every module call. Watches wait until a reply is
 // offered, the way the module holds an unchanged watch as a long poll.
-function connector({ claim = "handed", opened = {}, toolReply } = {}) {
-  const calls = { batch: [], claim: [], landed: [], state: [], tool: [], events: [] };
+function connector({ claim = "handed", opened = {}, toolReply, eventsDelayMs = 0 } = {}) {
+  const calls = { batch: [], claim: [], landed: [], state: [], tool: [], events: [], order: [] };
   const waiters = [];
   const replies = [];
   let closed = false;
@@ -25,6 +25,7 @@ function connector({ claim = "handed", opened = {}, toolReply } = {}) {
       cancelTool: async () => ({}),
       batch: async (request) => {
         calls.batch.push(request);
+        for (const envelope of request.messages) calls.order.push(`entry ${envelope.message.id}`);
         return { accepted: true, assigned: request.messages.map((envelope, index) => ({ mid: envelope.message.id, ordinal: calls.batch.flatMap((batch) => batch.messages).length - request.messages.length + index })) };
       },
       chunk: async () => ({ accepted: true }),
@@ -33,7 +34,14 @@ function connector({ claim = "handed", opened = {}, toolReply } = {}) {
       claim: async (payload) => { calls.claim.push(payload.id); return { claim }; },
       landed: async (payload) => { calls.landed.push(payload); return {}; },
       state: async (payload) => { calls.state.push(payload.state); return {}; },
-      events: async (payload) => { calls.events.push(...payload.batch); return { accepted: true }; },
+      events: async (payload) => {
+        await new Promise((resolve) => setTimeout(resolve, eventsDelayMs));
+        calls.events.push(...payload.batch);
+        for (const frame of payload.batch) {
+          if (frame.kind === "control") calls.order.push(`${frame.event.type} ${frame.event.mid}`);
+        }
+        return { accepted: true };
+      },
       close() { closed = true; },
     },
   };
@@ -94,6 +102,19 @@ test("a turn's lifecycle reaches the module named by the entries Pi stored", asy
     "message_started entry-2", "message_finished entry-2"]);
   assert.equal(pi.module.calls.events.some((frame) => /^run_/.test(frame.event.type)), false,
     "runs are the runner's to report");
+  assert.deepEqual(pi.errors, []);
+});
+
+test("a turn's lifecycle reaches the module before the entries that store it", async (t) => {
+  // A slow events post: without the flush the window's batch would overtake it, and
+  // the runner would end the run before readers saw the reply's lifecycle.
+  const pi = await managedPi(t, { module: connector({ eventsDelayMs: 40 }) });
+  pi.start("hello");
+  await pi.idle();
+  await until(() => pi.module.calls.order.includes("entry entry-2")
+    && pi.module.calls.order.includes("message_finished entry-2"), "the reply's entry and lifecycle");
+  const order = pi.module.calls.order;
+  assert.ok(order.indexOf("message_finished entry-2") < order.indexOf("entry entry-2"), JSON.stringify(order));
   assert.deepEqual(pi.errors, []);
 });
 
