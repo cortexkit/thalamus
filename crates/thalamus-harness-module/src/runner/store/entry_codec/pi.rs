@@ -124,6 +124,19 @@ impl EntryCodec for Pi {
         })
     }
 
+    fn tool_call_at(&self, value: &Value, position: usize) -> Option<super::ToolCallRef> {
+        let block = value["message"]["content"]
+            .as_array()?
+            .iter()
+            .filter(|block| block["type"] == "toolCall")
+            .nth(position)?;
+        Some(super::ToolCallRef {
+            name: block["name"].as_str()?.to_owned(),
+            input: block.get("arguments")?.clone(),
+            call_key: None,
+        })
+    }
+
     fn exposed(&self, value: &Value, tag_rendered: bool) -> Value {
         pi::exposed(value, tag_rendered)
     }

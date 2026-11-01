@@ -2284,6 +2284,30 @@ impl Runner {
         if released > 0 || kept > 0 {
             tracing::info!(target: "runner", session = session_ref, released, kept, "held message bodies checked against the harness's store");
         }
+        // Call records from before calls stopped keeping their arguments drop them the
+        // same way, once the harness holds the call's message with the same arguments.
+        let (mut released, mut kept, mut after) = (0, 0, None);
+        loop {
+            match self.store.write(session_ref, |tx| {
+                tx.release_call_args(codec, after.take(), 256)
+            }) {
+                Ok(batch) => {
+                    released += batch.released;
+                    kept += batch.kept;
+                    match batch.next {
+                        Some(next) => after = Some(next),
+                        None => break,
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(target: "runner", session = session_ref, %error, "releasing held call arguments will retry");
+                    return;
+                }
+            }
+        }
+        if released > 0 || kept > 0 {
+            tracing::info!(target: "runner", session = session_ref, released, kept, "held call arguments checked against the harness's store");
+        }
         // A harness that may report a message before storing it (Pi) leaves new bodies
         // held at intake, so its sessions are checked again on every sweep. The held
         // index keeps that check to the rows still held.

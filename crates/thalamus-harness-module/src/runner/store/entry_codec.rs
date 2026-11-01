@@ -29,6 +29,10 @@ pub(crate) trait EntryCodec: Sync {
     /// and its stable call key where the harness has one. `None` when the message holds
     /// no such call.
     fn tool_call(&self, value: &Value, call: &str) -> Option<ToolCallRef>;
+    /// The tool call at `position` among this stored message's tool calls, in the
+    /// order the message holds them. A run's call records name their call this way,
+    /// never by the model's call id, which another step may reuse.
+    fn tool_call_at(&self, value: &Value, position: usize) -> Option<ToolCallRef>;
 }
 
 /// A tool call as a stored message holds it, for describing live tool events.

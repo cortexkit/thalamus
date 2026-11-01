@@ -167,29 +167,63 @@ impl Runner {
             .limit
             .unwrap_or(super::read::DEFAULT_LIMIT)
             .min(super::read::MAX_LIMIT) as usize;
+        // A call in a numbered message keeps no arguments in its record: they are rebuilt
+        // from that message in the harness's store, under the same digest check as a read
+        // of it, by the call's position among the message's tool calls, never by the
+        // model's call id, which another step may reuse. If any such message is gone or
+        // changed, the whole page is refused `served_bytes_changed`, naming the first one
+        // in page order: never a partial page, never a call with missing arguments. A
+        // record from an older build that has no part id gets it the same way.
+        let places = self
+            .store
+            .snapshot(&session_ref, |tx| tx.call_places(&run.run_id))?;
+        let page = start..(start + limit).min(run.calls.len());
+        let wanted: Vec<&str> = page
+            .clone()
+            .filter(|&i| run.calls[i].args.is_null() || run.calls[i].call_key.is_none())
+            .filter_map(|i| places.get(i).map(|(mid, _)| mid.as_str()))
+            .collect();
+        let messages = if wanted.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            self.store.snapshot(&session_ref, |tx| {
+                tx.call_messages(&session.lineage, &wanted)
+            })?
+        };
+        let codec = store::entry_codec::for_session(&session)
+            .map_err(|_| Refusal::transient("the session's harness has no entry codec"))?;
         let mut picked = Vec::new();
         let mut bytes = 0;
-        for call in run.calls.iter().skip(start).take(limit) {
+        for (index, call) in page.map(|i| (i, &run.calls[i])) {
             let mut call = call.clone();
-            // A run's call record from an older build has no part id. Recover it from
-            // the stored message entry that holds the call, never from the model's
-            // call id, which may also name a call in a different step.
-            if call.call_key.is_none() {
-                call.call_key = self.store.snapshot(&session_ref, |tx| {
-                    let Some(entry) = tx.entry_at(&session.lineage, call.ordinal)? else {
-                        return Ok(None);
-                    };
-                    let value: Value = serde_json::from_str(&entry.raw)
-                        .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                    Ok(value["parts"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|p| p["type"] == "tool")
-                        .nth(call.position.unwrap_or(0) as usize)
-                        .and_then(super::call_identity::key)
-                        .map(str::to_owned))
-                })?;
+            if call.args.is_null() || call.call_key.is_none() {
+                let held = places.get(index).and_then(|(mid, position)| {
+                    messages
+                        .get(mid)
+                        .and_then(Option::as_ref)
+                        .and_then(|message| codec.tool_call_at(message, *position as usize))
+                });
+                match held {
+                    Some(held) => {
+                        if call.args.is_null() {
+                            call.args = held.input;
+                        }
+                        if call.call_key.is_none() {
+                            call.call_key = held.call_key;
+                        }
+                    }
+                    None if call.args.is_null() => {
+                        let mid = places.get(index).map(|(mid, _)| mid.clone());
+                        tracing::warn!(target: "runner", session = %session_ref, mid = ?mid,
+                            "a call's message is gone or changed in the harness's store; refusing its run's calls");
+                        return Err(Refusal::new(
+                            "served_bytes_changed",
+                            "the harness no longer holds the message as served",
+                            Some(json!({"mid": mid})),
+                        ));
+                    }
+                    None => {}
+                }
             }
             let size = serde_json::to_vec(&call).expect("call is JSON").len();
             if !picked.is_empty() && bytes + size > MAX_BYTES_DEFAULT as usize {

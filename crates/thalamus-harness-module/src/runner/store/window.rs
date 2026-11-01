@@ -1508,6 +1508,117 @@ mod tests {
         assert_eq!(refused.detail, Some(json!({"mid": "m-reply"})));
     }
 
+    /// A call in a numbered message keeps no arguments in its record: they are rebuilt
+    /// from that message in the harness's store, digest-checked, by the call's
+    /// position. A message the harness no longer holds rebuilds to nothing, which
+    /// `run.tool_calls` refuses by name.
+    #[tokio::test]
+    async fn a_numbered_call_keeps_no_arguments_and_rebuilds_them_from_the_harness() {
+        let (f, s) = setup().await;
+        let dir = tempfile::tempdir().unwrap();
+        let user = hosted("m-user", "user", "list files");
+        let mut reply = hosted("m-tool", "assistant", "");
+        reply["parts"] = json!([{"id":"part-call","sessionID":"ses_hosted","messageID":"m-tool","type":"tool",
+            "tool":"bash","callID":"call-1","state":{"status":"completed","input":{"command":"ls"},"output":"a b"}}]);
+        let (database, harness) = super::super::harness_content::test_database(
+            dir.path(),
+            "ses_hosted",
+            &[user.clone(), reply.clone()],
+        );
+        let locator = super::super::harness_content::ContentLocator::Opencode {
+            database,
+            session: "ses_hosted".into(),
+        };
+        f.runner
+            .store
+            .write(&s.key, |tx| tx.put_content_locator(&locator))
+            .unwrap();
+        ingest(&f.runner.store, &s, &[user, reply], None);
+        let call = cortexkit_role_llm_runner::tool_calls::RunToolCall::new(
+            "call-1",
+            "bash",
+            json!({"command":"ls"}),
+            "succeeded",
+            1,
+        )
+        .with_position(0);
+        let stored: Value = f
+            .runner
+            .store
+            .write(&s.key, |tx| {
+                tx.upsert_call("run-x", "m-tool", &call)?;
+                tx.tx.query_row(
+                    "SELECT record FROM harness_runner_call WHERE session_ref=?1 AND run_id='run-x'",
+                    params![s.key],
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .map(|raw| serde_json::from_str(&raw).unwrap())
+            .unwrap();
+        assert_eq!(stored["args"], Value::Null, "{stored}");
+        let codec = super::super::entry_codec::for_session(&s).unwrap();
+        let rebuilt = |store: &Store| {
+            store
+                .snapshot(&s.key, |tx| tx.call_messages(&s.lineage, &["m-tool"]))
+                .unwrap()
+                .remove("m-tool")
+                .unwrap()
+        };
+        let message = rebuilt(&f.runner.store).expect("the harness holds the call's message");
+        assert_eq!(
+            codec.tool_call_at(&message, 0).unwrap().input,
+            json!({"command":"ls"})
+        );
+
+        // Records an older build wrote still hold their arguments. Those the harness holds
+        // the same way are released; one that differs is kept.
+        f.runner
+            .store
+            .write(&s.key, |tx| {
+                for (run, args) in [("run-old", json!({"command":"ls"})), ("run-other", json!({"command":"rm"}))] {
+                    let record = json!({"tool_call_id":"call-1","name":"bash","args":args,
+                        "outcome":"succeeded","ordinal":1,"position":0});
+                    tx.tx.execute(
+                        "INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record) VALUES (?1,?2,0,'m-tool',0,'call-1','succeeded',?3)",
+                        params![s.key, run, record.to_string()],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let batch = f
+            .runner
+            .store
+            .write(&s.key, |tx| tx.release_call_args(codec, None, 256))
+            .unwrap();
+        assert_eq!((batch.released, batch.kept, batch.next), (1, 1, None));
+        let held: Vec<(String, bool)> = f
+            .runner
+            .store
+            .snapshot(&s.key, |tx| {
+                tx.tx
+                    .prepare("SELECT run_id, json_type(record,'$.args')='null' FROM harness_runner_call WHERE session_ref=?1 AND run_id IN ('run-old','run-other') ORDER BY run_id")?
+                    .query_map(params![s.key], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .unwrap();
+        assert_eq!(
+            held,
+            vec![("run-old".into(), true), ("run-other".into(), false)]
+        );
+
+        harness
+            .execute("DELETE FROM part WHERE message_id='m-tool'", [])
+            .unwrap();
+        harness
+            .execute("DELETE FROM message WHERE id='m-tool'", [])
+            .unwrap();
+        assert!(
+            rebuilt(&f.runner.store).is_none(),
+            "a deleted message still rebuilt"
+        );
+    }
+
     #[tokio::test]
     async fn held_bodies_the_harness_stores_the_same_way_are_released() {
         let (f, s) = setup().await;

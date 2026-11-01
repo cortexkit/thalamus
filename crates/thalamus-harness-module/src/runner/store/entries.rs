@@ -293,6 +293,48 @@ impl Tx<'_> {
         Ok(entries)
     }
 
+    /// The numbered messages that hold a run's calls, rebuilt from the harness's store
+    /// and digest-checked like any read, keyed by id. A message the harness no longer
+    /// holds, or whose rebuild no longer matches, maps to `None`; the caller refuses it.
+    pub(crate) fn call_messages(
+        &self,
+        lineage: &str,
+        mids: &[&str],
+    ) -> rusqlite::Result<std::collections::HashMap<String, Option<serde_json::Value>>> {
+        let mut messages = std::collections::HashMap::new();
+        for &mid in mids {
+            if messages.contains_key(mid) {
+                continue;
+            }
+            // Looking the entry up may already read it from the harness, so a gone or
+            // changed message can surface from either step.
+            let rebuilt = match self
+                .entry_by_mid(lineage, mid)
+                .and_then(|entry| self.hydrate_one(entry))
+            {
+                Ok(Some(entry)) => Some(
+                    serde_json::from_str(&entry.raw)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+                ),
+                Ok(None) => None,
+                Err(rusqlite::Error::ToSqlConversionFailure(error))
+                    if matches!(
+                        error.downcast_ref::<EntryError>(),
+                        Some(
+                            EntryError::ContentMissing { .. }
+                                | EntryError::ServedBytesChanged { .. }
+                        )
+                    ) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            messages.insert(mid.to_owned(), rebuilt);
+        }
+        Ok(messages)
+    }
+
     /// [`Self::hydrate`] for one entry.
     pub(crate) fn hydrate_one(&self, entry: Option<Entry>) -> rusqlite::Result<Option<Entry>> {
         match entry {

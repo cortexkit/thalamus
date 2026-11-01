@@ -181,7 +181,15 @@ impl Tx<'_> {
                 written(Kind::Call);
             }
             for (slot, call) in calls.iter().enumerate() {
-                let mid=self.tx.query_row("SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",params![self.session_ref,value["lineage"].as_str(),call["ordinal"].as_u64()],|row| row.get::<_,String>(0)).optional()?.or_else(|| old.get(&slot).cloned()).unwrap_or_else(|| format!("legacy:{id}:{slot}"));
+                let numbered=self.tx.query_row("SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",params![self.session_ref,value["lineage"].as_str(),call["ordinal"].as_u64()],|row| row.get::<_,String>(0)).optional()?;
+                let call = &if numbered.is_some() {
+                    stored_call(call)
+                } else {
+                    call.clone()
+                };
+                let mid = numbered
+                    .or_else(|| old.get(&slot).cloned())
+                    .unwrap_or_else(|| format!("legacy:{id}:{slot}"));
                 let position = call["position"].as_u64().unwrap_or(slot as u64);
                 encoded(Kind::Call);
                 self.tx.execute("INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![self.session_ref,id,slot,mid,position,call["tool_call_id"].as_str().unwrap_or_default(),call["outcome"].as_str().unwrap_or("pending"),encode(call)?])?;
@@ -423,6 +431,88 @@ impl Tx<'_> {
         Ok(false)
     }
 
+    /// Where each of a run's calls sits, in slot order: the message that holds it and
+    /// its position among that message's tool calls.
+    pub(crate) fn call_places(&self, run_id: &str) -> rusqlite::Result<Vec<(String, u32)>> {
+        self.tx
+            .prepare("SELECT native_mid, position FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2 ORDER BY slot")?
+            .query_map(params![self.session_ref, run_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+    }
+
+    /// One page of call records that still hold their arguments, in (run, slot) order.
+    /// A record whose numbered message the harness holds, digest-checked, with the
+    /// same arguments at the call's position drops them; the rest keep them. Records
+    /// written before calls stopped keeping arguments are released this way.
+    pub(crate) fn release_call_args(
+        &self,
+        codec: &dyn super::entry_codec::EntryCodec,
+        after: Option<(String, u64)>,
+        limit: usize,
+    ) -> rusqlite::Result<super::entries::Released> {
+        let (run, slot) = after.unwrap_or_default();
+        let rows: Vec<(String, u64, String, u32, String)> = self
+            .tx
+            .prepare(
+                "SELECT run_id, slot, native_mid, position, record FROM harness_runner_call
+                 WHERE session_ref=?1 AND COALESCE(json_type(record,'$.args'),'null') <> 'null'
+                   AND (run_id, slot) > (?2, ?3)
+                 ORDER BY run_id, slot LIMIT ?4",
+            )?
+            .query_map(params![self.session_ref, run, slot, limit as i64], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let next = (rows.len() == limit)
+            .then(|| rows.last().map(|row| (row.0.clone(), row.1)))
+            .flatten();
+        let (mut released, mut kept) = (0, 0);
+        for (run_id, slot, mid, position, raw) in rows {
+            let lineage: Option<String> = self
+                .tx
+                .query_row(
+                    "SELECT lineage FROM harness_runner_entry WHERE session_ref=?1 AND mid=?2 LIMIT 1",
+                    params![self.session_ref, mid],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let held = match lineage {
+                Some(lineage) => self
+                    .call_messages(&lineage, &[mid.as_str()])?
+                    .remove(&mid)
+                    .flatten(),
+                None => None,
+            };
+            let mut record: Value = parse(&raw, Kind::Call)?;
+            let same = held
+                .as_ref()
+                .and_then(|message| codec.tool_call_at(message, position as usize))
+                .is_some_and(|call| call.input == record["args"]);
+            if !same {
+                kept += 1;
+                continue;
+            }
+            record["args"] = Value::Null;
+            self.tx.execute(
+                "UPDATE harness_runner_call SET record=?4 WHERE session_ref=?1 AND run_id=?2 AND slot=?3",
+                params![self.session_ref, run_id, slot, encode(&record)?],
+            )?;
+            written(Kind::Call);
+            released += 1;
+        }
+        Ok(super::entries::Released {
+            next,
+            released,
+            kept,
+        })
+    }
+
     pub(crate) fn upsert_call(
         &self,
         id: &str,
@@ -436,7 +526,14 @@ impl Tx<'_> {
         }
         let slot=match &old { Some((slot,_)) => *slot, None => self.tx.query_row("SELECT COALESCE(MAX(slot)+1,0) FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2",params![self.session_ref,id],|row| row.get(0))? };
         encoded(Kind::Call);
-        self.tx.execute("INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(session_ref,run_id,slot) DO UPDATE SET native_mid=excluded.native_mid,position=excluded.position,tool_call_id=excluded.tool_call_id,outcome=excluded.outcome,record=excluded.record",params![self.session_ref,id,slot,mid,position,call.tool_call_id,call.outcome,encode(call)?])?;
+        let call_record = serde_json::to_value(call)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let call_record = if self.message_assignment(mid)?.is_some() {
+            stored_call(&call_record)
+        } else {
+            call_record
+        };
+        self.tx.execute("INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(session_ref,run_id,slot) DO UPDATE SET native_mid=excluded.native_mid,position=excluded.position,tool_call_id=excluded.tool_call_id,outcome=excluded.outcome,record=excluded.record",params![self.session_ref,id,slot,mid,position,call.tool_call_id,call.outcome,encode(&call_record)?])?;
         written(Kind::Call);
         Ok(
             !matches!(call.outcome.as_str(), "pending" | "indeterminate")
@@ -710,4 +807,16 @@ pub(crate) struct HostAck {
     pub digest: String,
     /// The native id of the message's last part, in the order the harness sent them.
     pub last_part_id: Option<String>,
+}
+
+/// A call record for a numbered message, as the runner stores it: everything but the
+/// call's arguments, which the harness already stores in that message. `run.tool_calls`
+/// rebuilds them from there under the message's digest check. A call whose message
+/// isn't numbered yet, one still being written, keeps its arguments until it is.
+fn stored_call(call: &Value) -> Value {
+    let mut call = call.clone();
+    if let Some(record) = call.as_object_mut() {
+        record.insert("args".into(), Value::Null);
+    }
+    call
 }

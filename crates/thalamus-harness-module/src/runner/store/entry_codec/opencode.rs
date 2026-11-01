@@ -79,6 +79,19 @@ impl EntryCodec for OpenCode {
         })
     }
 
+    fn tool_call_at(&self, message: &Value, position: usize) -> Option<super::ToolCallRef> {
+        let part = message["parts"]
+            .as_array()?
+            .iter()
+            .filter(|part| part["type"] == "tool")
+            .nth(position)?;
+        Some(super::ToolCallRef {
+            name: part["tool"].as_str()?.to_owned(),
+            input: part["state"].get("input")?.clone(),
+            call_key: crate::runner::call_identity::key(part).map(str::to_owned),
+        })
+    }
+
     fn exposed(&self, message: &Value, tag_rendered: bool) -> Value {
         crate::compaction::opencode::exposed(message, tag_rendered)
             .unwrap_or_else(|| message.clone())
