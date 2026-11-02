@@ -1,0 +1,54 @@
+//! Host messages as entries of the compaction contract's neutral part model (Magic
+//! Context's spec 1, W4): one module per host that maps the messages it stores to
+//! contract `Entry` values.
+//!
+//! Every host message on the session's active path is an entry, except the host's own
+//! compaction markers. An entry holds only what the model is sent: a host message the
+//! model never sees (a dead step, an errored step) is still an entry, with no parts, so
+//! ordinals stay final the moment a row appears. Tool calls and their results are one
+//! `tool` part at the call's position.
+//!
+//! Some facts are the runner's, not the host's: which module's send delivered a user
+//! message, which view an assistant step was generated under, and the sends delivered
+//! with a tool result. They come in through [`Known`].
+
+use std::collections::HashMap;
+
+use ck_contract_draft::part::Delivered;
+use ck_contract_draft::read::{entry_digest, Entry, NoticeOrigin};
+use ck_contract_draft::view::AppliedView;
+
+pub mod opencode1;
+pub mod pi;
+
+/// What the runner records about a session's messages that the host does not store.
+#[derive(Clone, Debug, Default)]
+pub struct Known {
+    /// For a user-role message a module's send delivered, by message id: the sending
+    /// module and the template it was rendered from.
+    pub notices: HashMap<String, NoticeOrigin>,
+    /// For an assistant message, by message id: the view applied to the request that
+    /// produced it.
+    pub generated_under: HashMap<String, AppliedView>,
+    /// Sends delivered with a tool result, by the call's id, in delivery order.
+    pub delivered: HashMap<String, Vec<Delivered>>,
+}
+
+/// A host message that can't be mapped: the session's transcript can't be read as
+/// entries until it is fixed or the session is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unreadable {
+    /// The message's id, or its position when it has none.
+    pub message: String,
+    pub reason: &'static str,
+}
+
+/// Number the parts of `entries`, the entries after the latest marker's cut in
+/// transcript order, from that marker's `checkpoint` (contract T1), and recompute each
+/// entry's checksum, which covers its parts' numbers.
+pub fn number(checkpoint: u64, entries: &mut [Entry]) {
+    compaction_view::tags::assign_tags(checkpoint, entries);
+    for entry in entries.iter_mut() {
+        entry.digest = entry_digest(entry.role, entry.notice.as_ref(), &entry.parts);
+    }
+}

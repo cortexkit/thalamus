@@ -257,6 +257,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ck-contract-draft"
+version = "0.8.0-draft.1"
+source = "git+https://github.com/cortexkit/magic-context.git?rev=26dcdc5fb3f43f15e77869e7845b2ed8d7c849a8#26dcdc5fb3f43f15e77869e7845b2ed8d7c849a8"
+dependencies = [
+ "cortexkit-role-llm-runner",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -355,6 +366,16 @@ dependencies = [
  "subc-protocol",
  "subc-transport",
  "tokio",
+]
+
+[[package]]
+name = "cortexkit-compaction-view"
+version = "0.1.0"
+source = "git+https://github.com/cortexkit/magic-context.git?rev=26dcdc5fb3f43f15e77869e7845b2ed8d7c849a8#26dcdc5fb3f43f15e77869e7845b2ed8d7c849a8"
+dependencies = [
+ "ck-contract-draft",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1922,6 +1943,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_repr"
 version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2297,9 +2329,11 @@ dependencies = [
  "async-trait",
  "base64",
  "bytes",
+ "ck-contract-draft",
  "cortexkit-agent-identity",
  "cortexkit-bus-naming",
  "cortexkit-bus-nats",
+ "cortexkit-compaction-view",
  "cortexkit-log",
  "cortexkit-paths",
  "cortexkit-project-identity",

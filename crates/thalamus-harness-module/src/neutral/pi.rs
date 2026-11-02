@@ -1,0 +1,243 @@
+//! Pi's journal rows as contract entries (Magic Context's spec 1, W4.2).
+//!
+//! The rows are served rows, already carrying any `context_edit` on the active path
+//! (llm-runner's `pi_served_body`), in active-path order. Every `message` row is an
+//! entry, and so are an extension message (`custom_message`) and a branch summary, which
+//! Pi sends the model as user text. A `compaction` row is Pi's marker, and control rows
+//! (model and thinking-level changes, context edits, labels) are not entries.
+//!
+//! Pi stores a tool's result in its own `toolResult` row after the assistant row that
+//! called it. That row is an entry with no parts: its result is folded into the call's
+//! tool part (contract P3), which stays `running` until the result row is stored.
+//! Content blocks come from llm-runner's Pi projection, so a shell run and a branch
+//! summary carry the text Pi sends for them.
+
+use std::collections::HashMap;
+
+use ck_contract_draft::part::{
+    Attachment, AttachmentItem, FileMedia, Opaque, OutputFormat, Part, PartBody, Seal, ToolPart,
+    ToolStatus,
+};
+use ck_contract_draft::read::{entry_digest, Entry, Role, StepUsage};
+use serde_json::Value;
+
+use super::{Known, Unreadable};
+use crate::compaction::pi as journal;
+
+/// Map `rows`, a session's served rows on Pi's active path in order, to entries. The
+/// first entry takes ordinal `first_ordinal`. Parts carry no numbers yet (see
+/// [`super::number`]).
+pub fn entries(
+    rows: &[Value],
+    first_ordinal: u64,
+    known: &Known,
+) -> Result<Vec<Entry>, Unreadable> {
+    let results: HashMap<&str, &Value> = rows
+        .iter()
+        .filter(|row| journal::role(row) == Some("toolResult"))
+        .filter_map(|row| Some((row["message"]["toolCallId"].as_str()?, &row["message"])))
+        .collect();
+    let mut out = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let Some(host_role) = journal::role(row) else {
+            continue;
+        };
+        let mid = row["id"].as_str().ok_or_else(|| Unreadable {
+            message: format!("#{index}"),
+            reason: "row has no id",
+        })?;
+        let unreadable = |reason| Unreadable {
+            message: mid.to_owned(),
+            reason,
+        };
+        let role = match host_role {
+            "assistant" => Role::Assistant,
+            "system" => Role::System,
+            "user" | "toolResult" | "custom" | "branchSummary" | "bashExecution" => Role::User,
+            _ => return Err(unreadable("row has a role Pi doesn't send")),
+        };
+        let written_at = row["timestamp"]
+            .as_str()
+            .and_then(|stamp| async_nats::datetime::parse_rfc3339(stamp).ok())
+            .and_then(|stamp| {
+                u64::try_from(stamp.unix_timestamp_nanos().div_euclid(1_000_000)).ok()
+            })
+            .ok_or_else(|| unreadable("row has no readable timestamp"))?;
+        let parts = if host_role == "toolResult" {
+            Vec::new()
+        } else {
+            let blocks = journal::parts(row).map_err(|_| unreadable("row content is malformed"))?;
+            blocks
+                .iter()
+                .map(|(key, block)| part(role, key, block, &results, known))
+                .collect()
+        };
+        let notice = match role {
+            Role::User => known.notices.get(mid).cloned(),
+            _ => None,
+        };
+        let (usage, generated_under) = match role {
+            Role::Assistant => (
+                usage(&row["message"]),
+                known.generated_under.get(mid).cloned(),
+            ),
+            _ => (None, None),
+        };
+        out.push(Entry {
+            ordinal: first_ordinal + out.len() as u64,
+            mid: mid.to_owned(),
+            role,
+            digest: entry_digest(role, notice.as_ref(), &parts),
+            notice,
+            written_at,
+            parts,
+            usage,
+            generated_under,
+        });
+    }
+    Ok(out)
+}
+
+fn part(
+    role: Role,
+    key: &str,
+    block: &Value,
+    results: &HashMap<&str, &Value>,
+    known: &Known,
+) -> Part {
+    let text = |text: &str| PartBody::Text {
+        text: if role == Role::Assistant {
+            compaction_view::clean::clean_reply(text).text
+        } else {
+            text.to_owned()
+        },
+    };
+    if let Some(string) = block.as_str() {
+        return Part::new(key, None, Seal::None, text(string));
+    }
+    let (id, seal, body) = match block["type"].as_str().unwrap_or_default() {
+        "text" => (
+            key.to_owned(),
+            Seal::None,
+            text(block["text"].as_str().unwrap_or_default()),
+        ),
+        "image" => (key.to_owned(), Seal::None, PartBody::File(image(block))),
+        "thinking" => {
+            let visible = block["thinking"].as_str().unwrap_or_default();
+            let signed = block["thinkingSignature"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+                || block["redacted"] == true;
+            (
+                key.to_owned(),
+                if signed { Seal::Signed } else { Seal::None },
+                PartBody::Reasoning {
+                    text: (!visible.is_empty()).then(|| visible.to_owned()),
+                    text_bytes: Some(visible.len() as u64),
+                },
+            )
+        }
+        "toolCall" => {
+            let call_id = block["id"].as_str().unwrap_or(key).to_owned();
+            let tool = tool(block, results.get(call_id.as_str()).copied(), known);
+            (call_id, Seal::None, PartBody::Tool(tool))
+        }
+        other => (
+            key.to_owned(),
+            Seal::None,
+            PartBody::Opaque(Opaque {
+                provider_kind: format!("pi.{other}"),
+                size: None,
+            }),
+        ),
+    };
+    Part::new(id, None, seal, body)
+}
+
+/// A tool call with its result, from the `toolResult` row Pi stored for it, when there
+/// is one yet. Pi sends the result's text blocks and images; the text blocks are joined
+/// into the output with a newline between them.
+fn tool(call: &Value, result: Option<&Value>, known: &Known) -> ToolPart {
+    let call_id = call["id"].as_str().unwrap_or_default().to_owned();
+    let (status, output, attachments) = match result {
+        None => (ToolStatus::Running, None, Vec::new()),
+        Some(result) => {
+            let blocks = result["content"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let output = match &result["content"] {
+                Value::String(text) => text.clone(),
+                _ => blocks
+                    .iter()
+                    .filter(|block| block["type"] == "text")
+                    .filter_map(|block| block["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            };
+            let attachments = blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, block)| block["type"] == "image")
+                .map(|(index, block)| Attachment {
+                    id: index.to_string(),
+                    item: AttachmentItem::File(image(block)),
+                })
+                .collect();
+            let status = if result["isError"] == true {
+                ToolStatus::Error
+            } else {
+                ToolStatus::Completed
+            };
+            (status, Some(output), attachments)
+        }
+    };
+    ToolPart {
+        name: call["name"].as_str().unwrap_or_default().to_owned(),
+        input: call["arguments"].clone(),
+        provider_executed: false,
+        status,
+        output_bytes: output.as_ref().map(|text| text.len() as u64),
+        output,
+        output_format: OutputFormat::Text,
+        attachments,
+        approval: None,
+        delivered: known.delivered.get(&call_id).cloned().unwrap_or_default(),
+        call_id,
+    }
+}
+
+/// An image block, which Pi carries as base64 bytes.
+fn image(block: &Value) -> FileMedia {
+    let data = block["data"].as_str().unwrap_or_default();
+    let padding = data.bytes().rev().take_while(|&b| b == b'=').count() as u64;
+    let size = (data.len() as u64 / 4 * 3).checked_sub(padding);
+    FileMedia::inline(block["mimeType"].as_str().unwrap_or_default(), size)
+}
+
+/// The counts Pi stored for an assistant step. Pi stores all four as 0 when the provider
+/// reported none, so all-zero counts are unknown (contract W3.7).
+fn usage(message: &Value) -> Option<StepUsage> {
+    let counts = &message["usage"];
+    let read = |key: &str| counts[key].as_u64().unwrap_or(0);
+    let (input, cache_read, cache_write, output) = (
+        read("input"),
+        read("cacheRead"),
+        read("cacheWrite"),
+        read("output"),
+    );
+    if input + cache_read + cache_write + output == 0 {
+        return None;
+    }
+    let known = |n: u64| Some(n).filter(|&n| n > 0);
+    Some(StepUsage {
+        prompt_tokens: known(input + cache_read + cache_write),
+        cache_read_tokens: known(cache_read),
+        cache_write_tokens: known(cache_write),
+        output_tokens: known(output),
+        reasoning_tokens: known(read("reasoning")),
+    })
+}
+
+#[cfg(test)]
+mod tests;

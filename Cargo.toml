@@ -104,6 +104,12 @@ broca-provider = { git = "https://github.com/cortexkit/broca.git", rev = "75959e
 cortexkit-anthropic-policy = "=0.1.0"
 cortexkit-claustrum-client = "=0.8.0"
 
+# The mode-3 compaction contract (Magic Context's spec 1, revision 5): its wire types and
+# the view library runners render with. Pinned to Magic Context's settled code until SUBC
+# publishes both to crates.io.
+ck-contract-draft = { git = "https://github.com/cortexkit/magic-context.git", rev = "26dcdc5fb3f43f15e77869e7845b2ed8d7c849a8" }
+cortexkit-compaction-view = { git = "https://github.com/cortexkit/magic-context.git", rev = "26dcdc5fb3f43f15e77869e7845b2ed8d7c849a8" }
+
 # Managed storage crates share a crates.io source so the daemon's HELLO_ACK
 # descriptor and the leased store opener use the same StorageDescriptor type.
 # cortexkit-store makes the store directory and its files owner-only, including existing
