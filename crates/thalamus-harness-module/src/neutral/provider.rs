@@ -1,0 +1,112 @@
+//! Calls a runner makes to its session's compaction provider: Setup, notices and rides,
+//! with what each failure means for the session (contract S1-S3, N1-N3, RD1-RD2).
+//!
+//! The route is the caller's: [`Route::call`] sends one request body on the session's
+//! provider route and returns the answer body, the provider's refusal, or a failure of
+//! the call itself (the route is down, the deadline passed, the daemon refused the
+//! frame). This module only encodes, decodes and decides.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use ck_contract_draft::notice::{NoticeAnswer, NoticeRequest};
+use ck_contract_draft::ops;
+use ck_contract_draft::ride::{RideAnswer, RideRequest};
+use ck_contract_draft::setup::{SetupAnswer, SetupRequest};
+use ck_contract_draft::view::View;
+use ck_contract_draft::wire::{codes, encode, Refusal};
+use serde::de::DeserializeOwned;
+
+/// How long a runner waits for a Setup or notice answer. Neither does work before
+/// answering: Setup carries no content (S2), and a notice is acknowledged at once (N1).
+pub const ANSWER_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Why a call has no answer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CallError {
+    /// The provider refused the request.
+    Refused(Refusal),
+    /// The call itself failed: no route, a timeout, or a frame the daemon refused.
+    Failed(String),
+}
+
+#[async_trait]
+pub trait Route: Send + Sync {
+    async fn call(&self, body: Vec<u8>, deadline: Duration) -> Result<Vec<u8>, CallError>;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SetupOutcome {
+    /// The provider manages the session from now on.
+    Ready,
+    /// The provider refused: the session keeps any view it renders with, and calls
+    /// Setup again at its next trigger. `unknown_preset` and `invalid_params` are a
+    /// configuration error or a bug, so they are logged, not retried until something
+    /// about the session changes.
+    Refused(Refusal),
+    /// No answer: the same as a refusal for the session, but worth retrying sooner.
+    Unavailable(String),
+}
+
+pub async fn setup(route: &dyn Route, request: &SetupRequest) -> SetupOutcome {
+    match answer::<SetupAnswer>(route, ops::COMPACTION_SETUP, request, ANSWER_DEADLINE).await {
+        Ok(SetupAnswer::Ready) => SetupOutcome::Ready,
+        Err(CallError::Refused(refusal)) => SetupOutcome::Refused(refusal),
+        Err(CallError::Failed(reason)) => SetupOutcome::Unavailable(reason),
+    }
+}
+
+/// The provider's answer to a notice, or `None` when it has none to give (refused or
+/// failed). A missed notice only delays the provider until the next one.
+pub async fn notice(route: &dyn Route, request: &NoticeRequest) -> Option<NoticeAnswer> {
+    match answer::<NoticeAnswer>(route, ops::COMPACTION_NOTICE, request, ANSWER_DEADLINE).await {
+        Ok(answer) => Some(answer),
+        // A provider that holds no Setup for the session says so as a refusal too.
+        Err(CallError::Refused(refusal)) if refusal.code == codes::UNKNOWN_SESSION => {
+            Some(NoticeAnswer::SetupRequired)
+        }
+        Err(_) => None,
+    }
+}
+
+/// What a ride brought back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RideOutcome {
+    /// A view to apply to the coming request; `None` means it goes out with the view
+    /// the runner already has, which is also what a late or failed answer means (RD2).
+    pub view: Option<View>,
+    /// The provider holds no Setup for the session: call it before the next notice.
+    pub setup_required: bool,
+}
+
+pub async fn ride(route: &dyn Route, request: &RideRequest) -> RideOutcome {
+    let deadline = Duration::from_millis(request.deadline_ms);
+    match answer::<RideAnswer>(route, ops::COMPACTION_RIDE, request, deadline).await {
+        Ok(RideAnswer::View { view }) => RideOutcome {
+            view: Some(view),
+            setup_required: false,
+        },
+        Ok(RideAnswer::Nothing) | Err(CallError::Failed(_)) => RideOutcome {
+            view: None,
+            setup_required: false,
+        },
+        Err(CallError::Refused(refusal)) => RideOutcome {
+            view: None,
+            setup_required: refusal.code == codes::UNKNOWN_SESSION,
+        },
+    }
+}
+
+async fn answer<A: DeserializeOwned>(
+    route: &dyn Route,
+    method: &str,
+    request: &impl serde::Serialize,
+    deadline: Duration,
+) -> Result<A, CallError> {
+    let body = route.call(encode(method, request), deadline).await?;
+    serde_json::from_slice(&body)
+        .map_err(|error| CallError::Failed(format!("{method} answer doesn't decode: {error}")))
+}
+
+#[cfg(test)]
+mod tests;

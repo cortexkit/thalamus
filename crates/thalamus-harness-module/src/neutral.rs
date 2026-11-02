@@ -23,6 +23,7 @@ pub mod notices;
 pub mod opencode1;
 pub mod pi;
 pub mod plan;
+pub mod provider;
 pub mod read;
 pub mod rides;
 pub mod setup;
