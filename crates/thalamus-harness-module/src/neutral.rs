@@ -22,6 +22,7 @@ use ck_contract_draft::view::AppliedView;
 pub mod opencode1;
 pub mod pi;
 pub mod plan;
+pub mod read;
 pub mod views;
 
 /// What the runner records about a session's messages that the host does not store.
