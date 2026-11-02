@@ -1,5 +1,8 @@
 //! OpenCode 1's stored messages (`{info, parts}`) as contract entries.
 //!
+//! Rule ids such as W5.4 or RD2 name rules of the compaction contract; the `neutral`
+//! module's doc says where they are defined.
+//!
 //! Which rows are entries, and which of their parts the model sees, follow OpenCode
 //! 1.18.35's own `filterCompacted` and `toModelMessagesEffect`
 //! (`packages/opencode/src/session/message-v2.ts`):

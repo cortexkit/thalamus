@@ -2,6 +2,9 @@
 //! library's plan over the session's numbered entries, plus what the extension needs to
 //! apply it to its own host messages without knowing how they map to contract parts.
 //!
+//! Rule ids such as W5.4 or RD2 name rules of the compaction contract; the `neutral`
+//! module's doc says where they are defined.
+//!
 //! The OpenCode plugin (`shim/plan.mjs`) and the Pi extension render from it. The
 //! library's plan lists only the parts a kept message keeps, so the extension can't tell
 //! a contract part the view dropped from a host part that isn't a contract part (a step

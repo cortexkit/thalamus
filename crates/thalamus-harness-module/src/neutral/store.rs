@@ -6,8 +6,9 @@
 //!
 //! The history-version floor is in a separate table that erasing a session's
 //! compaction state never touches: a session id must never serve a history version it
-//! served before, even after its data is discarded and it is moved in again, or apps
-//! holding its old pages would keep stale message numbers.
+//! served before, even after its data is discarded and the session is moved to this
+//! runner again under the same id (a session move re-imports it from its harness's own
+//! store), or apps holding its old pages would keep stale message numbers.
 
 use std::sync::Arc;
 

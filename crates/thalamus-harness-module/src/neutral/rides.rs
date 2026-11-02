@@ -1,5 +1,8 @@
 //! When a step asks its compaction provider for a view first (contract W5.3, RD1-RD6).
 //!
+//! Rule ids such as W5.4 or RD2 name rules of the compaction contract; the `neutral`
+//! module's doc says where they are defined.
+//!
 //! Before a model request that rewrites the provider's prompt cache anyway, or that
 //! would not fit the model's usable window, the runner calls `compaction.ride` with every
 //! cause that applies and waits up to a deadline. The causes are decided here from what
@@ -14,7 +17,7 @@ pub const DEADLINE_MS: u64 = 15_000;
 /// provider may first have to read the transcript.
 pub const COLD_DEADLINE_MS: u64 = 60_000;
 
-/// The causes our runners can detect, which Setup lists (RD5). They see every request
+/// The causes our runners can detect, which the session's compaction Setup lists (RD5). They see every request
 /// they send, its model, its system text and tools and its size, and the routing relay
 /// sees the account an auth plugin asked for. They can't see an auth plugin restart an
 /// OpenAI request chain, and they don't set a service tier, so `chain_reset` and

@@ -1,6 +1,9 @@
 //! Calls a runner makes to its session's compaction provider: Setup, notices and rides,
 //! with what each failure means for the session (contract S1-S3, N1-N3, RD1-RD2).
 //!
+//! Rule ids such as W5.4 or RD2 name rules of the compaction contract; the `neutral`
+//! module's doc says where they are defined.
+//!
 //! The route is the caller's: [`Route::call`] sends one request body on the session's
 //! provider route and returns the answer body, the provider's refusal, or a failure of
 //! the call itself (the route is down, the deadline passed, the daemon refused the

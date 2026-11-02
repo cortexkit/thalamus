@@ -1,5 +1,8 @@
 //! The notices a session owes its compaction provider (contract W5.2 and N1-N3).
 //!
+//! Rule ids such as W5.4 or RD2 name rules of the compaction contract; the `neutral`
+//! module's doc says where they are defined.
+//!
 //! After every durable change to the transcript the runner tells the provider where it
 //! stands, with the entries written since its last notice in compact form. Only one
 //! notice is in flight at a time: changes made while one is unanswered go into the next

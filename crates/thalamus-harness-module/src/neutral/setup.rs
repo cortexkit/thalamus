@@ -3,6 +3,9 @@
 //! route imposes, the ride causes it can detect, the view it applies and the newest
 //! entry.
 //!
+//! Rule ids such as W5.4 or RD2 name rules of the compaction contract; the `neutral`
+//! module's doc says where they are defined.
+//!
 //! A refused Setup never undoes a view: a session already rendering with a view keeps
 //! it and calls Setup again at its next trigger, and only a session with no view runs
 //! without compaction until then.

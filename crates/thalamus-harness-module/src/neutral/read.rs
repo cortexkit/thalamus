@@ -1,6 +1,9 @@
 //! `session.entries` (contract W5.4) over a session's numbered entries: the page a
 //! compaction provider reads, in full or compact form, with where the transcript and
 //! the applied view stand.
+//!
+//! Rule ids such as W5.4 or RD2 name rules of the compaction contract; the `neutral`
+//! module's doc says where they are defined.
 
 use std::collections::BTreeSet;
 

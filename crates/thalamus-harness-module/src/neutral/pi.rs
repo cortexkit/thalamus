@@ -1,5 +1,8 @@
 //! Pi's journal rows as contract entries (W4.2).
 //!
+//! Rule ids such as W5.4 or RD2 name rules of the compaction contract; the `neutral`
+//! module's doc says where they are defined.
+//!
 //! The rows are served rows, already carrying any `context_edit` on the active path
 //! (llm-runner's `pi_served_body`), in active-path order. Every `message` row is an
 //! entry, and so are an extension message (`custom_message`) and a branch summary, which

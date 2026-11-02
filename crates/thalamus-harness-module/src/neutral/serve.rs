@@ -2,6 +2,9 @@
 //! `compaction-runner/v1` route: `session.entries`, `session.apply_view` and
 //! `session.applied_view` (contract W5.4-W5.6).
 //!
+//! Rule ids such as W5.4 or RD2 name rules of the compaction contract; the `neutral`
+//! module's doc says where they are defined.
+//!
 //! The route is bound to one session, and only that session's recorded provider is
 //! admitted to it; the caller checks both before calling [`serve`]. Here a request is
 //! decoded, answered from the session's entries and stored state, and refused by name

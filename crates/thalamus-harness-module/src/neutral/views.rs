@@ -1,6 +1,9 @@
-//! The views a session holds under the mode-3 compaction contract (A7 and W6): the one
+//! The views a session holds under the compaction contract (A7 and W6): the one
 //! the runner renders with now, and a newer one the provider handed over that waits for
 //! the next step boundary.
+//!
+//! Rule ids such as W5.4 or RD2 name rules of the compaction contract; the `neutral`
+//! module's doc says where they are defined.
 //!
 //! A view is checked when it arrives (W6.4), with the view library the provider uses,
 //! so both sides agree on what the model sees. It is checked again when it comes to

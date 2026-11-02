@@ -1,4 +1,4 @@
-//! Host messages as entries of the mode-3 compaction contract's neutral part model: one
+//! Host messages as entries of the compaction contract's neutral part model: one
 //! module per host that maps the messages it stores to contract `Entry` values. Rule
 //! ids such as W4.2 are the contract's (`ck-contract-draft`, to be published as
 //! `cortexkit-role-compaction`, whose CONTRACT.md defines them).
