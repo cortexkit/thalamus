@@ -60,6 +60,8 @@ pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>)
     }
     // Pi heads claim no OpenCode reserved services, app surface or routing support.
     // They read no project from a route's binding: a Pi head's folder comes from Pi.
+    // They publish compaction notices under their own identity, by the provider
+    // contract's dotted v1 name.
     ModuleManifest::builder(mode.module_id(), env!("CARGO_PKG_VERSION"))
         .trust_tier(Some(TrustTier::FirstParty))
         .capabilities(Some(CapabilityDeclarations { provides: vec![subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into()], requires: vec![], must_never_reach: vec![] }))
@@ -75,6 +77,7 @@ pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>)
             vault_grants: vec![],
             identity: IdentityBinding { requires: vec![], optional: vec![] },
         }))
+        .events(Some(vec![EventDeclaration::new("compaction.advanced", 1)]))
         .provenance(Some(cli::provenance(nonce)))
         .build()
 }
@@ -166,7 +169,30 @@ fn start_compaction(
     bus: Arc<crate::session_events::live::LiveBus>,
     connection_file: std::path::PathBuf,
 ) -> Result<(), Error> {
-    let routes = crate::compaction::client::SubcRoutes::new(connection_file);
+    open_compaction(
+        runner,
+        store,
+        high_water,
+        bus,
+        connection_file,
+        crate::MODULE_ID,
+    )?;
+    manager.set_runner(runner);
+    Ok(())
+}
+
+/// The runner's compaction service: provider routes and the notice bus attesting
+/// `module_id`, sessions restored onto fresh history lines first, then the consumer
+/// that takes the providers' views.
+fn open_compaction(
+    runner: &Arc<crate::runner::Runner>,
+    store: &Arc<cortexkit_store::SqliteStore>,
+    high_water: Arc<thalamus_high_water::HighWater>,
+    bus: Arc<crate::session_events::live::LiveBus>,
+    connection_file: std::path::PathBuf,
+    module_id: &'static str,
+) -> Result<(), Error> {
+    let routes = crate::compaction::client::SubcRoutes::new(connection_file, module_id);
     let compaction = crate::compaction::service::Compaction::open(
         store.clone(),
         high_water.clone(),
@@ -176,7 +202,6 @@ fn start_compaction(
     )?;
     restore_runner_sessions(runner, store, &high_water, compaction)?;
     runner.spawn_view_consumer(bus);
-    manager.set_runner(runner);
     Ok(())
 }
 
@@ -390,6 +415,7 @@ pub(crate) fn open_runtime(
     // Session events and compaction notices share one renewable bus credential.
     let bus = Arc::new(crate::session_events::live::LiveBus::new(
         connection_file_path.to_path_buf(),
+        crate::MODULE_ID,
     ));
     let runner = match (&manager, opencode1) {
         (Some(manager), Some(native_tools)) => {
@@ -419,7 +445,10 @@ pub(crate) fn open_runtime(
                 nonce,
             ));
             let routes =
-                crate::compaction::client::SubcRoutes::new(connection_file_path.to_path_buf());
+                crate::compaction::client::SubcRoutes::new(
+                    connection_file_path.to_path_buf(),
+                    crate::MODULE_ID,
+                );
             runner.enable_billing(
                 root,
                 // Astrocyte serves `watermark.get` on its management surface.
@@ -569,13 +598,28 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
     // Plans come from core and their tools from the providers they name, both reached
     // through the daemon under this module's own attested identity.
     let runner = crate::runner::Runner::pi_heads_with(
-        store,
-        high_water,
+        store.clone(),
+        high_water.clone(),
         ledger.clone(),
         pi_host.clone(),
         Some(crate::native_tools::SubcProvider::shared(
             connection_file_path.clone(),
         )),
+    )?;
+    // Magic Context compaction, attesting this module's own identity. As in the
+    // OpenCode mode, restored sessions move to fresh history lines before any Pi head
+    // can attach.
+    let bus = Arc::new(crate::session_events::live::LiveBus::new(
+        connection_file_path.clone(),
+        crate::PI_MODULE_ID,
+    ));
+    open_compaction(
+        &runner,
+        &store,
+        high_water,
+        bus,
+        connection_file_path.clone(),
+        crate::PI_MODULE_ID,
     )?;
     health.runner(&runner);
     let endpoint = crate::pi_head::open::Endpoint::new(

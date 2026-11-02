@@ -143,6 +143,9 @@ pub struct Client {
 /// session. A failed connection is retried on the next call.
 pub struct SubcRoutes {
     connection_file: PathBuf,
+    /// The module identity these routes attest: the one the daemon admitted this
+    /// process as.
+    module_id: &'static str,
     consumer: tokio::sync::OnceCell<(Arc<SubcConsumer>, ConsumerIdentity)>,
 }
 impl SubcRoutes {
@@ -155,9 +158,10 @@ impl SubcRoutes {
             scope: None,
         })
     }
-    pub fn new(connection_file: PathBuf) -> Arc<Self> {
+    pub fn new(connection_file: PathBuf, module_id: &'static str) -> Arc<Self> {
         Arc::new(Self {
             connection_file,
+            module_id,
             consumer: tokio::sync::OnceCell::new(),
         })
     }
@@ -189,7 +193,7 @@ impl Transport for LazyTransport {
                 Ok::<_, Error>((
                     Arc::new(consumer),
                     ConsumerIdentity {
-                        module_id: crate::MODULE_ID.into(),
+                        module_id: self.routes.module_id.into(),
                         launch_nonce: nonce.value().into(),
                     },
                 ))

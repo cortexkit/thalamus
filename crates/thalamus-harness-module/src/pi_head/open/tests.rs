@@ -418,33 +418,89 @@ async fn runner_read(runner: &crate::runner::Runner, core: &crate::runner::Bindi
     }
 }
 
-/// Real Pi in head mode, with this repository's extension, against this module's Pi
-/// endpoint and a loopback stand-in for the model service (probes/pi/mock_provider.py).
-/// A person-started Pi attaches, gets the plan's system text and tools in place of its
-/// own, runs a plan tool through the module, and takes a message the module delivers.
-/// Set `PI_BIN` to the `pi` binary (1.3.0 or 1.4.0).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs a real Pi install (PI_BIN) and python3"]
-async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
-    use std::io::{BufRead, Write};
-    use std::process::{Command, Stdio};
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+use std::io::{BufRead, Write};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
+/// A real Pi in head mode, with this repository's extension, attached to a fixture's
+/// endpoint and talking to a loopback stand-in for the model service
+/// (probes/pi/mock_provider.py). `PI_BIN` names the `pi` binary (1.3.0 or 1.4.0).
+struct RealPi {
+    child: std::process::Child,
+    mock: std::process::Child,
+    stdin: std::process::ChildStdin,
+    rx: mpsc::Receiver<Value>,
+    /// Pi's events read so far, in order.
+    events: Vec<Value>,
+    /// The stand-in model service's port.
+    port: u16,
+    /// Pi's own session id.
+    session: String,
+    _root: tempfile::TempDir,
+    _listener: Listener,
+}
+
+impl Drop for RealPi {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = self.mock.kill();
+        let _ = self.mock.wait();
+    }
+}
+
+/// The model requests the stand-in service has captured, oldest first.
+fn captures(port: u16) -> Vec<Value> {
+    let body = std::process::Command::new("curl")
+        .args(["-s", &format!("http://127.0.0.1:{port}/")])
+        .output()
+        .unwrap()
+        .stdout;
+    serde_json::from_slice::<Value>(&body).unwrap()["captures"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+// Reads Pi's events until one from `from` on matches, and returns its index.
+fn wait(
+    events: &mut Vec<Value>,
+    rx: &mpsc::Receiver<Value>,
+    predicate: impl Fn(&Value) -> bool,
+    what: &str,
+    from: usize,
+) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(index) = events.iter().skip(from).position(&predicate) {
+            return from + index;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(event) => {
+                if event["type"] == "extension_error" {
+                    eprintln!("pi head test: extension error {event}");
+                }
+                events.push(event)
+            }
+            Err(_) => panic!("timed out waiting for {what}; events: {events:?}"),
+        }
+    }
+}
+
+/// Starts the stand-in model service and a real Pi with this repository's extension,
+/// and waits until the extension has attached Pi's session to `f`'s endpoint.
+async fn start_real_pi(f: &Fixture) -> RealPi {
     let pi = std::env::var("PI_BIN").expect("PI_BIN names the pi binary");
     // The module's warnings, such as a refused Pi request, print with the test output.
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::WARN)
         .with_test_writer()
         .try_init();
-    let f = fixture();
-    f.provider.tool_replies.lock().unwrap().insert(
-        ("aft".into(), "bash".into()),
-        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
-    );
     let root = tempfile::tempdir().unwrap();
     let discovery = root.path().join("thalamus-pi-heads.json");
-    let _listener = listen(f.endpoint.clone(), discovery.clone()).await.unwrap();
+    let listener = listen(f.endpoint.clone(), discovery.clone()).await.unwrap();
     eprintln!("pi head test: listening");
 
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -459,17 +515,6 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
         .unwrap();
     let port: u16 = port.trim().parse().unwrap();
     eprintln!("pi head test: mock up");
-    let captures = || -> Vec<Value> {
-        let body = std::process::Command::new("curl")
-            .args(["-s", &format!("http://127.0.0.1:{port}/")])
-            .output()
-            .unwrap()
-            .stdout;
-        serde_json::from_slice::<Value>(&body).unwrap()["captures"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-    };
 
     for name in ["home", "agent", "sessions", "work", "tmp"] {
         std::fs::create_dir(root.path().join(name)).unwrap();
@@ -541,37 +586,8 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
         }
     });
     let mut events: Vec<Value> = Vec::new();
-    // Reads Pi's events until one from `from` on matches, and returns its index.
-    fn wait(
-        events: &mut Vec<Value>,
-        rx: &mpsc::Receiver<Value>,
-        predicate: impl Fn(&Value) -> bool,
-        what: &str,
-        from: usize,
-    ) -> usize {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            if let Some(index) = events.iter().skip(from).position(&predicate) {
-                return from + index;
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(left) {
-                Ok(event) => {
-                    if event["type"] == "extension_error" {
-                        eprintln!("pi head test: extension error {event}");
-                    }
-                    events.push(event)
-                }
-                Err(_) => panic!("timed out waiting for {what}; events: {events:?}"),
-            }
-        }
-    }
-    let mut send = |command: Value| {
-        writeln!(stdin, "{command}").unwrap();
-        stdin.flush().unwrap();
-    };
-
-    send(json!({"id": "state", "type": "get_state"}));
+    writeln!(stdin, "{}", json!({"id": "state", "type": "get_state"})).unwrap();
+    stdin.flush().unwrap();
     eprintln!("pi head test: asked state");
     let at = wait(&mut events, &rx, |e| e["id"] == "state", "get_state", 0);
     let session = events[at]["data"]["sessionId"]
@@ -593,12 +609,49 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    RealPi {
+        child,
+        mock,
+        stdin,
+        rx,
+        events,
+        port,
+        session,
+        _root: root,
+        _listener: listener,
+    }
+}
+
+/// Real Pi in head mode, with this repository's extension, against this module's Pi
+/// endpoint and a loopback stand-in for the model service (probes/pi/mock_provider.py).
+/// A person-started Pi attaches, gets the plan's system text and tools in place of its
+/// own, runs a plan tool through the module, and takes a message the module delivers.
+/// Set `PI_BIN` to the `pi` binary (1.3.0 or 1.4.0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
+    let f = fixture();
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    let mut pi = start_real_pi(&f).await;
+    let port = pi.port;
+    let session = pi.session.clone();
+    let RealPi {
+        stdin, rx, events, ..
+    } = &mut pi;
+    let captures = || captures(port);
+    let mut send = |command: Value| {
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
+    };
     eprintln!("pi head test: attached");
     let mark = events.len();
     send(json!({"id": "tool-turn", "type": "prompt", "message": "TOOL_TURN"}));
     wait(
-        &mut events,
-        &rx,
+        events,
+        rx,
         |e| e["type"] == "agent_settled",
         "the tool turn",
         mark,
@@ -684,8 +737,8 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     .unwrap();
     assert_eq!(receipt.state, ReceiptState::Accepted);
     wait(
-        &mut events,
-        &rx,
+        events,
+        rx,
         |e| e["type"] == "agent_settled",
         "the delivered turn",
         mark,
@@ -828,8 +881,8 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     .await;
     eprintln!("pi head test: steered {steered}");
     wait(
-        &mut events,
-        &rx,
+        events,
+        rx,
         |e| e["type"] == "agent_settled",
         "core's turn",
         mark,
@@ -1033,10 +1086,6 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
         }
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = mock.kill();
-    let _ = mock.wait();
 }
 
 /// Pi chooses a head's model, so a model the person picks there becomes the session's:

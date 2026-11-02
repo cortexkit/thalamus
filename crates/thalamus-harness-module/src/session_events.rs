@@ -296,7 +296,7 @@ impl Publisher {
         Ok(publisher)
     }
     pub fn start(self: &Arc<Self>, connection_file: std::path::PathBuf) {
-        let bus = Arc::new(live::LiveBus::new(connection_file));
+        let bus = Arc::new(live::LiveBus::new(connection_file, crate::MODULE_ID));
         self.start_with_bus(bus);
     }
     /// Both session events and compaction use the same renewable module credential.

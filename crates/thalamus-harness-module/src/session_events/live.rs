@@ -22,6 +22,7 @@ trait CredentialRpc: Send + Sync {
 struct Credentials {
     consumer: Arc<SubcConsumer>,
     nonce: String,
+    module_id: &'static str,
 }
 #[async_trait]
 impl CredentialRpc for Credentials {
@@ -32,12 +33,12 @@ impl CredentialRpc for Credentials {
                 RouteTarget::ManagementSurface {
                     module_id: "ckbus".into(),
                 },
-                BindIdentity::new(crate::MODULE_ID, "session-events"),
+                BindIdentity::new(self.module_id, "session-events"),
                 serde_json::to_vec(&json!({"method":op,"params":params}))
                     .map_err(|_| "credential_encode")?,
                 CallOptions {
                     consumer_identity: Some(ConsumerIdentity {
-                        module_id: crate::MODULE_ID.into(),
+                        module_id: self.module_id.into(),
                         launch_nonce: self.nonce.clone(),
                     }),
                     timeout: Duration::from_secs(2),
@@ -66,15 +67,22 @@ struct Connected {
 }
 pub struct LiveBus {
     factory: Arc<dyn Factory>,
+    /// The module identity this bus attests and publishes under: the one the daemon
+    /// admitted this process as.
+    module_id: &'static str,
     // This caches a consumer handle, not an availability verdict: failed initialization retries.
     credentials: Mutex<Option<Arc<dyn CredentialRpc>>>,
     // This handle renews before expiry and clears on every failed publish so the next use reconnects.
     connected: Mutex<Option<Connected>>,
 }
 impl LiveBus {
-    pub fn new(connection_file: PathBuf) -> Self {
+    pub fn new(connection_file: PathBuf, module_id: &'static str) -> Self {
         Self {
-            factory: Arc::new(SubcNats { connection_file }),
+            factory: Arc::new(SubcNats {
+                connection_file,
+                module_id,
+            }),
+            module_id,
             credentials: Mutex::new(None),
             connected: Mutex::new(None),
         }
@@ -146,6 +154,7 @@ trait Factory: Send + Sync {
 }
 struct SubcNats {
     connection_file: PathBuf,
+    module_id: &'static str,
 }
 #[async_trait]
 impl Factory for SubcNats {
@@ -159,6 +168,7 @@ impl Factory for SubcNats {
         Ok(Arc::new(Credentials {
             consumer: Arc::new(consumer),
             nonce: nonce.value().into(),
+            module_id: self.module_id,
         }))
     }
     async fn connect(
@@ -392,7 +402,7 @@ impl crate::compaction::publisher::Bus for LiveBus {
         let connected = slot.as_ref().ok_or("bus_connect")?;
         let subject = crate::compaction::contract::notice::event_subject(
             &connected.credential.acct,
-            crate::MODULE_ID,
+            self.module_id,
             crate::compaction::contract::notice::ADVANCED_EVENT,
         );
         let mut headers = notice.to_headers();
@@ -575,6 +585,7 @@ mod tests {
     fn bus(fake: &Fake) -> LiveBus {
         LiveBus {
             factory: Arc::new(fake.clone()),
+            module_id: crate::MODULE_ID,
             credentials: Mutex::new(None),
             connected: Mutex::new(None),
         }
