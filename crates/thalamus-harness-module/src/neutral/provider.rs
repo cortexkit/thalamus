@@ -55,7 +55,7 @@ pub async fn setup(route: &dyn Route, request: &SetupRequest) -> SetupOutcome {
     match answer::<SetupAnswer>(route, ops::COMPACTION_SETUP, request, ANSWER_DEADLINE).await {
         Ok(SetupAnswer::Ready) => SetupOutcome::Ready,
         // An answer this runner doesn't know is no Setup: the session keeps its view and
-        // calls Setup again, as after a refusal (contract W1.5).
+        // calls Setup again, as after a refusal.
         Ok(_) => SetupOutcome::Unavailable("setup answer this runner doesn't know".into()),
         Err(CallError::Refused(refusal)) => SetupOutcome::Refused(refusal),
         Err(CallError::Failed(reason)) => SetupOutcome::Unavailable(reason),
