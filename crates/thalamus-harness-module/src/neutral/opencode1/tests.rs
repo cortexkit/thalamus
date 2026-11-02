@@ -315,3 +315,27 @@ fn a_reply_is_mapped_cleaned_of_tag_notation_and_user_text_is_not() {
     assert_eq!(text_of(&entries[0], 0), noted);
     assert_eq!(text_of(&entries[1], 0), "done, see");
 }
+
+#[test]
+fn an_empty_text_separator_between_signed_thinking_is_not_a_part() {
+    let thinking = |id: &str| json!({"id": id, "type": "reasoning", "text": "x", "metadata": {"anthropic": {"signature": "s"}}});
+    let messages = vec![assistant(
+        "a1",
+        1,
+        json!({"finish": "stop"}),
+        json!([
+            thinking("r1"),
+            text("sep", ""),
+            thinking("r2"),
+            text("t", "done")
+        ]),
+    )];
+    let mut entries = entries(&messages, 1, &Known::default()).unwrap();
+    number(0, &mut entries);
+    let ids: Vec<(&str, Option<u64>)> = entries[0]
+        .parts
+        .iter()
+        .map(|part| (part.id.as_str(), part.tag))
+        .collect();
+    assert_eq!(ids, [("r1", None), ("r2", None), ("t", Some(1))]);
+}

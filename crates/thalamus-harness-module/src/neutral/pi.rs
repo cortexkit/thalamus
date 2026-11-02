@@ -69,7 +69,7 @@ pub fn entries(
             let blocks = journal::parts(row).map_err(|_| unreadable("row content is malformed"))?;
             blocks
                 .iter()
-                .map(|(key, block)| part(role, key, block, &results, known))
+                .filter_map(|(key, block)| part(role, key, block, &results, known))
                 .collect()
         };
         let notice = match role {
@@ -98,28 +98,32 @@ pub fn entries(
     Ok(out)
 }
 
+/// The part a content block is, or `None` for a text block stored empty: it carries
+/// nothing, so it is not a part and takes no number.
 fn part(
     role: Role,
     key: &str,
     block: &Value,
     results: &HashMap<&str, &Value>,
     known: &Known,
-) -> Part {
-    let text = |text: &str| PartBody::Text {
-        text: if role == Role::Assistant {
-            compaction_view::clean::clean_reply(text).text
-        } else {
-            text.to_owned()
-        },
+) -> Option<Part> {
+    let text = |text: &str| {
+        (!text.is_empty()).then(|| PartBody::Text {
+            text: if role == Role::Assistant {
+                compaction_view::clean::clean_reply(text).text
+            } else {
+                text.to_owned()
+            },
+        })
     };
     if let Some(string) = block.as_str() {
-        return Part::new(key, None, Seal::None, text(string));
+        return Some(Part::new(key, None, Seal::None, text(string)?));
     }
     let (id, seal, body) = match block["type"].as_str().unwrap_or_default() {
         "text" => (
             key.to_owned(),
             Seal::None,
-            text(block["text"].as_str().unwrap_or_default()),
+            text(block["text"].as_str().unwrap_or_default())?,
         ),
         "image" => (key.to_owned(), Seal::None, PartBody::File(image(block))),
         "thinking" => {
@@ -151,7 +155,7 @@ fn part(
             }),
         ),
     };
-    Part::new(id, None, seal, body)
+    Some(Part::new(id, None, seal, body))
 }
 
 /// A tool call with its result, from the `toolResult` row Pi stored for it, when there

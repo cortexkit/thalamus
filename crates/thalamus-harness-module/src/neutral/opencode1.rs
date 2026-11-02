@@ -17,8 +17,9 @@
 //! - A tool call that never finished is sent as an error saying it was interrupted. A
 //!   failed call marked `interrupted` with output is sent with that output as its result.
 //!
-//! Step markers, snapshots, patches and retries are bookkeeping the model never sees, so
-//! they are not parts; the host renderer keeps them with their row.
+//! Step markers, snapshots, patches, retries and empty assistant text are bookkeeping or
+//! separators, not content, so they are not parts; the host renderer keeps them with
+//! their row.
 
 use ck_contract_draft::part::{
     Attachment, AttachmentItem, FileMedia, OutputFormat, Part, PartBody, Seal, ToolPart,
@@ -186,13 +187,19 @@ fn assistant_parts(message: &Value, known: &Known) -> Vec<Part> {
     for (index, part) in parts.iter().enumerate() {
         let body = match part["type"].as_str() {
             // A reply is mapped cleaned of tag notation (contract W4.6): its own leading
-            // number and any number it wrote as a delimiter.
-            Some("text") => PartBody::Text {
-                text: compaction_view::clean::clean_reply(
-                    part["text"].as_str().unwrap_or_default(),
-                )
-                .text,
-            },
+            // number and any number it wrote as a delimiter. A text part stored empty
+            // carries nothing (OpenCode keeps one as a separator between signed thinking
+            // blocks), so it is not a part and takes no number; the host renderer keeps
+            // it with its row.
+            Some("text") => {
+                let text = part["text"].as_str().unwrap_or_default();
+                if text.is_empty() {
+                    continue;
+                }
+                PartBody::Text {
+                    text: compaction_view::clean::clean_reply(text).text,
+                }
+            }
             Some("reasoning") => {
                 let text = part["text"].as_str().unwrap_or_default();
                 PartBody::Reasoning {

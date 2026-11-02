@@ -142,3 +142,19 @@ fn a_reply_is_mapped_cleaned_of_tag_notation() {
         ref other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn an_empty_text_block_is_not_a_part() {
+    let rows = vec![message(
+        "a1",
+        json!({"role": "assistant", "stopReason": "stop",
+            "content": [{"type": "text", "text": ""}, {"type": "text", "text": "done"}]}),
+    )];
+    let entries = entries(&rows, 1, &Known::default()).unwrap();
+    let ids: Vec<&str> = entries[0]
+        .parts
+        .iter()
+        .map(|part| part.id.as_str())
+        .collect();
+    assert_eq!(ids, ["1"]);
+}
