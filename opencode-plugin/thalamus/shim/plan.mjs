@@ -1,5 +1,6 @@
-// Render a step's OpenCode 1 messages from a view's render plan (mode-3 compaction
-// contract, W6.3).
+// Render a step's OpenCode 1 messages from a compaction view's render plan, as the
+// compaction contract defines it (`cortexkit-role-compaction`, whose CONTRACT.md names
+// its rules by id; this is W6.3).
 //
 // The module computes the plan with the view library when a view applies, over the
 // messages it has stored, and sends it here as data:
@@ -101,7 +102,7 @@ function replace(part, { field, value }) {
 // Render one contract part with its plan instruction: replaces, then the prefix.
 function renderPart(role, part, instruction, clean) {
   let rendered = part;
-  for (const change of instruction.replaces ?? []) rendered = replace(rendered, change);
+  for (const change of instruction.replace ?? []) rendered = replace(rendered, change);
   if (!instruction.prefix || instruction.tag == null) return rendered;
   const tag = prefix(instruction.tag);
   if (rendered.type === "text") {

@@ -57,11 +57,11 @@ test("replaced_fields_are_final_and_land_where_opencode_reads_them", () => {
   ];
   const plan = {
     items: [
-      entry("u1", [{ id: "img", prefix: false, replaces: [{ field: "text", value: "[image stripped]" }] }]),
+      entry("u1", [{ id: "img", prefix: false, replace: [{ field: "text", value: "[image stripped]" }] }]),
       entry("a1", [
-        { id: "t1", tag: 5, prefix: false, replaces: [{ field: "output", value: `[dropped ${S}5${S}]` }] },
-        { id: "t2", tag: 6, prefix: true, replaces: [{ field: "input.content", value: "[cut]" }] },
-        { id: "t3", tag: 7, prefix: true, empty_result_label: "[image]", replaces: [{ field: "attachments", value: ["k"] }] },
+        { id: "t1", tag: 5, prefix: false, replace: [{ field: "output", value: `[dropped ${S}5${S}]` }] },
+        { id: "t2", tag: 6, prefix: true, replace: [{ field: "input.content", value: "[cut]" }] },
+        { id: "t3", tag: 7, prefix: true, empty_result_label: "[image]", replace: [{ field: "attachments", value: ["k"] }] },
       ]),
     ],
     drop: {},

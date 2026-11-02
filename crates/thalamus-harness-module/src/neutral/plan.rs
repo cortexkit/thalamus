@@ -1,0 +1,78 @@
+//! The render plan a host extension renders a step from (contract W6.3): the view
+//! library's plan over the session's numbered entries, plus what the extension needs to
+//! apply it to its own host messages without knowing how they map to contract parts.
+//!
+//! The OpenCode plugin (`shim/plan.mjs`) and the Pi extension render from it. The
+//! library's plan lists only the parts a kept message keeps, so the extension can't tell
+//! a contract part the view dropped from a host part that isn't a contract part (a step
+//! marker, an empty separator), which must stay. `drop` names the dropped ones.
+
+use std::collections::BTreeMap;
+
+use ck_contract_draft::read::Entry;
+use ck_contract_draft::view::{View, ViewRefusal};
+use compaction_view::render::{plan, PlanItem};
+use serde::Serialize;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HostPlan {
+    /// The library's plan items, in render order.
+    pub items: Vec<PlanItem>,
+    /// By message id, the contract parts of a kept message the view leaves out.
+    pub drop: BTreeMap<String, Vec<String>>,
+    /// The newest entry the plan covers. Host messages up to it that no item names are
+    /// left out; newer ones are rendered as they are, numbered after `last_tag`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub through: Option<String>,
+    /// The highest number any covered part has, kept or not, or the marker's checkpoint
+    /// when none has one.
+    pub last_tag: u64,
+}
+
+/// The plan for `entries`, the session's entries after its latest marker's cut, in
+/// order and numbered from `checkpoint` ([`super::number`]), with `view` applied, or as
+/// they are when the session has no view yet.
+pub fn host_plan(
+    entries: &[Entry],
+    view: Option<&View>,
+    checkpoint: u64,
+) -> Result<HostPlan, ViewRefusal> {
+    let edits = view.map_or(&[][..], |view| &view.edits[..]);
+    let items = plan(entries, edits)?.items;
+    let by_mid: BTreeMap<&str, &Entry> = entries
+        .iter()
+        .map(|entry| (entry.mid.as_str(), entry))
+        .collect();
+    let mut drop = BTreeMap::new();
+    for item in &items {
+        let PlanItem::Entry { mid, parts, .. } = item else {
+            continue;
+        };
+        let Some(entry) = by_mid.get(mid.as_str()) else {
+            continue;
+        };
+        let dropped: Vec<String> = entry
+            .parts
+            .iter()
+            .filter(|part| !parts.iter().any(|kept| kept.id == part.id))
+            .map(|part| part.id.clone())
+            .collect();
+        if !dropped.is_empty() {
+            drop.insert(mid.clone(), dropped);
+        }
+    }
+    let last_tag = entries
+        .iter()
+        .flat_map(|entry| entry.parts.iter().filter_map(|part| part.tag))
+        .max()
+        .unwrap_or(checkpoint);
+    Ok(HostPlan {
+        items,
+        drop,
+        through: entries.last().map(|entry| entry.mid.clone()),
+        last_tag,
+    })
+}
+
+#[cfg(test)]
+mod tests;

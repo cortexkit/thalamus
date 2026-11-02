@@ -1,5 +1,6 @@
-// Which parts of OpenCode 1 messages take a tag number under the mode-3 compaction
-// contract, for messages the module hasn't seen yet. The module numbers everything it
+// Which parts of OpenCode 1 messages take a tag number, for messages the module hasn't
+// seen yet. The rules are the compaction contract's (`cortexkit-role-compaction`, whose
+// CONTRACT.md names them by id, such as T1). The module numbers everything it
 // stores and sends that with each view's render plan; a step's newer messages are
 // numbered here, continuing from the plan, so the step renders without a module call.
 //
@@ -55,7 +56,7 @@ export function numberedPartIds(messages) {
 }
 
 // Number `messages` continuing after `last`, the highest number already given (the
-// marker's checkpoint when nothing after the cut was numbered yet). Returns a map from
+// render plan's `last_tag`). Returns a map from
 // message id to a map from part id to its number.
 export function numberAfter(last, messages) {
   let next = last;
