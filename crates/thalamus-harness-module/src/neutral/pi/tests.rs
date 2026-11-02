@@ -158,3 +158,33 @@ fn an_empty_text_block_is_not_a_part() {
         .collect();
     assert_eq!(ids, ["1"]);
 }
+
+/// The numbering vectors the extension's own numbering of new entries is also tested
+/// against (`head/numbered.mjs`), so the module and the extension number alike.
+#[test]
+fn the_shared_numbering_vectors_hold() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../../../pi-extension/thalamus/test/vectors/neutral-numbering-pi.json"
+    ))
+    .unwrap();
+    let cases = vectors["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let rows = case["entries"].as_array().unwrap();
+        let mut entries = entries(rows, 1, &Known::default()).unwrap();
+        crate::neutral::number(case["checkpoint"].as_u64().unwrap(), &mut entries);
+        let actual: Vec<Value> = entries
+            .iter()
+            .map(|entry| {
+                let parts: Vec<Value> = entry
+                    .parts
+                    .iter()
+                    .map(|part| json!([part.id, part.tag]))
+                    .collect();
+                json!({"mid": entry.mid, "parts": parts})
+            })
+            .collect();
+        assert_eq!(Value::from(actual), case["parts"], "case {name}");
+    }
+}
