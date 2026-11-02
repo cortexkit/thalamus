@@ -1142,7 +1142,6 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     }
 }
 
-
 /// An auth plugin in Pi reaches routing through `/pi/routing`, bound to the attached
 /// session. With no run active there is nothing to admit an account for, so the answer
 /// is a null choice and routing is never asked: the plugin keeps its own choice.

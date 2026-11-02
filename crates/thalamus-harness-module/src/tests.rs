@@ -677,9 +677,15 @@ fn pi_heads_declare_their_harness_to_routing() {
     assert!(!runner.starts_sessions);
     assert_eq!(runner.harnesses.as_deref(), Some(&["pi".to_owned()][..]));
     assert_eq!(runner.default_harness.as_deref(), Some("pi"));
-    let manifest = serde_json::to_value(crate::wire::manifest_for(crate::config::ModuleMode::PiHeads, None)).unwrap();
+    let manifest = serde_json::to_value(crate::wire::manifest_for(
+        crate::config::ModuleMode::PiHeads,
+        None,
+    ))
+    .unwrap();
     assert_eq!(
         manifest["role_declarations"][cortexkit_role_routing::ROLE_DECLARATIONS_KEY],
-        serde_json::Value::Object(declarations[cortexkit_role_routing::ROLE_DECLARATIONS_KEY].clone())
+        serde_json::Value::Object(
+            declarations[cortexkit_role_routing::ROLE_DECLARATIONS_KEY].clone()
+        )
     );
 }

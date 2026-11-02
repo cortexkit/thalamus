@@ -52,7 +52,10 @@ fn pi_manifest_claims_no_opencode_reserved_capability() {
     // OpenCode runner's.
     let declarations = pi["role_declarations"].as_object().unwrap();
     assert_eq!(declarations.keys().collect::<Vec<_>>(), ["routing/v1"]);
-    assert_eq!(declarations["routing/v1"]["runner"]["harnesses"], serde_json::json!(["pi"]));
+    assert_eq!(
+        declarations["routing/v1"]["runner"]["harnesses"],
+        serde_json::json!(["pi"])
+    );
     assert_ne!(pi["role_declarations"], opencode["role_declarations"]);
 }
 
