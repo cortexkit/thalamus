@@ -1,0 +1,138 @@
+//! Where a session's compaction state is kept between steps and across restarts: its
+//! views and its notice outbox, plus the highest history version it ever served.
+//!
+//! Views and the outbox live in their own table, not in the session record: a view can
+//! be several megabytes, and the session record is rewritten on every update.
+//!
+//! The history-version floor is in a separate table that erasing a session's
+//! compaction state never touches: a session id must never serve a history version it
+//! served before, even after its data is discarded and it is moved in again, or apps
+//! holding its old pages would keep stale message numbers.
+
+use std::sync::Arc;
+
+use cortexkit_store::{Migration, SqliteStore};
+use rusqlite::{params, OptionalExtension};
+
+use super::notices::Outbox;
+use super::views::Views;
+
+/// The chains `--migration-chains` reports, so the deploy check sees these tables.
+pub(crate) const NAMESPACE: &str = "runner_compaction_session";
+pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: "
+CREATE TABLE runner_compaction_session (
+    session_ref TEXT PRIMARY KEY NOT NULL,
+    views TEXT NOT NULL,
+    outbox TEXT NOT NULL
+);",
+}];
+pub(crate) const FLOOR_NAMESPACE: &str = "runner_history_floor";
+pub(crate) const FLOOR_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: "
+CREATE TABLE runner_history_floor (
+    session_ref TEXT PRIMARY KEY NOT NULL,
+    history_version INTEGER NOT NULL
+);",
+}];
+
+/// A session's compaction state as stored.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stored {
+    pub views: Views,
+    pub outbox: Outbox,
+}
+
+pub struct CompactionStore(Arc<SqliteStore>);
+
+impl CompactionStore {
+    pub fn open(store: Arc<SqliteStore>) -> Result<Self, crate::Error> {
+        if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
+            return Err("runner_compaction_session_schema_ahead".into());
+        }
+        if store
+            .migrate(FLOOR_NAMESPACE, FLOOR_MIGRATIONS)?
+            .store_ahead()
+        {
+            return Err("runner_history_floor_schema_ahead".into());
+        }
+        Ok(Self(store))
+    }
+
+    /// The session's stored state, or the empty state when it has none.
+    pub fn load(&self, session_ref: &str) -> Result<Stored, crate::Error> {
+        let row = self.0.with_read(|conn| {
+            conn.query_row(
+                "SELECT views,outbox FROM runner_compaction_session WHERE session_ref=?1",
+                params![session_ref],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+        })?;
+        match row {
+            None => Ok(Stored::default()),
+            Some((views, outbox)) => Ok(Stored {
+                views: serde_json::from_str(&views)?,
+                outbox: serde_json::from_str(&outbox)?,
+            }),
+        }
+    }
+
+    pub fn save(&self, session_ref: &str, stored: &Stored) -> Result<(), crate::Error> {
+        let views = serde_json::to_string(&stored.views)?;
+        let outbox = serde_json::to_string(&stored.outbox)?;
+        self.0.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO runner_compaction_session(session_ref,views,outbox) VALUES(?1,?2,?3) \
+                 ON CONFLICT(session_ref) DO UPDATE SET views=excluded.views,outbox=excluded.outbox",
+                params![session_ref, views, outbox],
+            )
+            .map(drop)
+        })?;
+        Ok(())
+    }
+
+    /// Discard the session's compaction state. Its history-version floor stays.
+    pub fn erase(&self, session_ref: &str) -> Result<(), crate::Error> {
+        self.0.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM runner_compaction_session WHERE session_ref=?1",
+                params![session_ref],
+            )
+            .map(drop)
+        })?;
+        Ok(())
+    }
+
+    /// The highest history version the session ever served, 0 when none.
+    pub fn history_floor(&self, session_ref: &str) -> Result<u64, crate::Error> {
+        let floor = self.0.with_read(|conn| {
+            conn.query_row(
+                "SELECT history_version FROM runner_history_floor WHERE session_ref=?1",
+                params![session_ref],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+        })?;
+        Ok(floor.map_or(0, |floor| floor.max(0) as u64))
+    }
+
+    /// Record that the session served `version`. The floor only rises.
+    pub fn raise_history_floor(&self, session_ref: &str, version: u64) -> Result<(), crate::Error> {
+        let version = i64::try_from(version).map_err(|_| "history_version_too_large")?;
+        self.0.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO runner_history_floor(session_ref,history_version) VALUES(?1,?2) \
+                 ON CONFLICT(session_ref) DO UPDATE SET history_version=MAX(history_version,excluded.history_version)",
+                params![session_ref, version],
+            )
+            .map(drop)
+        })?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
