@@ -1,7 +1,8 @@
 //! The Setup a runner sends its compaction provider when it starts serving a session
 //! (contract S1-S3): no content, only the session's model and limits, the rules its
-//! route imposes, the ride causes it can detect, the view it applies and the newest
-//! entry.
+//! route imposes, the ride causes it can detect (the events that make a step ask the
+//! provider for a view before its request: see `rides`), the view it applies and the
+//! newest entry.
 //!
 //! Rule ids such as W5.4 or RD2 name rules of the compaction contract; the `neutral`
 //! module's doc says where they are defined.
