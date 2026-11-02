@@ -1108,9 +1108,11 @@ mod tests {
         assert!(reply.get("bounds").is_some());
         assert!(reply.get("render_tags").is_some());
         assert!(reply.get("session_token").is_none());
-        // A Pi step asks for the window's state while a promised view is pending, and a
-        // message the person types into Pi passes the pre-user hook; OpenCode's own cut
-        // route stays OpenCode's (Pi's cut has its own routes).
+        // The Pi endpoint admits the window open (a Pi step reopens the window while
+        // Magic Context's first view, announced at Setup by version, hasn't arrived) and
+        // the pre-user route (a message the person types into Pi passes the session's
+        // pre-user hooks). OpenCode's own cut route stays OpenCode's: Pi's cut has its own
+        // routes.
         assert!(pi_route(OPEN));
         assert!(pi_route(PRE_USER));
         assert!(!pi_route("/bridge/v4/shim/cut"));
