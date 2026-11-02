@@ -247,7 +247,7 @@ impl Hosted {
     }
 }
 
-pub(super) async fn deliver_to(runner: &Runner, mc: &Mc, view: &CompactionView) -> usize {
+pub(crate) async fn deliver_to(runner: &Runner, mc: &Mc, view: &CompactionView) -> usize {
     mc.views
         .lock()
         .unwrap()

@@ -310,6 +310,12 @@ pub const GROUPS_PI: &[&str] = &[
     groups::STEER,
     // Each part's tag, as the extension renders it to the model and session.read serves it.
     groups::TAGS,
+    // The provider's view is rendered at each step, and its cut becomes a native Pi
+    // compaction entry Pi itself appends at a turn's end; the entry's checkpoint records
+    // the messages and tags it covered.
+    groups::COMPACTION,
+    groups::TAG_CHECKPOINT,
+    groups::MESSAGE_CHECKPOINT,
 ];
 pub const OPS_PI: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -328,9 +334,6 @@ pub const OPS_PI: &[&str] = &[
 
 /// Each Pi slice enables its groups here only after both halves are implemented.
 pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[
-    (groups::COMPACTION, "H12/H13"),
-    (groups::TAG_CHECKPOINT, "H8b/H12/H13"),
-    (groups::MESSAGE_CHECKPOINT, "H12/H13"),
     (groups::SESSION_CHANGE, "H20a/H20b"),
     (groups::RUN_CANCEL_BY_INTERRUPT, "H9a/H14"),
     (groups::INTERRUPT, "H9a/H14"),

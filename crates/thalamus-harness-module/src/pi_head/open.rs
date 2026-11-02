@@ -260,7 +260,15 @@ impl Endpoint {
                 return self.tool(reference, session, path, &value).await
             }
             shim_v4::PI_CUT_ACTIVATE | shim_v4::PI_CUT_CONFIRM => {
-                return self.runner.pi_cut_dispatch(reference, path, value).await
+                // The cut requests are decoded strictly, so the transport's own fields
+                // come off first.
+                let mut value = value;
+                if let Some(object) = value.as_object_mut() {
+                    for field in ["protocol_version", "request_id", "session_id"] {
+                        object.remove(field);
+                    }
+                }
+                return self.runner.pi_cut_dispatch(reference, path, value).await;
             }
             shim_v4::WATCH => {}
             shim_v4::BATCH => {

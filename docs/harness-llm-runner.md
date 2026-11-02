@@ -832,7 +832,7 @@ the member, before any send is recorded. There is no generic fallback to `queue`
 | `interrupt` | served | Durable send, cancellation, next turn |
 | `plans` | served | Frozen scoped tools/system text and named senders/templates |
 | `system_text_default` | served | A `system_text` item with no preset is forwarded unchanged when its provider declares `system-text-default/v1` in the daemon catalog; otherwise the plan is refused `system_text_preset_required` |
-| `compaction` | **served** | Setup, advance notices, `view_ready` intake and applied views; see [Hosting a compaction provider](#hosting-a-compaction-provider) |
+| `compaction` | **served** | Setup, advance notices, `view_ready` intake and applied views; see [Hosting a compaction provider](#hosting-a-compaction-provider). On Pi a view's cut becomes a native compaction entry that Pi itself appends at a turn's end, carrying the cut's message and tag checkpoint |
 | `session_change` | refused | Refresh/fold policy is not wired |
 | `retention` | served | Whole-lineage deletion, including the ingest journal and template text |
 | `retract` | served | Pending sends can be withdrawn |

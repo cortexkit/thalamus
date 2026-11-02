@@ -454,7 +454,8 @@ struct RealPi {
     port: u16,
     /// Pi's own session id.
     session: String,
-    _root: tempfile::TempDir,
+    /// Pi's home, agent and session folders.
+    root: tempfile::TempDir,
     _listener: Listener,
 }
 
@@ -634,7 +635,7 @@ async fn start_real_pi(f: &Fixture) -> RealPi {
         events,
         port,
         session,
-        _root: root,
+        root,
         _listener: listener,
     }
 }
@@ -1490,4 +1491,154 @@ async fn real_pi_head_renders_a_compaction_view_and_tags() {
         resolved.contains("FIRST_TURN"),
         "tag 1 doesn't resolve to the prompt: {resolved}"
     );
+
+    // The provider cuts through ordinal 2: its view summarizes ordinals 0 to 2 and keeps
+    // the second turn, from ordinal 3.
+    // The second turn's entries reach the runner with the extension's next batch.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let read = loop {
+        let read: Value =
+            serde_json::from_str(&runner_read(&f.endpoint.runner, &core).await).unwrap();
+        if read["messages"].as_array().is_some_and(|m| m.len() >= 5) {
+            break read;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the second turn never reached the runner: {read}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let messages = read["messages"].as_array().unwrap();
+    let mid = |ordinal: u64| {
+        messages
+            .iter()
+            .find(|message| message["ordinal"] == ordinal)
+            .and_then(|message| message["mid"].as_str())
+            .unwrap_or_else(|| panic!("no ordinal {ordinal}: {read}"))
+            .to_owned()
+    };
+    let second_turn = mid(3);
+    let summary = json!({"type": "message", "id": "pi-summary",
+        "message": {"role": "user", "content": [{"type": "text", "text": "PI_SUMMARY"}]}});
+    let view = crate::compaction::contract::view::CompactionView::new(
+        reference(&session),
+        2,
+        read["lineage_id"].as_str().unwrap(),
+        crate::compaction::contract::lineage::MessageRef {
+            ordinal: 4,
+            mid: mid(4),
+        },
+        vec![
+            crate::compaction::contract::view::ViewRange::replace(
+                0,
+                3,
+                json!([summary]).to_string(),
+            ),
+            crate::compaction::contract::view::ViewRange::keep(3, 5),
+        ],
+    )
+    .with_cut(crate::compaction::contract::view::ViewCut::new("pi-cut", 2));
+    crate::runner::test_compaction::deliver_to(&f.endpoint.runner, &mc, &view).await;
+    let record = f
+        .endpoint
+        .runner
+        .session(&reference(&session))
+        .unwrap()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let watch = f
+            .endpoint
+            .host
+            .watch_snapshot(&record.key, &SessionId(session.clone()))
+            .unwrap();
+        if watch.fields.get("cut_ready") == Some(&json!(true)) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the cut never became ready: {watch:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The extension activates the cut at the next turn's end; the turn after it is the
+    // first the model sees on the new line.
+    for turn in ["THIRD_TURN", "FOURTH_TURN"] {
+        let mark = pi.events.len();
+        writeln!(
+            pi.stdin,
+            "{}",
+            json!({"id": turn, "type": "prompt", "message": turn})
+        )
+        .unwrap();
+        pi.stdin.flush().unwrap();
+        let RealPi { rx, events, .. } = &mut pi;
+        wait(events, rx, |e| e["type"] == "agent_settled", turn, mark);
+    }
+    let last = captures(port).last().unwrap()["body"]["messages"].to_string();
+    eprintln!("pi compaction test: after the cut {last}");
+    assert!(
+        last.contains("PI_SUMMARY"),
+        "the cut's summary isn't on the new line: {last}"
+    );
+    assert!(
+        last.contains("SECOND_TURN"),
+        "the kept turn is missing: {last}"
+    );
+    assert!(
+        !last.contains("FIRST_TURN"),
+        "the cut-away turn still reaches the model: {last}"
+    );
+    // Pi itself wrote the compaction entry, keeping from the second turn.
+    let journal: String = walkdir_files(&pi.root.path().join("sessions"))
+        .into_iter()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
+    let compaction = journal
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|entry| entry["type"] == "compaction")
+        .unwrap_or_else(|| panic!("Pi's journal holds no compaction entry: {journal}"));
+    assert_eq!(
+        compaction["firstKeptEntryId"],
+        second_turn.as_str(),
+        "{compaction}"
+    );
+    // Its checkpoint records how many messages the cut covered and the highest tag it
+    // numbered, so a moved or restarted head continues both.
+    let checkpoint = &compaction["details"]["cortexkit_checkpoint"];
+    assert_eq!(checkpoint["message_count"], 3, "{compaction}");
+    assert!(
+        checkpoint["tag_checkpoint"]
+            .as_u64()
+            .is_some_and(|tag| tag >= 2),
+        "{compaction}"
+    );
+    let head = serde_json::to_vec(&json!({"method": "session.head", "params": {}})).unwrap();
+    let head: Value = serde_json::from_str(
+        &f.endpoint
+            .runner
+            .dispatch(&core, &head)
+            .await
+            .unwrap_or_else(|refusal| panic!("session.head refused: {refusal:?}")),
+    )
+    .unwrap();
+    assert_ne!(
+        head["lineage_id"], read["lineage_id"],
+        "the runner didn't move to the cut's line: {head}"
+    );
+}
+
+/// Every file under `dir`, recursively.
+fn walkdir_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(walkdir_files(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
 }
