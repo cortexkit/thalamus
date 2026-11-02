@@ -339,3 +339,33 @@ fn an_empty_text_separator_between_signed_thinking_is_not_a_part() {
         .collect();
     assert_eq!(ids, [("r1", None), ("r2", None), ("t", Some(1))]);
 }
+
+/// The numbering vectors the plugin's own numbering of new messages is also tested
+/// against (`shim/numbered.mjs`), so the module and the plugin number alike.
+#[test]
+fn the_shared_numbering_vectors_hold() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../../../opencode-plugin/thalamus/test/vectors/neutral-numbering-opencode1.json"
+    ))
+    .unwrap();
+    let cases = vectors["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let messages = case["messages"].as_array().unwrap();
+        let mut entries = entries(messages, 1, &Known::default()).unwrap();
+        number(case["checkpoint"].as_u64().unwrap(), &mut entries);
+        let actual: Vec<Value> = entries
+            .iter()
+            .map(|entry| {
+                let parts: Vec<Value> = entry
+                    .parts
+                    .iter()
+                    .map(|part| json!([part.id, part.tag]))
+                    .collect();
+                json!({"mid": entry.mid, "parts": parts})
+            })
+            .collect();
+        assert_eq!(Value::from(actual), case["entries"], "case {name}");
+    }
+}

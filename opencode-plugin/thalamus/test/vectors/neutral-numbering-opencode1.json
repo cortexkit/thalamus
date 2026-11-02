@@ -1,0 +1,68 @@
+{
+  "about": "OpenCode 1 messages and the contract parts each holds, with the number each part takes counting from the checkpoint. The module's mapping (neutral::opencode1) and the plugin's numbering of new messages (shim/numbered.mjs) are both tested against this file, so the two can't drift. Messages missing from `entries` are not entries: here, a completed compaction pair, which is the host's marker. Expectations are written by hand from OpenCode 1.18.35's toModelMessagesEffect, not generated.",
+  "cases": [
+    {
+      "name": "every_kind_after_a_marker",
+      "checkpoint": 10,
+      "messages": [
+        {"info": {"id": "c1", "role": "user", "time": {"created": 1}},
+         "parts": [{"id": "cp1", "type": "compaction", "auto": false}]},
+        {"info": {"id": "s1", "role": "assistant", "time": {"created": 2}, "summary": true, "finish": "stop", "parentID": "c1"},
+         "parts": [{"id": "sp1", "type": "text", "text": "the summary"}]},
+        {"info": {"id": "u1", "role": "user", "time": {"created": 3}},
+         "parts": [
+           {"id": "t1", "type": "text", "text": "hello"},
+           {"id": "t2", "type": "text", "text": "not sent", "ignored": true},
+           {"id": "t3", "type": "text", "text": ""},
+           {"id": "f1", "type": "file", "mime": "image/png", "url": "data:image/png;base64,AAAA"},
+           {"id": "f2", "type": "file", "mime": "text/plain", "url": "file:///a.txt"},
+           {"id": "f3", "type": "file", "mime": "application/x-directory", "url": "file:///src"},
+           {"id": "st", "type": "subtask", "prompt": "check it", "description": "d", "agent": "general"},
+           {"id": "ag", "type": "agent", "name": "build"}
+         ]},
+        {"info": {"id": "a1", "role": "assistant", "time": {"created": 4}, "finish": "tool-calls"},
+         "parts": [
+           {"id": "ss", "type": "step-start"},
+           {"id": "r1", "type": "reasoning", "text": "first", "metadata": {"anthropic": {"signature": "s1"}}},
+           {"id": "sep", "type": "text", "text": ""},
+           {"id": "r2", "type": "reasoning", "text": "second", "metadata": {"anthropic": {"signature": "s2"}}},
+           {"id": "x1", "type": "text", "text": "\u00a799\u00a7 an answer"},
+           {"id": "x2", "type": "text", "text": "\u00a77\u00a7"},
+           {"id": "tc1", "type": "tool", "callID": "c_1", "tool": "read", "state": {"status": "completed", "input": {"path": "a"}, "output": "ok", "time": {"start": 1, "end": 2}}},
+           {"id": "tc2", "type": "tool", "callID": "c_2", "tool": "shot", "state": {"status": "completed", "input": {}, "output": "", "time": {"start": 1, "end": 2},
+             "attachments": [{"id": "img", "type": "file", "mime": "image/png", "url": "data:image/png;base64,AAAA"}]}},
+           {"id": "tc3", "type": "tool", "callID": "c_3", "tool": "bash", "state": {"status": "error", "input": {}, "error": "failed"}},
+           {"id": "tc4", "type": "tool", "callID": "c_4", "tool": "bash", "state": {"status": "running", "input": {"command": "sleep 9"}}},
+           {"id": "tp1", "type": "tool", "callID": "c_5", "tool": "web_search", "metadata": {"providerExecuted": true},
+             "state": {"status": "completed", "input": {"q": "x"}, "output": "results", "time": {"start": 1, "end": 2}}},
+           {"id": "sf", "type": "step-finish", "reason": "tool-calls"}
+         ]},
+        {"info": {"id": "a2", "role": "assistant", "time": {"created": 5}, "error": {"name": "APIError", "data": {}}},
+         "parts": [{"id": "ss2", "type": "step-start"}, {"id": "h", "type": "text", "text": "half"}]},
+        {"info": {"id": "a3", "role": "assistant", "time": {"created": 6}, "error": {"name": "MessageAbortedError", "data": {}}},
+         "parts": [{"id": "ss3", "type": "step-start"}, {"id": "p", "type": "text", "text": "partial"}]},
+        {"info": {"id": "a4", "role": "assistant", "time": {"created": 7}},
+         "parts": []},
+        {"info": {"id": "u2", "role": "user", "time": {"created": 8}},
+         "parts": [{"id": "only", "type": "text", "text": "hidden", "ignored": true}]},
+        {"info": {"id": "c2", "role": "user", "time": {"created": 9}},
+         "parts": [{"id": "cp2", "type": "compaction", "auto": false}]},
+        {"info": {"id": "s2", "role": "assistant", "time": {"created": 10}, "summary": true, "parentID": "c2", "error": {"name": "APIError", "data": {}}},
+         "parts": [{"id": "sp2", "type": "text", "text": "a failed summary"}]},
+        {"info": {"id": "u3", "role": "user", "time": {"created": 11}},
+         "parts": [{"id": "t4", "type": "text", "text": "bye"}]}
+      ],
+      "entries": [
+        {"mid": "u1", "parts": [["t1", 11], ["f1", null], ["st", 12]]},
+        {"mid": "a1", "parts": [["r1", null], ["r2", null], ["x1", 13], ["x2", 14], ["tc1", 15], ["tc2", 16], ["tc3", 17], ["tc4", 18], ["tp1", null]]},
+        {"mid": "a2", "parts": []},
+        {"mid": "a3", "parts": [["p", 19]]},
+        {"mid": "a4", "parts": []},
+        {"mid": "u2", "parts": []},
+        {"mid": "c2", "parts": [["cp2", 20]]},
+        {"mid": "s2", "parts": []},
+        {"mid": "u3", "parts": [["t4", 21]]}
+      ]
+    }
+  ]
+}
