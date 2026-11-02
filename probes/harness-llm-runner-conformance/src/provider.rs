@@ -184,7 +184,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "conformance-tools" | "conformance-compaction" | "magic-context"
     );
     if owner {
-        let sync = json!({"op":"scope.sync","generation":1,"scopes":[{"ref":"conformance","scope_epoch":1,"kind":"head","carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools","conformance-compaction","magic-context"]}]}]});
+        // Under protocol 0.34 a route bind carries no project, and the runner takes a
+        // new session's folder only from its scope, so the owner's scope names it.
+        let workdir = std::env::var("CONFORMANCE_WORKDIR")?;
+        let sync = json!({"op":"scope.sync","generation":1,"scopes":[{"ref":"conformance","scope_epoch":1,"kind":"head","workdir":workdir,"carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools","conformance-compaction","magic-context"]}]}]});
         write_frame(
             &mut stream,
             &Frame::build(

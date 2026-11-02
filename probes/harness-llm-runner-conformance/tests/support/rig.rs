@@ -144,11 +144,14 @@ fn numbering_fixtures_cover_supported_shapes_without_marker_text() {
 }
 
 /// The supervised modules that authenticate management routes: the session owner, a
-/// stranger the runner must refuse, and the module a plan names as a sender.
-const SCOPE_OWNERS: [&str; 3] = [
+/// stranger the runner must refuse, and the two modules a plan names as senders. The
+/// second sender gives the kit two distinct non-owner principals for its sender,
+/// reader and succession cases.
+const SCOPE_OWNERS: [&str; 4] = [
     "conformance-owner",
     "conformance-stranger",
     "conformance-sender",
+    "conformance-sender-b",
 ];
 
 fn stamp(id: &str) -> RouteStamp {
@@ -538,13 +541,14 @@ impl Subject {
             &harness_config,
             &json!({"allowed_roots":[root.join("project")],"executable":self.opencode,"plugin":self.repo.join("opencode-plugin/thalamus/index.mjs"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models}}},"native_tools":{"enabled":true,"connection_file":root.join("runtime/subc-connection.json"),"project_root":root.join("project")}}),
         )?;
-        let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json"))});
+        let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json")),"CONFORMANCE_WORKDIR":root.join("project")});
         json_file(
             &root.join("config/cortexkit/subc.jsonc"),
             &json!({"version":1,"scope_authority_owners":SCOPE_OWNERS,"storage":{"backend":"sqlite","data_home":root.join("data")},"modules":{
                 "conformance-owner":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-owner")},
                 "conformance-stranger":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-stranger")},
                 "conformance-sender":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender")},
+                "conformance-sender-b":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender-b")},
                 "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
                 "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views")}},
                 "magic-context":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views")}},
@@ -941,6 +945,15 @@ impl LlmRunnerSubject for Subject {
                 "conformance-sender",
             ),
         )
+    }
+    fn head_sender_identities(
+        &self,
+    ) -> Option<[cortexkit_role_llm_runner_conformance::PlanSenderIdentity; 2]> {
+        use cortexkit_role_llm_runner_conformance::PlanSenderIdentity;
+        Some([
+            PlanSenderIdentity::new(stamp("conformance-sender"), "conformance-sender"),
+            PlanSenderIdentity::new(stamp("conformance-sender-b"), "conformance-sender-b"),
+        ])
     }
     fn send_fields_with_plan(
         &self,
@@ -1679,6 +1692,7 @@ fn user_command_fixture_plans_are_admitted_and_collision_has_two_providers() {
         let decoded = thalamus_harness_module::runner::plan::PlanSpec::decode(
             plan.as_object().unwrap(),
             false,
+            thalamus_harness_module::runner::GROUPS,
         )
         .unwrap();
         assert!(!decoded.interactive);
