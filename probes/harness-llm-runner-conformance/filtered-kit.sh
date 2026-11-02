@@ -17,7 +17,9 @@ if [[ ${KIT_RESOURCE_WATCHDOG_PID:-} != "$PPID" ]]; then
 fi
 work="$(mktemp -d "${TMPDIR:?}/bounded-kit.XXXXXX")"
 probe="$root/probes/harness-llm-runner-conformance"
-# The filtered kit is patched in by path, so cargo rewrites the probe's Cargo.lock.
+# The kit runs from its published source with only the selected cases left in its case
+# loop (KIT_CASES, below). That copy is patched in by path, so cargo rewrites the
+# probe's Cargo.lock.
 # Build servers refuse writes to tracked files, so the kit builds from a mirror of the
 # repository in scratch: every top-level entry is a link to the real one, except
 # probes/, where this probe is a copy whose Cargo.lock cargo may rewrite. The relative
