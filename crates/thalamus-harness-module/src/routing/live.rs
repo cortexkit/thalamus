@@ -86,6 +86,9 @@ struct Cached {
 }
 
 pub(super) struct Live {
+    /// The module this relay speaks as: the consumer identity it attests and the
+    /// harness name on the bind.
+    module_id: &'static str,
     identity: Option<ConsumerIdentity>,
     connector: Box<dyn Connect>,
     cached: Mutex<Cached>,
@@ -109,10 +112,15 @@ impl Drop for InFlight<'_> {
 }
 
 impl Live {
-    pub(super) fn new(connection: PathBuf, nonce: Option<&subc_os::LaunchNonce>) -> Self {
+    pub(super) fn new(
+        connection: PathBuf,
+        nonce: Option<&subc_os::LaunchNonce>,
+        module_id: &'static str,
+    ) -> Self {
         Self {
+            module_id,
             identity: nonce.map(|nonce| ConsumerIdentity {
-                module_id: crate::MODULE_ID.into(),
+                module_id: module_id.into(),
                 launch_nonce: nonce.value().into(),
             }),
             connector: Box::new(DaemonConnector(connection)),
@@ -223,7 +231,7 @@ impl Provider for Live {
                 RouteTarget::ManagementSurface {
                     module_id: module.into(),
                 },
-                BindIdentity::new("thalamus-harness", "account-routing"),
+                BindIdentity::new(self.module_id, "account-routing"),
                 json!({"method":method,"params":params})
                     .to_string()
                     .into_bytes(),

@@ -281,6 +281,12 @@ impl Endpoint {
                 return Ok(landed);
             }
             shim_v4::PI_STATE => return self.state(reference, session, &value).await,
+            // The same relay the OpenCode bridge serves: the account routing chose for
+            // the session's active run, or null for the plugin's own choice.
+            shim_v4::PI_ROUTING => {
+                let choice = self.runner.route_account(reference, &value).await;
+                return Ok(json!({"choice": choice}));
+            }
             shim_v4::PI_MODEL => return self.model(reference, &value).await,
             shim_v4::PI_SURFACE => {
                 return self

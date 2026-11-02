@@ -117,6 +117,7 @@ fn live(connections: Vec<Result<Arc<dyn Connection>, Failure>>) -> (Arc<Live>, A
     let calls = Arc::new(AtomicUsize::new(0));
     (
         Arc::new(Live {
+            module_id: crate::MODULE_ID,
             identity: Some(ConsumerIdentity {
                 module_id: crate::MODULE_ID.into(),
                 launch_nonce: "launch-proof".into(),

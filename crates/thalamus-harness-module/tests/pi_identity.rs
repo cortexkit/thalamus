@@ -48,7 +48,12 @@ fn pi_manifest_claims_no_opencode_reserved_capability() {
         .unwrap()
         .is_empty());
     assert_eq!(pi["provides"].as_array().unwrap().len(), 1);
-    assert!(pi["role_declarations"].is_null() || pi["role_declarations"] == serde_json::json!({}));
+    // Its one role declaration is routing's runner slot for the `pi` harness, never the
+    // OpenCode runner's.
+    let declarations = pi["role_declarations"].as_object().unwrap();
+    assert_eq!(declarations.keys().collect::<Vec<_>>(), ["routing/v1"]);
+    assert_eq!(declarations["routing/v1"]["runner"]["harnesses"], serde_json::json!(["pi"]));
+    assert_ne!(pi["role_declarations"], opencode["role_declarations"]);
 }
 
 #[test]

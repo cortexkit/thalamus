@@ -636,7 +636,7 @@ fn scan_cache_move_runs_after_opening_and_holds_backup_and_moves() {
 /// is published in the manifest.
 #[test]
 fn manifest_declares_this_runner_to_routing() {
-    let declarations = crate::wire::routing_declarations();
+    let declarations = crate::wire::routing_declarations("opencode");
     let slot = serde_json::Value::Object(
         declarations[cortexkit_role_routing::ROLE_DECLARATIONS_KEY].clone(),
     );
@@ -659,4 +659,27 @@ fn manifest_declares_this_runner_to_routing() {
     );
     let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
     assert_eq!(manifest["role_declarations"]["routing/v1"], slot);
+}
+
+/// Pi heads declare routing for the `pi` harness under their own module, and never as a
+/// runner routing may ask to start a session: a Pi head is the person's own process.
+#[test]
+fn pi_heads_declare_their_harness_to_routing() {
+    let declarations = crate::wire::routing_declarations("pi");
+    let slot = serde_json::Value::Object(
+        declarations[cortexkit_role_routing::ROLE_DECLARATIONS_KEY].clone(),
+    );
+    let runner = cortexkit_role_routing::parse_consumer_declarations(&slot)
+        .unwrap()
+        .runner
+        .expect("a runner declaration");
+    assert!(runner.follows_account_choice);
+    assert!(!runner.starts_sessions);
+    assert_eq!(runner.harnesses.as_deref(), Some(&["pi".to_owned()][..]));
+    assert_eq!(runner.default_harness.as_deref(), Some("pi"));
+    let manifest = serde_json::to_value(crate::wire::manifest_for(crate::config::ModuleMode::PiHeads, None)).unwrap();
+    assert_eq!(
+        manifest["role_declarations"][cortexkit_role_routing::ROLE_DECLARATIONS_KEY],
+        serde_json::Value::Object(declarations[cortexkit_role_routing::ROLE_DECLARATIONS_KEY].clone())
+    );
 }

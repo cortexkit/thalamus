@@ -45,6 +45,9 @@ pub const PI_TOOLS_CANCEL: &str = "/pi/tools/cancel";
 /// Pi writes its own compaction entry, so a cut is a two-step exchange.
 pub const PI_CUT_ACTIVATE: &str = "/pi/cut/activate";
 pub const PI_CUT_CONFIRM: &str = "/pi/cut/confirm";
+/// An auth plugin in Pi asking routing for an account, or reporting the outcome, through
+/// the extension's `cortexkit.routing` accessor.
+pub const PI_ROUTING: &str = "/pi/routing";
 pub fn pi_route(path: &str) -> bool {
     matches!(
         path,
@@ -70,6 +73,7 @@ pub fn pi_route(path: &str) -> bool {
             | PI_TOOLS_CANCEL
             | PI_CUT_ACTIVATE
             | PI_CUT_CONFIRM
+            | PI_ROUTING
     )
 }
 pub const BATCH: &str = "/bridge/v4/shim/batch";
@@ -1125,6 +1129,7 @@ mod tests {
         // routes.
         assert!(pi_route(OPEN));
         assert!(pi_route(PRE_USER));
+        assert!(pi_route(PI_ROUTING));
         assert!(!pi_route("/bridge/v4/shim/cut"));
     }
 

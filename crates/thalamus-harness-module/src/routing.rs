@@ -85,11 +85,14 @@ pub(crate) struct Relay {
 }
 
 impl Relay {
+    /// The relay as `module_id`, the identity the running module attests: each runner
+    /// asks routing for its own sessions under its own name.
     pub(crate) fn live(
         connection: std::path::PathBuf,
         nonce: Option<&subc_os::LaunchNonce>,
+        module_id: &'static str,
     ) -> Arc<Self> {
-        Self::new(Arc::new(live::Live::new(connection, nonce)))
+        Self::new(Arc::new(live::Live::new(connection, nonce, module_id)))
     }
 
     pub(crate) fn new(provider: Arc<dyn Provider>) -> Arc<Self> {

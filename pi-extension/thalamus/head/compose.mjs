@@ -4,6 +4,7 @@ import { createDeliveryWindow, registerDeliveries } from "./deliver.mjs";
 import { createEvents, registerEvents } from "./events.mjs";
 import { registerPreUser } from "./input.mjs";
 import { loadPiRenderer } from "./render.mjs";
+import { installRouting } from "./routing.mjs";
 import { registerPlanTools } from "./tools.mjs";
 
 // Composes the head-mode adapters for a person-started Pi: attach, the window with
@@ -145,6 +146,9 @@ export function registerManagedHead(pi, {
   // install only for a session that is fully attached.
   registerPlanTools(pi, { session: (id) => managed.session(id), onError });
   registerPreUser(pi, { session: (id) => managed.session(id), onError });
+  // Auth plugins in Pi ask routing for an account through the same accessor our
+  // OpenCode bridge plugin exposes.
+  installRouting({ session: (id) => managed.session(id) });
 
   // Pi has no status API the module can read, so the extension reports when its
   // loop starts and settles. Reports for one session go out in order.

@@ -210,6 +210,9 @@ export function createHeadConnector({
     // reply limit, so the caller passes the deadline.
     tool: (payload, deadline) => routePath("/pi/tools/execute", payload, deadline),
     cancelTool: (payload) => routePath("/pi/tools/cancel", payload),
+    // An auth plugin's account request or outcome report, relayed to routing under the
+    // head's session scope. The caller passes its own deadline.
+    routing: (payload, deadline) => routePath("/pi/routing", payload, deadline),
     // Pi's native cut: activate a prepared cut at a turn boundary, then confirm the
     // compaction entry Pi appended for it.
     cutActivate: (payload) => routePath("/pi/cut/activate", payload),

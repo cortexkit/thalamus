@@ -1142,6 +1142,43 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     }
 }
 
+
+/// An auth plugin in Pi reaches routing through `/pi/routing`, bound to the attached
+/// session. With no run active there is nothing to admit an account for, so the answer
+/// is a null choice and routing is never asked: the plugin keeps its own choice.
+#[tokio::test]
+async fn routing_is_relayed_for_the_attached_session_only_while_a_run_is_active() {
+    let f = fixture();
+    let opened = open(&f, "pi-one").await;
+    let token = opened["session_token"].as_str().unwrap().to_owned();
+    let fake = crate::routing::tests::Fake::new();
+    f.endpoint
+        .runner
+        .set_routing(crate::routing::Relay::new(fake.clone()));
+    let mut request = payload("pi-one");
+    request["op"] = json!("account_for");
+    request["provider"] = json!("anthropic");
+    request["model"] = json!("claude-opus-5-5");
+    let (status, reply) = f
+        .endpoint
+        .exchange(&token, shim_v4::PI_ROUTING, request.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["choice"], Value::Null, "{reply}");
+    assert!(
+        fake.calls.lock().unwrap().is_empty(),
+        "routing was asked with no run active"
+    );
+    // Another session's credential can't use this session's route.
+    let other = open(&f, "pi-two").await;
+    let other_token = other["session_token"].as_str().unwrap().to_owned();
+    let (status, _) = f
+        .endpoint
+        .exchange(&other_token, shim_v4::PI_ROUTING, request)
+        .await;
+    assert_ne!(status, StatusCode::OK);
+}
+
 /// Pi chooses a head's model, so a model the person picks there becomes the session's:
 /// the route records it, and a reattach after a restart on another model does too.
 #[tokio::test]

@@ -58,7 +58,8 @@ pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>)
     if mode == ModuleMode::OpenCode {
         return manifest(nonce);
     }
-    // Pi heads claim no OpenCode reserved services, app surface or routing support.
+    // Pi heads claim no OpenCode reserved services or app surface. They declare routing
+    // for the `pi` harness: the Pi extension relays an auth plugin's account choice.
     // They read no project from a route's binding: a Pi head's folder comes from Pi.
     // They publish compaction notices under their own identity, by the provider
     // contract's dotted v1 name.
@@ -78,6 +79,7 @@ pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>)
             identity: IdentityBinding { requires: vec![], optional: vec![] },
         }))
         .events(Some(vec![EventDeclaration::new("compaction.advanced", 1)]))
+        .role_declarations(routing_declarations("pi"))
         .provenance(Some(cli::provenance(nonce)))
         .build()
 }
@@ -90,15 +92,20 @@ pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>)
 /// example `oauth`). Our hosts load only anthropic-auth today, so the one pair they can drive
 /// is Anthropic's Messages API with a Claude subscription login. Add a pair only when
 /// another auth plugin loads in our hosts. The runner asks routing for each account
-/// choice through the bridge's `cortexkit.routing` relay, so it follows that choice.
-/// Routing selects this runner for a session only once its policy lists it.
+/// choice through the `cortexkit.routing` relay its host plugin exposes, so it follows
+/// that choice. Routing selects this runner for a session only once its policy lists it.
+/// `harness` is the one harness the module hosts: `opencode` for this module, `pi` for
+/// Pi heads, whose relay lives in the Pi extension. Pi heads are the person's own Pi
+/// processes, so routing can't ask that module to start a session.
 pub(crate) fn routing_declarations(
+    harness: &str,
 ) -> std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>> {
     let slot = serde_json::json!({"runner": {
         "pairs": [{"wire_api": "anthropic.messages", "auth_method": "oauth"}],
         "follows_account_choice": true,
-        "harnesses": ["opencode"],
-        "default_harness": "opencode",
+        "starts_sessions": harness != "pi",
+        "harnesses": [harness],
+        "default_harness": harness,
     }});
     let serde_json::Value::Object(slot) = slot else {
         unreachable!("a JSON object literal")
@@ -154,7 +161,7 @@ pub(crate) fn manifest_declaring(
         ))
         .operation_delivery(crate::app_reader::operation_delivery())
         .flow_operations(Some(vec!["events_get".into()]))
-        .role_declarations(routing_declarations())
+        .role_declarations(routing_declarations("opencode"))
         // Only `upload.chunk` takes a raw payload, up to 8 MiB per framed request.
         .operation_payload(crate::app_reader::uploads::operation_payload())
         .provenance(Some(cli::provenance(nonce)))
@@ -443,6 +450,7 @@ pub(crate) fn open_runtime(
             runner.set_routing(crate::routing::Relay::live(
                 connection_file_path.to_path_buf(),
                 nonce,
+                crate::MODULE_ID,
             ));
             let routes = crate::compaction::client::SubcRoutes::new(
                 connection_file_path.to_path_buf(),
@@ -620,6 +628,11 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
         connection_file_path.clone(),
         crate::PI_MODULE_ID,
     )?;
+    runner.set_routing(crate::routing::Relay::live(
+        connection_file_path.clone(),
+        nonce.as_ref(),
+        crate::PI_MODULE_ID,
+    ));
     health.runner(&runner);
     let endpoint = crate::pi_head::open::Endpoint::new(
         runner.clone(),
