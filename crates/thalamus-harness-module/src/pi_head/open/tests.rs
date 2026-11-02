@@ -2128,7 +2128,7 @@ async fn real_pi_head_passes_typed_and_sent_prompts_through_pre_user() {
                 .dispatch(&core, &body)
                 .await
                 .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
-            serde_json::from_str::<Value>(&reply).unwrap()["result"].clone()
+            serde_json::from_str::<Value>(&reply).unwrap()
         }
     };
     let plan = with_pre_user(head_plan(false, false, false));
@@ -2176,5 +2176,137 @@ async fn real_pi_head_passes_typed_and_sent_prompts_through_pre_user() {
     assert!(
         last.contains("HOOKED: CORE_TURN") && !last.contains("HOOKED: HOOKED:"),
         "the model didn't see core's prompt hooked exactly once: {last}"
+    );
+}
+
+/// `plan` changed in both surfaces: prefrontal-core's persona asks for a reviewer, and
+/// its `knowhow` tool is gone from the composition.
+fn changed_plan(mut plan: Value) -> Value {
+    plan["system_text_items"][0]["params"]["role"] = json!("reviewer");
+    for provider in plan["composition"]["providers"].as_array_mut().unwrap() {
+        if let Some(tools) = provider["tools"].as_array_mut() {
+            tools.retain(|tool| tool["name"] != "knowhow");
+        }
+    }
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+    plan
+}
+
+/// Real Pi under core's plan, changed mid-session (llm-runner `session_change` with
+/// `refresh_relaunch`). Pi can't be restarted, so the extension installs the new tools
+/// and system text itself at the next run's start and reads them back: that run's model
+/// request carries them, and the session reports the change applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_applies_a_plan_change_at_the_next_run() {
+    let f = fixture();
+    let mut pi = start_real_pi(&f).await;
+    let port = pi.port;
+    let session = pi.session.clone();
+    let core = crate::runner::Binding {
+        identity: subc_protocol::BindIdentity::new("pi", &session),
+        principal: Some(subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        }),
+        stamp: Some(subc_protocol::scope::ScopeStamp::new(
+            subc_protocol::Principal::Reserved {
+                module_id: "core".into(),
+            },
+            "pi-head-test",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        )),
+        role_versions: None,
+    };
+    let call = |method: &'static str, params: Value| {
+        let runner = f.endpoint.runner.clone();
+        let core = core.clone();
+        async move {
+            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+            let reply = runner
+                .dispatch(&core, &body)
+                .await
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
+            serde_json::from_str::<Value>(&reply).unwrap()
+        }
+    };
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call(
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan.clone()}),
+    )
+    .await;
+    let turn = |pi: &mut RealPi, label: &'static str, mark: usize| {
+        let RealPi { rx, events, .. } = pi;
+        wait(events, rx, |e| e["type"] == "agent_settled", label, mark);
+        let errors: Vec<_> = events[mark..]
+            .iter()
+            .filter(|e| e["type"] == "extension_error")
+            .collect();
+        assert!(errors.is_empty(), "extension errors: {errors:?}");
+    };
+    let mark = pi.events.len();
+    call(
+        "session.send",
+        json!({"send_id": "first", "prompt": "FIRST_TURN"}),
+    )
+    .await;
+    turn(&mut pi, "the first turn", mark);
+    let first = captures(port).last().cloned().unwrap();
+    assert!(
+        first["body"].to_string().contains("Frozen Pi system"),
+        "the first run didn't use the plan's system text: {first}"
+    );
+    assert!(
+        first["body"]["tools"].to_string().contains("knowhow"),
+        "the first run didn't offer the plan's tools: {first}"
+    );
+
+    // Core changes the plan, to apply from the next run.
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "Changed Pi system".into());
+    let accepted = call(
+        "session.refresh",
+        json!({"plan": changed_plan(plan), "policy": "immediately", "generation": 1}),
+    )
+    .await;
+    eprintln!("pi change test: refresh {accepted}");
+    assert_eq!(accepted["accepted_generation"], 1, "{accepted}");
+
+    let mark = pi.events.len();
+    call(
+        "session.send",
+        json!({"send_id": "second", "prompt": "SECOND_TURN"}),
+    )
+    .await;
+    turn(&mut pi, "the second turn", mark);
+    let second = captures(port).last().cloned().unwrap();
+    eprintln!(
+        "pi change test: second request tools {}",
+        second["body"]["tools"]
+    );
+    let baseline = call("session.baseline", json!({})).await;
+    eprintln!("pi change test: baseline {baseline}");
+    assert!(
+        second["body"].to_string().contains("Changed Pi system")
+            && !second["body"].to_string().contains("Frozen Pi system"),
+        "the next run didn't use the changed system text: {second}"
+    );
+    let tools = second["body"]["tools"].to_string();
+    assert!(
+        !tools.contains("knowhow") && tools.contains("sidekick"),
+        "the next run didn't offer the changed tools: {tools}"
+    );
+    assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    assert!(
+        baseline["baseline"].get("pending").is_none(),
+        "the change still reads pending: {baseline}"
     );
 }

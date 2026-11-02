@@ -112,6 +112,32 @@ impl Endpoint {
             .clone())
     }
 
+    /// The extension's report on installing an offered plan change. A verified install
+    /// puts the change in effect, and the session's tool lane is frozen again from it on
+    /// its next call, so new tools run and dropped ones don't.
+    async fn confirm_surface(
+        &self,
+        reference: &str,
+        session: &str,
+        value: &Value,
+    ) -> Result<Value, &'static str> {
+        let generation = value["generation"].as_u64().ok_or("invalid_request")?;
+        let verified = value["verified"].as_bool().ok_or("invalid_request")?;
+        let reason = value["reason"]
+            .as_str()
+            .filter(|reason| reason.len() <= 256 && !reason.chars().any(char::is_control))
+            .unwrap_or("install_not_verified");
+        let answer = self
+            .runner
+            .confirm_surface(reference, generation, verified, reason)
+            .await
+            .map_err(|_| "shim_unavailable")?;
+        if verified {
+            self.lanes.lock().unwrap().remove(session);
+        }
+        Ok(answer)
+    }
+
     /// One plan tool call from Pi, run through the provider that serves it. The
     /// runner's committed lifetime is read first, so an ended session never reaches
     /// its provider, and a tool the owner's pending plan drops is refused.
@@ -256,6 +282,23 @@ impl Endpoint {
             }
             shim_v4::PI_STATE => return self.state(reference, session, &value).await,
             shim_v4::PI_MODEL => return self.model(reference, &value).await,
+            shim_v4::PI_SURFACE => {
+                return self
+                    .runner
+                    .run_start_surface(reference)
+                    .await
+                    .map_err(|_| "shim_unavailable")
+            }
+            shim_v4::PI_SURFACE_CONFIRM => {
+                return self.confirm_surface(reference, session, &value).await
+            }
+            shim_v4::PI_SURFACE_DIVERGED => {
+                self.runner
+                    .surface_diverged(reference)
+                    .await
+                    .map_err(|_| "shim_unavailable")?;
+                return Ok(json!({"accepted": true}));
+            }
             shim_v4::PI_TOOLS_EXECUTE | shim_v4::PI_TOOLS_CANCEL => {
                 return self.tool(reference, session, path, &value).await
             }
@@ -418,6 +461,7 @@ impl Endpoint {
             .await?;
         reply["system_text"] = surface["system_text"].clone();
         reply["tools"] = surface["tools"].clone();
+        reply["surface_generation"] = surface["generation"].clone();
         let credential = self
             .sessions
             .lock()

@@ -540,6 +540,12 @@ impl Host for PiHeadHost {
         true
     }
 
+    /// Pi is the person's own process and can't be restarted, but the extension can
+    /// register tools, choose the offered set and replace the system text at any point.
+    fn reinstalls_in_place(&self) -> bool {
+        true
+    }
+
     async fn prepare_ids(
         &self,
         key: &str,

@@ -554,3 +554,46 @@ async fn the_baseline_states_its_rungs() {
         );
     }
 }
+
+/// A host observation pass releases the session lock for host I/O and writes the record
+/// back after. A change accepted while it waited stays accepted: the pass's write
+/// doesn't put back the record it read before.
+#[tokio::test]
+async fn a_change_accepted_during_an_observation_pass_survives_its_write() {
+    let (f, reference) = idle_session().await;
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (resume, released) = tokio::sync::oneshot::channel();
+    *f.host.pause_next_ceiling.lock().unwrap() = Some((entered, released));
+    let runner = f.runner.clone();
+    let pass_ref = reference.clone();
+    let pass = tokio::spawn(async move { runner.observe(&pass_ref).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+        .await
+        .expect("the pass never reached its host read")
+        .unwrap();
+    let reply = f
+        .call(
+            &owner(),
+            "session.refresh",
+            refresh(persona_plan(), "on_prefix_rebuild", 1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["accepted_generation"], 1, "{reply}");
+    resume.send(()).unwrap();
+    pass.await.unwrap();
+    let after = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(
+        after.baseline.accepted_generation, 1,
+        "the pass wrote back the record from before the change"
+    );
+    assert_eq!(
+        after
+            .change
+            .pending
+            .as_ref()
+            .map(|pending| pending.generation),
+        Some(1),
+        "the pending change was lost"
+    );
+}

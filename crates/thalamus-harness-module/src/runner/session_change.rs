@@ -81,6 +81,12 @@ pub(crate) struct ChangeState {
     /// for a session admitted before it was kept, whose changes compare catalog digests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools_digest: Option<String>,
+    /// The host stopped a run before a model request because the run couldn't use the
+    /// plan's surface: a required change's in-place install failed at the run's start,
+    /// or the surface changed after the run started (`Host::reinstalls_in_place`). The
+    /// next run to end ends `error` with `host_relaunch_failed` and this reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relaunch_abort: Option<String>,
 }
 
 impl ChangeState {
@@ -132,6 +138,23 @@ pub(crate) struct PendingPlan {
     /// Setup. Only the item's provider, preset, params and tag rendering are fixed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_composition: Option<Map<String, Value>>,
+    /// The new plan's tool definitions, kept only for a host that installs them itself
+    /// (`Host::reinstalls_in_place`): it is handed them at its next run's start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_definitions: Option<Value>,
+}
+
+/// Where a session's record keeps the tool definitions its host installs itself.
+pub(crate) const HOST_TOOLS: &str = "host_tools";
+
+/// The tools and system text a host that installs them itself uses, with the plan
+/// generation they belong to.
+pub(crate) fn surface(session: &SessionRecord) -> Value {
+    json!({
+        "generation": session.baseline.applied_generation,
+        "system_text": session.launch.bootstrap.system,
+        "tools": session.frozen.get(HOST_TOOLS).cloned().unwrap_or(json!([])),
+    })
 }
 
 /// Whether two compaction items agree on what a session keeps for its life: the
@@ -397,6 +420,10 @@ impl Runner {
                 .compaction
                 .as_ref()
                 .map(|item| item.composition.clone()),
+            tool_definitions: self
+                .host_for(&session)
+                .is_ok_and(|host| host.reinstalls_in_place())
+                .then(|| json!(admitted.tool_definitions)),
         };
         let run_in_progress = !self.quiescent(&session_ref);
         let applies_from_next_run = ready(&session, &pending);
@@ -590,6 +617,11 @@ impl Runner {
         let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(false);
         };
+        // A host that installs its surface itself takes a pending change at its next
+        // run's start (`run_start_surface`), never here.
+        if session.change.pending.is_some() && self.host_for(&session)?.reinstalls_in_place() {
+            return Ok(false);
+        }
         let due = match &session.change.pending {
             Some(pending) => ready(&session, pending),
             None => session.change.flush_requested,
@@ -652,6 +684,19 @@ impl Runner {
                 }
             }
         }
+        self.commit_change(session_ref, session, &pending, pending.tools_changed)?;
+        Ok(true)
+    }
+
+    /// Put `pending` in effect on `session`, whose host now runs it, and record it.
+    /// `restarted` says whether its host was restarted on it.
+    fn commit_change(
+        &self,
+        session_ref: &str,
+        mut session: SessionRecord,
+        pending: &PendingPlan,
+        restarted: bool,
+    ) -> Result<(), crate::Error> {
         let system_changed = session.launch.bootstrap.system != pending.system;
         // A change that leaves the tools and system text as they were sends the model
         // the same prefix, so the frozen prefix stays and no ride reaches the
@@ -665,6 +710,11 @@ impl Runner {
         session.senders = pending.senders.clone();
         session.readers = pending.readers.clone();
         session.step_items = pending.step_items.clone();
+        if let Some(definitions) = &pending.tool_definitions {
+            session
+                .frozen
+                .insert(HOST_TOOLS.into(), definitions.clone());
+        }
         // Later Setups describe the plan in effect.
         if let (Some(compaction), Some(composition)) = (
             session.compaction.as_mut(),
@@ -700,7 +750,7 @@ impl Runner {
             tx.put_session(&session, now)?;
             tx.event(
                 json!({"event": "plan_applied", "generation": pending.generation,
-                "restarted": pending.tools_changed}),
+                "restarted": restarted}),
             );
             Ok(())
         })?;
@@ -708,8 +758,119 @@ impl Runner {
         // request.
         self.store.window_changed(session_ref);
         tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
-            restarted = pending.tools_changed, "applied a mid-session plan change");
-        Ok(true)
+            restarted, "applied a mid-session plan change");
+        Ok(())
+    }
+
+    /// The surface a run starting now must use, on a host that installs it itself
+    /// (`Host::reinstalls_in_place`). A pending change whose rung point has passed is
+    /// offered with `install: true`: it is in effect only once the host confirms it read
+    /// the installed surface back (`confirm_surface`). The handshake runs before the
+    /// run's first model request, so `immediately` reaches exactly the next run.
+    pub(crate) async fn run_start_surface(&self, session_ref: &str) -> Result<Value, Refusal> {
+        let _guard = self.lock(session_ref).await;
+        let session = self
+            .session(session_ref)?
+            .ok_or_else(|| Refusal::invalid("session_id"))?;
+        let due = session
+            .change
+            .pending
+            .as_ref()
+            .filter(|pending| ready(&session, pending));
+        Ok(match due {
+            Some(pending) => {
+                let mut offer = session.clone();
+                offer.baseline.applied_generation = pending.generation;
+                offer.launch.bootstrap.system = pending.system.clone();
+                if let Some(definitions) = &pending.tool_definitions {
+                    offer.frozen.insert(HOST_TOOLS.into(), definitions.clone());
+                }
+                tracing::info!(target: "runner", session = %session_ref,
+                    generation = pending.generation, "offered a plan change for install in place");
+                let mut value = surface(&offer);
+                value["install"] = json!(true);
+                value["required"] = json!(pending.required);
+                value
+            }
+            None => surface(&session),
+        })
+    }
+
+    /// The host found a model request of a running run carrying tools other than the
+    /// run's own surface, changed by other code after the run started, and stopped the
+    /// run before that request: it ends `error` with `host_relaunch_failed`.
+    pub(crate) async fn surface_diverged(&self, session_ref: &str) -> Result<(), Refusal> {
+        let _guard = self.lock(session_ref).await;
+        let mut session = self
+            .session(session_ref)?
+            .ok_or_else(|| Refusal::invalid("session_id"))?;
+        session.change.relaunch_abort = Some("surface_changed_mid_run".into());
+        tracing::warn!(target: "runner", session = %session_ref,
+            "a run's tools changed after it started; the host stopped it");
+        let now = self.now();
+        self.store
+            .write(session_ref, |tx| tx.put_session(&session, now))?;
+        Ok(())
+    }
+
+    /// The host's report on installing `generation`. Verified, the change is put in
+    /// effect and the answer is that surface. Not verified, the change stays pending with
+    /// its failure recorded, as for a failed restart: tools the new plan drops are still
+    /// refused at the per-call gate, and the answer is the surface in effect, which the
+    /// host must put back. A failed required change answers `abort`: the starting run
+    /// must stop before any model request, ending `error` with `host_relaunch_failed`.
+    pub(crate) async fn confirm_surface(
+        &self,
+        session_ref: &str,
+        generation: u64,
+        verified: bool,
+        reason: &str,
+    ) -> Result<Value, Refusal> {
+        let _guard = self.lock(session_ref).await;
+        let mut session = self
+            .session(session_ref)?
+            .ok_or_else(|| Refusal::invalid("session_id"))?;
+        let Some(pending) = session
+            .change
+            .pending
+            .clone()
+            .filter(|pending| pending.generation == generation && ready(&session, pending))
+        else {
+            // A newer change replaced it, or it already applied: install what is current.
+            tracing::info!(target: "runner", session = %session_ref, generation,
+                "an install report named no pending change; answered the surface in effect");
+            return Ok(surface(&session));
+        };
+        tracing::info!(target: "runner", session = %session_ref, generation, verified,
+            "the host reported installing a plan change in place");
+        if verified {
+            let applied = {
+                let mut applied = session.clone();
+                applied.baseline.applied_generation = pending.generation;
+                applied.launch.bootstrap.system = pending.system.clone();
+                if let Some(definitions) = &pending.tool_definitions {
+                    applied
+                        .frozen
+                        .insert(HOST_TOOLS.into(), definitions.clone());
+                }
+                surface(&applied)
+            };
+            self.commit_change(session_ref, session, &pending, false)
+                .map_err(|error| Refusal::transient(&error.to_string()))?;
+            return Ok(applied);
+        }
+        if pending.required {
+            session.change.relaunch_abort = Some(reason.to_owned());
+        }
+        self.record_apply_failure(session_ref, &mut session, &pending, reason)
+            .await
+            .map_err(|error| Refusal::transient(&error.to_string()))?;
+        let mut answer = surface(&session);
+        if pending.required {
+            answer["abort"] =
+                json!(cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED);
+        }
+        Ok(answer)
     }
 
     /// Restart the session's host on the pending plan, keeping its native session.

@@ -32,6 +32,13 @@ pub const PI_PUSH_LANDED: &str = "/pi/push/landed";
 pub const PI_STATE: &str = "/pi/state";
 /// The model the person picked in Pi, which becomes the session's model.
 pub const PI_MODEL: &str = "/pi/model";
+/// At a run's start, the tools and system text that run must use, with any plan change
+/// now due offered for install.
+pub const PI_SURFACE: &str = "/pi/surface";
+/// Whether an offered install was read back as installed.
+pub const PI_SURFACE_CONFIRM: &str = "/pi/surface/confirm";
+/// A running run's request carried tools other than the run's own; the run is stopped.
+pub const PI_SURFACE_DIVERGED: &str = "/pi/surface/diverged";
 /// A plan tool call from Pi, run by the module through the provider that serves it.
 pub const PI_TOOLS_EXECUTE: &str = "/pi/tools/execute";
 pub const PI_TOOLS_CANCEL: &str = "/pi/tools/cancel";
@@ -56,6 +63,9 @@ pub fn pi_route(path: &str) -> bool {
             | PI_PUSH_LANDED
             | PI_STATE
             | PI_MODEL
+            | PI_SURFACE
+            | PI_SURFACE_CONFIRM
+            | PI_SURFACE_DIVERGED
             | PI_TOOLS_EXECUTE
             | PI_TOOLS_CANCEL
             | PI_CUT_ACTIVATE

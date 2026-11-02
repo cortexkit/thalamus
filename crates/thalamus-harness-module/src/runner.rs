@@ -324,6 +324,16 @@ pub const GROUPS_PI: &[&str] = &[
     // `steer` and `idle_start` (`PI_DELIVERY_MODES`): Pi's extension can neither carry
     // a send with a tool result nor send turn-scoped system text.
     groups::DELIVERY_ORDER,
+    // Mid-session plan changes. Pi is the person's own process and can't be restarted,
+    // but its extension can register tools, choose the offered set and replace the
+    // system text at any point: at the start of the first run past a change's rung, the
+    // extension installs it in place, reads it back, and only a verified install puts
+    // it in effect (`Host::reinstalls_in_place`). That in-place reinstall is this
+    // runner's relaunch, so every relaunch rule applies: a failed install keeps the plan
+    // in effect and records `pending_failure`, and a failed `required` change stops the
+    // starting run, which ends `error` with `host_relaunch_failed`.
+    groups::SESSION_CHANGE,
+    groups::REFRESH_RELAUNCH,
 ];
 /// The delivery list modes Pi heads take (runner contract `delivery_order_modes`).
 const PI_DELIVERY_MODES: &[&str] = &["steer", "idle_start"];
@@ -341,13 +351,13 @@ pub const OPS_PI: &[&str] = &[
     ops::SESSION_SUBSCRIBE,
     ops::SESSION_RESOLVE,
     ops::RUN_CANCEL,
+    ops::SESSION_REFRESH,
+    ops::SESSION_REFRESH_POLICY,
+    ops::SESSION_FLUSH_PREFIX,
 ];
 
 /// Each Pi slice enables its groups here only after both halves are implemented.
-pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[
-    (groups::SESSION_CHANGE, "H20a/H20b"),
-    (groups::INTERRUPT, "H9a/H14"),
-];
+pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[(groups::INTERRUPT, "H9a/H14")];
 
 /// The capability groups this runner declares: the Pi heads module serves Pi's list,
 /// every other mode OpenCode's. Plan and read checks use it, so a plan member for a

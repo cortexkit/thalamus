@@ -35,24 +35,83 @@ export function piResult(result) {
   return { content: [{ type: "text", text: JSON.stringify(result) }], details: undefined };
 }
 
-// Registers the plan's tools once per attached session, and answers Pi's system
-// prompt with the plan's frozen text. `session(id)` returns the attached session's
-// `{connection, initial}`, where `initial` is the module's open reply.
-export function registerPlanTools(pi, { session, onError = () => {} }) {
-  const registered = new Set();
+// The schema Pi is given for a plan tool.
+function parameters(tool) {
+  return tool.input_schema ?? { type: "object", properties: {} };
+}
 
-  function install(id) {
-    const attached = session(id);
-    if (!attached) return;
-    const tools = Array.isArray(attached.initial?.tools) ? attached.initial.tools : [];
+// Whether Pi now offers exactly `surface`'s tools, as registered, and will send its
+// system text. Read back from Pi itself, so another extension's change is caught.
+function installed(pi, ctx, surface) {
+  const names = surface.tools.map((tool) => tool.name);
+  const active = pi.getActiveTools();
+  if (active.length !== names.length || !names.every((name) => active.includes(name))) return false;
+  const all = new Map(pi.getAllTools().map((info) => [info.name, info]));
+  for (const tool of surface.tools) {
+    const info = all.get(tool.name);
+    if (!info || info.description !== (typeof tool.description === "string" ? tool.description : "")
+      || JSON.stringify(info.parameters) !== JSON.stringify(parameters(tool))) return false;
+  }
+  return typeof surface.system_text !== "string" || ctx.getSystemPrompt?.() === surface.system_text;
+}
+
+// The tools a request declares. Pi carries them as deltas on its system messages
+// (`toolsAdded`, then `toolsRemoved`), replayed in order as pi-ai's `getCurrentTools` does.
+export function declaredTools(messages) {
+  const tools = new Map();
+  for (const message of messages) {
+    if (message?.role !== "system") continue;
+    for (const tool of message.toolsRemoved ?? []) tools.delete(tool?.name);
+    for (const tool of message.toolsAdded ?? []) if (typeof tool?.name === "string") tools.set(tool.name, tool);
+  }
+  return [...tools.values()];
+}
+
+// Whether a request's declared tools are exactly `surface`'s, by name and schema.
+function declares(declared, surface) {
+  if (declared.length !== surface.tools.length) return false;
+  const byName = new Map(declared.map((tool) => [tool.name, tool]));
+  return surface.tools.every((tool) => byName.has(tool.name)
+    && JSON.stringify(byName.get(tool.name).parameters) === JSON.stringify(parameters(tool)));
+}
+
+// A surface the module answered: the plan generation its tools and system text belong
+// to. `install` marks a change offered for install, which the extension must read back
+// and confirm before the module puts it in effect.
+function readSurface(value) {
+  if (!Number.isSafeInteger(value?.generation) || !Array.isArray(value?.tools)) return undefined;
+  return { generation: value.generation, tools: value.tools.filter((tool) => typeof tool?.name === "string"),
+    system_text: value.system_text, install: value.install === true };
+}
+
+// Registers the plan's tools for each attached session and answers Pi's system prompt
+// with the plan's text. `session(id)` returns the attached session's
+// `{connection, initial}`, where `initial` is the module's open reply.
+//
+// The plan can change mid-session (llm-runner `session_change`). Pi can't be restarted
+// on a new plan, so at each run's start the extension asks the module for the surface
+// that run must use and installs it in place; a change offered for install is read back
+// from Pi once the run's options are set, at `agent_start`, before any model request,
+// and confirmed. The module puts it in effect only once it is verified, and its
+// per-call gate refuses any tool the plan in effect doesn't offer, whatever Pi has
+// active.
+export function registerPlanTools(pi, { session, onError = () => {} }) {
+  // Each registered tool's definition, so a changed one is registered again (Pi keeps
+  // one definition per name for this extension).
+  const registered = new Map();
+  // Per session, the surface the next run uses.
+  const surfaces = new Map();
+
+  function install(tools) {
     for (const tool of tools) {
-      if (typeof tool?.name !== "string" || registered.has(tool.name)) continue;
-      registered.add(tool.name);
+      const definition = JSON.stringify([tool.description ?? "", parameters(tool), tool.reply ?? null, tool.module_id ?? null]);
+      if (registered.get(tool.name) === definition) continue;
+      registered.set(tool.name, definition);
       pi.registerTool({
         name: tool.name,
         label: tool.name,
         description: typeof tool.description === "string" ? tool.description : "",
-        parameters: tool.input_schema ?? { type: "object", properties: {} },
+        parameters: parameters(tool),
         async execute(toolCallId, params, signal, _onUpdate, ctx) {
           const current = session(ctx.sessionManager.getSessionId());
           if (!current) throw new Error("thalamus_session_detached");
@@ -75,17 +134,104 @@ export function registerPlanTools(pi, { session, onError = () => {} }) {
         },
       });
     }
-    pi.setActiveTools(tools.map((tool) => tool.name).filter((name) => typeof name === "string"));
+    pi.setActiveTools(tools.map((tool) => tool.name));
   }
 
   pi.on("session_start", (_event, ctx) => {
-    try { install(ctx.sessionManager.getSessionId()); } catch (error) { onError(error); }
+    try {
+      const id = ctx.sessionManager.getSessionId();
+      const attached = session(id);
+      if (!attached) return;
+      const surface = readSurface({ generation: attached.initial?.surface_generation ?? 0,
+        tools: Array.isArray(attached.initial?.tools) ? attached.initial.tools : [],
+        system_text: attached.initial?.system_text });
+      install(surface.tools);
+      surfaces.set(id, surface);
+    } catch (error) { onError(error); }
   });
 
-  // The plan's system text replaces Pi's own prompt on every turn of an attached session.
-  pi.on("before_agent_start", (_event, ctx) => {
-    const attached = session(ctx.sessionManager.getSessionId());
-    const text = attached?.initial?.system_text;
-    return typeof text === "string" ? { systemPrompt: text } : undefined;
+  // The plan's system text replaces Pi's own prompt on every run of an attached session.
+  // An unreachable module leaves the surface as it was; a pending change then waits.
+  pi.on("before_agent_start", async (_event, ctx) => {
+    const id = ctx.sessionManager.getSessionId();
+    const attached = session(id);
+    let surface = surfaces.get(id);
+    if (!attached || !surface) return undefined;
+    try {
+      const answered = readSurface(await attached.connection.surface({}));
+      if (answered) {
+        if (answered.install || answered.generation !== surface.generation) install(answered.tools);
+        surface = answered;
+        surfaces.set(id, surface);
+      }
+    } catch (error) {
+      onError(error);
+    }
+    return typeof surface.system_text === "string" ? { systemPrompt: surface.system_text } : undefined;
+  });
+
+  // Every tool call a model step makes passes this gate: Pi runs each one through its
+  // `tool_call` handlers before executing it, and a block stops it whatever later
+  // handlers return. A tool outside the session's plan, such as a Pi built-in or another
+  // extension's tool someone switched on, is refused. Plan tools are checked again by
+  // the module, which runs them under the plan in effect.
+  pi.on("tool_call", (event, ctx) => {
+    const id = ctx?.sessionManager?.getSessionId?.();
+    if (!session(id)) return undefined;
+    const offered = surfaces.get(id)?.tools.some((tool) => tool.name === event?.toolName);
+    return offered ? undefined : { block: true, reason: "tool_not_selected" };
+  });
+
+  // Before each model request, Pi's `context_with_system` handlers see the request's own
+  // tool declarations, after every `context` handler. A run uses the surface it started
+  // with: if other code changed the offered tools since (another extension's
+  // `setActiveTools`, a person's tool switch), the run is stopped before this request and
+  // ends `error` with `host_relaunch_failed`. The system text needs no check here: Pi
+  // puts the run's own text, from `before_agent_start`, in front of every request after
+  // these handlers. An extension loaded after this one can still rewrite the request;
+  // the per-call gate above decides which calls run either way.
+  pi.on("context_with_system", async (event, ctx) => {
+    const id = ctx?.sessionManager?.getSessionId?.();
+    const attached = session(id);
+    const surface = surfaces.get(id);
+    if (!attached || !surface || !Array.isArray(event?.messages)) return undefined;
+    if (declares(declaredTools(event.messages), surface)) return undefined;
+    try {
+      await attached.connection.surfaceDiverged({ generation: surface.generation });
+    } catch (error) {
+      onError(error);
+    }
+    ctx.ui?.notify?.("Thalamus stopped this run (host_relaunch_failed): its tools changed after it started.", "error");
+    ctx.abort();
+    return undefined;
+  });
+
+  // The run's options are set now and no model request has gone out: read an offered
+  // install back and confirm it. A failed one is put back to the surface in effect; a
+  // failed required one stops the run before its first request.
+  pi.on("agent_start", async (_event, ctx) => {
+    const id = ctx.sessionManager.getSessionId();
+    const attached = session(id);
+    const surface = surfaces.get(id);
+    if (!attached || !surface?.install) return;
+    surface.install = false;
+    const verified = installed(pi, ctx, surface);
+    let answer;
+    try {
+      answer = await attached.connection.confirmSurface({ generation: surface.generation, verified,
+        ...(verified ? {} : { reason: "install_not_verified" }) });
+    } catch (error) {
+      onError(error);
+      return;
+    }
+    if (typeof answer?.abort === "string") {
+      ctx.ui?.notify?.(`Thalamus stopped this run (${answer.abort}); nothing was sent to the model.`, "error");
+      ctx.abort();
+    }
+    const effective = readSurface(answer);
+    if (effective && (!verified || effective.generation !== surface.generation)) {
+      install(effective.tools);
+      surfaces.set(id, effective);
+    }
   });
 }

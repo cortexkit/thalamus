@@ -117,6 +117,13 @@ pub trait Host: Send + Sync {
     fn landing_proves_step(&self) -> bool {
         false
     }
+    /// Whether this host installs a changed plan's tools and system text itself, in
+    /// place, at the start of its next run, instead of being restarted on the new plan.
+    /// Such a host asks for the surface each run must use (`run_start_surface`) and
+    /// confirms an install only once it has read the result back (`confirm_surface`).
+    fn reinstalls_in_place(&self) -> bool {
+        false
+    }
     async fn model_input(
         &self,
         _key: &str,

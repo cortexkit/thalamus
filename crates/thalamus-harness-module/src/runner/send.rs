@@ -1341,7 +1341,13 @@ impl Runner {
         // A required plan change whose host restart failed at this boundary: nothing runs
         // on the old definitions, so this send's run ends `error` with
         // `host_relaunch_failed`, and the change stays pending for the next boundary.
-        let relaunch_failed = super::session_change::required_relaunch_failure(&session);
+        // A host that installs changes itself retries a failed one at the run's own start,
+        // so the send is delivered and that handshake decides.
+        let relaunch_failed = if self.host_for(&session)?.reinstalls_in_place() {
+            None
+        } else {
+            super::session_change::required_relaunch_failure(&session)
+        };
         if !first {
             let current = self
                 .session(session_ref)?

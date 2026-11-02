@@ -113,7 +113,10 @@ impl Runner {
                 )?;
                 let mut frozen = Map::new();
                 frozen.insert("plan".into(), Value::Object(selected.plan));
-                frozen.insert("pi_tools".into(), json!(admitted.tool_definitions));
+                frozen.insert(
+                    super::session_change::HOST_TOOLS.into(),
+                    json!(admitted.tool_definitions),
+                );
                 let tools_digest = admitted.tools_digest.clone();
                 // Core records the attach's model and repeats it on every send.
                 frozen.insert("model".into(), request.recorded_model());
@@ -247,10 +250,7 @@ impl Runner {
             // The session was attached just above, so it is there to report on.
             let _ = host.report_state(&record.key, &native, state, None, None);
         }
-        Ok((
-            reference,
-            json!({"system_text": record.launch.bootstrap.system, "tools": record.frozen.get("pi_tools").cloned().unwrap_or(json!([]))}),
-        ))
+        Ok((reference, super::session_change::surface(&record)))
     }
 
     /// The person picked another model in Pi. Pi, not the runner, chooses the model a

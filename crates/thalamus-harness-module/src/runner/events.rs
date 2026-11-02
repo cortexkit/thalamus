@@ -939,6 +939,10 @@ impl Runner {
         if session.parked {
             return Ok(host::HostState::Unknown);
         }
+        // The record as this pass read it, before it releases the session lock for host
+        // I/O; see `carry_concurrent_writes`. Boxed: the pass's future is held across
+        // every host call, and a second inline record overflows a test thread's stack.
+        let original = Box::new(session.clone());
 
         let Some(host) = session.host.clone() else {
             return Ok(host::HostState::Unknown);
@@ -1997,6 +2001,24 @@ impl Runner {
             } else {
                 None
             };
+            // A run stopped at its start because a required change couldn't be installed
+            // ends `error` with `host_relaunch_failed`, whatever the host reported.
+            let ended = match (ended, session.change.relaunch_abort.take()) {
+                (Some(_), Some(reason)) => {
+                    let class =
+                        cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
+                    Some((
+                        "error".to_owned(),
+                        Some(cortexkit_role_llm_runner::run::RunError::new(
+                            class, reason, class,
+                        )),
+                    ))
+                }
+                (ended, abort) => {
+                    session.change.relaunch_abort = abort;
+                    ended
+                }
+            };
             if let Some((terminal, error)) = ended {
                 // A run a caller cancelled ends `cancelled` even when the host reports
                 // the abort as a failure; one that completed first stays completed.
@@ -2078,6 +2100,9 @@ impl Runner {
         #[cfg(feature = "runner-crash-hooks")]
         let terminal_written = events.iter().any(|e| e["event"] == "run_ended");
         self.store.write(session_ref, |tx| {
+            if let Some(stored) = tx.session::<SessionRecord>()? {
+                carry_concurrent_writes(&original, &stored, &mut session);
+            }
             tx.put_session(&session, now)?;
             for index in &changed_sends {
                 tx.put_send(&sends[*index].send_id, &sends[*index])?;
@@ -2487,6 +2512,59 @@ fn same_registrations(
         out
     };
     key(launched) == key(frozen)
+}
+
+/// A host observation pass reads the session, releases the session lock for host I/O,
+/// and writes the record back at its end. Other operations can commit to the record in
+/// that window: a plan change accepted or applied (`session.refresh`, an in-place
+/// install), a host restarted on a new plan, the model or session file a Pi head
+/// reported. Each field such an operation writes that the stored record now holds
+/// differently from what the pass read was changed meanwhile, and the stored value
+/// wins, so the pass's write never puts back what another operation replaced. Fields
+/// the pass alone changed keep its value.
+fn carry_concurrent_writes(
+    original: &SessionRecord,
+    stored: &SessionRecord,
+    session: &mut SessionRecord,
+) {
+    macro_rules! carry {
+        ($($field:ident).+) => {
+            if stored.$($field).+ != original.$($field).+ {
+                session.$($field).+ = stored.$($field).+.clone();
+            }
+        };
+    }
+    if stored.change != original.change {
+        // The pass consumes a stopped run's reason when that run ends; keep it consumed.
+        let consumed = original.change.relaunch_abort.is_some()
+            && session.change.relaunch_abort.is_none()
+            && stored.change.relaunch_abort == original.change.relaunch_abort;
+        session.change = stored.change.clone();
+        if consumed {
+            session.change.relaunch_abort = None;
+        }
+    }
+    carry!(baseline);
+    carry!(plan_identity);
+    carry!(senders);
+    carry!(readers);
+    carry!(step_items);
+    carry!(launch);
+    carry!(frozen);
+    carry!(registrations);
+    carry!(host);
+    carry!(content);
+    carry!(host_model);
+    carry!(launches);
+    if let (Some(into), Some(from), Some(read)) = (
+        session.compaction.as_mut(),
+        stored.compaction.as_ref(),
+        original.compaction.as_ref(),
+    ) {
+        if from.item.composition != read.item.composition {
+            into.item.composition = from.item.composition.clone();
+        }
+    }
 }
 
 /// The open id of a relaunch. A retried relaunch of the same launch reuses it, so the

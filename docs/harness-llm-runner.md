@@ -833,7 +833,8 @@ the member, before any send is recorded. There is no generic fallback to `queue`
 | `plans` | served | Frozen scoped tools/system text and named senders/templates |
 | `system_text_default` | served | A `system_text` item with no preset is forwarded unchanged when its provider declares `system-text-default/v1` in the daemon catalog; otherwise the plan is refused `system_text_preset_required` |
 | `compaction` | **served** | Setup, advance notices, `view_ready` intake and applied views; see [Hosting a compaction provider](#hosting-a-compaction-provider). On Pi a view's cut becomes a native compaction entry that Pi itself appends at a turn's end, carrying the cut's message and tag checkpoint |
-| `session_change` | refused | Refresh/fold policy is not wired |
+| `session_change` | served | `session.refresh`, `session.refresh_policy` and `session.flush_prefix`. A change applies at a run boundary at its rung's point; who may send and read follows a refresh as soon as it is accepted |
+| `refresh_relaunch` | served | A change to the tools reinstalls them between runs. OpenCode restarts the session's own server on the new plan. Pi, the person's own process, installs the tools and system text in place at the start of the first run past the change's rung, reads them back from Pi, and only a verified install applies it. Pi's extension also refuses any tool call outside the plan in effect and stops a run whose tools other code changed after it started. A failed install keeps the plan in effect with `pending_failure`; a failed `required` change ends the run `error` with `host_relaunch_failed` |
 | `retention` | served | Whole-lineage deletion, including the ingest journal and template text |
 | `retract` | served | Pending sends can be withdrawn |
 | `input_token_cap` | refused | `budget` is refused; no invented token estimate |

@@ -201,6 +201,11 @@ export function createHeadConnector({
     state: (payload) => routePath("/pi/state", payload),
     // The model the person picked in Pi, which becomes the session's model.
     model: (payload) => routePath("/pi/model", payload),
+    // At a run's start, the tools and system text that run must use, and whether an
+    // installed change was read back.
+    surface: (payload) => routePath("/pi/surface", payload),
+    confirmSurface: (payload) => routePath("/pi/surface/confirm", payload),
+    surfaceDiverged: (payload) => routePath("/pi/surface/diverged", payload),
     // Runs one plan tool call in the module. A call may take as long as its tool's own
     // reply limit, so the caller passes the deadline.
     tool: (payload, deadline) => routePath("/pi/tools/execute", payload, deadline),

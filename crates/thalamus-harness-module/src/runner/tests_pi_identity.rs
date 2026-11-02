@@ -31,6 +31,8 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "run_cancel",
         "run_cancel_by_interrupt",
         "delivery_order",
+        "session_change",
+        "refresh_relaunch",
     ];
     assert_eq!(GROUPS_PI, declared);
     let mut capabilities: Vec<String> =
@@ -56,7 +58,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
             .iter()
             .map(|(group, _)| *group)
             .collect::<Vec<_>>(),
-        ["session_change", "interrupt"]
+        ["interrupt"]
     );
 }
 
