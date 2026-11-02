@@ -970,6 +970,10 @@ impl Runner {
         if session.parked {
             return Ok(host::HostState::Unknown);
         }
+        // The record as this pass read it, before it releases the session lock for host
+        // I/O; see `carry_concurrent_writes`. Boxed: the pass's future is held across
+        // every host call, and a second inline record overflows a test thread's stack.
+        let original = Box::new(session.clone());
 
         let Some(host) = session.host.clone() else {
             return Ok(host::HostState::Unknown);
@@ -2083,6 +2087,9 @@ impl Runner {
         #[cfg(feature = "runner-crash-hooks")]
         let terminal_written = events.iter().any(|e| e["event"] == "run_ended");
         self.store.write(session_ref, |tx| {
+            if let Some(stored) = tx.session::<SessionRecord>()? {
+                carry_concurrent_writes(&original, &stored, &mut session);
+            }
             tx.put_session(&session, now)?;
             for index in &changed_sends {
                 tx.put_send(&sends[*index].send_id, &sends[*index])?;
@@ -2411,6 +2418,48 @@ fn same_registrations(
         out
     };
     key(launched) == key(frozen)
+}
+
+/// A host observation pass reads the session, releases the session lock for host I/O,
+/// and writes the record back at its end. Other operations can commit to the record in
+/// that window: a plan change accepted or applied (`session.refresh`), a host restarted
+/// on a new plan. Each field such an operation writes that the stored record now holds
+/// differently from what the pass read was changed meanwhile, and the stored value
+/// wins, so the pass's write never puts back what another operation replaced. Fields
+/// the pass alone changed keep its value.
+fn carry_concurrent_writes(
+    original: &SessionRecord,
+    stored: &SessionRecord,
+    session: &mut SessionRecord,
+) {
+    macro_rules! carry {
+        ($($field:ident).+) => {
+            if stored.$($field).+ != original.$($field).+ {
+                session.$($field).+ = stored.$($field).+.clone();
+            }
+        };
+    }
+    carry!(change);
+    carry!(baseline);
+    carry!(plan_identity);
+    carry!(senders);
+    carry!(readers);
+    carry!(step_items);
+    carry!(launch);
+    carry!(frozen);
+    carry!(registrations);
+    carry!(host);
+    carry!(host_model);
+    carry!(launches);
+    if let (Some(into), Some(from), Some(read)) = (
+        session.compaction.as_mut(),
+        stored.compaction.as_ref(),
+        original.compaction.as_ref(),
+    ) {
+        if from.item.composition != read.item.composition {
+            into.item.composition = from.item.composition.clone();
+        }
+    }
 }
 
 /// The open id of a relaunch. A retried relaunch of the same launch reuses it, so the
