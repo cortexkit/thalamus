@@ -815,8 +815,8 @@ the member, before any send is recorded. There is no generic fallback to `queue`
 | `transcript_reads` | served | Journaled `session.read` and `session.head` |
 | `run_ops` | served | `run.result` and read attribution |
 | `run_status` | served | `run.status` |
-| `run_cancel` | served | Immediate `now` only; no advertised `at` metadata |
-| `run_cancel_by_interrupt` | served | A sender the current plan names with `interrupt` may cancel the session's run, `now` only; any other point from it is refused `scope_owner_mismatch` |
+| `run_cancel` | served | Immediate `now` only; no advertised `at` metadata. On Pi the extension applies the cancel by aborting Pi's turn |
+| `run_cancel_by_interrupt` | served (OpenCode) | A sender the current plan names with `interrupt` may cancel the session's run, `now` only; any other point from it is refused `scope_owner_mismatch`. Pi declares it once it declares `delivery_order`, which the contract requires |
 | `dispatch_attribution` | refused | Finished calls expose durable keys and recorded providers, but session.read does not yet expose unfinished assistant rows |
 | `app_readers` | supported | A plan's `readers` list decides who reads the session: the listed modules, the owner and the compaction provider. Without it, read admission is unchanged. A refresh's readers and senders take effect when it is accepted |
 | `sender_succession` | supported | A plan sender may name the module it succeeds. A successor's keyed send and `send.status` check that predecessor's record first, one hop only |

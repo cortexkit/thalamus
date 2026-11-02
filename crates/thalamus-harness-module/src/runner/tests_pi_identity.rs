@@ -28,6 +28,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "compaction",
         "tag_checkpoint",
         "message_checkpoint",
+        "run_cancel",
     ];
     assert_eq!(GROUPS_PI, declared);
     let mut capabilities: Vec<String> =

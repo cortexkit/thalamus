@@ -6,6 +6,8 @@ every request body it receives, so a probe can count model calls and read exactl
 sent, and answers from markers in the newest user text:
 
 - `SLOW_TURN`: the plain-text answer comes after half a second, in two pieces 0.3 s apart.
+- `STALL_TURN`: as `SLOW_TURN`, but the second piece comes only after 30 seconds, so a
+  probe can stop the turn while its reply is still streaming.
 - `TOOL_TURN`: while the newest message is that user text, the answer is a `bash` tool call
   (`printf PROBE_TOOL`); once a tool result follows it the answer is plain text `PROBE_DONE`.
 - `GATE_DENY`: as `TOOL_TURN`, but the command prints `PROBE_GATE`, which the probe
@@ -108,7 +110,7 @@ class Mock(BaseHTTPRequestHandler):
             finish = "tool_calls"
         # `SLOW_TURN` answers like a real model: after a pause, its text in two pieces
         # with a gap, so the host's lifecycle and live text spread over the turn.
-        slow = "SLOW_TURN" in newest_user and isinstance(delta.get("content"), str)
+        slow = ("SLOW_TURN" in newest_user or "STALL_TURN" in newest_user) and isinstance(delta.get("content"), str)
         if slow:
             time.sleep(0.5)
         self.send_response(200)
@@ -123,7 +125,20 @@ class Mock(BaseHTTPRequestHandler):
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 return
-            time.sleep(0.3)
+            gap = 30.0 if "STALL_TURN" in newest_user else 0.3
+            # A stalled reply keeps the connection visibly alive and stops as soon as the
+            # client goes away, as a real provider's stream does.
+            waited = 0.0
+            while waited < gap:
+                step = min(0.2, gap - waited)
+                time.sleep(step)
+                waited += step
+                if gap > 1.0:
+                    try:
+                        self.wfile.write(b": waiting\n\n")
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
             delta = {"content": text[6:]}
         chunk = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1, "model": "probe",
                  "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}

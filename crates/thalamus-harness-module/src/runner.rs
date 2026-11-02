@@ -316,6 +316,11 @@ pub const GROUPS_PI: &[&str] = &[
     groups::COMPACTION,
     groups::TAG_CHECKPOINT,
     groups::MESSAGE_CHECKPOINT,
+    // A run is cancelled by pushing an interrupt the extension applies by aborting Pi's
+    // turn. A sender the plan names with `interrupt` can already cancel the same way (an
+    // app's Stop), but the contract lets a runner declare that only with
+    // `delivery_order`, which Pi doesn't declare yet.
+    groups::RUN_CANCEL,
 ];
 pub const OPS_PI: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -330,12 +335,13 @@ pub const OPS_PI: &[&str] = &[
     ops::SESSION_HISTORY,
     ops::SESSION_SUBSCRIBE,
     ops::SESSION_RESOLVE,
+    ops::RUN_CANCEL,
 ];
 
 /// Each Pi slice enables its groups here only after both halves are implemented.
 pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[
     (groups::SESSION_CHANGE, "H20a/H20b"),
-    (groups::RUN_CANCEL_BY_INTERRUPT, "H9a/H14"),
+    (groups::RUN_CANCEL_BY_INTERRUPT, "needs delivery_order"),
     (groups::INTERRUPT, "H9a/H14"),
 ];
 

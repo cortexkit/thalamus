@@ -7,11 +7,14 @@ struct Source {
     calls: AtomicUsize,
     compaction: AtomicBool,
     render_tags: AtomicBool,
+    /// Whether the plan names `stopper` as a sender allowed to interrupt.
+    stopper: AtomicBool,
 }
 
 /// The plan core answers at attach: the Broca worker fixture, naming Magic Context
-/// and rendering tags when asked to.
-fn head_plan(compaction: bool, render_tags: bool) -> Value {
+/// and rendering tags when asked to, and naming `stopper` as a sender allowed to
+/// interrupt, as an app's Stop is.
+fn head_plan(compaction: bool, render_tags: bool, stopper: bool) -> Value {
     let mut plan: Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/fetch-plan-v1/broca-worker.json"
     ))
@@ -21,6 +24,13 @@ fn head_plan(compaction: bool, render_tags: bool) -> Value {
     }
     if render_tags {
         plan["render_tags"] = json!(true);
+    }
+    if stopper {
+        plan["senders"] =
+            json!([
+                cortexkit_role_llm_runner::delivery_order::PlanSender::new("stopper")
+                    .with_interrupt()
+            ]);
     }
     plan
 }
@@ -34,6 +44,7 @@ impl HeadPlanSource for Source {
         let plan = head_plan(
             self.compaction.load(Ordering::SeqCst),
             self.render_tags.load(Ordering::SeqCst),
+            self.stopper.load(Ordering::SeqCst),
         );
         Ok(HeadPlan {
             plan: plan.as_object().unwrap().clone(),
@@ -78,6 +89,7 @@ fn fixture() -> Fixture {
         calls: AtomicUsize::new(0),
         compaction: AtomicBool::new(false),
         render_tags: AtomicBool::new(false),
+        stopper: AtomicBool::new(false),
     });
     let health = Arc::new(crate::health::Health::default());
     let endpoint = Endpoint::new(
@@ -1409,13 +1421,6 @@ async fn real_pi_head_renders_a_compaction_view_and_tags() {
             mark,
         );
     }
-    // Temporary trace: Pi's notices and extension errors from both turns.
-    for event in pi.events.iter().filter(|e| {
-        let kind = e["type"].as_str().unwrap_or("");
-        kind.contains("error") || kind.contains("notif") || kind.contains("ui")
-    }) {
-        eprintln!("pi compaction test: TRACE event {event}");
-    }
     let requests: Vec<String> = captures(port)
         .iter()
         .map(|capture| capture["body"]["messages"].to_string())
@@ -1454,7 +1459,7 @@ async fn real_pi_head_renders_a_compaction_view_and_tags() {
         )),
         role_versions: None,
     };
-    let plan = head_plan(true, true);
+    let plan = head_plan(true, true, false);
     let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
     let adopt = serde_json::to_vec(&json!({"method": "session.adopt",
         "params": {"send_id": format!("adopt:{identity}"), "plan": plan}}))
@@ -1641,4 +1646,172 @@ fn walkdir_files(dir: &Path) -> Vec<std::path::PathBuf> {
         }
     }
     files
+}
+
+/// A binding for `module` on the Pi head `session`, in core's head scope.
+fn head_binding(session: &str, module: &str) -> crate::runner::Binding {
+    crate::runner::Binding {
+        identity: subc_protocol::BindIdentity::new("pi", session),
+        principal: Some(subc_protocol::Principal::Reserved {
+            module_id: module.into(),
+        }),
+        stamp: Some(subc_protocol::scope::ScopeStamp::new(
+            subc_protocol::Principal::Reserved {
+                module_id: "core".into(),
+            },
+            "pi-head-test",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        )),
+        role_versions: None,
+    }
+}
+
+async fn call_as(
+    runner: &crate::runner::Runner,
+    binding: &crate::runner::Binding,
+    method: &str,
+    params: Value,
+) -> Result<Value, crate::runner::Refusal> {
+    let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+    runner
+        .dispatch(binding, &body)
+        .await
+        .map(|reply| serde_json::from_str(&reply).unwrap())
+}
+
+/// The apps' Stop on a Pi head (runner contract `run_cancel_by_interrupt`): a sender
+/// the plan names with `interrupt` cancels core's running turn while its reply is still
+/// streaming. Pi aborts the turn, the run ends `cancelled`, a module the plan doesn't
+/// name is refused, and Pi takes core's next turn normally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn a_plan_named_sender_stops_a_running_pi_turn() {
+    let f = fixture();
+    f.source.stopper.store(true, Ordering::SeqCst);
+    let mut pi = start_real_pi(&f).await;
+    let port = pi.port;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let plan = head_plan(false, false, true);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    let mark = pi.events.len();
+    let sent = call_as(
+        &runner,
+        &core,
+        "session.send",
+        json!({"send_id": "stop-send", "prompt": "STOP_ME STALL_TURN",
+            "model": {"provider": "probe", "model": "probe"}}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.send refused: {refusal:?}"));
+    let run_id = sent["run_id"].clone();
+    // Wait until the reply is streaming: the provider has the request and has sent its
+    // first piece.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !captures(port)
+        .iter()
+        .any(|capture| capture["body"].to_string().contains("STOP_ME"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the turn never reached the model"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let stopped_at = Instant::now();
+
+    // A module the plan doesn't name may not stop the turn.
+    let refusal = call_as(
+        &runner,
+        &head_binding(&session, "aft"),
+        "run.cancel",
+        json!({"run_id": run_id}),
+    )
+    .await
+    .unwrap_err();
+    eprintln!("pi stop test: unnamed refusal {refusal:?}");
+    assert_eq!(refusal.code, "scope_owner_mismatch", "{refusal:?}");
+
+    let cancelled = call_as(
+        &runner,
+        &head_binding(&session, "stopper"),
+        "run.cancel",
+        json!({"run_id": run_id}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("the plan-named sender's run.cancel refused: {refusal:?}"));
+    eprintln!("pi stop test: cancel {cancelled}");
+    let status = loop {
+        let status = call_as(&runner, &core, "run.status", json!({"run_id": run_id}))
+            .await
+            .unwrap();
+        if status["state"] != "active" {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline + Duration::from_secs(30),
+            "the run never ended: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    eprintln!("pi stop test: status {status}");
+    assert_eq!(status["state"], "cancelled", "{status}");
+    // Pi itself stopped the turn, well before the stalled reply would have finished.
+    {
+        let RealPi { rx, events, .. } = &mut pi;
+        wait(
+            events,
+            rx,
+            |e| e["type"] == "agent_settled",
+            "the stopped turn",
+            mark,
+        );
+    }
+    assert!(
+        stopped_at.elapsed() < Duration::from_secs(20),
+        "Pi didn't abort the turn: it settled {:?} after Stop",
+        stopped_at.elapsed()
+    );
+
+    // Pi takes core's next turn normally.
+    let next = call_as(
+        &runner,
+        &core,
+        "session.send",
+        json!({"send_id": "after-stop", "prompt": "AFTER_STOP",
+            "model": {"provider": "probe", "model": "probe"}}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("the next send refused: {refusal:?}"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        let status = call_as(
+            &runner,
+            &core,
+            "run.status",
+            json!({"run_id": next["run_id"]}),
+        )
+        .await
+        .unwrap();
+        if status["state"] != "active" && status["state"] != "pending" {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the next turn never ended: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(status["state"], "completed", "{status}");
 }
