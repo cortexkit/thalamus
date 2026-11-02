@@ -81,7 +81,11 @@ test("routing relays account choices and reports only for a served runner sessio
   assert.equal(request.body.session_id, "ses_test");
   assert.equal(request.body.provider, "anthropic");
   assert.equal(request.body.model, "opus");
+  assert.equal("hold_wait_max_s" in request.body, false, "no cap unless the plugin gives one");
   assert.equal(request.headers.authorization, "Bearer private-test-token");
+  await handle.accountFor({ provider: "anthropic", modelId: "opus", hold_wait_max_s: 120 });
+  const capped = module.requests.filter((r) => r.path === "/bridge/v2/routing").at(-1);
+  assert.equal(capped.body.hold_wait_max_s, 120);
   assert.equal(handle.report({ account_id: "a", outcome: "served", headers: {} }), undefined);
   assert.equal((await reportArrived).sequence, 1);
   assert.doesNotThrow(() => handle.report({ toJSON() { throw Error("bad report"); } }));

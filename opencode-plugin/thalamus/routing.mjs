@@ -25,10 +25,11 @@ export function installRouting({ settings, sessions, now = () => performance.now
       async accountFor(request, options) {
         try {
           if (!served()) return null;
-          const reply = await send(
-            { op: "account_for", provider: request.provider, model: request.modelId },
-            deadline(options),
-          );
+          // The auth plugin may say how long routing can hold this conversation on a
+          // blocked account (`hold_wait_max_s`); the module checks and forwards it.
+          const payload = { op: "account_for", provider: request.provider, model: request.modelId };
+          if (request.hold_wait_max_s !== undefined) payload.hold_wait_max_s = request.hold_wait_max_s;
+          const reply = await send(payload, deadline(options));
           const choice = reply.choice;
           if (!served() || !choice || typeof choice.account_id !== "string" ||
               (choice.credential_id !== undefined && typeof choice.credential_id !== "string") ||

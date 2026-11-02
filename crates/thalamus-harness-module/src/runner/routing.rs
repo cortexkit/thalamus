@@ -36,6 +36,18 @@ impl Runner {
                 ) else {
                     return Value::Null;
                 };
+                // Seconds, as the auth plugin computed them. A value that isn't a
+                // whole number of seconds is left out, so routing keeps its default.
+                let hold_wait_max_s = match value.get("hold_wait_max_s") {
+                    None | Some(Value::Null) => None,
+                    Some(seconds) => {
+                        let parsed = seconds.as_u64();
+                        if parsed.is_none() {
+                            tracing::warn!(target: "routing", session_ref = session, "account_for hold_wait_max_s is not a whole number of seconds; left out");
+                        }
+                        parsed
+                    }
+                };
                 let run = self
                     .store
                     .snapshot(session, |tx| {
@@ -51,7 +63,14 @@ impl Runner {
                     return Value::Null;
                 };
                 let choice = relay
-                    .account_for(session, &run.run_id, provider, model, || self.now())
+                    .account_for(
+                        session,
+                        &run.run_id,
+                        provider,
+                        model,
+                        hold_wait_max_s,
+                        || self.now(),
+                    )
                     .await;
                 // A run may end while the provider answers. Never leave that late
                 // admission pinned, or offer it to a host whose run has ended.
@@ -100,7 +119,7 @@ mod tests {
         );
         *fake.module.lock().unwrap() = None;
         relay
-            .account_for("s", "r", "anthropic", "opus", || 100)
+            .account_for("s", "r", "anthropic", "opus", None, || 100)
             .await;
         let after = health.report();
         assert_eq!(after.0, before.0);

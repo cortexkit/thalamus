@@ -390,14 +390,14 @@ async fn whole_call_timeout_evicts_the_consumer_during_discovery_or_the_rpc() {
         let start = tokio::time::Instant::now();
         assert_eq!(
             relay
-                .account_for("s", "r", "anthropic", "opus", || 100)
+                .account_for("s", "r", "anthropic", "opus", None, || 100)
                 .await,
             Value::Null
         );
         assert_eq!(start.elapsed(), TIMEOUT);
         assert_eq!(
             relay
-                .account_for("s", "r", "anthropic", "opus", || 100)
+                .account_for("s", "r", "anthropic", "opus", None, || 100)
                 .await,
             json!({"account_id":"a","credential_id":"c"})
         );
