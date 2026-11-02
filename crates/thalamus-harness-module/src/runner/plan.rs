@@ -136,8 +136,8 @@ fn invalid(field: impl Into<String>) -> Refusal {
 
 /// The contract's `output_refs` check walks every item list of a plan, and the
 /// compaction item, in one call.
-pub(crate) fn check_output_refs(plan: &Value) -> Result<(), Refusal> {
-    let advertised = super::GROUPS.contains(&cortexkit_role_llm_runner::capabilities::OUTPUT_REFS);
+pub(crate) fn check_output_refs(plan: &Value, groups: &[&str]) -> Result<(), Refusal> {
+    let advertised = groups.contains(&cortexkit_role_llm_runner::capabilities::OUTPUT_REFS);
     cortexkit_role_llm_runner::output_refs::check_plan(plan, advertised).map_err(invalid)
 }
 
@@ -382,8 +382,13 @@ async fn preset_less_system_text_checked(
 impl PlanSpec {
     /// Decode `plan` and make every check that needs no provider. `compaction_declared`
     /// is whether this runner hosts a compaction provider for the session.
-    pub fn decode(plan: &Map<String, Value>, compaction_declared: bool) -> Result<Self, Refusal> {
-        check_output_refs(&Value::Object(plan.clone()))?;
+    /// `groups` are the capability groups this runner declares.
+    pub fn decode(
+        plan: &Map<String, Value>,
+        compaction_declared: bool,
+        groups: &[&str],
+    ) -> Result<Self, Refusal> {
+        check_output_refs(&Value::Object(plan.clone()), groups)?;
         const MEMBERS: &[&str] = &[
             "tool_items",
             "system_text_items",
@@ -399,13 +404,13 @@ impl PlanSpec {
         if let Some(name) = plan.keys().find(|k| !MEMBERS.contains(&k.as_str())) {
             return Err(invalid(format!("plan.{name}")));
         }
-        super::delivery::validate_senders(plan)?;
-        cortexkit_role_llm_runner::app_readers::check_plan(plan, super::GROUPS).map_err(invalid)?;
+        super::delivery::validate_senders(plan, groups)?;
+        cortexkit_role_llm_runner::app_readers::check_plan(plan, groups).map_err(invalid)?;
         let readers =
             cortexkit_role_llm_runner::app_readers::plan_readers(plan).map_err(invalid)?;
         let interactive =
             cortexkit_role_llm_runner::user_commands::check_interactive(plan).map_err(invalid)?;
-        cortexkit_role_llm_runner::tags::check_plan(plan, super::GROUPS).map_err(invalid)?;
+        cortexkit_role_llm_runner::tags::check_plan(plan, groups).map_err(invalid)?;
         let composition = plan
             .get("composition")
             .and_then(Value::as_object)

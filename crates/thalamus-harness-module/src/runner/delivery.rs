@@ -102,11 +102,13 @@ pub(super) fn request(object: &Map<String, Value>) -> Result<SendRequest, Refusa
 }
 
 /// `numbering` answers the tag numbers the session's next model request shows; it is
-/// asked only when the send uses a template.
+/// asked only when the send uses a template. `groups` are the capability groups this
+/// runner declares.
 pub(super) fn prepare(
     binding: &Binding,
     session: Option<&SessionRecord>,
     request: &SendRequest,
+    groups: &[&str],
     numbering: impl FnOnce() -> Result<Option<Arc<Numbering>>, Refusal>,
 ) -> Result<(String, String, Option<OrderedSend>), Refusal> {
     let caller = sender(binding)?;
@@ -115,7 +117,7 @@ pub(super) fn prepare(
         None => request
             .plan
             .as_ref()
-            .map(validate_senders)
+            .map(|plan| validate_senders(plan, groups))
             .transpose()?
             .unwrap_or_default(),
     };
@@ -242,11 +244,19 @@ pub(super) fn choose(ordered: &OrderedSend, busy: bool, tool_due: bool) -> Optio
     )
 }
 
-pub(super) fn plan_senders(object: &Map<String, Value>) -> Result<Vec<PlanSender>, Refusal> {
+pub(super) fn plan_senders(
+    object: &Map<String, Value>,
+    groups: &[&str],
+) -> Result<Vec<PlanSender>, Refusal> {
     object
         .get("plan")
         .filter(|p| !p.is_null())
-        .map(|p| validate_senders(p.as_object().ok_or_else(|| Refusal::invalid("plan"))?))
+        .map(|p| {
+            validate_senders(
+                p.as_object().ok_or_else(|| Refusal::invalid("plan"))?,
+                groups,
+            )
+        })
         .transpose()
         .map(Option::unwrap_or_default)
 }
@@ -263,9 +273,12 @@ pub(super) fn plan_readers(object: &Map<String, Value>) -> Result<Option<Vec<Str
     }
 }
 
-pub(super) fn validate_senders(plan: &Map<String, Value>) -> Result<Vec<PlanSender>, Refusal> {
+pub(super) fn validate_senders(
+    plan: &Map<String, Value>,
+    groups: &[&str],
+) -> Result<Vec<PlanSender>, Refusal> {
     // Before the ordinary check, so a refusal names the particular `succeeds` member.
-    cortexkit_role_llm_runner::sender_succession::check_plan(plan, super::GROUPS)
+    cortexkit_role_llm_runner::sender_succession::check_plan(plan, groups)
         .map_err(Refusal::invalid)?;
     order::plan_senders(plan).map_err(Refusal::invalid)
 }

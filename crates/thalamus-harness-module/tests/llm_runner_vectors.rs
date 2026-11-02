@@ -149,8 +149,12 @@ async fn call(runner: &Runner, binding: &Binding, request: &Value) -> Result<Val
 fn fetch_plan_vectors_decode_and_their_composition_digests_recompute() {
     for name in ["broca-worker", "broca-head", "broca-reader"] {
         let plan = fixture(name);
-        let spec = PlanSpec::decode(plan.as_object().unwrap(), false)
-            .unwrap_or_else(|refusal| panic!("{name}: {refusal:?}"));
+        let spec = PlanSpec::decode(
+            plan.as_object().unwrap(),
+            false,
+            thalamus_harness_module::runner::GROUPS,
+        )
+        .unwrap_or_else(|refusal| panic!("{name}: {refusal:?}"));
         assert_eq!(
             spec.composition_digest, plan["composition_digest"],
             "{name}"
@@ -164,7 +168,12 @@ fn fetch_plan_vectors_decode_and_their_composition_digests_recompute() {
     }
     for name in ["broca-worker-first-send", "broca-head-first-send"] {
         let send = fixture(name);
-        let spec = PlanSpec::decode(send["plan"].as_object().unwrap(), false).unwrap();
+        let spec = PlanSpec::decode(
+            send["plan"].as_object().unwrap(),
+            false,
+            thalamus_harness_module::runner::GROUPS,
+        )
+        .unwrap();
         assert_eq!(
             spec.composition_digest, send["plan"]["composition_digest"],
             "{name}"
@@ -187,7 +196,12 @@ fn fetch_plan_vectors_decode_and_their_composition_digests_recompute() {
             .unwrap(),
         compaction["composition_digest"].as_str().unwrap()
     );
-    let refusal = PlanSpec::decode(compaction.as_object().unwrap(), false).unwrap_err();
+    let refusal = PlanSpec::decode(
+        compaction.as_object().unwrap(),
+        false,
+        thalamus_harness_module::runner::GROUPS,
+    )
+    .unwrap_err();
     assert_eq!(
         refusal.detail,
         Some(json!({"field": "plan.compaction_item"}))

@@ -76,7 +76,11 @@ impl Runner {
             None => {
                 let fetch = async {
                     let selected = source.plan(request).await?;
-                    let spec = plan::PlanSpec::decode(&selected.plan, self.compaction().is_some())?;
+                    let spec = plan::PlanSpec::decode(
+                        &selected.plan,
+                        self.compaction().is_some(),
+                        super::groups_for(self.mode),
+                    )?;
                     let provider = self.plans.clone().ok_or_else(|| {
                         Refusal::new(
                             errors::FETCH_UNAVAILABLE,
@@ -103,7 +107,10 @@ impl Runner {
                 let key = format!("runner:{reference}:{lineage_no}");
                 // Core's plan names the modules that may send to and read this head, as it
                 // does for a session a send creates.
-                let senders = super::delivery::validate_senders(&selected.plan)?;
+                let senders = super::delivery::validate_senders(
+                    &selected.plan,
+                    super::groups_for(self.mode),
+                )?;
                 let mut frozen = Map::new();
                 frozen.insert("plan".into(), Value::Object(selected.plan));
                 frozen.insert("pi_tools".into(), json!(admitted.tool_definitions));

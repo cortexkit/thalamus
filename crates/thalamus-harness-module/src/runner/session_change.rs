@@ -302,7 +302,11 @@ impl Runner {
             }
             RefreshOrder::New => {}
         }
-        let spec = plan::PlanSpec::decode(&request.plan, self.compaction().is_some())?;
+        let spec = plan::PlanSpec::decode(
+            &request.plan,
+            self.compaction().is_some(),
+            super::groups_for(self.mode),
+        )?;
         // A change replaces the tools, the system text and the plan's senders. The
         // compaction provider, tag rendering and whether the session is interactive are
         // fixed for its life, so a plan that alters any of them is refused.
@@ -347,7 +351,8 @@ impl Runner {
             self.admit_step_items(&spec, &session.project_root, session.launch.scope.as_ref()),
         )
         .await??;
-        let senders = super::delivery::validate_senders(&request.plan)?;
+        let senders =
+            super::delivery::validate_senders(&request.plan, super::groups_for(self.mode))?;
         // The fetch ran without the session's guard: start again from its record.
         let Some(mut session) = self.owned(binding)? else {
             return Err(Refusal::not_owner(None));

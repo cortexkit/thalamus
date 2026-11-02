@@ -120,3 +120,18 @@ async fn pi_runner_registers_only_the_refusing_head_host() {
     assert_eq!(refused["error"], "pi_head_launch_unsupported");
     assert!(!runner.hosts.contains_key("opencode"));
 }
+
+/// Plan checks use the runner's own groups: Pi serves no output references, so a Pi
+/// plan asking for them is refused, while the same plan passes OpenCode's checks.
+#[test]
+fn a_plan_member_for_a_group_pi_does_not_declare_is_refused() {
+    let mut plan = super::tests::worker_plan();
+    plan["tool_items"][0]["output_refs"] = serde_json::json!(true);
+    let plan = plan.as_object().unwrap();
+    assert!(plan::PlanSpec::decode(plan, false, GROUPS).is_ok());
+    let refused = plan::PlanSpec::decode(plan, false, GROUPS_PI).unwrap_err();
+    assert!(
+        format!("{refused:?}").contains("output_refs"),
+        "{refused:?}"
+    );
+}

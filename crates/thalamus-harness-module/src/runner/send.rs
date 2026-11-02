@@ -538,17 +538,25 @@ impl Runner {
         if record.is_none() {
             self.host_for_harness(binding.harness())?;
         }
-        let mut prepared = delivery::prepare(binding, record.as_ref(), &request, || {
-            self.shown_numbering(&session_ref, record.as_ref())
-        })?;
+        let mut prepared = delivery::prepare(
+            binding,
+            record.as_ref(),
+            &request,
+            super::groups_for(self.mode),
+            || self.shown_numbering(&session_ref, record.as_ref()),
+        )?;
         if record
             .as_ref()
             .is_some_and(|session| session.parked || session.parked_recovery)
         {
             record = self.awaken_guarded(&session_ref, &mut _guard).await?;
-            prepared = delivery::prepare(binding, record.as_ref(), &request, || {
-                self.shown_numbering(&session_ref, record.as_ref())
-            })?;
+            prepared = delivery::prepare(
+                binding,
+                record.as_ref(),
+                &request,
+                super::groups_for(self.mode),
+                || self.shown_numbering(&session_ref, record.as_ref()),
+            )?;
         }
         let (prompt, delivery, ordered) = prepared;
         super::directives::requested(&object)?;
@@ -859,7 +867,11 @@ impl Runner {
                 if bootstrap.system.is_some() {
                     return Err(Refusal::invalid("system"));
                 }
-                let spec = plan::PlanSpec::decode(plan, self.compaction().is_some())?;
+                let spec = plan::PlanSpec::decode(
+                    plan,
+                    self.compaction().is_some(),
+                    super::groups_for(self.mode),
+                )?;
                 compaction_item = spec.compaction.clone();
                 render_tags = spec.render_tags;
                 interactive = spec.interactive;
@@ -1058,7 +1070,7 @@ impl Runner {
             content: launched.content,
             registrations: launched.registrations,
             plan_identity,
-            senders: delivery::plan_senders(&object)?,
+            senders: delivery::plan_senders(&object, super::groups_for(self.mode))?,
             readers: delivery::plan_readers(&object)?,
             baseline,
             admission_send_id: send_id.clone(),

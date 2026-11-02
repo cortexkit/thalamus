@@ -506,7 +506,7 @@ impl Runner {
             ],
         )?;
         request
-            .check_display_facts(super::GROUPS)
+            .check_display_facts(super::groups_for(self.mode))
             .map_err(Refusal::invalid)?;
         // Refuses `view: "model"` with descriptors by naming `media`, before any read.
         let mode = request.mode().map_err(Refusal::invalid)?;

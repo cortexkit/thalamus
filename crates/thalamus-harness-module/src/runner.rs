@@ -336,6 +336,17 @@ pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[
     (groups::INTERRUPT, "H9a/H14"),
 ];
 
+/// The capability groups this runner declares: the Pi heads module serves Pi's list,
+/// every other mode OpenCode's. Plan and read checks use it, so a plan member for a
+/// group the runner doesn't serve is refused.
+pub(crate) fn groups_for(mode: crate::config::ModuleMode) -> &'static [&'static str] {
+    if mode == crate::config::ModuleMode::PiHeads {
+        GROUPS_PI
+    } else {
+        GROUPS
+    }
+}
+
 /// Whether the runner serving `harness` declares `group`.
 pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
     match harness {
@@ -1219,7 +1230,7 @@ impl Runner {
             ops::SESSION_SEND | ops::SESSION_REFRESH | ops::SESSION_ADOPT
         ) {
             if let Some(plan) = params.get("plan") {
-                plan::check_output_refs(plan)?;
+                plan::check_output_refs(plan, groups_for(self.mode))?;
             }
         }
         if method != ops::ROLE_DESCRIBE && !self.reads_as_provider(binding, method) {
