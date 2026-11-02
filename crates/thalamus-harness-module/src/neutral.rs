@@ -15,9 +15,9 @@
 
 use std::collections::HashMap;
 
-use ck_contract_draft::part::Delivered;
-use ck_contract_draft::read::{entry_digest, Entry, NoticeOrigin};
-use ck_contract_draft::view::AppliedView;
+use cortexkit_role_compaction::part::{Delivered, Part};
+use cortexkit_role_compaction::read::{entry_digest, Entry, NoticeOrigin};
+use cortexkit_role_compaction::view::AppliedView;
 
 pub mod notices;
 pub mod opencode1;
@@ -59,6 +59,14 @@ pub struct Unreadable {
 pub fn number(checkpoint: u64, entries: &mut [Entry]) {
     compaction_view::tags::assign_tags(checkpoint, entries);
     for entry in entries.iter_mut() {
-        entry.digest = entry_digest(entry.role, entry.notice.as_ref(), &entry.parts);
+        entry.digest = entry_digest(entry.role.clone(), entry.notice.as_ref(), &entry.parts);
     }
+}
+
+/// An entry in compact form: its parts compacted, everything else, its checksum
+/// included, unchanged, since the checksum covers the full parts.
+pub fn compact(entry: &Entry) -> Entry {
+    let mut compact = entry.clone();
+    compact.parts = entry.parts.iter().map(Part::compact).collect();
+    compact
 }

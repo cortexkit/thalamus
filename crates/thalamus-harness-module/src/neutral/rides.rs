@@ -8,8 +8,8 @@
 //! cause that applies and waits up to a deadline. The causes are decided here from what
 //! the runner knows about its own requests.
 
-use ck_contract_draft::ride::RideCause;
-use ck_contract_draft::setup::ModelRef;
+use cortexkit_role_compaction::ride::RideCause;
+use cortexkit_role_compaction::setup::ModelRef;
 
 /// How long a step waits for a ride's answer when the cache's state is known.
 pub const DEADLINE_MS: u64 = 15_000;

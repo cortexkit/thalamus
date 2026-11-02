@@ -257,17 +257,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ck-contract-draft"
-version = "0.8.0-draft.1"
-source = "git+https://github.com/cortexkit/magic-context.git?rev=26dcdc5fb3f43f15e77869e7845b2ed8d7c849a8#26dcdc5fb3f43f15e77869e7845b2ed8d7c849a8"
-dependencies = [
- "cortexkit-role-llm-runner",
- "serde",
- "serde_json",
- "serde_path_to_error",
-]
-
-[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -371,9 +360,9 @@ dependencies = [
 [[package]]
 name = "cortexkit-compaction-view"
 version = "0.1.0"
-source = "git+https://github.com/cortexkit/magic-context.git?rev=26dcdc5fb3f43f15e77869e7845b2ed8d7c849a8#26dcdc5fb3f43f15e77869e7845b2ed8d7c849a8"
+source = "git+https://github.com/cortexkit/magic-context.git?rev=683e04c25cb6200b05e394aa27721be95d56320a#683e04c25cb6200b05e394aa27721be95d56320a"
 dependencies = [
- "ck-contract-draft",
+ "cortexkit-role-compaction",
  "serde",
  "serde_json",
 ]
@@ -434,6 +423,18 @@ checksum = "f17fa4a4f8512840e3f08eb24bbc38784b859ddb343984f1d4dba3d9c6730d4c"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "cortexkit-role-compaction"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28853abe04471c000e690826319701e21c95e87c7c6f88d8e16ca855f6a17a48"
+dependencies = [
+ "cortexkit-role-llm-runner",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
 ]
 
 [[package]]
@@ -2329,7 +2330,6 @@ dependencies = [
  "async-trait",
  "base64",
  "bytes",
- "ck-contract-draft",
  "cortexkit-agent-identity",
  "cortexkit-bus-naming",
  "cortexkit-bus-nats",
@@ -2338,6 +2338,7 @@ dependencies = [
  "cortexkit-paths",
  "cortexkit-project-identity",
  "cortexkit-role-agent-data",
+ "cortexkit-role-compaction",
  "cortexkit-role-llm-runner",
  "cortexkit-role-routing",
  "cortexkit-role-step-transform-provider",

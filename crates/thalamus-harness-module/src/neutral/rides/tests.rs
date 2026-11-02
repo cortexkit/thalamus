@@ -1,17 +1,12 @@
-use ck_contract_draft::ride::RideCause;
-use ck_contract_draft::setup::ModelRef;
+use cortexkit_role_compaction::ride::RideCause;
+use cortexkit_role_compaction::setup::ModelRef;
 
 use super::{ride, Before, Ride, COLD_DEADLINE_MS, DEADLINE_MS};
 
 const MINUTE: u64 = 60_000;
 
 fn model(name: &str) -> ModelRef {
-    ModelRef {
-        provider: "anthropic".into(),
-        model: name.into(),
-        variant: None,
-        service_tier: None,
-    }
+    ModelRef::new("anthropic", name)
 }
 
 /// A warm session's next request: sent a minute ago, same model and surface, fits.
@@ -94,9 +89,6 @@ fn an_unknown_last_request_counts_as_a_cold_cache_with_a_long_deadline() {
 #[test]
 fn a_tier_alone_is_not_a_model_change() {
     let opus = model("claude-opus-5-5");
-    let priority = ModelRef {
-        service_tier: Some("priority".into()),
-        ..model("claude-opus-5-5")
-    };
+    let priority = model("claude-opus-5-5").with_service_tier("priority");
     assert_eq!(ride(&warm(&priority, &opus)), None);
 }

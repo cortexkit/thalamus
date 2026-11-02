@@ -2,12 +2,12 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ck_contract_draft::notice::{Conditions, NoticeAnswer, NoticeRequest};
-use ck_contract_draft::read::Cursor;
-use ck_contract_draft::ride::{RideCause, RideRequest};
-use ck_contract_draft::setup::ModelRef;
-use ck_contract_draft::view::View;
-use ck_contract_draft::wire::{codes, Refusal};
+use cortexkit_role_compaction::notice::{Conditions, NoticeAnswer, NoticeRequest};
+use cortexkit_role_compaction::read::Cursor;
+use cortexkit_role_compaction::ride::{RideCause, RideRequest};
+use cortexkit_role_compaction::setup::ModelRef;
+use cortexkit_role_compaction::view::View;
+use cortexkit_role_compaction::wire::{codes, Refusal};
 use serde_json::{json, Value};
 
 use super::{notice, ride, setup, CallError, Route, SetupOutcome, ANSWER_DEADLINE};
@@ -49,47 +49,19 @@ fn refused(code: &str) -> Result<Value, CallError> {
 }
 
 fn opus() -> ModelRef {
-    ModelRef {
-        provider: "anthropic".into(),
-        model: "claude-opus-5-5".into(),
-        variant: None,
-        service_tier: None,
-    }
+    ModelRef::new("anthropic", "claude-opus-5-5")
 }
 
 fn conditions() -> Conditions {
-    Conditions {
-        model: opus(),
-        context_window: 1_000_000,
-        output_reserve: 32_000,
-        rules: rules(&opus()),
-        last_prompt_tokens: None,
-    }
+    Conditions::new(opus(), 1_000_000, 32_000, rules(&opus()))
 }
 
 fn notice_request() -> NoticeRequest {
-    NoticeRequest {
-        seq: 1,
-        newest: Cursor {
-            ordinal: 1,
-            mid: "m1".into(),
-            digest: "d".into(),
-        },
-        applied_view: None,
-        conditions: conditions(),
-        events: Vec::new(),
-        entries: Vec::new(),
-    }
+    NoticeRequest::new(1, Cursor::new(1, "m1", "d"), conditions())
 }
 
 fn ride_request() -> RideRequest {
-    RideRequest {
-        causes: vec![RideCause::CacheExpired],
-        deadline_ms: 15_000,
-        conditions: conditions(),
-        applied_view: None,
-        request_tokens: None,
-    }
+    RideRequest::new(vec![RideCause::CacheExpired], 15_000, conditions())
 }
 
 #[tokio::test]

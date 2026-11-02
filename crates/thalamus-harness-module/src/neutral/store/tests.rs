@@ -1,4 +1,4 @@
-use ck_contract_draft::view::View;
+use cortexkit_role_compaction::view::View;
 
 use super::{CompactionStore, Stored};
 

@@ -24,11 +24,11 @@
 //! separators, not content, so they are not parts; the host renderer keeps them with
 //! their row.
 
-use ck_contract_draft::part::{
+use cortexkit_role_compaction::part::{
     Attachment, AttachmentItem, FileMedia, OutputFormat, Part, PartBody, Seal, ToolPart,
     ToolStatus, Transport,
 };
-use ck_contract_draft::read::{entry_digest, Entry, Role, StepUsage};
+use cortexkit_role_compaction::read::{Entry, Role, StepUsage};
 use serde_json::Value;
 
 use super::{Known, Unreadable};
@@ -91,17 +91,23 @@ pub fn entries(
             Role::Assistant => (usage(info), known.generated_under.get(mid).cloned()),
             _ => (None, None),
         };
-        out.push(Entry {
-            ordinal: first_ordinal + out.len() as u64,
-            mid: mid.to_owned(),
+        let mut entry = Entry::new(
+            first_ordinal + out.len() as u64,
+            mid,
             role,
-            digest: entry_digest(role, notice.as_ref(), &parts),
-            notice,
             written_at,
             parts,
-            usage,
-            generated_under,
-        });
+        );
+        if let Some(notice) = notice {
+            entry = entry.with_notice(notice);
+        }
+        if let Some(usage) = usage {
+            entry = entry.with_usage(usage);
+        }
+        if let Some(view) = generated_under {
+            entry = entry.with_generated_under(view);
+        }
+        out.push(entry);
     }
     Ok(out)
 }
@@ -169,7 +175,7 @@ fn user_parts(message: &Value) -> Vec<Part> {
             },
             _ => continue,
         };
-        out.push(Part::new(part_id(part, index), None, Seal::None, body));
+        out.push(Part::new(part_id(part, index), body));
     }
     out
 }
@@ -213,8 +219,7 @@ fn assistant_parts(message: &Value, known: &Known) -> Vec<Part> {
             Some("tool") => PartBody::Tool(tool(part, known)),
             _ => continue,
         };
-        let seal = seal(part);
-        out.push(Part::new(part_id(part, index), None, seal, body));
+        out.push(Part::new(part_id(part, index), body).with_seal(seal(part)));
     }
     out
 }
@@ -268,19 +273,19 @@ fn tool(part: &Value, known: &Known) -> ToolPart {
         // to the end; OpenCode sends it as interrupted.
         _ => (ToolStatus::Error, INTERRUPTED_CALL.to_owned(), Vec::new()),
     };
-    ToolPart {
-        name: part["tool"].as_str().unwrap_or_default().to_owned(),
-        input: state["input"].clone(),
-        provider_executed: part["metadata"]["providerExecuted"] == true,
-        status,
-        output_bytes: Some(output.len() as u64),
-        output: Some(output),
-        output_format: OutputFormat::Text,
-        attachments,
-        approval: None,
-        delivered: known.delivered.get(&call_id).cloned().unwrap_or_default(),
+    let delivered = known.delivered.get(&call_id).cloned().unwrap_or_default();
+    ToolPart::new(
         call_id,
-    }
+        part["tool"].as_str().unwrap_or_default(),
+        state["input"].clone(),
+        status,
+    )
+    .with_provider_executed(part["metadata"]["providerExecuted"] == true)
+    .with_output_bytes(output.len() as u64)
+    .with_output(output)
+    .with_output_format(OutputFormat::Text)
+    .with_attachments(attachments)
+    .with_delivered(delivered)
 }
 
 /// A finished call's attachments the model is sent: OpenCode sends only files carried
@@ -297,9 +302,11 @@ fn attachments(value: &Value) -> Vec<Attachment> {
                 .as_str()
                 .is_some_and(|url| url.starts_with("data:") && url.contains(','))
         })
-        .map(|(index, attached)| Attachment {
-            id: part_id(attached, index),
-            item: AttachmentItem::File(file(attached)),
+        .map(|(index, attached)| {
+            Attachment::new(
+                part_id(attached, index),
+                AttachmentItem::File(file(attached)),
+            )
         })
         .collect()
 }
@@ -315,16 +322,10 @@ fn file(part: &Value) -> FileMedia {
         _ if url.starts_with("http://") || url.starts_with("https://") => (Transport::Url, None),
         _ => (Transport::Reference, None),
     };
-    FileMedia {
-        mime: part["mime"].as_str().unwrap_or_default().to_owned(),
-        name: part["filename"].as_str().map(str::to_owned),
-        transport,
-        size,
-        width: None,
-        height: None,
-        duration_ms: None,
-        reasoning: false,
-    }
+    let mut media = FileMedia::inline(part["mime"].as_str().unwrap_or_default(), size);
+    media.name = part["filename"].as_str().map(str::to_owned);
+    media.transport = transport;
+    media
 }
 
 fn padding(base64: &str) -> u64 {
@@ -345,13 +346,12 @@ fn usage(info: &Value) -> Option<StepUsage> {
         read(&tokens["cache"]["write"]),
     );
     let (output, reasoning) = (read(&tokens["output"]), read(&tokens["reasoning"]));
-    let usage = StepUsage {
-        prompt_tokens: known(input + cache_read + cache_write),
-        cache_read_tokens: known(cache_read),
-        cache_write_tokens: known(cache_write),
-        output_tokens: known(output + reasoning),
-        reasoning_tokens: known(reasoning),
-    };
+    let mut usage = StepUsage::new();
+    usage.prompt_tokens = known(input + cache_read + cache_write);
+    usage.cache_read_tokens = known(cache_read);
+    usage.cache_write_tokens = known(cache_write);
+    usage.output_tokens = known(output + reasoning);
+    usage.reasoning_tokens = known(reasoning);
     (usage != StepUsage::default()).then_some(usage)
 }
 

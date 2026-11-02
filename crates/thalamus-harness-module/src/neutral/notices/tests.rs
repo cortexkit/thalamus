@@ -1,29 +1,20 @@
-use ck_contract_draft::notice::{Conditions, Event, NoticeAnswer};
-use ck_contract_draft::read::Entry;
-use ck_contract_draft::rules::{EditCost, ProviderRules, SignedParts};
-use ck_contract_draft::setup::ModelRef;
-use ck_contract_draft::view::ViewRefusal;
+use cortexkit_role_compaction::notice::{Conditions, Event, NoticeAnswer};
+use cortexkit_role_compaction::read::Entry;
+use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
+use cortexkit_role_compaction::setup::ModelRef;
+use cortexkit_role_compaction::view::ViewRefusal;
 use serde_json::json;
 
 use super::{After, Outbox};
 use crate::neutral::{number, opencode1, Known};
 
 fn conditions() -> Conditions {
-    Conditions {
-        model: ModelRef {
-            provider: "anthropic".into(),
-            model: "claude-opus-5-5".into(),
-            variant: None,
-            service_tier: None,
-        },
-        context_window: 1_000_000,
-        output_reserve: 32_000,
-        rules: ProviderRules {
-            signed_parts: SignedParts::Bound,
-            history_edit_cost: EditCost::Suffix,
-        },
-        last_prompt_tokens: None,
-    }
+    Conditions::new(
+        ModelRef::new("anthropic", "claude-opus-5-5"),
+        1_000_000,
+        32_000,
+        ProviderRules::new(SignedParts::Bound, EditCost::Suffix),
+    )
 }
 
 fn entries(count: u64, last_output: &str) -> Vec<Entry> {
@@ -40,7 +31,7 @@ fn entries(count: u64, last_output: &str) -> Vec<Entry> {
     entries
 }
 
-fn ordinals(notice: &ck_contract_draft::notice::NoticeRequest) -> Vec<u64> {
+fn ordinals(notice: &cortexkit_role_compaction::notice::NoticeRequest) -> Vec<u64> {
     notice.entries.iter().map(|entry| entry.ordinal).collect()
 }
 
@@ -86,7 +77,7 @@ fn the_newest_entry_is_sent_again_when_it_changed_and_entries_are_compact() {
         .unwrap();
     assert_eq!(ordinals(&again), [2]);
     match &again.entries[0].parts[0].body {
-        ck_contract_draft::part::PartBody::Tool(tool) => {
+        cortexkit_role_compaction::part::PartBody::Tool(tool) => {
             assert_eq!((tool.output.as_deref(), tool.output_bytes), (None, Some(8)));
         }
         other => panic!("{other:?}"),

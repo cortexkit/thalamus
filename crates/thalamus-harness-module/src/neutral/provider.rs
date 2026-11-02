@@ -12,12 +12,12 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ck_contract_draft::notice::{NoticeAnswer, NoticeRequest};
-use ck_contract_draft::ops;
-use ck_contract_draft::ride::{RideAnswer, RideRequest};
-use ck_contract_draft::setup::{SetupAnswer, SetupRequest};
-use ck_contract_draft::view::View;
-use ck_contract_draft::wire::{codes, encode, Refusal};
+use cortexkit_role_compaction::notice::{NoticeAnswer, NoticeRequest};
+use cortexkit_role_compaction::ops;
+use cortexkit_role_compaction::ride::{RideAnswer, RideRequest};
+use cortexkit_role_compaction::setup::{SetupAnswer, SetupRequest};
+use cortexkit_role_compaction::view::View;
+use cortexkit_role_compaction::wire::{codes, encode, Refusal};
 use serde::de::DeserializeOwned;
 
 /// How long a runner waits for a Setup or notice answer. Neither does work before
@@ -54,6 +54,9 @@ pub enum SetupOutcome {
 pub async fn setup(route: &dyn Route, request: &SetupRequest) -> SetupOutcome {
     match answer::<SetupAnswer>(route, ops::COMPACTION_SETUP, request, ANSWER_DEADLINE).await {
         Ok(SetupAnswer::Ready) => SetupOutcome::Ready,
+        // An answer this runner doesn't know is no Setup: the session keeps its view and
+        // calls Setup again, as after a refusal (contract W1.5).
+        Ok(_) => SetupOutcome::Unavailable("setup answer this runner doesn't know".into()),
         Err(CallError::Refused(refusal)) => SetupOutcome::Refused(refusal),
         Err(CallError::Failed(reason)) => SetupOutcome::Unavailable(reason),
     }
@@ -63,7 +66,10 @@ pub async fn setup(route: &dyn Route, request: &SetupRequest) -> SetupOutcome {
 /// failed). A missed notice only delays the provider until the next one.
 pub async fn notice(route: &dyn Route, request: &NoticeRequest) -> Option<NoticeAnswer> {
     match answer::<NoticeAnswer>(route, ops::COMPACTION_NOTICE, request, ANSWER_DEADLINE).await {
-        Ok(answer) => Some(answer),
+        Ok(answer @ (NoticeAnswer::Received | NoticeAnswer::SetupRequired)) => Some(answer),
+        // An answer this runner doesn't know counts as none, so the notice's events go
+        // again with the next one.
+        Ok(_) => None,
         // A provider that holds no Setup for the session says so as a refusal too.
         Err(CallError::Refused(refusal)) if refusal.code == codes::UNKNOWN_SESSION => {
             Some(NoticeAnswer::SetupRequired)
@@ -89,7 +95,9 @@ pub async fn ride(route: &dyn Route, request: &RideRequest) -> RideOutcome {
             view: Some(view),
             setup_required: false,
         },
-        Ok(RideAnswer::Nothing) | Err(CallError::Failed(_)) => RideOutcome {
+        // Nothing, an answer this runner doesn't know, or no answer: the request goes out
+        // with the view the runner has.
+        Ok(_) | Err(CallError::Failed(_)) => RideOutcome {
             view: None,
             setup_required: false,
         },

@@ -1,9 +1,9 @@
 use std::cell::Cell;
 
-use ck_contract_draft::read::Entry;
-use ck_contract_draft::setup::ModelRef;
-use ck_contract_draft::view::{Edit, EditOp, View};
-use ck_contract_draft::wire::{codes, Refusal};
+use cortexkit_role_compaction::read::Entry;
+use cortexkit_role_compaction::setup::ModelRef;
+use cortexkit_role_compaction::view::{Edit, EditOp, View};
+use cortexkit_role_compaction::wire::{codes, Refusal};
 use serde_json::json;
 
 use super::{serve, Served};
@@ -23,13 +23,8 @@ fn entries() -> Vec<Entry> {
     entries
 }
 
-fn opus_rules() -> ck_contract_draft::rules::ProviderRules {
-    rules(&ModelRef {
-        provider: "anthropic".into(),
-        model: "claude-opus-5-5".into(),
-        variant: None,
-        service_tier: None,
-    })
+fn opus_rules() -> cortexkit_role_compaction::rules::ProviderRules {
+    rules(&ModelRef::new("anthropic", "claude-opus-5-5"))
 }
 
 fn drop_question(version: u64) -> View {

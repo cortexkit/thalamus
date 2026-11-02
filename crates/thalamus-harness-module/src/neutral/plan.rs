@@ -12,9 +12,9 @@
 
 use std::collections::BTreeMap;
 
-use ck_contract_draft::read::Entry;
-use ck_contract_draft::view::{View, ViewRefusal};
 use compaction_view::render::{plan, PlanItem};
+use cortexkit_role_compaction::read::Entry;
+use cortexkit_role_compaction::view::{View, ViewRefusal};
 use serde::Serialize;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

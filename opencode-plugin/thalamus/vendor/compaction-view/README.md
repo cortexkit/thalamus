@@ -4,9 +4,9 @@ Magic Context's compaction view library, built for JavaScript runners. The plugi
 to clean a model reply's text (`clean_reply`), so its rendering matches the module's and
 the provider's byte for byte.
 
-- Source: `cortexkit/magic-context`, commit `26dcdc5fb3f43f15e77869e7845b2ed8d7c849a8`,
+- Source: `cortexkit/magic-context`, commit `683e04c25cb6200b05e394aa27721be95d56320a`,
   crate `cortexkit-compaction-view-wasm` (the same commit the module's `Cargo.toml` pins).
-- `compaction_view.wasm`: sha256 `953a6ec66e529456fd22c7963ae6fa2c88e4ed8800ae5bfc4e1b6321747638fe`.
+- `compaction_view.wasm`: sha256 `a15733c42680b69c2f5f7cda950b0c31f6feb90f50405dc48c9544062e0934ed`.
 - `index.mjs`: the crate's own loader (`js/index.mjs`), unchanged, sha256
   `8b990e4a4a0acf8822d0778444e562db8b74adf9874e5fc9b9060918b5fe0d9b`.
 

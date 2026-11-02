@@ -1,6 +1,6 @@
-use ck_contract_draft::part::PartBody;
-use ck_contract_draft::read::{Detail, Entry, ReadRequest, Select};
-use ck_contract_draft::view::AppliedView;
+use cortexkit_role_compaction::part::PartBody;
+use cortexkit_role_compaction::read::{Detail, Entry, ReadRequest, Select};
+use cortexkit_role_compaction::view::AppliedView;
 use serde_json::json;
 
 use super::read;
@@ -26,10 +26,10 @@ fn entries() -> Vec<Entry> {
 }
 
 fn request(select: Select, detail: Detail, max_bytes: Option<u64>) -> ReadRequest {
-    ReadRequest {
-        select,
-        detail,
-        max_bytes,
+    let request = ReadRequest::new(select, detail);
+    match max_bytes {
+        Some(max) => request.with_max_bytes(max),
+        None => request,
     }
 }
 
@@ -118,10 +118,7 @@ fn compact_parts_leave_out_tool_output_and_reasoning_and_keep_their_checksums() 
 #[test]
 fn a_read_by_tags_finds_the_messages_holding_them_and_the_head_names_the_view() {
     let entries = entries();
-    let applied = AppliedView {
-        version: 4,
-        checksum: "c".into(),
-    };
+    let applied = AppliedView::new(4, "c");
     let page = read(
         &entries,
         Some(applied.clone()),

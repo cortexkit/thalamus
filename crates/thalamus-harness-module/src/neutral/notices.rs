@@ -9,12 +9,11 @@
 //! (N3). A notice is a convenience, not the source of truth, so one that fails only
 //! delays the provider until the next; its events are kept for that one.
 
-use ck_contract_draft::notice::{
+use cortexkit_role_compaction::notice::{
     Conditions, Event, NoticeAnswer, NoticeRequest, ENTRIES_BUDGET_BYTES,
 };
-use ck_contract_draft::part::Part;
-use ck_contract_draft::read::{Cursor, Entry};
-use ck_contract_draft::view::AppliedView;
+use cortexkit_role_compaction::read::{Cursor, Entry};
+use cortexkit_role_compaction::view::AppliedView;
 use serde::{Deserialize, Serialize};
 
 /// A session's notice state, kept with the session so a restart neither repeats a
@@ -105,10 +104,7 @@ impl Outbox {
         let mut carried: Vec<Entry> = entries
             .iter()
             .filter(|entry| entry.ordinal >= resend_from)
-            .map(|entry| Entry {
-                parts: entry.parts.iter().map(Part::compact).collect(),
-                ..entry.clone()
-            })
+            .map(super::compact)
             .collect();
         if serde_json::to_vec(&carried).map_or(usize::MAX, |bytes| bytes.len())
             > ENTRIES_BUDGET_BYTES
@@ -123,21 +119,16 @@ impl Outbox {
         self.seq += 1;
         self.in_flight = true;
         self.dirty = false;
-        let newest = Cursor {
-            ordinal: newest.ordinal,
-            mid: newest.mid.clone(),
-            digest: newest.digest.clone(),
-        };
+        let newest = Cursor::new(newest.ordinal, newest.mid.clone(), newest.digest.clone());
         self.sent_newest = Some(newest.clone());
         self.sending = events.clone();
-        Some(NoticeRequest {
-            seq: self.seq,
-            newest,
-            applied_view,
-            conditions,
-            events,
-            entries: carried,
-        })
+        let mut notice = NoticeRequest::new(self.seq, newest, conditions)
+            .with_events(events)
+            .with_entries(carried);
+        if let Some(view) = applied_view {
+            notice = notice.with_applied_view(view);
+        }
+        Some(notice)
     }
 
     /// The in-flight notice was answered, or its call failed (`None`).
@@ -146,9 +137,10 @@ impl Outbox {
         let sending = std::mem::take(&mut self.sending);
         match answer {
             Some(NoticeAnswer::Received) => {}
-            // A provider that lost the session, or a call that failed, never saw these
-            // events; they go with the next notice.
-            Some(NoticeAnswer::SetupRequired) | None => {
+            // A provider that lost the session, a call that failed, or an answer this
+            // runner doesn't know: the provider may not have seen these events, so they
+            // go with the next notice.
+            _ => {
                 let later = std::mem::replace(&mut self.events, sending);
                 self.events.extend(later);
                 if !self.events.is_empty() {

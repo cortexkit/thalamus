@@ -7,9 +7,8 @@
 
 use std::collections::BTreeSet;
 
-use ck_contract_draft::part::Part;
-use ck_contract_draft::read::{Cursor, Detail, Entry, Head, ReadPage, ReadRequest, Select};
-use ck_contract_draft::view::AppliedView;
+use cortexkit_role_compaction::read::{Cursor, Detail, Entry, Head, ReadPage, ReadRequest, Select};
+use cortexkit_role_compaction::view::AppliedView;
 
 /// Answer `request` from `entries`, the session's entries on the active path in
 /// transcript order, numbered. `applied_view` is the view the runner renders with now.
@@ -25,19 +24,19 @@ pub fn read(
 ) -> ReadPage {
     let form = |entry: &Entry| match request.detail {
         Detail::Full => entry.clone(),
-        Detail::Compact => Entry {
-            parts: entry.parts.iter().map(Part::compact).collect(),
-            ..entry.clone()
-        },
+        Detail::Compact => super::compact(entry),
     };
-    let head = Head {
-        newest: entries.last().map(|entry| Cursor {
-            ordinal: entry.ordinal,
-            mid: entry.mid.clone(),
-            digest: entry.digest.clone(),
-        }),
-        applied_view,
-    };
+    let mut head = Head::new();
+    if let Some(entry) = entries.last() {
+        head = head.with_newest(Cursor::new(
+            entry.ordinal,
+            entry.mid.clone(),
+            entry.digest.clone(),
+        ));
+    }
+    if let Some(view) = applied_view {
+        head = head.with_applied_view(view);
+    }
     let (page, next_after) = match &request.select {
         Select::After {
             after_ordinal,
@@ -87,11 +86,13 @@ pub fn read(
                 .collect();
             (page, None)
         }
+        // `serve` refuses a selector this runner doesn't know before reading.
+        _ => (Vec::new(), None),
     };
-    ReadPage {
-        entries: page,
-        next_after,
-        head,
+    let page = ReadPage::new(page, head);
+    match next_after {
+        Some(after) => page.with_next_after(after),
+        None => page,
     }
 }
 

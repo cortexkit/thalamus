@@ -1,5 +1,5 @@
-use ck_contract_draft::read::Role;
-use ck_contract_draft::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+use cortexkit_role_compaction::read::Role;
+use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
 use serde_json::{json, Value};
 
 use compaction_view::render::PlanItem;
@@ -7,7 +7,7 @@ use compaction_view::render::PlanItem;
 use super::host_plan;
 use crate::neutral::{number, opencode1, Known};
 
-fn entries() -> Vec<ck_contract_draft::read::Entry> {
+fn entries() -> Vec<cortexkit_role_compaction::read::Entry> {
     let messages = vec![
         json!({"info": {"id": "u1", "role": "user", "time": {"created": 1}},
                "parts": [{"id": "t1", "type": "text", "text": "old question"}]}),
@@ -41,11 +41,11 @@ fn a_view_becomes_items_with_the_parts_it_drops_named() {
                 1,
                 EditOp::Insert {
                     at: InsertAt::Start,
-                    message: InsertedMessage {
-                        id: "head".into(),
-                        role: Role::User,
-                        texts: vec!["what came before".into()],
-                    },
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec!["what came before".into()],
+                    ),
                 },
             ),
             Edit::new(
@@ -124,7 +124,7 @@ fn with_no_view_everything_is_kept_and_an_empty_session_counts_from_the_checkpoi
 /// model sees with `expected`, which the library's own rendering produced here.
 const RENDER_VECTORS: &str = "opencode-plugin/thalamus/test/vectors/render-plan-opencode1.json";
 
-fn digest_of(entries: &[ck_contract_draft::read::Entry], mid: &str, part: &str) -> String {
+fn digest_of(entries: &[cortexkit_role_compaction::read::Entry], mid: &str, part: &str) -> String {
     let entry = entries.iter().find(|entry| entry.mid == mid).unwrap();
     entry
         .parts
@@ -135,7 +135,7 @@ fn digest_of(entries: &[ck_contract_draft::read::Entry], mid: &str, part: &str) 
         .clone()
 }
 
-fn tag_of(entries: &[ck_contract_draft::read::Entry], mid: &str, part: &str) -> u64 {
+fn tag_of(entries: &[cortexkit_role_compaction::read::Entry], mid: &str, part: &str) -> u64 {
     let entry = entries.iter().find(|entry| entry.mid == mid).unwrap();
     entry
         .parts
@@ -194,11 +194,11 @@ fn render_case() -> Value {
                 1,
                 EditOp::Insert {
                     at: InsertAt::Start,
-                    message: InsertedMessage {
-                        id: "head".into(),
-                        role: Role::User,
-                        texts: vec!["what came before".into()],
-                    },
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec!["what came before".into()],
+                    ),
                 },
             ),
             Edit::new(
@@ -237,7 +237,7 @@ fn render_case() -> Value {
 }
 
 /// What the model sees for each message under `view`, as the view library renders it.
-fn expected_texts(entries: &[ck_contract_draft::read::Entry], view: &View) -> Vec<Value> {
+fn expected_texts(entries: &[cortexkit_role_compaction::read::Entry], view: &View) -> Vec<Value> {
     compaction_view::render::apply(entries, view)
         .unwrap()
         .iter()
@@ -389,11 +389,11 @@ fn pi_render_case() -> Value {
                 1,
                 EditOp::Insert {
                     at: InsertAt::Start,
-                    message: InsertedMessage {
-                        id: "head".into(),
-                        role: Role::User,
-                        texts: vec!["what came before".into()],
-                    },
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec!["what came before".into()],
+                    ),
                 },
             ),
             Edit::new(

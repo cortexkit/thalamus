@@ -1,16 +1,13 @@
-use ck_contract_draft::read::Entry;
-use ck_contract_draft::rules::{EditCost, ProviderRules, RuleBreak, SignedParts};
-use ck_contract_draft::view::{Edit, EditOp, View, ViewRefusal};
+use cortexkit_role_compaction::read::Entry;
+use cortexkit_role_compaction::rules::{EditCost, ProviderRules, RuleBreak, SignedParts};
+use cortexkit_role_compaction::view::{Edit, EditOp, View, ViewRefusal};
 use serde_json::json;
 
 use super::Views;
 use crate::neutral::{opencode1, Known};
 
 fn rules(signed_parts: SignedParts) -> ProviderRules {
-    ProviderRules {
-        signed_parts,
-        history_edit_cost: EditCost::Suffix,
-    }
+    ProviderRules::new(signed_parts, EditCost::Suffix)
 }
 
 /// A person's question, a reply with signed thinking, and a second question.

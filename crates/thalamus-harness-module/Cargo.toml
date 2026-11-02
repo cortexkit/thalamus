@@ -31,7 +31,7 @@ path = "examples/head-backup-cost.rs"
 required-features = ["test-support"]
 
 [dependencies]
-ck-contract-draft = { workspace = true }
+cortexkit-role-compaction = { workspace = true }
 cortexkit-compaction-view = { workspace = true }
 thalamus-host-supervisor = { path = "../thalamus-host-supervisor" }
 thalamus-app-reader = { path = "../thalamus-app-reader" }

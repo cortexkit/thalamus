@@ -11,10 +11,10 @@
 //! a view that no longer fits is dropped and reported, and the runner keeps rendering
 //! with the view it had (V6).
 
-use ck_contract_draft::read::Entry;
-use ck_contract_draft::rules::ProviderRules;
-use ck_contract_draft::view::{AppliedView, View, ViewRefusal};
 use compaction_view::render::{check_carried, plan};
+use cortexkit_role_compaction::read::Entry;
+use cortexkit_role_compaction::rules::ProviderRules;
+use cortexkit_role_compaction::view::{AppliedView, View, ViewRefusal};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

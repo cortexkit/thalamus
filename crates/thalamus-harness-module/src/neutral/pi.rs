@@ -17,11 +17,11 @@
 
 use std::collections::HashMap;
 
-use ck_contract_draft::part::{
+use cortexkit_role_compaction::part::{
     Attachment, AttachmentItem, FileMedia, Opaque, OutputFormat, Part, PartBody, Seal, ToolPart,
     ToolStatus,
 };
-use ck_contract_draft::read::{entry_digest, Entry, Role, StepUsage};
+use cortexkit_role_compaction::read::{Entry, Role, StepUsage};
 use serde_json::Value;
 
 use super::{Known, Unreadable};
@@ -72,7 +72,7 @@ pub fn entries(
             let blocks = journal::parts(row).map_err(|_| unreadable("row content is malformed"))?;
             blocks
                 .iter()
-                .filter_map(|(key, block)| part(role, key, block, &results, known))
+                .filter_map(|(key, block)| part(role.clone(), key, block, &results, known))
                 .collect()
         };
         let notice = match role {
@@ -86,17 +86,23 @@ pub fn entries(
             ),
             _ => (None, None),
         };
-        out.push(Entry {
-            ordinal: first_ordinal + out.len() as u64,
-            mid: mid.to_owned(),
+        let mut entry = Entry::new(
+            first_ordinal + out.len() as u64,
+            mid,
             role,
-            digest: entry_digest(role, notice.as_ref(), &parts),
-            notice,
             written_at,
             parts,
-            usage,
-            generated_under,
-        });
+        );
+        if let Some(notice) = notice {
+            entry = entry.with_notice(notice);
+        }
+        if let Some(usage) = usage {
+            entry = entry.with_usage(usage);
+        }
+        if let Some(view) = generated_under {
+            entry = entry.with_generated_under(view);
+        }
+        out.push(entry);
     }
     Ok(out)
 }
@@ -120,7 +126,7 @@ fn part(
         })
     };
     if let Some(string) = block.as_str() {
-        return Some(Part::new(key, None, Seal::None, text(string)?));
+        return Some(Part::new(key, text(string)?));
     }
     let (id, seal, body) = match block["type"].as_str().unwrap_or_default() {
         "text" => (
@@ -152,13 +158,10 @@ fn part(
         other => (
             key.to_owned(),
             Seal::None,
-            PartBody::Opaque(Opaque {
-                provider_kind: format!("pi.{other}"),
-                size: None,
-            }),
+            PartBody::Opaque(Opaque::new(format!("pi.{other}"))),
         ),
     };
-    Some(Part::new(id, None, seal, body))
+    Some(Part::new(id, body).with_seal(seal))
 }
 
 /// A tool call with its result, from the `toolResult` row Pi stored for it, when there
@@ -186,9 +189,8 @@ fn tool(call: &Value, result: Option<&Value>, known: &Known) -> ToolPart {
                 .iter()
                 .enumerate()
                 .filter(|(_, block)| block["type"] == "image")
-                .map(|(index, block)| Attachment {
-                    id: index.to_string(),
-                    item: AttachmentItem::File(image(block)),
+                .map(|(index, block)| {
+                    Attachment::new(index.to_string(), AttachmentItem::File(image(block)))
                 })
                 .collect();
             let status = if result["isError"] == true {
@@ -199,19 +201,22 @@ fn tool(call: &Value, result: Option<&Value>, known: &Known) -> ToolPart {
             (status, Some(output), attachments)
         }
     };
-    ToolPart {
-        name: call["name"].as_str().unwrap_or_default().to_owned(),
-        input: call["arguments"].clone(),
-        provider_executed: false,
-        status,
-        output_bytes: output.as_ref().map(|text| text.len() as u64),
-        output,
-        output_format: OutputFormat::Text,
-        attachments,
-        approval: None,
-        delivered: known.delivered.get(&call_id).cloned().unwrap_or_default(),
+    let delivered = known.delivered.get(&call_id).cloned().unwrap_or_default();
+    let mut tool = ToolPart::new(
         call_id,
+        call["name"].as_str().unwrap_or_default(),
+        call["arguments"].clone(),
+        status,
+    )
+    .with_output_format(OutputFormat::Text)
+    .with_attachments(attachments)
+    .with_delivered(delivered);
+    if let Some(output) = output {
+        tool = tool
+            .with_output_bytes(output.len() as u64)
+            .with_output(output);
     }
+    tool
 }
 
 /// An image block, which Pi carries as base64 bytes.
@@ -237,13 +242,13 @@ fn usage(message: &Value) -> Option<StepUsage> {
         return None;
     }
     let known = |n: u64| Some(n).filter(|&n| n > 0);
-    Some(StepUsage {
-        prompt_tokens: known(input + cache_read + cache_write),
-        cache_read_tokens: known(cache_read),
-        cache_write_tokens: known(cache_write),
-        output_tokens: known(output),
-        reasoning_tokens: known(read("reasoning")),
-    })
+    let mut usage = StepUsage::new();
+    usage.prompt_tokens = known(input + cache_read + cache_write);
+    usage.cache_read_tokens = known(cache_read);
+    usage.cache_write_tokens = known(cache_write);
+    usage.output_tokens = known(output);
+    usage.reasoning_tokens = known(read("reasoning"));
+    Some(usage)
 }
 
 #[cfg(test)]

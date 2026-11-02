@@ -1,5 +1,5 @@
-use ck_contract_draft::part::{PartBody, Seal, ToolStatus};
-use ck_contract_draft::read::{NoticeOrigin, Role};
+use cortexkit_role_compaction::part::{PartBody, Seal, ToolStatus};
+use cortexkit_role_compaction::read::{NoticeOrigin, Role};
 use serde_json::{json, Value};
 
 use super::*;
@@ -64,7 +64,7 @@ fn every_message_row_extension_message_and_branch_summary_is_an_entry_in_order()
     );
     let ordinals: Vec<u64> = entries.iter().map(|entry| entry.ordinal).collect();
     assert_eq!(ordinals, [1, 2, 3, 4, 5, 6]);
-    let roles: Vec<Role> = entries.iter().map(|entry| entry.role).collect();
+    let roles: Vec<Role> = entries.iter().map(|entry| entry.role.clone()).collect();
     assert_eq!(
         roles,
         [
@@ -112,13 +112,14 @@ fn a_tool_call_carries_its_result_from_the_later_row_and_waits_while_there_is_no
 #[test]
 fn seals_usage_and_the_runners_notices_are_mapped() {
     let mut known = Known::default();
-    let origin = NoticeOrigin {
-        sender: "magic-context".into(),
-        template: Some("note".into()),
-    };
+    let origin = NoticeOrigin::new("magic-context").with_template("note");
     known.notices.insert("c1".into(), origin.clone());
     let entries = entries(&rows(), 1, &known).unwrap();
-    let seals: Vec<Seal> = entries[1].parts.iter().map(|part| part.seal).collect();
+    let seals: Vec<Seal> = entries[1]
+        .parts
+        .iter()
+        .map(|part| part.seal.clone())
+        .collect();
     assert_eq!(seals, [Seal::Signed, Seal::None, Seal::None]);
     let usage = entries[1].usage.unwrap();
     assert_eq!(usage.prompt_tokens, Some(100));

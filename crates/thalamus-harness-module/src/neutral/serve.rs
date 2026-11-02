@@ -10,13 +10,13 @@
 //! decoded, answered from the session's entries and stored state, and refused by name
 //! when it can't be.
 
-use ck_contract_draft::ops;
-use ck_contract_draft::read::{Entry, ReadRequest};
-use ck_contract_draft::rules::ProviderRules;
-use ck_contract_draft::view::{
+use cortexkit_role_compaction::ops;
+use cortexkit_role_compaction::read::{Entry, ReadRequest, Select};
+use cortexkit_role_compaction::rules::ProviderRules;
+use cortexkit_role_compaction::view::{
     AppliedViewAnswer, AppliedViewRequest, ApplyViewAnswer, ApplyViewRequest,
 };
-use ck_contract_draft::wire::{params, Refusal};
+use cortexkit_role_compaction::wire::{params, Refusal};
 use serde_json::Value;
 
 use super::read::read;
@@ -50,23 +50,34 @@ pub fn serve(
     match method {
         ops::SESSION_ENTRIES => {
             let request: ReadRequest = params(request)?;
+            // A selector this runner doesn't know is refused before any read.
+            if !matches!(
+                request.select,
+                Select::After { .. } | Select::Mids { .. } | Select::Tags { .. }
+            ) {
+                return Err(Refusal::invalid_params(
+                    "select",
+                    "this runner doesn't know that selector",
+                ));
+            }
             let entries = entries()?;
             let page = read(&entries, stored.views.applied_name(), &request);
             answer(serde_json::to_value(page).map_err(internal)?, false)
         }
         ops::SESSION_APPLY_VIEW => {
-            let ApplyViewRequest { view } = params(request)?;
+            let request: ApplyViewRequest = params(request)?;
             let entries = entries()?;
-            let (reply, changed) = match stored.views.accept(view, &entries, rules) {
+            let (reply, changed) = match stored.views.accept(request.view, &entries, rules) {
                 Ok(()) => (ApplyViewAnswer::Accepted, true),
                 Err(refusal) => (ApplyViewAnswer::Refused { refusal }, false),
             };
             answer(serde_json::to_value(reply).map_err(internal)?, changed)
         }
         ops::SESSION_APPLIED_VIEW => {
-            let AppliedViewRequest {} = params(request)?;
-            let reply = AppliedViewAnswer {
-                view: stored.views.applied.clone(),
+            let _: AppliedViewRequest = params(request)?;
+            let reply = match stored.views.applied.clone() {
+                Some(view) => AppliedViewAnswer::new().with_view(view),
+                None => AppliedViewAnswer::new(),
             };
             answer(serde_json::to_value(reply).map_err(internal)?, false)
         }

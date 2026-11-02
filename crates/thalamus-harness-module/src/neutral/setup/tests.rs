@@ -1,18 +1,13 @@
-use ck_contract_draft::read::Cursor;
-use ck_contract_draft::rules::{EditCost, SignedParts};
-use ck_contract_draft::setup::ModelRef;
-use ck_contract_draft::view::AppliedView;
+use cortexkit_role_compaction::read::Cursor;
+use cortexkit_role_compaction::rules::{EditCost, SignedParts};
+use cortexkit_role_compaction::setup::ModelRef;
+use cortexkit_role_compaction::view::AppliedView;
 
 use super::{request, rules, Session};
 use crate::neutral::rides::DETECTS;
 
 fn model(provider: &str, name: &str) -> ModelRef {
-    ModelRef {
-        provider: provider.into(),
-        model: name.into(),
-        variant: None,
-        service_tier: None,
-    }
+    ModelRef::new(provider, name)
 }
 
 #[test]
@@ -46,15 +41,8 @@ fn setup_carries_limits_rules_detected_causes_view_and_newest_entry() {
         context_window: 1_000_000,
         output_reserve: 32_000,
     };
-    let view = AppliedView {
-        version: 3,
-        checksum: "c".into(),
-    };
-    let newest = Cursor {
-        ordinal: 9,
-        mid: "m9".into(),
-        digest: "d".into(),
-    };
+    let view = AppliedView::new(3, "c");
+    let newest = Cursor::new(9, "m9", "d");
     let setup = request(&session, Some(view.clone()), Some(newest.clone()), 42);
     assert_eq!(setup.preset, "head");
     assert_eq!(

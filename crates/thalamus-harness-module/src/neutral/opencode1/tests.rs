@@ -1,5 +1,5 @@
-use ck_contract_draft::part::{Delivered, PartBody, Seal, ToolStatus, Transport};
-use ck_contract_draft::read::{entry_digest, NoticeOrigin, Role};
+use cortexkit_role_compaction::part::{Delivered, PartBody, Seal, ToolStatus, Transport};
+use cortexkit_role_compaction::read::{entry_digest, NoticeOrigin, Role};
 use serde_json::{json, Value};
 
 use super::*;
@@ -31,6 +31,7 @@ fn kinds(entry: &Entry) -> Vec<&'static str> {
             PartBody::Tool(_) => "tool",
             PartBody::File(_) => "file",
             PartBody::Opaque(_) => "opaque",
+            _ => "unknown",
         })
         .collect()
 }
@@ -192,11 +193,7 @@ fn a_tool_call_and_its_result_are_one_part_as_opencode_sends_them() {
     let mut known = Known::default();
     known.delivered.insert(
         "c1".into(),
-        vec![Delivered::new(
-            "magic-context",
-            Some("reminder".into()),
-            "note".into(),
-        )],
+        vec![Delivered::new("magic-context", "note").with_template("reminder")],
     );
     let entries = entries(&messages, 1, &known).unwrap();
     let tools: Vec<&ToolPart> = entries[0]
@@ -215,16 +212,16 @@ fn a_tool_call_and_its_result_are_one_part_as_opencode_sends_them() {
     assert_eq!(attached, ["img"], "only inline data reaches the model");
     assert_eq!(tools[0].delivered.len(), 1);
     assert_eq!(
-        (tools[1].status, tools[1].output.as_deref()),
-        (ToolStatus::Error, Some("boom"))
+        (&tools[1].status, tools[1].output.as_deref()),
+        (&ToolStatus::Error, Some("boom"))
     );
     assert_eq!(
-        (tools[2].status, tools[2].output.as_deref()),
-        (ToolStatus::Completed, Some("partial output"))
+        (&tools[2].status, tools[2].output.as_deref()),
+        (&ToolStatus::Completed, Some("partial output"))
     );
     assert_eq!(
-        (tools[3].status, tools[3].output.as_deref()),
-        (ToolStatus::Error, Some(INTERRUPTED_CALL))
+        (&tools[3].status, tools[3].output.as_deref()),
+        (&ToolStatus::Error, Some(INTERRUPTED_CALL))
     );
     assert_eq!(tools[4].output.as_deref(), Some(CLEARED_RESULT));
 }
@@ -248,14 +245,15 @@ fn seals_usage_and_runner_facts_are_mapped() {
         ),
     ];
     let mut known = Known::default();
-    let origin = NoticeOrigin {
-        sender: "prefrontal-core".into(),
-        template: None,
-    };
+    let origin = NoticeOrigin::new("prefrontal-core");
     known.notices.insert("u1".into(), origin.clone());
     let entries = entries(&messages, 1, &known).unwrap();
     assert_eq!(entries[0].notice.as_ref(), Some(&origin));
-    let seals: Vec<Seal> = entries[1].parts.iter().map(|part| part.seal).collect();
+    let seals: Vec<Seal> = entries[1]
+        .parts
+        .iter()
+        .map(|part| part.seal.clone())
+        .collect();
     assert_eq!(seals, [Seal::Signed, Seal::Encrypted, Seal::None]);
     let usage = entries[1].usage.unwrap();
     assert_eq!(usage.prompt_tokens, Some(110));

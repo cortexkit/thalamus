@@ -11,10 +11,10 @@
 //! it and calls Setup again at its next trigger, and only a session with no view runs
 //! without compaction until then.
 
-use ck_contract_draft::read::Cursor;
-use ck_contract_draft::rules::ProviderRules;
-use ck_contract_draft::setup::{ModelRef, SetupRequest};
-use ck_contract_draft::view::AppliedView;
+use cortexkit_role_compaction::read::Cursor;
+use cortexkit_role_compaction::rules::ProviderRules;
+use cortexkit_role_compaction::setup::{ModelRef, SetupRequest};
+use cortexkit_role_compaction::view::AppliedView;
 
 use super::rides::DETECTS;
 
@@ -33,17 +33,22 @@ pub fn request(
     newest: Option<Cursor>,
     now_ms: u64,
 ) -> SetupRequest {
-    SetupRequest {
-        preset: session.preset.to_owned(),
-        model: session.model.clone(),
-        context_window: session.context_window,
-        output_reserve: session.output_reserve,
-        rules: rules(session.model),
-        detects: DETECTS.to_vec(),
-        applied_view,
-        newest,
-        now: now_ms,
+    let mut request = SetupRequest::new(
+        session.preset,
+        session.model.clone(),
+        session.context_window,
+        session.output_reserve,
+        rules(session.model),
+        DETECTS.to_vec(),
+        now_ms,
+    );
+    if let Some(view) = applied_view {
+        request = request.with_applied_view(view);
     }
+    if let Some(newest) = newest {
+        request = request.with_newest(newest);
+    }
+    request
 }
 
 /// The rules a model's route imposes on a view: the view library's defaults for the
