@@ -12,7 +12,7 @@
 //! without compaction until then.
 
 use ck_contract_draft::read::Cursor;
-use ck_contract_draft::rules::{EditCost, ProviderRules, SignedParts};
+use ck_contract_draft::rules::ProviderRules;
 use ck_contract_draft::setup::{ModelRef, SetupRequest};
 use ck_contract_draft::view::AppliedView;
 
@@ -46,33 +46,11 @@ pub fn request(
     }
 }
 
-/// The rules a model's route imposes on a view.
-///
-/// The contract (PR1) wants these defaults to come from the view library, so no runner
-/// keeps its own table; until the library has them, this is the smallest version of
-/// that table. Anthropic thinking on the current families binds signed parts to the
-/// history before them (PR2); Gemini's rule is unmeasured, so it constrains nothing and
-/// the provider never replaces a sealed part anyway (PR5). Edits cost a re-read from
-/// the first changed byte: our runners can't tell whether an auth plugin chains
-/// requests (PR4).
+/// The rules a model's route imposes on a view: the view library's defaults for the
+/// model. Our runners can't tell whether an auth plugin chains requests, so they never
+/// override `history_edit_cost` to `full_resend`.
 pub fn rules(model: &ModelRef) -> ProviderRules {
-    let bound = model.provider == "anthropic"
-        && [
-            "claude-opus-5-5",
-            "claude-sonnet-5-5",
-            "claude-fable-5-1",
-            "claude-haiku-5-5",
-        ]
-        .iter()
-        .any(|family| model.model.starts_with(family));
-    ProviderRules {
-        signed_parts: if bound {
-            SignedParts::Bound
-        } else {
-            SignedParts::None
-        },
-        history_edit_cost: EditCost::Suffix,
-    }
+    compaction_view::rules::defaults(&model.model)
 }
 
 #[cfg(test)]
