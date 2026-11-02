@@ -54,7 +54,8 @@ pub struct Unreadable {
 }
 
 /// Number the parts of `entries`, the entries after the latest marker's cut in
-/// transcript order, from that marker's `checkpoint` (contract T1). The view library
+/// transcript order, starting one above that marker's `checkpoint`, the highest number
+/// given before the cut. The view library
 /// also recomputes each entry's checksum, which covers its parts' numbers.
 pub fn number(checkpoint: u64, entries: &mut [Entry]) {
     cortexkit_compaction_view::tags::assign_tags(checkpoint, entries);
