@@ -34,7 +34,8 @@ function numberedIds(entry) {
     case "user":
     case "assistant":
       return textIds(message.content);
-    // Pi sends a shell run as one text block, unless it was run with `!!`.
+    // Pi sends a shell run as one text block, unless the person ran it with `!!`, which
+    // Pi stores with `excludeFromContext` and never sends.
     case "bashExecution":
       return message.excludeFromContext === true ? [] : ["0"];
     default:

@@ -1,8 +1,8 @@
 # Compaction view library (WebAssembly build)
 
 Magic Context's compaction view library, built for JavaScript runners. The plugin uses it
-where it computes contract values itself, today the cleaning of a model reply's text
-(`clean_reply`), so its rendering matches the module's and the provider's byte for byte.
+to clean a model reply's text (`clean_reply`), so its rendering matches the module's and
+the provider's byte for byte.
 
 - Source: `cortexkit/magic-context`, commit `26dcdc5fb3f43f15e77869e7845b2ed8d7c849a8`,
   crate `cortexkit-compaction-view-wasm` (the same commit the module's `Cargo.toml` pins).
