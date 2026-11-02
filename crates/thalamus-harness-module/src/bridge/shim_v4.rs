@@ -42,6 +42,8 @@ pub fn pi_route(path: &str) -> bool {
     matches!(
         path,
         PI_OPEN
+            // The window's current state for a step that waits on a promised view.
+            | OPEN
             | BATCH
             | CHUNK
             | WATCH
@@ -1104,7 +1106,10 @@ mod tests {
         assert!(reply.get("bounds").is_some());
         assert!(reply.get("render_tags").is_some());
         assert!(reply.get("session_token").is_none());
-        assert!(!pi_route(OPEN));
+        // A Pi step asks for the window's state while a promised view is pending; the
+        // pre-user hook stays OpenCode's.
+        assert!(pi_route(OPEN));
+        assert!(!pi_route(PRE_USER));
     }
 
     fn fixture() -> (Arc<Transport>, Arc<Fake>) {

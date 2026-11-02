@@ -444,11 +444,10 @@ pub(crate) fn open_runtime(
                 connection_file_path.to_path_buf(),
                 nonce,
             ));
-            let routes =
-                crate::compaction::client::SubcRoutes::new(
-                    connection_file_path.to_path_buf(),
-                    crate::MODULE_ID,
-                );
+            let routes = crate::compaction::client::SubcRoutes::new(
+                connection_file_path.to_path_buf(),
+                crate::MODULE_ID,
+            );
             runner.enable_billing(
                 root,
                 // Astrocyte serves `watermark.get` on its management surface.

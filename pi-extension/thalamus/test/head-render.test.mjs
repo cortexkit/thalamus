@@ -358,3 +358,59 @@ test("pi_host_loader_refuses_unresolved_and_mismatched_versions_by_name", async 
   await writeFile(`${directory}/dist/index.js`, 'export const VERSION = "1.3.0";');
   await assert.rejects(loadPiRenderer({ entry: `${directory}/dist/cli.js` }), { code: "pi_host_package_unresolved" });
 });
+
+// A view the module promised (`view_pending`) isn't applied until a step's batch stores
+// the history it names: the step sends its batch, opens again, and renders that view.
+test("a_promised_view_is_awaited_and_rendered_before_the_step_goes_out", async (t) => {
+  let opens = 0;
+  const r = rig(t, [native("m0", "user", "first prompt")], {
+    initial: initial({ view_pending: true }),
+    async open() {
+      opens += 1;
+      if (opens === 1) return { view_pending: true };
+      return { view_pending: false, ...replacement(0, 0, [native("head", "user", "MEMORY_HEAD")]) };
+    },
+    sleep: async () => {},
+  });
+  const messages = await r.window.settleView(r.step());
+  assert.equal(opens, 2, "the step didn't open again until the view applied");
+  assert.equal(r.batches.length, 1, "the step's batch wasn't sent before opening");
+  const text = JSON.stringify(messages);
+  assert.ok(text.includes("MEMORY_HEAD"), `the promised view wasn't rendered: ${text}`);
+  assert.ok(text.includes("§1§ first prompt"), `the prompt lost its tag: ${text}`);
+});
+
+test("a_view_still_pending_at_the_deadline_refuses_the_step", async (t) => {
+  let clock = 0;
+  const r = rig(t, [native("m0")], {
+    initial: initial({ view_pending: true }),
+    async open() { clock += 20_000; return { view_pending: true }; },
+    now: () => clock,
+    sleep: async () => {},
+  });
+  await assert.rejects(r.window.settleView(r.step()), /view_due_unapplied/);
+});
+
+test("a_step_the_window_cant_render_is_aborted_with_no_history", async () => {
+  const pi = fakePi();
+  const failed = [];
+  registerWindow(pi, {
+    head: { session: () => ({ connection: {} }) },
+    create: () => ({
+      context: () => ({ messages: [] }),
+      viewPending: () => true,
+      settleView: async () => { throw Object.assign(new Error("view_due_unapplied"), { code: "view_due_unapplied" }); },
+      queue: { close() {} },
+    }),
+    onError: (error) => failed.push(error.message),
+  });
+  let aborted = 0;
+  const notices = [];
+  const ctx = { sessionManager: { getSessionId: () => "s" }, abort: () => { aborted += 1; },
+    ui: { notify: (text, level) => notices.push([text, level]) } };
+  const [result] = await pi.emit("context", { messages: [{ role: "user", content: "raw history" }] }, ctx);
+  assert.equal(aborted, 1, "the step wasn't aborted");
+  assert.deepEqual(result?.messages, [], "history could still reach the model");
+  assert.deepEqual(failed, ["view_due_unapplied"]);
+  assert.deepEqual(notices, [["Thalamus refused this model step (view_due_unapplied); nothing was sent to the model.", "error"]]);
+});

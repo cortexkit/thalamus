@@ -1208,28 +1208,36 @@ impl Runner {
             None
         };
         let message = rendered.as_ref().unwrap_or(&message);
-        let part = shown
-            .part
-            .parse::<usize>()
-            .ok()
-            .and_then(|at| message["parts"].get(at))
-            .ok_or_else(unknown)?;
-        let role = message["info"]["role"].as_str().unwrap_or_default();
-        let writer = thalamus_runner_core::computed::writer(
-            source
-                .tag_rendered(ordinal)
-                .map_err(|error| unavailable(&error))?,
-        );
+        let tag_rendered = source
+            .tag_rendered(ordinal)
+            .map_err(|error| unavailable(&error))?;
+        // The part as its harness stores it: a Pi row's projected block by its index, or
+        // an OpenCode message's part, with what stands in for it when it has no text (a
+        // Pi block itself, an OpenCode tool result's attachments).
+        let (content, stand_in) = if crate::compaction::pi::is_row(message) {
+            crate::compaction::pi::part_content(message, &shown.part, tag_rendered)
+                .ok_or_else(unknown)?
+        } else {
+            let part = shown
+                .part
+                .parse::<usize>()
+                .ok()
+                .and_then(|at| message["parts"].get(at))
+                .ok_or_else(unknown)?;
+            let role = message["info"]["role"].as_str().unwrap_or_default();
+            (
+                crate::compaction::opencode::content(role, part),
+                part["state"]["attachments"].clone(),
+            )
+        };
         // The part's exposed content: its text, cleaned when it is the model's and a
-        // tag-rendering run wrote it, or for an image-only result the attachments as
-        // stored. A range applies to that exposed text, in Unicode scalar values.
+        // tag-rendering run wrote it, or the stand-in as stored. A range applies to that
+        // exposed text, in Unicode scalar values.
         let classified = thalamus_runner_core::computed::classify(
-            crate::compaction::opencode::content(role, part),
-            writer,
+            content,
+            thalamus_runner_core::computed::writer(tag_rendered),
         );
-        let content = classified
-            .exposed
-            .unwrap_or_else(|| part["state"]["attachments"].to_string());
+        let content = classified.exposed.unwrap_or_else(|| stand_in.to_string());
         let content = cortexkit_role_llm_runner::tags::slice(&content, request.range.as_ref())
             .map_err(|_| Refusal::invalid(RANGE_FIELD))?;
         let mut reply = ResolveReply::new(

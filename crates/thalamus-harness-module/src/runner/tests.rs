@@ -7,7 +7,7 @@ mod app_readers;
 #[path = "tests_attachments.rs"]
 mod attachments;
 #[path = "tests_compaction.rs"]
-mod compaction_tests;
+pub(crate) mod compaction_tests;
 #[path = "tests_035.rs"]
 mod contract_035;
 #[path = "tests_036.rs"]

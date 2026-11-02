@@ -79,6 +79,7 @@ export function registerManagedHead(pi, {
         chunk: (request) => connection.chunk(request),
         probe: () => connection.reopen(),
       },
+      open: () => connection.window({}),
       handoff: async ({ id }) => (await connection.claim({ id })).claim,
       confirmPush: ({ id, entry_id }) => connection.landed({ id, entry_id }),
       confirmInterrupt: ({ id }) => connection.claim({ id }),

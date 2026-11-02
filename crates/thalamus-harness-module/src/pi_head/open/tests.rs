@@ -6,6 +6,23 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 struct Source {
     calls: AtomicUsize,
     compaction: AtomicBool,
+    render_tags: AtomicBool,
+}
+
+/// The plan core answers at attach: the Broca worker fixture, naming Magic Context
+/// and rendering tags when asked to.
+fn head_plan(compaction: bool, render_tags: bool) -> Value {
+    let mut plan: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/fetch-plan-v1/broca-worker.json"
+    ))
+    .unwrap();
+    if compaction {
+        plan["compaction_item"] = json!({"provider":"magic-context"});
+    }
+    if render_tags {
+        plan["render_tags"] = json!(true);
+    }
+    plan
 }
 #[async_trait]
 impl HeadPlanSource for Source {
@@ -14,13 +31,10 @@ impl HeadPlanSource for Source {
         _request: &crate::pi_head::OpenRequest,
     ) -> Result<HeadPlan, crate::runner::Refusal> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let mut plan: Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/fetch-plan-v1/broca-worker.json"
-        ))
-        .unwrap();
-        if self.compaction.load(Ordering::SeqCst) {
-            plan["compaction_item"] = json!({"provider":"magic-context"});
-        }
+        let plan = head_plan(
+            self.compaction.load(Ordering::SeqCst),
+            self.render_tags.load(Ordering::SeqCst),
+        );
         Ok(HeadPlan {
             plan: plan.as_object().unwrap().clone(),
             scope: crate::management::SessionScope {
@@ -36,6 +50,7 @@ impl HeadPlanSource for Source {
 }
 struct Fixture {
     _dir: tempfile::TempDir,
+    store: Arc<cortexkit_store::SqliteStore>,
     endpoint: Arc<Endpoint>,
     provider: Arc<fakes::FakeProvider>,
     source: Arc<Source>,
@@ -62,6 +77,7 @@ fn fixture() -> Fixture {
     let source = Arc::new(Source {
         calls: AtomicUsize::new(0),
         compaction: AtomicBool::new(false),
+        render_tags: AtomicBool::new(false),
     });
     let health = Arc::new(crate::health::Health::default());
     let endpoint = Endpoint::new(
@@ -72,6 +88,7 @@ fn fixture() -> Fixture {
     );
     Fixture {
         _dir: dir,
+        store,
         endpoint,
         provider,
         source,
@@ -340,7 +357,7 @@ async fn listener_publishes_private_discovery_and_serves_pi_only() {
     assert!(reply["session_token"].as_str().is_some());
     assert_eq!(
         f.endpoint
-            .exchange(&f.endpoint.boot, shim_v4::OPEN, payload("pi-one"))
+            .exchange(&f.endpoint.boot, shim_v4::PRE_USER, payload("pi-one"))
             .await
             .0,
         StatusCode::NOT_FOUND
@@ -1085,7 +1102,6 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
             std::fs::write(out.join(name), serde_json::to_vec_pretty(value).unwrap()).unwrap();
         }
     }
-
 }
 
 /// Pi chooses a head's model, so a model the person picks there becomes the session's:
@@ -1310,4 +1326,168 @@ async fn a_delivered_user_message_starts_once_its_landing_names_the_sender() {
     );
     // This fixture has no Pi journal to read the row from; the real-Pi test reads core's
     // prompt row at its message_started and finds its sender there.
+}
+
+/// Real Pi under a plan that names Magic Context and renders tags, against a stand-in
+/// provider. Setup reaches the provider with Pi's serializer profile, the provider's
+/// first view reaches the model, the model sees each part with its tag, and
+/// `session.read` numbers the same parts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_renders_a_compaction_view_and_tags() {
+    use crate::runner::test_compaction::{attach_to_runner, Bus, Mc};
+    let f = fixture();
+    f.source.compaction.store(true, Ordering::SeqCst);
+    f.source.render_tags.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    // The provider's first view puts a summary ahead of the window, as Pi entries.
+    *mc.setup.lock().unwrap() = Some(json!({"answer":"ready","initial":{
+        "compaction_id":"head","version":1,"range":{"from":0,"to":0},
+        "replacement":[{"type":"message","id":"memory-head",
+            "message":{"role":"user","content":"MEMORY_HEAD"}}]}}));
+    let bus = Arc::new(Bus::default());
+    attach_to_runner(
+        &f.endpoint.runner,
+        &f.store,
+        Arc::new(|| crate::now().0),
+        &mc,
+        &bus,
+    );
+    let mut pi = start_real_pi(&f).await;
+    let port = pi.port;
+    let session = pi.session.clone();
+    let mark = pi.events.len();
+    writeln!(
+        pi.stdin,
+        "{}",
+        json!({"id": "first", "type": "prompt", "message": "FIRST_TURN"})
+    )
+    .unwrap();
+    pi.stdin.flush().unwrap();
+    {
+        let RealPi { rx, events, .. } = &mut pi;
+        wait(
+            events,
+            rx,
+            |e| e["type"] == "agent_settled",
+            "the first turn",
+            mark,
+        );
+        let errors: Vec<_> = events[mark..]
+            .iter()
+            .filter(|e| e["type"] == "extension_error")
+            .collect();
+        assert!(errors.is_empty(), "extension errors: {errors:?}");
+    }
+    let calls = mc.calls.lock().unwrap().clone();
+    let setup = calls
+        .iter()
+        .find(|call| call["method"] == "compaction.setup")
+        .unwrap_or_else(|| panic!("no Setup reached the provider; calls: {calls:?}"));
+    eprintln!("pi compaction test: setup {setup}");
+    assert!(
+        setup.to_string().contains(r#""serializer_profile":"pi""#),
+        "Setup doesn't name Pi's serializer profile: {setup}"
+    );
+    // A later step keeps rendering the view.
+    let mark = pi.events.len();
+    writeln!(
+        pi.stdin,
+        "{}",
+        json!({"id": "second", "type": "prompt", "message": "SECOND_TURN"})
+    )
+    .unwrap();
+    pi.stdin.flush().unwrap();
+    {
+        let RealPi { rx, events, .. } = &mut pi;
+        wait(
+            events,
+            rx,
+            |e| e["type"] == "agent_settled",
+            "the second turn",
+            mark,
+        );
+    }
+    // Temporary trace: Pi's notices and extension errors from both turns.
+    for event in pi.events.iter().filter(|e| {
+        let kind = e["type"].as_str().unwrap_or("");
+        kind.contains("error") || kind.contains("notif") || kind.contains("ui")
+    }) {
+        eprintln!("pi compaction test: TRACE event {event}");
+    }
+    let requests: Vec<String> = captures(port)
+        .iter()
+        .map(|capture| capture["body"]["messages"].to_string())
+        .collect();
+    eprintln!("pi compaction test: model requests {requests:?}");
+    assert_eq!(
+        requests.len(),
+        2,
+        "one model request per turn: {requests:?}"
+    );
+    for request in &requests {
+        assert!(
+            request.contains("MEMORY_HEAD"),
+            "the provider's view didn't reach the model: {request}"
+        );
+    }
+    let request = &requests[0];
+    // The person's prompt is the window's first message: the model sees it numbered.
+    assert!(
+        request.contains("§1§ FIRST_TURN"),
+        "the model didn't see the prompt with its tag: {request}"
+    );
+
+    let core = crate::runner::Binding {
+        identity: subc_protocol::BindIdentity::new("pi", &session),
+        principal: Some(subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        }),
+        stamp: Some(subc_protocol::scope::ScopeStamp::new(
+            subc_protocol::Principal::Reserved {
+                module_id: "core".into(),
+            },
+            "pi-head-test",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        )),
+        role_versions: None,
+    };
+    let plan = head_plan(true, true);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    let adopt = serde_json::to_vec(&json!({"method": "session.adopt",
+        "params": {"send_id": format!("adopt:{identity}"), "plan": plan}}))
+    .unwrap();
+    f.endpoint
+        .runner
+        .dispatch(&core, &adopt)
+        .await
+        .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    let read = serde_json::from_str::<Value>(&runner_read(&f.endpoint.runner, &core).await)
+        .unwrap_or_else(|error| panic!("session.read: {error}"));
+    eprintln!("pi compaction test: read {read}");
+    let tagged = read["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("session.read has no messages: {read}"))
+        .iter()
+        .find(|entry| entry.to_string().contains("FIRST_TURN"))
+        .unwrap_or_else(|| panic!("session.read lacks the prompt: {read}"));
+    assert_eq!(
+        tagged["tags"][0]["tag"], "§1§",
+        "session.read numbers the prompt differently from the model: {tagged}"
+    );
+    // The same tag resolves to the prompt (llm-runner `tags`).
+    let resolve =
+        serde_json::to_vec(&json!({"method": "session.resolve", "params": {"tag": "§1§"}}))
+            .unwrap();
+    let resolved = f
+        .endpoint
+        .runner
+        .dispatch(&core, &resolve)
+        .await
+        .unwrap_or_else(|refusal| panic!("session.resolve refused: {refusal:?}"));
+    assert!(
+        resolved.contains("FIRST_TURN"),
+        "tag 1 doesn't resolve to the prompt: {resolved}"
+    );
 }

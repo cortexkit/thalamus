@@ -432,6 +432,18 @@ pub(crate) fn render(plan: &Plan) -> Result<Vec<ShimEdit>, &'static str> {
     Ok(out)
 }
 
+/// One part of a served Pi row, by its block key, as numbering classifies it (a tool
+/// result's carrier block stands for the whole result): its content, and the block
+/// itself for a part with no exposed text.
+pub(crate) fn part_content(row: &Value, key: &str, tag_rendered: bool) -> Option<(Content, Value)> {
+    let parts = row_parts(&exposed(row, tag_rendered));
+    let index = parts.iter().position(|(at, _)| at == key)?;
+    let content = contents(role(row).unwrap_or_default(), &parts)
+        .into_iter()
+        .nth(index)?;
+    Some((content, parts[index].1.clone()))
+}
+
 /// Only assistant text written by a tag-rendering run is cleaned. Pi keeps its
 /// signatures and all other metadata beside that text unchanged.
 pub(crate) fn exposed(row: &Value, tag_rendered: bool) -> Value {

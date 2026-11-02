@@ -187,6 +187,9 @@ export function createHeadConnector({
     ride: (payload) => route("ride", payload),
     hold: (payload) => route("hold", payload),
     events: (payload) => route("events", payload),
+    // The module's current window state for this session: its lineage, view and
+    // whether a promised view is still pending. Opening runs a due Setup first.
+    window: (payload) => route("open", payload),
     // Answers whether this claim or a withdrawal won a pushed delivery or interrupt.
     claim: (payload) => routePath("/pi/push/claim", payload),
     // Reports the entry Pi stored a claimed delivery as.

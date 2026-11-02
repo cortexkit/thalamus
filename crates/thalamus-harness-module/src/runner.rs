@@ -57,6 +57,9 @@ mod system_tests;
 mod test_steps;
 #[cfg(test)]
 mod tests;
+/// The stand-in compaction provider and notice bus, for tests outside the runner.
+#[cfg(test)]
+pub(crate) use tests::compaction_tests as test_compaction;
 #[cfg(test)]
 pub(crate) use tests::fakes as test_fakes;
 #[cfg(test)]
@@ -305,6 +308,8 @@ pub const GROUPS_PI: &[&str] = &[
     // A steer joins the running turn: Pi takes it as a delivery its extension claims
     // and hands to Pi's model loop as a steer.
     groups::STEER,
+    // Each part's tag, as the extension renders it to the model and session.read serves it.
+    groups::TAGS,
 ];
 pub const OPS_PI: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -318,12 +323,12 @@ pub const OPS_PI: &[&str] = &[
     ops::SESSION_HEAD,
     ops::SESSION_HISTORY,
     ops::SESSION_SUBSCRIBE,
+    ops::SESSION_RESOLVE,
 ];
 
 /// Each Pi slice enables its groups here only after both halves are implemented.
 pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[
     (groups::COMPACTION, "H12/H13"),
-    (groups::TAGS, "H7a/H8b"),
     (groups::TAG_CHECKPOINT, "H8b/H12/H13"),
     (groups::MESSAGE_CHECKPOINT, "H12/H13"),
     (groups::SESSION_CHANGE, "H20a/H20b"),

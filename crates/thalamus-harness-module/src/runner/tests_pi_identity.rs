@@ -24,6 +24,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "live_ids",
         "message_senders",
         "steer",
+        "tags",
     ];
     assert_eq!(GROUPS_PI, declared);
     let mut capabilities: Vec<String> =
@@ -51,7 +52,6 @@ fn pi_describe_lists_exactly_the_head_groups() {
             .collect::<Vec<_>>(),
         [
             "compaction",
-            "tags",
             "tag_checkpoint",
             "message_checkpoint",
             "session_change",

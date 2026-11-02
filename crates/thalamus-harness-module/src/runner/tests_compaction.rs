@@ -25,7 +25,7 @@ mod model_capture_tests;
 /// (This whole file is test code; the attribute tells the shipped-slot audit so.)
 #[cfg(test)]
 #[derive(Default)]
-pub(super) struct Mc {
+pub(crate) struct Mc {
     pub calls: Mutex<Vec<Value>>,
     pub roots: Mutex<Vec<String>>,
     pub project_ids: Mutex<Vec<Option<String>>>,
@@ -138,7 +138,7 @@ impl Routes for McRoutes {
 /// A bus that records published notices, and can be made unavailable.
 #[cfg(test)]
 #[derive(Default)]
-pub(super) struct Bus {
+pub(crate) struct Bus {
     pub notices: Mutex<Vec<AdvanceNotice>>,
     pub down: AtomicBool,
 }
@@ -189,7 +189,7 @@ fn attach(f: &Fixture, mc: &Arc<Mc>, bus: &Arc<Bus>) {
     );
 }
 
-pub(super) fn attach_to_runner(
+pub(crate) fn attach_to_runner(
     runner: &Arc<Runner>,
     store: &Arc<cortexkit_store::SqliteStore>,
     clock: crate::runner::Clock,

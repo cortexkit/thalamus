@@ -1,7 +1,13 @@
+import { failure, within } from "../shim/deadline.mjs";
 import { digest } from "../shim/digest.mjs";
 import { ordinalMap, ordinalRanges } from "../shim/persist.mjs";
 import { createQueue } from "../shim/queue.mjs";
 import { cleanReply } from "./tags.mjs";
+
+// How long a model step waits for a view the module promised (`view_pending`) before
+// it is refused. The module holds a step for its due view as long.
+export const VIEW_PENDING_WAIT_MS = 30_000;
+const VIEW_PENDING_POLL_MS = 100;
 
 // These entries take ordinals even when their Pi projection has no parts.
 export function counted(entry) {
@@ -10,8 +16,11 @@ export function counted(entry) {
 
 // The client implements the shared queue's batch/chunk/probe interface. The
 // connector adapter supplies it; this module neither opens nor writes Pi files.
+// `open()` returns the module's current window state for the session, running a due
+// Setup first; a step uses it only while a promised view is still pending.
 export function createWindow({ client, initial, persist = () => {}, isOwnCompaction = () => false,
-  queueOptions = {}, renderer }) {
+  queueOptions = {}, renderer, open, now = Date.now,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
   let state = initial;
   let ranges = ordinalRanges(ordinalMap(initial.ordinals));
   let ordinals = ordinalMap(ranges);
@@ -190,8 +199,54 @@ export function createWindow({ client, initial, persist = () => {}, isOwnCompact
       ...(rendered ? { messages: rendered.messages } : {}) };
   }
 
+  // Acknowledgements extend the in-memory ranges only. Disk snapshots belong
+  // to control changes, never the per-step or per-message path.
+  function install(update) {
+    const lineage = update.lineage ?? state.lineage;
+    const changedLineage = lineage !== state.lineage;
+    const changed = changedLineage || Object.hasOwn(update, "view") || Object.hasOwn(update, "cut");
+    if (changedLineage || Object.hasOwn(update, "ordinals")) {
+      ranges = ordinalRanges(ordinalMap(update.ordinals));
+      ordinals = ordinalMap(ranges);
+    }
+    state = { ...state, ...update, lineage };
+    if (changedLineage) initialized = false;
+    queue.configure(state);
+    if (changed || Object.hasOwn(update, "render_tags") || Object.hasOwn(update, "checkpoint")) renderer?.install(state);
+    if (changed) persist({ ...state, ordinals: ranges.map(({ from, mids }) => ({ from, mids: [...mids] })) });
+  }
+
+  // Waits on `promise` until `deadline`; a wait past it refuses the step as an
+  // unapplied view.
+  function pending(promise, deadline) {
+    return within(promise, deadline, now).catch((error) => {
+      throw error?.code === "deadline" ? failure("view_due_unapplied") : error;
+    });
+  }
+
+  // A head that moved in holds none of its history in the module until a step's batch
+  // stores it, so the view its Setup named can't be applied before then: the module
+  // says so with `view_pending`. The step sends its batch, opens again until the view
+  // is applied, and renders that view, so the unreduced window never reaches the model.
+  // A view still pending at the deadline refuses the step.
+  async function settleView(result) {
+    if (!open) throw failure("view_due_unapplied");
+    const deadline = now() + VIEW_PENDING_WAIT_MS;
+    await pending(queue.idle(), deadline);
+    for (;;) {
+      const reply = await pending(open(), deadline);
+      install({ ...reply, view_pending: reply?.view_pending === true });
+      if (state.view_pending !== true) break;
+      if (now() >= deadline) throw failure("view_due_unapplied");
+      await sleep(VIEW_PENDING_POLL_MS);
+    }
+    return renderer?.context(ordinals)?.messages;
+  }
+
   return {
     context: (_event, manager) => handoff(manager, true),
+    viewPending: () => state.view_pending === true,
+    settleView,
     turnEnd: (_event, manager) => handoff(manager, false),
     startRun() { run = { rendered: false }; },
     messageStart({ message }) { if (message?.role === "assistant") writers.set(message, run); },
@@ -203,29 +258,14 @@ export function createWindow({ client, initial, persist = () => {}, isOwnCompact
     branchChanged() { branchChanged = true; },
     parentMid,
     queue,
-    // Acknowledgements extend the in-memory ranges only. Disk snapshots belong
-    // to control changes, never the per-step or per-message path.
-    install(update) {
-      const lineage = update.lineage ?? state.lineage;
-      const changedLineage = lineage !== state.lineage;
-      const changed = changedLineage || Object.hasOwn(update, "view") || Object.hasOwn(update, "cut");
-      if (changedLineage || Object.hasOwn(update, "ordinals")) {
-        ranges = ordinalRanges(ordinalMap(update.ordinals));
-        ordinals = ordinalMap(ranges);
-      }
-      state = { ...state, ...update, lineage };
-      if (changedLineage) initialized = false;
-      queue.configure(state);
-      if (changed || Object.hasOwn(update, "render_tags") || Object.hasOwn(update, "checkpoint")) renderer?.install(state);
-      if (changed) persist({ ...state, ordinals: ranges.map(({ from, mids }) => ({ from, mids: [...mids] })) });
-    },
+    install,
   };
 }
 
 // head.session(id) admits only attached sessions. The caller supplies a factory
 // that binds the opened connection to a shared-queue client; the transport
 // adapter owns those routes. Unattached sessions remain entirely unmanaged.
-export function registerWindow(pi, { head, create }) {
+export function registerWindow(pi, { head, create, onError = () => {} }) {
   const windows = new Map();
   function active(ctx) {
     const sessionID = ctx.sessionManager.getSessionId();
@@ -238,9 +278,30 @@ export function registerWindow(pi, { head, create }) {
     }
     return windows.get(sessionID).window;
   }
+  // Pi logs a context handler's error and sends the history unmodified, so a step this
+  // window can't render is refused by aborting it: the request never goes out. The
+  // empty list keeps history out of it should the abort come too late. The person sees
+  // the refusal's fixed code, never an error's text.
+  // A step with no view pending stays synchronous: steady-state steps never wait.
   pi.on("context", (event, ctx) => {
-    const result = active(ctx)?.context(event, ctx.sessionManager);
-    if (result?.messages) return { messages: result.messages };
+    const window = active(ctx);
+    if (!window) return undefined;
+    const refuse = (error) => {
+      onError(error);
+      ctx.abort();
+      const code = typeof error?.code === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(error.code) ? ` (${error.code})` : "";
+      ctx.ui?.notify?.(`Thalamus refused this model step${code}; nothing was sent to the model.`, "error");
+      return { messages: [] };
+    };
+    let result;
+    try {
+      result = window.context(event, ctx.sessionManager);
+    } catch (error) {
+      return refuse(error);
+    }
+    const reply = (messages) => (messages ? { messages } : undefined);
+    if (!window.viewPending()) return reply(result.messages);
+    return window.settleView(result).then(reply, refuse);
   });
   pi.on("turn_end", (event, ctx) => { active(ctx)?.turnEnd(event, ctx.sessionManager); });
   pi.on("agent_start", (_event, ctx) => { active(ctx)?.startRun(); });

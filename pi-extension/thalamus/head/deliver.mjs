@@ -202,7 +202,7 @@ export function registerDeliveries(pi, { head, create, subscribe, onError = () =
   for (const name of ["session_start", "context", "turn_end", "agent_start", "message_start", "message_end", "session_tree"]) {
     pi.on(name, (_event, ctx) => { context = ctx; active(ctx); });
   }
-  const windows = registerWindow(pi, { head, create: () => active(context) });
+  const windows = registerWindow(pi, { head, create: () => active(context), onError });
   pi.on("agent_start", (_event, ctx) => active(ctx)?.deliveries.started(ctx));
   pi.on("agent_settled", (_event, ctx) => { active(ctx)?.deliveries.settled(ctx).catch(onError); });
   pi.on("session_shutdown", (_event, ctx) => { sessions.delete(ctx.sessionManager.getSessionId()); });
