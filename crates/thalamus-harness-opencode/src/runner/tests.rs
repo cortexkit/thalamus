@@ -436,6 +436,7 @@ impl Fixture {
             class,
             origin,
             text: "<notice>exact\0bytes\ncafé 🧭\n</notice>".into(),
+            template: None,
             caller: DeliveryCaller::Core,
             hold_limit: None,
         }

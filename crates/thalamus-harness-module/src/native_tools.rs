@@ -1056,6 +1056,7 @@ pub fn notice_request(
         class: DeliveryClass::Steer,
         origin: DeliveryOrigin::SystemNotice,
         text: format!("<system_notice provider=\"{module_id}\">{push}</system_notice>"),
+        template: None,
         caller: DeliveryCaller::Provider {
             provider: ProviderId(module_id.into()),
             delivery_id: key,

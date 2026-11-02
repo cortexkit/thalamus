@@ -72,6 +72,11 @@ pub struct DeliveryRequest {
     pub class: DeliveryClass,
     pub origin: DeliveryOrigin,
     pub text: String,
+    /// The id of the plan template `text` was rendered from, if any. A host that stores
+    /// template text in its own form (Pi stores it as an extension message) delivers it
+    /// that way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
     pub caller: DeliveryCaller,
     pub hold_limit: Option<HoldLimit>,
 }

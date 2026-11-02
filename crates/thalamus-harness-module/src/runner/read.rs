@@ -106,7 +106,7 @@ fn pi_row(raw: Box<RawValue>, value: &Value) -> Row {
     let content = message["content"].as_array().cloned().unwrap_or_default();
     Row {
         id: value["id"].as_str().unwrap_or_default().to_owned(),
-        role: crate::compaction::pi::role(value)
+        role: crate::compaction::pi::model_role(value)
             .unwrap_or_default()
             .to_owned(),
         parent: None,

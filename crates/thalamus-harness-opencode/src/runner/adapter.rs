@@ -306,6 +306,7 @@ impl Adapter for Runner {
                     session: session.id.clone(),
                     class,
                     text: text.into(),
+                    template: None,
                     origin,
                     caller: DeliveryCaller::Core,
                     hold_limit: None,

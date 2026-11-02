@@ -24,8 +24,10 @@ fn check_served(row: &Value, ordinal: u64, expected_count: usize) {
     let codec = for_profile("pi").unwrap();
     let decoded = codec.decode(row);
     assert_eq!(decoded.mid, row["id"].as_str());
+    // The stored role is the one the model sees; display rows keep Pi's own role.
+    assert_eq!(decoded.role, model_role(row));
     assert_eq!(
-        decoded.role,
+        role(row),
         Some(
             cortexkit_role_llm_runner::display::pi(row, None)
                 .unwrap()

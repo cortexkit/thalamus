@@ -46,6 +46,7 @@ fn request(session: &SessionId, id: &str) -> DeliveryRequest {
         class: DeliveryClass::Steer,
         origin: DeliveryOrigin::Person,
         text: format!("exact text for {id}\0\n"),
+        template: None,
         caller: DeliveryCaller::Core,
         hold_limit: None,
     }

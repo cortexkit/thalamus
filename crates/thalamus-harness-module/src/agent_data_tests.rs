@@ -91,6 +91,7 @@ impl Fixture {
                     class: DeliveryClass::Queue,
                     origin: DeliveryOrigin::Person,
                     text: "exact text".into(),
+                    template: None,
                     caller: DeliveryCaller::Core,
                     hold_limit: None,
                 },
@@ -173,6 +174,7 @@ fn large_snapshot(source: &Fixture) {
                 class: DeliveryClass::Queue,
                 origin: DeliveryOrigin::Person,
                 text: "x".repeat(2 * crate::engram_door::PAYLOAD_CAP + 127),
+                template: None,
                 caller: DeliveryCaller::Core,
                 hold_limit: None,
             },
@@ -611,6 +613,7 @@ fn release_enforces_and_hides_source_and_abort_unfreezes() {
                 class: DeliveryClass::Queue,
                 origin: DeliveryOrigin::Person,
                 text: "late".into(),
+                template: None,
                 caller: DeliveryCaller::Core,
                 hold_limit: None
             },

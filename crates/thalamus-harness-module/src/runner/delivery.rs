@@ -13,6 +13,11 @@ pub(crate) struct OrderedSend {
     pub dedupe_key: Option<String>,
     pub expires_at_ms: Option<u64>,
     pub landed_as: Option<Mode>,
+    /// The id of the plan template the send's text was rendered from. A host that
+    /// stores template text in its own form (Pi stores it as an extension message)
+    /// delivers it that way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
     /// Set once the send went out with a tool result: which result carried it and the
     /// exact bytes appended to it, replayed on every later request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,15 +107,16 @@ pub(super) fn request(object: &Map<String, Value>) -> Result<SendRequest, Refusa
 }
 
 /// `numbering` answers the tag numbers the session's next model request shows; it is
-/// asked only when the send uses a template. `groups` are the capability groups this
-/// runner declares.
+/// asked only when the send uses a template. `mode` names the runner, whose groups and
+/// delivery modes the send is checked against.
 pub(super) fn prepare(
     binding: &Binding,
     session: Option<&SessionRecord>,
     request: &SendRequest,
-    groups: &[&str],
+    mode: crate::config::ModuleMode,
     numbering: impl FnOnce() -> Result<Option<Arc<Numbering>>, Refusal>,
 ) -> Result<(String, String, Option<OrderedSend>), Refusal> {
+    let groups = super::groups_for(mode);
     let caller = sender(binding)?;
     let plan_senders = match session {
         Some(session) => session.senders.clone(),
@@ -168,15 +174,17 @@ pub(super) fn prepare(
         modes,
         dedupe_key,
         expires_at_ms,
+        template,
         ..
     }) = list
     {
-        check_declared(&modes, &describe_contract(host::RunLimitSupport::default()))?;
+        check_declared(&modes, &super::delivery_describe(mode))?;
         Some(OrderedSend {
             modes,
             sender: caller,
             dedupe_key,
             expires_at_ms,
+            template: template.map(|template| template.id),
             landed_as: None,
             tool_result: None,
             staged: false,
@@ -226,7 +234,12 @@ impl Runner {
 /// The first mode of the send's list possible at this boundary. `tool_due` says a tool
 /// result is about to be sent for the first time; `tool_result` lands at the model
 /// step that sends it, never here.
-pub(super) fn choose(ordered: &OrderedSend, busy: bool, tool_due: bool) -> Option<Mode> {
+pub(super) fn choose(
+    ordered: &OrderedSend,
+    busy: bool,
+    tool_due: bool,
+    mode: crate::config::ModuleMode,
+) -> Option<Mode> {
     let mut boundary = if busy {
         Boundary::default().with_run_in_progress()
     } else {
@@ -236,10 +249,7 @@ pub(super) fn choose(ordered: &OrderedSend, busy: bool, tool_due: bool) -> Optio
         boundary = boundary.with_tool_result();
     }
     order::choose(
-        &declared_modes(
-            &ordered.modes,
-            &describe_contract(host::RunLimitSupport::default()),
-        ),
+        &declared_modes(&ordered.modes, &super::delivery_describe(mode)),
         &boundary,
     )
 }
@@ -277,6 +287,8 @@ pub(super) fn validate_senders(
     plan: &Map<String, Value>,
     groups: &[&str],
 ) -> Result<Vec<PlanSender>, Refusal> {
+    // A plan may name senders only on a runner that declares `delivery_order`.
+    order::check_plan(plan, groups).map_err(Refusal::invalid)?;
     // Before the ordinary check, so a refusal names the particular `succeeds` member.
     cortexkit_role_llm_runner::sender_succession::check_plan(plan, groups)
         .map_err(Refusal::invalid)?;

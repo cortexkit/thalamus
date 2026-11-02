@@ -7,14 +7,22 @@ struct Source {
     calls: AtomicUsize,
     compaction: AtomicBool,
     render_tags: AtomicBool,
-    /// Whether the plan names `stopper` as a sender allowed to interrupt.
-    stopper: AtomicBool,
+    /// Whether the plan names senders (see `head_plan`).
+    senders: AtomicBool,
+}
+
+/// The template the plan gives `notifier`.
+fn note_template() -> cortexkit_role_llm_runner::delivery_order::Template {
+    serde_json::from_value(json!({"id": "note", "text": "NOTE {n}",
+        "slots": {"n": {"type": "integer", "min": 1, "max": 9}}}))
+    .unwrap()
 }
 
 /// The plan core answers at attach: the Broca worker fixture, naming Magic Context
-/// and rendering tags when asked to, and naming `stopper` as a sender allowed to
-/// interrupt, as an app's Stop is.
-fn head_plan(compaction: bool, render_tags: bool, stopper: bool) -> Value {
+/// and rendering tags when asked to. With `senders` it also names `stopper`, a sender
+/// allowed to interrupt as an app's Stop is, and `notifier`, a sender allowed to start
+/// a run with the `note` template.
+fn head_plan(compaction: bool, render_tags: bool, senders: bool) -> Value {
     let mut plan: Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/fetch-plan-v1/broca-worker.json"
     ))
@@ -25,12 +33,14 @@ fn head_plan(compaction: bool, render_tags: bool, stopper: bool) -> Value {
     if render_tags {
         plan["render_tags"] = json!(true);
     }
-    if stopper {
-        plan["senders"] =
-            json!([
-                cortexkit_role_llm_runner::delivery_order::PlanSender::new("stopper")
-                    .with_interrupt()
-            ]);
+    if senders {
+        use cortexkit_role_llm_runner::delivery_order::PlanSender;
+        plan["senders"] = json!([
+            PlanSender::new("stopper").with_interrupt(),
+            PlanSender::new("notifier")
+                .with_idle_start()
+                .with_templates(vec![note_template()]),
+        ]);
     }
     plan
 }
@@ -44,7 +54,7 @@ impl HeadPlanSource for Source {
         let plan = head_plan(
             self.compaction.load(Ordering::SeqCst),
             self.render_tags.load(Ordering::SeqCst),
-            self.stopper.load(Ordering::SeqCst),
+            self.senders.load(Ordering::SeqCst),
         );
         Ok(HeadPlan {
             plan: plan.as_object().unwrap().clone(),
@@ -89,7 +99,7 @@ fn fixture() -> Fixture {
         calls: AtomicUsize::new(0),
         compaction: AtomicBool::new(false),
         render_tags: AtomicBool::new(false),
-        stopper: AtomicBool::new(false),
+        senders: AtomicBool::new(false),
     });
     let health = Arc::new(crate::health::Health::default());
     let endpoint = Endpoint::new(
@@ -759,6 +769,7 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
             class: thalamus_harness::contract::DeliveryClass::Queue,
             origin: thalamus_harness::contract::DeliveryOrigin::Person,
             text: "DELIVERED_TURN".into(),
+            template: None,
             caller: thalamus_harness::ledger::DeliveryCaller::Core,
             hold_limit: None,
         },
@@ -1688,7 +1699,7 @@ async fn call_as(
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn a_plan_named_sender_stops_a_running_pi_turn() {
     let f = fixture();
-    f.source.stopper.store(true, Ordering::SeqCst);
+    f.source.senders.store(true, Ordering::SeqCst);
     let mut pi = start_real_pi(&f).await;
     let port = pi.port;
     let session = pi.session.clone();
@@ -1814,4 +1825,174 @@ async fn a_plan_named_sender_stops_a_running_pi_turn() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert_eq!(status["state"], "completed", "{status}");
+}
+
+/// Sends `params` as `binding` and re-sends the same send until it has gone out. A
+/// send waiting for its boundary answers `pending`; once it goes out, a re-send answers
+/// how, naming its run.
+async fn went_out(
+    runner: &crate::runner::Runner,
+    binding: &crate::runner::Binding,
+    params: &Value,
+) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let reply = call_as(runner, binding, "session.send", params.clone())
+            .await
+            .unwrap_or_else(|refusal| panic!("session.send refused: {refusal:?}"));
+        if reply["state"] != "pending" {
+            return reply;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the send never went out: {reply}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Follows run `run_id` as `binding` until it leaves `pending` and `active`.
+async fn run_end(
+    runner: &crate::runner::Runner,
+    binding: &crate::runner::Binding,
+    run_id: &Value,
+) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = call_as(runner, binding, "run.status", json!({"run_id": run_id}))
+            .await
+            .unwrap_or_else(|refusal| panic!("run.status refused: {refusal:?}"));
+        if status["state"] != "active" && status["state"] != "pending" {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "the run never ended: {status}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Ordered delivery on a Pi head (runner contract `delivery_order`), from a sender the
+/// plan names. A list Pi can't take is refused at once; a template send that may start
+/// a run starts one and is stored as Pi's extension message named by the template; a
+/// steer list waits while Pi is idle and starts nothing; a later send with the same
+/// dedupe key replaces it; an expired send never goes out; core's next turn takes the
+/// waiting steer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn a_plan_named_sender_delivers_ordered_and_template_sends() {
+    let f = fixture();
+    f.source.senders.store(true, Ordering::SeqCst);
+    let pi = start_real_pi(&f).await;
+    let port = pi.port;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let notifier = head_binding(&session, "notifier");
+    let plan = head_plan(false, false, true);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    let send = |params: Value| call_as(&runner, &notifier, "session.send", params);
+
+    // Pi takes neither tool_result nor turn_system.
+    let refusal = send(json!({"send_id": "tool-only", "prompt": "x", "delivery": ["tool_result"]}))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "delivery_unsupported", "{refusal:?}");
+
+    // A template send that may start a run starts one.
+    let digest = cortexkit_role_llm_runner::delivery_order::template_digest(&note_template());
+    let note = json!({"send_id": "note-1", "delivery": ["idle_start"],
+        "template": {"id": "note", "digest": digest, "slots": {"n": 3}}});
+    let started = went_out(&runner, &notifier, &note).await;
+    eprintln!("pi delivery test: template send went out {started}");
+    let status = run_end(&runner, &core, &started["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(
+        captures(port)
+            .iter()
+            .any(|capture| capture["body"].to_string().contains("NOTE 3")),
+        "the template's text never reached the model"
+    );
+    let journal: String = walkdir_files(&pi.root.path().join("sessions"))
+        .into_iter()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
+    let stored = journal
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|entry| entry["type"] == "custom_message")
+        .unwrap_or_else(|| panic!("no extension message in Pi's journal: {journal}"));
+    assert_eq!(stored["customType"], "cortexkit:note", "{stored}");
+    assert_eq!(stored["content"], "NOTE 3", "{stored}");
+    let again = send(note).await.unwrap();
+    eprintln!("pi delivery test: template send after delivery {again}");
+    assert_ne!(again["state"], "pending", "{again}");
+
+    // A steer list waits while Pi is idle, starting nothing, and a later send with the
+    // same dedupe key replaces it.
+    let requests = captures(port).len();
+    let waiting = json!({"send_id": "steer-1", "prompt": "WAITING_STEER",
+        "delivery": ["steer"], "dedupe_key": "k"});
+    let first = send(waiting.clone()).await.unwrap();
+    assert_eq!(first["state"], "pending", "{first}");
+    let replacing = json!({"send_id": "steer-2", "prompt": "REPLACING_STEER",
+        "delivery": ["steer"], "dedupe_key": "k"});
+    send(replacing.clone()).await.unwrap();
+    let superseded = send(waiting).await.unwrap();
+    assert_eq!(superseded["state"], "superseded", "{superseded}");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let expired = json!({"send_id": "steer-3", "prompt": "EXPIRED_STEER",
+        "delivery": ["steer"], "expires_at_ms": now_ms - 1});
+    send(expired.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        captures(port).len(),
+        requests,
+        "a steer list started a run on an idle head"
+    );
+
+    // Core's next turn takes the waiting steer.
+    let turn = went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "core-turn", "prompt": "CORE_TURN SLOW_TURN",
+            "model": {"provider": "probe", "model": "probe"}}),
+    )
+    .await;
+    eprintln!("pi delivery test: core's turn went out {turn}");
+    let status = run_end(&runner, &core, &turn["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let seen: String = captures(port)
+        .iter()
+        .map(|capture| capture["body"].to_string())
+        .collect();
+    assert!(
+        seen.contains("REPLACING_STEER"),
+        "the waiting steer never reached the model"
+    );
+    assert!(
+        !seen.contains("WAITING_STEER"),
+        "the replaced steer reached the model"
+    );
+    assert!(
+        !seen.contains("EXPIRED_STEER"),
+        "the expired steer reached the model"
+    );
+    // The steer went out with a model step of core's run: its receipt names that step's
+    // stored row.
+    let delivered = send(replacing).await.unwrap();
+    eprintln!("pi delivery test: steer after core's turn {delivered}");
+    assert_eq!(delivered["delivered"]["as"], "step", "{delivered}");
+    assert!(delivered["delivered"]["ref"].is_string(), "{delivered}");
+    let dropped = send(expired).await.unwrap();
+    assert_eq!(dropped["state"], "expired", "{dropped}");
 }

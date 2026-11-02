@@ -46,6 +46,9 @@ export function createDeliveries({ pi, handoff, confirmPush, confirmInterrupt, o
       // Only the steer FIFO is used during a run. A queued next-turn send stays
       // withdrawable at the module until settled, then starts its own idle run.
       if (running && request.class !== "steer") continue;
+      // A steer never starts a run: it waits for one. If the run it was meant for ended,
+      // the module takes it back and the offer is withdrawn.
+      if (!running && request.class === "steer") continue;
       const mode = running ? { deliverAs: "steer" } : undefined;
       item.status = "claiming";
       let winner;
@@ -62,7 +65,12 @@ export function createDeliveries({ pi, handoff, confirmPush, confirmInterrupt, o
       // Pi's extension API returns void, not a promise for completion of a run.
       // Catch asynchronous failures too, without waiting inside a Pi hook.
       try {
-        const sent = mode ? pi.sendUserMessage(request.text, mode) : pi.sendUserMessage(request.text);
+        // Text rendered from a plan template is stored as Pi's own extension message,
+        // named by the template, which Pi sends to the model as user text.
+        const sent = request.template
+          ? pi.sendMessage({ customType: templateType(request.template), content: request.text, display: true },
+            mode ?? { triggerTurn: true })
+          : mode ? pi.sendUserMessage(request.text, mode) : pi.sendUserMessage(request.text);
         if (sent?.then) sent.catch(onError);
       } catch (error) { onError(error); }
     }
@@ -91,7 +99,8 @@ export function createDeliveries({ pi, handoff, confirmPush, confirmInterrupt, o
         if (offers.has(push.id)) continue;
         if (push.kind !== "interrupt" && push.kind !== "deliver") continue;
         if (push.kind === "deliver" && (push.request?.delivery_id !== push.id ||
-            !["steer", "queue"].includes(push.request.class) || typeof push.request.text !== "string")) {
+            !["steer", "queue"].includes(push.request.class) || typeof push.request.text !== "string" ||
+            (push.request.template !== undefined && (typeof push.request.template !== "string" || !push.request.template)))) {
           throw new Error("invalid_delivery_push");
         }
         offers.set(push.id, { push, status: "offered" });
@@ -109,8 +118,14 @@ export function createDeliveries({ pi, handoff, confirmPush, confirmInterrupt, o
       // user message after its message_end handlers, before the context walk.
       const positions = new Map(entries.map((entry, index) => [entry.id, index]));
       for (const [index, entry] of entries.entries()) {
-        if (entry.message?.role !== "user" || matched.has(entry.id) || !pending.length) continue;
+        if (matched.has(entry.id) || !pending.length) continue;
         const item = pending[0];
+        // A template send lands as its extension message, any other as a user message.
+        const template = item.push.request.template;
+        const lands = template
+          ? entry.type === "custom_message" && entry.customType === templateType(template)
+          : entry.message?.role === "user";
+        if (!lands) continue;
         if ((positions.get(item.anchor) ?? -1) >= index) continue;
         pending.shift();
         matched.add(entry.id);
@@ -133,6 +148,11 @@ export function createDeliveries({ pi, handoff, confirmPush, confirmInterrupt, o
     flush: () => work,
     close() { closed = true; },
   };
+}
+
+// The custom message type a template send is stored under.
+function templateType(template) {
+  return `cortexkit:${template}`;
 }
 
 function countedLeaf(manager) {

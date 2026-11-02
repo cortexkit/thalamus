@@ -73,6 +73,20 @@ pub struct OpenRequest {
     /// and the session's first open starts numbering at it.
     #[serde(default)]
     pub moved_checkpoint: Option<serde_json::Value>,
+    /// Whether Pi's loop is idle or running when the extension attaches. Pi has no
+    /// status API the module can read, and the extension otherwise reports only when
+    /// its loop starts or settles, so without this the state stays unknown until the
+    /// first turn, and a send waiting for an idle head never goes out.
+    #[serde(default)]
+    pub loop_state: Option<LoopState>,
+}
+
+/// Pi's loop state as the extension reports it.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LoopState {
+    Idle,
+    Busy,
 }
 
 impl OpenRequest {
@@ -518,6 +532,12 @@ impl Host for PiHeadHost {
     /// reserved: it goes to the extension as a push, like any delivery.
     fn steer_handoff(&self) -> crate::runner::host::SteerHandoff {
         crate::runner::host::SteerHandoff::Delivered
+    }
+
+    /// The extension reports a landing once the model step that carried the entry is
+    /// under way (`step.included_through_mid`), never on the write alone.
+    fn landing_proves_step(&self) -> bool {
+        true
     }
 
     async fn prepare_ids(

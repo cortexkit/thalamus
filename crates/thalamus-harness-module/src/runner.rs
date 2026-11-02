@@ -317,11 +317,16 @@ pub const GROUPS_PI: &[&str] = &[
     groups::TAG_CHECKPOINT,
     groups::MESSAGE_CHECKPOINT,
     // A run is cancelled by pushing an interrupt the extension applies by aborting Pi's
-    // turn. A sender the plan names with `interrupt` can already cancel the same way (an
-    // app's Stop), but the contract lets a runner declare that only with
-    // `delivery_order`, which Pi doesn't declare yet.
+    // turn, by its owner or by a sender the plan names with `interrupt` (an app's Stop).
     groups::RUN_CANCEL,
+    groups::RUN_CANCEL_BY_INTERRUPT,
+    // Plan-named senders, plan templates and ordered delivery lists, narrowed to
+    // `steer` and `idle_start` (`PI_DELIVERY_MODES`): Pi's extension can neither carry
+    // a send with a tool result nor send turn-scoped system text.
+    groups::DELIVERY_ORDER,
 ];
+/// The delivery list modes Pi heads take (runner contract `delivery_order_modes`).
+const PI_DELIVERY_MODES: &[&str] = &["steer", "idle_start"];
 pub const OPS_PI: &[&str] = &[
     ops::ROLE_DESCRIBE,
     ops::SESSION_BASELINE,
@@ -341,7 +346,6 @@ pub const OPS_PI: &[&str] = &[
 /// Each Pi slice enables its groups here only after both halves are implemented.
 pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[
     (groups::SESSION_CHANGE, "H20a/H20b"),
-    (groups::RUN_CANCEL_BY_INTERRUPT, "needs delivery_order"),
     (groups::INTERRUPT, "H9a/H14"),
 ];
 
@@ -365,20 +369,34 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
 }
 
 pub fn describe_pi() -> Value {
-    serde_json::to_value(
-        cortexkit_role_llm_runner::describe::RoleDescribe::new(
-            vec![Major::new(
-                cortexkit_role_llm_runner::PROVIDES,
-                OPS_PI.iter().map(|op| (*op).to_owned()).collect(),
-                "alpha",
-            )],
-            env!("CARGO_PKG_VERSION"),
-        )
-        .with_capabilities(GROUPS_PI.iter().map(|g| (*g).to_owned()).collect())
-        .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
-        .with_session_capabilities_from(groups::source::ADMISSION),
+    serde_json::to_value(describe_pi_contract()).expect("Pi role.describe is JSON")
+}
+
+fn describe_pi_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {
+    cortexkit_role_llm_runner::describe::RoleDescribe::new(
+        vec![Major::new(
+            cortexkit_role_llm_runner::PROVIDES,
+            OPS_PI.iter().map(|op| (*op).to_owned()).collect(),
+            "alpha",
+        )],
+        env!("CARGO_PKG_VERSION"),
     )
-    .expect("Pi role.describe is JSON")
+    .with_capabilities(GROUPS_PI.iter().map(|g| (*g).to_owned()).collect())
+    .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
+    .with_session_capabilities_from(groups::source::ADMISSION)
+    .with_delivery_order_modes(PI_DELIVERY_MODES.iter().map(|m| (*m).to_owned()).collect())
+}
+
+/// The description send admission checks a delivery list against in `mode`: which
+/// delivery modes the runner takes.
+pub(crate) fn delivery_describe(
+    mode: crate::config::ModuleMode,
+) -> cortexkit_role_llm_runner::describe::RoleDescribe {
+    if mode == crate::config::ModuleMode::PiHeads {
+        describe_pi_contract()
+    } else {
+        describe_contract(host::RunLimitSupport::default())
+    }
 }
 
 /// Recognized role methods that must get a role refusal, not another management

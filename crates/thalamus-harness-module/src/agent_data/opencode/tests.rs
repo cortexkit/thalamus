@@ -254,6 +254,7 @@ async fn full_participant_root_child_round_trip_and_release() {
                     class: DeliveryClass::Queue,
                     origin: DeliveryOrigin::Person,
                     text: "exact ledger text".into(),
+                    template: None,
                     caller: DeliveryCaller::Core,
                     hold_limit: None,
                 },

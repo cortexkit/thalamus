@@ -2278,6 +2278,7 @@ fn ledger_request(
         class: DeliveryClass::Steer,
         origin: DeliveryOrigin::SystemNotice,
         text: "<system_notice provider=\"aft\">{}</system_notice>".into(),
+        template: None,
         caller,
         hold_limit: None,
     }

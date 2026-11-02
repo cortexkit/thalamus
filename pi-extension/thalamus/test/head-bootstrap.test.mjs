@@ -51,7 +51,8 @@ function fixture({ version = "1.3.0", settings = safe(), tools = [], commands = 
   const ctx = { cwd: "/project", model: { provider: "test", id: "test-model", api: "test-api", contextWindow: 100_000, maxTokens: 16_000 },
     sessionManager: { getSessionId: () => "person-session", getSessionFile: () => "/project/person-session.jsonl",
       getLeafId: () => null, getEntry: () => undefined },
-    ui: { notify: (message, level) => notices.push({ message, level }) }, abort: () => { aborts++; } };
+    ui: { notify: (message, level) => notices.push({ message, level }) }, abort: () => { aborts++; },
+    isIdle: () => true };
   const initial = { lineage: "head-lineage", first_ordinal: 0, system_text: "core's project plan", tools: [] };
   const options = { readVersion: async () => { if (readError) throw readError; return version; }, connect: () => {
     connections++;
@@ -82,7 +83,8 @@ test("supported_versions_attach_with_project_metadata_without_persona", async ()
     const f = fixture({ version });
     await Promise.all([f.start(), f.start()]);
     assert.deepEqual(f.opens, [{ session_id: "person-session", session_file: "/project/person-session.jsonl", cwd: "/project",
-      pi_version: version, newest_compaction: null, moved_checkpoint: null, model: { provider: "test", id: "test-model", api: "test-api", context_window: 100_000, max_output_tokens: 16_000 } }]);
+      pi_version: version, newest_compaction: null, moved_checkpoint: null, model: { provider: "test", id: "test-model", api: "test-api", context_window: 100_000, max_output_tokens: 16_000 },
+      loop_state: "idle" }]);
     assert.equal(f.head.session("person-session").initial, f.initial);
     assert.equal(f.connections(), 1);
     assert.equal(f.notices.length, 0);

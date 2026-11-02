@@ -18,6 +18,17 @@ pub(crate) fn role(row: &Value) -> Option<&str> {
     }
 }
 
+/// The role a Pi row has in a model request. Pi sends an extension message, a branch
+/// summary and a shell run to the model as user text (its `convertToLlm`), so run
+/// tracking treats each as user input: a template send stored as an extension message
+/// is the prompt its run answers.
+pub(crate) fn model_role(row: &Value) -> Option<&str> {
+    match role(row)? {
+        "custom" | "branchSummary" | "bashExecution" => Some("user"),
+        other => Some(other),
+    }
+}
+
 /// The model-visible content the contract synthesizes for a shell run or a branch
 /// summary, from the served row. The row is already edited; edits belong to ingest.
 pub(crate) fn synthesized_content(row: &Value) -> Result<Value, String> {

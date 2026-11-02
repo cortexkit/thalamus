@@ -110,6 +110,13 @@ pub trait Host: Send + Sync {
     fn steer_handoff(&self) -> SteerHandoff {
         SteerHandoff::Staged
     }
+    /// Whether this host reports a delivery as landed only once a model step has
+    /// carried it. When it doesn't (OpenCode records a landing when the message is
+    /// written, perhaps while a tool call is held), a landed steer is final only after
+    /// a step reports carrying it.
+    fn landing_proves_step(&self) -> bool {
+        false
+    }
     async fn model_input(
         &self,
         _key: &str,

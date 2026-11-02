@@ -9,6 +9,7 @@ fn request(id: &str) -> DeliveryRequest {
         class: DeliveryClass::Steer,
         origin: DeliveryOrigin::SystemNotice,
         text: "exact\0text\n".into(),
+        template: None,
         caller: DeliveryCaller::Core,
         hold_limit: None,
     }
@@ -969,6 +970,7 @@ fn callback_rows_an_older_build_wrote_are_left_untouched() {
 
 fn provider_request(id: &str) -> DeliveryRequest {
     DeliveryRequest {
+        template: None,
         caller: DeliveryCaller::Provider {
             provider: ProviderId("aft".into()),
             delivery_id: "bash-completed".into(),
@@ -1004,6 +1006,7 @@ fn provider_targets_require_the_exact_durable_provider_session_scope() {
     let mut wrong_session = provider_request("wrong-session");
     wrong_session.session = SessionId("other".into());
     let wrong_provider = DeliveryRequest {
+        template: None,
         caller: DeliveryCaller::Provider {
             provider: ProviderId("mc".into()),
             delivery_id: "notice".into(),
@@ -1012,6 +1015,7 @@ fn provider_targets_require_the_exact_durable_provider_session_scope() {
         ..request("wrong-provider")
     };
     let wrong_scope = DeliveryRequest {
+        template: None,
         caller: DeliveryCaller::Provider {
             provider: ProviderId("aft".into()),
             delivery_id: "notice".into(),

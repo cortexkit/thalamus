@@ -225,10 +225,11 @@ impl Runner {
                 record
             }
         };
+        let native = thalamus_harness::contract::SessionId(request.session_id.clone());
         host.attach(
             &record.key,
             &reference,
-            thalamus_harness::contract::SessionId(request.session_id.clone()),
+            native.clone(),
             request.model.clone(),
         )
         .map_err(|_| {
@@ -238,6 +239,14 @@ impl Runner {
                 None,
             )
         })?;
+        if let Some(loop_state) = request.loop_state {
+            let state = match loop_state {
+                crate::pi_head::LoopState::Idle => crate::runner::host::HostState::Idle,
+                crate::pi_head::LoopState::Busy => crate::runner::host::HostState::Busy,
+            };
+            // The session was attached just above, so it is there to report on.
+            let _ = host.report_state(&record.key, &native, state, None, None);
+        }
         Ok((
             reference,
             json!({"system_text": record.launch.bootstrap.system, "tools": record.frozen.get("pi_tools").cloned().unwrap_or(json!([]))}),

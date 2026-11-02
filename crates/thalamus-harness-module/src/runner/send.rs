@@ -502,6 +502,10 @@ impl Runner {
                 DeliveryOrigin::Person
             },
             text: prompt.to_owned(),
+            template: send
+                .ordered
+                .as_ref()
+                .and_then(|order| order.template.clone()),
             caller: DeliveryCaller::Core,
             hold_limit: Some(HoldLimit(QUEUE_HOLD_MS)),
         })
@@ -538,25 +542,18 @@ impl Runner {
         if record.is_none() {
             self.host_for_harness(binding.harness())?;
         }
-        let mut prepared = delivery::prepare(
-            binding,
-            record.as_ref(),
-            &request,
-            super::groups_for(self.mode),
-            || self.shown_numbering(&session_ref, record.as_ref()),
-        )?;
+        let mut prepared =
+            delivery::prepare(binding, record.as_ref(), &request, self.mode, || {
+                self.shown_numbering(&session_ref, record.as_ref())
+            })?;
         if record
             .as_ref()
             .is_some_and(|session| session.parked || session.parked_recovery)
         {
             record = self.awaken_guarded(&session_ref, &mut _guard).await?;
-            prepared = delivery::prepare(
-                binding,
-                record.as_ref(),
-                &request,
-                super::groups_for(self.mode),
-                || self.shown_numbering(&session_ref, record.as_ref()),
-            )?;
+            prepared = delivery::prepare(binding, record.as_ref(), &request, self.mode, || {
+                self.shown_numbering(&session_ref, record.as_ref())
+            })?;
         }
         let (prompt, delivery, ordered) = prepared;
         super::directives::requested(&object)?;

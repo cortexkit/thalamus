@@ -367,6 +367,7 @@ fn request(
             id
         }
         .into(),
+        template: None,
         caller: DeliveryCaller::Core,
         hold_limit: None,
     }
@@ -1189,6 +1190,7 @@ async fn real_opencode_native_tools_off_and_on_provider_envelope() {
                         class: DeliveryClass::Steer,
                         origin: DeliveryOrigin::Person,
                         text: "TOOL_TURN".into(),
+                        template: None,
                         caller: DeliveryCaller::Core,
                         hold_limit: None,
                     },

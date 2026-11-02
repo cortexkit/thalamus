@@ -239,7 +239,8 @@ test("idle starts are handed off one at a time, after the preceding user entry i
 for (const winner of ["withdrawn", "handed"]) {
   test(`module commits the ${winner} winner when withdrawal races a handoff`, async () => {
     const authority = moduleSeam();
-    const control = push("race");
+    // An idle start: the extension claims it while Pi is idle.
+    const control = push("race", "race", "queue");
     authority.offer(control);
     const entered = deferred();
     const release = deferred();
@@ -366,4 +367,51 @@ test("unattached sessions have neither watch subscriptions nor windows", async (
   registerDeliveries(pi, { head: { session: () => undefined },
     create: () => assert.fail("unattached window"), subscribe: () => assert.fail("unattached watch") });
   await pi.emit("context", {}, { sessionManager: new FakeSessionManager() });
+});
+
+test("a steer offered while Pi is idle waits for a run and is never claimed to start one", async () => {
+  const authority = moduleSeam();
+  authority.offer(push("idle-steer", "steer text"));
+  const sends = [];
+  let claims = 0;
+  const manager = new FakeSessionManager();
+  const ctx = { sessionManager: manager, isIdle: () => true };
+  const delivery = createDeliveries({ pi: { sendUserMessage: (...args) => sends.push(args) },
+    confirmPush: authority.confirmPush,
+    handoff: async (request) => { claims += 1; return authority.handoff(request); } });
+  await delivery.watch(authority.snapshot(), ctx);
+  assert.equal(claims, 0, "an idle steer was claimed");
+  assert.deepEqual(sends, []);
+  delivery.started(ctx);
+  await delivery.watch(authority.snapshot(), ctx);
+  assert.equal(claims, 1);
+  assert.deepEqual(sends, [["steer text", { deliverAs: "steer" }]]);
+  delivery.close();
+});
+
+test("a template send is stored as Pi's extension message named by its template", async () => {
+  const authority = moduleSeam();
+  const control = push("note-1", "NOTE 3", "queue");
+  control.request.template = "note";
+  authority.offer(control);
+  const messages = [];
+  const manager = new FakeSessionManager();
+  const ctx = { sessionManager: manager, isIdle: () => true };
+  const delivery = createDeliveries({
+    pi: { sendUserMessage: () => assert.fail("a template send went out as user text"),
+      sendMessage: (...args) => messages.push(args) },
+    confirmPush: authority.confirmPush,
+    handoff: async (request) => authority.handoff(request) });
+  await delivery.watch(authority.snapshot(), ctx);
+  assert.deepEqual(messages, [[{ customType: "cortexkit:note", content: "NOTE 3", display: true },
+    { triggerTurn: true }]]);
+  // Its landing is the extension message, not a user message stored first.
+  const user = manager.append(message("someone-typed"));
+  const stored = manager.append({ type: "custom_message", id: "stored-note", parentId: user.id,
+    timestamp: "2026-10-30T00:00:00.000Z", customType: "cortexkit:note", content: "NOTE 3", display: true });
+  delivery.walk({ entries: [user, stored] }, manager, true);
+  await delivery.flush();
+  assert.equal(authority.confirmations.length, 1);
+  assert.equal(authority.confirmations[0].entry_id, stored.id);
+  delivery.close();
 });

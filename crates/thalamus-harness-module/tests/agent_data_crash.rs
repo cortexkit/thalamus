@@ -87,6 +87,7 @@ fn abrupt_exit_before_during_and_after_activation_recovers_whole_state() {
                     class: DeliveryClass::Queue,
                     origin: DeliveryOrigin::Person,
                     text: "held".into(),
+                    template: None,
                     caller: DeliveryCaller::Core,
                     hold_limit: None,
                 },

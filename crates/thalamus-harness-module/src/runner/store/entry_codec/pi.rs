@@ -31,7 +31,9 @@ impl EntryCodec for Pi {
     fn decode<'a>(&self, value: &'a Value) -> DecodedEntry<'a> {
         #[cfg(test)]
         super::DECODES.set(super::DECODES.get() + 1);
-        let role = pi::role(value);
+        // The stored role is the one the model sees, so run tracking finds a run's
+        // prompt whether Pi stored it as a user message or as an extension message.
+        let role = pi::model_role(value);
         let settled = role != Some("assistant") || value["message"].get("stopReason").is_some();
         let parts = pi::parts(value).ok();
         let created = value["timestamp"]

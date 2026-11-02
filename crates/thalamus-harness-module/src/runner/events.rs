@@ -1183,7 +1183,7 @@ impl Runner {
                 let tool_due = busy
                     && !ordered.tool_result_passed
                     && (live_rows.as_deref().is_some_and(super::tool_result::due) || open_tools);
-                let Some(mode) = super::delivery::choose(ordered, busy, tool_due) else {
+                let Some(mode) = super::delivery::choose(ordered, busy, tool_due, self.mode) else {
                     continue;
                 };
                 if mode == cortexkit_role_llm_runner::delivery_order::Mode::ToolResult {
@@ -1351,7 +1351,13 @@ impl Runner {
                 }
                 continue;
             }
-            if starting.as_ref().is_some_and(|(id, _)| id == &send.send_id) {
+            // A host that stages steers lands an ordered steer joining this run before the
+            // owner's input, so that input waits for the steer's row. A host that takes
+            // steers as deliveries hands one over only once the run is running, so there
+            // the owner's input goes first; waiting for the steer would hold both forever.
+            if starting.as_ref().is_some_and(|(id, _)| id == &send.send_id)
+                && self.host_for(&session)?.steer_handoff() == host::SteerHandoff::Staged
+            {
                 let pending: Vec<SendRecord> =
                     self.store.read(session_ref, |tx| tx.live_sends())?;
                 let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
@@ -1710,6 +1716,7 @@ impl Runner {
             if send.ordered.is_some()
                 && send.delivery == "steer"
                 && matches!(receipt.state, ReceiptState::Landed { .. })
+                && !self.host_for(&session)?.landing_proves_step()
             {
                 let ended = runs
                     .iter()

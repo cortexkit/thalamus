@@ -816,7 +816,7 @@ the member, before any send is recorded. There is no generic fallback to `queue`
 | `run_ops` | served | `run.result` and read attribution |
 | `run_status` | served | `run.status` |
 | `run_cancel` | served | Immediate `now` only; no advertised `at` metadata. On Pi the extension applies the cancel by aborting Pi's turn |
-| `run_cancel_by_interrupt` | served (OpenCode) | A sender the current plan names with `interrupt` may cancel the session's run, `now` only; any other point from it is refused `scope_owner_mismatch`. Pi declares it once it declares `delivery_order`, which the contract requires |
+| `run_cancel_by_interrupt` | served | A sender the current plan names with `interrupt` may cancel the session's run, `now` only; any other point from it is refused `scope_owner_mismatch` |
 | `dispatch_attribution` | refused | Finished calls expose durable keys and recorded providers, but session.read does not yet expose unfinished assistant rows |
 | `app_readers` | supported | A plan's `readers` list decides who reads the session: the listed modules, the owner and the compaction provider. Without it, read admission is unchanged. A refresh's readers and senders take effect when it is accepted |
 | `sender_succession` | supported | A plan sender may name the module it succeeds. A successor's keyed send and `send.status` check that predecessor's record first, one hop only |
@@ -842,7 +842,7 @@ the member, before any send is recorded. There is no generic fallback to `queue`
 | `tags` | **served** | Every session's text parts and finished tool outputs are tagged in the shared tag ledger and served in reads and `session.resolve`; `plan.render_tags: true` renders them with or without a compaction provider (see [Tags](#tags)). On Pi the extension renders each step's tags and the provider's view, waiting for a view the module promised, and aborts a step it can't render |
 | `run_tool_calls` | served | Durable `run.tool_calls` pages with host arguments, outcome, stored JSON result size and the serving module as `dispatched_to`; a call the host is still running is `indeterminate` |
 | `run_usage` | served | `usage` on `run.result` and `run.status`, from OpenCode's stored token counts (see [Run usage](#run-usage)) |
-| `delivery_order` | served | Ordered lists, pending sends, sender grants, dedupe/expiry and typed templates |
+| `delivery_order` | served | Ordered lists, pending sends, sender grants, dedupe/expiry and typed templates. Pi takes only `steer` and `idle_start` (`delivery_order_modes`), and stores a template send as its own extension message, `customType` `cortexkit:<template id>` |
 
 | Landing mode | Status now | Meaning |
 |---|---|---|

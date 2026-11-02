@@ -111,6 +111,9 @@ export function registerHead(pi, { readVersion = readPiVersion, connect = create
           newest_compaction: newestCompaction(ctx.sessionManager),
           moved_checkpoint: movedCheckpoint(ctx.sessionManager),
           model: reportedModel(ctx.model),
+          // Pi's loop state now: the module learns it otherwise only when the loop
+          // next starts or settles.
+          loop_state: ctx.isIdle() ? "idle" : "busy",
         });
         if (sessions.get(id) !== session) { connection.close(); return; }
         session.connection = connection;
