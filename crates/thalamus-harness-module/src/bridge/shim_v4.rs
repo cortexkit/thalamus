@@ -49,6 +49,8 @@ pub fn pi_route(path: &str) -> bool {
             | WATCH
             | RIDE
             | EVENTS
+            // A message the person types into Pi, through the session's pre-user hooks.
+            | PRE_USER
             | "/bridge/v4/shim/hold"
             | PI_PUSH_CLAIM
             | PI_PUSH_LANDED
@@ -1106,10 +1108,12 @@ mod tests {
         assert!(reply.get("bounds").is_some());
         assert!(reply.get("render_tags").is_some());
         assert!(reply.get("session_token").is_none());
-        // A Pi step asks for the window's state while a promised view is pending; the
-        // pre-user hook stays OpenCode's.
+        // A Pi step asks for the window's state while a promised view is pending, and a
+        // message the person types into Pi passes the pre-user hook; OpenCode's own cut
+        // route stays OpenCode's (Pi's cut has its own routes).
         assert!(pi_route(OPEN));
-        assert!(!pi_route(PRE_USER));
+        assert!(pi_route(PRE_USER));
+        assert!(!pi_route("/bridge/v4/shim/cut"));
     }
 
     fn fixture() -> (Arc<Transport>, Arc<Fake>) {

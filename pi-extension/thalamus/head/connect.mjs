@@ -190,6 +190,8 @@ export function createHeadConnector({
     // The module's current window state for this session: its lineage, view and
     // whether a promised view is still pending. Opening runs a due Setup first.
     window: (payload) => route("open", payload),
+    // A message the person typed, through the session's pre-user hooks.
+    preUser: (payload, deadline) => route("pre_user", payload, deadline),
     // Answers whether this claim or a withdrawal won a pushed delivery or interrupt.
     claim: (payload) => routePath("/pi/push/claim", payload),
     // Reports the entry Pi stored a claimed delivery as.

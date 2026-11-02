@@ -48,6 +48,10 @@ pub(crate) struct Mc {
     pub hold_view: AtomicBool,
     pub view_started: tokio::sync::Notify,
     pub view_release: tokio::sync::Notify,
+    /// The provider's step-transform declaration (`transform.declare`) and its answer to
+    /// every `transform.hook`, for plans with step-transform items.
+    pub declaration: Mutex<Option<Value>>,
+    pub hook_answer: Mutex<Option<Value>>,
 }
 struct McTransport(Arc<Mc>);
 #[async_trait::async_trait]
@@ -99,6 +103,20 @@ impl Transport for McTransport {
                     None => json!({"answer":"refuse","code":"unknown_version","reason":"none"}),
                 }
             }
+            "transform.declare" => self
+                .0
+                .declaration
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(json!({})),
+            "transform.hook" => self
+                .0
+                .hook_answer
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(json!({"answer": "pass"})),
             "compaction.ride" => self
                 .0
                 .ride

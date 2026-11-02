@@ -2,6 +2,7 @@ import { registerHead } from "./bootstrap.mjs";
 import { createCut } from "./cut.mjs";
 import { createDeliveryWindow, registerDeliveries } from "./deliver.mjs";
 import { createEvents, registerEvents } from "./events.mjs";
+import { registerPreUser } from "./input.mjs";
 import { loadPiRenderer } from "./render.mjs";
 import { registerPlanTools } from "./tools.mjs";
 
@@ -143,6 +144,7 @@ export function registerManagedHead(pi, {
   // Registered after the renderer's session_start handler above, so the plan's tools
   // install only for a session that is fully attached.
   registerPlanTools(pi, { session: (id) => managed.session(id), onError });
+  registerPreUser(pi, { session: (id) => managed.session(id), onError });
 
   // Pi has no status API the module can read, so the extension reports when its
   // loop starts and settles. Reports for one session go out in order.

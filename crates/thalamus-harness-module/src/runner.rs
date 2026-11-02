@@ -369,7 +369,11 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
 }
 
 pub fn describe_pi() -> Value {
-    serde_json::to_value(describe_pi_contract()).expect("Pi role.describe is JSON")
+    let mut value = serde_json::to_value(describe_pi_contract()).expect("Pi role.describe is JSON");
+    // `pre_user` runs on every prompt the runner writes and every message the person
+    // types into Pi (the extension's input hook), as on OpenCode.
+    value["step_hooks"] = json!(STEP_HOOKS);
+    value
 }
 
 fn describe_pi_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {
