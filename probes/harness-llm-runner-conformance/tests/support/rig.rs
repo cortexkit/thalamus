@@ -144,9 +144,9 @@ fn numbering_fixtures_cover_supported_shapes_without_marker_text() {
 }
 
 /// The supervised modules that authenticate management routes: the session owner, a
-/// stranger the runner must refuse, and the two modules a plan names as senders. The
-/// second sender gives the kit two distinct non-owner principals for its sender,
-/// reader and succession cases.
+/// stranger the runner must refuse, and two sender modules. The kit's cases name the
+/// senders in the plans they send, and its sender, reader and succession cases need
+/// two distinct non-owner principals.
 const SCOPE_OWNERS: [&str; 4] = [
     "conformance-owner",
     "conformance-stranger",
