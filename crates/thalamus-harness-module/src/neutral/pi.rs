@@ -1,4 +1,4 @@
-//! Pi's journal rows as contract entries (Magic Context's spec 1, W4.2).
+//! Pi's journal rows as contract entries (W4.2).
 //!
 //! The rows are served rows, already carrying any `context_edit` on the active path
 //! (llm-runner's `pi_served_body`), in active-path order. Every `message` row is an

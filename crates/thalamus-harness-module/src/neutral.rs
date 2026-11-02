@@ -1,6 +1,7 @@
-//! Host messages as entries of the compaction contract's neutral part model (Magic
-//! Context's spec 1, W4): one module per host that maps the messages it stores to
-//! contract `Entry` values.
+//! Host messages as entries of the mode-3 compaction contract's neutral part model: one
+//! module per host that maps the messages it stores to contract `Entry` values. Rule
+//! ids such as W4.2 are the contract's (`ck-contract-draft`, to be published as
+//! `cortexkit-role-compaction`, whose CONTRACT.md defines them).
 //!
 //! Every host message on the session's active path is an entry, except the host's own
 //! compaction markers. An entry holds only what the model is sent: a host message the
@@ -20,6 +21,7 @@ use ck_contract_draft::view::AppliedView;
 
 pub mod opencode1;
 pub mod pi;
+pub mod views;
 
 /// What the runner records about a session's messages that the host does not store.
 #[derive(Clone, Debug, Default)]

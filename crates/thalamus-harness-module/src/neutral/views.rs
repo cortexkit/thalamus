@@ -1,0 +1,89 @@
+//! The views a session holds under the mode-3 compaction contract (A7 and W6): the one
+//! the runner renders with now, and a newer one the provider handed over that waits for
+//! the next step boundary.
+//!
+//! A view is checked when it arrives (W6.4), with the view library the provider uses,
+//! so both sides agree on what the model sees. It is checked again when it comes to
+//! apply, because the transcript may have changed in between (a revert, a host edit);
+//! a view that no longer fits is dropped and reported, and the runner keeps rendering
+//! with the view it had (V6).
+
+use ck_contract_draft::read::Entry;
+use ck_contract_draft::rules::ProviderRules;
+use ck_contract_draft::view::{AppliedView, View, ViewRefusal};
+use compaction_view::render::{check_carried, plan};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Views {
+    /// The view the runner renders with now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<View>,
+    /// A newer accepted view, applied from the next step boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<View>,
+}
+
+impl Views {
+    /// The applied view's name, as notices and Setup report it.
+    pub fn applied_name(&self) -> Option<AppliedView> {
+        self.applied.as_ref().map(View::applied)
+    }
+
+    /// Check a view the provider handed over (`session.apply_view`) against the
+    /// session's `entries` and `rules`, and keep it for the next step boundary. A refused
+    /// view changes nothing.
+    pub fn accept(
+        &mut self,
+        view: View,
+        entries: &[Entry],
+        rules: &ProviderRules,
+    ) -> Result<(), ViewRefusal> {
+        if !view.verify() {
+            return Err(ViewRefusal::BadChecksum);
+        }
+        let latest = self
+            .pending
+            .as_ref()
+            .or(self.applied.as_ref())
+            .map_or(0, |view| view.version);
+        if view.version <= latest {
+            return Err(ViewRefusal::StaleVersion {
+                version: view.version,
+                latest,
+            });
+        }
+        check_carried(self.applied.as_ref(), &view)?;
+        fits(&view, entries, rules)?;
+        self.pending = Some(view);
+        Ok(())
+    }
+
+    /// At a step boundary, start rendering with the pending view if it still fits the
+    /// transcript. A pending view that no longer fits is dropped, and its refusal is
+    /// returned for the next notice (`view_refused`); the applied view stays.
+    pub fn at_step_boundary(
+        &mut self,
+        entries: &[Entry],
+        rules: &ProviderRules,
+    ) -> Option<(u64, ViewRefusal)> {
+        let pending = self.pending.take()?;
+        match fits(&pending, entries, rules) {
+            Ok(()) => {
+                self.applied = Some(pending);
+                None
+            }
+            Err(refusal) => Some((pending.version, refusal)),
+        }
+    }
+}
+
+/// Whether `view`'s edits apply to `entries` (their shape: every message, part, anchor
+/// and field they name) and keep the provider rules.
+fn fits(view: &View, entries: &[Entry], rules: &ProviderRules) -> Result<(), ViewRefusal> {
+    plan(entries, &view.edits)?;
+    compaction_view::rules::check(entries, &view.edits, rules).map_err(ViewRefusal::Rule)
+}
+
+#[cfg(test)]
+mod tests;
