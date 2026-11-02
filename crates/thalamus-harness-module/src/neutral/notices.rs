@@ -71,9 +71,9 @@ impl Outbox {
         self.dirty = true;
     }
 
-    /// The notice to send now, or `None` while one is in flight, when nothing changed,
-    /// or for an empty transcript. `entries` are the session's numbered entries on the
-    /// active path.
+    /// The notice to send now, or `None` while one is in flight or when nothing changed.
+    /// `entries` are the session's numbered entries on the active path; a transcript a
+    /// revert emptied still gets its notice, with no `newest`.
     pub fn next(
         &mut self,
         entries: &[Entry],
@@ -83,7 +83,6 @@ impl Outbox {
         if self.in_flight || !self.dirty {
             return None;
         }
-        let newest = entries.last()?;
         // Entries after the newest one the provider saw, that one again if it changed
         // since (a tool got its result), and everything a revert or edit changed.
         let sent = self.sent_newest.as_ref();
@@ -119,12 +118,17 @@ impl Outbox {
         self.seq += 1;
         self.in_flight = true;
         self.dirty = false;
-        let newest = Cursor::new(newest.ordinal, newest.mid.clone(), newest.digest.clone());
-        self.sent_newest = Some(newest.clone());
+        let newest = entries
+            .last()
+            .map(|entry| Cursor::new(entry.ordinal, entry.mid.clone(), entry.digest.clone()));
+        self.sent_newest = newest.clone();
         self.sending = events.clone();
-        let mut notice = NoticeRequest::new(self.seq, newest, conditions)
+        let mut notice = NoticeRequest::new(self.seq, conditions)
             .with_events(events)
             .with_entries(carried);
+        if let Some(newest) = newest {
+            notice = notice.with_newest(newest);
+        }
         if let Some(view) = applied_view {
             notice = notice.with_applied_view(view);
         }

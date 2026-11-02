@@ -1,10 +1,11 @@
 // The compaction view library for JavaScript runners (Bun and Node).
 //
-// The WebAssembly module exports one function, `cv_call(function, input)`,
-// which runs exactly the Rust library's `compaction_view::vectors::call`:
-// the render plan, the rule check, reply cleaning, tag numbering and every
-// checksum, computed by the same code the compaction provider uses. This file
-// only moves bytes across the boundary.
+// The module exposes the operations in the Rust library's
+// `cortexkit_compaction_view::vectors::FUNCTIONS` through a JSON dispatcher.
+// Its `cv_call` ABI takes pointer/length pairs for the operation name and JSON
+// input and returns a packed output pointer/length; `cv_alloc`, `cv_free`, and
+// memory complete the buffer interface. This loader handles allocation,
+// encoding, decoding, and release, exposing `call(functionName, input)`.
 //
 //   import { load } from "./index.mjs";
 //   const view = await load();
@@ -35,7 +36,7 @@ export async function load(bytes) {
 
 	return {
 		/**
-		 * Call a library function by name with a JSON-serializable input.
+		 * Call a supported dispatcher operation with a JSON-serializable input.
 		 * Returns `{ ok }`, `{ refused }` for a view the function refuses, or
 		 * `{ error }` for an unknown function or malformed input.
 		 */

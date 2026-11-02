@@ -119,7 +119,7 @@ fn part(
     let text = |text: &str| {
         (!text.is_empty()).then(|| PartBody::Text {
             text: if role == Role::Assistant {
-                compaction_view::clean::clean_reply(text).text
+                cortexkit_compaction_view::clean::clean_reply(text).text
             } else {
                 text.to_owned()
             },

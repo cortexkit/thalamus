@@ -206,7 +206,7 @@ fn assistant_parts(message: &Value, known: &Known) -> Vec<Part> {
                     continue;
                 }
                 PartBody::Text {
-                    text: compaction_view::clean::clean_reply(text).text,
+                    text: cortexkit_compaction_view::clean::clean_reply(text).text,
                 }
             }
             Some("reasoning") => {

@@ -11,7 +11,7 @@
 //! a view that no longer fits is dropped and reported, and the runner keeps rendering
 //! with the view it had (V6).
 
-use compaction_view::render::{check_carried, plan};
+use cortexkit_compaction_view::render::{check_carried, plan};
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::rules::ProviderRules;
 use cortexkit_role_compaction::view::{AppliedView, View, ViewRefusal};
@@ -85,7 +85,7 @@ impl Views {
 /// and field they name) and keep the provider rules.
 fn fits(view: &View, entries: &[Entry], rules: &ProviderRules) -> Result<(), ViewRefusal> {
     plan(entries, &view.edits)?;
-    compaction_view::rules::check(entries, &view.edits, rules).map_err(ViewRefusal::Rule)
+    cortexkit_compaction_view::rules::check(entries, &view.edits, rules).map_err(ViewRefusal::Rule)
 }
 
 #[cfg(test)]

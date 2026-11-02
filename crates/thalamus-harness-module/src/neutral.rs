@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 
 use cortexkit_role_compaction::part::{Delivered, Part};
-use cortexkit_role_compaction::read::{entry_digest, Entry, NoticeOrigin};
+use cortexkit_role_compaction::read::{Entry, NoticeOrigin};
 use cortexkit_role_compaction::view::AppliedView;
 
 pub mod notices;
@@ -54,13 +54,10 @@ pub struct Unreadable {
 }
 
 /// Number the parts of `entries`, the entries after the latest marker's cut in
-/// transcript order, from that marker's `checkpoint` (contract T1), and recompute each
-/// entry's checksum, which covers its parts' numbers.
+/// transcript order, from that marker's `checkpoint` (contract T1). The view library
+/// also recomputes each entry's checksum, which covers its parts' numbers.
 pub fn number(checkpoint: u64, entries: &mut [Entry]) {
-    compaction_view::tags::assign_tags(checkpoint, entries);
-    for entry in entries.iter_mut() {
-        entry.digest = entry_digest(entry.role.clone(), entry.notice.as_ref(), &entry.parts);
-    }
+    cortexkit_compaction_view::tags::assign_tags(checkpoint, entries);
 }
 
 /// An entry in compact form: its parts compacted, everything else, its checksum

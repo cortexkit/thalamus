@@ -97,7 +97,24 @@ fn a_revert_is_reported_once_and_its_entries_sent_again() {
         [Event::TranscriptChanged { from_ordinal: 3 }]
     );
     assert_eq!(ordinals(&notice), [3]);
-    assert_eq!(notice.newest.ordinal, 3);
+    assert_eq!(notice.newest.as_ref().map(|newest| newest.ordinal), Some(3));
+}
+
+/// A revert that empties the transcript is still reported, with no `newest`.
+#[test]
+fn a_revert_to_an_empty_transcript_still_sends_its_notice() {
+    let mut outbox = Outbox::default();
+    outbox.wrote();
+    outbox.next(&entries(2, "a"), None, conditions()).unwrap();
+    outbox.answered(Some(NoticeAnswer::Received));
+    outbox.changed_from(1);
+    let notice = outbox.next(&[], None, conditions()).unwrap();
+    assert_eq!(notice.newest, None);
+    assert_eq!(
+        notice.events,
+        [Event::TranscriptChanged { from_ordinal: 1 }]
+    );
+    assert!(notice.entries.is_empty());
 }
 
 #[test]

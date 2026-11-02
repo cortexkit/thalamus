@@ -55,7 +55,7 @@ pub fn request(
 /// model. Our runners can't tell whether an auth plugin chains requests, so they never
 /// override `history_edit_cost` to `full_resend`.
 pub fn rules(model: &ModelRef) -> ProviderRules {
-    compaction_view::rules::defaults(&model.model)
+    cortexkit_compaction_view::rules::defaults(&model.model)
 }
 
 #[cfg(test)]

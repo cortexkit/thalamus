@@ -57,7 +57,7 @@ fn conditions() -> Conditions {
 }
 
 fn notice_request() -> NoticeRequest {
-    NoticeRequest::new(1, Cursor::new(1, "m1", "d"), conditions())
+    NoticeRequest::new(1, conditions()).with_newest(Cursor::new(1, "m1", "d"))
 }
 
 fn ride_request() -> RideRequest {

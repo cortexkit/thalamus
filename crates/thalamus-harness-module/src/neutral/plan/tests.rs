@@ -2,7 +2,7 @@ use cortexkit_role_compaction::read::Role;
 use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
 use serde_json::{json, Value};
 
-use compaction_view::render::PlanItem;
+use cortexkit_compaction_view::render::PlanItem;
 
 use super::host_plan;
 use crate::neutral::{number, opencode1, Known};
@@ -238,13 +238,13 @@ fn render_case() -> Value {
 
 /// What the model sees for each message under `view`, as the view library renders it.
 fn expected_texts(entries: &[cortexkit_role_compaction::read::Entry], view: &View) -> Vec<Value> {
-    compaction_view::render::apply(entries, view)
+    cortexkit_compaction_view::render::apply(entries, view)
         .unwrap()
         .iter()
         .map(|message| {
             let source = match &message.source {
-                compaction_view::render::Source::Entry { mid, .. } => mid.clone(),
-                compaction_view::render::Source::Inserted { id } => id.clone(),
+                cortexkit_compaction_view::render::Source::Entry { mid, .. } => mid.clone(),
+                cortexkit_compaction_view::render::Source::Inserted { id } => id.clone(),
             };
             let texts: Vec<String> = message
                 .parts
