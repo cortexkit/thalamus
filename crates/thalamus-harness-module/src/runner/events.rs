@@ -622,8 +622,35 @@ impl Runner {
         session_ref: &str,
         deadline: tokio::time::Instant,
     ) -> Result<(), Refusal> {
+        // A session whose recovery already failed retries on its own schedule. A caller
+        // that would only reach the deadline before that retry is refused at once, with
+        // the wait, rather than held until its deadline; and it doesn't move the retry
+        // forward, so callers can't keep a failing recovery running back to back.
+        let retry_due = {
+            let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+            (state.pending.contains(session_ref) && !state.active.contains(session_ref))
+                .then(|| {
+                    state
+                        .retries
+                        .get(session_ref)
+                        .map(|retry| retry.next_attempt)
+                })
+                .flatten()
+        };
+        if let Some(next) = retry_due {
+            if next > deadline {
+                let wait_ms = next
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis() as u64;
+                return Err(Refusal::new(
+                    errors::TRANSIENT,
+                    "the session's recovery failed and retries later",
+                    Some(json!({"reason": "recovery_pending", "retry_after_ms": wait_ms.max(1)})),
+                ));
+            }
+        }
         tokio::time::timeout_at(deadline, async {
-            let mut requested = false;
+            let mut requested = retry_due.is_some();
             loop {
                 let changed = self.recovery_changed.notified();
                 tokio::pin!(changed);
@@ -672,6 +699,13 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .pending
             .insert(session_ref.to_owned());
+    }
+
+    /// Whether a caller has asked for this session's recovery to run ahead of the rest.
+    #[cfg(test)]
+    pub(super) fn recovery_prioritized(&self, session_ref: &str) -> bool {
+        let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+        state.priority.iter().any(|queued| queued == session_ref)
     }
 
     #[cfg(test)]
@@ -939,6 +973,10 @@ impl Runner {
         if session.parked {
             return Ok(host::HostState::Unknown);
         }
+        // The record as this pass read it, before it releases the session lock for host
+        // I/O; see `carry_concurrent_writes`. Boxed: the pass's future is held across
+        // every host call, and a second inline record overflows a test thread's stack.
+        let original = Box::new(session.clone());
 
         let Some(host) = session.host.clone() else {
             return Ok(host::HostState::Unknown);
@@ -2052,6 +2090,9 @@ impl Runner {
         #[cfg(feature = "runner-crash-hooks")]
         let terminal_written = events.iter().any(|e| e["event"] == "run_ended");
         self.store.write(session_ref, |tx| {
+            if let Some(stored) = tx.session::<SessionRecord>()? {
+                carry_concurrent_writes(&original, &stored, &mut session);
+            }
             tx.put_session(&session, now)?;
             for index in &changed_sends {
                 tx.put_send(&sends[*index].send_id, &sends[*index])?;
@@ -2437,6 +2478,48 @@ fn same_registrations(
         out
     };
     key(launched) == key(frozen)
+}
+
+/// A host observation pass reads the session, releases the session lock for host I/O,
+/// and writes the record back at its end. Other operations can commit to the record in
+/// that window: a plan change accepted or applied (`session.refresh`), a host restarted
+/// on a new plan. Each field such an operation writes that the stored record now holds
+/// differently from what the pass read was changed meanwhile, and the stored value
+/// wins, so the pass's write never puts back what another operation replaced. Fields
+/// the pass alone changed keep its value.
+fn carry_concurrent_writes(
+    original: &SessionRecord,
+    stored: &SessionRecord,
+    session: &mut SessionRecord,
+) {
+    macro_rules! carry {
+        ($($field:ident).+) => {
+            if stored.$($field).+ != original.$($field).+ {
+                session.$($field).+ = stored.$($field).+.clone();
+            }
+        };
+    }
+    carry!(change);
+    carry!(baseline);
+    carry!(plan_identity);
+    carry!(senders);
+    carry!(readers);
+    carry!(step_items);
+    carry!(launch);
+    carry!(frozen);
+    carry!(registrations);
+    carry!(host);
+    carry!(host_model);
+    carry!(launches);
+    if let (Some(into), Some(from), Some(read)) = (
+        session.compaction.as_mut(),
+        stored.compaction.as_ref(),
+        original.compaction.as_ref(),
+    ) {
+        if from.item.composition != read.item.composition {
+            into.item.composition = from.item.composition.clone();
+        }
+    }
 }
 
 /// The open id of a relaunch. A retried relaunch of the same launch reuses it, so the
