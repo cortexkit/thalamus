@@ -25,6 +25,7 @@ pub mod pi;
 pub mod plan;
 pub mod read;
 pub mod rides;
+pub mod setup;
 pub mod store;
 pub mod views;
 
