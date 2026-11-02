@@ -1,0 +1,136 @@
+use ck_contract_draft::notice::{Conditions, Event, NoticeAnswer};
+use ck_contract_draft::read::Entry;
+use ck_contract_draft::rules::{EditCost, ProviderRules, SignedParts};
+use ck_contract_draft::setup::ModelRef;
+use ck_contract_draft::view::ViewRefusal;
+use serde_json::json;
+
+use super::{After, Outbox};
+use crate::neutral::{number, opencode1, Known};
+
+fn conditions() -> Conditions {
+    Conditions {
+        model: ModelRef {
+            provider: "anthropic".into(),
+            model: "claude-opus-5-5".into(),
+            variant: None,
+            service_tier: None,
+        },
+        context_window: 1_000_000,
+        output_reserve: 32_000,
+        rules: ProviderRules {
+            signed_parts: SignedParts::Bound,
+            history_edit_cost: EditCost::Suffix,
+        },
+        last_prompt_tokens: None,
+    }
+}
+
+fn entries(count: u64, last_output: &str) -> Vec<Entry> {
+    let messages: Vec<_> = (1..=count)
+        .map(|n| {
+            json!({"info": {"id": format!("m{n}"), "role": "assistant", "time": {"created": n}, "finish": "stop"},
+                   "parts": [{"id": format!("p{n}"), "type": "tool", "callID": format!("c{n}"), "tool": "bash",
+                              "state": {"status": "completed", "input": {}, "time": {"start": 1, "end": 2},
+                                        "output": if n == count { last_output.to_owned() } else { "x".into() }}}]})
+        })
+        .collect();
+    let mut entries = opencode1::entries(&messages, 1, &Known::default()).unwrap();
+    number(0, &mut entries);
+    entries
+}
+
+fn ordinals(notice: &ck_contract_draft::notice::NoticeRequest) -> Vec<u64> {
+    notice.entries.iter().map(|entry| entry.ordinal).collect()
+}
+
+#[test]
+fn changes_while_a_notice_is_unanswered_go_into_the_next_one() {
+    let mut outbox = Outbox::default();
+    outbox.wrote();
+    let first = outbox.next(&entries(2, "x"), None, conditions()).unwrap();
+    assert_eq!((first.seq, ordinals(&first)), (1, vec![1, 2]));
+    // Two more writes while the first is unanswered: nothing goes out yet.
+    outbox.wrote();
+    assert!(outbox.next(&entries(3, "x"), None, conditions()).is_none());
+    outbox.wrote();
+    assert!(outbox.next(&entries(4, "x"), None, conditions()).is_none());
+    assert_eq!(
+        outbox.answered(Some(NoticeAnswer::Received)),
+        After::SendNext
+    );
+    let second = outbox.next(&entries(4, "x"), None, conditions()).unwrap();
+    assert_eq!(
+        (second.seq, ordinals(&second)),
+        (2, vec![3, 4]),
+        "both writes, in one notice"
+    );
+    assert_eq!(outbox.answered(Some(NoticeAnswer::Received)), After::Idle);
+    assert!(
+        outbox.next(&entries(4, "x"), None, conditions()).is_none(),
+        "nothing changed"
+    );
+}
+
+#[test]
+fn the_newest_entry_is_sent_again_when_it_changed_and_entries_are_compact() {
+    let mut outbox = Outbox::default();
+    outbox.wrote();
+    outbox
+        .next(&entries(2, "running"), None, conditions())
+        .unwrap();
+    outbox.answered(Some(NoticeAnswer::Received));
+    outbox.wrote();
+    let again = outbox
+        .next(&entries(2, "finished"), None, conditions())
+        .unwrap();
+    assert_eq!(ordinals(&again), [2]);
+    match &again.entries[0].parts[0].body {
+        ck_contract_draft::part::PartBody::Tool(tool) => {
+            assert_eq!((tool.output.as_deref(), tool.output_bytes), (None, Some(8)));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_revert_is_reported_once_and_its_entries_sent_again() {
+    let mut outbox = Outbox::default();
+    outbox.wrote();
+    outbox.next(&entries(4, "a"), None, conditions()).unwrap();
+    outbox.answered(Some(NoticeAnswer::Received));
+    outbox.changed_from(3);
+    let notice = outbox.next(&entries(3, "b"), None, conditions()).unwrap();
+    assert_eq!(
+        notice.events,
+        [Event::TranscriptChanged { from_ordinal: 3 }]
+    );
+    assert_eq!(ordinals(&notice), [3]);
+    assert_eq!(notice.newest.ordinal, 3);
+}
+
+#[test]
+fn events_a_failed_or_lost_notice_carried_go_with_the_next_one_without_a_retry_loop() {
+    let refused = Event::ViewRefused {
+        version: 2,
+        refusal: ViewRefusal::BadSince,
+    };
+    let mut outbox = Outbox::default();
+    outbox.event(refused.clone());
+    let first = outbox.next(&entries(1, "a"), None, conditions()).unwrap();
+    assert_eq!(first.events, std::slice::from_ref(&refused));
+    assert_eq!(
+        outbox.answered(None),
+        After::Idle,
+        "a failed call isn't retried at once"
+    );
+    outbox.event(Event::MarkerWritten { version: 3 });
+    let next = outbox.next(&entries(1, "a"), None, conditions()).unwrap();
+    assert_eq!(next.events, [refused, Event::MarkerWritten { version: 3 }]);
+    assert_eq!(next.seq, 2);
+    assert_eq!(
+        outbox.answered(Some(NoticeAnswer::SetupRequired)),
+        After::Setup
+    );
+    assert_eq!(outbox.events.len(), 2, "kept for the notice after Setup");
+}

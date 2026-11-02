@@ -19,6 +19,7 @@ use ck_contract_draft::part::Delivered;
 use ck_contract_draft::read::{entry_digest, Entry, NoticeOrigin};
 use ck_contract_draft::view::AppliedView;
 
+pub mod notices;
 pub mod opencode1;
 pub mod pi;
 pub mod plan;
