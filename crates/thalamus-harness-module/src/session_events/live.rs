@@ -138,6 +138,11 @@ trait Connection: Send + Sync {
     async fn next_view(&self, _account: &str) -> Result<Option<Box<dyn Delivery>>, &'static str> {
         Err("compaction_consumer_unsupported")
     }
+    /// The connection has stopped trying to reach the bus: ck-bus revoked its credential
+    /// or refused it until the reconnect attempts ran out. Nothing sent on it arrives.
+    fn closed(&self) -> bool {
+        false
+    }
 }
 #[async_trait]
 trait Factory: Send + Sync {
@@ -180,15 +185,34 @@ impl Factory for SubcNats {
         if credential.exp <= crate::now().0 / 1000 {
             return Err("credential_expired");
         }
-        let public = credential.credential_public.clone();
-        let options = async_nats::ConnectOptions::with_jwt(credential.jwt.clone(), move |nonce| {
-            sign_nonce(client.clone(), public.clone(), nonce)
-        });
+        let options = connect_options(credential, client);
         let connection = NatsConnection::connect(credential.server_url.as_str(), options, config)
             .await
             .map_err(|_| "bus_connect")?;
         Ok(Arc::new(connection))
     }
+}
+
+/// How many times a dropped connection retries before it closes, about a minute at the
+/// client's 4-second reconnect delay: enough to ride out a ck-bus restart.
+const RECONNECT_ATTEMPTS: usize = 15;
+
+/// Sign-in with the credential's JWT, signing each server nonce through ck-bus.
+///
+/// A credential ck-bus has revoked can never sign in again, and dropping a client that
+/// is between reconnects does not stop its retries, so the retries are bounded: once
+/// they run out the client closes, and the next use of the bus fetches a fresh
+/// credential (`LiveBus::maintain`). Unbounded, a revoked client retried every 4 s
+/// until the module restarted.
+fn connect_options(
+    credential: &Credential,
+    client: Arc<dyn CredentialRpc>,
+) -> async_nats::ConnectOptions {
+    let public = credential.credential_public.clone();
+    async_nats::ConnectOptions::with_jwt(credential.jwt.clone(), move |nonce| {
+        sign_nonce(client.clone(), public.clone(), nonce)
+    })
+    .max_reconnects(RECONNECT_ATTEMPTS)
 }
 
 fn sign_nonce(
@@ -222,6 +246,11 @@ fn sign_nonce(
 impl Bus for LiveBus {
     async fn maintain(&self) -> Result<(), &'static str> {
         let mut slot = self.connected.lock().await;
+        // A closed connection's credential may have been revoked, so it is replaced by a
+        // fresh one, never renewed.
+        if slot.as_ref().is_some_and(|c| c.connection.closed()) {
+            *slot = None;
+        }
         if slot
             .as_ref()
             .is_none_or(|c| c.credential.exp.saturating_sub(300) <= crate::now().0 / 1000)
@@ -328,6 +357,9 @@ impl Connection for NatsConnection {
             message.double_ack().await.map_err(|_| "bus_consumer_ack")?;
             Ok(None)
         }
+    }
+    fn closed(&self) -> bool {
+        self.client().connection_state() == async_nats::connection::State::Disconnected
     }
     async fn publish(&self, subject: String, notice: &Notice) -> Result<(), &'static str> {
         let (headers, payload) = wire(notice);
@@ -501,6 +533,8 @@ mod tests {
         fail_initialize: AtomicBool,
         fail_publish: AtomicBool,
         fail_renew: AtomicBool,
+        closed: AtomicBool,
+        fail_sign: AtomicBool,
         initialized: AtomicUsize,
         connections: AtomicUsize,
         ops: StdMutex<Vec<(String, Value)>>,
@@ -523,6 +557,9 @@ mod tests {
                 }
                 "ckbus.credential_renew" => {
                     Ok(json!({"jwt":"renewed-jwt","exp":crate::now().0 / 1000 + 900}))
+                }
+                "ckbus.nonce_sign" if self.0.fail_sign.load(Ordering::Relaxed) => {
+                    Err("ckbus_credential_superseded")
                 }
                 "ckbus.nonce_sign" => Ok(json!({"signature_b64":STANDARD.encode([7u8; 64])})),
                 _ => panic!("unexpected credential op"),
@@ -569,6 +606,9 @@ mod tests {
         ) -> Result<Option<Box<dyn Delivery>>, &'static str> {
             self.0.read_accounts.lock().unwrap().push(account.into());
             Ok(None)
+        }
+        fn closed(&self) -> bool {
+            self.0.closed.load(Ordering::Relaxed)
         }
         async fn publish(&self, subject: String, _: &Notice) -> Result<(), &'static str> {
             if self.0.fail_publish.load(Ordering::Relaxed) {
@@ -707,5 +747,117 @@ mod tests {
         bus.publish_advance(&notice).await.unwrap();
         assert_eq!(fake.0.connections.load(Ordering::Relaxed), 2);
         assert_eq!(fake.0.initialized.load(Ordering::Relaxed), 1);
+    }
+
+    /// ck-bus revoked the credential and the client gave up reconnecting: the next use
+    /// of the bus replaces the connection with a fresh credential, without trying to
+    /// renew the revoked one.
+    #[tokio::test]
+    async fn a_closed_connection_is_replaced_with_a_fresh_credential() {
+        let fake = Fake::default();
+        let bus = bus(&fake);
+        bus.publish(&crate::session_events::tests::notice())
+            .await
+            .unwrap();
+        fake.0.closed.store(true, Ordering::Relaxed);
+        bus.maintain().await.unwrap();
+        assert_eq!(fake.0.connections.load(Ordering::Relaxed), 2);
+        let ops: Vec<String> = fake
+            .0
+            .ops
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(op, _)| op.clone())
+            .collect();
+        assert_eq!(ops, ["ckbus.credential", "ckbus.credential"]);
+    }
+
+    /// A NATS server stand-in: the first connection signs in, then is cut as revoked;
+    /// every later one offers a nonce the revoked credential can no longer sign. It
+    /// counts connections, so the test sees how often the client keeps trying.
+    async fn revoking_server() -> (String, Arc<AtomicUsize>, tokio::sync::oneshot::Sender<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("nats://{}", listener.local_addr().unwrap());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let (revoke, revoked) = tokio::sync::oneshot::channel::<()>();
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            let mut revoked = Some(revoked);
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                let revoked = if first { revoked.take() } else { None };
+                tokio::spawn(async move {
+                    let (read, mut write) = socket.into_split();
+                    let info = "INFO {\"server_id\":\"fake\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576,\"headers\":true,\"auth_required\":true,\"nonce\":\"server-nonce\"}\r\n";
+                    if write.write_all(info.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let mut lines = BufReader::new(read).lines();
+                    let Some(revoked) = revoked else {
+                        // The client can't sign this nonce; wait for it to hang up.
+                        while let Ok(Some(_)) = lines.next_line().await {}
+                        return;
+                    };
+                    let mut revoked = revoked;
+                    loop {
+                        tokio::select! {
+                            line = lines.next_line() => match line {
+                                Ok(Some(line)) if line.starts_with("PING") => {
+                                    let _ = write.write_all(b"PONG\r\n").await;
+                                }
+                                Ok(Some(_)) => {}
+                                _ => return,
+                            },
+                            _ = &mut revoked => {
+                                let _ = write.write_all(b"-ERR 'User Authentication Revoked'\r\n").await;
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (address, accepted, revoke)
+    }
+
+    /// Against a real NATS client: once ck-bus revokes the credential, the client's
+    /// retries stop after a bounded number of attempts, and it reports itself closed.
+    #[tokio::test]
+    async fn a_revoked_credential_stops_retrying_and_reports_the_connection_closed() {
+        let (address, accepted, revoke) = revoking_server().await;
+        let fake = Fake::default();
+        let credential: Credential =
+            serde_json::from_value(fake.call("ckbus.credential", json!({})).await.unwrap())
+                .unwrap();
+        let options = connect_options(&credential, Arc::new(fake.clone()))
+            .reconnect_delay_callback(|_| Duration::from_millis(5));
+        let client = options.connect(address.as_str()).await.unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        fake.0.fail_sign.store(true, Ordering::Relaxed);
+        revoke.send(()).unwrap();
+        // Let the retries run until the count stops moving.
+        let mut last = 0;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = accepted.load(Ordering::SeqCst);
+            if now == last && now > 1 {
+                break;
+            }
+            last = now;
+        }
+        let attempts = accepted.load(Ordering::SeqCst) - 1;
+        assert!(
+            attempts <= RECONNECT_ATTEMPTS + 1,
+            "the client kept retrying a revoked credential: {attempts} attempts"
+        );
+        assert_eq!(
+            client.connection_state(),
+            async_nats::connection::State::Disconnected
+        );
     }
 }
