@@ -17,9 +17,24 @@ if [[ ${KIT_RESOURCE_WATCHDOG_PID:-} != "$PPID" ]]; then
 fi
 work="$(mktemp -d "${TMPDIR:?}/bounded-kit.XXXXXX")"
 probe="$root/probes/harness-llm-runner-conformance"
-cp "$probe/Cargo.lock" "$work/original.lock"
+# The filtered kit is patched in by path, so cargo rewrites the probe's Cargo.lock.
+# Build servers refuse writes to tracked files, so the kit builds from a mirror of the
+# repository in scratch: every top-level entry is a link to the real one, except
+# probes/, where this probe is a copy whose Cargo.lock cargo may rewrite. The relative
+# paths in the probe's Cargo.toml and its tests resolve through the links.
+mirror="$work/repo"
+mkdir -p "$mirror/probes"
+for entry in "$root"/* "$root"/.[!.]*; do
+    name="$(basename "$entry")"
+    case "$name" in probes|target|.git) continue ;; esac
+    ln -s "$entry" "$mirror/$name"
+done
+for entry in "$root"/probes/*; do
+    [ "$entry" = "$probe" ] || ln -s "$entry" "$mirror/probes/$(basename "$entry")"
+done
+mkdir -p "$mirror/probes/harness-llm-runner-conformance"
+(cd "$probe" && tar --exclude=./target -cf - .) | (cd "$mirror/probes/harness-llm-runner-conformance" && tar -xf -)
 cleanup() {
-    cp "$work/original.lock" "$probe/Cargo.lock"
     python3 - "$work/scratch" "$evidence" <<'PY'
 import json, os, pathlib, re, sys
 root, evidence = map(pathlib.Path, sys.argv[1:])
@@ -138,7 +153,7 @@ printf 'BOUNDED_KIT_SELECTION '; python3 -c 'import pathlib,sys; print(pathlib.P
 # A failed build or preflight must not reuse a report from a previous invocation.
 rm -f "$CONFORMANCE_REPORT"
 set +e
-kit_test=(cargo test --offline --manifest-path "$probe/Cargo.toml" \
+kit_test=(cargo test --offline --manifest-path "$mirror/probes/harness-llm-runner-conformance/Cargo.toml" \
     --config "patch.crates-io.cortexkit-role-llm-runner-conformance.path=\"$kit\"" \
     -j 8 --test live real_runner_conformance -- --ignored --exact --nocapture --test-threads=1)
 "${kit_test[@]}" 2>&1 | tee "$evidence/kit.log"
