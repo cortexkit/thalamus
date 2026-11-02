@@ -326,8 +326,9 @@ pub const GROUPS_PI: &[&str] = &[
     groups::DELIVERY_ORDER,
     // Mid-session plan changes. Pi is the person's own process and can't be restarted,
     // but its extension can register tools, choose the offered set and replace the
-    // system text at any point: at the start of the first run past a change's rung, the
-    // extension installs it in place, reads it back, and only a verified install puts
+    // system text at any point: at the start of the first run after a change is due (its
+    // policy's point reached: at once for `immediately`, at the next cut or rebuild
+    // otherwise), the extension installs it in place, reads it back, and only a verified install puts
     // it in effect (`Host::reinstalls_in_place`). That in-place reinstall is this
     // runner's relaunch, so every relaunch rule applies: a failed install keeps the plan
     // in effect and records `pending_failure`, and a failed `required` change stops the

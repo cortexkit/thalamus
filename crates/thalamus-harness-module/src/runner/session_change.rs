@@ -763,8 +763,9 @@ impl Runner {
     }
 
     /// The surface a run starting now must use, on a host that installs it itself
-    /// (`Host::reinstalls_in_place`). A pending change whose rung point has passed is
-    /// offered with `install: true`: it is in effect only once the host confirms it read
+    /// (`Host::reinstalls_in_place`). A pending change that is due (its policy's point
+    /// reached: at once for `immediately`, after a cut or rebuild otherwise) is offered
+    /// with `install: true`: it is in effect only once the host confirms it read
     /// the installed surface back (`confirm_surface`). The handshake runs before the
     /// run's first model request, so `immediately` reaches exactly the next run.
     pub(crate) async fn run_start_surface(&self, session_ref: &str) -> Result<Value, Refusal> {
