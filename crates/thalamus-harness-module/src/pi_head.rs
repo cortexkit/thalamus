@@ -67,11 +67,6 @@ pub struct OpenRequest {
     /// attached. Accepted and not used until compaction runs on Pi heads again.
     #[serde(default)]
     pub newest_compaction: Option<serde_json::Value>,
-    /// `details.cortexkit_checkpoint` on the in-effect compaction entry, whoever wrote
-    /// it. A head Magic Context moved in from standalone carries its adoption cut here,
-    /// and the session's first open starts numbering at it.
-    #[serde(default)]
-    pub moved_checkpoint: Option<serde_json::Value>,
     /// Whether Pi's loop is idle or running when the extension attaches. Pi has no
     /// status API the module can read, and the extension otherwise reports only when
     /// its loop starts or settles, so without this the state stays unknown until the

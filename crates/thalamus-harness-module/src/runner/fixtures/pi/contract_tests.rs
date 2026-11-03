@@ -158,7 +158,7 @@ fn pi_fixtures_match_contract_part_counts() {
                 cut.first_kept_entry_id.as_str(),
                 cut.first_kept_ordinal
             ),
-            ("entry-021", "entry-019", 6),
+            ("entry-021", "entry-019", 7),
             "{version}"
         );
         // entry-020 edits entry-019, so the model sees the replacement, not the stored text.

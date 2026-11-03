@@ -534,10 +534,31 @@ impl Runner {
         let mut _guard = Some(self.lock(&session_ref).await);
         self.observe_locked(&session_ref, &mut _guard).await;
         let Some(session) = self.readable_snapshot(&session_ref)? else {
-            return Ok(json!({"messages": []}).to_string());
+            // Every 0.8 page names the history it was read from, a session this runner
+            // holds no record of included.
+            let (version, incarnation) = self.unwritten_identity(&session_ref);
+            if request
+                .history_version
+                .is_some_and(|bound| bound != version)
+            {
+                return Err(Refusal::new(
+                    errors::HISTORY_CHANGED,
+                    "the session's history changed since the cursor was read",
+                    None,
+                ));
+            }
+            return Ok(json!({
+                "messages": [],
+                "history_version": version,
+                "incarnation": incarnation,
+            })
+            .to_string());
         };
-        // A cursor after a message is bound to the history version it was read under.
-        if request.after_mid.is_some() && request.history_version != Some(session.history_version) {
+        // A cursor is bound to the history version it was read under: a cursor after a
+        // message always carries one, and any read that names one is held to it.
+        if (request.after_mid.is_some() || request.history_version.is_some())
+            && request.history_version != Some(session.history_version)
+        {
             return Err(Refusal::new(
                 errors::HISTORY_CHANGED,
                 "the session's history changed since the cursor was read",
@@ -1150,13 +1171,6 @@ impl Runner {
                     cut.mid, cut.digest, written_at,
                 ));
             }
-        } else if let Some(adoption) = self
-            .store
-            .snapshot(&session_ref, |tx| tx.adoption(&session.lineage))?
-        {
-            // A moved session's lineage starts at its adoption cut, which reports the
-            // last message the move folded (llm-runner §4.3).
-            meta = meta.with_cut(adoption.head_cut.clone());
         }
         if catalog.end > catalog.first_ordinal {
             meta = meta.with_last_ordinal(catalog.end - 1);

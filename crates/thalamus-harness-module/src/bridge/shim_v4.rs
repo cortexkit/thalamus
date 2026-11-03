@@ -357,14 +357,6 @@ pub trait WindowIngest: Send + Sync {
     /// Return the current lineage and first ordinal, the cut (window-start
     /// marker), acknowledged cursor, view (the runner's own edits) and run limits.
     async fn open(&self, session: &str) -> Result<OpenState, &'static str>;
-    /// The compaction key on the first message of the window OpenCode gave the plugin,
-    /// or `None` when it has none, sent with each open. On a lineage that holds no
-    /// message yet, a moved session's key (or a native marker's, after the runner's own
-    /// state was lost) anchors its start and cut without walking history (llm-runner
-    /// §9.6), before Setup asks `session.head` for them.
-    async fn window_marker(&self, _session: &str, _key: Option<Value>) -> Result<(), &'static str> {
-        Ok(())
-    }
     async fn batch(&self, session: &str, batch: Batch) -> Result<BatchAck, &'static str>;
     /// Durably end the active run with this reason and block later steps while mid
     /// survives. Only a revert removing mid may clear the refusal. Return only
@@ -684,10 +676,6 @@ impl Transport {
         crate::step_cost::tally(|| format!("request {path}"));
         match path {
             OPEN => {
-                if let Some(marker) = value.get("window_marker") {
-                    let key = (!marker.is_null()).then(|| marker.clone());
-                    ingest.window_marker(session, key).await?;
-                }
                 let mut state = serde_json::to_value(ingest.open(session).await?)
                     .map_err(|_| "shim_unavailable")?;
                 state["bounds"] = json!({"max_message_bytes":MAX_MESSAGE_BYTES,"queue_bytes":64*1024*1024,

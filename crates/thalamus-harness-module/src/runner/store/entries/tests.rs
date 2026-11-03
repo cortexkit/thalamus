@@ -478,7 +478,7 @@ fn page_reads_only_returned_rows_and_bytes_with_indexed_plans() {
         assert!(plan.contains("harness_runner_entry_mid"), "{plan}");
         take_visits();
         let capped = tx.entry_page("lineage", PageFrom::AfterMid("msg_699"), 500, rows[700].len() + rows[701].len())?;
-        assert_eq!(capped.entries.iter().map(|e| e.ordinal).collect::<Vec<_>>(), [700, 701]);
+        assert_eq!(capped.entries.iter().map(|e| e.ordinal).collect::<Vec<_>>(), [701, 702]);
         let visits = take_visits();
         assert_eq!(visits.body_rows, 2, "byte cap materialized lookahead bodies");
         assert_eq!(visits.body_bytes, rows[700].len() + rows[701].len());
@@ -524,7 +524,7 @@ fn range_after_mid_tail_and_byte_cap_return_exact_results() {
                 .entry_page("lineage", PageFrom::AfterMid("absent"), 10, cap)
                 .is_err());
             assert!(tx
-                .entry_page("lineage", PageFrom::Range(1000), 10, cap)?
+                .entry_page("lineage", PageFrom::Range(1001), 10, cap)?
                 .entries
                 .is_empty());
             assert!(tx

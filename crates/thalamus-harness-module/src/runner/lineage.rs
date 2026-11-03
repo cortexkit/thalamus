@@ -587,9 +587,6 @@ impl Runner {
                 }
             }
             tx.put_session(&*session, now)?;
-            if let Some(adoption) = tx.adoption(&old)? {
-                tx.set_adoption(&new, &adoption)?;
-            }
             Ok(())
         })?;
         Ok(())

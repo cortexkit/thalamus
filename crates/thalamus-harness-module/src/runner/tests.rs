@@ -1259,13 +1259,22 @@ async fn run_cancel_acks_an_active_run_and_ends_it_cancelled() {
 #[tokio::test]
 async fn reads_page_host_rows_verbatim_with_their_envelope_and_run_attribution() {
     let f = fixture();
-    assert_eq!(
-        f.call(&owner(), "session.read", json!({})).await.unwrap(),
-        json!({"messages": []})
+    // A session with no record still names the history a first page would bind to,
+    // the same on its page and its head.
+    let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
+    let head = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    let identity = json!({
+        "history_version": head["history_version"],
+        "incarnation": head["incarnation"],
+    });
+    assert_eq!(head, identity);
+    assert!(
+        head["incarnation"].as_str().is_some_and(|i| !i.is_empty()),
+        "{head}"
     );
     assert_eq!(
-        f.call(&owner(), "session.head", json!({})).await.unwrap(),
-        json!({})
+        page,
+        json!({"messages": [], "history_version": identity["history_version"], "incarnation": identity["incarnation"]})
     );
     let first = f
         .call(&owner(), "session.send", send("hello", "a"))

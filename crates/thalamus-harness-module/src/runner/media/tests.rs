@@ -76,20 +76,17 @@ fn a_tool_results_output_and_each_large_metadata_string_are_described_separately
             StoredPart {
                 part: "0".into(),
                 digest: content_digest(&row["parts"][0]),
-                tag_kind: Some("assistant_text".into()),
+                tag_kind: None,
             },
             StoredPart {
                 part: "1".into(),
                 digest: content_digest(&row["parts"][1]),
-                tag_kind: Some("tool_result_text".into()),
+                tag_kind: None,
             },
         ]
     );
 }
 
-/// A descriptor record describes the message as a read exposes it: the model's text is
-/// cleaned of the tag notation it wrote when the run that wrote it rendered tags, and
-/// left as stored otherwise. A part that cleans to nothing does not count.
 #[test]
 fn descriptors_describe_the_cleaned_model_text_of_a_tag_rendering_run() {
     let row = json!({

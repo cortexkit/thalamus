@@ -51,14 +51,6 @@ pub(crate) struct CutHead {
     pub checkpoint: u64,
 }
 
-/// A moved session's adoption cut: its history line starts at `message_count`, and
-/// `session.head.cut` reports `head_cut`, the last message the move folded.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
-pub(crate) struct Adoption {
-    pub message_count: u64,
-    pub head_cut: cortexkit_role_llm_runner::read::HeadCut,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct WindowHead {
     pub first_ordinal: u64,
@@ -176,63 +168,6 @@ impl Tx<'_> {
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
         })
         .transpose()
-    }
-
-    /// The adoption cut recorded for `lineage`: where a moved session's lineage starts and
-    /// the last message the move folded (llm-runner §4.3). Kept in the session's
-    /// transport state, beside the lineage it belongs to.
-    pub(crate) fn adoption(&self, lineage: &str) -> rusqlite::Result<Option<Adoption>> {
-        let (_, state) = self.transport()?;
-        let adoption = &state["adoption"];
-        if adoption["lineage"] != lineage {
-            return Ok(None);
-        }
-        Ok(serde_json::from_value(adoption["cut"].clone()).ok())
-    }
-
-    pub(crate) fn set_adoption(&self, lineage: &str, adoption: &Adoption) -> rusqlite::Result<()> {
-        let mut state = self.lineage_transport(lineage)?;
-        state["adoption"] = serde_json::json!({"lineage": lineage, "cut": adoption});
-        self.put_transport(&state).map(drop)
-    }
-
-    pub(crate) fn set_anchor_checked(&self, lineage: &str) -> rusqlite::Result<()> {
-        let mut state = self.lineage_transport(lineage)?;
-        state["anchor_checked"] = serde_json::json!(lineage);
-        self.put_transport(&state).map(drop)
-    }
-
-    /// The transport state for `lineage`, started fresh when it describes another
-    /// lineage, as preparing a window does, and marked for the window to be prepared.
-    fn lineage_transport(&self, lineage: &str) -> rusqlite::Result<serde_json::Value> {
-        let (_, mut state) = self.transport()?;
-        if state["lineage"] != lineage {
-            state = serde_json::json!({"lineage": lineage, "view_dirty": true});
-        }
-        Ok(state)
-    }
-
-    /// Start a lineage's window at `first_ordinal`, a moved session's adoption cut
-    /// (llm-runner §4.3), so its first counted message takes that ordinal. A window
-    /// that already holds entries keeps them, and the answer says whether they start
-    /// there: an adoption cut never renumbers stored messages.
-    pub(crate) fn anchor_window(
-        &self,
-        lineage: &str,
-        first_ordinal: u64,
-    ) -> rusqlite::Result<bool> {
-        // Setup can run before the lineage's first message is stored, so its rows may
-        // not exist yet: create them here, and `create_lineage` keeps them.
-        self.create_lineage(lineage)?;
-        if self.window_len(lineage)? > 0 {
-            return Ok(self.window_first(lineage)? == first_ordinal);
-        }
-        self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3,last_mid=NULL,last_assistant_ordinal=NULL,latest_attributed_run=NULL,host_count=0 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,first_ordinal])?;
-        self.tx.execute(
-            "UPDATE harness_runner_window SET first_ordinal=?3 WHERE session_ref=?1 AND lineage=?2",
-            params![self.session_ref, lineage, first_ordinal],
-        )?;
-        Ok(true)
     }
 
     pub(crate) fn set_window_cut(

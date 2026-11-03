@@ -947,21 +947,6 @@ pub(crate) fn new_incarnation() -> String {
 }
 
 impl Runner {
-    /// Where a session's current window starts and the adoption count it was anchored
-    /// at, for tests outside the runner.
-    #[cfg(test)]
-    pub(crate) fn window_start_for_test(&self, reference: &str) -> (u64, Option<u64>) {
-        let record = self.session(reference).unwrap().unwrap();
-        self.store
-            .snapshot(reference, |tx| {
-                Ok((
-                    tx.window_first(&record.lineage)?,
-                    tx.adoption(&record.lineage)?.map(|a| a.message_count),
-                ))
-            })
-            .unwrap()
-    }
-
     pub(crate) fn serves_method(&self, method: &str) -> bool {
         self.mode != crate::config::ModuleMode::PiHeads || OPS_PI.contains(&method)
     }

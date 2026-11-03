@@ -177,16 +177,7 @@ async fn second_open_is_idempotent_and_refetches_nothing() {
     assert_eq!(second["system_text"], "Frozen Pi system");
     assert_eq!(second["tools"].as_array().unwrap().len(), 8);
     assert!(second["tools"][0]["input_schema"].is_object());
-    for field in [
-        "first_ordinal",
-        "cut",
-        "acked",
-        "view",
-        "bounds",
-        "ceiling",
-        "cache_ttl",
-        "render_tags",
-    ] {
+    for field in ["first_ordinal", "cut", "acked", "view", "bounds"] {
         assert!(second.get(field).is_some(), "missing {field}");
     }
     let record = f
@@ -1220,38 +1211,6 @@ async fn a_model_picked_in_pi_becomes_the_sessions_model() {
     );
 }
 
-/// A head Magic Context moved in reports its certified checkpoint on first open, and
-/// the session's window starts at that count, so its first message takes it. A
-/// checkpoint written for another session is a fork's copy and anchors nothing.
-#[tokio::test]
-async fn a_moved_pi_head_starts_numbering_at_its_certified_count() {
-    let f = fixture();
-    let head_cut = json!({"mid":"entry-017","digest":"d".repeat(64),"written_at":7});
-    let mut moved = payload("pi-moved");
-    moved["moved_checkpoint"] = json!({"tag_checkpoint":40,"session":"pi-moved",
-        "message_count":5,"head_cut":head_cut});
-    let (_, reply) = f
-        .endpoint
-        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, moved)
-        .await;
-    assert_ne!(reply["accepted"], false, "{reply}");
-    let first = |session: &str| f.endpoint.runner.window_start_for_test(&reference(session));
-    assert_eq!(first("pi-moved"), (5, Some(5)));
-    let mut fork = payload("pi-fork");
-    fork["moved_checkpoint"] = json!({"tag_checkpoint":40,"session":"pi-moved",
-        "message_count":5,"head_cut":head_cut});
-    let (_, reply) = f
-        .endpoint
-        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, fork)
-        .await;
-    assert_ne!(reply["accepted"], false, "{reply}");
-    assert_eq!(first("pi-fork"), (0, None));
-}
-
-/// A user message a send delivered starts only once the runner knows that send's
-/// sender (runner contract `message_senders`). Here Pi stores the message and the
-/// extension reports its start before reporting which delivery wrote it: the start
-/// waits for that landing report, then goes out with its finish.
 #[tokio::test]
 async fn a_delivered_user_message_starts_once_its_landing_names_the_sender() {
     use crate::bridge::shim_v4::{Batch, EventBatch, Message, WindowIngest};

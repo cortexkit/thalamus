@@ -193,20 +193,9 @@ impl Runner {
                     }),
                     step_items: spec.step_items.clone(),
                 };
-                // A head Magic Context moved in starts numbering at its certified count,
-                // and its Setup need not wait for the window's start: the extension has
-                // reported it, or that there is none.
-                let adoption = request
-                    .moved_checkpoint
-                    .as_ref()
-                    .and_then(|key| super::window_ingest::key_adoption(key, &request.session_id));
                 self.store.write(&reference, |tx| {
                     tx.activate_setup_lifetime(&record.lineage)?;
                     tx.put_session(&record, self.now())?;
-                    if let Some(adoption) = &adoption {
-                        super::window_ingest::adopt(tx, &record, adoption)?;
-                    }
-                    tx.set_anchor_checked(&record.lineage)?;
                     tx.put_output_ref_catalog(
                         record.plan_identity.as_deref().unwrap_or_default(),
                         &admitted.reference_slots,
