@@ -25,6 +25,9 @@ pub const TOOLS_EXECUTE: &str = "/oc2/tools/execute";
 pub const TOOLS_CANCEL: &str = "/oc2/tools/cancel";
 pub const PRE_USER: &str = "/oc2/pre_user";
 pub const ROUTING: &str = "/oc2/routing";
+pub const MARKER: &str = "/oc2/marker";
+pub const ROWS: &str = "/oc2/rows";
+pub const STEP_REFUSED: &str = "/oc2/step/refused";
 
 pub struct Endpoint {
     runner: Arc<Runner>,
@@ -94,7 +97,15 @@ impl Endpoint {
     pub async fn exchange(&self, token: &str, path: &str, value: Value) -> (StatusCode, Value) {
         if !matches!(
             path,
-            SURFACE | SURFACE_CONFIRM | TOOLS_EXECUTE | TOOLS_CANCEL | PRE_USER | ROUTING
+            SURFACE
+                | SURFACE_CONFIRM
+                | TOOLS_EXECUTE
+                | TOOLS_CANCEL
+                | PRE_USER
+                | ROUTING
+                | MARKER
+                | ROWS
+                | STEP_REFUSED
         ) {
             return (StatusCode::NOT_FOUND, json!({"error": "unknown_route"}));
         }
@@ -202,6 +213,36 @@ impl Endpoint {
             ROUTING => {
                 let choice = self.runner.route_account(reference, &value).await;
                 Ok(json!({"choice": choice}))
+            }
+            // The host is writing a compaction marker: its text and checkpoint, when the
+            // runner asked for one; otherwise an empty answer, and the plugin refuses it.
+            MARKER => Ok(self
+                .runner
+                .compaction_marker(reference)
+                .map_err(|_| "shim_unavailable")?
+                .unwrap_or_else(|| json!({}))),
+            // The plugin refused a model request: the run ends with its reason.
+            STEP_REFUSED => {
+                let reason = value["reason"].as_str().ok_or("invalid_request")?;
+                if reason.is_empty()
+                    || reason.len() > 64
+                    || !reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                {
+                    return Err("invalid_request");
+                }
+                tracing::warn!(target: "opencode2", session = %reference, %reason,
+                    "the plugin refused a model request; its run ends with the reason");
+                self.runner.refuse_step(reference, reason);
+                Ok(json!({}))
+            }
+            ROWS => {
+                let marker = value["marker"].as_str().ok_or("invalid_request")?;
+                let rows = self
+                    .runner
+                    .compaction_rows_below(reference, marker)
+                    .await
+                    .map_err(|_| "shim_unavailable")?;
+                Ok(json!({"rows": rows}))
             }
             _ => Err("unknown_route"),
         }

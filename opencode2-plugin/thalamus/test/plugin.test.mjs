@@ -80,6 +80,25 @@ test("a request missing a plan tool is refused, and the tool is registered for t
   assert.ok(ctx.registered.has("board"));
 });
 
+test("a request the plugin refuses is reported to the module with its reason", async () => {
+  const endpoint = module({ "/oc2/surface": plan, "/oc2/step/refused": {} });
+  const thalamus = createThalamus({ call: endpoint.call });
+  await assert.rejects(thalamus.context(context(), { sessionID: "ses_1", tools: { execute: {} } }),
+    { code: "thalamus_plan_tools_unregistered" });
+  assert.deepEqual(endpoint.calls.filter((c) => c.path === "/oc2/step/refused").map((c) => c.body),
+    [{ session_id: "ses_1", reason: "thalamus_plan_tools_unregistered" }]);
+});
+
+test("a refusal the module made itself isn't reported back", async () => {
+  const endpoint = module({
+    "/oc2/surface": () => { throw Object.assign(new Error("x"), { code: "compaction_unavailable" }); },
+  });
+  const thalamus = createThalamus({ call: endpoint.call });
+  await assert.rejects(thalamus.context(context(), { sessionID: "ses_1", tools: {} }),
+    { code: "compaction_unavailable" });
+  assert.ok(!endpoint.calls.some((c) => c.path === "/oc2/step/refused"));
+});
+
 test("a session the module doesn't host is refused", async () => {
   const thalamus = createThalamus({ call: module({ "/oc2/surface": { managed: false } }).call });
   await assert.rejects(thalamus.context(context(), { sessionID: "ses_x", tools: {} }),

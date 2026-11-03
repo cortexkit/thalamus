@@ -130,6 +130,17 @@ pub trait Host: Send + Sync {
     fn renders_compaction(&self) -> bool {
         false
     }
+    /// Ask the host to write its own compaction marker for the session as message `id`,
+    /// at the session's tail once it is idle (`cortexkit-role-compaction` M1). The host
+    /// asks the runner for the marker's text when it writes it.
+    async fn place_marker(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _id: &str,
+    ) -> Result<(), String> {
+        Err("this host writes no compaction markers".into())
+    }
     /// The session's finished messages on its active path, oldest first, as the host
     /// stores them: what the session's compaction entries are mapped from.
     async fn transcript(&self, _key: &str, _session: &SessionId) -> Result<Vec<Value>, ReadError> {

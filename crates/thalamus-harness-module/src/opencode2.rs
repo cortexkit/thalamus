@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, RwLock},
 };
@@ -136,12 +136,14 @@ struct Attached {
     directory: String,
 }
 
-/// The live server's endpoint, for content reads that run outside any async task.
-static ENDPOINT: OnceLock<RwLock<Option<ServerEndpoint>>> = OnceLock::new();
+/// Each running server's endpoint by the server's state folder, for content reads that
+/// run outside any async task. A session's content locator names the server it lives on,
+/// so a read never reaches another server's sessions.
+static ENDPOINTS: OnceLock<RwLock<HashMap<String, ServerEndpoint>>> = OnceLock::new();
 
-/// The endpoint of the running OpenCode 2 server, if one runs.
-pub(crate) fn server_endpoint() -> Option<ServerEndpoint> {
-    ENDPOINT.get()?.read().ok()?.clone()
+/// The endpoint of the running OpenCode 2 server whose state folder is `server`, if it runs.
+pub(crate) fn server_endpoint(server: &str) -> Option<ServerEndpoint> {
+    ENDPOINTS.get()?.read().ok()?.get(server).cloned()
 }
 
 /// Write the running server's address and password owner-only to `path`, replacing the
@@ -168,11 +170,15 @@ fn write_attach(path: &std::path::Path, endpoint: &ServerEndpoint, executable: &
     }
 }
 
-fn publish_endpoint(endpoint: Option<ServerEndpoint>) {
-    *ENDPOINT
-        .get_or_init(|| RwLock::new(None))
+fn publish_endpoint(server: &str, endpoint: Option<ServerEndpoint>) {
+    let mut endpoints = ENDPOINTS
+        .get_or_init(|| RwLock::new(HashMap::new()))
         .write()
-        .unwrap_or_else(|p| p.into_inner()) = endpoint;
+        .unwrap_or_else(|p| p.into_inner());
+    match endpoint {
+        Some(endpoint) => endpoints.insert(server.to_owned(), endpoint),
+        None => endpoints.remove(server),
+    };
 }
 
 pub struct Opencode2Host {
@@ -214,6 +220,12 @@ fn refusal(code: &str, message: impl std::fmt::Display) -> Value {
 }
 
 impl Opencode2Host {
+    /// The key this host's server is known by in content locators: its state folder,
+    /// which stays the same across server and module restarts.
+    fn server_key(&self) -> String {
+        self.state_dir.to_string_lossy().into_owned()
+    }
+
     pub fn new(ledger: SharedLedger, config: Config, root: &std::path::Path) -> Self {
         Self {
             ledger,
@@ -330,7 +342,7 @@ impl Opencode2Host {
             if let Some(mut gone) = server.take() {
                 let _ = gone.handle.shutdown().await;
             }
-            publish_endpoint(None);
+            publish_endpoint(&self.server_key(), None);
         }
         let link = self
             .link
@@ -384,7 +396,7 @@ impl Opencode2Host {
             Client::new(endpoint.clone()).map_err(|error| refusal("host_unavailable", error))?,
         );
         write_attach(&self.attach_file, &endpoint, &self.config.executable);
-        publish_endpoint(Some(endpoint));
+        publish_endpoint(&self.server_key(), Some(endpoint));
         *server = Some(Server {
             handle,
             client: client.clone(),
@@ -483,7 +495,7 @@ impl Opencode2Host {
         if let Some(mut server) = self.server.lock().await.take() {
             let _ = server.handle.shutdown().await;
         }
-        publish_endpoint(None);
+        publish_endpoint(&self.server_key(), None);
     }
 }
 
@@ -576,6 +588,18 @@ impl Host for Opencode2Host {
         true
     }
 
+    async fn place_marker(&self, key: &str, session: &SessionId, id: &str) -> Result<(), String> {
+        self.session(key)
+            .filter(|attached| attached == session)
+            .ok_or("the session isn't hosted here")?;
+        let client = self.client().await.map_err(|error| error.to_string())?;
+        client
+            .compact(&session.0, id)
+            .await
+            .map(drop)
+            .map_err(|error| format!("{error:?}"))
+    }
+
     async fn transcript(&self, key: &str, session: &SessionId) -> Result<Vec<Value>, ReadError> {
         self.session(key)
             .filter(|attached| attached == session)
@@ -653,7 +677,10 @@ impl Host for Opencode2Host {
             },
             registrations: Vec::new(),
             model: launch.model.clone(),
-            content: Some(ContentLocator::Opencode2 { session: native.0 }),
+            content: Some(ContentLocator::Opencode2 {
+                session: native.0,
+                server: self.server_key(),
+            }),
         })
     }
 

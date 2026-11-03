@@ -60,6 +60,17 @@ impl Client {
         .await
     }
 
+    /// Ask the session for a compaction, written as message `id` once the session is
+    /// idle. A plugin's `compaction` hook supplies its text, so no model call is made.
+    pub async fn compact(&self, session: &str, id: &str) -> Result<Value, RunnerError> {
+        self.data(
+            "POST",
+            &format!("/api/session/{}/compact", segment(session)),
+            Some(json!({"id": id, "delivery": "queue"})),
+        )
+        .await
+    }
+
     /// Admit a synthetic message (a template send), which the model reads as user text.
     pub async fn synthetic(&self, session: &str, body: Value) -> Result<Value, RunnerError> {
         self.data(

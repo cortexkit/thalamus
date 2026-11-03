@@ -106,6 +106,36 @@ async fn a_plan_naming_a_compaction_provider_is_refused_at_admission() {
     assert_eq!(f.sessions_written(), 0);
 }
 
+/// A host can refuse a step before the runner has seen that run's prompt land, while
+/// the run is still `pending`: the refusal is recorded against that run, which then ends
+/// with it, instead of staying open until the idle backstop.
+#[tokio::test]
+async fn a_step_refused_before_its_prompt_lands_is_recorded_against_its_run() {
+    let h = hosted();
+    h.admit().await;
+    let key = h.session_ref();
+    let reply =
+        h.f.call(&owner(), "session.send", send("again", "second"))
+            .await
+            .unwrap();
+    let run_id = reply["run_id"].as_str().unwrap().to_owned();
+    h.f.runner
+        .store
+        .write(&key, |tx| {
+            let mut run: RunRecord = tx.run(&run_id)?.unwrap();
+            run.state = "pending".into();
+            tx.put_run(&run_id, &run)
+        })
+        .unwrap();
+    h.f.runner.refuse_step(&key, "plan_stale");
+    assert_eq!(
+        h.f.runner
+            .step_refusal(&key)
+            .map(|refusal| (refusal.run_id, refusal.reason)),
+        Some((run_id, "plan_stale".to_owned()))
+    );
+}
+
 /// A session whose plan was frozen naming a compaction provider, with no view in
 /// place: its turns end `compaction_unavailable` before any model call, and a step the
 /// host starts by itself (a person typing into an attached terminal) is refused too.

@@ -18,6 +18,11 @@ use cortexkit_role_compaction::setup::ModelRef;
 use super::*;
 use crate::neutral::session::{Facts, StepPlan};
 
+/// The text of a compaction marker the runner asks its host for. The model never reads
+/// it: requests render from the view, which leaves the marker out.
+const MARKER_TEXT: &str =
+    "Earlier messages of this session are summarised by its compaction provider.";
+
 /// The role a compaction provider declares on the route it opens to the runner.
 pub(crate) const COMPACTION_RUNNER_ROLE: &str = "compaction-runner";
 pub(crate) const COMPACTION_RUNNER_VERSION: &str = "v1";
@@ -98,6 +103,14 @@ impl Runner {
     /// The session's contract entries, numbered: every finished message on its active
     /// path, mapped from the host's own store under the harness's rules (W4.2).
     async fn compaction_entries(&self, session: &SessionRecord) -> Result<Vec<Entry>, Refusal> {
+        Ok(self.compaction_transcript(session).await?.1)
+    }
+
+    /// The host's stored messages of the session, oldest first, and its numbered entries.
+    async fn compaction_transcript(
+        &self,
+        session: &SessionRecord,
+    ) -> Result<(Vec<Value>, Vec<Entry>), Refusal> {
         let host = self.host_for(session)?;
         let handle = session
             .host
@@ -130,7 +143,7 @@ impl Runner {
             )
         })?;
         crate::neutral::number(0, &mut entries);
-        Ok(entries)
+        Ok((rows, entries))
     }
 
     /// The session's route to its compaction provider, bound to it under its scope.
@@ -177,10 +190,36 @@ impl Runner {
             return Ok(());
         };
         let route = self.compaction_route(&session, &facts)?;
-        let entries = self.compaction_entries(&session).await?;
+        let (rows, entries) = self.compaction_transcript(&session).await?;
         let compaction = self
             .compaction()
             .expect("checked by implements_compaction_for");
+        // The host's own compaction marker for the applied view's cut (M1): recorded once
+        // it's in the transcript, so this notice reports it, and asked for when due.
+        let markers: Vec<String> = rows
+            .iter()
+            .filter(|row| row["type"] == "compaction")
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect();
+        let due = compaction
+            .sessions
+            .marker_due(session_ref, &markers, &entries, self.now(), || {
+                crate::opencode2::message_id()
+            })
+            .await
+            .map_err(unavailable)?;
+        if let (Some(marker), Some(handle)) = (due, session.host.as_ref()) {
+            match self
+                .host_for(&session)?
+                .place_marker(&session.key, &handle.id, &marker.id)
+                .await
+            {
+                Ok(()) => tracing::info!(target: "runner", session = %session_ref,
+                    marker = %marker.id, version = marker.version, "asked the host for a compaction marker"),
+                Err(error) => tracing::warn!(target: "runner", session = %session_ref,
+                    %error, "the host didn't take a compaction marker; asked again later"),
+            }
+        }
         compaction
             .sessions
             .wrote(
@@ -193,6 +232,66 @@ impl Runner {
             )
             .await
             .map_err(unavailable)
+    }
+
+    /// The text and checkpoint of the compaction marker the session's host is writing:
+    /// the one the runner asked for (M1). `None` when it asked for none, so the host
+    /// writes no compaction of its own.
+    pub(crate) fn compaction_marker(&self, session_ref: &str) -> Result<Option<Value>, Refusal> {
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(None);
+        };
+        let Some(compaction) = self.compaction() else {
+            return Ok(None);
+        };
+        let Some(marker) = compaction
+            .sessions
+            .awaited_marker(session_ref)
+            .map_err(unavailable)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(json!({
+            "summary": MARKER_TEXT,
+            "checkpoint": {
+                "checkpoint": marker.checkpoint,
+                "through": marker.through,
+                "session": session.session,
+            },
+        })))
+    }
+
+    /// The host's stored messages below compaction marker `marker` that the applied
+    /// view keeps: after its cut (all of them when it has none), oldest first. The host
+    /// builds a request only from its newest marker on, so its plugin rebuilds these.
+    pub(crate) async fn compaction_rows_below(
+        &self,
+        session_ref: &str,
+        marker: &str,
+    ) -> Result<Vec<Value>, Refusal> {
+        let session = self
+            .session(session_ref)?
+            .ok_or_else(|| Refusal::invalid("session_id"))?;
+        let compaction = self
+            .compaction()
+            .ok_or_else(|| unavailable("this module holds no compaction state"))?;
+        let cut = compaction
+            .sessions
+            .applied_cut(session_ref)
+            .map_err(unavailable)?;
+        let (rows, _) = self.compaction_transcript(&session).await?;
+        let end = rows
+            .iter()
+            .position(|row| row["id"] == marker)
+            .ok_or_else(|| unavailable("the marker isn't in the session's transcript"))?;
+        let start = match cut {
+            Some(through) => rows[..end]
+                .iter()
+                .position(|row| row["id"] == through.as_str())
+                .map_or(0, |at| at + 1),
+            None => 0,
+        };
+        Ok(rows[start..end].to_vec())
     }
 
     /// Before a model request of the session: Setup when its provider doesn't manage
@@ -280,14 +379,20 @@ impl Runner {
 
     /// Record that the active run's step was refused for `reason`, so the run ends with
     /// it once the host reports the step stopped.
-    fn refuse_step(&self, session_ref: &str, reason: &str) {
+    ///
+    /// The run is the active one, or else the newest still `pending`: a host can refuse
+    /// a step before the runner has seen that run's prompt land (OpenCode 2 starts the
+    /// step as soon as it stores the prompt), and the run stays `pending` until then.
+    pub(crate) fn refuse_step(&self, session_ref: &str, reason: &str) {
         let run = self.store.read(session_ref, |tx| {
-            Ok(tx
-                .live_runs::<RunRecord>()?
-                .into_iter()
-                .rev()
-                .find(|run| run.state == "active")
-                .map(|run| run.run_id))
+            let runs = tx.live_runs::<RunRecord>()?;
+            let newest = |state: &str| {
+                runs.iter()
+                    .rev()
+                    .find(|run| run.state == state)
+                    .map(|run| run.run_id.clone())
+            };
+            Ok(newest("active").or_else(|| newest("pending")))
         });
         if let Ok(Some(run_id)) = run {
             self.set_step_refusal(

@@ -56,6 +56,12 @@ impl Rig {
 
     /// A rig whose sessions' compaction provider is the scripted `mc`.
     async fn start_with(label: &str, mc: Option<Arc<super::test_providers::Mc>>) -> Self {
+        // The module's warnings, such as a failed read of the session, print with the
+        // test output.
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_test_writer()
+            .try_init();
         let executable = std::path::PathBuf::from(
             std::env::var_os("THALAMUS_OPENCODE2_BIN")
                 .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.2.3"),
@@ -801,5 +807,246 @@ async fn real_opencode2_records_the_pages_apps_read() {
             std::fs::write(dir.join(name), text + "\n").unwrap();
         }
     }
+    rig.running.shutdown().await;
+}
+
+/// A view with a cut: the runner asks OpenCode for its own compaction marker at the cut
+/// (M1), OpenCode writes it with no model call, carrying the numbering checkpoint (T2,
+/// T3), and the next notice reports it. From then on OpenCode builds requests only from
+/// the marker on, and the plugin rebuilds the kept messages below it from their stored
+/// rows: the next request starts with exactly the messages the last one before the
+/// marker had, tool call and result included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_messages() {
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-marker", Some(mc.clone())).await;
+    let binding = rig.binding("ses_markercut");
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    for (index, (prompt, send)) in [
+        ("First turn.", json!({"model": model(), "plan": managed})),
+        ("TOOL_TURN in the second turn.", json!({})),
+        ("Third turn.", json!({})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut send = send;
+        send["prompt"] = json!(prompt);
+        send["send_id"] = json!(format!("marker-{index}"));
+        let status = rig.turn(&binding, send).await;
+        assert_eq!(status["state"], "completed", "{prompt}: {status}");
+    }
+
+    // The provider cuts the first turn and puts a summary at the start.
+    let mut provider = binding.clone();
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let provider_call = |method: &'static str, params: Value| {
+        let runner = rig.runner.clone();
+        let provider = provider.clone();
+        async move {
+            let body = json!({"method": method, "params": params}).to_string();
+            let text = runner
+                .dispatch(&provider, body.as_bytes())
+                .await
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+    };
+    let page = provider_call(
+        "session.entries",
+        json!({"select": {"by": "after"}, "detail": "full"}),
+    )
+    .await;
+    let entries = page["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"));
+    let first_reply = entries
+        .iter()
+        .find(|entry| entry["ordinal"] == 2)
+        .unwrap_or_else(|| panic!("no second entry: {page}"));
+    let through = first_reply["mid"].as_str().unwrap().to_owned();
+    let view = View::seal(
+        1,
+        vec![
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec!["SUMMARY_MARKER of the first turn.".into()],
+                    ),
+                },
+            ),
+            Edit::new(
+                1,
+                EditOp::Cut {
+                    through: through.clone(),
+                },
+            ),
+        ],
+    );
+    let accepted = provider_call("session.apply_view", json!({"view": view})).await;
+    assert_eq!(accepted["answer"], "accepted", "{accepted}");
+
+    // The fourth turn renders from the view; the marker is asked for once it's written.
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Fourth turn.", "send_id": "marker-4"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let host = rig.runner.host_for(&session).unwrap().clone();
+    let handle = session.host.clone().unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let marker = loop {
+        let rows = host.transcript(&session.key, &handle.id).await.unwrap();
+        if let Some(row) = rows.iter().find(|row| row["type"] == "compaction") {
+            break row.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no compaction marker was written: {rows:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    // The first turn's prompt and reply hold numbers 1 and 2.
+    assert_eq!(
+        marker["metadata"]["cortexkit_checkpoint"],
+        json!({"checkpoint": 2, "through": through, "session": "ses_markercut"}),
+        "{marker}"
+    );
+    // Every model request is a turn's, under the plan's system text: a summary run of
+    // OpenCode's own would carry its compaction prompt instead.
+    for request in rig.captures() {
+        let system = request["body"]["messages"][0].to_string();
+        assert!(
+            system.contains("Frozen OpenCode 2 system"),
+            "a model request outside the plan (the marker cost a model call?): {system}"
+        );
+    }
+
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Fifth turn.", "send_id": "marker-5"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let requests = rig.captures();
+    let last_with = |marker: &str| -> Vec<Value> {
+        requests
+            .iter()
+            .rfind(|request| request["body"]["messages"].to_string().contains(marker))
+            .unwrap_or_else(|| panic!("no request carried {marker}"))["body"]["messages"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let before = requests
+        .iter()
+        .filter(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("Fourth turn.")
+        })
+        .find(|request| {
+            !request["body"]["messages"]
+                .to_string()
+                .contains("Fifth turn.")
+        })
+        .expect("the fourth turn's request")["body"]["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let after = last_with("Fifth turn.");
+    assert!(
+        before
+            .iter()
+            .any(|message| message.to_string().contains("SUMMARY_MARKER")),
+        "{before:?}"
+    );
+    assert!(
+        !before
+            .iter()
+            .any(|message| message.to_string().contains("First turn.")),
+        "the cut turn reached the model: {before:?}"
+    );
+    assert!(
+        after.len() > before.len(),
+        "the request after the marker is shorter: {after:?}"
+    );
+    assert_eq!(
+        after[..before.len()],
+        before[..],
+        "the request after the marker changed the messages before it"
+    );
+    // The next notice reports the marker.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !mc
+        .calls_to("compaction.notice")
+        .iter()
+        .any(|call| call.to_string().contains("marker_written"))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no notice reported the marker: {:?}",
+            mc.calls_to("compaction.notice")
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    rig.running.shutdown().await;
+}
+
+/// A session whose plan names a compaction provider that doesn't answer: no view is in
+/// place, so its turn must not reach the model (compaction contract W1.3a). The module
+/// refuses the step, the plugin refuses OpenCode's model request, and the run ends
+/// `error` with `compaction_unavailable` as soon as OpenCode reports the session idle,
+/// not at the idle backstop minutes later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_refused_step_ends_its_run_without_a_model_call() {
+    let mc = Arc::new(super::test_providers::Mc::default());
+    mc.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let rig = Rig::start_with("real-opencode2-refused", Some(mc.clone())).await;
+    let binding = rig.binding("ses_refused");
+    let mut managed = plan(&["prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let reply = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "UNMANAGED_TURN", "send_id": "refused-1",
+                "model": model(), "plan": managed}),
+        )
+        .await;
+    let run_id = reply["run_id"].clone();
+    assert!(!run_id.is_null(), "{reply}");
+    let status = settle(&rig.runner, &binding, &run_id, 20).await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(
+        status["error"]["provider_code"], "compaction_unavailable",
+        "{status}"
+    );
+    assert!(
+        !rig.captures()
+            .iter()
+            .any(|request| request["body"].to_string().contains("UNMANAGED_TURN")),
+        "the turn reached the model without a view"
+    );
     rig.running.shutdown().await;
 }

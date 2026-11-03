@@ -8,7 +8,9 @@
 // tool would pass on. Every route names the OpenCode session it acts for; the module
 // answers only for sessions it hosts.
 import { closeSync, readSync } from "node:fs";
+import { rememberHostMedia } from "./host-media.mjs";
 import { renderWithPlan } from "./render.mjs";
+import { restoreRow } from "./restore.mjs";
 import { installRouting } from "./routing.mjs";
 import { load } from "./vendor/compaction-view/index.mjs";
 
@@ -18,6 +20,8 @@ const UNDECLARED_CALL_MS = 10 * 60_000;
 const REPLY_MARGIN_MS = 30_000;
 const ROUTE_MS = 10_000;
 export const PRE_USER_DEADLINE_MS = 3_000;
+// Step refusals the module decided and recorded itself.
+const MODULE_REFUSALS = new Set(["compaction_unavailable", "host_relaunch_failed"]);
 // Where the runner marks a message it delivered, in the prompt's metadata.
 export const DELIVERY_KEY = "cortexkit_delivery";
 // OpenCode 2 wraps plugin tools into its code-mode `execute` tool unless they opt out;
@@ -209,7 +213,23 @@ export function createThalamus({
   // Each model request of a hosted session carries exactly its plan's system text and
   // tools, with this session's own definitions: OpenCode keeps one definition per name for
   // every session in the folder, and the request takes the definitions the hook leaves.
+  // A refused request never reaches the model, and OpenCode leaves no message behind
+  // that would end the run. So the module is told why, and ends the run with that
+  // reason once OpenCode reports the session idle. Refusals the module made itself are
+  // already recorded there.
   async function context(ctx, event) {
+    try {
+      await render(ctx, event);
+    } catch (error) {
+      const code = typeof error?.code === "string" ? error.code : "thalamus_step_failed";
+      if (!MODULE_REFUSALS.has(code)) {
+        await call("/oc2/step/refused", { session_id: event.sessionID, reason: code }).catch(() => {});
+      }
+      throw error;
+    }
+  }
+
+  async function render(ctx, event) {
     const surface = await surfaceOf(event.sessionID, true);
     const names = new Set(surface.tools.map((tool) => tool.name));
     allowed.set(event.sessionID, names);
@@ -228,14 +248,49 @@ export function createThalamus({
     if (typeof surface.system_text === "string") event.system = [{ type: "text", text: surface.system_text }];
     // A session whose plan names a compaction provider renders from its view's plan.
     if (surface.plan) {
-      const rows = await ctx.session.context({ sessionID: event.sessionID });
-      event.messages = renderWithPlan(event.messages, rows, surface.plan, await clean());
+      rememberHostMedia(event.messages);
+      let rows = await ctx.session.context({ sessionID: event.sessionID });
+      let messages = event.messages;
+      // After a compaction marker, OpenCode builds the request only from the marker on.
+      // The rows the view keeps below the marker are read back from OpenCode through
+      // the module and rebuilt as OpenCode would build them.
+      if (rows[0]?.type === "compaction") {
+        const below = await keptBelow(event.sessionID, rows[0].id);
+        messages = [...below.flatMap((row) => restoreRow(row, event.model)), ...messages];
+        rows = [...below, ...rows];
+      }
+      event.messages = renderWithPlan(messages, rows, surface.plan, await clean());
     }
     event.tools = Object.fromEntries(surface.tools.map((tool) => [tool.name, {
       description: typeof tool.description === "string" ? tool.description : "",
       input: structuredClone(inputSchema(tool)),
     }]));
     if (surface.install === true) await confirm(event.sessionID, surface.generation, true);
+  }
+
+  // The rows the view keeps below compaction marker `marker`, oldest first. They don't
+  // change while the marker is the session's newest, so they're read once per marker.
+  const kept = new Map();
+  async function keptBelow(sessionID, marker) {
+    const cached = kept.get(sessionID);
+    if (cached?.marker === marker) return cached.rows;
+    const answer = await call("/oc2/rows", { session_id: sessionID, marker });
+    if (!Array.isArray(answer?.rows)) throw failure("thalamus_rows_unavailable");
+    kept.set(sessionID, { marker, rows: answer.rows });
+    return answer.rows;
+  }
+
+  // OpenCode writes a compaction marker only when the module asks it to (the module
+  // places one at a view's cut). The module supplies the marker's text and the numbering
+  // checkpoint it stores, so no model call is made. A compaction the module didn't ask
+  // for (a person's `/compact`) is refused, so OpenCode never summarises a session with
+  // its own model.
+  async function compaction(event) {
+    const answer = await call("/oc2/marker", { session_id: event.sessionID });
+    if (typeof answer?.summary !== "string" || !answer.checkpoint) throw failure("thalamus_compaction_refused");
+    // `keepID` left undefined, not unset: OpenCode's default would keep a text copy of
+    // the recent tail beside the summary.
+    event.result = { summary: answer.summary, metadata: { keepID: undefined, cortexkit_checkpoint: answer.checkpoint } };
   }
 
   // Report whether an offered plan change is in effect on this request. The module puts a
@@ -278,7 +333,7 @@ export function createThalamus({
     if (Array.isArray(blocks) && blocks.length === 1 && typeof blocks[0] === "string") event.prompt.text = blocks[0];
   }
 
-  return { context, gate, prompt, ensure };
+  return { context, gate, prompt, ensure, compaction };
 }
 
 // The plugin for one project folder. Its hooks are registered before anything that can
@@ -302,6 +357,7 @@ export function setupWith(ctx, makeCall) {
   return [
     ctx.session.hook("context", (event) => ready().context(ctx, event)),
     ctx.session.hook("prompt", (event) => ready().prompt(ctx, event)),
+    ctx.session.hook("compaction", (event) => ready().compaction(event)),
     ctx.tool.hook("execute.before", (event) => ready().gate(event)),
     // Auxiliary model requests have no plan: a title or summary run would send the
     // session's history under OpenCode's own system text and tools.

@@ -29,6 +29,32 @@ use super::provider::{self, Route, SetupOutcome};
 use super::rides::Before;
 use super::setup::Session;
 use super::store::{CompactionStore, Stored};
+use super::views::Marker;
+
+/// How long the runner waits for a marker it asked its host for before asking again.
+const MARKER_RETRY_MS: u64 = 10 * 60_000;
+
+/// The id of the last message `view`'s cut leaves out, if it has one.
+fn cut_through(view: &cortexkit_role_compaction::view::View) -> Option<&String> {
+    view.edits.iter().find_map(|edit| match &edit.op {
+        cortexkit_role_compaction::view::EditOp::Cut { through } => Some(through),
+        _ => None,
+    })
+}
+
+/// The numbering checkpoint of a marker at a cut through message `through` (T2): the
+/// highest number on `entries` up to and including that message, 0 when none is
+/// numbered. `None` when the message isn't among `entries`.
+fn checkpoint_through(entries: &[Entry], through: &str) -> Option<u64> {
+    let end = entries.iter().position(|entry| entry.mid == through)?;
+    Some(
+        entries[..=end]
+            .iter()
+            .flat_map(|entry| entry.parts.iter().filter_map(|part| part.tag))
+            .max()
+            .unwrap_or(0),
+    )
+}
 
 /// The plan's compaction item, frozen with the session: the provider module, the
 /// session's role (`preset`, which llm-runner requires and Setup carries unchanged),
@@ -218,6 +244,95 @@ impl Compaction {
         }
         self.save(session_ref, &stored)?;
         Ok(outcome)
+    }
+
+    /// The host compaction marker for the applied view's cut (M1). `markers` are the ids
+    /// of the compaction marker messages in the host's transcript: a marker the host was
+    /// asked for and that is now there is recorded written, and the next notice reports
+    /// it. Returns the marker to ask the host for now: when the applied view has a cut no
+    /// marker stands for yet, or when one asked for more than `MARKER_RETRY_MS` ago still
+    /// isn't there. A marker still awaited takes the newest cut, since the host asks for
+    /// its text only when it writes it. `new_id` mints the id of the host's marker message.
+    pub async fn marker_due(
+        &self,
+        session_ref: &str,
+        markers: &[String],
+        entries: &[Entry],
+        now_ms: u64,
+        new_id: impl FnOnce() -> String,
+    ) -> Result<Option<Marker>, String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        if let Some(marker) = stored.views.marker.as_mut() {
+            if !marker.written && markers.contains(&marker.id) {
+                marker.written = true;
+                let version = marker.version;
+                stored.outbox.event(Event::MarkerWritten { version });
+            }
+        }
+        let cut = stored.views.applied.as_ref().and_then(|view| {
+            let through = cut_through(view)?;
+            Some((
+                view.version,
+                through.clone(),
+                checkpoint_through(entries, through)?,
+            ))
+        });
+        let due = match cut {
+            None => None,
+            Some((version, through, checkpoint)) => match stored.views.marker.take() {
+                Some(marker) if marker.written && marker.through == through => {
+                    stored.views.marker = Some(marker);
+                    None
+                }
+                Some(mut marker) if !marker.written => {
+                    marker.version = version;
+                    marker.through = through;
+                    marker.checkpoint = checkpoint;
+                    let retry = marker.asked_at_ms + MARKER_RETRY_MS <= now_ms;
+                    if retry {
+                        marker.asked_at_ms = now_ms;
+                    }
+                    stored.views.marker = Some(marker.clone());
+                    retry.then_some(marker)
+                }
+                _ => {
+                    let marker = Marker {
+                        version,
+                        through,
+                        id: new_id(),
+                        checkpoint,
+                        asked_at_ms: now_ms,
+                        written: false,
+                    };
+                    stored.views.marker = Some(marker.clone());
+                    Some(marker)
+                }
+            },
+        };
+        self.save(session_ref, &stored)?;
+        Ok(due)
+    }
+
+    /// The marker the host was asked for and hasn't written yet: what its compaction
+    /// stores when it runs.
+    pub fn awaited_marker(&self, session_ref: &str) -> Result<Option<Marker>, String> {
+        Ok(self
+            .load(session_ref)?
+            .views
+            .marker
+            .filter(|marker| !marker.written))
+    }
+
+    /// The id of the last message the applied view's cut leaves out, if it has a cut.
+    pub fn applied_cut(&self, session_ref: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .load(session_ref)?
+            .views
+            .applied
+            .as_ref()
+            .and_then(cut_through)
+            .cloned())
     }
 
     /// The transcript changed durably: entries were written, or from `changed_from` on

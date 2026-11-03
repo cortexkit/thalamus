@@ -25,6 +25,31 @@ pub struct Views {
     /// A newer accepted view, applied from the next step boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<View>,
+    /// The host compaction marker for the applied view's cut (M1): asked of the host,
+    /// then seen written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<Marker>,
+}
+
+/// A compaction marker the runner asked its host to write at a view's cut (M1). The
+/// host appends it at the session's tail; the runner records which cut it stands for and
+/// the numbering checkpoint stored with it (T2, T3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Marker {
+    /// The view whose cut it was asked for.
+    pub version: u64,
+    /// The id of the last message that cut leaves out.
+    pub through: String,
+    /// The id the runner chose for the host's marker message.
+    pub id: String,
+    /// The highest number before the first entry the cut keeps.
+    pub checkpoint: u64,
+    /// When the runner last asked the host for it, in milliseconds since the Unix epoch.
+    #[serde(default)]
+    pub asked_at_ms: u64,
+    /// The host's marker message has been seen in the session's transcript.
+    #[serde(default)]
+    pub written: bool,
 }
 
 impl Views {

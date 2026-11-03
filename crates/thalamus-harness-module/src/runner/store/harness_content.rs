@@ -23,7 +23,8 @@ pub enum ContentLocator {
     /// A Pi session's JSONL journal and the session id its header names.
     Pi { file: PathBuf, session: String },
     /// A session on the module's shared OpenCode 2 server, read through its HTTP API.
-    Opencode2 { session: String },
+    /// `server` is that server's state folder, which names it across restarts.
+    Opencode2 { session: String, server: String },
 }
 
 impl ContentLocator {
@@ -105,8 +106,9 @@ impl ContentSources {
             ContentLocator::Pi { file, session } => Arc::new(PiJournal {
                 journal: Mutex::new(thalamus_harness_pi::content::Journal::new(file, session)),
             }),
-            ContentLocator::Opencode2 { session } => Arc::new(Opencode2 {
+            ContentLocator::Opencode2 { session, server } => Arc::new(Opencode2 {
                 session: session.clone(),
+                server: server.clone(),
             }),
         };
         open.insert(session_ref.to_owned(), reader.clone());
@@ -230,6 +232,7 @@ struct PiJournal {
 /// short-lived thread with its own runtime, because a store read can run on any thread.
 struct Opencode2 {
     session: String,
+    server: String,
 }
 
 impl HarnessContent for Opencode2 {
@@ -241,7 +244,7 @@ impl HarnessContent for Opencode2 {
         if mids.is_empty() {
             return Ok(HashMap::new());
         }
-        let endpoint = crate::opencode2::server_endpoint()
+        let endpoint = crate::opencode2::server_endpoint(&self.server)
             .ok_or("harness store unreadable: the OpenCode 2 server isn't running")?;
         let session = self.session.clone();
         let mids: Vec<String> = mids.iter().map(|mid| (*mid).to_owned()).collect();
