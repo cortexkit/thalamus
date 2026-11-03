@@ -94,11 +94,6 @@ LOCAL_HOST_BINARY = {
     # OpenCode re-encodes before saving still completes its run, and media_read serves
     # the uploaded bytes; a small image saved unchanged is the control.
     "thalamus-harness-module runner::real_system_tests::real_opencode1_re_encoded_image_attachment_completes_and_stays_readable",
-    # THALAMUS_OPENCODE_BIN (1.18.35), THALAMUS_SCALING_OUT and python3; started only by
-    # probes/opencode-scaling/drive.py. Times real OpenCode steps through the runner and the
-    # plugin on private hosts seeded with 1,000 and 150,000 messages, loopback model, no quota.
-    # It records evidence and asserts no timing, so a pass says only that the run finished.
-    "thalamus-harness-module runner::scaling_tests::real_opencode1_scaling_step_cost",
     # THALAMUS_OPENCODE_BIN (1.18.35): a private server stopped as a module restart does,
     # then deletion of its owned state; no prompts, operator database, provider
     # credentials, or model requests.
@@ -208,7 +203,6 @@ LINUX_ONLY_MODULES = (
     "thalamus-harness-claude mcp::tests::live::",
     "thalamus-harness-codex host::tests::",
     "thalamus-harness-codex mcp::tests::live_tests::",
-    "thalamus-harness-module runner::scaling_tests::",
     "thalamus-harness-opencode host::tests::",
     "thalamus-harness-pi host::tests::",
 )

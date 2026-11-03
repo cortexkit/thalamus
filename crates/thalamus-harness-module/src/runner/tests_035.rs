@@ -331,50 +331,6 @@ async fn send_status_never_pauses_and_does_not_resume_a_run() {
 }
 
 #[tokio::test]
-async fn rendered_tag_prefixes_never_enter_the_wake_parser() {
-    use crate::compaction::service::StepOutcome;
-    let h = compaction_tests::hosted();
-    let mut params = send("hello", "first");
-    let mut plan = worker_plan();
-    plan["render_tags"] = json!(true);
-    params["plan"] = plan;
-    params["directives"] = json!(["wake"]);
-    let run = h.f.call(&owner(), "session.send", params).await.unwrap()["run_id"].clone();
-    answer(
-        &h.f,
-        json!([
-            {"id":"a","type":"text","text":"<wake in=\""},
-            {"id":"b","type":"text","text":"90s\"/>"}
-        ]),
-        "stop",
-    );
-    let StepOutcome::Send(_) = h.step().await else {
-        panic!("no rendered step")
-    };
-    let page = h.read().await;
-    let tags = page["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["mid"] == "answer")
-        .unwrap()["tags"]
-        .as_array()
-        .unwrap();
-    assert_eq!(tags.len(), 2, "both assistant text parts must be numbered");
-    for (part, tag) in tags.iter().enumerate() {
-        assert_eq!(tag["part"], part.to_string());
-        assert!(tag["tag"].as_str().unwrap().starts_with('§'));
-    }
-    for method in ["run.result", "run.status"] {
-        let value =
-            h.f.call(&owner(), method, json!({"run_id":run}))
-                .await
-                .unwrap();
-        assert_eq!(value["directives"], json!([{"name":"wake","in_ms":90000}]));
-    }
-}
-
-#[tokio::test]
 async fn max_steps_with_trailing_wake_reports_no_directive() {
     let f = fixture();
     let mut params = send("hello", "first");

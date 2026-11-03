@@ -206,49 +206,6 @@ async fn startup_still_eagerly_recovers_a_nonterminal_run() {
 }
 
 #[tokio::test]
-async fn refused_readmission_names_the_session_failure_and_records_the_run_crash() {
-    let mut f = compaction_tests::hosted().f;
-    let compaction = f.runner.compaction().unwrap();
-    let first = f
-        .call(&owner(), "session.send", send("hello", "refuse"))
-        .await
-        .unwrap();
-    forget_hosts(&f.host);
-    f.restart();
-    f.runner.set_compaction(compaction);
-    *f.host.refuse.lock().unwrap() = Some(json!({"error":"project_root_not_allowed"}));
-    f.runner.recover().await.unwrap();
-    let result = f
-        .call(&owner(), "run.result", json!({"run_id":first["run_id"]}))
-        .await
-        .unwrap();
-    assert_eq!(result["state"], "interrupted");
-    assert_eq!(result["reason"], "runner_crash");
-    assert_eq!(
-        f.runner
-            .session(&owner().session_ref().unwrap())
-            .unwrap()
-            .unwrap()
-            .ended_reason
-            .as_deref(),
-        Some("project_root_not_allowed")
-    );
-    assert!(matches!(
-        f.runner
-            .compaction_hold(&owner().session_ref().unwrap())
-            .await,
-        crate::compaction::service::StepOutcome::Unavailable("session_ended")
-    ));
-    assert_eq!(
-        f.call(&owner(), "session.send", send("again", "next"))
-            .await
-            .unwrap_err()
-            .code,
-        "session_ended"
-    );
-}
-
-#[tokio::test]
 async fn tool_result_recorded_and_terminal_recover_without_a_second_terminal() {
     let mut f = fixture();
     let first = f
@@ -341,7 +298,7 @@ async fn undispatched_call_is_dropped_from_reads_and_every_later_model_view() {
     assert!(calls["calls"].as_array().unwrap().is_empty());
     use crate::bridge::shim_v4::WindowIngest;
     let view = f.runner.hold(&session_ref, 0).await.unwrap();
-    let view = crate::compaction::service::Rendered {
+    let view = crate::runner::tool_result::Rendered {
         version: view["view"]["view_version"].as_u64().unwrap(),
         edits: serde_json::from_value(view["view"]["edits"].clone()).unwrap(),
     };
@@ -352,7 +309,7 @@ async fn undispatched_call_is_dropped_from_reads_and_every_later_model_view() {
     f.restart();
     f.runner.set_compaction(compaction);
     let next = f.runner.hold(&session_ref, 0).await.unwrap();
-    let next = crate::compaction::service::Rendered {
+    let next = crate::runner::tool_result::Rendered {
         version: next["view"]["view_version"].as_u64().unwrap(),
         edits: serde_json::from_value(next["view"]["edits"].clone()).unwrap(),
     };
@@ -445,7 +402,7 @@ async fn dropping_one_pending_call_preserves_executed_siblings_and_native_part_i
     let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
     assert!(!page.to_string().contains("never_executed"));
     assert!(page.to_string().contains("executed_sibling"));
-    let mut view = crate::compaction::service::Rendered {
+    let mut view = crate::runner::tool_result::Rendered {
         version: 0,
         edits: vec![Edit::Append {
             mid: "msg_siblings".into(),

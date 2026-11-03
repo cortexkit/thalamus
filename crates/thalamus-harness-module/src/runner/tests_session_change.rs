@@ -364,7 +364,7 @@ async fn a_tool_change_restarts_the_host_on_the_new_plan() {
 
 async fn surface_ride(f: &Fixture, reference: &str) {
     let ride = crate::bridge::shim_v4::RewriteRide {
-        cause: crate::compaction::contract::ride::RideCause::SurfaceChange,
+        cause: crate::bridge::shim_v4::HostRideCause::SurfaceChange,
         model: "p/m".into(),
         surface_digest: None,
         sent_ttl_ms: None,

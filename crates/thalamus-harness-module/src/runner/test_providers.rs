@@ -1,0 +1,127 @@
+//! A scripted provider for tests: a step-transform provider's declaration and hooks,
+//! and a compaction provider's answers, recorded with the route each call came on.
+use super::*;
+use crate::compaction::client::{Client, Error as ClientError, ModuleRoutes, Transport};
+use crate::neutral::provider::{CallError, Route};
+use crate::neutral::route::SessionRoutes;
+use std::sync::atomic::AtomicBool;
+
+#[derive(Default)]
+pub(crate) struct Mc {
+    /// Every call in order: `{method, params, harness, session}`, the last two naming the
+    /// session the route was bound to (empty on a module-level route).
+    pub calls: Mutex<Vec<Value>>,
+    /// The answer to `transform.declare`.
+    pub declaration: Mutex<Option<Value>>,
+    /// The answer to every `transform.hook`.
+    pub hook_answer: Mutex<Option<Value>>,
+    /// While set, every call fails.
+    pub down: AtomicBool,
+}
+
+impl Mc {
+    fn answer(&self, body: &[u8], harness: &str, session: &str) -> Result<Vec<u8>, ()> {
+        let call: Value = serde_json::from_slice(body).map_err(|_| ())?;
+        self.calls
+            .lock()
+            .unwrap()
+            .push(json!({"method": call["method"], "params": call["params"],
+            "harness": harness, "session": session}));
+        if self.down.load(Ordering::SeqCst) {
+            return Err(());
+        }
+        let answer = match call["method"].as_str() {
+            Some("transform.declare") => self.declaration.lock().unwrap().clone(),
+            Some("transform.hook") => self.hook_answer.lock().unwrap().clone(),
+            Some("compaction.setup") => Some(json!({"answer": "ready"})),
+            Some("compaction.notice") => Some(json!({"answer": "received"})),
+            Some("compaction.ride") => Some(json!({"answer": "nothing"})),
+            _ => None,
+        };
+        answer
+            .map(|answer| answer.to_string().into_bytes())
+            .ok_or(())
+    }
+
+    /// The calls to `method`, in order.
+    pub fn calls_to(&self, method: &str) -> Vec<Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call["method"] == method)
+            .cloned()
+            .collect()
+    }
+}
+
+struct ModuleRoute(Arc<Mc>);
+#[async_trait::async_trait]
+impl Transport for ModuleRoute {
+    async fn request(&self, body: Vec<u8>, _: Duration) -> Result<Vec<u8>, ClientError> {
+        self.0
+            .answer(&body, "", "")
+            .map_err(|_| ClientError::Unavailable)
+    }
+}
+
+struct SessionRoute {
+    mc: Arc<Mc>,
+    harness: String,
+    session: String,
+}
+#[async_trait::async_trait]
+impl Route for SessionRoute {
+    async fn call(&self, body: Vec<u8>, _: Duration) -> Result<Vec<u8>, CallError> {
+        self.mc
+            .answer(&body, &self.harness, &self.session)
+            .map_err(|_| CallError::Failed("scripted provider unavailable".into()))
+    }
+}
+
+struct McRoutes(Arc<Mc>);
+impl ModuleRoutes for McRoutes {
+    fn client(&self, _: &str, _: Option<&crate::management::SessionScope>) -> Client {
+        Client::new(Arc::new(ModuleRoute(self.0.clone())))
+    }
+}
+impl SessionRoutes for McRoutes {
+    fn compaction(
+        &self,
+        _: &str,
+        harness: &str,
+        session: &str,
+        _: crate::management::SessionScope,
+    ) -> Box<dyn Route> {
+        Box::new(SessionRoute {
+            mc: self.0.clone(),
+            harness: harness.into(),
+            session: session.into(),
+        })
+    }
+    fn hooks(
+        &self,
+        provider: &str,
+        harness: &str,
+        session: &str,
+        scope: crate::management::SessionScope,
+    ) -> Box<dyn Route> {
+        self.compaction(provider, harness, session, scope)
+    }
+}
+
+/// Give `runner` compaction state in `store` and route every provider call to `mc`.
+pub(crate) fn attach_to_runner(
+    runner: &Arc<Runner>,
+    store: &Arc<cortexkit_store::SqliteStore>,
+    mc: &Arc<Mc>,
+) {
+    let routes = Arc::new(McRoutes(mc.clone()));
+    runner.set_compaction(Arc::new(Compacting {
+        sessions: crate::neutral::session::Compaction::new(
+            crate::neutral::store::CompactionStore::open(store.clone()).unwrap(),
+        ),
+        routes: routes.clone(),
+        modules: routes,
+    }));
+}

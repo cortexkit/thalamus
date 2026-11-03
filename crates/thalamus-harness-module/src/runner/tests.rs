@@ -24,6 +24,8 @@ mod export_reads;
 pub(crate) mod fakes;
 #[path = "tests_lifecycle.rs"]
 mod lifecycle;
+#[path = "tests_lineage.rs"]
+mod lineage;
 #[cfg(all(feature = "runner-crash-hooks", unix))]
 #[path = "tests_native_hold.rs"]
 mod native_hold;
@@ -1900,8 +1902,6 @@ async fn real_opencode1_llm_runner_session() {
         mc_ui: Default::default(),
         hosts: Default::default(),
     };
-    #[cfg(all(feature = "runner-crash-hooks", unix))]
-    let proof_config = config.clone();
     let health = Arc::new(crate::health::Health::default());
     let manager = Arc::new(
         crate::opencode::Manager::new_with_store(
@@ -2096,8 +2096,6 @@ async fn real_opencode1_llm_runner_session() {
         input["message"]["parts"][0]["text"],
         "unattributed native noReply input"
     );
-    #[cfg(all(feature = "runner-crash-hooks", unix))]
-    marker_live::prove_window_and_paging(proof_config, &root, &binding, &model).await;
     assert_eq!(runner.erase(&binding).await.unwrap(), json!({"ok": true}));
     manager.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);

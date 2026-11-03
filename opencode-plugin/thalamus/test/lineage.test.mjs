@@ -466,25 +466,22 @@ test("a_cut_renders_its_own_numbering_before_the_watch_reports_the_new_line", as
   shim.forget("cut-before-watch");
 });
 
-test("uncounted_rows_are_neither_reported_nor_numbered_but_the_model_still_sees_them", () => {
-  // A moved session's window starts at the standalone marker, a real user message with
-  // a compaction part, followed by its finished summary; a runner-written marker has
-  // only a compaction part. Neither the summary nor a compaction-only message is a
-  // counted message (llm-runner §4.8, OpenCode 1).
+test("a_completed_compaction_pair_is_not_reported_but_an_unfinished_one_is", () => {
+  // A compaction pair whose summary completed is the host's marker: neither its opening
+  // user message nor its summary is a transcript entry (compaction contract W4.2). An
+  // opening message whose summary never completed is an entry. The model still sees
+  // every message the host sends.
   const marker = { info: { id: "marker", role: "user" }, parts: [
     { id: "marker-text", type: "text", text: "earlier" }, { id: "marker-compaction", type: "compaction" }] };
-  const summary = { info: { id: "summary", role: "assistant", summary: true, finish: "stop", time: { completed: 1 } },
+  const summary = { info: { id: "summary", role: "assistant", parentID: "marker", summary: true, finish: "stop", time: { completed: 1 } },
     parts: [{ id: "summary-text", type: "text", text: "what happened" }] };
-  const bare = { info: { id: "bare", role: "user" }, parts: [{ id: "bare-compaction", type: "compaction" }] };
+  const unfinished = { info: { id: "unfinished", role: "user" }, parts: [{ id: "unfinished-compaction", type: "compaction" }] };
   const window = createWindow({ initial });
-  const input = [marker, summary, bare, user("next")];
+  const input = [marker, summary, unfinished, user("next")];
   const batch = window.step(input);
-  assert.deepEqual(batch.messages.map((entry) => entry.mid), ["marker", "next"]);
-  assert.deepEqual(input.map((message) => message.info.id), ["marker", "summary", "bare", "next"]);
+  assert.deepEqual(batch.messages.map((entry) => entry.mid), ["unfinished", "next"]);
+  assert.deepEqual(input.map((message) => message.info.id), ["marker", "summary", "unfinished", "next"]);
   assert.equal(input[1].parts[0].text, "what happened");
-  // The marker's compaction part takes no number, so the next counted part is 2.
-  assert.equal(input[0].parts[0].text, "§1§ earlier");
-  assert.equal(input[3].parts[0].text, "§2§ next");
 });
 
 // A head's plugin sends the compaction key on its window's first message with its open:

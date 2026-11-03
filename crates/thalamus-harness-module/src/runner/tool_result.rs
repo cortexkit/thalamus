@@ -682,8 +682,8 @@ impl Runner {
     pub(super) async fn tool_result_step(
         &self,
         session_ref: &str,
-        rendered: crate::compaction::service::Rendered,
-    ) -> Result<Option<crate::compaction::service::Rendered>, &'static str> {
+        rendered: Rendered,
+    ) -> Result<Option<Rendered>, &'static str> {
         let _guard = self.lock(session_ref).await;
         let lineage_before = match self.session(session_ref) {
             Ok(Some(session)) => session.lineage,
@@ -721,116 +721,10 @@ impl Runner {
         // After the engine's edits, so a tag the engine prepends to the same output
         // stays in front of the tool's text and the send follows it.
         edits.extend(appends);
-        Ok(Some(crate::compaction::service::Rendered {
+        Ok(Some(Rendered {
             version: version(&edits),
             edits,
         }))
-    }
-
-    /// Whether appending the entries of the sends landed at this step would change a
-    /// number a part already shows. A send renders inside the tool result that carried
-    /// it, so text the model wrote after that result, in the same step, moves one number
-    /// on: the session must then move to a new lineage before anything shows it.
-    #[cfg(test)]
-    fn landing_renumbers(
-        &self,
-        session_ref: &str,
-        session: &SessionRecord,
-        landed: &[String],
-    ) -> Result<bool, Error> {
-        let Some(compaction) = self.compaction() else {
-            return Ok(false);
-        };
-        if !session.render_tags {
-            return Ok(false);
-        }
-        let source = self.compaction_source(session_ref, session)?;
-        let mut entries = source.messages(0)?;
-        let mut bits = Vec::with_capacity(entries.len());
-        for (ordinal, _) in &entries {
-            bits.push(source.tag_rendered(*ordinal)?);
-        }
-        let basis = thalamus_runner_core::computed::Basis::new(
-            session_ref,
-            &session.lineage,
-            compaction.tags().anchor(session_ref)?,
-        );
-        let before = thalamus_runner_core::computed::Numbering::compute(
-            basis.clone(),
-            &crate::compaction::opencode::stream(&entries, &bits),
-        )?;
-        for raw in landed {
-            let message: Value = serde_json::from_str(raw)?;
-            if !entries
-                .iter()
-                .any(|(_, m)| m["info"]["id"] == message["info"]["id"])
-            {
-                entries.push((entries.len() as u64, message));
-            }
-        }
-        bits.resize(entries.len(), false);
-        let after = thalamus_runner_core::computed::Numbering::compute(
-            basis,
-            &crate::compaction::opencode::stream(&entries, &bits),
-        )?;
-        Ok(before.renumbered_by(&after))
-    }
-
-    /// The send's text as the model sees it inside the tool result, decided once when
-    /// it lands. When the run renders tags, the send's own entry shows its computed
-    /// number in front of the text: the entry renders right after the tool result
-    /// carrying it, so it takes the number that follows. A read of the entry then
-    /// shows the number the model actually received.
-    /// `pending` holds the entries of sends landed earlier in this step, which are not
-    /// stored yet. Numbering needs the lineage's whole transcript, so this reads it:
-    /// landing a send is rare next to the steps that carry it.
-    #[cfg(test)]
-    fn shown(
-        &self,
-        session_ref: &str,
-        session: &SessionRecord,
-        pending: &[String],
-        landing_tag_rendered: bool,
-        entry: &str,
-        text: &str,
-    ) -> Result<String, Error> {
-        let Some(compaction) = self.compaction() else {
-            return Ok(text.to_owned());
-        };
-        if !session.render_tags || !landing_tag_rendered {
-            return Ok(text.to_owned());
-        }
-        let value: Value = serde_json::from_str(entry)?;
-        let mid = value["info"]["id"].as_str().unwrap_or_default().to_owned();
-        let source = self.compaction_source(session_ref, session)?;
-        let mut current = source.messages(0)?;
-        let mut bits = Vec::with_capacity(current.len());
-        for (ordinal, _) in &current {
-            bits.push(source.tag_rendered(*ordinal)?);
-        }
-        for raw in pending.iter().map(String::as_str).chain([entry]) {
-            let pending: Value = serde_json::from_str(raw)?;
-            if !current
-                .iter()
-                .any(|(_, m)| m["info"]["id"] == pending["info"]["id"])
-            {
-                current.push((current.len() as u64, pending));
-            }
-        }
-        bits.resize(current.len(), landing_tag_rendered);
-        let numbering = thalamus_runner_core::computed::Numbering::compute(
-            thalamus_runner_core::computed::Basis::new(
-                session_ref,
-                &session.lineage,
-                compaction.tags().anchor(session_ref)?,
-            ),
-            &crate::compaction::opencode::stream(&current, &bits),
-        )?;
-        compaction.tags().expose(session_ref, numbering.highest())?;
-        Ok(match numbering.number_of(&mid, "0") {
-            Some(number) => cortexkit_role_llm_runner::tags::render_counted_text(number, text),
-            None => text.to_owned(),
-        })
     }
 
     /// Lands the held `tool_result` sends this step's fresh tool result can carry.
@@ -957,15 +851,7 @@ impl Runner {
             let entry_mid = intent.landing.entry_mid.clone();
             let entry = intent.landing.entry.clone();
             let at = intent.landing.at;
-            let pending: Vec<String> = landed.iter().map(|landed| landed.1.clone()).collect();
-            let shown = self.shown(
-                session_ref,
-                &session,
-                &pending,
-                intent.tag_rendered,
-                &entry,
-                &text,
-            )?;
+            let shown = text.clone();
             let call_key = intent.landing.call_key.clone();
             ordered.landed_as = Some(Mode::ToolResult);
             ordered.tool_result = Some(Landing {
@@ -1023,19 +909,6 @@ impl Runner {
                 (run_id, tag_rendered)
             })
             .collect();
-        // A send that lands inside numbered history would change a number already
-        // shown. The session moves to a new lineage first, and the sends land there.
-        let pending: Vec<String> = landed.iter().map(|landed| landed.1.clone()).collect();
-        if self.landing_renumbers(session_ref, &session, &pending)? {
-            let old = session.lineage.clone();
-            self.renumber_lineage(session_ref, &mut session)?;
-            for send in sends.iter_mut().filter(|send| send.lineage == old) {
-                send.lineage = session.lineage.clone();
-            }
-            for run in joined.values_mut().filter(|run| run.lineage == old) {
-                run.lineage = session.lineage.clone();
-            }
-        }
         // Recorded before the view goes out: the step that sends it replays from here.
         self.store.write(session_ref, |tx| {
             let entries: Vec<super::store::transcript::NewEntry<'_>> = landed
@@ -1069,4 +942,13 @@ impl Runner {
         })?;
         Ok(true)
     }
+}
+
+/// A step's rendered edits, as the plugin receives them: the runner's own edits on the
+/// host's messages, under a version that changes with them.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Rendered {
+    pub version: u64,
+    pub edits: Vec<Edit>,
 }

@@ -234,44 +234,6 @@ async fn a_wake_racing_parking_finishes_with_a_live_native_session() {
         .any(|row| row.contains("new work")));
 }
 
-async fn parked_cut_is_recovered(restart: bool) {
-    let mut h = finished().await;
-    let reference = key();
-    h.f.clock.fetch_add(60_001, Ordering::SeqCst);
-    h.f.runner.sweep().await;
-    assert!(h.f.runner.session(&reference).unwrap().unwrap().parked);
-    let view = h.summary_view(1, 0, true).await;
-    h.deliver(&view).await;
-    assert!(
-        !h.f.runner.quiescent(&reference),
-        "cut fixture supplied no new obligation"
-    );
-    if restart {
-        h.restart();
-        h.f.runner.recover().await.unwrap();
-    } else {
-        h.f.runner.sweep().await;
-    }
-    assert!(!h.f.runner.session(&reference).unwrap().unwrap().parked);
-    assert_eq!(h.f.host.launches.lock().unwrap().len(), 2);
-    let prepared =
-        h.f.runner
-            .store
-            .snapshot(&reference, |tx| tx.prepared_cut::<Value>())
-            .unwrap();
-    assert_eq!(prepared.unwrap()["ready"], true);
-}
-
-#[tokio::test]
-async fn startup_recovers_cut_work_that_arrived_after_parking() {
-    parked_cut_is_recovered(true).await;
-}
-
-#[tokio::test]
-async fn sweep_recovers_cut_work_that_arrived_after_parking() {
-    parked_cut_is_recovered(false).await;
-}
-
 #[tokio::test]
 async fn cancelling_a_parking_waiter_keeps_the_stop_and_wake_fenced() {
     let h = finished().await;

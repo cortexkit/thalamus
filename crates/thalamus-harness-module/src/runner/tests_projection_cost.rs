@@ -188,7 +188,7 @@ async fn projection_reader_costs_at_20000() {
         h.f.runner
             .tool_result_step(
                 &key,
-                crate::compaction::service::Rendered {
+                crate::runner::tool_result::Rendered {
                     version: 1,
                     edits: vec![],
                 },
@@ -208,7 +208,7 @@ async fn projection_reader_costs_at_20000() {
         h.f.runner
             .tool_result_step(
                 &key,
-                crate::compaction::service::Rendered {
+                crate::runner::tool_result::Rendered {
                     version: 1,
                     edits: vec![],
                 },

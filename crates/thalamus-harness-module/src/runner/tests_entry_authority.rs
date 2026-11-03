@@ -293,67 +293,6 @@ async fn entry_above_storage_cap_fences_the_session_by_name() {
 }
 
 #[tokio::test]
-async fn entry_cost_snapshot_residuals_at_20000() {
-    use crate::compaction::service::StepOutcome;
-    let h = super::compaction_tests::hosted();
-    h.admit().await;
-    h.read().await;
-    seed(&h.f, 20_000, true);
-    h.f.observe(&h.session_ref()).await;
-    h.compaction()
-        .limits(&h.session_ref(), Some(1_000_000_000), Some(4096));
-    assert!(matches!(h.step().await, StepOutcome::Send(_)));
-    take_visits();
-    let page =
-        h.f.call(
-            &owner(),
-            "session.read",
-            json!({"from_ordinal":100,"limit":100,"max_bytes":4_000_000}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(page["messages"].as_array().unwrap().len(), 100);
-    assert_eq!(page["messages"][0]["mid"], "seed-100");
-    assert_eq!(page["messages"][99]["mid"], "seed-199");
-    assert_eq!(page["next_from_ordinal"], 200);
-    let reads = take_visits();
-    assert_eq!(reads.written_rows, 0);
-    eprintln!("ENTRY_COST read100 rows=20000 {reads:?}");
-    let StepOutcome::Send(_) = h.step().await else {
-        panic!("warm step refused");
-    };
-    let steps = take_visits();
-    assert_eq!(steps.written_rows, 0);
-    eprintln!("ENTRY_COST step rows=20000 {steps:?}");
-    let numbered = h.f.call(&owner(),"session.read",json!({"lineage_id":page["lineage_id"],"from_ordinal":19999,"limit":1,"max_bytes":4_000_000})).await.unwrap();
-    assert_eq!(numbered["messages"][0]["mid"], "seed-19999");
-    assert!(numbered["messages"][0]["tags"][0]["tag"].is_string());
-    take_visits();
-    h.f.host.push_raw(&json!({"info":{"id":"cost-new","role":"assistant","time":{"created":20001,"completed":20001},"finish":"stop"},"parts":[{"id":"cost-new-part","type":"text","text":"new entry"}]}).to_string());
-    h.f.observe(&h.session_ref()).await;
-    let writes = take_visits();
-    let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
-    let catalog =
-        h.f.runner
-            .store
-            .read(&h.session_ref(), |tx| tx.entry_catalog(&session.lineage))
-            .unwrap();
-    assert_eq!(catalog.entry_count, 20001);
-    assert_eq!(catalog.last_mid.as_deref(), Some("cost-new"));
-    assert_eq!(
-        writes.written_rows, 1,
-        "append rewrote old bodies: {writes:?}"
-    );
-    eprintln!("ENTRY_COST append rows=20000 {writes:?}");
-    h.f.observe(&h.session_ref()).await;
-    assert_eq!(
-        take_visits().written_rows,
-        0,
-        "replay duplicated entry writes"
-    );
-}
-
-#[tokio::test]
 async fn lineage_transition_reopens_with_prefix_tags_and_reclaims_old_bodies() {
     // The new lineage's numbers cannot be exposed, so the transition stays pending.
     let mut h = super::compaction_tests::hosted();

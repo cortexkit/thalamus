@@ -99,28 +99,11 @@ fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Resul
                 .map(|i| (r.run_id.clone(), i as u64))
         })
         .collect();
-    // The numbering over the whole lineage and each entry's writer, as the bounded
-    // reader must reproduce them.
-    let source = f.runner.compaction_source(&session_ref, &session).unwrap();
-    let tag_rendered: Vec<bool> = source
-        .messages(0)
-        .unwrap()
-        .iter()
-        .map(|(ordinal, _)| source.tag_rendered(*ordinal).unwrap())
-        .collect();
-    let numbering = f.runner.compaction().and_then(|compaction| {
-        compaction
-            .numbering(
-                &super::super::compaction::lineage_of(&session_ref, &session, source.as_ref()),
-                false,
-            )
-            .unwrap()
-    });
     let encode = |index: usize| -> String {
         let row = &rows[index];
         let message: Value = serde_json::from_str(row.raw.get()).unwrap();
-        let cleaned = crate::compaction::opencode::exposed(&message, tag_rendered[index]);
-        let served = cleaned.as_ref().unwrap_or(&message);
+        // Entries are served as the host stored them.
+        let served = &message;
         // The full-history oracle hashes the served blocks itself, independently of
         // the production reader's cached digest records.
         let digest = cortexkit_role_llm_runner::content_digest::content_digest(served);
@@ -133,13 +116,6 @@ fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Resul
                 cortexkit_role_llm_runner::read::descriptors::PartDigest::new(i.to_string(), part)
             })
             .collect();
-        let exposed = cleaned.map(|cleaned| RawValue::from_string(cleaned.to_string()).unwrap());
-        let tags = crate::compaction::service::Compaction::part_tags(
-            numbering.as_deref(),
-            tag_rendered[index],
-            &message,
-        )
-        .unwrap();
         serde_json::to_string(&Entry {
             ordinal: index as u64,
             mid: &row.id,
@@ -176,8 +152,7 @@ fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Resul
             rich_ui: None,
             client_message_id: None,
             tool_times: Vec::new(),
-            tags,
-            message: exposed.as_deref().unwrap_or(&row.raw),
+            message: &row.raw,
             digest: Some(&digest),
             part_digests: Some(part_digests),
         })
@@ -237,8 +212,9 @@ fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Resul
         .or(start)
         .filter(|next| *next < count);
     let mut page = format!(
-        "{{\"lineage_id\":{},\"messages\":[{}]",
-        json!(session.lineage),
+        "{{\"history_version\":{},\"incarnation\":{},\"messages\":[{}]",
+        session.history_version,
+        json!(session.incarnation()),
         picked
             .iter()
             .map(|(_, e)| e.as_str())
@@ -1035,7 +1011,7 @@ async fn lineage_change_byte_cap_and_frame_refusals_match_the_full_readers() {
     let host = f.host.only();
     f.host.answer(&host, "first answer", None);
     let before = f.call(&owner(), "session.read", json!({})).await.unwrap();
-    let old = before["lineage_id"].as_str().unwrap().to_owned();
+    let old = current(&f).lineage;
     // An edit of an earlier host row moves the session to a new lineage.
     {
         let mut hosts = f.host.sessions.lock().unwrap();
@@ -1055,15 +1031,17 @@ async fn lineage_change_byte_cap_and_frame_refusals_match_the_full_readers() {
         "small",
     ));
     assert_parity(&f, "new lineage").await;
+    // A cursor read under the earlier history version is refused once history changed.
     let refused = f
         .call(
             &owner(),
             "session.read",
-            json!({"after_mid": before["messages"][0]["mid"], "lineage_id": old}),
+            json!({"after_mid": before["messages"][0]["mid"],
+                "history_version": before["history_version"]}),
         )
         .await
         .unwrap_err();
-    assert_eq!(refused.code, errors::LINEAGE_CHANGED);
+    assert_eq!(refused.code, errors::HISTORY_CHANGED);
     let session = current(&f);
     assert_ne!(session.lineage, old);
     // The image alone cannot fit a frame: refused by name, never cut.
@@ -1569,7 +1547,7 @@ async fn tool_result_landing_reads_only_carrier_and_new_entries() {
         .runner
         .tool_result_step(
             &key(),
-            crate::compaction::service::Rendered {
+            crate::runner::tool_result::Rendered {
                 version: 1,
                 edits: vec![],
             },

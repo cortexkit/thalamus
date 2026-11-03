@@ -1,5 +1,5 @@
 use super::*;
-use cortexkit_role_llm_runner::{read::ReadMessage, tags::PartTag};
+use cortexkit_role_llm_runner::read::ReadMessage;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -19,11 +19,8 @@ fn check_descriptors(row: &Value) -> Value {
     let (described, stored, _) = Pi.describe(row, false).unwrap();
     let mut read = ReadMessage::new(1, "pi-entry", described.serve(0).unwrap());
     read.digest = Some(described.digest);
-    read.part_digests = Some(described.part_digests);
-    read.tags = stored
-        .iter()
-        .map(|part| PartTag::untagged(part.part.clone()))
-        .collect();
+    read.part_digests = Some(crate::runner::media::media_digests(&described.part_digests));
+    read = read.with_part_keys(stored.iter().map(|part| part.part.clone()).collect());
     read.check_descriptor_rows("pi").unwrap();
     read.message
 }

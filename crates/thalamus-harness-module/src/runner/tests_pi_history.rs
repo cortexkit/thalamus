@@ -76,7 +76,7 @@ impl Rig {
         session.head = true;
         session.key = "pi-history-host".into();
         session.lineage_generation = 1;
-        session.lineage = super::compaction::lineage_id(&reference, 1);
+        session.lineage = crate::runner::lineage::lineage_id(&reference, 1);
         session.launch.session_ref = reference.clone();
         let locator = store::harness_content::ContentLocator::Pi {
             file: file.clone(),

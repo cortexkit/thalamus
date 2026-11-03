@@ -2,10 +2,10 @@
 //! tool call runs goes out appended to that call's result at the next model step, and
 //! every later step replays the same bytes, across a module restart too. With no tool
 //! result coming it falls through to the list's next mode.
+use super::compaction_tests::StepOutcome;
 use super::compaction_tests::{hosted, Hosted};
 use super::*;
 use crate::bridge::shim::{Edit, Field};
-use crate::compaction::service::StepOutcome;
 
 fn ordered(id: &str, modes: Value) -> Value {
     json!({"send_id": id, "prompt": format!("reminder {id}"), "delivery": modes})

@@ -1402,299 +1402,6 @@ async fn a_delivered_user_message_starts_once_its_landing_names_the_sender() {
     // prompt row at its message_started and finds its sender there.
 }
 
-/// Real Pi under a plan that names Magic Context and renders tags, against a stand-in
-/// provider. Setup reaches the provider with Pi's serializer profile, the provider's
-/// first view reaches the model, the model sees each part with its tag, and
-/// `session.read` numbers the same parts.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs a real Pi install (PI_BIN) and python3"]
-async fn real_pi_head_renders_a_compaction_view_and_tags() {
-    use crate::runner::test_compaction::{attach_to_runner, Bus, Mc};
-    let f = fixture();
-    f.source.compaction.store(true, Ordering::SeqCst);
-    f.source.render_tags.store(true, Ordering::SeqCst);
-    let mc = Arc::new(Mc::default());
-    // The provider's first view puts a summary ahead of the window, as Pi entries.
-    *mc.setup.lock().unwrap() = Some(json!({"answer":"ready","initial":{
-        "compaction_id":"head","version":1,"range":{"from":0,"to":0},
-        "replacement":[{"type":"message","id":"memory-head",
-            "message":{"role":"user","content":"MEMORY_HEAD"}}]}}));
-    let bus = Arc::new(Bus::default());
-    attach_to_runner(
-        &f.endpoint.runner,
-        &f.store,
-        Arc::new(|| crate::now().0),
-        &mc,
-        &bus,
-    );
-    let mut pi = start_real_pi(&f).await;
-    let port = pi.port;
-    let session = pi.session.clone();
-    let mark = pi.events.len();
-    writeln!(
-        pi.stdin,
-        "{}",
-        json!({"id": "first", "type": "prompt", "message": "FIRST_TURN"})
-    )
-    .unwrap();
-    pi.stdin.flush().unwrap();
-    {
-        let RealPi { rx, events, .. } = &mut pi;
-        wait(
-            events,
-            rx,
-            |e| e["type"] == "agent_settled",
-            "the first turn",
-            mark,
-        );
-        let errors: Vec<_> = events[mark..]
-            .iter()
-            .filter(|e| e["type"] == "extension_error")
-            .collect();
-        assert!(errors.is_empty(), "extension errors: {errors:?}");
-    }
-    let calls = mc.calls.lock().unwrap().clone();
-    let setup = calls
-        .iter()
-        .find(|call| call["method"] == "compaction.setup")
-        .unwrap_or_else(|| panic!("no Setup reached the provider; calls: {calls:?}"));
-    eprintln!("pi compaction test: setup {setup}");
-    assert!(
-        setup.to_string().contains(r#""serializer_profile":"pi""#),
-        "Setup doesn't name Pi's serializer profile: {setup}"
-    );
-    // A later step keeps rendering the view.
-    let mark = pi.events.len();
-    writeln!(
-        pi.stdin,
-        "{}",
-        json!({"id": "second", "type": "prompt", "message": "SECOND_TURN"})
-    )
-    .unwrap();
-    pi.stdin.flush().unwrap();
-    {
-        let RealPi { rx, events, .. } = &mut pi;
-        wait(
-            events,
-            rx,
-            |e| e["type"] == "agent_settled",
-            "the second turn",
-            mark,
-        );
-    }
-    let requests: Vec<String> = captures(port)
-        .iter()
-        .map(|capture| capture["body"]["messages"].to_string())
-        .collect();
-    eprintln!("pi compaction test: model requests {requests:?}");
-    assert_eq!(
-        requests.len(),
-        2,
-        "one model request per turn: {requests:?}"
-    );
-    for request in &requests {
-        assert!(
-            request.contains("MEMORY_HEAD"),
-            "the provider's view didn't reach the model: {request}"
-        );
-    }
-    let request = &requests[0];
-    // The person's prompt is the window's first message: the model sees it numbered.
-    assert!(
-        request.contains("§1§ FIRST_TURN"),
-        "the model didn't see the prompt with its tag: {request}"
-    );
-
-    let core = crate::runner::Binding {
-        identity: subc_protocol::BindIdentity::new("pi", &session),
-        principal: Some(subc_protocol::Principal::Reserved {
-            module_id: "prefrontal-core".into(),
-        }),
-        stamp: Some(subc_protocol::scope::ScopeStamp::new(
-            subc_protocol::Principal::Reserved {
-                module_id: "core".into(),
-            },
-            "pi-head-test",
-            1,
-            subc_protocol::scope::ScopeKind::Head,
-        )),
-        role_versions: None,
-    };
-    let plan = head_plan(true, true, false);
-    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
-    let adopt = serde_json::to_vec(&json!({"method": "session.adopt",
-        "params": {"send_id": format!("adopt:{identity}"), "plan": plan}}))
-    .unwrap();
-    f.endpoint
-        .runner
-        .dispatch(&core, &adopt)
-        .await
-        .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
-    let read = serde_json::from_str::<Value>(&runner_read(&f.endpoint.runner, &core).await)
-        .unwrap_or_else(|error| panic!("session.read: {error}"));
-    eprintln!("pi compaction test: read {read}");
-    let tagged = read["messages"]
-        .as_array()
-        .unwrap_or_else(|| panic!("session.read has no messages: {read}"))
-        .iter()
-        .find(|entry| entry.to_string().contains("FIRST_TURN"))
-        .unwrap_or_else(|| panic!("session.read lacks the prompt: {read}"));
-    assert_eq!(
-        tagged["tags"][0]["tag"], "§1§",
-        "session.read numbers the prompt differently from the model: {tagged}"
-    );
-    // The same tag resolves to the prompt (llm-runner `tags`).
-    let resolve =
-        serde_json::to_vec(&json!({"method": "session.resolve", "params": {"tag": "§1§"}}))
-            .unwrap();
-    let resolved = f
-        .endpoint
-        .runner
-        .dispatch(&core, &resolve)
-        .await
-        .unwrap_or_else(|refusal| panic!("session.resolve refused: {refusal:?}"));
-    assert!(
-        resolved.contains("FIRST_TURN"),
-        "tag 1 doesn't resolve to the prompt: {resolved}"
-    );
-
-    // The provider cuts through ordinal 2: its view summarizes ordinals 0 to 2 and keeps
-    // the second turn, from ordinal 3.
-    // The second turn's entries reach the runner with the extension's next batch.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    let read = loop {
-        let read: Value =
-            serde_json::from_str(&runner_read(&f.endpoint.runner, &core).await).unwrap();
-        if read["messages"].as_array().is_some_and(|m| m.len() >= 5) {
-            break read;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the second turn never reached the runner: {read}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    let messages = read["messages"].as_array().unwrap();
-    let mid = |ordinal: u64| {
-        messages
-            .iter()
-            .find(|message| message["ordinal"] == ordinal)
-            .and_then(|message| message["mid"].as_str())
-            .unwrap_or_else(|| panic!("no ordinal {ordinal}: {read}"))
-            .to_owned()
-    };
-    let second_turn = mid(3);
-    let summary = json!({"type": "message", "id": "pi-summary",
-        "message": {"role": "user", "content": [{"type": "text", "text": "PI_SUMMARY"}]}});
-    let view = crate::compaction::contract::view::CompactionView::new(
-        reference(&session),
-        2,
-        read["lineage_id"].as_str().unwrap(),
-        crate::compaction::contract::lineage::MessageRef {
-            ordinal: 4,
-            mid: mid(4),
-        },
-        vec![
-            crate::compaction::contract::view::ViewRange::replace(
-                0,
-                3,
-                json!([summary]).to_string(),
-            ),
-            crate::compaction::contract::view::ViewRange::keep(3, 5),
-        ],
-    )
-    .with_cut(crate::compaction::contract::view::ViewCut::new("pi-cut", 2));
-    crate::runner::test_compaction::deliver_to(&f.endpoint.runner, &mc, &view).await;
-    let record = f
-        .endpoint
-        .runner
-        .session(&reference(&session))
-        .unwrap()
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let watch = f
-            .endpoint
-            .host
-            .watch_snapshot(&record.key, &SessionId(session.clone()))
-            .unwrap();
-        if watch.fields.get("cut_ready") == Some(&json!(true)) {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the cut never became ready: {watch:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    // The extension activates the cut at the next turn's end; the turn after it is the
-    // first the model sees on the new line.
-    for turn in ["THIRD_TURN", "FOURTH_TURN"] {
-        let mark = pi.events.len();
-        writeln!(
-            pi.stdin,
-            "{}",
-            json!({"id": turn, "type": "prompt", "message": turn})
-        )
-        .unwrap();
-        pi.stdin.flush().unwrap();
-        let RealPi { rx, events, .. } = &mut pi;
-        wait(events, rx, |e| e["type"] == "agent_settled", turn, mark);
-    }
-    let last = captures(port).last().unwrap()["body"]["messages"].to_string();
-    eprintln!("pi compaction test: after the cut {last}");
-    assert!(
-        last.contains("PI_SUMMARY"),
-        "the cut's summary isn't on the new line: {last}"
-    );
-    assert!(
-        last.contains("SECOND_TURN"),
-        "the kept turn is missing: {last}"
-    );
-    assert!(
-        !last.contains("FIRST_TURN"),
-        "the cut-away turn still reaches the model: {last}"
-    );
-    // Pi itself wrote the compaction entry, keeping from the second turn.
-    let journal: String = walkdir_files(&pi.root.path().join("sessions"))
-        .into_iter()
-        .map(|path| std::fs::read_to_string(path).unwrap())
-        .collect();
-    let compaction = journal
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|entry| entry["type"] == "compaction")
-        .unwrap_or_else(|| panic!("Pi's journal holds no compaction entry: {journal}"));
-    assert_eq!(
-        compaction["firstKeptEntryId"],
-        second_turn.as_str(),
-        "{compaction}"
-    );
-    // Its checkpoint records how many messages the cut covered and the highest tag it
-    // numbered, so a moved or restarted head continues both.
-    let checkpoint = &compaction["details"]["cortexkit_checkpoint"];
-    assert_eq!(checkpoint["message_count"], 3, "{compaction}");
-    assert!(
-        checkpoint["tag_checkpoint"]
-            .as_u64()
-            .is_some_and(|tag| tag >= 2),
-        "{compaction}"
-    );
-    let head = serde_json::to_vec(&json!({"method": "session.head", "params": {}})).unwrap();
-    let head: Value = serde_json::from_str(
-        &f.endpoint
-            .runner
-            .dispatch(&core, &head)
-            .await
-            .unwrap_or_else(|refusal| panic!("session.head refused: {refusal:?}")),
-    )
-    .unwrap();
-    assert_ne!(
-        head["lineage_id"], read["lineage_id"],
-        "the runner didn't move to the cut's line: {head}"
-    );
-}
-
 /// Every file under `dir`, recursively.
 fn walkdir_files(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
@@ -2047,174 +1754,6 @@ async fn a_plan_named_sender_delivers_ordered_and_template_sends() {
     assert_eq!(dropped["state"], "expired", "{dropped}");
 }
 
-/// Real Pi under a plan subscribing Magic Context's `pre_user` hook. A message the person
-/// types into Pi passes the hook before Pi stores it, and core's send passes it once, in
-/// the runner, never again when the extension hands it to Pi.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs a real Pi install (PI_BIN) and python3"]
-async fn real_pi_head_passes_typed_and_sent_prompts_through_pre_user() {
-    use crate::runner::test_compaction::{attach_to_runner, Bus, Mc};
-    let f = fixture();
-    f.source.pre_user.store(true, Ordering::SeqCst);
-    let mc = Arc::new(Mc::default());
-    *mc.declaration.lock().unwrap() = Some(json!({"subscriptions": [{"hook": "pre_user",
-        "ops": ["prepend", "append"], "on_unavailable": "pass", "budget_ms": 1500}]}));
-    *mc.hook_answer.lock().unwrap() = Some(json!({"answer": "ops",
-        "ops": [{"op": "prepend", "block": 0, "text": "HOOKED: "}]}));
-    let bus = Arc::new(Bus::default());
-    attach_to_runner(
-        &f.endpoint.runner,
-        &f.store,
-        Arc::new(|| crate::now().0),
-        &mc,
-        &bus,
-    );
-    let mut pi = start_real_pi(&f).await;
-    let port = pi.port;
-    let session = pi.session.clone();
-    let hooks = |mc: &Mc| -> Vec<Value> {
-        mc.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|call| call["method"] == "transform.hook")
-            .cloned()
-            .collect()
-    };
-
-    // The person types a message into Pi.
-    let mark = pi.events.len();
-    writeln!(
-        pi.stdin,
-        "{}",
-        json!({"id": "typed", "type": "prompt", "message": "TYPED_TURN"})
-    )
-    .unwrap();
-    pi.stdin.flush().unwrap();
-    {
-        let RealPi { rx, events, .. } = &mut pi;
-        wait(
-            events,
-            rx,
-            |e| e["type"] == "agent_settled",
-            "the typed turn",
-            mark,
-        );
-        let errors: Vec<_> = events[mark..]
-            .iter()
-            .filter(|e| e["type"] == "extension_error")
-            .collect();
-        assert!(errors.is_empty(), "extension errors: {errors:?}");
-    }
-    let typed = hooks(&mc);
-    eprintln!("pi pre_user test: hook calls after the typed turn {typed:?}");
-    assert_eq!(
-        typed.len(),
-        1,
-        "the typed message passed the hook {} times",
-        typed.len()
-    );
-    assert_eq!(typed[0]["params"]["hook"], "pre_user", "{}", typed[0]);
-    assert_eq!(
-        typed[0]["params"]["blocks"],
-        json!(["TYPED_TURN"]),
-        "{}",
-        typed[0]
-    );
-    assert_eq!(typed[0]["params"]["harness"], "pi", "{}", typed[0]);
-    assert!(
-        typed[0]["params"].get("delivery").is_none(),
-        "a person's own turn named a delivery: {}",
-        typed[0]
-    );
-    let requests: Vec<String> = captures(port)
-        .iter()
-        .map(|capture| capture["body"]["messages"].to_string())
-        .collect();
-    assert!(
-        requests
-            .last()
-            .is_some_and(|request| request.contains("HOOKED: TYPED_TURN")),
-        "the model didn't see the hooked message: {requests:?}"
-    );
-
-    // Core sends a prompt: the runner passes it through the hook once, and the extension
-    // doesn't run the hook again when it hands the prompt to Pi.
-    let core = crate::runner::Binding {
-        identity: subc_protocol::BindIdentity::new("pi", &session),
-        principal: Some(subc_protocol::Principal::Reserved {
-            module_id: "prefrontal-core".into(),
-        }),
-        stamp: Some(subc_protocol::scope::ScopeStamp::new(
-            subc_protocol::Principal::Reserved {
-                module_id: "core".into(),
-            },
-            "pi-head-test",
-            1,
-            subc_protocol::scope::ScopeKind::Head,
-        )),
-        role_versions: None,
-    };
-    let call = |method: &'static str, params: Value| {
-        let runner = f.endpoint.runner.clone();
-        let core = core.clone();
-        async move {
-            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
-            let reply = runner
-                .dispatch(&core, &body)
-                .await
-                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
-            serde_json::from_str::<Value>(&reply).unwrap()
-        }
-    };
-    let plan = with_pre_user(head_plan(false, false, false));
-    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
-    call(
-        "session.adopt",
-        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
-    )
-    .await;
-    let mark = pi.events.len();
-    let sent = call(
-        "session.send",
-        json!({"send_id": "core-send", "prompt": "CORE_TURN"}),
-    )
-    .await;
-    eprintln!("pi pre_user test: sent {sent}");
-    {
-        let RealPi { rx, events, .. } = &mut pi;
-        wait(
-            events,
-            rx,
-            |e| e["type"] == "agent_settled",
-            "core's turn",
-            mark,
-        );
-    }
-    let all = hooks(&mc);
-    eprintln!("pi pre_user test: hook calls after core's turn {all:?}");
-    assert_eq!(
-        all.len(),
-        2,
-        "core's prompt didn't pass the hook exactly once: {all:?}"
-    );
-    assert_eq!(
-        all[1]["params"]["blocks"],
-        json!(["CORE_TURN"]),
-        "{}",
-        all[1]
-    );
-    let requests: Vec<String> = captures(port)
-        .iter()
-        .map(|capture| capture["body"]["messages"].to_string())
-        .collect();
-    let last = requests.last().unwrap();
-    assert!(
-        last.contains("HOOKED: CORE_TURN") && !last.contains("HOOKED: HOOKED:"),
-        "the model didn't see core's prompt hooked exactly once: {last}"
-    );
-}
-
 /// `plan` changed in both surfaces: prefrontal-core's persona asks for a reviewer, and
 /// its `knowhow` tool is gone from the composition.
 fn changed_plan(mut plan: Value) -> Value {
@@ -2344,5 +1883,159 @@ async fn real_pi_head_applies_a_plan_change_at_the_next_run() {
     assert!(
         baseline["baseline"].get("pending").is_none(),
         "the change still reads pending: {baseline}"
+    );
+}
+
+/// Real Pi under a plan subscribing Magic Context's `pre_user` hook. A message the person
+/// types into Pi passes the hook before Pi stores it, and core's send passes it once, in
+/// the runner, never again when the extension hands it to Pi.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_passes_typed_and_sent_prompts_through_pre_user() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    let f = fixture();
+    f.source.pre_user.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    *mc.declaration.lock().unwrap() = Some(json!({"subscriptions": [{"hook": "pre_user",
+        "ops": ["prepend", "append"], "on_unavailable": "pass", "budget_ms": 1500}]}));
+    *mc.hook_answer.lock().unwrap() = Some(json!({"answer": "ops",
+        "ops": [{"op": "prepend", "block": 0, "text": "HOOKED: "}]}));
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    let mut pi = start_real_pi(&f).await;
+    let port = pi.port;
+    let session = pi.session.clone();
+    let hooks = |mc: &Mc| mc.calls_to("transform.hook");
+
+    // The person types a message into Pi.
+    let mark = pi.events.len();
+    writeln!(
+        pi.stdin,
+        "{}",
+        json!({"id": "typed", "type": "prompt", "message": "TYPED_TURN"})
+    )
+    .unwrap();
+    pi.stdin.flush().unwrap();
+    {
+        let RealPi { rx, events, .. } = &mut pi;
+        wait(
+            events,
+            rx,
+            |e| e["type"] == "agent_settled",
+            "the typed turn",
+            mark,
+        );
+        let errors: Vec<_> = events[mark..]
+            .iter()
+            .filter(|e| e["type"] == "extension_error")
+            .collect();
+        assert!(errors.is_empty(), "extension errors: {errors:?}");
+    }
+    let typed = hooks(&mc);
+    eprintln!("pi pre_user test: hook calls after the typed turn {typed:?}");
+    assert_eq!(
+        typed.len(),
+        1,
+        "the typed message passed the hook {} times",
+        typed.len()
+    );
+    assert_eq!(typed[0]["params"]["hook"], "pre_user", "{}", typed[0]);
+    assert_eq!(
+        typed[0]["params"]["blocks"],
+        json!(["TYPED_TURN"]),
+        "{}",
+        typed[0]
+    );
+    // The hook's route is bound to the Pi session; its request names no session.
+    assert_eq!(typed[0]["harness"], "pi", "{}", typed[0]);
+    assert!(
+        typed[0]["params"].get("delivery").is_none(),
+        "a person's own turn named a delivery: {}",
+        typed[0]
+    );
+    let requests: Vec<String> = captures(port)
+        .iter()
+        .map(|capture| capture["body"]["messages"].to_string())
+        .collect();
+    assert!(
+        requests
+            .last()
+            .is_some_and(|request| request.contains("HOOKED: TYPED_TURN")),
+        "the model didn't see the hooked message: {requests:?}"
+    );
+
+    // Core sends a prompt: the runner passes it through the hook once, and the extension
+    // doesn't run the hook again when it hands the prompt to Pi.
+    let core = crate::runner::Binding {
+        identity: subc_protocol::BindIdentity::new("pi", &session),
+        principal: Some(subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        }),
+        stamp: Some(subc_protocol::scope::ScopeStamp::new(
+            subc_protocol::Principal::Reserved {
+                module_id: "core".into(),
+            },
+            "pi-head-test",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        )),
+        role_versions: None,
+    };
+    let call = |method: &'static str, params: Value| {
+        let runner = f.endpoint.runner.clone();
+        let core = core.clone();
+        async move {
+            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+            let reply = runner
+                .dispatch(&core, &body)
+                .await
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
+            serde_json::from_str::<Value>(&reply).unwrap()
+        }
+    };
+    let plan = with_pre_user(head_plan(false, false, false));
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call(
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await;
+    let mark = pi.events.len();
+    let sent = call(
+        "session.send",
+        json!({"send_id": "core-send", "prompt": "CORE_TURN"}),
+    )
+    .await;
+    eprintln!("pi pre_user test: sent {sent}");
+    {
+        let RealPi { rx, events, .. } = &mut pi;
+        wait(
+            events,
+            rx,
+            |e| e["type"] == "agent_settled",
+            "core's turn",
+            mark,
+        );
+    }
+    let all = hooks(&mc);
+    eprintln!("pi pre_user test: hook calls after core's turn {all:?}");
+    assert_eq!(
+        all.len(),
+        2,
+        "core's prompt didn't pass the hook exactly once: {all:?}"
+    );
+    assert_eq!(
+        all[1]["params"]["blocks"],
+        json!(["CORE_TURN"]),
+        "{}",
+        all[1]
+    );
+    let requests: Vec<String> = captures(port)
+        .iter()
+        .map(|capture| capture["body"]["messages"].to_string())
+        .collect();
+    let last = requests.last().unwrap();
+    assert!(
+        last.contains("HOOKED: CORE_TURN") && !last.contains("HOOKED: HOOKED:"),
+        "the model didn't see core's prompt hooked exactly once: {last}"
     );
 }

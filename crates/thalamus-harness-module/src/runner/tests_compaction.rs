@@ -35,6 +35,29 @@ impl Hosted {
     }
 }
 
+/// What one model step sends: the runner's edits, or why it sends nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum StepOutcome {
+    Send(super::tool_result::Rendered),
+    Unavailable(&'static str),
+}
+
+impl Hosted {
+    /// One model step as the plugin takes it: the step is confirmed, then the window's
+    /// edits are fetched for the request.
+    pub async fn step(&self) -> StepOutcome {
+        self.f.confirm_step().await;
+        use crate::bridge::shim_v4::WindowIngest;
+        match self.f.runner.hold(&self.session_ref(), 0).await {
+            Ok(reply) => StepOutcome::Send(super::tool_result::Rendered {
+                version: reply["view"]["view_version"].as_u64().unwrap(),
+                edits: serde_json::from_value(reply["view"]["edits"].clone()).unwrap(),
+            }),
+            Err(reason) => StepOutcome::Unavailable(reason),
+        }
+    }
+}
+
 /// A worker plan with a compaction item.
 pub(crate) fn plan() -> Value {
     let mut plan = worker_plan();

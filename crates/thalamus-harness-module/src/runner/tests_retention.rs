@@ -1,8 +1,8 @@
 //! Permanent deletion removes every session-owned conversation copy and retries failures.
+use super::compaction_tests::StepOutcome;
 use super::compaction_tests::{hosted, Hosted};
 use super::*;
 use crate::bridge::shim::{Edit, Field};
-use crate::compaction::service::StepOutcome;
 
 fn sql(h: &Hosted, statement: &str) {
     h.f.store
@@ -169,60 +169,6 @@ async fn cleanup_replays_each_component_after_receipt_commit_failure() {
 }
 
 #[tokio::test]
-async fn retired_engine_cannot_resurrect_view_bodies_even_after_readmission() {
-    use crate::compaction::{contract::notice::ViewReady, opencode};
-    let h = hosted();
-    h.admit().await;
-    let view = h.summary_view(71, 1, false).await;
-    let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
-    let entries: Vec<_> =
-        h.f.history()
-            .iter()
-            .enumerate()
-            .map(|(i, raw)| (i as u64, serde_json::from_str(raw).unwrap()))
-            .collect();
-    let transcript = opencode::transcript(&entries, &[]);
-    let engine = h.compaction().engine(&h.session_ref()).unwrap();
-    h.f.runner
-        .expire(&h.session_ref(), session.clone())
-        .await
-        .unwrap();
-    let late = engine.intake(
-        &ViewReady::for_view(&view),
-        &view,
-        &session.lineage,
-        &transcript,
-        0,
-    );
-    let bodies = view_bodies(&h);
-    assert!(
-        !bodies.iter().any(|b| b.contains("summary v71")),
-        "late view was resurrected: {bodies:?}"
-    );
-    assert!(late.is_err());
-    h.f.runner.sweep().await;
-    // Sending again on the same binding must not let the engine opened before
-    // expiry write into the newly admitted session.
-    h.f.call(&owner(), "session.send", send("fresh body", "fresh"))
-        .await
-        .unwrap();
-    assert!(engine
-        .intake(
-            &ViewReady::for_view(&view),
-            &view,
-            &session.lineage,
-            &transcript,
-            0
-        )
-        .is_err());
-    let bodies = view_bodies(&h);
-    assert!(
-        !bodies.iter().any(|b| b.contains("summary v71")),
-        "late view was resurrected: {bodies:?}"
-    );
-}
-
-#[tokio::test]
 async fn retired_shim_and_runner_writers_cannot_resurrect_bodies() {
     use crate::bridge::shim::Ingest;
     let h = hosted();
@@ -356,26 +302,6 @@ async fn erasing_a_session_reports_false_when_its_cleanup_receipt_fails() {
         json!({"ok": true})
     );
     assert!(h.f.host.session(|s| s.rows.is_empty()));
-}
-
-#[tokio::test]
-async fn expiry_retries_compaction_erasure_after_a_busy_engine() {
-    let mut h = hosted();
-    h.admit().await;
-    h.read().await;
-    let key = h.session_ref();
-    let engine = h.compaction().engine(&key).unwrap();
-    assert!(compaction_held(&h));
-    let session = h.f.runner.session(&key).unwrap().unwrap();
-    // Holding the engine makes expiry hit the real busy-engine erase failure path.
-    h.f.runner.expire(&key, session).await.unwrap();
-    drop(engine);
-    h.restart();
-    h.f.runner.sweep().await;
-    assert!(
-        !compaction_held(&h),
-        "expired compaction records survived restart and sweep"
-    );
 }
 
 #[tokio::test]

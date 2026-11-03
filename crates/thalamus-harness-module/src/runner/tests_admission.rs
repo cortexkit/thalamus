@@ -249,14 +249,10 @@ async fn absent_sessions_keep_empty_answers_only_for_attested_callers() {
     ] {
         let page = f.call(&binding, "session.read", json!({})).await.unwrap();
         assert_eq!(page["messages"], json!([]));
-        assert!(page.get("lineage_id").is_none());
+        assert!(page.get("history_version").is_some());
         let head = f.call(&binding, "session.head", json!({})).await.unwrap();
-        assert!(head.get("lineage_id").is_none());
-        let error = f
-            .call(&binding, "session.resolve", json!({"tag": "§1§"}))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, errors::UNKNOWN_TAG);
+        assert!(head.get("first_ordinal").is_none());
+        assert!(head.get("incarnation").is_some());
     }
     for principal in [None, Some(Principal::Direct)] {
         let mut binding = owner();

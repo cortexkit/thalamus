@@ -38,8 +38,6 @@ mod retention;
 mod rich_ui;
 mod routing;
 mod run_params;
-#[cfg(test)]
-mod scaling_tests;
 mod send;
 mod session_change;
 mod session_lock;
@@ -51,6 +49,8 @@ mod structured;
 mod subscribe;
 #[cfg(test)]
 mod system_tests;
+#[cfg(test)]
+pub(crate) mod test_providers;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

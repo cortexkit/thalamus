@@ -72,7 +72,7 @@ async fn user_command_invoke_releases_model_step_lock_and_duplicates_wait() {
         .expect("user command held the model-step lock");
     assert!(matches!(
         step,
-        crate::compaction::service::StepOutcome::Send(_)
+        super::compaction_tests::StepOutcome::Send(_)
     ));
     assert!(!first.is_finished() && !duplicate.is_finished());
     gate.add_permits(1);
@@ -109,7 +109,7 @@ async fn user_command_pull_releases_model_step_lock_and_sweep_other_sessions() {
         .expect("module pull held the model-step lock");
     assert!(matches!(
         step,
-        crate::compaction::service::StepOutcome::Send(_)
+        super::compaction_tests::StepOutcome::Send(_)
     ));
     let latest = tokio::time::timeout(
         Duration::from_secs(30),
