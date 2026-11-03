@@ -952,8 +952,9 @@ fn login(
 
 /// The end of what a login printed, as one line for the log: its last 600 bytes of
 /// text, with the drawing characters of OpenCode's prompts and line breaks folded into
-/// single spaces. The unattended vault logins print no secret: only which accounts
-/// they connect, or why they refused.
+/// single spaces. The configured logins run unattended (stdin closed, no browser), so
+/// they connect the plugin to accounts it keeps elsewhere and print no secret: only
+/// which accounts they connect, or why they refused.
 fn login_output(path: &Path) -> String {
     let text = fs::read(path).unwrap_or_default();
     let text = String::from_utf8_lossy(&text);
