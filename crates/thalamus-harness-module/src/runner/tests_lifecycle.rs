@@ -413,7 +413,7 @@ async fn parked_batch_is_unacknowledged_until_relaunch_and_replayed_once() {
             .store
             .snapshot(&reference, |tx| tx.entry_catalog(&lineage))
             .unwrap()
-            .entry_count;
+            .end;
     let again = h.f.runner.batch(&reference, retry()).await.unwrap();
     assert_eq!(
         serde_json::to_value(first.assigned).unwrap(),
@@ -424,7 +424,7 @@ async fn parked_batch_is_unacknowledged_until_relaunch_and_replayed_once() {
             .store
             .snapshot(&reference, |tx| tx.entry_catalog(&lineage))
             .unwrap()
-            .entry_count,
+            .end,
         count
     );
     let page = h.read().await;

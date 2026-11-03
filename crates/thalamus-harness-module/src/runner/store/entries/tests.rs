@@ -110,7 +110,7 @@ fn fresh_and_missing_namespace_install_all_entry_tables() {
             .unwrap();
         store
             .snapshot("session", |tx| {
-                assert_eq!(tx.entry_catalog("lineage")?.entry_count, 0);
+                assert_eq!(tx.entry_catalog("lineage")?.end, 0);
                 Ok(())
             })
             .unwrap();
@@ -212,7 +212,7 @@ fn huge_entry_is_storage_too_large_without_truncation_or_cursor_advance() {
     store
         .snapshot("session", |tx| {
             let snapshot = tx.full_entry_snapshot("lineage")?;
-            assert_eq!(snapshot.catalog.entry_count, 0);
+            assert_eq!(snapshot.catalog.end, 0);
             assert_eq!(snapshot.catalog.source_cursor, None);
             assert!(snapshot.entries.is_empty());
             Ok(())
@@ -271,7 +271,7 @@ fn unique_ordinals_mids_and_rollback_preserve_count_and_cursors() {
     store
         .snapshot("session", |tx| {
             let catalog = tx.entry_catalog("lineage")?;
-            assert_eq!(catalog.entry_count, 1);
+            assert_eq!(catalog.end, 1);
             assert_eq!(catalog.source_cursor.as_deref(), Some("c1"));
             assert!(tx.entry_by_mid("lineage", "next")?.is_none());
             Ok(())
@@ -301,7 +301,7 @@ fn unique_ordinals_mids_and_rollback_preserve_count_and_cursors() {
                     .collect::<Vec<_>>(),
                 [0, 1]
             );
-            assert_eq!(snapshot.catalog.entry_count, 2);
+            assert_eq!(snapshot.catalog.end, 2);
             assert_eq!(snapshot.catalog.host_count, 2);
             assert_eq!(tx.newest_entry("lineage")?.unwrap().mid, "next");
             assert_eq!(tx.entry_ordinal("lineage", "first")?, Some(0));
@@ -338,7 +338,7 @@ fn append_uses_catalog_count_even_when_rows_disagree() {
     store
         .snapshot("session", |tx| {
             let snapshot = tx.full_entry_snapshot("lineage")?;
-            assert_eq!(snapshot.catalog.entry_count, 1);
+            assert_eq!(snapshot.catalog.end, 1);
             assert_eq!(snapshot.entries.len(), 1);
             assert_eq!(snapshot.entries[0].mid, "first");
             Ok(())
@@ -454,7 +454,7 @@ fn page_reads_only_returned_rows_and_bytes_with_indexed_plans() {
         tx.entry_page("lineage", PageFrom::Range(700), 100, MAX_ENTRY_BYTES)?;
         take_visits();
         let page = tx.entry_page("lineage", PageFrom::Range(700), 100, MAX_ENTRY_BYTES)?;
-        assert_eq!(page.catalog.entry_count, 2048);
+        assert_eq!(page.catalog.end, 2048);
         assert_eq!(page.entries.len(), 100);
         for (offset, entry) in page.entries.iter().enumerate() {
             assert_eq!(entry.ordinal, (700 + offset) as u64);
@@ -569,7 +569,7 @@ fn page_catalog_active_lineage_and_summary_share_one_snapshot() {
         write_tx.commit()?;
         let page = tx.entry_page("old", PageFrom::Range(0), 100, MAX_ENTRY_BYTES)?;
         assert_eq!(page.catalog.lineage, "old");
-        assert_eq!(page.catalog.entry_count, 1);
+        assert_eq!(page.catalog.end, 1);
         assert_eq!(page.entries[0].raw, original);
         assert_eq!(tx.session::<serde_json::Value>()?.unwrap()["lineage"], "old");
         assert_eq!(tx.tx.query_row("SELECT state FROM harness_runner_run_summary WHERE lineage='old'", [], |r| r.get::<_, String>(0))?, "old-state");
@@ -640,7 +640,7 @@ fn stores_175000_entries_beyond_single_value_limit_and_pages() {
         .snapshot("session", |tx| {
             take_visits();
             let page = tx.entry_page("lineage", PageFrom::Range(170_000), 100, MAX_ENTRY_BYTES)?;
-            assert_eq!(page.catalog.entry_count, 175_000);
+            assert_eq!(page.catalog.end, 175_000);
             assert_eq!(page.entries.len(), 100);
             assert_eq!(page.entries[0].mid, "msg_170000");
             assert_eq!(page.entries[99].mid, "msg_170099");

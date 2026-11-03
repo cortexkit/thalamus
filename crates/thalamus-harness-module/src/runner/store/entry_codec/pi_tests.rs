@@ -234,9 +234,7 @@ async fn pi_bad_timestamp_is_refused_as_transcript_unreadable() {
     let session = runner.session(&reference).unwrap().unwrap();
     let before = runner
         .store
-        .snapshot(&reference, |tx| {
-            Ok(tx.entry_catalog(&session.lineage)?.entry_count)
-        })
+        .snapshot(&reference, |tx| Ok(tx.entry_catalog(&session.lineage)?.end))
         .unwrap();
     let mut row = row("user", json!("hello"));
     row["timestamp"] = json!("not-a-timestamp");
@@ -267,7 +265,7 @@ async fn pi_bad_timestamp_is_refused_as_transcript_unreadable() {
     runner
         .store
         .snapshot(&reference, |tx| {
-            assert_eq!(tx.entry_catalog(&session.lineage)?.entry_count, before);
+            assert_eq!(tx.entry_catalog(&session.lineage)?.end, before);
             assert!(tx.message_assignment("pi-entry")?.is_none());
             let (_, state) = tx.transport()?;
             assert_eq!(state["refusal"]["reason"], "transcript_unreadable");

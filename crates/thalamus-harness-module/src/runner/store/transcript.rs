@@ -188,15 +188,15 @@ impl Tx<'_> {
                     "unfinished_native_prefix".into(),
                 ));
             }
-            let ordinal = assigned.as_ref().map_or(catalog.entry_count, |a| a.ordinal);
-            if ordinal < catalog.entry_count {
+            let ordinal = assigned.as_ref().map_or(catalog.end, |a| a.ordinal);
+            if ordinal < catalog.end {
                 // A message numbered earlier sits after messages appended in this pass: the
                 // host's order put history the runner had not numbered ahead of it.
-                tracing::warn!(target: "runner", mid, ordinal, entry_count = catalog.entry_count,
+                tracing::warn!(target: "runner", mid, ordinal, entry_count = catalog.end,
                     host_count = catalog.host_count, position,
                     "a resync met a message numbered before entries it just appended");
             }
-            if catalog.entry_count != ordinal {
+            if catalog.end != ordinal {
                 self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,session.lineage,ordinal])?;
             }
             if self.window_len(&session.lineage)? == 0
@@ -240,7 +240,7 @@ impl Tx<'_> {
         }
         if replacement {
             if let Some(mut cut) = self.window_cut(&session.lineage)? {
-                let end = self.entry_catalog(&session.lineage)?.entry_count;
+                let end = self.entry_catalog(&session.lineage)?.end;
                 cut.first_mid = self
                     .host_entry_in(
                         &session.lineage,
@@ -304,7 +304,7 @@ impl Tx<'_> {
         session: &SessionRecord,
         entries: &[NewEntry<'_>],
     ) -> rusqlite::Result<u64> {
-        let start = self.entry_catalog(&session.lineage)?.entry_count;
+        let start = self.entry_catalog(&session.lineage)?.end;
         let inputs: Vec<_> = entries
             .iter()
             .map(|entry| super::window::WindowInput {

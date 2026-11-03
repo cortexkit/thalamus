@@ -73,7 +73,7 @@ async fn export_reads_from_a_store_copy() {
     println!(
         "EXPORT lineage {expected}: first ordinal {}, entries through {}, {} pages",
         catalog.first_ordinal,
-        catalog.entry_count.saturating_sub(1),
+        catalog.end.saturating_sub(1),
         pages.lines().count()
     );
 }

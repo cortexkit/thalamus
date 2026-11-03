@@ -48,8 +48,8 @@ fn every_broca_describe_decodes_on_both_paths_and_still_declares_head_sender() {
     for name in FILES {
         let value = sample(name);
         // The reader caches only an answer that passes the contract's own check.
-        let checked = check_describe(&value)
-            .unwrap_or_else(|error| panic!("{name}: check_describe refused: {error:?}"));
+        let checked = crate::app_reader::broca::checked_describe(&value)
+            .unwrap_or_else(|| panic!("{name}: the describe check refused"));
         // The app send decodes it without the check.
         let decoded: RoleDescribe = serde_json::from_value(value)
             .unwrap_or_else(|error| panic!("{name}: plain decode refused: {error}"));

@@ -670,7 +670,7 @@ impl Runner {
                         .expect("batch JSON")]);
                     for call in super::tool_calls::unfinished_calls(
                         &row[0],
-                        tx.entry_catalog(&session.lineage)?.entry_count,
+                        tx.entry_catalog(&session.lineage)?.end,
                         &session.registrations,
                     ) {
                         tx.put_live_call(&owner, mid, &call)?;

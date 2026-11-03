@@ -1766,12 +1766,11 @@ impl Runner {
         })?;
         let mut record = record.expect("a plan was applied, so the session exists");
         let mut reply = AdoptReply::new(&sent);
-        let count = self
+        let catalog = self
             .store
-            .read(&session_ref, |tx| tx.entry_catalog(&record.lineage))?
-            .entry_count;
-        if count > 0 {
-            reply = reply.with_last_ordinal(count - 1);
+            .read(&session_ref, |tx| tx.entry_catalog(&record.lineage))?;
+        if catalog.end > catalog.first_ordinal {
+            reply = reply.with_last_ordinal(catalog.end - 1);
         }
         let adoption = Adoption { request, reply };
         // The first adoption of a host-started head records its caller as the owner,

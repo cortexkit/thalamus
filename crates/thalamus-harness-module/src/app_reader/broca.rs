@@ -499,12 +499,13 @@ pub(crate) fn as_0_8(mut value: Value) -> Value {
 }
 
 /// A runner's `session.head`, held to the rules of the contract it was served under:
-/// a 0.8 head (one with an `incarnation`) to 0.8's snapshot rule, a 0.7 head to 0.7's
-/// lineage rule, then read in 0.8's shape ([`as_0_8`]).
+/// a 0.8 head to 0.8's snapshot rule, a 0.7 head to 0.7's lineage rule, then read in
+/// 0.8's shape ([`as_0_8`]). A 0.8 head carries an `incarnation` and never a
+/// `lineage_id`; a 0.7 head may carry either, and a never-written one neither.
 pub(crate) fn head_meta(
     value: &Value,
 ) -> Result<cortexkit_role_llm_runner::read::HeadMeta, String> {
-    if value.get("incarnation").is_some() {
+    if value.get("lineage_id").is_none() && value.get("incarnation").is_some() {
         let meta: cortexkit_role_llm_runner::read::HeadMeta =
             serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
         if !meta.snapshot_consistent() {
@@ -1025,7 +1026,7 @@ impl BrocaSource {
 
     async fn read_head(&self) -> Result<Head, ReadError> {
         let value = self.remote_read(ReadOp::Head, json!({})).await?;
-        let meta = head_meta(&value).map_err(invalid)?;
+        let meta = head_meta(&value).map_err(|error| invalid(format!("Broca {error}")))?;
         let history_version = value.get("history_version").and_then(Value::as_u64);
         let lineage_id = value
             .get("lineage_id")

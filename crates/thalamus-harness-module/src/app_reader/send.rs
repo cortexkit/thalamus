@@ -361,12 +361,14 @@ impl Sender {
                 detail,
             }) => return Err(refused(&code, &message, detail.as_ref())),
         };
-        let meta: HeadMeta = super::broca::head_meta(&head).map_err(|error| {
-            SendRefusal::new(
-                "invalid_provider_reply",
-                format!("runner head reply: {error}"),
-            )
-        })?;
+        // Decoded only, as before 0.8: the send needs the grant, not a checked snapshot.
+        let meta: HeadMeta =
+            serde_json::from_value(super::broca::as_0_8(head.clone())).map_err(|error| {
+                SendRefusal::new(
+                    "invalid_provider_reply",
+                    format!("runner head reply: {error}"),
+                )
+            })?;
         let describe: Option<RoleDescribe> = if meta.sender.is_none() {
             target
                 .call("role.describe", json!({}))
@@ -911,7 +913,7 @@ async fn pending_steer_fate(
     let Ok(head) = target.call("session.head", json!({})).await else {
         return Fate::Unanswered;
     };
-    if super::broca::head_meta(&head).is_err() {
+    if serde_json::from_value::<HeadMeta>(super::broca::as_0_8(head.clone())).is_err() {
         return Fate::Unanswered;
     }
     if head["last_run_state"]["run_id"] == run_id

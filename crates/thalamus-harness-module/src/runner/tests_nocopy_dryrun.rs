@@ -40,7 +40,7 @@ fn dry_run_no_copy_on_a_store_copy() {
             .snapshot(session_ref, |tx| tx.entry_catalog(&session.lineage))
             .unwrap();
         let mut held = Vec::new();
-        for ordinal in catalog.first_ordinal..catalog.entry_count {
+        for ordinal in catalog.first_ordinal..catalog.end {
             let entry = store
                 .snapshot(session_ref, |tx| tx.entry_at(&session.lineage, ordinal))
                 .unwrap()

@@ -902,7 +902,7 @@ impl Runner {
         let catalog = self
             .store
             .snapshot(reference, |tx| tx.entry_catalog(&session.lineage))?;
-        let end = stored_anchor.unwrap_or(catalog.entry_count);
+        let end = stored_anchor.unwrap_or(catalog.end);
         let start = end.saturating_sub(limit as u64).max(first);
         let window = self.store.snapshot(reference, |tx| {
             tx.entry_page(

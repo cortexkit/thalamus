@@ -152,7 +152,7 @@ fn frozen(p: &Pending) -> (String, String, u64) {
             Ok((
                 serde_json::to_string(&run).unwrap(),
                 serde_json::to_string(&send).unwrap(),
-                tx.entry_catalog(&lineage)?.entry_count,
+                tx.entry_catalog(&lineage)?.end,
             ))
         })
         .unwrap()

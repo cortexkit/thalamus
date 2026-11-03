@@ -340,7 +340,7 @@ async fn uploads_an_image_the_host_re_encoded_stays_readable_by_both_digests() {
             .store
             .snapshot(&key, |tx| tx.entry_catalog(&session.lineage))
             .unwrap()
-            .entry_count,
+            .end,
         2,
         "the exact receipt read did not confirm the re-encoded image"
     );
@@ -679,7 +679,7 @@ fn seed_images(f: &Fixture, count: usize, image_bytes: usize) -> Vec<Vec<u8>> {
     f.runner
         .store
         .write(&key, |tx| {
-            let start = tx.entry_catalog(&session.lineage)?.entry_count as usize;
+            let start = tx.entry_catalog(&session.lineage)?.end as usize;
             for ordinal in start..start + count {
                 let mid = format!("seed-{ordinal}");
                 let mut parts = vec![json!({"id":format!("text-{ordinal}"),"type":"text","text":"x".repeat(512)})];

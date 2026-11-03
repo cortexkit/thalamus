@@ -252,7 +252,7 @@ async fn revert_read_stays_window_sized() {
                 .runner
                 .store
                 .snapshot(&key, |tx| {
-                    Ok(tx.entry_catalog(&session.lineage)?.entry_count as usize)
+                    Ok(tx.entry_catalog(&session.lineage)?.end as usize)
                 })
                 .unwrap();
             let first = n - 1 - W;

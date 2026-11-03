@@ -840,7 +840,7 @@ fn record_canonical(
                     let session = tx
                         .session::<SessionRecord>()?
                         .ok_or(rusqlite::Error::InvalidQuery)?;
-                    let ordinal = tx.entry_catalog(&session.lineage)?.entry_count;
+                    let ordinal = tx.entry_catalog(&session.lineage)?.end;
                     let source = cortexkit_role_llm_runner::tool_calls::RunToolCall::new(
                         call,
                         name,
@@ -1035,7 +1035,7 @@ pub(super) fn record_message(
                 let session = tx
                     .session::<SessionRecord>()?
                     .ok_or(rusqlite::Error::InvalidQuery)?;
-                let ordinal = tx.entry_catalog(&session.lineage)?.entry_count;
+                let ordinal = tx.entry_catalog(&session.lineage)?.end;
                 let source = cortexkit_role_llm_runner::tool_calls::RunToolCall::new(
                     call,
                     name,

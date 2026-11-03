@@ -103,7 +103,9 @@ pub(crate) struct Released {
 pub(crate) struct Catalog {
     pub lineage: String,
     pub first_ordinal: u64,
-    pub entry_count: u64,
+    /// The ordinal the line's next entry takes: one past its newest entry, or its first
+    /// ordinal while it holds none. Stored in the `entry_count` column.
+    pub end: u64,
     pub host_count: u64,
     pub last_mid: Option<String>,
     pub last_assistant_ordinal: Option<u64>,
@@ -539,7 +541,7 @@ impl Tx<'_> {
                     Ok(Catalog {
                         lineage: r.get(0)?,
                         first_ordinal: self.window_first(lineage)?,
-                        entry_count: r.get(1)?,
+                        end: r.get(1)?,
                         host_count: r.get(2)?,
                         last_mid: r.get(3)?,
                         last_assistant_ordinal: r.get(4)?,
@@ -593,7 +595,7 @@ impl Tx<'_> {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let catalog = self.entry_catalog(lineage)?;
-        let start = catalog.entry_count;
+        let start = catalog.end;
         // Summaries that do not describe exactly the entries before this append (rows
         // stored before summaries existed, or a reset catalog) are rebuilt first.
         if catalog.projection_through != Some(start) {
@@ -913,7 +915,7 @@ impl Tx<'_> {
         let entries: Vec<Entry> = statement
             .query_map(params![self.session_ref, lineage], extract)?
             .collect::<rusqlite::Result<_>>()?;
-        if entries.len() as u64 != catalog.entry_count - catalog.first_ordinal
+        if entries.len() as u64 != catalog.end - catalog.first_ordinal
             || entries
                 .iter()
                 .enumerate()

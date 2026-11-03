@@ -251,7 +251,7 @@ async fn tool_result_landing_confirmed_by_next_batch() {
         .store
         .snapshot(&key(), |tx| tx.entry_catalog(&lineage))
         .unwrap();
-    assert_eq!(entries.entry_count, 3, "a replay appended another reminder");
+    assert_eq!(entries.end, 3, "a replay appended another reminder");
     let media = call(
         &f,
         "session.media_read",
@@ -338,7 +338,7 @@ async fn mismatched_landing_digest_is_outcome_unknown_with_a_named_reason() {
             .store
             .snapshot(&key(), |tx| tx.entry_catalog(&lineage))
             .unwrap()
-            .entry_count,
+            .end,
         2
     );
 }
@@ -1154,7 +1154,7 @@ async fn a_partial_user_point_read_never_freezes_the_input_before_its_parts_arri
             .store
             .snapshot(&key(), |tx| tx.entry_catalog(&session.lineage))
             .unwrap()
-            .entry_count,
+            .end,
         0
     );
     f.host.finish_user_rows();
@@ -1185,7 +1185,7 @@ async fn a_partial_user_point_read_never_freezes_the_input_before_its_parts_arri
             .store
             .snapshot(&key(), |tx| tx.entry_catalog(&session.lineage))
             .unwrap()
-            .entry_count,
+            .end,
         1
     );
 }

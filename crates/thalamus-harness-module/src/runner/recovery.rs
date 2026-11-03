@@ -484,7 +484,7 @@ impl Runner {
         let kept_attribution = super::read::attribute(&kept_rows, &messages);
         let now = self.now();
         self.store.write(session_ref, |tx| {
-            let tail_ordinal = tx.entry_catalog(&old_lineage)?.entry_count;
+            let tail_ordinal = tx.entry_catalog(&old_lineage)?.end;
             let mut runs: Vec<RunRecord> = tx.runs()?;
             for run in runs.iter_mut().filter(|run| run.lineage == old_lineage) {
                 run.lineage = session.lineage.clone();

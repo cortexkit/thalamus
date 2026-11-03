@@ -748,9 +748,7 @@ impl Runner {
         };
         let start = match mode {
             ReadMode::Tail => None,
-            ReadMode::Range { from_ordinal } => {
-                Some(from_ordinal.min(catalog.entry_count) as usize)
-            }
+            ReadMode::Range { from_ordinal } => Some(from_ordinal.min(catalog.end) as usize),
             ReadMode::After { mid, .. } => match self
                 .store
                 .read(session_ref, |tx| tx.entry_ordinal(&session.lineage, mid))?
@@ -876,7 +874,7 @@ impl Runner {
                 .last()
                 .map(|(index, _)| index + 1)
                 .or(start)
-                .filter(|next| *next < catalog.entry_count as usize);
+                .filter(|next| *next < catalog.end as usize);
             let mut page = format!(
                 "{{\"history_version\":{},\"incarnation\":{},\"messages\":[{}]",
                 session.history_version,
@@ -1160,8 +1158,8 @@ impl Runner {
             // last message the move folded (llm-runner §4.3).
             meta = meta.with_cut(adoption.head_cut.clone());
         }
-        if catalog.entry_count > catalog.first_ordinal {
-            meta = meta.with_last_ordinal(catalog.entry_count - 1);
+        if catalog.end > catalog.first_ordinal {
+            meta = meta.with_last_ordinal(catalog.end - 1);
         }
         if let Some(head) = self.store.last_cursor(&session_ref)? {
             meta = meta.with_head(head.to_head());

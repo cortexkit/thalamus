@@ -320,7 +320,7 @@ impl Runner {
             .store
             .snapshot(reference, |tx| tx.entry_catalog(&session.lineage))
         {
-            Ok(catalog) => catalog.entry_count,
+            Ok(catalog) => catalog.end,
             Err(_) => {
                 self.host_activity(reference);
                 return None;

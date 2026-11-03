@@ -36,7 +36,7 @@ impl Runner {
             // A retained tombstone names the erased lineage until fresh admission.
             // Its content catalog and compaction state no longer belong to a window.
             let entries = match row["lineage"].as_str() {
-                Some(lineage) if !retired => tx.entry_catalog(lineage)?.entry_count,
+                Some(lineage) if !retired => tx.entry_catalog(lineage)?.end,
                 _ => 0,
             };
             let session = json!({"lineage":row["lineage"],"lineage_no":row["lineage_no"],

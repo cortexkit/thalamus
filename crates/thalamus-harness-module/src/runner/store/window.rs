@@ -357,10 +357,10 @@ impl Tx<'_> {
             }
             // The catalog retains the ordinal high-water mark even when the
             // retained window is empty.
-            let next = self.entry_catalog(lineage)?.entry_count;
+            let next = self.entry_catalog(lineage)?.end;
             let catalog = self.entry_catalog(lineage)?;
-            if catalog.entry_count != next {
-                if catalog.entry_count != 0 {
+            if catalog.end != next {
+                if catalog.end != 0 {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
                 self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,next])?;
@@ -419,7 +419,7 @@ impl Tx<'_> {
             return Ok(());
         }
         let first = head.first_ordinal;
-        let end = self.entry_catalog(lineage)?.entry_count;
+        let end = self.entry_catalog(lineage)?.end;
         if cut.first_ordinal < first || cut.first_ordinal > end {
             return Err(rusqlite::Error::InvalidQuery);
         }

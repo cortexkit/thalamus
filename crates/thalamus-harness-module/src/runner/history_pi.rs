@@ -105,7 +105,7 @@ impl Runner {
             .min(MAX_BYTES_MAXIMUM) as usize;
         let window = self.store.snapshot(reference, |tx| {
             let first = tx.window_first(&session.lineage)?;
-            let count = tx.entry_catalog(&session.lineage)?.entry_count;
+            let count = tx.entry_catalog(&session.lineage)?.end;
             let first_mid = if count > first {
                 tx.indexed_mid(first)?
             } else {

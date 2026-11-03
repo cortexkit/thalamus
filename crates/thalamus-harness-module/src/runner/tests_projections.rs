@@ -1087,7 +1087,7 @@ fn seed(f: &Fixture, count: usize, run_id: &str, sentinels: &[usize]) -> Vec<Str
     f.runner
         .store
         .write(&key(), |tx| {
-            let start = tx.entry_catalog(&session.lineage)?.entry_count as usize;
+            let start = tx.entry_catalog(&session.lineage)?.end as usize;
             for ordinal in start..count {
                 let mid = format!("seed-{ordinal}");
                 let size = if sentinels.contains(&ordinal) { SENTINEL } else { 400 + ordinal % 5 * 50 };

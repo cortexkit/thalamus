@@ -21,7 +21,7 @@ fn seed(f: &Fixture, count: usize) {
     f.runner
         .store
         .write(&key, |tx| {
-            let start = tx.entry_catalog(&session.lineage)?.entry_count as usize;
+            let start = tx.entry_catalog(&session.lineage)?.end as usize;
             let owner = tx.newest_entry_run(&session.lineage)?.flatten();
             let mut rows = Vec::with_capacity(100);
             for ordinal in start..count {
@@ -57,7 +57,7 @@ fn seed(f: &Fixture, count: usize) {
                 for (_, _, raw) in &rows { f.host.push_raw(raw); }
                 rows.clear();
             }
-            assert_eq!(tx.entry_catalog(&session.lineage)?.entry_count as usize, count);
+            assert_eq!(tx.entry_catalog(&session.lineage)?.end as usize, count);
             Ok(())
         })
         .unwrap();
@@ -180,7 +180,7 @@ async fn projection_reader_costs_at_20000() {
             .store
             .read(&key, |tx| tx.entry_catalog(&session.lineage))
             .unwrap()
-            .entry_count
+            .end
     };
     let before = count(&h);
     take_visits();
