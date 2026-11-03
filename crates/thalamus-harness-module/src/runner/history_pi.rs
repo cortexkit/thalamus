@@ -166,10 +166,10 @@ impl Runner {
         let mut before_window: Option<bool> = None;
         loop {
             let mut page = HistoryPage::new(
-                &window.lineage,
+                session.history_version,
+                session.incarnation(),
                 entries.iter().map(|(e, _)| e.clone()).collect(),
-            )
-            .with_history_version(session.history_version);
+            );
             if let Some((_, at)) = entries.first() {
                 page.older = match at {
                     At::Window(ordinal) if *ordinal > window.first => {
@@ -453,18 +453,22 @@ impl Runner {
                 .ok_or_else(|| Refusal::transient("host message has no id"))?
                 .to_owned();
             let created = decoded.created;
-            let ordinal = self
+            // Every entry on the active path is numbered (llm-runner 0.8); an entry this
+            // runner hasn't indexed yet isn't served.
+            let Some(ordinal) = self
                 .store
                 .snapshot(reference, |tx| tx.message_assignment(&mid))?
-                .map(|assigned| assigned.ordinal);
-            let mut entry = HistoryEntry::new(mid, created, value);
-            entry.ordinal = ordinal;
+                .map(|assigned| assigned.ordinal)
+            else {
+                continue;
+            };
+            let mut entry = HistoryEntry::new(ordinal, mid, created, value);
             if request.media == Some(MediaMode::Descriptors) {
                 let (described, _, _) = codec
                     .describe(&entry.message, false)
                     .map_err(|_| Refusal::transient("host media descriptors unavailable"))?;
                 entry.digest = Some(described.digest.clone());
-                entry.part_digests = Some(described.part_digests.clone());
+                entry.part_digests = Some(super::media::media_digests(&described.part_digests));
                 entry.message = Value::Null;
                 let envelope = serde_json::to_vec(&entry).expect("entry is JSON").len() - 4;
                 entry.message = described.serve(envelope).map_err(|_| {

@@ -144,6 +144,22 @@ impl Compaction {
             .map_err(|e| e.to_string())
     }
 
+    /// Erase the session's provider state, raising its history-version floor past
+    /// `served`, the newest version its record served.
+    pub fn erase(&self, session_ref: &str, served: u64) -> Result<(), String> {
+        self.store.erase(session_ref).map_err(|e| e.to_string())?;
+        self.store
+            .raise_history_floor(session_ref, served.saturating_add(1))
+            .map_err(|e| e.to_string())?;
+        self.recovered.lock().expect("recovered set").remove(session_ref);
+        Ok(())
+    }
+
+    /// The first history version a new record of the session may take.
+    pub fn history_floor(&self, session_ref: &str) -> Result<u64, String> {
+        self.store.history_floor(session_ref).map_err(|e| e.to_string())
+    }
+
     /// Call Setup now. `newest` is the session's newest entry, `None` for an empty
     /// transcript.
     pub async fn setup(

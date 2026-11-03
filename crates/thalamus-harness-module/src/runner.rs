@@ -43,6 +43,7 @@ mod send;
 mod session_change;
 mod session_lock;
 mod step_events;
+mod admission;
 mod step_transform;
 pub(crate) mod steps;
 pub(crate) mod store;

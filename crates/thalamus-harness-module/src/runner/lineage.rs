@@ -530,3 +530,93 @@ impl Runner {
         Ok((retired, live))
     }
 }
+
+impl Runner {
+    /// A restore of an older store: the session moves to a new history line, which
+    /// raises its history version, so a reader's pages from before the restore reload.
+    pub(crate) fn continue_after_restore(
+        &self,
+        lost: &thalamus_runner_core::high_water::LostSession,
+    ) -> Result<(), Error> {
+        let Some(mut session) = self.session(&lost.session).map_err(|e| e.message)? else {
+            return Ok(());
+        };
+        // An expired session's content is erased and its line retired, and its next
+        // send starts a fresh line anyway. There is nothing to continue, and a write to
+        // the retired line would be refused, stopping the module at every start.
+        if session.expired_at.is_some() {
+            return Ok(());
+        }
+        let generation = session
+            .lineage_generation
+            .max(self.store.lineage_floor())
+            .saturating_add(1);
+        session.lineage_generation = generation;
+        session.restore_recovery = true;
+        self.move_lineage(&lost.session, &mut session, lineage_id(&lost.session, generation))
+    }
+
+    /// Move the session to a new history line id, keeping its stored entries. The
+    /// store raises the session's history version with the move.
+    pub(super) fn move_lineage(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+        lineage: String,
+    ) -> Result<(), Error> {
+        let old = std::mem::replace(&mut session.lineage, lineage);
+        let now = self.now();
+        let new = session.lineage.clone();
+        self.store.write(session_ref, |tx| {
+            tx.copy_lineage(&old, &new)?;
+            tx.retarget_lineage(&old, &new)?;
+            for mut send in tx.sends::<SendRecord>()? {
+                if send.lineage == old {
+                    send.lineage = new.clone();
+                    tx.put_send(&send.send_id.clone(), &send)?;
+                }
+            }
+            for mut run in tx.runs::<RunRecord>()? {
+                if run.lineage == old {
+                    run.lineage = new.clone();
+                    tx.put_run(&run.run_id.clone(), &run)?;
+                }
+            }
+            tx.put_session(&*session, now)?;
+            if let Some(adoption) = tx.adoption(&old)? {
+                tx.set_adoption(&new, &adoption)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Erase the session's window bookkeeping and compaction state with its content. The
+    /// session's history-version floor is raised past every version it served, so a
+    /// session that comes back under the same id never reuses one.
+    pub(super) fn erase_compaction(&self, session_ref: &str, served: u64) -> bool {
+        self.window_inputs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_ref);
+        self.resync_windows
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_ref);
+        if let Some(compaction) = self.compaction() {
+            if let Err(error) = compaction.sessions.erase(session_ref, served) {
+                tracing::warn!(target: "runner", reason = "erase_failed", error = %error, "compaction records were not erased");
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The first history version a newly created record of `session_ref` takes: past
+    /// every version an earlier record under that id served.
+    pub(super) fn history_floor(&self, session_ref: &str) -> u64 {
+        self.compaction()
+            .and_then(|compaction| compaction.sessions.history_floor(session_ref).ok())
+            .unwrap_or(0)
+    }
+}

@@ -418,13 +418,17 @@ impl Runner {
                     .map(Some);
             }
         }
-        let mut entry = HistoryEntry::new(position.id, position.time, row);
-        entry.ordinal = assigned.map(|a| a.ordinal);
+        // Every entry on the active path is numbered (llm-runner 0.8). A host row this
+        // runner hasn't indexed yet is newer than its last batch, and isn't served.
+        let Some(assigned) = assigned else {
+            return Ok(None);
+        };
+        let mut entry = HistoryEntry::new(assigned.ordinal, position.id, position.time, row);
         if request.media == Some(MediaMode::Descriptors) {
             let (described, _, _) = media::describe(&entry.message, false)
                 .map_err(|_| Refusal::transient("host media descriptors unavailable"))?;
             entry.digest = Some(described.digest.clone());
-            entry.part_digests = Some(described.part_digests.clone());
+            entry.part_digests = Some(super::media::media_digests(&described.part_digests));
             entry.message = Value::Null;
             let envelope = serde_json::to_vec(&entry).expect("entry is JSON").len() - 4;
             entry.message = described.serve(envelope).map_err(|_| {
@@ -493,7 +497,9 @@ impl Runner {
         // Thalamus's app reader, or the session's compaction provider), as it does for
         // `session.read`.
         let Some(session) = self.session(&reference)? else {
-            return Ok(serde_json::to_string(&HistoryPage::no_lineage()).expect("page is JSON"));
+            let (version, incarnation) = self.unwritten_identity(&reference);
+            return Ok(serde_json::to_string(&HistoryPage::new(version, incarnation, Vec::new()))
+                .expect("page is JSON"));
         };
         let session = self
             .awaken_for_read(&reference, guard)
@@ -680,9 +686,6 @@ impl Runner {
                 continue;
             }
             if let Some(entry) = self.history_entry(&reference, &session, first, row, request)? {
-                if newest && entry.ordinal.is_none() {
-                    continue;
-                }
                 entries.push(entry);
             }
         }
@@ -771,8 +774,11 @@ impl Runner {
             .snapshot(&reference, |tx| tx.newest_entry(&session.lineage))?;
         let mut dropped_older = false;
         loop {
-            let mut page = HistoryPage::new(&session.lineage, entries.clone())
-                .with_history_version(session.history_version);
+            let mut page = HistoryPage::new(
+                session.history_version,
+                session.incarnation(),
+                entries.clone(),
+            );
             if let Some(oldest) = entries.first() {
                 let oldest_key = Position {
                     time: oldest.written_at,

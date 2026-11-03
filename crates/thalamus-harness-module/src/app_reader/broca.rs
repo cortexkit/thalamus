@@ -982,16 +982,30 @@ impl BrocaSource {
 
     async fn read_head(&self) -> Result<Head, ReadError> {
         let value = self.remote_read(ReadOp::Head, json!({})).await?;
-        let meta: cortexkit_role_llm_runner::read::HeadMeta =
-            serde_json::from_value(value.clone()).map_err(|error| invalid(error.to_string()))?;
-        // A never-written session has no lineage or lineage-dependent metadata.
-        // The contract also rejects partial snapshots, rather than filling in
-        // missing counters or times from a previous read.
-        if !meta.lineage_consistent() {
-            return Err(invalid(
-                "Broca session.head has inconsistent lineage metadata",
-            ));
-        }
+        // Broca serves llm-runner 0.7 heads until its 0.8 build is live: a 0.7 head names
+        // a lineage and is held to 0.7's rule; a 0.8 head names none, carries its history
+        // version and incarnation, and is held to 0.8's.
+        let meta = if value.get("lineage_id").is_some() {
+            let old: llm_runner_07::read::HeadMeta = serde_json::from_value(value.clone())
+                .map_err(|error| invalid(error.to_string()))?;
+            if !old.lineage_consistent() {
+                return Err(invalid("Broca session.head has inconsistent lineage metadata"));
+            }
+            let mut shaped = value.clone();
+            if let Some(object) = shaped.as_object_mut() {
+                object.entry("history_version").or_insert(json!(0));
+                object.entry("incarnation").or_insert(json!(""));
+            }
+            serde_json::from_value::<cortexkit_role_llm_runner::read::HeadMeta>(shaped)
+                .map_err(|error| invalid(error.to_string()))?
+        } else {
+            let meta: cortexkit_role_llm_runner::read::HeadMeta =
+                serde_json::from_value(value.clone()).map_err(|error| invalid(error.to_string()))?;
+            if !meta.snapshot_consistent() {
+                return Err(invalid("Broca session.head has an inconsistent snapshot"));
+            }
+            meta
+        };
         let history_version = value.get("history_version").and_then(Value::as_u64);
         let lineage_id = value
             .get("lineage_id")
@@ -1042,10 +1056,8 @@ impl BrocaSource {
         let sender = send_grant(&meta, describe.as_deref(), !self.sendable);
         // An identity outside the contract's 1 to 128 bytes is treated as unknown,
         // so claims fall back to the lineage rather than binding a malformed value.
-        let incarnation = meta
-            .incarnation
-            .clone()
-            .filter(|_| meta.incarnation_valid());
+        let incarnation = Some(meta.incarnation.clone())
+            .filter(|incarnation| !incarnation.is_empty() && meta.incarnation_valid());
         Ok(Head {
             first_ordinal: value["first_ordinal"].as_u64(),
             last_ordinal: meta.last_ordinal,
@@ -1141,8 +1153,7 @@ impl BrocaSource {
                 continue;
             }
             let entry = entries.iter_mut().find(|entry| {
-                history_entry.ordinal.is_some()
-                    && entry["ordinal"].as_u64() == history_entry.ordinal
+                entry["ordinal"].as_u64() == Some(history_entry.ordinal)
                     && entry["mid"].as_str() == Some(history_entry.mid.as_str())
             });
             let Some(entry) = entry else {

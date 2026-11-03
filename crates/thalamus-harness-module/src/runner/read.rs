@@ -9,7 +9,7 @@ use super::*;
 use cortexkit_role_llm_runner::{
     read::{
         descriptors::{PartDigest, DESCRIPTOR_MESSAGE_MAX},
-        HeadMeta, LastRunState, MediaMode, ReadMode, ReadRequest, ReadView, RunAttribution,
+        HeadMeta, LastRunState, MediaMode, ReadMode, ReadRequest, RunAttribution,
         ToolCallAttribution,
     },
     run::{
@@ -427,6 +427,26 @@ type EntryStamp<'a> = dyn Fn(
     + 'a;
 
 impl Runner {
+    /// The head of a session this runner holds no record of. It still names a cache
+    /// identity: the history version a new record would start at, and an incarnation
+    /// that a new record's own replaces.
+    pub(super) fn unwritten_head(&self, session_ref: &str) -> HeadMeta {
+        let (version, incarnation) = self.unwritten_identity(session_ref);
+        HeadMeta::empty(version, incarnation)
+    }
+
+    /// The history version and incarnation a session this runner holds no record of
+    /// is served under.
+    pub(super) fn unwritten_identity(&self, session_ref: &str) -> (u64, String) {
+        use sha2::{Digest, Sha256};
+        let floor = self.history_floor(session_ref);
+        let digest = Sha256::digest(format!("{session_ref}:{floor}:unwritten"));
+        let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        (floor, format!("inc_{hex}"))
+    }
+}
+
+impl Runner {
     /// How every delivered send of the session appears on a page, by the message id it
     /// was written under: a send delivered with a tool result as its own entry, and an
     /// ordered send the host wrote as the message its receipt names.
@@ -509,13 +529,7 @@ impl Runner {
         request
             .check_display_facts(super::groups_for(self.mode))
             .map_err(Refusal::invalid)?;
-        // Refuses `view: "model"` with descriptors by naming `media`, before any read.
         let mode = request.mode().map_err(Refusal::invalid)?;
-        if request.view == Some(ReadView::Model) {
-            // The model view belongs to the `model_view` group, which this runner does not
-            // declare.
-            return Err(Refusal::invalid("view"));
-        }
         let session_ref = binding.session_ref()?;
         let mut _guard = Some(self.lock(&session_ref).await);
         self.observe_locked(&session_ref, &mut _guard).await;
@@ -1072,7 +1086,7 @@ impl Runner {
             self.observe_locked(&session_ref, &mut _guard).await;
         }
         let Some(session) = self.readable_snapshot(&session_ref)? else {
-            return Ok(serde_json::to_value(HeadMeta::no_lineage()).expect("head is JSON"));
+            return Ok(serde_json::to_value(self.unwritten_head(&session_ref)).expect("head is JSON"));
         };
         let session = self
             .awaken_for_read(&session_ref, &mut _guard)
@@ -1082,7 +1096,7 @@ impl Runner {
         let input = self.model_input_cached(&session).await?;
         _guard = Some(self.lock(&session_ref).await);
         let Some(current) = self.readable_snapshot(&session_ref)? else {
-            return Ok(serde_json::to_value(HeadMeta::no_lineage()).expect("head is JSON"));
+            return Ok(serde_json::to_value(self.unwritten_head(&session_ref)).expect("head is JSON"));
         };
         // Model metadata is host-specific, not lineage-specific. A cut does not
         // invalidate it, but a replaced host or model must not inherit it.
@@ -1098,11 +1112,11 @@ impl Runner {
             .store
             .read(&session_ref, |tx| tx.entry_catalog(&session.lineage))?;
         let mut meta = HeadMeta::new(
-            &session.lineage,
+            session.history_version,
+            session.incarnation(),
             catalog.first_ordinal,
             session.last_activity,
-        )
-        .with_history_version(session.history_version);
+        );
         meta = meta.with_input(input);
         if let Some(cut) = self
             .store
@@ -1331,14 +1345,7 @@ impl Runner {
         } else {
             run.state.as_str()
         };
-        let waiting = (state == "active")
-            .then(|| self.compaction().and_then(|c| c.waiting(session_ref)))
-            .flatten();
-        let mut status = match waiting {
-            // The model step is held at the ceiling while a view is awaited.
-            Some(waiting) => RunStatus::context_ceiling_wait(waiting.deadline_ms),
-            None => RunStatus::new(state),
-        };
+        let mut status = RunStatus::new(state);
         status.context_ceiling = run.context_ceiling.clone();
         status = status.with_held_calls(run.held_calls.clone());
         if let Some(reason) = &run.reason {

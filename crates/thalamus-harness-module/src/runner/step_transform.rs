@@ -1,12 +1,14 @@
-//! Step-transform providers (`step-transform-provider/v1`): the plan's
+//! Step-transform providers (`step-transform-provider/v2`): the plan's
 //! `step_transform_items`, checked against each provider's current declaration when
 //! the plan is admitted, and their `pre_user` hooks, called on a prompt before the
-//! record holding it is written.
+//! record holding it is written. A hook is called on the provider's route bound to the
+//! session under its scope, so the request names only the subject and the item.
 //!
 //! Only `pre_user` is served. A plan subscribing any other hook is refused by name, so
 //! a provider never believes a hook runs that this runner doesn't call.
 use super::Refusal;
 use crate::compaction::client::Client;
+use crate::neutral::provider::Route;
 use cortexkit_role_step_transform_provider::{
     answer::{apply_ops, check_answer, HookAnswer},
     hook::{HookCall, Subject},
@@ -116,13 +118,13 @@ fn unavailable(provider: &str) -> Refusal {
 
 /// What a prompt's `pre_user` hooks need about its session.
 pub(crate) struct PreUser<'a> {
-    /// The runner's name for the session, the one Setup sends.
+    /// The runner's name for the session, for the log.
     pub session: &'a str,
-    pub harness: &'a str,
-    /// Absent only for the first message of a session nothing has been written to.
-    pub lineage: Option<&'a str>,
     /// `queue`, `steer` or `interrupt` for a sent prompt; absent for a person's own turn.
     pub delivery: Option<&'a str>,
+    /// The message's time: this runner's clock when it calls the hook, a few
+    /// milliseconds before the host stamps the message.
+    pub at_ms: u64,
 }
 
 /// Run every `pre_user` subscription in plan order over `blocks`, each seeing the
@@ -131,7 +133,7 @@ pub(crate) struct PreUser<'a> {
 /// `on_unavailable: pass`; under `refuse` the prompt is refused `pre_user_unavailable`.
 pub(crate) async fn pre_user(
     items: &[StepItem],
-    client: impl Fn(&str) -> Option<Client>,
+    route: impl Fn(&str) -> Option<Box<dyn Route>>,
     context: PreUser<'_>,
     mut blocks: Vec<String>,
 ) -> Result<Vec<String>, Refusal> {
@@ -145,20 +147,15 @@ pub(crate) async fn pre_user(
                 blocks: blocks.clone(),
                 mark: None,
                 delivery: context.delivery.map(str::to_owned),
+                at_ms: Some(context.at_ms),
             };
-            let mut call = HookCall::new(context.session, context.harness, subject.clone())
-                .with_item(item.preset.clone(), item.params.clone());
-            if let Some(lineage) = context.lineage {
-                call = call.with_lineage(lineage);
-            }
+            let mut call = HookCall::new(subject.clone());
+            call.preset = item.preset.clone();
+            call.params = item.params.clone();
             let budget = Duration::from_millis(subscription.budget_ms.min(ENGINE_HOOK_CAP_MS));
             let started = std::time::Instant::now();
-            let answer = match client(&item.provider) {
-                Some(client) => client
-                    .step_transform("transform.hook", &call, budget)
-                    .await
-                    .ok()
-                    .and_then(|answer| serde_json::from_value::<HookAnswer>(answer).ok()),
+            let answer = match route(&item.provider) {
+                Some(route) => hook(&*route, &call, budget).await,
                 None => None,
             };
             // One line per call, so an operator can tell a hook that ran and passed from
@@ -196,9 +193,30 @@ pub(crate) async fn pre_user(
     Ok(blocks)
 }
 
+/// One `transform.hook` call on `route`, and its answer when it decodes. The answer may
+/// come bare or as the role reply `{"result": answer}`.
+async fn hook(route: &dyn Route, call: &HookCall, budget: Duration) -> Option<HookAnswer> {
+    let body = cortexkit_role_compaction::wire::encode(
+        cortexkit_role_step_transform_provider::ops::TRANSFORM_HOOK,
+        call,
+    );
+    let reply = tokio::time::timeout(budget, route.call(body, budget))
+        .await
+        .ok()?
+        .ok()?;
+    let answer: Value = serde_json::from_slice(&reply).ok()?;
+    let answer = match answer {
+        Value::Object(mut object) if object.len() == 1 && object.contains_key("result") => {
+            object.remove("result").unwrap_or(Value::Null)
+        }
+        other => other,
+    };
+    serde_json::from_value(answer).ok()
+}
+
 impl super::Runner {
-    /// Routes to step-transform providers for a session in `project_root`, the same
-    /// module-level routes Setup uses. None when this module reaches no providers.
+    /// Module-level routes to step-transform providers, for their declarations at
+    /// admission. None when this module reaches no providers.
     fn step_clients(
         &self,
         project_root: &str,
@@ -211,6 +229,22 @@ impl super::Runner {
             let compaction = compaction.as_ref()?;
             root.as_ref()?;
             Some(compaction.modules.client(provider, scope.as_ref()))
+        }
+    }
+
+    /// A session's routes to its step-transform providers, for hooks. None for a
+    /// session without a scope: a hook route must be bound to the session under it.
+    fn hook_routes(
+        &self,
+        session: &super::SessionRecord,
+    ) -> impl Fn(&str) -> Option<Box<dyn Route>> {
+        let compaction = self.compaction();
+        let scope = session.launch.scope.clone();
+        let harness = session.harness.clone();
+        let id = session.session.clone();
+        move |provider| {
+            let route = compaction.as_ref()?.routes.hooks(provider, &harness, &id, scope.clone()?);
+            Some(Box::new(route) as Box<dyn Route>)
         }
     }
 
@@ -245,12 +279,11 @@ impl super::Runner {
         }
         let blocks = pre_user(
             &session.step_items,
-            self.step_clients(&session.project_root, session.launch.scope.as_ref()),
+            self.hook_routes(session),
             PreUser {
                 session: &session.session,
-                harness: &session.harness,
-                lineage: Some(&session.lineage),
                 delivery,
+                at_ms: self.now(),
             },
             vec![prompt],
         )
@@ -274,12 +307,11 @@ impl super::Runner {
         }
         pre_user(
             &session.step_items,
-            self.step_clients(&session.project_root, session.launch.scope.as_ref()),
+            self.hook_routes(&session),
             PreUser {
                 session: &session.session,
-                harness: &session.harness,
-                lineage: Some(&session.lineage),
                 delivery: None,
+                at_ms: self.now(),
             },
             blocks,
         )

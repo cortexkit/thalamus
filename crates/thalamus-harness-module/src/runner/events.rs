@@ -316,7 +316,6 @@ impl Runner {
         }).collect();
         json!({"scanning":state.scan_needed,"running":state.running,"pending":pending,
             "late_landing_proofs":self.late_landing_proofs.load(std::sync::atomic::Ordering::Relaxed),
-            "native_cuts_declined":self.cut_declines.load(std::sync::atomic::Ordering::Relaxed),
             "history_read_retries":self.history_read_retries.load(std::sync::atomic::Ordering::Relaxed),
             "history_changing_refusals":self.history_changing_refusals.load(std::sync::atomic::Ordering::Relaxed)})
     }
@@ -1076,7 +1075,7 @@ impl Runner {
             .await?
         {
             Some(ceiling) => Some(ceiling),
-            None => self.compaction_ceiling(session_ref),
+            None => None,
         };
         // A prompt the idle host refused before its first model step (an unknown model,
         // say) has no answer to end its run, so the host's own report ends it.
@@ -1840,11 +1839,7 @@ impl Runner {
                 self.host_for(&session)?.held_calls(&session.key),
             )
             .await?;
-        let waiting = open_tools
-            || !held.is_empty()
-            || self
-                .compaction()
-                .is_some_and(|c| c.waiting(session_ref).is_some());
+        let waiting = open_tools || !held.is_empty();
         let idle_stall_ms = self.idle_run_due(
             session_ref,
             &session,
@@ -2538,8 +2533,8 @@ fn carry_concurrent_writes(
         stored.compaction.as_ref(),
         original.compaction.as_ref(),
     ) {
-        if from.item.composition != read.item.composition {
-            into.item.composition = from.item.composition.clone();
+        if from.composition != read.composition {
+            into.composition = from.composition.clone();
         }
     }
 }

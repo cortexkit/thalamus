@@ -617,8 +617,7 @@ impl Runner {
                     .await?
                 {
                     Some(detail) => Some(detail),
-                    // A compaction ceiling refusal stands until a newer view arrives.
-                    None => self.compaction_ceiling(&session_ref),
+                    None => None,
                 };
                 if let Some(detail) = ceiling {
                     return Err(Refusal::new(
@@ -1054,7 +1053,7 @@ impl Runner {
             session: binding.identity.session.clone(),
             lineage: lineage.clone(),
             lineage_no,
-            history_version: 0,
+            history_version: self.history_floor(session_ref),
             owner,
             key,
             launch,
@@ -1512,7 +1511,7 @@ impl Runner {
                 error.provider = session
                     .compaction
                     .as_ref()
-                    .map(|c| c.item.provider.clone());
+                    .map(|c| c.provider.clone());
                 error.reason = Some(failure.reason.clone());
                 tx.put_run(
                     &run_id,

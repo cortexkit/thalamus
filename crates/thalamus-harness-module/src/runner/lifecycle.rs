@@ -128,7 +128,7 @@ impl Runner {
                     session: request.session_id.clone(),
                     lineage,
                     lineage_no,
-                    history_version: 0,
+                    history_version: self.history_floor(&reference),
                     owner: Owner {
                         principal: Principal::Reserved {
                             module_id: "thalamus-pi".into(),
@@ -589,27 +589,10 @@ impl Runner {
         proven().unwrap_or(false)
     }
 
-    pub(super) fn cut_work_pending(&self, reference: &str) -> Result<bool, Error> {
-        if self
-            .preparing_cuts
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(reference)
-        {
-            return Ok(true);
-        }
-        if let Some(compaction) = self.compaction() {
-            if compaction.marker_due(reference)?.is_some()
-                || compaction
-                    .engine(reference)?
-                    .pending()
-                    .is_some_and(|(_, cut)| cut.is_some())
-            {
-                return Ok(true);
-            }
-        }
-        self.store
-            .snapshot(reference, |tx| Ok(tx.prepared_cut::<Value>()?.is_some()))
+    /// Whether a cut's marker is still to be written for the session, which holds its
+    /// host up. Compaction writes no markers yet, so none is.
+    pub(super) fn cut_work_pending(&self, _reference: &str) -> Result<bool, Error> {
+        Ok(false)
     }
 
     /// Stop only the manager's owned launch, keeping native data and runner
@@ -657,15 +640,6 @@ impl Runner {
                     Err(_) => return Err("private host stop panicked".into()),
                 }
                 if !runner.quiescent(&reference_owned) {
-                    return Err(
-                        super::recovery::Failure::transient("host_cleanup_unavailable").into(),
-                    );
-                }
-                let preparing = runner
-                    .preparing_cuts
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                if preparing.contains(&reference_owned) {
                     return Err(
                         super::recovery::Failure::transient("host_cleanup_unavailable").into(),
                     );

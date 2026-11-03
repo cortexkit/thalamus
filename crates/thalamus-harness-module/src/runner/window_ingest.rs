@@ -732,7 +732,6 @@ impl Runner {
                             .filter(|step| step.included_through_mid.is_some())
                             .count() as u64,
                     )?;
-                    Self::fence_prepared_render(tx, &mut state, render_seq)?;
                     state["render_seq"] = json!(render_seq);
                     state["last_step"] = json!(step);
                 }
@@ -795,9 +794,6 @@ impl Runner {
             #[cfg(feature = "runner-crash-hooks")]
             super::crash_hook::reached(cortexkit_role_llm_runner::points::TOOL_RESULT_RECORDED);
         }
-        // Catch up before observation can release the guard for host I/O. A cut
-        // arriving during that I/O must already see the committed append.
-        self.catch_up_prepared_cut(session_ref)?;
         if observe {
             Box::pin(self.observe_locked(session_ref, guard)).await;
         }

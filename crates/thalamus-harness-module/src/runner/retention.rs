@@ -28,7 +28,7 @@ impl Runner {
                 self.host_for(session)?.stop(&session.key, &host.id).await?;
             }
         }
-        if pending[0] && self.erase_compaction(session_ref) {
+        if pending[0] && self.erase_compaction(session_ref, session.history_version) {
             self.store.write(session_ref, |tx| {
                 tx.cleanup_done(&session.lineage, "compaction")
             })?;

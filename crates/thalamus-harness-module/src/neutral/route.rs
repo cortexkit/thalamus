@@ -1,11 +1,11 @@
-//! The route a runner opens to one session's compaction provider, for Setup, notices
-//! and rides.
+//! The route a runner opens to one session's provider: its compaction provider for
+//! Setup, notices and rides, or a step-transform provider for its hooks.
 //!
-//! The compaction contract binds every call to one session: the route's binding names
-//! the session's harness and id, the route opens under the session's scope (which gives
-//! the provider the session's folder and project), and it declares the
-//! `compaction-provider` role at v2 so the provider knows which contract it speaks. No
-//! request body names the session again.
+//! Both contracts bind every call to one session: the route's binding names the
+//! session's harness and id, the route opens under the session's scope (which gives the
+//! provider the session's folder and project), and it declares the provider's role and
+//! version (`compaction-provider` v2, `step-transform-provider` v2) so the provider
+//! knows which contract it speaks. No request body names the session again.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -38,7 +38,7 @@ impl Routes {
         })
     }
 
-    /// The route to `provider` for one session.
+    /// The route to `provider`, the session's compaction provider, for one session.
     pub fn session(
         self: &Arc<Self>,
         provider: &str,
@@ -46,11 +46,40 @@ impl Routes {
         session: &str,
         scope: crate::management::SessionScope,
     ) -> ProviderRoute {
+        self.with_role(provider, harness, session, scope, cortexkit_role_compaction::COMPACTION_ROLE)
+    }
+
+    /// The route to step-transform `provider` for one session's hooks.
+    pub fn hooks(
+        self: &Arc<Self>,
+        provider: &str,
+        harness: &str,
+        session: &str,
+        scope: crate::management::SessionScope,
+    ) -> ProviderRoute {
+        self.with_role(
+            provider,
+            harness,
+            session,
+            scope,
+            (cortexkit_role_step_transform_provider::ROLE, "v2"),
+        )
+    }
+
+    fn with_role(
+        self: &Arc<Self>,
+        provider: &str,
+        harness: &str,
+        session: &str,
+        scope: crate::management::SessionScope,
+        role: (&str, &str),
+    ) -> ProviderRoute {
         ProviderRoute {
             routes: self.clone(),
             provider: provider.to_owned(),
             binding: BindIdentity::new(harness, session),
             scope,
+            role: (role.0.to_owned(), role.1.to_owned()),
         }
     }
 
@@ -80,12 +109,14 @@ impl Routes {
     }
 }
 
-/// A session's route to its compaction provider.
+/// A session's route to one of its providers.
 pub struct ProviderRoute {
     routes: Arc<Routes>,
     provider: String,
     binding: BindIdentity,
     scope: crate::management::SessionScope,
+    /// The role and version the route declares.
+    role: (String, String),
 }
 
 #[async_trait]
@@ -95,10 +126,7 @@ impl Route for ProviderRoute {
         let options = CallOptions {
             timeout: deadline,
             consumer_identity: Some(identity),
-            role_versions: Some(BTreeMap::from([(
-                cortexkit_role_compaction::COMPACTION_ROLE.0.to_owned(),
-                cortexkit_role_compaction::COMPACTION_ROLE.1.to_owned(),
-            )])),
+            role_versions: Some(BTreeMap::from([self.role.clone()])),
             ..CallOptions::default()
         };
         let target = RouteTarget::ToolProvider {

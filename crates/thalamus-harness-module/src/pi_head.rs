@@ -324,15 +324,9 @@ impl PiHeadHost {
         }
         let reference = &attached.get(key).unwrap().reference;
         self.store.snapshot(reference, |tx| {
-            let (seq, mut state) = tx.transport()?;
-            let render_tags = state["render_tags"].as_bool().unwrap_or(false);
-            state
-                .as_object_mut()
-                .ok_or(rusqlite::Error::InvalidQuery)?
-                .remove("render_tags");
+            let (seq, state) = tx.transport()?;
             Ok(WatchState {
                 seq,
-                render_tags,
                 fields: state
                     .as_object()
                     .cloned()

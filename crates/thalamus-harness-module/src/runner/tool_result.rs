@@ -425,9 +425,6 @@ impl Runner {
                     continue;
                 }
                 let carrier = carrier.ok_or(rusqlite::Error::InvalidQuery)?;
-                if let (Some(number), Some(compaction)) = (applied.tag, self.compaction()) {
-                    tx.expose_landing_tag(compaction.tags(), number)?;
-                }
                 let value: Value = serde_json::from_str(&carrier.raw)
                     .map_err(|_| rusqlite::Error::InvalidQuery)?;
                 let part = &value["parts"][applied.part as usize];

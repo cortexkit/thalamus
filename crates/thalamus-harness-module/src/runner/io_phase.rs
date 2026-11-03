@@ -7,8 +7,6 @@ struct Version {
     transport: u64,
     entries: u64,
     cursor: String,
-    compaction: Option<Value>,
-    applied: Option<Value>,
 }
 
 enum Scope {
@@ -47,24 +45,11 @@ impl Runner {
                 "render_tags":row["render_tags"]});
             Ok((session, tx.transport()?.0, entries, retired))
         })?;
-        let service = if retired { None } else { self.compaction() };
         Ok(Version {
             session,
             transport,
             entries,
             cursor: format!("{:?}", self.store.last_cursor(reference)?),
-            compaction: service
-                .as_ref()
-                .map(|service| service.version_state(reference))
-                .transpose()?,
-            applied: service
-                .as_ref()
-                .map(|service| {
-                    service
-                        .engine(reference)
-                        .map(|engine| json!(engine.applied()))
-                })
-                .transpose()?,
         })
     }
 
