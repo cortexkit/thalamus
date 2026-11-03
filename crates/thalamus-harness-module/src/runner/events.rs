@@ -609,8 +609,35 @@ impl Runner {
         session_ref: &str,
         deadline: tokio::time::Instant,
     ) -> Result<(), Refusal> {
+        // A session whose recovery already failed retries on its own schedule. A caller
+        // that would only reach the deadline before that retry is refused at once, with
+        // the wait, rather than held until its deadline; and it doesn't move the retry
+        // forward, so callers can't keep a failing recovery running back to back.
+        let retry_due = {
+            let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+            (state.pending.contains(session_ref) && !state.active.contains(session_ref))
+                .then(|| {
+                    state
+                        .retries
+                        .get(session_ref)
+                        .map(|retry| retry.next_attempt)
+                })
+                .flatten()
+        };
+        if let Some(next) = retry_due {
+            if next > deadline {
+                let wait_ms = next
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis() as u64;
+                return Err(Refusal::new(
+                    errors::TRANSIENT,
+                    "the session's recovery failed and retries later",
+                    Some(json!({"reason": "recovery_pending", "retry_after_ms": wait_ms.max(1)})),
+                ));
+            }
+        }
         tokio::time::timeout_at(deadline, async {
-            let mut requested = false;
+            let mut requested = retry_due.is_some();
             loop {
                 let changed = self.recovery_changed.notified();
                 tokio::pin!(changed);
@@ -659,6 +686,13 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .pending
             .insert(session_ref.to_owned());
+    }
+
+    /// Whether a caller has asked for this session's recovery to run ahead of the rest.
+    #[cfg(test)]
+    pub(super) fn recovery_prioritized(&self, session_ref: &str) -> bool {
+        let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+        state.priority.iter().any(|queued| queued == session_ref)
     }
 
     #[cfg(test)]

@@ -77,7 +77,7 @@ async fn account_for_sends_session_and_fresh_admissions_without_a_caller() {
     for _ in 0..2 {
         assert_eq!(
             relay
-                .account_for("session-ref", "run", "anthropic", "opus", || 100)
+                .account_for("session-ref", "run", "anthropic", "opus", None, || 100)
                 .await,
             json!({"account_id":"a","credential_id":"c"})
         );
@@ -100,24 +100,24 @@ async fn account_hold_maps_last_admitted_account_and_remaining_time() {
     let fake = Fake::new();
     let relay = Relay::new(fake.clone());
     relay
-        .account_for("s", "r", "anthropic", "opus", || 100)
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
         .await;
     *fake.answer.lock().unwrap() = Err(json!({"code":"account_hold","detail":{"until_ms":5100}}));
     assert_eq!(
         relay
-            .account_for("s", "r", "anthropic", "opus", || 100)
+            .account_for("s", "r", "anthropic", "opus", None, || 100)
             .await,
         json!({"account_id":"a","credential_id":"c","hold":{"retry_after_ms":5000}})
     );
     assert_eq!(
         relay
-            .account_for("other", "r", "anthropic", "opus", || 100)
+            .account_for("other", "r", "anthropic", "opus", None, || 100)
             .await,
         Value::Null
     );
     assert_eq!(
         relay
-            .account_for("s", "r", "anthropic", "opus", || 6000)
+            .account_for("s", "r", "anthropic", "opus", None, || 6000)
             .await["hold"]["retry_after_ms"],
         0
     );
@@ -128,7 +128,7 @@ async fn every_other_refusal_and_discovery_failure_falls_back() {
     let fake = Fake::new();
     let relay = Relay::new(fake.clone());
     relay
-        .account_for("s", "r", "anthropic", "opus", || 100)
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
         .await;
     for code in [
         "account_selection_disabled",
@@ -148,7 +148,7 @@ async fn every_other_refusal_and_discovery_failure_falls_back() {
             Err(json!({"code":code,"detail":{"until_ms":5100,"reset_at_ms":5100}}));
         assert_eq!(
             relay
-                .account_for("s", "r", "anthropic", "opus", || 100)
+                .account_for("s", "r", "anthropic", "opus", None, || 100)
                 .await,
             Value::Null,
             "{code}"
@@ -157,14 +157,14 @@ async fn every_other_refusal_and_discovery_failure_falls_back() {
     *fake.answer.lock().unwrap() = Err(Value::Null);
     assert_eq!(
         relay
-            .account_for("s", "r", "anthropic", "opus", || 100)
+            .account_for("s", "r", "anthropic", "opus", None, || 100)
             .await,
         Value::Null
     );
     *fake.module.lock().unwrap() = None;
     assert_eq!(
         relay
-            .account_for("s", "r", "anthropic", "opus", || 100)
+            .account_for("s", "r", "anthropic", "opus", None, || 100)
             .await,
         Value::Null
     );
@@ -185,7 +185,7 @@ async fn provider_timeout_falls_back() {
     let relay = Relay::new(Arc::new(Hung));
     assert_eq!(
         relay
-            .account_for("s", "r", "anthropic", "opus", || 100)
+            .account_for("s", "r", "anthropic", "opus", None, || 100)
             .await,
         Value::Null
     );
@@ -196,7 +196,7 @@ async fn served_maps_both_observations_preserves_headers_and_repeat_event_ids() 
     let fake = Fake::new();
     let relay = Relay::new(fake.clone());
     relay
-        .account_for("s", "r", "anthropic", "opus", || 100)
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
         .await;
     let report = json!({"account_id":"a","credential_id":"c","outcome":"served","headers":{"Anthropic-Ratelimit-Future":"  raw ","X-Unknown":"UNCHANGED"}});
     relay.report("s", 7, &report);
@@ -225,7 +225,7 @@ async fn exhausted_maps_all_windows_and_optional_reset() {
     let fake = Fake::new();
     let relay = Relay::new(fake.clone());
     relay
-        .account_for("s", "r", "anthropic", "opus", || 100)
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
         .await;
     for (seq, (window, pool)) in [("5h", None), ("7d", None), ("5h", Some("non-gemini"))]
         .into_iter()
@@ -277,7 +277,7 @@ async fn auth_failed_sends_nothing_and_unknown_origins_keep_attempts() {
     let fake = Fake::new();
     let relay = Relay::new(fake.clone());
     relay
-        .account_for("s", "r", "future-provider", "m", || 100)
+        .account_for("s", "r", "future-provider", "m", None, || 100)
         .await;
     relay.report("s", 1, &json!({"account_id":"a","outcome":"auth_failed"}));
     relay.report(
@@ -327,34 +327,34 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
 
     assert_eq!(
         relay
-            .account_for("s", "r", "anthropic", "opus", || 100)
+            .account_for("s", "r", "anthropic", "opus", None, || 100)
             .await,
         json!({"account_id":"a","credential_id":"c"})
     );
     *fake.answer.lock().unwrap() = Err(json!({"code":"account_hold","detail":{"until_ms":5100}}));
     assert_eq!(
         relay
-            .account_for("s", "r", "anthropic", "opus", || 100)
+            .account_for("s", "r", "anthropic", "opus", None, || 100)
             .await["hold"]["retry_after_ms"],
         5000
     );
     assert_eq!(
         relay
-            .account_for("other", "r", "anthropic", "opus", || 100)
+            .account_for("other", "r", "anthropic", "opus", None, || 100)
             .await,
         Value::Null
     );
     *fake.answer.lock().unwrap() = Err(json!({"code":"account_hold"}));
     assert_eq!(
         relay
-            .account_for("s", "r", "anthropic", "opus", || 100)
+            .account_for("s", "r", "anthropic", "opus", None, || 100)
             .await,
         Value::Null
     );
     *fake.module.lock().unwrap() = None;
     assert_eq!(
         relay
-            .account_for("s", "r", "anthropic", "opus", || 100)
+            .account_for("s", "r", "anthropic", "opus", None, || 100)
             .await,
         Value::Null
     );
@@ -362,14 +362,14 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
     *fake.answer.lock().unwrap() = Err(json!({"code":"account_not_authorized"}));
     assert_eq!(
         relay
-            .account_for("s", "r", "anthropic", "opus", || 100)
+            .account_for("s", "r", "anthropic", "opus", None, || 100)
             .await,
         Value::Null
     );
     fake.account_pending.store(true, Ordering::Relaxed);
     assert_eq!(
         relay
-            .account_for("s", "r", "anthropic", "opus", || 100)
+            .account_for("s", "r", "anthropic", "opus", None, || 100)
             .await,
         Value::Null
     );
@@ -378,7 +378,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
         *fake.answer.lock().unwrap() = Ok(json!({"account":account}));
         assert_eq!(
             relay
-                .account_for("s", "r", "anthropic", "opus", || 100)
+                .account_for("s", "r", "anthropic", "opus", None, || 100)
                 .await,
             Value::Null
         );
@@ -387,7 +387,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
     for run in ["r", "r2"] {
         assert_eq!(
             relay
-                .account_for("s", run, "anthropic", "opus", || 100)
+                .account_for("s", run, "anthropic", "opus", None, || 100)
                 .await,
             Value::Null
         );
@@ -453,7 +453,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
     *fake.module.lock().unwrap() = Some("router".into());
     *fake.answer.lock().unwrap() = Ok(json!({"account":{"account_id":"a","credential_id":"c"}}));
     relay
-        .account_for("s", "r2", "anthropic", "opus", || 100)
+        .account_for("s", "r2", "anthropic", "opus", None, || 100)
         .await;
     *fake.observation_answer.lock().unwrap() = Err(json!({"code":"unavailable"}));
     relay.report("s", 11, &exhausted);
@@ -485,5 +485,23 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
             "reports":{"total":141,"served":2,"exhausted":133,"ignored_no_admission":1,"ignored_account_mismatch":2,"ignored_run_ended":1,"ignored_auth_failed":1},
             "observations":{"total":136,"sent":133,"failed":2,"dropped_queue_full":1},
         })
+    );
+}
+
+#[tokio::test]
+async fn the_plugins_hold_cap_is_forwarded_only_when_it_sent_one() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    relay
+        .account_for("s", "r", "anthropic", "opus", Some(120), || 100)
+        .await;
+    relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    let calls = fake.calls.lock().unwrap();
+    assert_eq!(calls[0].2["hold_wait_max_s"], 120);
+    assert!(
+        calls[1].2.get("hold_wait_max_s").is_none(),
+        "routing keeps its default"
     );
 }

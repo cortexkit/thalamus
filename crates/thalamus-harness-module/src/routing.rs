@@ -172,6 +172,7 @@ impl Relay {
         run: &str,
         provider: &str,
         model: &str,
+        hold_wait_max_s: Option<u64>,
         now: impl Fn() -> u64,
     ) -> Value {
         let counters = &self.counters.account_for;
@@ -188,9 +189,20 @@ impl Relay {
                 .discover()
                 .await
                 .ok_or(AccountForError::NoRouter)?;
-            let answer = self.provider.call(&module, "route.account_for", json!({
+            let mut params = json!({
                 "provider":provider,"model":model,"conversation_key":session,"admission_id":id
-            })).await.map_err(AccountForError::Refused)?;
+            });
+            // How long routing may hold this conversation on a blocked account. The auth
+            // plugin computes it (its own wait setting, capped by when the account's
+            // prompt cache expires); without it routing keeps its default.
+            if let Some(seconds) = hold_wait_max_s {
+                params["hold_wait_max_s"] = json!(seconds);
+            }
+            let answer = self
+                .provider
+                .call(&module, "route.account_for", params)
+                .await
+                .map_err(AccountForError::Refused)?;
             Ok::<_, AccountForError>((module, answer))
         })
         .await;

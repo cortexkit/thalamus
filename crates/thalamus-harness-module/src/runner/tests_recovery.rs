@@ -1324,3 +1324,33 @@ async fn a_relaunch_keeps_the_frozen_tools_when_a_provider_adds_one() {
     assert_eq!(session.ended_reason, None, "the relaunch ended the session");
     assert_eq!(session.registrations, frozen);
 }
+
+/// A session whose recovery failed retries on its own schedule. A read whose deadline
+/// falls before that retry is refused at once, naming the wait, instead of holding its
+/// caller to the deadline; and it doesn't move the failing recovery forward.
+#[tokio::test(start_paused = true)]
+async fn a_read_is_refused_at_once_while_a_failed_recovery_waits_to_retry() {
+    let f = fixture();
+    let key = owner().session_ref().unwrap();
+    let error: crate::Error = "setup refused".into();
+    f.runner.defer_recovery(&key, &error);
+    let started = tokio::time::Instant::now();
+    let refused = f
+        .runner
+        .wait_for_recovery(&key, started + std::time::Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        started.elapsed(),
+        std::time::Duration::ZERO,
+        "the read waited"
+    );
+    assert_eq!(refused.code, errors::TRANSIENT, "{refused:?}");
+    let detail = refused.detail.unwrap();
+    assert_eq!(detail["reason"], "recovery_pending");
+    assert_eq!(detail["retry_after_ms"], 5_000);
+    assert!(
+        !f.runner.recovery_prioritized(&key),
+        "the read moved the failing recovery forward"
+    );
+}
