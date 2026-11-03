@@ -289,7 +289,7 @@ async fn a_running_call_is_indeterminate_until_its_finished_row_is_ingested() {
         assert_eq!(call["outcome"], "indeterminate", "{call}");
         assert!(call.get("result_bytes").is_none(), "{call}");
         assert_eq!(call["dispatched_to"], module);
-        assert_eq!(call["ordinal"], 1);
+        assert_eq!(call["ordinal"], 2);
         assert_eq!(call["args"], json!({"call": id}));
     }
     // The page reads the runner's record: nothing in the transcript yet.
@@ -319,7 +319,7 @@ async fn a_running_call_is_indeterminate_until_its_finished_row_is_ingested() {
             call["result_bytes"].as_u64().is_some_and(|b| b > 0),
             "{call}"
         );
-        assert_eq!(call["ordinal"], 1);
+        assert_eq!(call["ordinal"], 2);
     }
 }
 
@@ -358,7 +358,7 @@ struct StoredEntry {
 
 #[derive(serde::Deserialize)]
 struct StoredPage {
-    lineage_id: String,
+    history_version: u64,
     messages: Vec<StoredEntry>,
 }
 
@@ -400,12 +400,12 @@ async fn embedded_open_call_reserves_its_ordinal_until_finished_and_then_freezes
         }
         let page = stored_page(&f).await;
         assert_eq!(page.messages.len(), 1);
-        assert_eq!(page.messages[0].ordinal, 0);
+        assert_eq!(page.messages[0].ordinal, 1);
         assert_eq!(page.messages[0].mid, parent.as_str().unwrap());
-        assert!(page.messages.iter().all(|entry| entry.ordinal != 1));
+        assert!(page.messages.iter().all(|entry| entry.ordinal != 2));
         let calls = listed(&f, &run).await;
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0]["ordinal"], 1);
+        assert_eq!(calls[0]["ordinal"], 2);
         assert_eq!(calls[0]["position"], 0);
         assert_eq!(calls[0]["args"], args);
         assert_eq!(calls[0]["outcome"], "indeterminate");
@@ -421,8 +421,8 @@ async fn embedded_open_call_reserves_its_ordinal_until_finished_and_then_freezes
     idle(&f);
     let calls = listed(&f, &run).await;
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["ordinal"], 1);
-    assert_eq!(calls[0]["result_ordinal"], 1);
+    assert_eq!(calls[0]["ordinal"], 2);
+    assert_eq!(calls[0]["result_ordinal"], 2);
     assert_eq!(calls[0]["position"], 0);
     assert_eq!(calls[0]["args"], args);
     assert_eq!(calls[0]["outcome"], "succeeded");
@@ -433,14 +433,14 @@ async fn embedded_open_call_reserves_its_ordinal_until_finished_and_then_freezes
             .iter()
             .map(|entry| entry.ordinal)
             .collect::<Vec<_>>(),
-        [0, 1, 2]
+        [1, 2, 3]
     );
     assert_eq!(page.messages[1].mid, "held-step");
     assert_eq!(page.messages[2].mid, "later-step");
     let body: Value = serde_json::from_str(page.messages[1].message.get()).unwrap();
     assert_eq!(body["parts"][1]["state"]["input"], args);
     assert_eq!(body["parts"][1]["state"]["output"], output);
-    let lineage = page.lineage_id;
+    let version = page.history_version;
     // Capture the actual message JSON bytes, not a re-encoded Value that could
     // hide changes to the stored wire representation.
     let frozen = page.messages[1].message.get().as_bytes().to_vec();
@@ -461,24 +461,24 @@ async fn embedded_open_call_reserves_its_ordinal_until_finished_and_then_freezes
             f.runner.recover().await.unwrap();
         }
         let page = stored_page(&f).await;
-        assert_eq!(page.lineage_id, lineage);
+        assert_eq!(page.history_version, version);
         assert_eq!(
             page.messages
                 .iter()
                 .map(|entry| entry.ordinal)
                 .collect::<Vec<_>>(),
-            [0, 1, 2, 3]
+            [1, 2, 3, 4]
         );
         let at_ordinal = page
             .messages
             .iter()
-            .find(|entry| entry.ordinal == 1)
+            .find(|entry| entry.ordinal == 2)
             .unwrap();
         assert_eq!(at_ordinal.mid, "held-step");
         assert_eq!(at_ordinal.message.get().as_bytes(), frozen.as_slice());
         let calls = listed(&f, &run).await;
-        assert_eq!(calls[0]["ordinal"], 1);
-        assert_eq!(calls[0]["result_ordinal"], 1);
+        assert_eq!(calls[0]["ordinal"], 2);
+        assert_eq!(calls[0]["result_ordinal"], 2);
         assert_eq!(calls[0]["result_bytes"], 18);
         assert_eq!(calls[0]["args"], args);
     }

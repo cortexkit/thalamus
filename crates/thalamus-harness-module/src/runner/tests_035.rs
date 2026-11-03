@@ -214,7 +214,7 @@ async fn tool_positions_count_calls_and_results_locate_the_embedded_part() {
         .await
         .unwrap();
     for (position, call) in during["calls"].as_array().unwrap().iter().enumerate() {
-        assert_eq!(call["ordinal"], 1);
+        assert_eq!(call["ordinal"], 2);
         assert_eq!(call["position"], position);
         assert!(call.get("result_ordinal").is_none());
     }
@@ -234,9 +234,10 @@ async fn tool_positions_count_calls_and_results_locate_the_embedded_part() {
     let transcript = f.call(&owner(), "session.read", json!({})).await.unwrap();
     for (position, call) in after["calls"].as_array().unwrap().iter().enumerate() {
         assert_eq!(call["position"], position);
-        assert_eq!(call["ordinal"], 1);
-        assert_eq!(call["result_ordinal"], 1);
-        let entry = &transcript["messages"][call["result_ordinal"].as_u64().unwrap() as usize];
+        assert_eq!(call["ordinal"], 2);
+        assert_eq!(call["result_ordinal"], 2);
+        // A read from the start lists ordinal n at index n - 1: numbering starts at 1.
+        let entry = &transcript["messages"][call["result_ordinal"].as_u64().unwrap() as usize - 1];
         assert_eq!(
             entry["message"]["parts"][position * 2 + 1]["state"]["output"],
             format!("result-{}", position * 2 + 1)

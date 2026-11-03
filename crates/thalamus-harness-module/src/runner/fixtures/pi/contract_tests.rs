@@ -139,15 +139,15 @@ fn pi_fixtures_match_contract_part_counts() {
         assert_eq!(
             ordinals,
             [
-                ("entry-003", 0, 1),
-                ("entry-004", 1, 1),
-                ("entry-005", 2, 1),
-                ("entry-016", 3, 1),
-                ("entry-017", 4, 1),
-                ("entry-018", 5, 1),
-                ("entry-019", 6, 1),
-                ("entry-022", 7, 1),
-                ("entry-023", 8, 1),
+                ("entry-003", 1, 1),
+                ("entry-004", 2, 1),
+                ("entry-005", 3, 1),
+                ("entry-016", 4, 1),
+                ("entry-017", 5, 1),
+                ("entry-018", 6, 1),
+                ("entry-019", 7, 1),
+                ("entry-022", 8, 1),
+                ("entry-023", 9, 1),
             ],
             "{version}"
         );

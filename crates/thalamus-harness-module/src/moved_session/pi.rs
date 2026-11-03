@@ -85,9 +85,9 @@ pub fn certificate(journal: &Path, session: &str, cut: &str) -> Result<Value, Er
         .iter()
         .position(|entry| entry.entry_id == cut)
         .ok_or("the cut entry is not a message on the active branch")?;
-    // Ordinals are contiguous from zero along the active branch, so the cut's own
-    // ordinal is the number of messages before it.
-    let count = projection.entries[at].ordinal;
+    // Ordinals are contiguous from 1 along the active branch, so the cut's own ordinal
+    // is one more than the number of messages before it.
+    let count = projection.entries[at].ordinal - 1;
     let folded = at
         .checked_sub(1)
         .map(|before| &projection.entries[before])

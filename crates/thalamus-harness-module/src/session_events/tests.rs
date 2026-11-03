@@ -498,7 +498,7 @@ fn events_get_is_management_only_and_tool_calls_are_refused() {
     assert!(manifest_text.contains(subc_protocol::scope::FLOW_SCOPES_CAPABILITY));
     assert!(manifest_text.contains(subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY));
     assert!(!manifest_text.contains(cortexkit_role_tool_provider::PROVIDES));
-    assert_eq!(manifest["events"].as_array().unwrap().len(), 5);
+    assert_eq!(manifest["events"].as_array().unwrap().len(), 4);
     let management_role = provides
         .iter()
         .find(|role| role["role"] == "management_surface")
@@ -512,10 +512,12 @@ fn events_get_is_management_only_and_tool_calls_are_refused() {
     assert!(!config.session_events);
 }
 
+/// Compaction notices go to the provider on the session's own route
+/// (`cortexkit-role-compaction`), so the bus event that carried them is gone.
 #[test]
-fn manifest_declares_compaction_advanced_event() {
+fn manifest_declares_no_compaction_bus_event() {
     let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
-    assert!(manifest["events"]
+    assert!(!manifest["events"]
         .as_array()
         .unwrap()
         .iter()

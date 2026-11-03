@@ -937,10 +937,8 @@ mod tests {
             for render_tags in [false, true] {
                 s.render_tags = render_tags;
                 s.compaction = provider.then(|| {
-                    serde_json::from_value(
-                        json!({"item":{"provider":"magic-context","render_tags":render_tags}}),
-                    )
-                    .unwrap()
+                    serde_json::from_value(json!({"provider":"magic-context","preset":"head"}))
+                        .unwrap()
                 });
                 f.runner
                     .store

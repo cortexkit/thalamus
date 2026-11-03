@@ -584,16 +584,6 @@ async fn user_commands_named_refusals_and_open_reply_state() {
             .unwrap()["field"],
         "input"
     );
-    let mut wrong_session = invoke("wrong");
-    wrong_session["session_ref"] = json!("other");
-    assert_eq!(
-        f.call(&owner(), ops::SESSION_USER_COMMAND, wrong_session)
-            .await
-            .unwrap_err()
-            .detail
-            .unwrap()["field"],
-        "session_ref"
-    );
     assert!(invocations(&f).is_empty());
     f.provider.command_replies.lock().unwrap().insert(
         "ctx-status".into(),

@@ -132,7 +132,7 @@ async fn completed_live_step_publishes_one_content_free_hint_after_commit() {
     assert_eq!(
         body,
         json!({
-            "runner":"thalamus-harness", "session_ref":key, "log_incarnation":lineage, "seq":1,
+            "runner":"thalamus-harness", "session_ref":key, "log_incarnation":lineage, "seq":2,
             "run_id":run, "step_id":"msg_native_1", "attempt":1, "terminal_status":"completed",
             "harness_step_ref":"msg_native_1", "harness":"opencode", "session":owner().identity.session,
             "provider":"anthropic", "model":"claude-opus-5", "input_tokens":12,

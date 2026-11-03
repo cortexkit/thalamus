@@ -786,8 +786,9 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
             "idle_start".into()
         ])
     );
-    // Compaction is hosted with its required `tags` group: both are declared.
-    assert!(decoded.declares("compaction") && decoded.declares("tags"));
+    // llm-runner 0.8 removed the `tags` group, and this build calls no compaction
+    // provider, so it declares neither (a plan naming one is refused at admission).
+    assert!(!decoded.declares("compaction") && !decoded.declares("tags"));
     assert!(decoded.declares("structured_output"));
     assert!(decoded.declares("session_change"));
     assert!(decoded.declares("call_identity"));
@@ -1477,7 +1478,8 @@ async fn retention_is_lower_only_and_an_expired_lineage_reads_expired_then_resta
         "invalid_params"
     );
     let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
-    let old_lineage = page["lineage_id"].clone();
+    let (old_version, old_incarnation) =
+        (page["history_version"].clone(), page["incarnation"].clone());
     f.host.answer(&f.host.only(), "done", None);
     f.call(&owner(), "session.head", json!({})).await.unwrap();
     f.clock.fetch_add(61_000, Ordering::SeqCst);
@@ -1505,17 +1507,27 @@ async fn retention_is_lower_only_and_an_expired_lineage_reads_expired_then_resta
         .unwrap();
     assert_eq!(fresh["state"], "active");
     let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
-    assert_ne!(page["lineage_id"], old_lineage);
+    // The fresh record is a new incarnation, and its history version starts above
+    // every version the expired one served, so no app keeps its stale numbers.
+    assert_ne!(page["incarnation"], old_incarnation);
+    assert!(
+        page["history_version"].as_u64() > old_version.as_u64(),
+        "{page}"
+    );
     assert_eq!(
         page["messages"].as_array().unwrap().len(),
         1,
         "the fresh lineage replayed expired content"
     );
     let error = f
-        .call(&owner(), "session.read", json!({"lineage_id": old_lineage}))
+        .call(
+            &owner(),
+            "session.read",
+            json!({"from_ordinal": 0, "history_version": old_version}),
+        )
         .await
         .unwrap_err();
-    assert_eq!(error.code, "lineage_changed");
+    assert_eq!(error.code, "history_changed");
 }
 
 /// Every expiry retires its session, not only the first: the first retirement installs
@@ -1779,7 +1791,7 @@ async fn adopt_binds_the_owner_to_the_applied_plan_in_contract_order() {
         .unwrap();
     assert_eq!(reply["owner_bound"], true);
     assert_eq!(reply["applied_plan_digest"], baseline_identity(&plan));
-    assert_eq!(reply["last_ordinal"], 0);
+    assert_eq!(reply["last_ordinal"], 1);
     f.host.answer(&f.host.only(), "done", None);
     let replay = f
         .runner

@@ -12,8 +12,8 @@ fn bounded(check: bool, what: &str) {
     assert!(check, "{what}");
 }
 
-/// Store `count` real-shaped assistant entries after the session's existing ones, and
-/// give the host the same rows. The sizes repeat 60 × 512 B, 30 × 4 KiB, 9 × 32 KiB and
+/// Store real-shaped assistant entries after the session's existing ones until the
+/// newest is ordinal `count` (numbering starts at 1), and give the host the same rows. The sizes repeat 60 × 512 B, 30 × 4 KiB, 9 × 32 KiB and
 /// 1 × 600 KB per hundred.
 fn seed(f: &Fixture, count: usize) {
     let key = owner().session_ref().unwrap();
@@ -24,7 +24,7 @@ fn seed(f: &Fixture, count: usize) {
             let start = tx.entry_catalog(&session.lineage)?.end as usize;
             let owner = tx.newest_entry_run(&session.lineage)?.flatten();
             let mut rows = Vec::with_capacity(100);
-            for ordinal in start..count {
+            for ordinal in start..=count {
                 let mid = format!("seed-{ordinal}");
                 let text = "x".repeat(match ordinal % 100 {
                     0..=59 => 512,
@@ -34,7 +34,7 @@ fn seed(f: &Fixture, count: usize) {
                 });
                 let raw = json!({"info":{"id":mid,"role":"assistant","time":{"created":ordinal,"completed":ordinal},"finish":"stop","providerID":"anthropic","modelID":"claude-opus-5","tokens":{"input":ordinal % 7,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}},"parts":[{"id":format!("part-{ordinal}"),"type":"text","text":text}]}).to_string();
                 rows.push((ordinal, mid, raw));
-                if rows.len() < 100 && ordinal + 1 < count { continue; }
+                if rows.len() < 100 && ordinal < count { continue; }
                 let inputs: Vec<_> = rows.iter().map(|(ordinal, mid, raw)| EntryInput {
                         mid,
                         raw,
@@ -57,7 +57,7 @@ fn seed(f: &Fixture, count: usize) {
                 for (_, _, raw) in &rows { f.host.push_raw(raw); }
                 rows.clear();
             }
-            assert_eq!(tx.entry_catalog(&session.lineage)?.end as usize, count);
+            assert_eq!(tx.entry_catalog(&session.lineage)?.end as usize, count + 1);
             Ok(())
         })
         .unwrap();
@@ -111,7 +111,7 @@ async fn projection_reader_costs_at_20000() {
     assert_eq!(status["state"], "completed");
     // The admitted turn's answer plus every seeded step, each one input token per
     // `ordinal % 7` and one output token.
-    let seeded: u64 = (2..20_000u64).map(|n| n % 7).sum();
+    let seeded: u64 = (3..=20_000u64).map(|n| n % 7).sum();
     assert_eq!(status["usage"]["steps"], 20_000 - 2 + 1);
     assert_eq!(status["usage"]["input_tokens"], seeded);
     assert_eq!(status["usage"]["output_tokens"], 20_000 - 2);
@@ -126,8 +126,8 @@ async fn projection_reader_costs_at_20000() {
     let result = h.f.call(&owner(), "run.result", run).await.unwrap();
     let result_visits = take_visits();
     assert_eq!(result["usage"], status["usage"]);
-    assert_eq!(result["final_message"]["mid"], "seed-19999");
-    assert_eq!(result["final_message"]["ordinal"], 19_999);
+    assert_eq!(result["final_message"]["mid"], "seed-20000");
+    assert_eq!(result["final_message"]["ordinal"], 20_000);
     report("result", &result_visits);
     bounded(
         result_visits.body_rows == observe.body_rows + 1
