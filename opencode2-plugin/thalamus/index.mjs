@@ -153,11 +153,15 @@ export function createThalamus({
       async execute(input, context) {
         const session_id = context?.sessionID;
         const call_id = context?.id;
+        // The call's durable key: OpenCode 2 has no id of its own for a call, and a model
+        // may reuse a call id in a later step, so the key names the assistant message too.
+        // The module derives the same key from the stored message.
+        const call_key = context?.messageID && call_id ? `${context.messageID}/${call_id}` : undefined;
         const cancel = () => { void call("/oc2/tools/cancel", { session_id, call_id }).catch(onError); };
         context?.signal?.addEventListener?.("abort", cancel, { once: true });
         try {
           const reply = await call("/oc2/tools/execute",
-            { session_id, call_id, tool: tool.name, args: input ?? {} }, deadline(tool, input));
+            { session_id, call_id, call_key, tool: tool.name, args: input ?? {} }, deadline(tool, input));
           if (reply?.accepted === false) throw failure(reply.reason ?? "tool_refused");
           const outcome = reply?.result;
           if (outcome?.outcome === "completed") return toolResult(outcome.result);

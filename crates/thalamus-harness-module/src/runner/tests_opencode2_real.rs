@@ -680,6 +680,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "max_output_tokens",
         "no_tools",
         "message_senders",
+        "call_identity",
     ] {
         assert!(
             capabilities.iter().any(|c| c == declared),
@@ -688,7 +689,6 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
     }
     for absent in [
         "output_refs",
-        "call_identity",
         "held_calls",
         "step_events",
         "run_tool_calls",
@@ -1043,6 +1043,57 @@ async fn real_opencode2_subscription_carries_typed_run_message_and_tool_events()
     let holder = &started["mid"];
     assert!(at("message_started", holder) < at("tool_started", holder));
     assert!(at("tool_finished", holder) < at("message_finished", holder));
+
+    // The call's identity (runner contract `call_identity`): its key names the message
+    // and the model's call id, and it carries the schema pin the module recorded when it
+    // ran the call, the same on live events, display rows, read display facts and read
+    // attributions.
+    let key = format!(
+        "{}/{}",
+        holder.as_str().unwrap(),
+        started["tool_call_id"].as_str().unwrap()
+    );
+    assert_eq!(started["call_key"], json!(key), "{started}");
+    assert_eq!(finished["call_key"], json!(key), "{finished}");
+    let pin = started["schema_pin"].clone();
+    assert!(
+        pin.as_str().is_some_and(|pin| pin.starts_with("tp1:bash:")),
+        "no schema pin on the live start: {started}"
+    );
+    let display = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"limit": 50, "form": "display"}),
+        )
+        .await;
+    let shown: Vec<&Value> = display["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| entry["row"]["parts"].as_array().into_iter().flatten())
+        .filter(|part| part["call_key"].is_string())
+        .collect();
+    assert_eq!(shown.len(), 1, "{display}");
+    assert_eq!(shown[0]["call_key"], json!(key), "{display}");
+    assert_eq!(shown[0]["schema_pin"], pin, "{display}");
+    let read = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "include_display_facts": true}),
+        )
+        .await;
+    let entry = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == *holder)
+        .unwrap_or_else(|| panic!("no entry for {holder}: {read}"));
+    assert_eq!(entry["tool_times"][0]["call_key"], json!(key), "{entry}");
+    assert_eq!(entry["tool_times"][0]["schema_pin"], pin, "{entry}");
+    assert_eq!(entry["tool_calls"][0]["call_key"], json!(key), "{entry}");
+    assert_eq!(entry["tool_calls"][0]["dispatched_to"], "aft", "{entry}");
     rig.running.shutdown().await;
 }
 

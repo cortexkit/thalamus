@@ -80,10 +80,18 @@ impl HeadTools {
         cancel: bool,
         value: &Value,
     ) -> Result<Value, &'static str> {
+        let well_formed =
+            |id: &&str| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control);
         let call = value["call_id"]
             .as_str()
-            .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+            .filter(well_formed)
             .ok_or("invalid_request")?;
+        // The call's durable key, when the host names it apart from the model's call id
+        // (OpenCode 2, where a model may reuse a call id); otherwise the call id itself.
+        let key = match value.get("call_key") {
+            None | Some(Value::Null) => call,
+            Some(key) => key.as_str().filter(well_formed).ok_or("invalid_request")?,
+        };
         let lane = self.lane(reference, session).await?;
         if cancel {
             lane.cancel(call).await;
@@ -120,7 +128,7 @@ impl HeadTools {
         let handle = record.host.clone().ok_or("session_missing")?;
         let dispatch = |module: &str, pin: &str| {
             self.transport
-                .record_call_dispatch(reference, call, module, pin)
+                .record_call_dispatch(reference, key, module, pin)
                 .map_err(|_| ())
         };
         let outcome = lane
@@ -130,7 +138,7 @@ impl HeadTools {
                 tool,
                 CallIdentity {
                     tool_call_id: call,
-                    call_key: call,
+                    call_key: key,
                     record: Some(&dispatch),
                 },
                 value["args"].clone(),

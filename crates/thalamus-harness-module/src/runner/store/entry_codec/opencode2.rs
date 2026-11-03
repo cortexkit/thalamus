@@ -138,7 +138,7 @@ impl EntryCodec for OpenCode2 {
         content(value)
             .iter()
             .find(|item| item["type"] == "tool" && item["id"] == call)
-            .and_then(tool_ref)
+            .and_then(|item| tool_ref(value, item))
     }
 
     fn tool_call_at(&self, value: &Value, position: usize) -> Option<super::ToolCallRef> {
@@ -146,7 +146,7 @@ impl EntryCodec for OpenCode2 {
             .iter()
             .filter(|item| item["type"] == "tool")
             .nth(position)
-            .and_then(tool_ref)
+            .and_then(|item| tool_ref(value, item))
     }
 
     fn exposed(&self, value: &Value, _tag_rendered: bool) -> Value {
@@ -187,11 +187,11 @@ impl EntryCodec for OpenCode2 {
     }
 }
 
-fn tool_ref(item: &Value) -> Option<super::ToolCallRef> {
+fn tool_ref(row: &Value, item: &Value) -> Option<super::ToolCallRef> {
     Some(super::ToolCallRef {
         name: item["name"].as_str()?.to_owned(),
         input: item["state"].get("input")?.clone(),
-        call_key: item["id"].as_str().map(str::to_owned),
+        call_key: crate::runner::call_identity::opencode2_key(row, item),
     })
 }
 

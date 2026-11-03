@@ -747,9 +747,13 @@ pub(super) fn record_stored_opencode2(
         let Some(call) = item["id"].as_str() else {
             continue;
         };
+        let key = super::call_identity::opencode2_key(message, item);
         let mut started = json!({"type":"tool_started","mid":mid,"tool_call_id":call});
         if let Some(at) = item["time"]["ran"].as_u64() {
             started["started_at"] = json!(at);
+        }
+        if let Some(key) = &key {
+            started["call_key"] = json!(key);
         }
         message_control(tx, started);
         let outcome = match item["state"]["status"].as_str() {
@@ -769,6 +773,9 @@ pub(super) fn record_stored_opencode2(
             "outcome":outcome,"output_bytes":output_bytes});
         if let Some(at) = item["time"]["completed"].as_u64() {
             finished["finished_at"] = json!(at);
+        }
+        if let Some(key) = &key {
+            finished["call_key"] = json!(key);
         }
         message_control(tx, finished);
     }

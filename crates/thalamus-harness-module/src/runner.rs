@@ -15,7 +15,7 @@ mod billing;
 pub(crate) mod compaction;
 // Test-only crash points for the conformance kit; see the module's doc.
 mod admission;
-mod call_identity;
+pub(crate) mod call_identity;
 #[cfg(feature = "runner-crash-hooks")]
 pub(crate) mod crash_hook;
 mod delivery;
@@ -375,6 +375,9 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // stored message's start goes out only once it is stored, so the row is readable
     // with its sender when `message_started` arrives.
     groups::MESSAGE_SENDERS,
+    // Each tool call carries its durable key, `<message id>/<call id>`, and the schema pin
+    // it ran under, on reads, display rows and live tool events.
+    groups::CALL_IDENTITY,
     // Run limits: the plugin sets each request's output cap, a `tools: []` session is
     // offered no tools, and the module counts a run's stored steps, refuses a request
     // past the limit and doesn't run the last allowed step's tool calls.

@@ -303,9 +303,8 @@ fn tool_times(
     use cortexkit_role_llm_runner::read::ToolTime;
     if harness == crate::opencode2::HARNESS {
         // OpenCode 2 stores a tool's times on its item: `ran` when it started running and
-        // `completed` when it ended. Call keys and schema pins belong to `call_identity`,
-        // which OpenCode 2 sessions don't declare yet.
-        return Ok(message["content"]
+        // `completed` when it ended.
+        return message["content"]
             .as_array()
             .into_iter()
             .flatten()
@@ -320,9 +319,15 @@ fn tool_times(
                 if let Some(end) = time["completed"].as_u64() {
                     call = call.with_finished_at(end);
                 }
-                call
+                if let Some(key) = super::call_identity::opencode2_key(message, item) {
+                    if let Some(pin) = pin(&key)? {
+                        call = call.with_schema_pin(pin);
+                    }
+                    call = call.with_call_key(key);
+                }
+                Ok(call)
             })
-            .collect());
+            .collect();
     }
     if harness == "pi" {
         return Ok(message["message"]["content"]

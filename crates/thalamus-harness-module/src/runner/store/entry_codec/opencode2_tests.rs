@@ -52,10 +52,11 @@ fn a_finished_step_reads_its_run_facts_and_usage() {
         .map(|part| part.id)
         .collect();
     assert_eq!(ids, ["0", "1"]);
+    // A call's key names its message beside the model's call id, which a model may reuse.
     let call = OpenCode2.tool_call_at(&row, 0).unwrap();
     assert_eq!(
         (call.name.as_str(), call.input, call.call_key.as_deref()),
-        ("read", json!({"path": "a"}), Some("call-1"))
+        ("read", json!({"path": "a"}), Some("msg_a/call-1"))
     );
 }
 
