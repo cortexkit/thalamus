@@ -61,8 +61,6 @@ pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>)
     // Pi heads claim no OpenCode reserved services or app surface. They declare routing
     // for the `pi` harness: the Pi extension relays an auth plugin's account choice.
     // They read no project from a route's binding: a Pi head's folder comes from Pi.
-    // They publish compaction notices under their own identity, by the provider
-    // contract's dotted v1 name.
     ModuleManifest::builder(mode.module_id(), env!("CARGO_PKG_VERSION"))
         .trust_tier(Some(TrustTier::FirstParty))
         .capabilities(Some(CapabilityDeclarations { provides: vec![subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into()], requires: vec![], must_never_reach: vec![] }))
@@ -78,7 +76,6 @@ pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>)
             vault_grants: vec![],
             identity: IdentityBinding { requires: vec![], optional: vec![] },
         }))
-        .events(Some(vec![EventDeclaration::new("compaction.advanced", 1)]))
         .role_declarations(routing_declarations("pi"))
         .provenance(Some(cli::provenance(nonce)))
         .build()
@@ -151,12 +148,10 @@ pub(crate) fn manifest_declaring(
                 optional: vec![],
             },
         }))
-        // The provider contract uses this dotted v1 name for compaction notices.
         .events(Some(
             crate::session_events::EVENT_NAMES
                 .iter()
                 .map(|name| EventDeclaration::new(*name, 1).with_headers(vec!["session_ref".into(), "agent".into()]))
-                .chain([EventDeclaration::new("compaction.advanced", 1)])
                 .collect(),
         ))
         .operation_delivery(crate::app_reader::operation_delivery())
@@ -173,43 +168,31 @@ fn start_compaction(
     manager: &Arc<crate::opencode::Manager>,
     store: &Arc<cortexkit_store::SqliteStore>,
     high_water: Arc<thalamus_high_water::HighWater>,
-    bus: Arc<crate::session_events::live::LiveBus>,
     connection_file: std::path::PathBuf,
 ) -> Result<(), Error> {
-    open_compaction(
-        runner,
-        store,
-        high_water,
-        bus,
-        connection_file,
-        crate::MODULE_ID,
-    )?;
+    open_compaction(runner, store, high_water, connection_file, crate::MODULE_ID)?;
     manager.set_runner(runner);
     Ok(())
 }
 
-/// The runner's compaction service: provider routes and the notice bus attesting
-/// `module_id`, sessions restored onto fresh history lines first, then the consumer
-/// that takes the providers' views.
+/// The runner's compaction: each session's provider state and the routes to
+/// providers, attesting `module_id`. Sessions a store restore affected move to fresh
+/// history lines first.
 fn open_compaction(
     runner: &Arc<crate::runner::Runner>,
     store: &Arc<cortexkit_store::SqliteStore>,
     high_water: Arc<thalamus_high_water::HighWater>,
-    bus: Arc<crate::session_events::live::LiveBus>,
     connection_file: std::path::PathBuf,
     module_id: &'static str,
 ) -> Result<(), Error> {
-    let routes = crate::compaction::client::SubcRoutes::new(connection_file, module_id);
-    let compaction = crate::compaction::service::Compaction::open(
-        store.clone(),
-        high_water.clone(),
-        Arc::new(routes),
-        bus.clone(),
-        Arc::new(|| crate::now().0),
-    )?;
-    restore_runner_sessions(runner, store, &high_water, compaction)?;
-    runner.spawn_view_consumer(bus);
-    Ok(())
+    let compaction = crate::runner::Compacting {
+        sessions: crate::neutral::session::Compaction::new(
+            crate::neutral::store::CompactionStore::open(store.clone())?,
+        ),
+        routes: crate::neutral::route::Routes::new(connection_file.clone(), module_id),
+        modules: crate::compaction::client::SubcRoutes::new(connection_file, module_id),
+    };
+    restore_runner_sessions(runner, store, &high_water, Arc::new(compaction))
 }
 
 /// Move repaired sessions onto fresh lineage ids before a watcher, recovery worker
@@ -219,7 +202,7 @@ pub(crate) fn restore_runner_sessions(
     runner: &Arc<crate::runner::Runner>,
     store: &SqliteStore,
     high_water: &thalamus_high_water::HighWater,
-    compaction: Arc<crate::compaction::service::Compaction>,
+    compaction: Arc<crate::runner::Compacting>,
 ) -> Result<(), Error> {
     runner.set_compaction(compaction);
     thalamus_runner_core::high_water::settle_lost_sessions(
@@ -466,7 +449,6 @@ pub(crate) fn open_runtime(
                 manager,
                 store,
                 high_water.clone(),
-                bus.clone(),
                 connection_file_path.to_path_buf(),
             )?;
             Some(runner)
@@ -613,18 +595,12 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
             connection_file_path.clone(),
         )),
     )?;
-    // Magic Context compaction, attesting this module's own identity. As in the
-    // OpenCode mode, restored sessions move to fresh history lines before any Pi head
-    // can attach.
-    let bus = Arc::new(crate::session_events::live::LiveBus::new(
-        connection_file_path.clone(),
-        crate::PI_MODULE_ID,
-    ));
+    // Compaction, attesting this module's own identity. As in the OpenCode mode,
+    // restored sessions move to fresh history lines before any Pi head can attach.
     open_compaction(
         &runner,
         &store,
         high_water,
-        bus,
         connection_file_path.clone(),
         crate::PI_MODULE_ID,
     )?;

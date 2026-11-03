@@ -1,20 +1,8 @@
-//! Transport and OpenCode adaptation for the runner's asynchronous compaction engine.
-//!
-//! The provider contract and durable view decisions live in runner-core. This module
-//! owns the claim-check transport; neither the bus nor the provider rewrites host history.
+//! Routes to provider modules, and what the runner reads from each host's stored
+//! messages: OpenCode 1 messages (`opencode`) and Pi journal rows (`pi`).
 pub mod client;
-// Test-only capture of the model input the runner rendered at each step, for the
-// conformance kit; see the module's doc.
-pub mod consumer;
-#[cfg(feature = "runner-crash-hooks")]
-pub(crate) mod model_capture;
 pub mod opencode;
 pub(crate) mod pi;
-pub mod publisher;
-pub mod service;
-pub mod source;
-
-pub use thalamus_runner_core::compaction::contract;
 
 /// A provider binds this harness on runner-role routes, including transcript reads;
 /// the native harness used to compute the session reference remains `opencode`.

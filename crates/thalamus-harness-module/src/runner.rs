@@ -12,8 +12,6 @@
 //! refused with the contract's own code, and a refusal writes nothing.
 mod attachments;
 mod billing;
-pub(crate) mod compaction;
-mod compaction_source;
 mod part_identity;
 // Test-only crash points for the conformance kit; see the module's doc.
 mod call_identity;
@@ -30,8 +28,6 @@ mod lifecycle;
 mod lineage;
 pub(crate) mod media;
 mod output_refs;
-#[path = "pi_head/cut.rs"]
-pub mod pi_cut;
 pub mod plan;
 mod read;
 #[cfg(test)]
@@ -57,14 +53,8 @@ mod system_tests;
 mod test_steps;
 #[cfg(test)]
 mod tests;
-/// The stand-in compaction provider and notice bus, for tests outside the runner.
-#[cfg(test)]
-pub(crate) use tests::compaction_tests as test_compaction;
 #[cfg(test)]
 pub(crate) use tests::fakes as test_fakes;
-#[cfg(test)]
-#[path = "runner/tests_pi_cut.rs"]
-mod tests_pi_cut;
 #[cfg(test)]
 mod tests_pi_history;
 #[cfg(test)]
@@ -728,21 +718,14 @@ pub(crate) struct SessionRecord {
     /// `expired` from then on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expired_at: Option<u64>,
-    /// The plan's compaction provider, its recorded Setup and the floors that reveal
-    /// lost tag or view records.
+    /// The plan's compaction item. The provider's state for the session is kept apart
+    /// (`neutral::store`), since a view can be several megabytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compaction: Option<crate::compaction::service::SessionCompaction>,
+    pub compaction: Option<crate::neutral::session::Item>,
     /// How many times this admission's lineage was replaced; lineage ids the runner
     /// mints after admission name it, so none repeats.
     #[serde(default)]
     pub lineage_generation: u64,
-    /// Setup belongs to a lineage, not to the host process or a particular run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub setup_lineage: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub setup_failure: Option<crate::compaction::service::SetupFailure>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub descends_from: Option<crate::compaction::contract::lineage::DescendsFrom>,
     /// The model the host reported running this session's prompts with, recorded at
     /// each launch. Absent when the host could not name one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -903,12 +886,9 @@ pub struct Runner {
     setup_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     observation_errors: Mutex<BTreeMap<String, String>>,
     resync_windows: Mutex<BTreeMap<String, lineage::ResyncWindow>>,
-    window_inputs: Mutex<BTreeMap<String, Arc<compaction_source::WindowInput>>>,
-    preparing_cuts: Mutex<std::collections::BTreeSet<String>>,
     wake: Arc<tokio::sync::Notify>,
     clock: Clock,
-    compaction: std::sync::RwLock<Option<Arc<crate::compaction::service::Compaction>>>,
-    views: std::sync::RwLock<Option<Arc<dyn crate::compaction::consumer::Consumer>>>,
+    compaction: std::sync::RwLock<Option<Arc<Compacting>>>,
     recovery: Mutex<events::Recovery>,
     recovery_changed: tokio::sync::Notify,
     /// Sessions whose held message bodies were already checked against the harness's
@@ -923,15 +903,17 @@ pub struct Runner {
     live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
     lifecycle: lifecycle::Lifecycle,
     late_landing_proofs: std::sync::atomic::AtomicU64,
-    cut_declines: std::sync::atomic::AtomicU64,
     history_read_retries: std::sync::atomic::AtomicU64,
     history_changing_refusals: std::sync::atomic::AtomicU64,
-    cut_decline_logs: Mutex<BTreeMap<String, (String, bool)>>,
-    /// Test builds can make compaction read every entry and answer from the complete
-    /// list, the way it did before it read through a store-backed source, so tests
-    /// can compare the two.
-    #[cfg(test)]
-    full_slice_compaction: std::sync::atomic::AtomicBool,
+}
+
+/// What the runner needs to host compaction providers: each session's provider state,
+/// the per-session routes to the providers, and module-level routes to other provider
+/// modules (step-transform hooks).
+pub(crate) struct Compacting {
+    pub(crate) sessions: crate::neutral::session::Compaction,
+    pub(crate) routes: Arc<crate::neutral::route::Routes>,
+    pub(crate) modules: Arc<crate::compaction::client::SubcRoutes>,
 }
 
 impl Runner {
@@ -1093,12 +1075,9 @@ impl Runner {
             observation_errors: Mutex::new(BTreeMap::new()),
             model_inputs: Mutex::new(BTreeMap::new()),
             resync_windows: Mutex::new(BTreeMap::new()),
-            window_inputs: Mutex::new(BTreeMap::new()),
-            preparing_cuts: Mutex::new(Default::default()),
             wake,
             clock,
             compaction: std::sync::RwLock::new(None),
-            views: std::sync::RwLock::new(None),
             recovery: Mutex::new(events::Recovery::default()),
             recovery_changed: tokio::sync::Notify::new(),
             released: Default::default(),
@@ -1108,16 +1087,12 @@ impl Runner {
             live_events: Mutex::new(BTreeMap::new()),
             lifecycle,
             late_landing_proofs: std::sync::atomic::AtomicU64::new(0),
-            cut_declines: std::sync::atomic::AtomicU64::new(0),
             history_read_retries: std::sync::atomic::AtomicU64::new(0),
             history_changing_refusals: std::sync::atomic::AtomicU64::new(0),
-            cut_decline_logs: Mutex::new(BTreeMap::new()),
-            #[cfg(test)]
-            full_slice_compaction: std::sync::atomic::AtomicBool::new(false),
         }))
     }
     /// Host a compaction provider for sessions whose plan names one.
-    pub fn set_compaction(&self, compaction: Arc<crate::compaction::service::Compaction>) {
+    pub(crate) fn set_compaction(&self, compaction: Arc<Compacting>) {
         *self.compaction.write().unwrap_or_else(|p| p.into_inner()) = Some(compaction);
     }
     /// The provider that fetches plan catalogs and runs plan tools, when this runner
@@ -1126,7 +1101,7 @@ impl Runner {
         self.plans.clone()
     }
 
-    pub(crate) fn compaction(&self) -> Option<Arc<crate::compaction::service::Compaction>> {
+    pub(crate) fn compaction(&self) -> Option<Arc<Compacting>> {
         self.compaction
             .read()
             .unwrap_or_else(|p| p.into_inner())

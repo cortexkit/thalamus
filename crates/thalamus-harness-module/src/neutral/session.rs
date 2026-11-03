@@ -30,6 +30,30 @@ use super::rides::Before;
 use super::setup::Session;
 use super::store::{CompactionStore, Stored};
 
+/// The plan's compaction item, frozen with the session: the provider module, the
+/// session's role (`preset`, which llm-runner requires and Setup carries unchanged),
+/// and the provider's own parameters. `composition` is the plan's tool composition,
+/// sent with step-transform declarations.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Item {
+    pub provider: String,
+    pub preset: String,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub params: serde_json::Map<String, Value>,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub composition: serde_json::Map<String, Value>,
+}
+
+impl Item {
+    /// Whether a plan change replaces the provider or the session's role, which the
+    /// runner refuses for a live session: its provider state belongs to that pair.
+    pub fn fixed_members_differ(&self, other: &Item) -> bool {
+        self.provider != other.provider
+            || self.preset != other.preset
+            || self.params != other.params
+    }
+}
+
 /// What the runner knows about a session that its compaction needs.
 #[derive(Clone, Debug)]
 pub struct Facts {

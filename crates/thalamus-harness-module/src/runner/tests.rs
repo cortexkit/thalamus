@@ -6,8 +6,6 @@ mod admission;
 mod app_readers;
 #[path = "tests_attachments.rs"]
 mod attachments;
-#[path = "tests_compaction.rs"]
-pub(crate) mod compaction_tests;
 #[path = "tests_035.rs"]
 mod contract_035;
 #[path = "tests_036.rs"]
@@ -24,8 +22,6 @@ mod export_reads;
 pub(crate) mod fakes;
 #[path = "tests_lifecycle.rs"]
 mod lifecycle;
-#[path = "tests_lineage.rs"]
-mod lineage;
 #[cfg(all(feature = "runner-crash-hooks", unix))]
 #[path = "tests_marker_live.rs"]
 mod marker_live;
@@ -2476,15 +2472,6 @@ mod projection_cost;
 
 #[path = "tests_notices.rs"]
 mod notices;
-
-#[path = "tests_compaction_source.rs"]
-mod compaction_source;
-
-#[path = "tests_compaction_cost.rs"]
-mod compaction_cost;
-
-#[path = "tests_compaction_counters.rs"]
-mod compaction_counters;
 
 #[path = "tests_media.rs"]
 mod media_reads;

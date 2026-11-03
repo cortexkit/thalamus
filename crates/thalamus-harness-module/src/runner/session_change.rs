@@ -158,20 +158,15 @@ pub(crate) fn surface(session: &SessionRecord) -> Value {
 }
 
 /// Whether two compaction items agree on what a session keeps for its life: the
-/// provider, its preset and params, and whether tags are rendered. The composition is
-/// not one of them: it lists every provider's tools, which a change may replace.
+/// provider, its preset and params. The composition is not one of them: it lists every
+/// provider's tools, which a change may replace.
 fn same_fixed_members(
-    new: Option<&crate::compaction::service::Item>,
-    current: Option<&crate::compaction::service::Item>,
+    new: Option<&crate::neutral::session::Item>,
+    current: Option<&crate::neutral::session::Item>,
 ) -> bool {
     match (new, current) {
         (None, None) => true,
-        (Some(new), Some(current)) => {
-            new.provider == current.provider
-                && new.preset == current.preset
-                && new.params == current.params
-                && new.render_tags == current.render_tags
-        }
+        (Some(new), Some(current)) => !new.fixed_members_differ(current),
         _ => false,
     }
 }
@@ -331,19 +326,18 @@ impl Runner {
             super::groups_for(self.mode),
         )?;
         // A change replaces the tools, the system text and the plan's senders. The
-        // compaction provider, tag rendering and whether the session is interactive are
-        // fixed for its life, so a plan that alters any of them is refused.
-        let current_compaction = session.compaction.as_ref().map(|c| &c.item);
+        // compaction provider and whether the session is interactive are fixed for its
+        // life, so a plan that alters either is refused.
+        let current_compaction = session.compaction.as_ref();
         let interactive = self
             .store
             .snapshot(&session_ref, |tx| tx.commands_interactive())?;
         if !same_fixed_members(spec.compaction.as_ref(), current_compaction)
-            || spec.render_tags != session.render_tags
             || interactive.is_some_and(|interactive| interactive != spec.interactive)
         {
             return Err(Refusal::new(
                 errors::INVALID_PARAMS,
-                "a change may not alter the session's compaction provider, tag rendering or interactivity",
+                "a change may not alter the session's compaction provider or interactivity",
                 Some(json!({"field": "plan", "problem": "fixed_member_changed"})),
             ));
         }
@@ -720,7 +714,7 @@ impl Runner {
             session.compaction.as_mut(),
             pending.compaction_composition.as_ref(),
         ) {
-            compaction.item.composition = composition.clone();
+            compaction.composition = composition.clone();
         }
         let generations = (session.baseline.accepted_generation, pending.generation);
         let rungs = session.baseline.rungs.clone();

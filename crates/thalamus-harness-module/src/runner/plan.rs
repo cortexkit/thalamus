@@ -98,10 +98,7 @@ pub struct PlanSpec {
     /// The plan's identity: SHA-256 over its JCS bytes as received.
     pub identity: String,
     /// The session's compaction provider, with the members Setup passes verbatim.
-    pub compaction: Option<crate::compaction::service::Item>,
-    /// Whether the session's tags are rendered to the model (`render_tags`), with or
-    /// without a compaction provider. Frozen with the plan.
-    pub render_tags: bool,
+    pub compaction: Option<crate::neutral::session::Item>,
     pub interactive: bool,
     /// The plan's step-transform items, checked against their providers at admission.
     pub(crate) step_items: Vec<super::step_transform::StepItem>,
@@ -299,13 +296,15 @@ fn edit_family_complete(listed: &BTreeMap<String, Tools>) -> Result<(), Refusal>
     ))
 }
 
-/// The plan's `compaction_item`: `{provider, preset?, params?}`, carried verbatim.
+/// The plan's `compaction_item`: `{provider, preset, params?}`, carried verbatim. The
+/// preset names the session's role, which llm-runner requires and Setup carries
+/// unchanged.
 fn compaction_item(
     plan: &Map<String, Value>,
     composition: &Map<String, Value>,
-    render_tags: bool,
-) -> Result<Option<crate::compaction::service::Item>, Refusal> {
-    let field = cortexkit_role_llm_runner::compaction::PLAN_COMPACTION_ITEM_FIELD;
+) -> Result<Option<crate::neutral::session::Item>, Refusal> {
+    let field = PLAN_COMPACTION_ITEM_FIELD;
+    cortexkit_role_llm_runner::compaction::check_plan(plan).map_err(invalid)?;
     let Some(item) = plan.get("compaction_item").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -321,24 +320,26 @@ fn compaction_item(
         .and_then(Value::as_str)
         .filter(|p| !p.is_empty())
         .ok_or_else(|| invalid(format!("{field}.provider")))?;
-    let preset = match object.get("preset") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(preset)) => Some(preset.clone()),
-        Some(_) => return Err(invalid(format!("{field}.preset"))),
-    };
+    let preset = object
+        .get("preset")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| invalid(format!("{field}.preset")))?;
     let params = match object.get("params") {
         None | Some(Value::Null) => Map::new(),
         Some(Value::Object(params)) => params.clone(),
         Some(_) => return Err(invalid(format!("{field}.params"))),
     };
-    Ok(Some(crate::compaction::service::Item {
+    Ok(Some(crate::neutral::session::Item {
         provider: provider.into(),
-        preset,
+        preset: preset.into(),
         params,
         composition: composition.clone(),
-        render_tags,
     }))
 }
+
+/// The plan member a refused compaction item is named by.
+const PLAN_COMPACTION_ITEM_FIELD: &str = "plan.compaction_item";
 
 /// Refuses a plan whose preset-less `system_text` item names a provider that does not
 /// declare `system-text-default/v1` in the daemon catalog. llm-runner's contract
@@ -397,7 +398,6 @@ impl PlanSpec {
             "composition",
             "composition_digest",
             "senders",
-            "render_tags",
             "interactive",
             "readers",
         ];
@@ -410,7 +410,6 @@ impl PlanSpec {
             cortexkit_role_llm_runner::app_readers::plan_readers(plan).map_err(invalid)?;
         let interactive =
             cortexkit_role_llm_runner::user_commands::check_interactive(plan).map_err(invalid)?;
-        cortexkit_role_llm_runner::tags::check_plan(plan, groups).map_err(invalid)?;
         let composition = plan
             .get("composition")
             .and_then(Value::as_object)
@@ -420,15 +419,9 @@ impl PlanSpec {
         let carries_compaction = plan.get("compaction_item").is_some_and(|v| !v.is_null())
             || composition.contains_key("compaction");
         if carries_compaction && !compaction_declared {
-            return Err(invalid(
-                cortexkit_role_llm_runner::compaction::PLAN_COMPACTION_ITEM_FIELD,
-            ));
+            return Err(invalid(PLAN_COMPACTION_ITEM_FIELD));
         }
-        let render_tags =
-            cortexkit_role_llm_runner::tags::plan_render_tags(plan).map_err(invalid)?;
-        // `check_plan` above refuses `render_tags: true` to a runner without `tags`.
-        // This runner tags every session, so the member needs no compaction provider.
-        let compaction = compaction_item(plan, composition, render_tags)?;
+        let compaction = compaction_item(plan, composition)?;
         let step_items = super::step_transform::decode(plan)?;
         // `tool-provider/v1` §3 takes a catalog request's `preset` as optional, so items
         // name one or none. A preset-less `system_text` item is checked against the daemon
@@ -470,7 +463,6 @@ impl PlanSpec {
             composition_digest: computed,
             identity: identity(plan)?,
             compaction,
-            render_tags,
             interactive,
             step_items,
             readers,
