@@ -26,6 +26,8 @@ pub struct Driver {
     runner: Weak<Runner>,
     /// One wake-up per session; a wake-up while a pass runs makes exactly one more pass.
     wakes: Mutex<HashMap<String, Arc<Notify>>>,
+    /// One pass at a time per session, whether a wake-up or a caller started it.
+    passes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Driver {
@@ -34,6 +36,7 @@ impl Driver {
             host,
             runner,
             wakes: Mutex::new(HashMap::new()),
+            passes: Mutex::new(HashMap::new()),
         });
         tokio::spawn(follow(Arc::downgrade(&driver)));
         driver
@@ -75,9 +78,23 @@ impl Driver {
         });
     }
 
+    /// Bring `native`'s new finished messages in now, so what the runner stores is
+    /// current before a caller counts on it.
+    pub(crate) async fn bring_in(&self, native: &str) -> Result<(), crate::Error> {
+        self.pass(native).await.map(|_| ())
+    }
+
     /// Bring `native`'s new finished messages in. Answers whether the session is still
     /// running.
     async fn pass(&self, native: &str) -> Result<bool, crate::Error> {
+        let lock = self
+            .passes
+            .lock()
+            .unwrap()
+            .entry(native.to_owned())
+            .or_default()
+            .clone();
+        let _pass = lock.lock().await;
         let Some(runner) = self.runner.upgrade() else {
             return Ok(false);
         };

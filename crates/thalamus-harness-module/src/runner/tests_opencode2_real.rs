@@ -674,7 +674,12 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         panic!("OpenCode 2 describe is invalid: {problems:?}");
     }
     let capabilities: Vec<String> = serde_json::from_value(value["capabilities"].clone()).unwrap();
-    assert!(capabilities.iter().any(|c| c == "live_events"));
+    for declared in ["live_events", "max_steps", "max_output_tokens", "no_tools"] {
+        assert!(
+            capabilities.iter().any(|c| c == declared),
+            "lacks {declared}"
+        );
+    }
     for absent in [
         "output_refs",
         "call_identity",
@@ -684,9 +689,6 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "attachments",
         "structured_output",
         "message_senders",
-        "max_steps",
-        "max_output_tokens",
-        "no_tools",
     ] {
         assert!(
             !capabilities.iter().any(|c| c == absent),
@@ -759,6 +761,77 @@ async fn real_opencode2_plan_change_applies_at_the_next_run() {
     );
     let baseline = rig.call(&binding, "session.baseline", json!({})).await;
     assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    rig.running.shutdown().await;
+}
+
+/// The run limits Magic Context's summarizer sends (runner contract `no_tools`,
+/// `max_output_tokens`, `max_steps`). A session admitted with `tools: []`, an output cap
+/// and one step is offered no tool, its request carries at most the cap, and the run
+/// completes on its one answer. A session with its plan's tools and one step whose only
+/// step asks for a tool call ends `max_steps`: the call is not run, and no second
+/// request is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_honours_run_limits() {
+    let rig = Rig::start("real-opencode2-run-limits").await;
+    let summarizer = rig.binding("ses_summarizer00001");
+    let status = rig
+        .turn(
+            &summarizer,
+            json!({"prompt": "Summarize without tools.", "send_id": "limits-1",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"]),
+                "tools": [], "generation": {"max_output_tokens": 300},
+                "stop_when": {"max_steps": 1}}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let summarized: Vec<Value> = rig
+        .captures()
+        .into_iter()
+        .filter(|request| request.to_string().contains("Summarize without tools."))
+        .collect();
+    assert_eq!(summarized.len(), 1, "{summarized:?}");
+    let body = &summarized[0]["body"];
+    assert_eq!(offered(&summarized[0]), Vec::<String>::new(), "{body}");
+    let cap = body["max_tokens"]
+        .as_u64()
+        .or_else(|| body["max_completion_tokens"].as_u64())
+        .unwrap_or_else(|| panic!("the request carried no output cap: {body}"));
+    assert!(cap <= 300, "output cap {cap} is above the send's 300");
+
+    let limited = rig.binding("ses_onesteplimit001");
+    let status = rig
+        .turn(
+            &limited,
+            json!({"prompt": "TOOL_TURN in one step.", "send_id": "limits-2",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"]),
+                "stop_when": {"max_steps": 1}}),
+        )
+        .await;
+    assert_eq!(status["state"], "max_steps", "{status}");
+    let stepped: Vec<Value> = rig
+        .captures()
+        .into_iter()
+        .filter(|request| request.to_string().contains("TOOL_TURN in one step."))
+        .collect();
+    assert_eq!(
+        stepped.len(),
+        1,
+        "a request went out past the step limit: {:?}",
+        stepped
+            .iter()
+            .map(|request| (offered(request), request["body"]["messages"].clone()))
+            .collect::<Vec<_>>()
+    );
+    let ran = rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(module, body)| module == "aft" && body["name"] == "bash")
+        .count();
+    assert_eq!(ran, 0, "the last allowed step's tool call ran");
     rig.running.shutdown().await;
 }
 

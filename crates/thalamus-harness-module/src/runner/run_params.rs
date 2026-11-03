@@ -125,6 +125,49 @@ pub(super) fn of_session(frozen: &Map<String, Value>) -> RunParams {
     }
 }
 
+impl Runner {
+    /// The run limits the next model request of `session_ref` is held to, for a host
+    /// that renders each request itself (OpenCode 2): the frozen output cap, and the
+    /// step limit with the steps the session's current run has completed. `final_step`
+    /// marks the run's last allowed step, whose tool calls must not run; `reached` marks
+    /// a request past it, which is not sent. `run_id` is absent when no run is active or
+    /// pending. Empty when the session froze no limit.
+    /// Steps are counted from the run's stored answers, so the host must hand over the
+    /// run's finished messages before asking.
+    pub(crate) fn step_limits(&self, session_ref: &str) -> Result<Value, Refusal> {
+        let session = self
+            .session(session_ref)?
+            .ok_or_else(|| Refusal::transient("session record missing"))?;
+        let limits = of_session(&session.frozen);
+        if limits.max_output_tokens.is_none() && limits.max_steps.is_none() {
+            return Ok(json!({}));
+        }
+        // The run a request belongs to: the active one, or else the newest still pending,
+        // whose prompt the host may have started on before the runner saw it land.
+        let (run_id, steps) = self.store.read(session_ref, |tx| {
+            let runs = tx.live_runs::<RunRecord>()?;
+            let newest = |state: &str| runs.iter().rev().find(|run| run.state == state).cloned();
+            let Some(run) = newest("active").or_else(|| newest("pending")) else {
+                return Ok((None, 0));
+            };
+            let facts = tx.run_facts(&session.lineage, &run.run_id)?;
+            Ok((
+                Some(run.run_id),
+                facts.map_or(0, |facts| facts.completed_steps),
+            ))
+        })?;
+        let max = limits.max_steps;
+        Ok(json!({
+            "max_output_tokens": limits.max_output_tokens,
+            "max_steps": max,
+            "run_id": run_id,
+            "completed_steps": steps,
+            "final_step": max.is_some_and(|max| steps + 1 >= max),
+            "reached": max.is_some_and(|max| steps >= max),
+        }))
+    }
+}
+
 /// Check a later send's limits against what the session froze. `tools` is refused on
 /// every later send, whatever it holds.
 pub(super) fn check_follow(
@@ -166,6 +209,13 @@ fn completed_steps(rows: &[&Row]) -> u64 {
 /// Cleanup-marked interrupted error parts are orphaned, not a request to continue.
 pub(super) fn requested_tool_call(row: &Row) -> bool {
     let value: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
+    // OpenCode 2 keeps a step's tool calls as `content` items; `executed` marks one the
+    // provider ran itself (`providerExecuted`), which needs no further step.
+    if let Some(content) = value["content"].as_array() {
+        return content
+            .iter()
+            .any(|item| item["type"] == "tool" && item["executed"] != true);
+    }
     value["parts"].as_array().is_some_and(|parts| {
         parts.iter().any(|part| {
             part["type"] == "tool"

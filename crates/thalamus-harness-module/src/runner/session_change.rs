@@ -150,11 +150,19 @@ pub(crate) const HOST_TOOLS: &str = "host_tools";
 
 /// The tools and system text a host that installs them itself uses, with the plan
 /// generation they belong to.
+///
+/// A session admitted with `tools: []` (runner contract `no_tools`) is offered no tools at
+/// all, its plan's included.
 pub(crate) fn surface(session: &SessionRecord) -> Value {
+    let tools = if session.launch.no_tools {
+        json!([])
+    } else {
+        session.frozen.get(HOST_TOOLS).cloned().unwrap_or(json!([]))
+    };
     json!({
         "generation": session.baseline.applied_generation,
         "system_text": session.launch.bootstrap.system,
-        "tools": session.frozen.get(HOST_TOOLS).cloned().unwrap_or(json!([])),
+        "tools": tools,
     })
 }
 

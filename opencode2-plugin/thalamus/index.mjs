@@ -21,7 +21,7 @@ const REPLY_MARGIN_MS = 30_000;
 const ROUTE_MS = 10_000;
 export const PRE_USER_DEADLINE_MS = 3_000;
 // Step refusals the module decided and recorded itself.
-const MODULE_REFUSALS = new Set(["compaction_unavailable", "host_relaunch_failed"]);
+const MODULE_REFUSALS = new Set(["compaction_unavailable", "host_relaunch_failed", "max_steps_reached"]);
 // Where the runner marks a message it delivered, in the prompt's metadata.
 export const DELIVERY_KEY = "cortexkit_delivery";
 // OpenCode 2 wraps plugin tools into its code-mode `execute` tool unless they opt out;
@@ -263,6 +263,13 @@ export function createThalamus({
         rows = [...below, ...rows];
       }
       event.messages = renderWithPlan(messages, rows, surface.plan, await clean());
+    }
+    // The run's output cap (runner contract `max_output_tokens`): never above what the
+    // send asked for, nor above the model's own limit, which OpenCode puts here first.
+    const cap = surface.limits?.max_output_tokens;
+    if (Number.isSafeInteger(cap) && cap > 0) {
+      const own = event.options?.maxTokens;
+      event.options = { ...event.options, maxTokens: Number.isSafeInteger(own) && own > 0 ? Math.min(own, cap) : cap };
     }
     event.tools = Object.fromEntries(surface.tools.map((tool) => [tool.name, {
       description: typeof tool.description === "string" ? tool.description : "",

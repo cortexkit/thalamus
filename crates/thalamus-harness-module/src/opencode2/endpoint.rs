@@ -38,7 +38,16 @@ pub struct Endpoint {
     /// The run whose first model request each session last served, by session
     /// reference: a pending plan change is offered only on a run's first request.
     stepped: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// The run whose last allowed model step each session is in, by session reference:
+    /// a tool call that step asks for is not run (runner contract `max_steps`).
+    final_steps: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
+
+/// The code a model request past its run's step limit is refused with. The module makes
+/// this refusal itself, so the plugin doesn't report it back.
+pub const MAX_STEPS_REACHED: &str = "max_steps_reached";
+/// The reason a tool call in a run's last allowed step is not run.
+pub const NOT_EXECUTED_AT_STEP_LIMIT: &str = "not_executed_at_step_limit";
 
 /// Whether a model request of session `reference` is the first of its run `active`,
 /// recording that run as stepped. A request whose run the runner hasn't recorded yet
@@ -87,6 +96,7 @@ impl Endpoint {
             tools,
             token: secret(),
             stepped: Default::default(),
+            final_steps: Default::default(),
         })
     }
 
@@ -177,6 +187,11 @@ impl Endpoint {
                             return Ok(json!({"managed": true, "refused": refusal.code}));
                         }
                     }
+                    if let Some(refused) =
+                        self.step_limits(reference, session, &mut surface).await?
+                    {
+                        return Ok(json!({"managed": true, "refused": refused}));
+                    }
                 }
                 Ok(surface)
             }
@@ -198,6 +213,21 @@ impl Endpoint {
                 Ok(answer)
             }
             TOOLS_EXECUTE | TOOLS_CANCEL => {
+                // A call the run's last allowed step asked for is never run: the run ends
+                // `max_steps` once the step is stored, with this call failed unrun.
+                if path == TOOLS_EXECUTE {
+                    let last = self
+                        .final_steps
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(reference)
+                        .cloned();
+                    if last.is_some() && last == self.runner.active_run_id(reference) {
+                        return Ok(
+                            json!({"accepted": false, "reason": NOT_EXECUTED_AT_STEP_LIMIT}),
+                        );
+                    }
+                }
                 let host: Arc<dyn crate::runner::host::Host> = self.host.clone();
                 self.tools
                     .call(
@@ -210,6 +240,11 @@ impl Endpoint {
                     .await
             }
             PRE_USER => {
+                // A turn the person typed starts afresh: the last run's step limit is over.
+                self.final_steps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(reference);
                 self.transport
                     .request(reference, shim_v4::PRE_USER, value)
                     .await
@@ -250,6 +285,64 @@ impl Endpoint {
             }
             _ => Err("unknown_route"),
         }
+    }
+
+    /// Put the run limits the session froze on a model request's surface, and answer a
+    /// refusal code when the request is past its run's step limit. Steps are counted
+    /// from the run's stored answers, so the session's finished messages are brought in
+    /// first. A request in the run's last allowed step is remembered, so its tool calls
+    /// are not run.
+    async fn step_limits(
+        &self,
+        reference: &str,
+        session: &str,
+        surface: &mut Value,
+    ) -> Result<Option<&'static str>, &'static str> {
+        let mut limits = self
+            .runner
+            .step_limits(reference)
+            .map_err(|_| "shim_unavailable")?;
+        if limits.as_object().is_none_or(|limits| limits.is_empty()) {
+            return Ok(None);
+        }
+        if limits["max_steps"].is_u64() {
+            self.host
+                .bring_in(session)
+                .await
+                .map_err(|_| "shim_unavailable")?;
+            limits = self
+                .runner
+                .step_limits(reference)
+                .map_err(|_| "shim_unavailable")?;
+        }
+        let mut finals = self.final_steps.lock().unwrap_or_else(|p| p.into_inner());
+        if limits["reached"] == true {
+            return Ok(Some(MAX_STEPS_REACHED));
+        }
+        // A request after the run whose last allowed step this session was in has ended,
+        // with no new run since: OpenCode is continuing that turn, past its limit. (A run
+        // ends `max_steps` as soon as its last step is stored with a tool call, and
+        // OpenCode then asks again with the call's failed result.) A turn the person types
+        // clears this first (`PRE_USER`).
+        if limits["max_steps"].is_u64()
+            && limits["run_id"].is_null()
+            && finals.contains_key(reference)
+        {
+            return Ok(Some(MAX_STEPS_REACHED));
+        }
+        match limits["run_id"].as_str() {
+            Some(run) if limits["final_step"] == true => {
+                finals.insert(reference.to_owned(), run.to_owned());
+            }
+            _ => {
+                finals.remove(reference);
+            }
+        }
+        surface["limits"] = json!({
+            "max_output_tokens": limits["max_output_tokens"],
+            "final_step": limits["final_step"] == true,
+        });
+        Ok(None)
     }
 
     async fn http(

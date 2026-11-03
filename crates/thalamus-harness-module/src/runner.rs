@@ -365,10 +365,17 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::READ_DISPLAY_FACTS,
     groups::CLIENT_MESSAGE_ID,
     // `session.subscribe` carries typed run, message and tool control events; a
-    // message's control events are sent once the message is stored. No text streams before then: display deltas are
-    // best-effort under the contract, and none are sent yet.
+    // message's control events are sent once the message is stored. No text streams
+    // before then: display deltas are best-effort under the contract, and none are sent
+    // yet.
     groups::STREAMING,
     groups::LIVE_EVENTS,
+    // Run limits: the plugin sets each request's output cap, a `tools: []` session is
+    // offered no tools, and the module counts a run's stored steps, refuses a request
+    // past the limit and doesn't run the last allowed step's tool calls.
+    groups::MAX_STEPS,
+    groups::MAX_OUTPUT_TOKENS,
+    groups::NO_TOOLS,
     groups::TURN_DIRECTIVES,
     groups::USER_COMMANDS,
     groups::RICH_UI_STAMP,

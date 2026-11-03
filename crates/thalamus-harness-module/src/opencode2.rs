@@ -110,6 +110,7 @@ pub async fn start(
         token,
     });
     let driver = driver::Driver::start(host.clone(), Arc::downgrade(runner));
+    let _ = host.driver.set(Arc::downgrade(&driver));
     Ok(Running {
         host,
         _listener: listener,
@@ -191,6 +192,8 @@ pub struct Opencode2Host {
     /// person can attach a terminal to a session on it (`opencode --server`).
     attach_file: PathBuf,
     link: OnceLock<PluginLink>,
+    /// The driver that brings each session's finished messages into the runner.
+    driver: OnceLock<std::sync::Weak<driver::Driver>>,
     server: tokio::sync::Mutex<Option<Server>>,
     attached: Mutex<BTreeMap<String, Attached>>,
     /// Each session's finished messages, oldest first, read once from the server and then
@@ -234,6 +237,7 @@ impl Opencode2Host {
             inventory_dir: root.join("hosts"),
             attach_file: root.join("opencode2-attach.json"),
             link: OnceLock::new(),
+            driver: OnceLock::new(),
             server: tokio::sync::Mutex::new(None),
             attached: Mutex::new(BTreeMap::new()),
             transcripts: tokio::sync::Mutex::new(BTreeMap::new()),
@@ -327,6 +331,16 @@ impl Opencode2Host {
     }
 
     /// Set where the plugin reaches the module. The server is started only after this.
+    /// Bring session `native`'s finished messages into the runner now: a caller that
+    /// counts on the stored transcript (a run's completed steps) asks first. Nothing to do
+    /// before the driver starts.
+    pub(crate) async fn bring_in(&self, native: &str) -> Result<(), crate::Error> {
+        match self.driver.get().and_then(std::sync::Weak::upgrade) {
+            Some(driver) => driver.bring_in(native).await,
+            None => Ok(()),
+        }
+    }
+
     pub fn set_link(&self, link: PluginLink) {
         let _ = self.link.set(link);
     }
@@ -579,6 +593,14 @@ impl Host for Opencode2Host {
 
     /// The plugin sets each request's tools and system text, so a plan change installs at
     /// the next run without restarting the shared server.
+    /// The plugin enforces all three limits on each model request (`runner::run_params`).
+    fn run_limit_support(&self) -> crate::runner::host::RunLimitSupport {
+        crate::runner::host::RunLimitSupport {
+            no_tools: true,
+            max_output_tokens: true,
+            max_steps: true,
+        }
+    }
     fn reinstalls_in_place(&self) -> bool {
         true
     }
