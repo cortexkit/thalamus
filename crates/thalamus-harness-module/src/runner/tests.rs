@@ -1315,7 +1315,7 @@ async fn reads_page_host_rows_verbatim_with_their_envelope_and_run_attribution()
     assert!(page["head"]["wal_seq"].is_u64());
     // Range, after-message, byte cap and the refusals.
     let range = f
-        .call(&owner(), "session.read", json!({"from_ordinal": 1}))
+        .call(&owner(), "session.read", json!({"from_ordinal": 2}))
         .await
         .unwrap();
     assert_eq!(range["messages"].as_array().unwrap().len(), 1);
@@ -1332,23 +1332,27 @@ async fn reads_page_host_rows_verbatim_with_their_envelope_and_run_attribution()
         1,
         "one oversized message comes alone"
     );
-    assert_eq!(small["next_from_ordinal"], 1);
+    assert_eq!(small["next_from_ordinal"], 2);
     let mid = messages[0]["mid"].clone();
+    let version = page["history_version"].clone();
     let after = f
         .call(
             &owner(),
             "session.read",
-            json!({"after_mid": mid, "lineage_id": lineage}),
+            json!({"after_mid": mid, "history_version": version}),
         )
         .await
         .unwrap();
-    assert_eq!(after["messages"][0]["ordinal"], 1);
+    assert_eq!(after["messages"][0]["ordinal"], 2);
     for (params, code) in [
         (
-            json!({"after_mid": "msg_none", "lineage_id": lineage}),
+            json!({"after_mid": "msg_none", "history_version": version}),
             "unknown_mid",
         ),
-        (json!({"lineage_id": "lin_other"}), "lineage_changed"),
+        (
+            json!({"from_ordinal": 0, "history_version": 999}),
+            "history_changed",
+        ),
         (json!({"after_mid": mid}), "invalid_params"),
         (json!({"form_ordinal": 1}), "invalid_params"),
     ] {
