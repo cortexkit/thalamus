@@ -303,8 +303,8 @@ impl Provider for SubcProvider {
 #[derive(Clone)]
 pub enum NoticeTarget {
     OpenCode(Runner),
-    /// A session on a host the runner drives, by the session's host key: a Pi head or an
-    /// OpenCode 2 session.
+    /// A session on a host the runner drives, by the session's host key: a person's own
+    /// Pi process attached to the runner, or a session on the module's OpenCode 2 server.
     Host(Arc<dyn crate::runner::host::Host>, String),
 }
 impl From<Runner> for NoticeTarget {

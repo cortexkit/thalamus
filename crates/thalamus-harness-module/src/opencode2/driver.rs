@@ -1,7 +1,7 @@
 //! Brings each hosted session's finished messages into the runner. The server's event
 //! stream says when a session changed; the driver then reads the session's newest messages
 //! through the API until it reaches one the runner already stored, and hands the new ones
-//! over, oldest first, the way a plugin's window batch would. A message is handed over only
+//! to the runner, oldest first, in batches. A message is handed over only
 //! once it is finished, so an assistant message still being written waits for the next
 //! pass. Events missed while the stream was down are covered by a pass over every session
 //! when it reconnects.

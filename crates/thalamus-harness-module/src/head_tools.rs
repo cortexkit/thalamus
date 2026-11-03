@@ -1,5 +1,6 @@
-//! Plan tool calls from a host plugin that runs a session's tools in the module: a Pi
-//! head's extension and the OpenCode 2 server's plugin. Each session's tools are frozen
+//! Plan tool calls from a host plugin that runs a session's tools in the module: the Pi
+//! extension in a person's own Pi process, and the plugin in the module's OpenCode 2
+//! server. Each session's tools are frozen
 //! from the plan its runner record holds, on first use, and run through the provider that
 //! serves them, under the session's scope.
 use crate::bridge::shim_v4::Transport;
@@ -68,8 +69,9 @@ impl HeadTools {
     }
 
     /// One plan tool call, or its cancellation. The runner's committed lifetime is read
-    /// first, so an ended session never reaches its provider, and a tool the owner's
-    /// pending plan drops is refused. Provider notices go to `target`.
+    /// first, so an ended session never reaches its provider, and a tool dropped by a plan
+    /// change the session's owner sent, accepted but not yet in effect, is refused.
+    /// Provider notices go to `target`.
     pub(crate) async fn call(
         &self,
         target: NoticeTarget,
