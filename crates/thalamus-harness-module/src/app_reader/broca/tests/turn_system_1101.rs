@@ -54,7 +54,8 @@ fn the_turn_system_samples_are_complete_and_their_checksums_verify() {
 fn both_describe_decoders_accept_the_turn_system_mode() {
     for side in ["before", "after"] {
         let value = result(side, "role-describe.response.json");
-        check_describe(&value).unwrap_or_else(|error| panic!("{side} checked: {error:?}"));
+        crate::app_reader::broca::checked_describe(&value)
+            .unwrap_or_else(|| panic!("{side} checked"));
         let _: RoleDescribe = serde_json::from_value(value.clone())
             .unwrap_or_else(|error| panic!("{side} plain: {error}"));
     }

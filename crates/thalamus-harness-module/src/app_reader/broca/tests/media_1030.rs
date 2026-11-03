@@ -107,8 +107,8 @@ fn the_default_read_shows_media_as_placeholder_text() {
 fn both_describe_decoders_accept_media_on_and_off() {
     for mode in MODES {
         let value = body(&format!("{mode}-describe.jsonl"))["result"].clone();
-        let checked =
-            check_describe(&value).unwrap_or_else(|error| panic!("{mode}: checked: {error:?}"));
+        let checked = crate::app_reader::broca::checked_describe(&value)
+            .unwrap_or_else(|| panic!("{mode}: checked"));
         let plain: RoleDescribe =
             serde_json::from_value(value).unwrap_or_else(|error| panic!("{mode}: plain: {error}"));
         for describe in [&checked, &plain] {
@@ -149,8 +149,9 @@ fn transcript_rows_decode_from_a_read_holding_media() {
 fn the_display_history_decodes_with_media_rows() {
     for mode in MODES {
         let history = body(&format!("{mode}-session-history.jsonl"));
-        let page: DisplayPage = serde_json::from_value(history["result"].clone())
-            .unwrap_or_else(|error| panic!("{mode}: {error}"));
+        let page: DisplayPage =
+            serde_json::from_value(crate::app_reader::broca::as_0_8(history["result"].clone()))
+                .unwrap_or_else(|error| panic!("{mode}: {error}"));
         assert_eq!(
             page.messages.len(),
             history["result"]["messages"].as_array().unwrap().len(),

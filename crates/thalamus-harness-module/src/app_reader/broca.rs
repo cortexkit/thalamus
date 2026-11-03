@@ -486,6 +486,49 @@ pub struct BrocaSources {
 
 type SourceSlot = Arc<tokio::sync::Mutex<Weak<BrocaSource>>>;
 
+/// A Broca reply in llm-runner 0.8's shape. Broca serves 0.7 until its 0.8 build is
+/// live: a 0.7 head or page carries no `incarnation`, and a never-written 0.7 head no
+/// `history_version`. Each is filled as 0.8 fills a record with no history yet: version
+/// 0 and an empty incarnation, which no cursor binds to.
+pub(crate) fn as_0_8(mut value: Value) -> Value {
+    if let Some(object) = value.as_object_mut() {
+        object.entry("history_version").or_insert(json!(0));
+        object.entry("incarnation").or_insert(json!(""));
+    }
+    value
+}
+
+/// A runner's `session.head`, held to the rules of the contract it was served under:
+/// a 0.8 head (one with an `incarnation`) to 0.8's snapshot rule, a 0.7 head to 0.7's
+/// lineage rule, then read in 0.8's shape ([`as_0_8`]).
+pub(crate) fn head_meta(
+    value: &Value,
+) -> Result<cortexkit_role_llm_runner::read::HeadMeta, String> {
+    if value.get("incarnation").is_some() {
+        let meta: cortexkit_role_llm_runner::read::HeadMeta =
+            serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
+        if !meta.snapshot_consistent() {
+            return Err("session.head has an inconsistent snapshot".into());
+        }
+        return Ok(meta);
+    }
+    let old: llm_runner_07::read::HeadMeta =
+        serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
+    if !old.lineage_consistent() {
+        return Err("session.head has inconsistent lineage metadata".into());
+    }
+    serde_json::from_value(as_0_8(value.clone())).map_err(|error| error.to_string())
+}
+
+/// A runner's `role.describe`, checked under llm-runner 0.8's rules, or under 0.7's for
+/// a runner (Broca) still serving 0.7, whose describe names only the old `send.status`.
+pub(crate) fn checked_describe(value: &Value) -> Option<RoleDescribe> {
+    check_describe(value).ok().or_else(|| {
+        llm_runner_07::describe::check_describe(value).ok()?;
+        serde_json::from_value(value.clone()).ok()
+    })
+}
+
 /// A session's successfully checked `role.describe` answer, cached and shared by
 /// every source built for the session until its route is lost or rebound. Two
 /// reads that miss the cache at once may each ask; either answer is kept. A plain read builds a fresh
@@ -982,33 +1025,7 @@ impl BrocaSource {
 
     async fn read_head(&self) -> Result<Head, ReadError> {
         let value = self.remote_read(ReadOp::Head, json!({})).await?;
-        // Broca serves llm-runner 0.7 heads until its 0.8 build is live: a 0.7 head names
-        // a lineage and is held to 0.7's rule; a 0.8 head names none, carries its history
-        // version and incarnation, and is held to 0.8's.
-        let meta = if value.get("lineage_id").is_some() {
-            let old: llm_runner_07::read::HeadMeta = serde_json::from_value(value.clone())
-                .map_err(|error| invalid(error.to_string()))?;
-            if !old.lineage_consistent() {
-                return Err(invalid(
-                    "Broca session.head has inconsistent lineage metadata",
-                ));
-            }
-            let mut shaped = value.clone();
-            if let Some(object) = shaped.as_object_mut() {
-                object.entry("history_version").or_insert(json!(0));
-                object.entry("incarnation").or_insert(json!(""));
-            }
-            serde_json::from_value::<cortexkit_role_llm_runner::read::HeadMeta>(shaped)
-                .map_err(|error| invalid(error.to_string()))?
-        } else {
-            let meta: cortexkit_role_llm_runner::read::HeadMeta =
-                serde_json::from_value(value.clone())
-                    .map_err(|error| invalid(error.to_string()))?;
-            if !meta.snapshot_consistent() {
-                return Err(invalid("Broca session.head has an inconsistent snapshot"));
-            }
-            meta
-        };
+        let meta = head_meta(&value).map_err(invalid)?;
         let history_version = value.get("history_version").and_then(Value::as_u64);
         let lineage_id = value
             .get("lineage_id")
@@ -1101,7 +1118,7 @@ impl BrocaSource {
             return Some(describe);
         }
         let value = self.remote_read(ReadOp::Describe, json!({})).await.ok()?;
-        let describe = Arc::new(check_describe(&value).ok()?);
+        let describe = Arc::new(checked_describe(&value)?);
         *self.describe.lock().expect("Broca describe") = Some(describe.clone());
         Some(describe)
     }
@@ -1141,7 +1158,7 @@ impl BrocaSource {
             )
             .await
             .and_then(|value| {
-                serde_json::from_value::<DisplayPage>(value)
+                serde_json::from_value::<DisplayPage>(as_0_8(value))
                     .map_err(|error| invalid(error.to_string()))
             }) {
             Ok(page) => page,

@@ -606,8 +606,10 @@ async fn broca_0_7_heads_reach_last_run_on_pages_claims_and_details() {
 async fn broca_0_7_display_history_decodes_on_the_client_message_id_echo_path() {
     for file in ["session.history.json", "approved.session.history.json"] {
         for (name, history) in samples_0_7::samples(file) {
-            let decoded: DisplayPage = serde_json::from_value(result(history.clone()).unwrap())
-                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let decoded: DisplayPage = serde_json::from_value(crate::app_reader::broca::as_0_8(
+                result(history.clone()).unwrap(),
+            ))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
             let projected = serde_json::to_value(decoded).unwrap();
             let part = &projected["messages"][1]["row"]["parts"][0];
             for field in ["call_key", "schema_pin"] {

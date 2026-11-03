@@ -361,7 +361,7 @@ impl Sender {
                 detail,
             }) => return Err(refused(&code, &message, detail.as_ref())),
         };
-        let meta: HeadMeta = serde_json::from_value(head.clone()).map_err(|error| {
+        let meta: HeadMeta = super::broca::head_meta(&head).map_err(|error| {
             SendRefusal::new(
                 "invalid_provider_reply",
                 format!("runner head reply: {error}"),
@@ -911,7 +911,7 @@ async fn pending_steer_fate(
     let Ok(head) = target.call("session.head", json!({})).await else {
         return Fate::Unanswered;
     };
-    if serde_json::from_value::<HeadMeta>(head.clone()).is_err() {
+    if super::broca::head_meta(&head).is_err() {
         return Fate::Unanswered;
     }
     if head["last_run_state"]["run_id"] == run_id

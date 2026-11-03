@@ -41,7 +41,8 @@ fn both_describe_decoders_accept_service_tier() {
     let value: Value =
         serde_json::from_slice(&std::fs::read(path("role.describe.json")).unwrap()).unwrap();
     let value = value["result"].clone();
-    let checked = check_describe(&value).unwrap_or_else(|error| panic!("checked: {error:?}"));
+    let checked =
+        crate::app_reader::broca::checked_describe(&value).unwrap_or_else(|| panic!("checked"));
     let plain: RoleDescribe =
         serde_json::from_value(value).unwrap_or_else(|error| panic!("plain: {error}"));
     for describe in [&checked, &plain] {

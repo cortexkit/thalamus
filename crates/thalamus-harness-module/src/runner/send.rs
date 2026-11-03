@@ -860,7 +860,7 @@ impl Runner {
                 }
                 let spec = plan::PlanSpec::decode(
                     plan,
-                    self.compaction().is_some(),
+                    self.implements_compaction(),
                     super::groups_for(self.mode),
                 )?;
                 compaction_item = spec.compaction.clone();

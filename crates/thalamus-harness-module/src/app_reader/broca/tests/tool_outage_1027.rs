@@ -299,7 +299,8 @@ async fn the_outage_display_history_echo_leaves_the_tool_row_alone() {
             .collect();
         let page = json!({"messages": messages, "lineage_id": "cut-a", "history_version": 7});
         // Display form itself is lenient: it decodes without error.
-        let decoded: DisplayPage = serde_json::from_value(page.clone()).unwrap();
+        let decoded: DisplayPage =
+            serde_json::from_value(crate::app_reader::broca::as_0_8(page.clone())).unwrap();
         assert_eq!(decoded.messages.len(), 2);
         route.history_replies.lock().unwrap().insert(from, Ok(page));
     }

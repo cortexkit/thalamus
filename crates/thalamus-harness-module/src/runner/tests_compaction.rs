@@ -58,8 +58,14 @@ impl Hosted {
     }
 }
 
-/// A worker plan with a compaction item.
+/// The plan these sessions are admitted with. This runner doesn't implement the
+/// compaction contract yet, so it names no compaction provider.
 pub(crate) fn plan() -> Value {
+    worker_plan()
+}
+
+/// A worker plan naming a compaction provider.
+pub(crate) fn compacting_plan() -> Value {
     let mut plan = worker_plan();
     plan["compaction_item"] =
         json!({"provider":"magic-context","preset":"long-session","params":{"budget":3}});
@@ -71,42 +77,62 @@ pub(crate) fn rendering_plan() -> Value {
     worker_plan()
 }
 
-/// A plan naming a compaction provider, with no view in place: the turn ends
-/// `compaction_unavailable` before any model call, and a step the host starts by itself
-/// (a person typing into an attached terminal) is refused too. Neither reaches the
-/// model with the host's unmanaged history.
+/// A plan naming a compaction provider is refused at admission, and nothing is written:
+/// this runner doesn't implement the compaction contract yet.
 #[tokio::test]
-async fn a_compacting_plan_without_a_view_never_reaches_the_model() {
+async fn a_plan_naming_a_compaction_provider_is_refused_at_admission() {
     let f = fixture();
     let mut params = send("hello there", "first");
-    params["plan"] = plan();
-    let reply = f.call(&owner(), "session.send", params).await.unwrap();
-    let run = f
-        .call(&owner(), "run.status", json!({"run_id": reply["run_id"]}))
-        .await
+    params["plan"] = compacting_plan();
+    let refused = f.call(&owner(), "session.send", params).await.unwrap_err();
+    assert_eq!(refused.code, errors::INVALID_PARAMS);
+    assert_eq!(refused.detail.unwrap()["field"], "plan.compaction_item");
+    assert_eq!(f.sessions_written(), 0);
+}
+
+/// A session whose plan was frozen naming a compaction provider, with no view in
+/// place: its turns end `compaction_unavailable` before any model call, and a step the
+/// host starts by itself (a person typing into an attached terminal) is refused too.
+/// Neither reaches the model with the host's unmanaged history.
+#[tokio::test]
+async fn a_frozen_compacting_plan_without_a_view_never_reaches_the_model() {
+    let h = hosted();
+    h.admit().await;
+    let key = h.session_ref();
+    h.f.runner
+        .store
+        .write(&key, |tx| {
+            let mut session: SessionRecord = tx.session()?.unwrap();
+            session.compaction = Some(crate::neutral::session::Item {
+                provider: "magic-context".into(),
+                preset: "long-session".into(),
+                params: Default::default(),
+                composition: Default::default(),
+            });
+            tx.put_session(&session, 1)
+        })
         .unwrap();
+    let rows = |f: &Fixture| f.host.session(|host| host.rows.len());
+    let before = rows(&h.f);
+    let reply =
+        h.f.call(&owner(), "session.send", send("again", "second"))
+            .await
+            .unwrap();
+    let run =
+        h.f.call(&owner(), "run.status", json!({"run_id": reply["run_id"]}))
+            .await
+            .unwrap();
     assert_eq!(run["state"], "error", "{run}");
     assert_eq!(
         run["error"]["provider_code"], "compaction_unavailable",
         "{run}"
     );
     assert_eq!(run["error"]["provider"], "magic-context", "{run}");
-    let prompts = f
-        .host
-        .sessions
-        .lock()
-        .unwrap()
-        .values()
-        .map(|s| s.rows.len())
-        .sum::<usize>();
-    assert_eq!(prompts, 0, "a prompt reached the host");
+    assert_eq!(rows(&h.f), before, "the prompt reached the host");
     use crate::bridge::shim::StepHook;
-    let steps = crate::runner::steps::Steps(Arc::downgrade(&f.runner));
+    let steps = super::super::steps::Steps(Arc::downgrade(&h.f.runner));
     assert_eq!(
-        steps
-            .hold(&owner().session_ref().unwrap())
-            .await
-            .unwrap_err(),
+        steps.hold(&key).await.unwrap_err(),
         "compaction_unavailable"
     );
 }

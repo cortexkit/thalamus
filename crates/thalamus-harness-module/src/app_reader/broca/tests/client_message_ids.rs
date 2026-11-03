@@ -5,7 +5,8 @@ use cortexkit_role_llm_runner::display::{DisplayEntry, DisplayRow};
 
 fn history_page(messages: Vec<DisplayEntry>) -> Value {
     let value = json!({"messages":messages, "lineage_id":"cut-a", "history_version":7});
-    let page: DisplayPage = serde_json::from_value(value).unwrap();
+    let page: DisplayPage =
+        serde_json::from_value(crate::app_reader::broca::as_0_8(value)).unwrap();
     serde_json::to_value(page).unwrap()
 }
 

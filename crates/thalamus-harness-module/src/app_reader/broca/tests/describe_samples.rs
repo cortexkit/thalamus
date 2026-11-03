@@ -40,7 +40,7 @@ fn broca_describe_samples_keep_their_checksums() {
 #[test]
 fn every_broca_describe_decodes_on_both_paths_and_still_declares_head_sender() {
     // A head with no `sender`, as the send path reads it.
-    let head: cortexkit_role_llm_runner::read::HeadMeta = serde_json::from_value(json!({
+    let head = crate::app_reader::broca::head_meta(&json!({
         "lineage_id": "l1", "first_ordinal": 0, "history_version": 1, "updated_at": 1,
         "last_run_state": {"run_id": "r1", "state": "active"},
     }))
@@ -84,7 +84,7 @@ fn broca_0_7_describes_preserve_sender_grants_on_both_decoders() {
                 ] {
                     for (head_name, reply) in samples_0_7::samples(head_file) {
                         let mut head = result(reply).unwrap();
-                        let meta = serde_json::from_value(head.clone()).unwrap();
+                        let meta = crate::app_reader::broca::head_meta(&head).unwrap();
                         assert_eq!(
                             send_grant(&meta, Some(describe), false),
                             SendGrant::Granted(head["sender"].as_object().unwrap().clone()),

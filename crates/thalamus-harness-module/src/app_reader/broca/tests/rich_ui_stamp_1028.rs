@@ -101,11 +101,12 @@ async fn the_served_page_carries_the_stamp_on_the_assistant_row() {
 /// facts read, both decode with the stamp present.
 #[test]
 fn the_history_and_head_decode_with_the_stamp() {
-    let history: DisplayPage =
-        serde_json::from_value(sample("session.history.json")["result"].clone()).unwrap();
+    let history: DisplayPage = serde_json::from_value(crate::app_reader::broca::as_0_8(
+        sample("session.history.json")["result"].clone(),
+    ))
+    .unwrap();
     assert_eq!(history.messages.len(), 2);
-    let head: cortexkit_role_llm_runner::read::HeadMeta =
-        serde_json::from_value(sample("session.head.json")["result"].clone()).unwrap();
+    let head = crate::app_reader::broca::head_meta(&sample("session.head.json")["result"]).unwrap();
     assert!(head.last_run_rich_ui.is_some());
 }
 

@@ -155,7 +155,8 @@ fn strict_route_matches_broca_cursor_and_end_semantics() {
             &json!({"form":"display","from_ordinal":145,"limit":6}),
         )
         .unwrap();
-    let display: DisplayPage = serde_json::from_value(display).unwrap();
+    let display: DisplayPage =
+        serde_json::from_value(crate::app_reader::broca::as_0_8(display)).unwrap();
     assert_eq!(display.messages.len(), 6);
     let older = route
         .page(ReadOp::History, &json!({"before_ordinal":145,"limit":6}))

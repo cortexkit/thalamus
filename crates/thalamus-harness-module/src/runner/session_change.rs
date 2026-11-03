@@ -322,7 +322,7 @@ impl Runner {
         }
         let spec = plan::PlanSpec::decode(
             &request.plan,
-            self.compaction().is_some(),
+            self.implements_compaction(),
             super::groups_for(self.mode),
         )?;
         // A change replaces the tools, the system text and the plan's senders. The

@@ -48,7 +48,8 @@ fn the_session_change_samples_are_complete_and_their_checksums_verify() {
 #[test]
 fn both_describe_decoders_accept_session_change() {
     let value = sample("role.describe.session_change.json")["result"].clone();
-    let checked = check_describe(&value).unwrap_or_else(|error| panic!("checked: {error:?}"));
+    let checked =
+        crate::app_reader::broca::checked_describe(&value).unwrap_or_else(|| panic!("checked"));
     let plain: RoleDescribe =
         serde_json::from_value(value).unwrap_or_else(|error| panic!("plain: {error}"));
     for describe in [&checked, &plain] {

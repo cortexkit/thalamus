@@ -49,9 +49,10 @@ fn display_history_pages_decode_with_their_senders() {
         "finish-sender-samples/sender/owner-steer/history.json",
     ] {
         let value = json(name);
-        let page: DisplayPage =
-            serde_json::from_value(value.get("result").cloned().unwrap_or(value))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let page: DisplayPage = serde_json::from_value(crate::app_reader::broca::as_0_8(
+            value.get("result").cloned().unwrap_or(value),
+        ))
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
         assert!(!page.messages.is_empty(), "{name}");
         if !name.contains("/sender/") {
             continue;
@@ -101,7 +102,8 @@ fn both_describe_decoders_accept_the_four_new_capabilities() {
     ] {
         let value = json(name);
         let value = value.get("result").cloned().unwrap_or(value);
-        check_describe(&value).unwrap_or_else(|error| panic!("{name} checked: {error:?}"));
+        crate::app_reader::broca::checked_describe(&value)
+            .unwrap_or_else(|| panic!("{name} checked"));
         let plain: RoleDescribe =
             serde_json::from_value(value).unwrap_or_else(|error| panic!("{name} plain: {error}"));
         for group in [

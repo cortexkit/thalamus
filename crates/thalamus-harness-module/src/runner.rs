@@ -1146,6 +1146,15 @@ impl Runner {
             None => refusals.remove(session_ref),
         };
     }
+    /// Whether this runner implements the compaction contract (`compaction-runner/v1`
+    /// toward the plan's provider). It doesn't yet: a plan naming a compaction provider
+    /// is refused at admission as `invalid_params {field: "plan.compaction_item"}`,
+    /// before anything is written (llm-runner §11.1), and a session whose plan was
+    /// frozen with one before never reaches the model ([`steps::compaction_unavailable`]).
+    pub(crate) fn implements_compaction(&self) -> bool {
+        false
+    }
+
     pub(crate) fn compaction(&self) -> Option<Arc<Compacting>> {
         self.compaction
             .read()
