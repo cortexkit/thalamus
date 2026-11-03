@@ -119,11 +119,10 @@ pub fn certificate(db: &Path, session: &str, cut: &str) -> Result<Certificate, E
     require_finished(&messages, at)?;
     let mut count = 0u64;
     let mut last = None;
-    for message in &messages[..at] {
-        if crate::compaction::opencode::counted(message) {
-            count = count.checked_add(1).ok_or("message count overflow")?;
-            last = Some(message);
-        }
+    let counted = crate::compaction::opencode::counted_rows(&messages);
+    for (message, _) in messages[..at].iter().zip(&counted).filter(|(_, c)| **c) {
+        count = count.checked_add(1).ok_or("message count overflow")?;
+        last = Some(message);
     }
     let folded = last.ok_or("no counted message precedes the cut")?;
     // The certified message's digest must not change after the move, so it must be

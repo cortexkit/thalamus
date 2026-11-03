@@ -13,17 +13,36 @@ pub fn finished(message: &Value) -> bool {
             && message["info"]["time"]["completed"].is_number())
 }
 
-/// Whether a stored OpenCode 1 message is a message row the runner counts and serves
-/// (compaction contract W4.2): every message except the two rows of a completed
-/// compaction pair, the user message whose parts are all `compaction` parts and the
-/// assistant summary that answered it. A step that died before its model call counts.
-pub fn counted(message: &Value) -> bool {
-    let info = &message["info"];
-    let completed_summary = info["role"] == "assistant"
-        && info["summary"] == true
-        && truthy(&info["finish"])
-        && !truthy(&info["error"]);
-    !(completed_summary || (info["role"] == "user" && compaction_only(message)))
+/// Which of a session's stored OpenCode 1 messages, in host order, are entries the
+/// runner counts and serves (compaction contract W4.2): every message except the two
+/// rows of a compaction pair whose summary completed, that is the assistant summary
+/// (`summary`, a `finish`, no `error`) and the user message carrying the `compaction`
+/// part it answers. Until its summary completes, the opener is an entry: OpenCode sends
+/// it to the model. A step that died before its model call counts.
+pub fn counted_rows(messages: &[Value]) -> Vec<bool> {
+    let completed_summary = |info: &Value| {
+        info["role"] == "assistant"
+            && info["summary"] == true
+            && truthy(&info["finish"])
+            && !truthy(&info["error"])
+    };
+    let completed: std::collections::HashSet<&str> = messages
+        .iter()
+        .filter(|message| completed_summary(&message["info"]))
+        .filter_map(|message| message["info"]["parentID"].as_str())
+        .collect();
+    messages
+        .iter()
+        .map(|message| {
+            let info = &message["info"];
+            let opener = info["role"] == "user"
+                && info["id"].as_str().is_some_and(|id| completed.contains(id))
+                && message["parts"].as_array().is_some_and(|parts| {
+                    parts.iter().any(|part| part["type"] == "compaction")
+                });
+            !(completed_summary(info) || opener)
+        })
+        .collect()
 }
 
 /// JavaScript truthiness of a stored value, as OpenCode tests these fields.
@@ -494,4 +513,37 @@ pub fn store_messages(database: &std::path::Path, messages: &[Value]) -> Result<
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod counting_tests {
+    use super::counted_rows;
+    use serde_json::json;
+
+    /// A compaction pair stops being two entries only when its summary completes; until
+    /// then OpenCode sends the opener to the model, so it counts. A dead step counts too.
+    #[test]
+    fn only_a_completed_pair_is_left_out() {
+        let user = |id: &str, kind: &str| {
+            json!({"info":{"id":id,"role":"user"},"parts":[{"type":kind}]})
+        };
+        let summary = |parent: &str, finish: Option<&str>| {
+            json!({"info":{"id":format!("s-{parent}"),"role":"assistant","summary":true,
+                "parentID":parent,"finish":finish},"parts":[{"type":"text","text":"so far"}]})
+        };
+        let dead = json!({"info":{"id":"dead","role":"assistant"},"parts":[]});
+        let rows = [
+            user("u1", "text"),
+            user("done", "compaction"),
+            summary("done", Some("stop")),
+            user("open", "compaction"),
+            summary("open", None),
+            dead,
+        ];
+        assert_eq!(
+            counted_rows(&rows),
+            [true, false, false, true, true, true],
+            "a completed pair is left out; an unfinished pair's opener and summary count"
+        );
+    }
 }

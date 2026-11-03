@@ -174,20 +174,26 @@ impl Runner {
             .store
             .snapshot(session_ref, |tx| tx.crash_edits())
             .map_err(unreadable!())?;
-        let mut raws: Vec<String> = super::recovery::visible_rows(&crash_edits, native.clone())
+        // The host's own bytes, kept as they are: entries are stored and checked by them.
+        let (visible, values): (Vec<String>, Vec<Value>) =
+            super::recovery::visible_rows(&crash_edits, native.clone())
+                .into_iter()
+                .map(|raw| {
+                    let value: Value = serde_json::from_str(raw.get()).expect("batch JSON");
+                    (raw.get().to_owned(), value)
+                })
+                .take_while(|(_, value)| {
+                    value["info"]["role"] != "assistant"
+                        || value["info"]["time"]["completed"].is_number()
+                        || value["info"]["error"].is_object()
+                })
+                .unzip();
+        let counted = crate::compaction::opencode::counted_rows(&values);
+        let mut raws: Vec<String> = visible
             .into_iter()
-            .take_while(|raw| {
-                let value: Value = serde_json::from_str(raw.get()).expect("batch JSON");
-                value["info"]["role"] != "assistant"
-                    || value["info"]["time"]["completed"].is_number()
-                    || value["info"]["error"].is_object()
-            })
-            .filter(|raw| {
-                crate::compaction::opencode::counted(
-                    &serde_json::from_str(raw.get()).expect("batch JSON"),
-                )
-            })
-            .map(|raw| raw.get().to_owned())
+            .zip(counted)
+            .filter(|(_, counted)| *counted)
+            .map(|(raw, _)| raw)
             .collect();
         // A surviving cut keeps its lower bound; without a cut the line starts
         // at its first ordinal, 1. Native deletion can expose an intermediate suffix
