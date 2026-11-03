@@ -683,12 +683,21 @@ mod tests {
     #[tokio::test]
     async fn a_byte_cap_keeps_the_nearest_entries_and_the_cursor_resumes_there() {
         let f = seeded(20).await;
-        let one = history(&f, json!({"limit": 1}))
-            .await
-            .unwrap()
-            .to_string()
-            .len() as u64;
-        let capped = history(&f, json!({"limit": 5, "max_bytes": one + 10}))
+        // The size of a one-entry page as the runner encodes it, before the reply
+        // envelope; a cap just above it leaves room for exactly that entry.
+        let size = |params: Value| {
+            let f = &f;
+            async move {
+                let body = json!({"method": "session.history", "params": params}).to_string();
+                f.runner
+                    .dispatch(&owner(), body.as_bytes())
+                    .await
+                    .unwrap()
+                    .len() as u64
+            }
+        };
+        let newest_one = size(json!({"limit": 1})).await;
+        let capped = history(&f, json!({"limit": 5, "max_bytes": newest_one + 10}))
             .await
             .unwrap();
         assert_eq!(ordinals(&capped), [20]);
@@ -696,9 +705,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ordinals(&older), [18, 19]);
+        let forward_one = size(json!({"from_ordinal": 5, "limit": 1})).await;
         let forward = history(
             &f,
-            json!({"from_ordinal": 5, "limit": 5, "max_bytes": one + 10}),
+            json!({"from_ordinal": 5, "limit": 5, "max_bytes": forward_one + 10}),
         )
         .await
         .unwrap();
@@ -713,7 +723,7 @@ mod tests {
     /// expires when its entry changed or it names another session.
     #[tokio::test]
     async fn a_cursor_expires_only_when_its_entry_changed() {
-        let f = seeded(20).await;
+        let mut f = seeded(20).await;
         let newest = history(&f, json!({"limit": 5})).await.unwrap();
         let older = newest["older"].clone();
         seed(&f, 25);
@@ -726,7 +736,9 @@ mod tests {
             "an append moved the cursor"
         );
         let key = owner().session_ref().unwrap();
-        let rewrite = |sql: &str| {
+        // A rewrite raises the history version; the restart drops the runner's cached
+        // session record, so the next read sees the raised version.
+        let rewrite = |f: &mut Fixture, sql: &str| {
             f.runner
                 .store
                 .write(&key, |tx| {
@@ -736,15 +748,22 @@ mod tests {
                 })
                 .unwrap();
             f.store.with_conn(|conn| conn.execute(sql, [])).unwrap();
+            f.restart();
         };
         // A rewrite above the cursor's entry (ordinal 16) leaves it valid.
-        rewrite("UPDATE harness_runner_entry SET entry_digest='changed' WHERE ordinal=24");
+        rewrite(
+            &mut f,
+            "UPDATE harness_runner_entry SET entry_digest='changed' WHERE ordinal=24",
+        );
         let page = history(&f, json!({"cursor": older.clone(), "limit": 5}))
             .await
             .unwrap();
         assert_eq!(ordinals(&page), [11, 12, 13, 14, 15]);
         // Changing the entry it was minted next to expires it.
-        rewrite("UPDATE harness_runner_entry SET entry_digest='changed' WHERE ordinal=16");
+        rewrite(
+            &mut f,
+            "UPDATE harness_runner_entry SET entry_digest='changed' WHERE ordinal=16",
+        );
         let error = history(&f, json!({"cursor": older, "limit": 5}))
             .await
             .unwrap_err();

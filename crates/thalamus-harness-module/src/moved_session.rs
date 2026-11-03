@@ -281,7 +281,8 @@ mod tests {
             json!({"role":"assistant","time":{"created":2,"completed":3}}),
             &[text("two")],
         );
-        // A native cut's marker and its finished summary are not counted (§4.8).
+        // A native cut's marker and its finished summary, which answers it, are not
+        // counted (compaction contract W4.2).
         message(
             "m3",
             4,
@@ -291,7 +292,7 @@ mod tests {
         message(
             "m4",
             5,
-            json!({"role":"assistant","summary":true,"finish":"stop","time":{"created":5,"completed":6}}),
+            json!({"role":"assistant","summary":true,"finish":"stop","parentID":"m3","time":{"created":5,"completed":6}}),
             &[text("summary")],
         );
         message(

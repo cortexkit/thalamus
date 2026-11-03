@@ -105,8 +105,8 @@ async fn media_values_are_accepted_or_refused_by_name_on_read_and_resolve() {
             );
         }
     }
-    // The model view is refused naming `media` before any read work, whatever else
-    // the request says; without descriptors it is refused naming `view`, as before.
+    // `session.read` serves stored entries only: the model view is refused naming
+    // `view` before any read work, whatever else the request says (llm-runner 0.8).
     let refusal =
         h.f.call(
             &owner(),
@@ -115,7 +115,7 @@ async fn media_values_are_accepted_or_refused_by_name_on_read_and_resolve() {
         )
         .await
         .unwrap_err();
-    assert_eq!(refusal.detail.unwrap()["field"], "media");
+    assert_eq!(refusal.detail.unwrap()["field"], "view");
     let refusal =
         h.f.call(
             &owner(),

@@ -417,7 +417,7 @@ fn full_result(f: &Fixture, run_id: &str) -> Value {
                 String::new()
             };
             result = result.with_final_message(FinalMessage {
-                ordinal: index as u64,
+                ordinal: index as u64 + 1,
                 mid: row.id.clone(),
                 text,
             });
@@ -1178,7 +1178,7 @@ async fn session_read_page_visits_only_served_entries() {
 
     let tail = page(&f, ReadMode::Tail, 50, 4_000_000).unwrap();
     let (visits, visited) = taken();
-    assert_eq!(mids(&tail).last().unwrap(), "seed-999");
+    assert_eq!(mids(&tail).last().unwrap(), "seed-1000");
     let served: Value = serde_json::from_str(&tail).unwrap();
     assert_eq!(
         served["messages"][49]["run"]["final"], true,
@@ -1246,8 +1246,8 @@ async fn run_summary_readers_visit_no_transcript_body() {
     let result = result(&f, &run);
     let (visits, visited) = taken();
     assert_eq!(result["usage"], status["usage"]);
-    assert_eq!(result["final_message"]["mid"], "seed-999");
-    assert_eq!(result["final_message"]["ordinal"], 999);
+    assert_eq!(result["final_message"]["mid"], "seed-1000");
+    assert_eq!(result["final_message"]["ordinal"], 1000);
     assert_eq!(
         visited,
         vec![999],
@@ -1400,7 +1400,7 @@ async fn tool_result_landing_reads_only_carrier_and_new_entries() {
         .read(&key(), |tx| tx.entry_ordinal(&lineage, "a1"))
         .unwrap()
         .unwrap();
-    assert_eq!(carrier_ordinal, 400);
+    assert_eq!(carrier_ordinal, 401);
     let newest = f
         .runner
         .store

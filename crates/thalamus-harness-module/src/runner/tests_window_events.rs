@@ -1186,7 +1186,7 @@ async fn a_partial_user_point_read_never_freezes_the_input_before_its_parts_arri
             .snapshot(&key(), |tx| tx.entry_catalog(&session.lineage))
             .unwrap()
             .end,
-        1
+        2
     );
 }
 
