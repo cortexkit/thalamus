@@ -13,10 +13,6 @@ pub use user_commands::UserCommandScript;
 #[path = "held.rs"]
 pub mod held;
 
-/// Placeholder for a Setup checkpoint's `cut` in a scripted answer: replaced with the
-/// `newest` message the Setup request names when it arrives.
-pub const NEWEST_CUT: &str = "@setup-newest@";
-
 #[derive(Default)]
 pub struct State {
     pub dispatch_pins: BTreeMap<String, Option<String>>,
@@ -29,24 +25,9 @@ pub struct State {
     pub counts: BTreeMap<String, usize>,
     pub released: Vec<String>,
     pub requests: Vec<Value>,
-    /// The scripted compaction provider of each session that has one, by session.
-    pub compaction: BTreeMap<String, CompactionScript>,
     pub user_commands: BTreeMap<String, UserCommandScript>,
 }
 
-/// One session's scripted compaction provider: the Setup answer it gives (`None`
-/// fails the call without an answer), the Setup calls it received, and how many
-/// held model answers the case has released.
-#[derive(Default)]
-pub struct CompactionScript {
-    pub answer: Option<Value>,
-    pub calls: Vec<cortexkit_role_llm_runner_conformance::CompactionCall>,
-    pub released: usize,
-    /// Successfully emitted model answers, independent of the shortened history.
-    pub answered: usize,
-    /// Serialize one session's emissions without holding the state lock over HTTP.
-    pub emitting: bool,
-}
 pub type Shared = Arc<(Mutex<State>, Condvar)>;
 
 impl State {
@@ -384,68 +365,12 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     let mut bytes = Vec::new();
     request.as_reader().read_to_end(&mut bytes).unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let mut compaction_answer = None;
     let answer = if request.url() == "/native-late" {
         late_results(&mut shared.0.lock().unwrap(), &body)
             .map(|answer| (answer.to_string(), "application/json"))
     } else if request.url().starts_with("/user-command/") {
         user_commands::serve(request.url(), &body, &mut shared.0.lock().unwrap())
             .map(|answer| (answer.to_string(), "application/json"))
-    } else if request.url() == "/compaction/view-get" {
-        // This observation crosses the real provider route; it is not a view
-        // inferred from the adapter's configured files or the runner's store.
-        eprintln!("KIT_PROVIDER_VIEW_GET {body}");
-        Ok(("{}".into(), "application/json"))
-    } else if request.url() == "/compaction/setup" {
-        // The scripted provider's Setup: record the call, then answer as configured.
-        let mut state = shared.0.lock().unwrap();
-        let setup = &body["setup"];
-        let route = &body["route_identity"];
-        let session = setup["session"].as_str().unwrap_or_default().to_owned();
-        match state.compaction.get_mut(&session) {
-            None => Err(format!("no scripted compaction provider for {session:?}")),
-            Some(script) => {
-                let request_id = setup["request_id"].as_str().unwrap_or_default().to_owned();
-                script
-                    .calls
-                    .push(cortexkit_role_llm_runner_conformance::CompactionCall {
-                        request_id: request_id.clone(),
-                        lineage_id: setup["lineage_id"].as_str().map(str::to_owned),
-                        setup_identity:
-                            cortexkit_role_llm_runner_conformance::CompactionSetupIdentity {
-                                harness: setup["harness"].as_str().unwrap_or_default().into(),
-                                session: session.clone(),
-                            },
-                        route_identity:
-                            cortexkit_role_llm_runner_conformance::CompactionRouteIdentity {
-                                harness: route["harness"].as_str().unwrap_or_default().into(),
-                                session: route["session"].as_str().unwrap_or_default().into(),
-                                project_root: route["project_root"]
-                                    .as_str()
-                                    .unwrap_or_default()
-                                    .into(),
-                            },
-                    });
-                match &script.answer {
-                    None => Err("scripted compaction provider unavailable".into()),
-                    Some(answer) => {
-                        let mut answer = answer.clone();
-                        answer["request_id"] = json!(request_id);
-                        // A checkpoint's cut is the Setup request's newest message; a
-                        // Setup naming none gets no answer, as the fixture describes.
-                        let newest = setup["newest"]["mid"].as_str();
-                        if answer["checkpoint"]["cut"] == NEWEST_CUT && newest.is_none() {
-                            Err("a checkpoint Setup named no newest message".into())
-                        } else {
-                            if answer["checkpoint"]["cut"] == NEWEST_CUT {
-                                answer["checkpoint"]["cut"] = json!(newest);
-                            }
-                            Ok((answer.to_string(), "application/json"))
-                        }
-                    }
-                }
-            }
-        }
     } else if request.url() == "/tool-definition" {
         use cortexkit_role_llm_runner_conformance::call_identity::{
             CHANGED_DEFINITION, DISPATCHED_DEFINITION,
@@ -506,57 +431,10 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         let mut state = shared.0.lock().unwrap();
         state.requests.push(body.clone());
         let model = body["model"].as_str().unwrap_or("").to_owned();
-        let session = state
-            .sessions
-            .iter()
-            .find(|(_, id)| **id == model)
-            .map(|(session, _)| session.clone());
-        // A session with a scripted compaction provider holds every model answer
-        // until the case releases it.
-        let compaction_session = session.filter(|s| state.compaction.contains_key(s));
-        let mut compaction_turn = None;
-        let mut model_released = true;
-        if let Some(session) = &compaction_session {
-            let deadline = std::time::Instant::now() + Duration::from_secs(120);
-            loop {
-                let script = state.compaction.get_mut(session).unwrap();
-                if script.released > script.answered && !script.emitting {
-                    script.emitting = true;
-                    compaction_answer = Some(session.to_string());
-                    compaction_turn = Some(script.answered);
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    model_released = false;
-                    break;
-                }
-                state = shared
-                    .1
-                    .wait_timeout(state, Duration::from_millis(100))
-                    .unwrap()
-                    .0;
-            }
-        }
-        let turn = if !model_released {
-            Err("held model request timed out without release".into())
-        } else {
-            match state.scripts.get(&model) {
-                None => Err(format!("unknown scripted model: {}", body["model"])),
-                Some(_) if !body["messages"].is_array() => {
-                    Err("model request lacks messages".into())
-                }
-                Some(script) => {
-                    // A view can hide assistant messages. Compaction scripts advance
-                    // by answers emitted by this provider, not by the shortened view.
-                    let selected = match compaction_turn {
-                        Some(index) => script.turns.get(index).ok_or_else(|| {
-                            format!("script exhausted at emitted answer index {index}")
-                        }),
-                        None => select(script, &body),
-                    };
-                    selected.map(|turn| capped(turn, output_cap(&body)))
-                }
-            }
+        let turn = match state.scripts.get(&model) {
+            None => Err(format!("unknown scripted model: {}", body["model"])),
+            Some(_) if !body["messages"].is_array() => Err("model request lacks messages".into()),
+            Some(script) => select(script, &body).map(|turn| capped(turn, output_cap(&body))),
         };
         turn.map(|(turn, cut)| {
             let turn = &turn;
@@ -585,16 +463,7 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     let response = tiny_http::Response::from_string(payload)
         .with_status_code(status)
         .with_header(tiny_http::Header::from_bytes("Content-Type", content_type).unwrap());
-    let emitted = request.respond(response).is_ok() && status == 200;
-    if let Some(session) = compaction_answer {
-        let mut state = shared.0.lock().unwrap();
-        let script = state.compaction.get_mut(&session).unwrap();
-        if emitted {
-            script.answered += 1;
-        }
-        script.emitting = false;
-        shared.1.notify_all();
-    }
+    let _ = request.respond(response);
 }
 
 #[test]
@@ -636,57 +505,6 @@ fn script_selection_uses_assistant_history_not_request_count() {
         &json!({"messages":[{"role":"assistant"},{"role":"assistant"}]})
     )
     .is_err());
-}
-#[test]
-fn compaction_model_cursor_advances_when_a_view_hides_assistants() {
-    use std::io::{Read, Write};
-    let model = Model::start();
-    install(
-        &model.shared,
-        "cut-script",
-        Script {
-            turns: ["first-answer", "second-answer"]
-                .into_iter()
-                .map(|text| ScriptedTurn::new(vec![ScriptedPart::Text(text.into())]))
-                .collect(),
-        },
-    );
-    let id = model.shared.0.lock().unwrap().sessions["cut-script"].clone();
-    model.shared.0.lock().unwrap().compaction.insert(
-        "cut-script".into(),
-        CompactionScript {
-            released: 2,
-            ..Default::default()
-        },
-    );
-    // Both requests carry the shortened view, with no assistant left in it.
-    let body =
-        json!({"model":id,"messages":[{"role":"user","content":"folded history"}]}).to_string();
-    for expected in ["first-answer", "second-answer"] {
-        let mut stream = std::net::TcpStream::connect(&model.address).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        write!(stream, "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", model.address, body.len()).unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(
-            response.contains(&format!("\"content\":\"{expected}\"")),
-            "{response}"
-        );
-    }
-    let (state, _) = model
-        .shared
-        .1
-        .wait_timeout_while(
-            model.shared.0.lock().unwrap(),
-            Duration::from_secs(2),
-            |state| state.compaction["cut-script"].answered != 2,
-        )
-        .unwrap();
-    assert_eq!(state.compaction["cut-script"].answered, 2);
-    assert_eq!(state.requests.len(), 2);
 }
 
 #[test]

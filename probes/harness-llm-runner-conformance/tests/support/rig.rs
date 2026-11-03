@@ -1,9 +1,7 @@
 pub use super::crash::private_dir;
 use super::{crash, model, native, route};
-#[path = "compaction_capture.rs"]
+#[path = "captures.rs"]
 mod capture;
-#[path = "kit_bus.rs"]
-mod kit_bus;
 use cortexkit_role_harness::{
     Harness, HarnessError, KillPoint, KillReport, PointDeclaration, RouteStamp, ScopeStamp, Trigger,
 };
@@ -48,99 +46,6 @@ fn structured_result(texts: &[String]) -> Value {
     json!({
         (MCP_RESULT): {"content":[],"structuredContent":texts,"isError":false}
     })
-}
-
-/// Build only shapes OpenCode can retain in its output string and attachments.
-/// Empty text before non-empty text cannot survive its newline join as a block.
-fn numbering_result(
-    marker: &str,
-    blocks: &[cortexkit_role_llm_runner::tags::ToolResultBlock<'_>],
-) -> Option<Value> {
-    use cortexkit_role_llm_runner::tags::ToolResultBlock;
-    if blocks
-        .iter()
-        .any(|block| matches!(block, ToolResultBlock::Text(text) if text.is_empty()))
-        && blocks
-            .iter()
-            .any(|block| matches!(block, ToolResultBlock::Text(text) if !text.is_empty()))
-    {
-        return None;
-    }
-    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
-    if blocks.contains(&ToolResultBlock::Media) {
-        let pdf = base64::Engine::encode(&base64::engine::general_purpose::STANDARD,
-            b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 0/Kids[]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n");
-        let mut attachments = Vec::new();
-        let mut texts = Vec::new();
-        for block in blocks {
-            let (mime, data) = match block {
-                ToolResultBlock::Text(text) => {
-                    texts.push(*text);
-                    continue;
-                }
-                ToolResultBlock::Image => ("image/png", PNG),
-                ToolResultBlock::Media => ("application/pdf", pdf.as_str()),
-                _ => return None,
-            };
-            attachments.push(
-                json!({"type":"file","mime":mime,"url":format!("data:{mime};base64,{data}")}),
-            );
-        }
-        return Some(json!({(MCP_RESULT):{
-            "output":texts.join("\n"), "attachments":attachments,
-            "metadata":{"aft":{"numbering_marker":marker}}
-        }}));
-    }
-    let mut content = Vec::new();
-    for block in blocks {
-        content.push(match block {
-            ToolResultBlock::Text(text) => json!({"type":"text","text":text}),
-            ToolResultBlock::Image => json!({"type":"image","mimeType":"image/png","data":PNG}),
-            _ => return None,
-        });
-    }
-    Some(json!({(MCP_RESULT):{
-        "content":content,"structuredContent":{"numbering_marker":marker},"isError":false
-    }}))
-}
-
-#[test]
-fn numbering_fixtures_cover_supported_shapes_without_marker_text() {
-    use cortexkit_role_llm_runner::tags::ToolResultBlock::{Image, Media, Text};
-    for blocks in [
-        vec![Text("opening"), Image, Text("closing")],
-        vec![Image, Text("caption")],
-        vec![Image, Text("")],
-        vec![Media],
-        vec![Image, Media],
-        vec![Text("")],
-        vec![],
-        vec![Text("{\"value\":42}")],
-    ] {
-        let result = numbering_result("fixture-marker", &blocks).unwrap();
-        assert!(result.to_string().contains("fixture-marker"));
-        let result = &result[MCP_RESULT];
-        assert!(!result["output"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("fixture-marker"));
-        for block in result["content"].as_array().into_iter().flatten() {
-            assert!(!block["text"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("fixture-marker"));
-        }
-    }
-    assert_eq!(
-        numbering_result("fixture-marker", &[Text(""), Text("later")]),
-        None
-    );
-    let structured = numbering_result("fixture-marker", &[]).unwrap();
-    assert_eq!(structured[MCP_RESULT]["content"], json!([]));
-    assert!(structured[MCP_RESULT].get("output").is_none());
-    let pdf = numbering_result("fixture-marker", &[Media]).unwrap();
-    assert_eq!(pdf[MCP_RESULT]["output"], "");
-    assert_eq!(pdf[MCP_RESULT]["attachments"][0]["mime"], "application/pdf");
 }
 
 /// The supervised modules that authenticate management routes: the session owner, a
@@ -290,66 +195,11 @@ pub struct Subject {
     captures: Mutex<capture::Captures>,
     instances: Arc<Mutex<Vec<Weak<InstanceState>>>>,
     shutdown_failures: Arc<Mutex<Vec<String>>>,
-    bus: kit_bus::Buses,
 }
 
-/// The scripted provider is genuinely supervised as Magic Context, the module
-/// whose compaction events the pinned bus provisions for the runner's durable consumer.
-/// The separate conformance-compaction module remains the command-collision fixture.
-const COMPACTION_PROVIDER: &str = "magic-context";
 /// The OpenCode provider that reaches the loopback model over the Anthropic Messages
 /// protocol, for sessions whose script reports usage (`model::reports_usage`).
 const ANTHROPIC_PROVIDER: &str = "conformance-anthropic";
-
-/// The kit's scripted Setup answer as compaction-provider/v1 JSON, its replacement
-/// texts translated to OpenCode user messages; `None` fails the call.
-fn setup_answer(setup: &cortexkit_role_llm_runner_conformance::CompactionSetup) -> Option<Value> {
-    use cortexkit_role_llm_runner_conformance::{CompactionMessage, CompactionSetup};
-    let ready = |message: &CompactionMessage| {
-        json!({
-            "answer": "ready",
-            "initial": {
-                "compaction_id": message.compaction_id,
-                "version": message.version,
-                "range": {"from": message.from, "to": message.to},
-                "replacement": message.replacement.iter().map(|text| json!({
-                    "info": {"role": "user"},
-                    "parts": [{"type": "text", "text": text}]
-                })).collect::<Vec<_>>()
-            }
-        })
-    };
-    match setup {
-        CompactionSetup::Unavailable => None,
-        CompactionSetup::Ready(message) => Some(ready(message)),
-        // The checkpoint's cut is the message the Setup request names as `newest`, which
-        // is known only when that request arrives: the scripted model fills it in then
-        // (`model::NEWEST_CUT`).
-        CompactionSetup::ReadyWithCheckpoint {
-            initial,
-            tag_checkpoint,
-        } => {
-            let mut answer = ready(initial);
-            answer["checkpoint"] =
-                json!({"tag_checkpoint": tag_checkpoint, "cut": model::NEWEST_CUT});
-            Some(answer)
-        }
-        CompactionSetup::Refuse {
-            code,
-            reason,
-            provider_code,
-        } => {
-            let mut answer = json!({"answer": "refuse", "code": code.as_str(), "reason": reason});
-            if let Some(provider_code) = provider_code {
-                answer["provider_code"] = json!(provider_code);
-            }
-            Some(answer)
-        }
-        // Unsupported Setup fixtures fail the provider call rather than inventing
-        // an answer. Cache-lifetime handling needs its own hook.
-        _ => None,
-    }
-}
 
 /// The plan that admits a user-command session.
 ///
@@ -429,9 +279,8 @@ impl Subject {
     pub fn new() -> Self {
         use sha2::Digest;
         eprintln!(
-            "KIT_ADAPTER_SOURCE native={:x} bus={:x} progress={}",
+            "KIT_ADAPTER_SOURCE native={:x} progress={}",
             sha2::Sha256::digest(include_bytes!("native.rs")),
-            sha2::Sha256::digest(include_bytes!("kit_bus.rs")),
             std::env::var_os("THALAMUS_CONFORMANCE_PROGRESS").is_some()
         );
         let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -491,7 +340,6 @@ impl Subject {
             captures: Mutex::new(capture::Captures::default()),
             instances: Default::default(),
             shutdown_failures: Default::default(),
-            bus: Default::default(),
         }
     }
     fn model(&self, session: &str) -> String {
@@ -502,7 +350,6 @@ impl Subject {
         json!({"tool_items":[{"provider":"conformance-tools","preset":"conformance","params":{}}],"system_text_items":[],"step_transform_items":[],"composition_digest":cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap(),"composition":composition})
     }
     async fn launch(&self, root: &Path) -> Result<Instance, HarnessError> {
-        let bus = self.bus.for_root(root).await?;
         private_dir(root)?;
         for name in [
             "home",
@@ -551,11 +398,9 @@ impl Subject {
                 "conformance-sender-b":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender-b")},
                 "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
                 "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views")}},
-                "magic-context":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views")}},
                 "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"env":{"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash")}}
             }}),
         )?;
-        bus.configure(root)?;
         // A restart reuses the root: files the previous daemon and its scope owners
         // published must not be mistaken for the new processes' answers.
         for stale in ["runtime/subc-connection.json"]
@@ -602,7 +447,6 @@ impl Subject {
             planned_stop: true,
         };
         wait_file(&root.join("runtime/subc-connection.json")).await?;
-        bus.attach(root).await?;
         for id in SCOPE_OWNERS {
             wait_file(&root.join(format!("{id}.json"))).await?;
         }
@@ -1082,19 +926,7 @@ impl LlmRunnerSubject for Subject {
     }
     fn send_fields(&self, session: &str, first: bool) -> Map<String, Value> {
         if first {
-            let mut plan = self.plan();
-            // A session the case gave a scripted compaction provider names it.
-            if self
-                .model
-                .shared
-                .0
-                .lock()
-                .unwrap()
-                .compaction
-                .contains_key(session)
-            {
-                plan["compaction_item"] = json!({"provider": COMPACTION_PROVIDER});
-            }
+            let plan = self.plan();
             // A session whose script reports usage runs on the Anthropic-protocol
             // provider, the one protocol that carries every scripted count.
             let model = self.model(session);
@@ -1127,18 +959,8 @@ impl LlmRunnerSubject for Subject {
         if let Some(provider) = output_refs_provider(session) {
             fields["model"]["provider"] = json!(provider);
         }
-        fields["plan"]["render_tags"] = json!(true);
         fields["plan"]["tool_items"][0]["output_refs"] = json!(true);
         fields["plan"]["tool_items"][0]["params"]["output_refs"] = json!(true);
-        if session.contains("output_refs_compaction") {
-            let mut state = self.model.shared.0.lock().unwrap();
-            let script = state.compaction.entry(session.to_owned()).or_default();
-            script.answer = Some(
-                json!({"answer":"ready","initial":{"compaction_id":"output-refs","version":1,"range":{"from":0,"to":0},"replacement":[{"info":{"role":"user"},"parts":[{"type":"text","text":"output references fixture"}]}]}}),
-            );
-            script.released = usize::MAX;
-            fields["plan"]["compaction_item"] = json!({"provider":COMPACTION_PROVIDER});
-        }
         Ok(fields)
     }
     async fn install_output_ref_held(
@@ -1166,148 +988,14 @@ impl LlmRunnerSubject for Subject {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let after = fixture_call(&route, "session.head", json!({})).await?;
-                if after["lineage_id"] != before["lineage_id"] {
+                if after["history_version"] != before["history_version"] {
                     return Ok::<_, HarnessError>(());
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
         .await
-        .map_err(|_| error("native removal did not change the lineage"))?
-    }
-    async fn compact_in_host(&self, handle: &Instance, session: &str) -> Result<(), HarnessError> {
-        let route = self
-            .bound_root(&handle.root, session, &self.owner_stamp())
-            .await?;
-        let page = fixture_call(
-            &route,
-            "session.read",
-            json!({"limit":1000,"max_bytes":3_000_000}),
-        )
-        .await?;
-        let root = self.captures.lock().unwrap().root_for(session)?;
-        let path = kit_bus::publish_output_ref_cut(&root, session, &page)?;
-        self.bus.known(&root)?.announce(&root, &path).await?;
-        self.install_script(
-            session,
-            Script {
-                turns: vec![
-                    ScriptedTurn::default(),
-                    ScriptedTurn::default(),
-                    ScriptedTurn::default(),
-                    ScriptedTurn::new(vec![ScriptedPart::Text(
-                        "after output reference cut".into(),
-                    )]),
-                ],
-            },
-        )
-        .await?;
-        fixture_call(
-            &route,
-            "session.send",
-            json!({"send_id":"output-ref-cut","prompt":"apply the provider cut"}),
-        )
-        .await?;
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let head = fixture_call(&route, "session.head", json!({})).await?;
-                if head["first_ordinal"].as_u64().unwrap_or(0)
-                    > page["first_ordinal"].as_u64().unwrap_or(0)
-                {
-                    return Ok::<_, HarnessError>(());
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .map_err(|_| error("provider cut did not activate in the native window"))?
-    }
-    async fn install_compaction_setup(
-        &self,
-        session: &str,
-        setup: cortexkit_role_llm_runner_conformance::CompactionSetup,
-    ) -> Result<(), HarnessError> {
-        let mut state = self.model.shared.0.lock().unwrap();
-        state
-            .compaction
-            .entry(session.to_owned())
-            .or_default()
-            .answer = setup_answer(&setup);
-        Ok(())
-    }
-    async fn release_compaction_model(&self, session: &str) -> Result<(), HarnessError> {
-        let target = {
-            let mut state = self.model.shared.0.lock().unwrap();
-            let script = state
-                .compaction
-                .get_mut(session)
-                .ok_or_else(|| error("no scripted compaction provider for this session"))?;
-            script.released += 1;
-            self.model.shared.1.notify_all();
-            script.released
-        };
-        // Return once the held request has arrived and been released to its answer.
-        tokio::time::timeout(Duration::from_secs(120), async {
-            while self
-                .model
-                .shared
-                .0
-                .lock()
-                .unwrap()
-                .compaction
-                .get(session)
-                .is_some_and(|script| script.answered < target)
-            {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .map_err(|_| error("the held model request never arrived"))?;
-        Ok(())
-    }
-    async fn compaction_observation(
-        &self,
-        session: &str,
-    ) -> Result<cortexkit_role_llm_runner_conformance::CompactionObservation, HarnessError> {
-        use std::io::Write;
-        #[cfg(unix)]
-        use std::os::unix::fs::OpenOptionsExt;
-        let model = self.model.shared.0.lock().unwrap();
-        let actual_model_requests = model::observations(&model, session).len();
-        let calls = model
-            .compaction
-            .get(session)
-            .map(|script| script.calls.clone())
-            .unwrap_or_default();
-        drop(model);
-        let captures = self.captures.lock().unwrap();
-        let mut log = std::fs::OpenOptions::new();
-        log.create(true).append(true);
-        #[cfg(unix)]
-        log.mode(0o600);
-        writeln!(
-            log.open(
-                captures
-                    .root_for(session)?
-                    .join("compaction-model-counts.jsonl")
-            )
-            .map_err(error)?,
-            "{}",
-            json!({"session":session,"actual_model_requests":actual_model_requests})
-        )
-        .map_err(error)?;
-        let root = captures.root_for(session)?;
-        let notices = self.bus.known(&root)?.notices(&root, session)?;
-        captures.observe(session, calls, notices)
-    }
-    async fn publish_compaction_view(
-        &self,
-        session: &str,
-        view: cortexkit_role_llm_runner_conformance::ScriptedView,
-    ) -> Result<u64, HarnessError> {
-        let root = self.captures.lock().unwrap().root_for(session)?;
-        let path = kit_bus::publish_view(&root, session, view)?;
-        self.bus.known(&root)?.announce(&root, &path).await
+        .map_err(|_| error("native removal did not change the history version"))?
     }
     async fn revert_session(
         &self,
@@ -1370,19 +1058,6 @@ impl LlmRunnerSubject for Subject {
     fn multipart_tool_result(&self, texts: &[String]) -> Option<Value> {
         Some(structured_result(texts))
     }
-    fn image_tool_result(&self, marker: &str) -> Option<Value> {
-        numbering_result(
-            marker,
-            &[cortexkit_role_llm_runner::tags::ToolResultBlock::Image],
-        )
-    }
-    fn numbering_tool_result(
-        &self,
-        marker: &str,
-        blocks: &[cortexkit_role_llm_runner::tags::ToolResultBlock<'_>],
-    ) -> Option<Value> {
-        numbering_result(marker, blocks)
-    }
     /// The runner keys a message's parts by position in `parts`, as its tags and
     /// digest rows name them, not by OpenCode's part ids.
     fn read_parts(&self, message: &Value) -> Vec<(String, Value)> {
@@ -1421,12 +1096,6 @@ impl LlmRunnerSubject for Subject {
             )),
             Some(false) | None => Ok(()),
         }
-    }
-    /// The runner runs a fresh session's first Setup at send admission, before it writes
-    /// any message, so that Setup names no `newest`; a Setup checkpoint reaches only moved
-    /// sessions, which the `message_checkpoint` cases cover.
-    fn first_setup_names_newest(&self) -> bool {
-        false
     }
     async fn model_requests(
         &self,
@@ -1602,15 +1271,20 @@ fn declared_groups_are_exactly_the_runner_advertised_ones() {
         [
             // Output-reference cases inspect role.describe directly, without a Capability variant.
             "output_refs",
+            // Plan-named readers have no Capability variant either; the reader cases
+            // check the runner's description themselves.
+            "app_readers",
             "call_identity",
             "held_calls",
             "run_cancel_by_interrupt",
-            "plans",
             "submit_streamed_siblings",
             "structured_output_per_session",
             "head_sender",
             "refresh_relaunch",
-            "rich_ui_stamp"
+            "rich_ui_stamp",
+            // Sender stamps on rows are checked by the kit's message-sender cases, which
+            // read the runner's description themselves.
+            "message_senders"
         ],
         "advertised groups the kit cannot name"
     );
@@ -1624,12 +1298,8 @@ fn declared_groups_are_exactly_the_runner_advertised_ones() {
         assert!(advertised(groups).contains(&surface));
     }
     assert!(!advertised(groups).contains(&Capability::DispatchAttribution));
-    // Unadvertised groups stay undeclared, so their cases skip by name.
-    assert!(!advertised(groups).contains(&Capability::ModelView));
     // The runner serves adopt for heads, and the adapter starts host sessions for it.
     assert!(advertised(groups).contains(&Capability::Adopt));
-    // The runner hosts a compaction provider, so the compaction group is declared.
-    assert!(advertised(groups).contains(&Capability::Compaction));
     assert!(advertised(groups).contains(&Capability::UserCommands));
 }
 

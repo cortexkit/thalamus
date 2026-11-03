@@ -1,4 +1,4 @@
-//! Supervised scope owners, the scripted tool provider and the scripted compaction
+//! Supervised scope owners, the scripted tool provider and the command-collision
 //! provider for the private daemon.
 use serde_json::{json, Value};
 use std::{path::PathBuf, time::Duration};
@@ -81,63 +81,6 @@ fn scripted_tool_result(result: Value) -> Value {
     json!({"content":[{"type":"text","text":text}],"isError":false})
 }
 
-/// The scripted compaction provider's answer to one request on its route, or `None`
-/// when the call must fail without an answer.
-async fn compaction(body: &Value, route_identity: &Value) -> Option<Value> {
-    match body["method"].as_str()? {
-        "role.describe" => Some(json!({
-            "majors": [{"version": "compaction-provider/v1",
-                "ops": ["role.describe", "compaction.setup", "view.get", "compaction.ride"]}],
-            "implementation_version": "conformance-scripted",
-            "capabilities": []
-        })),
-        "compaction.setup" => match post(
-            "/compaction/setup",
-            &json!({"setup":body["params"], "route_identity":route_identity}),
-        )
-        .await
-        {
-            Ok((true, answer)) => Some(answer),
-            _ => None,
-        },
-        "view.get" => {
-            let answer = published_view(&body["params"]);
-            post(
-                "/compaction/view-get",
-                &json!({"request":body["params"],"route_identity":route_identity,"answer":answer}),
-            )
-            .await
-            .ok()?;
-            Some(answer)
-        }
-        "compaction.ride" => Some(json!({"answer": "nothing"})),
-        _ => None,
-    }
-}
-
-fn published_view(params: &Value) -> Value {
-    let view = (|| {
-        let reference = params["session_ref"].as_str()?;
-        // Session references are hashes, not filesystem paths supplied by a caller.
-        if reference.len() != 32 || !reference.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let version = params["view_version"].as_u64()?;
-        let root = std::env::var_os("CONFORMANCE_VIEWS")?;
-        let bytes = std::fs::read(
-            PathBuf::from(root)
-                .join(reference)
-                .join(format!("{version}.json")),
-        )
-        .ok()?;
-        serde_json::from_slice::<Value>(&bytes).ok()
-    })();
-    match view {
-        Some(view) => json!({"answer":"view","view":view}),
-        None => json!({"answer":"refuse","code":"unknown_version","reason":"view not published"}),
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let nonce = subc_os::launch_nonce()?.ok_or("provider must be supervised")?;
@@ -153,7 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
     authenticate_client(&mut stream, &config, Duration::from_secs(3)).await?;
     let flags = Flags::new(false, Priority::Interactive, false);
-    let provides = if matches!(id.as_str(), "conformance-compaction" | "magic-context") {
+    let provides = if id == "conformance-compaction" {
         json!([{"role":"tool_provider","tools":[],"identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false}])
     } else if id == "conformance-tools" {
         json!([{"role":"tool_provider","tools":[{"name":"conformance_echo","execution_mode":"pure","schema":{"type":"object"}}],"identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false}])
@@ -177,17 +120,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if ack.header.ty != FrameType::HelloAck {
         return Err(format!("HELLO refused: {:?}", ack.header.ty).into());
     }
-    // The tool provider, compaction provider and command-collision provider are
-    // supervised peers; the remaining fixture modules own the caller scopes.
-    let owner = !matches!(
-        id.as_str(),
-        "conformance-tools" | "conformance-compaction" | "magic-context"
-    );
+    // The tool provider and the command-collision provider are supervised peers; the
+    // remaining fixture modules own the caller scopes.
+    let owner = !matches!(id.as_str(), "conformance-tools" | "conformance-compaction");
     if owner {
         // Under protocol 0.34 a route bind carries no project, and the runner takes a
         // new session's folder only from its scope, so the owner's scope names it.
         let workdir = std::env::var("CONFORMANCE_WORKDIR")?;
-        let sync = json!({"op":"scope.sync","generation":1,"scopes":[{"ref":"conformance","scope_epoch":1,"kind":"head","workdir":workdir,"carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools","conformance-compaction","magic-context"]}]}]});
+        let sync = json!({"op":"scope.sync","generation":1,"scopes":[{"ref":"conformance","scope_epoch":1,"kind":"head","workdir":workdir,"carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools","conformance-compaction"]}]}]});
         write_frame(
             &mut stream,
             &Frame::build(
@@ -265,17 +205,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             };
             let response = if ty == FrameType::Pong {
                 json!(null)
-            } else if body.get("method").is_some()
-                && matches!(id.as_str(), "conformance-compaction" | "magic-context")
-            {
-                // A call the script makes unavailable fails without an answer.
-                match compaction(&body, &route_identity).await {
-                    Some(answer) => answer,
-                    None => {
-                        ty = FrameType::Error;
-                        json!({"code":"unavailable","message":"scripted compaction provider unavailable"})
-                    }
-                }
             } else if body["op"] == "route.bind" {
                 json!({"op":"route.bind"})
             } else if body["op"] == "health.check" {
