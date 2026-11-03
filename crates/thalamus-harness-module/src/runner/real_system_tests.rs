@@ -1209,12 +1209,15 @@ async fn real_opencode1_large_module_tool_result_is_not_truncated() {
         hosts: Default::default(),
     };
     let plans = super::tests::fakes::FakeProvider::with_modules(&["aft", "prefrontal-core"]);
-    let large_result = (0..5_000)
-        .map(|index| format!("LARGE_OUTPUT_{index:04}_{}", "x".repeat(42)))
+    // Past OpenCode 1.18.35's own truncation (2,000 lines or 51,200 bytes,
+    // `tool/truncate.ts`), and within the 65,536 bytes a tool result may hold: the
+    // runner discards anything larger as `tool_result_too_large` before OpenCode sees it.
+    let large_result = (0..2_500)
+        .map(|index| format!("LARGE_OUTPUT_{index:04}_{}", "x".repeat(5)))
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(large_result.lines().count(), 5_000);
-    assert!(large_result.len() > 300_000 && large_result.len() < 310_000);
+    assert_eq!(large_result.lines().count(), 2_500);
+    assert!(large_result.len() > 51_200 && large_result.len() <= 65_536);
     plans.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
         Value::String(large_result.clone()),
@@ -1284,7 +1287,7 @@ async fn real_opencode1_large_module_tool_result_is_not_truncated() {
         .unwrap();
     let content = tool_message["content"].as_str().unwrap();
     assert_eq!(content, large_result);
-    assert_eq!(content.lines().count(), 5_000);
+    assert_eq!(content.lines().count(), 2_500);
     assert!(!content.contains("Use Grep to search the full content"));
     assert!(!content.contains("Use the Task tool"));
     assert!(plans
