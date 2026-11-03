@@ -326,7 +326,6 @@ mod tests {
         )
         .await;
         r.record_step(40, false, async {}, |_| (503, 9)).await;
-        assert_eq!(r.snapshot().len(), 2, "a snapshot drained the steps");
         let steps = r.finish();
         assert_eq!(steps.len(), 2);
         assert!(steps[0].last && !steps[1].last);

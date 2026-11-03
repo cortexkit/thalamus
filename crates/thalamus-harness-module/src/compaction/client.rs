@@ -1,8 +1,10 @@
-//! Routes to provider modules for the runner's module-level calls: step-transform
-//! hooks and Astrocyte's billing watermark.
+//! Routes to provider modules for the runner's calls that need no session route: a
+//! step-transform provider's declarations at plan admission, and Astrocyte's billing
+//! watermark.
 use async_trait::async_trait;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use subc_client_rs::{CallOptions, ConsumerIdentity, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
@@ -43,6 +45,8 @@ pub struct SubcTransport {
     surface: Surface,
     identity: ConsumerIdentity,
     scope: Option<crate::management::SessionScope>,
+    /// The role and version the route selects, which the provider checks at bind.
+    role: Option<(&'static str, &'static str)>,
 }
 
 /// The route's binding names no project: a provider learns a hosted session's project
@@ -65,6 +69,7 @@ impl SubcTransport {
             surface: Surface::Provider,
             identity,
             scope,
+            role: None,
         }
     }
 }
@@ -83,6 +88,9 @@ impl Transport for SubcTransport {
         let options = CallOptions {
             timeout: budget,
             consumer_identity: Some(self.identity.clone()),
+            role_versions: self
+                .role
+                .map(|(role, version)| BTreeMap::from([(role.to_owned(), version.to_owned())])),
             ..CallOptions::default()
         };
         let reply = match &self.scope {
@@ -143,10 +151,12 @@ impl SubcRoutes {
             provider: module.to_owned(),
             surface: Surface::Management,
             scope: None,
+            role: None,
         })
     }
-    /// A provider's role route for a session under `scope`, or the module-level route
-    /// when there is none.
+    /// A step-transform provider's route for a session under `scope`, or the
+    /// module-level route when there is none. It selects `step-transform-provider/v2`,
+    /// which the provider checks when the route opens.
     pub(crate) fn client(
         self: &Arc<Self>,
         provider: &str,
@@ -157,6 +167,10 @@ impl SubcRoutes {
             provider: provider.to_owned(),
             surface: Surface::Provider,
             scope: scope.cloned(),
+            role: Some((
+                cortexkit_role_step_transform_provider::ROLE,
+                cortexkit_role_step_transform_provider::VERSION,
+            )),
         }))
     }
     pub fn new(connection_file: PathBuf, module_id: &'static str) -> Arc<Self> {
@@ -186,6 +200,7 @@ struct LazyTransport {
     provider: String,
     surface: Surface,
     scope: Option<crate::management::SessionScope>,
+    role: Option<(&'static str, &'static str)>,
 }
 #[async_trait]
 impl Transport for LazyTransport {
@@ -220,6 +235,7 @@ impl Transport for LazyTransport {
             self.scope.clone(),
         );
         transport.surface = self.surface;
+        transport.role = self.role;
         transport.request(body, budget).await
     }
 }
