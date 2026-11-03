@@ -1387,7 +1387,7 @@ async fn reads_page_host_rows_verbatim_with_their_envelope_and_run_attribution()
         .unwrap();
     assert_eq!(
         result["final_message"],
-        json!({"ordinal": 1, "mid": messages[1]["mid"], "text": "done"})
+        json!({"ordinal": 2, "mid": messages[1]["mid"], "text": "done"})
     );
 }
 

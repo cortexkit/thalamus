@@ -1162,7 +1162,7 @@ async fn a_partial_user_point_read_never_freezes_the_input_before_its_parts_arri
     let entry = f
         .runner
         .store
-        .snapshot(&key(), |tx| tx.entry_at(&session.lineage, 0))
+        .snapshot(&key(), |tx| tx.entry_at(&session.lineage, 1))
         .unwrap()
         .unwrap_or_else(|| {
             panic!(

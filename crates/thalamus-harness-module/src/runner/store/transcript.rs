@@ -378,11 +378,6 @@ impl Tx<'_> {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn pending_transition(&self, lineage: &str) -> rusqlite::Result<Option<String>> {
-        self.tx.query_row("SELECT old_lineage FROM harness_runner_transition WHERE session_ref=?1 AND new_lineage=?2 AND completed=0", params![self.session_ref,lineage], |r| r.get(0)).optional()
-    }
-
     /// Copies a lineage's rows to a new lineage inside SQLite, so moving a session to a new
     /// lineage without changing its stored entries never loads a transcript body into memory.
     pub(crate) fn copy_lineage(&self, old: &str, new: &str) -> rusqlite::Result<()> {

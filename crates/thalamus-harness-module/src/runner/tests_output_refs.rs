@@ -17,33 +17,6 @@ async fn setup() -> (Fixture, SessionRecord) {
     (f, session)
 }
 
-fn insert(tx: &store::Tx<'_>, session: &SessionRecord, message: &Value) -> rusqlite::Result<()> {
-    let raw = message.to_string();
-    tx.ingest_window(
-        session,
-        &[store::window::WindowInput {
-            entry: store::transcript::NewEntry {
-                raw: &raw,
-                written_at: 1_000_000,
-                run_id: None,
-                delivered_as: None,
-                tag_rendered: false,
-            },
-            tags: &[],
-        }],
-        None,
-    )?;
-    Ok(())
-}
-
-fn output() -> Value {
-    json!({"info":{"id":"source","role":"assistant","time":{"created":1_000_001,"completed":1_000_002}},"parts":[{"id":"source-part","type":"tool","tool":"read","callID":"source-call","state":{"status":"completed","input":{},"output":"fixed output"}}]})
-}
-
-fn reply(text: &str) -> Value {
-    json!({"info":{"id":"reply","role":"assistant","time":{"created":1_000_003,"completed":1_000_004}},"parts":[{"id":"reply-text","type":"text","text":text}]})
-}
-
 #[tokio::test]
 async fn a_held_snapshot_keeps_its_call_key_and_placeholder() {
     let (f, _) = setup().await;

@@ -95,10 +95,7 @@ async fn media_values_are_accepted_or_refused_by_name_on_read_and_resolve() {
         "inline reads carry no digests"
     );
     for media in [json!("bogus"), json!(null), json!(3)] {
-        for (method, params) in [
-            ("session.read", json!({"media": media})),
-            ("session.resolve", json!({"tag":"§1§","media": media})),
-        ] {
+        for (method, params) in [("session.read", json!({"media": media}))] {
             let refusal = h.f.call(&owner(), method, params).await.unwrap_err();
             assert_eq!(refusal.code, errors::INVALID_PARAMS, "{method} {media}");
             assert_eq!(
@@ -327,7 +324,7 @@ async fn a_descriptors_page_of_a_long_image_session_reads_no_entry_body() {
     let observe = take_visits();
     let described = page(
         &h,
-        json!({"from_ordinal":2,"limit":IMAGES,"media":"descriptors"}),
+        json!({"from_ordinal":3,"limit":IMAGES,"media":"descriptors"}),
     )
     .await;
     let visits = take_visits();
@@ -389,62 +386,4 @@ async fn an_entry_stored_without_a_record_gets_one_computed_once_from_its_body()
     let again = page(&h, json!({"from_ordinal":0,"media":"descriptors"})).await;
     assert_eq!(again, first);
     assert_eq!(media_rows(&h), stored);
-}
-
-#[tokio::test]
-async fn a_large_resolved_text_is_a_text_ref_over_the_requested_range() {
-    let h = hosted();
-    h.admit().await;
-    let text = format!("{}🦀{}", "a".repeat(4095), "z".repeat(300_000));
-    assistant(
-        &h,
-        "msg_long",
-        json!([{"id":"prt_long","type":"text","text":text}]),
-    );
-    let page = page(&h, json!({})).await;
-    let tag = page["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["mid"] == "msg_long")
-        .unwrap()["tags"][0]["tag"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let inline =
-        h.f.call(&owner(), "session.resolve", json!({"tag":tag}))
-            .await
-            .unwrap();
-    assert_eq!(inline["content"], text);
-    let described =
-        h.f.call(
-            &owner(),
-            "session.resolve",
-            json!({"tag":tag,"media":"descriptors"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(described["part"], "0");
-    assert_eq!(
-        described["content"],
-        serde_json::to_value(thalamus_runner_core::media::Reference::text(
-            Some("0".into()),
-            &text
-        ))
-        .unwrap()
-    );
-    assert_eq!(described["content"]["head"], "a".repeat(4095));
-    let ranged =
-        h.f.call(
-            &owner(),
-            "session.resolve",
-            json!({"tag":tag,"media":"descriptors","range":{"start":0,"end":5}}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        ranged["content"], "aaaaa",
-        "the range is applied before describing"
-    );
-    assert_eq!(ranged["range"], json!({"start":0,"end":5}));
 }

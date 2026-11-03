@@ -341,7 +341,7 @@ async fn uploads_an_image_the_host_re_encoded_stays_readable_by_both_digests() {
             .snapshot(&key, |tx| tx.entry_catalog(&session.lineage))
             .unwrap()
             .end,
-        2,
+        3,
         "the exact receipt read did not confirm the re-encoded image"
     );
     // The message the host saved holds its re-encoding, yet the runner still takes it
@@ -635,7 +635,7 @@ async fn uploads_default_marker_read_fits_when_stored_media_exceeds_a_frame() {
         .call(
             &owner(),
             "session.read",
-            json!({"from_ordinal":1,"limit":1}),
+            json!({"from_ordinal":2,"limit":1}),
         )
         .await
         .unwrap();
@@ -649,7 +649,7 @@ async fn uploads_default_marker_read_fits_when_stored_media_exceeds_a_frame() {
         f.call(
             &owner(),
             "session.read",
-            json!({"from_ordinal":1,"limit":1,"media":"blocks"})
+            json!({"from_ordinal":2,"limit":1,"media":"blocks"})
         )
         .await
         .unwrap_err()

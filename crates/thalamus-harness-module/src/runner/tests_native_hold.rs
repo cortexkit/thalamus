@@ -206,21 +206,9 @@ async fn held_native_steer(release: &str) {
                 .find(|entry| entry["mid"] == mid)
                 .unwrap()
         };
-        let tag = |mid: &str, part: &str| {
-            entry(mid)["tags"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|tag| tag["part"] == part)
-                .unwrap()["tag"]
-                .as_str()
-                .unwrap()
-        };
-        // These are the model's literal numbers for the captured native order:
-        // prompt, assistant text and tool, then the later native steer.
-        assert_eq!(tag(ASSISTANT, "1"), "§2§");
-        assert_eq!(tag(ASSISTANT, "2"), "§3§");
-        assert_eq!(tag(&steer, "0"), "§4§");
+        // The captured native order: prompt, the assistant step, then the later steer.
+        assert_eq!(entry(ASSISTANT)["ordinal"], 2);
+        assert_eq!(entry(&steer)["ordinal"], 3);
         assert_eq!(entry(ASSISTANT)["message"]["parts"][1]["id"], TEXT);
     }
 }

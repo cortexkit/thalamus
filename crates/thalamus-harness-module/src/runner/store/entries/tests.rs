@@ -484,7 +484,7 @@ fn page_reads_only_returned_rows_and_bytes_with_indexed_plans() {
         assert_eq!(visits.body_bytes, rows[700].len() + rows[701].len());
         let tail = tx.entry_page("lineage", PageFrom::Tail, 500, rows[2047].len())?;
         assert_eq!(tail.entries.len(), 1);
-        assert_eq!(tail.entries[0].ordinal, 2047);
+        assert_eq!(tail.entries[0].ordinal, 2048);
         let visits = take_visits();
         assert_eq!(visits.body_rows, 1);
         assert_eq!(visits.body_bytes, rows[2047].len());

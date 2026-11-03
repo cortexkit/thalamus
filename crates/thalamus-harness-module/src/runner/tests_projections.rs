@@ -60,7 +60,8 @@ fn full_attribution(f: &Fixture, session: &SessionRecord, rows: &[Row]) -> Vec<O
     attribute(rows, &messages)
 }
 
-/// The `session.read` page as the full-history reader built it.
+/// The `session.read` page as the full-history reader built it. Every line starts at
+/// the session's first entry, so the row at index `i` is ordinal `i + 1`.
 fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Result<String, Refusal> {
     let session_ref = key();
     let session = current(f);
@@ -117,7 +118,7 @@ fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Resul
             })
             .collect();
         serde_json::to_string(&Entry {
-            ordinal: index as u64,
+            ordinal: index as u64 + 1,
             mid: &row.id,
             role: &row.role,
             time: &row.time,
@@ -161,7 +162,10 @@ fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Resul
     let count = rows.len();
     let start = match mode {
         ReadMode::Tail => None,
-        ReadMode::Range { from_ordinal } => Some((from_ordinal as usize).min(count)),
+        // 0 and 1 both mean the first entry.
+        ReadMode::Range { from_ordinal } => {
+            Some((from_ordinal as usize).saturating_sub(1).min(count))
+        }
         ReadMode::After { mid, .. } => match rows.iter().position(|r| r.id == mid) {
             Some(index) => Some(index + 1),
             None => {
@@ -192,7 +196,7 @@ fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Resul
                 errors::REPLY_TOO_LARGE,
                 "the message does not fit one transport frame",
                 Some(
-                    json!({"bytes":size + FRAME_HEADER,"limit":FRAME_LIMIT,"subject":{"kind":"message","session":session_ref,"ordinal":index}}),
+                    json!({"bytes":size + FRAME_HEADER,"limit":FRAME_LIMIT,"subject":{"kind":"message","session":session_ref,"ordinal":index + 1}}),
                 ),
             ));
         }
@@ -222,7 +226,7 @@ fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Resul
             .join(",")
     );
     if let Some(next) = next {
-        page.push_str(&format!(",\"next_from_ordinal\":{next}"));
+        page.push_str(&format!(",\"next_from_ordinal\":{}", next + 1));
     }
     if let Some(head) = head {
         page.push_str(&format!(",\"head\":{}", Value::Object(head.to_head())));
@@ -230,7 +234,7 @@ fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Resul
     page.push('}');
     let framed = page.len() as u64 + FRAME_HEADER;
     if framed > FRAME_LIMIT {
-        let ordinal = picked.first().map_or(0, |(i, _)| *i as u64);
+        let ordinal = picked.first().map_or(1, |(i, _)| *i as u64 + 1);
         return Err(Refusal::new(
             errors::REPLY_TOO_LARGE,
             "the message does not fit one transport frame",
@@ -1078,9 +1082,9 @@ async fn lineage_change_byte_cap_and_frame_refusals_match_the_full_readers() {
 /// A sentinel's text: large, and never part of what the checked operation serves.
 const SENTINEL: usize = 600_000;
 
-/// Store parentless assistant steps up to `count` entries, owned by `run_id` exactly as
-/// observation would attribute them, and give the host the same rows. Entries at
-/// `sentinels` carry a large text.
+/// Store parentless assistant steps through ordinal `count`, each named after its
+/// ordinal and owned by `run_id` exactly as observation would attribute them, and give
+/// the host the same rows. Entries at the ordinals in `sentinels` carry a large text.
 fn seed(f: &Fixture, count: usize, run_id: &str, sentinels: &[usize]) -> Vec<String> {
     let session = current(f);
     let mut rows = Vec::new();
@@ -1088,7 +1092,7 @@ fn seed(f: &Fixture, count: usize, run_id: &str, sentinels: &[usize]) -> Vec<Str
         .store
         .write(&key(), |tx| {
             let start = tx.entry_catalog(&session.lineage)?.end as usize;
-            for ordinal in start..count {
+            for ordinal in start..=count {
                 let mid = format!("seed-{ordinal}");
                 let size = if sentinels.contains(&ordinal) { SENTINEL } else { 400 + ordinal % 5 * 50 };
                 let raw = json!({"info":{"id":mid,"role":"assistant","time":{"created":ordinal,"completed":ordinal},"finish":"stop","providerID":"anthropic","modelID":"claude-opus-5","tokens":{"input":ordinal % 3,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}},"parts":[{"id":format!("part-{ordinal}"),"type":"text","text":"y".repeat(size)}]}).to_string();
@@ -1219,7 +1223,7 @@ async fn run_summary_readers_visit_no_transcript_body() {
     let visits = take_visits();
     // The first turn's answer reported nothing; each seeded step reported `ordinal % 3`
     // input tokens (none at a multiple of three) and two output tokens.
-    let input: u64 = (2..1000u64).map(|n| n % 3).sum();
+    let input: u64 = (3..=1000u64).map(|n| n % 3).sum();
     assert_eq!(status["state"], "completed", "{status}");
     assert_eq!(status["usage"]["steps"], 999);
     assert_eq!(status["usage"]["unreported_steps"], 1);

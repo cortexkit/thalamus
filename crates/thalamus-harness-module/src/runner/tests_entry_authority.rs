@@ -219,20 +219,20 @@ async fn image_above_frame_stores_whole_and_paging_continues_after_it() {
         .await
         .unwrap();
     assert_eq!(prefix["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(prefix["next_from_ordinal"], 1);
+    assert_eq!(prefix["next_from_ordinal"], 2);
     take_visits();
     let error = f
         .call(
             &owner(),
             "session.read",
-            json!({"from_ordinal":1,"limit":1,"media":"blocks"}),
+            json!({"from_ordinal":2,"limit":1,"media":"blocks"}),
         )
         .await
         .unwrap_err();
     assert_eq!(error.code, "reply_too_large");
     assert_eq!(
         error.detail.unwrap()["subject"],
-        json!({"kind":"message","session":key,"ordinal":1})
+        json!({"kind":"message","session":key,"ordinal":2})
     );
 }
 
