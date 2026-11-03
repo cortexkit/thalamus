@@ -224,14 +224,17 @@ pub(crate) async fn ingest(
         runner.batch(reference, batch).await?;
         messages = rest;
     }
-    // Each reply's output references, against the numbers its request showed.
+    // Each reply's output references: the tagged tool outputs the model named in its
+    // reply, resolved against the part numbers its own request showed it.
     if !replies.is_empty() {
         runner
             .record_opencode2_output_refs(reference, &replies)
             .await;
     }
     runner.host_reported(reference).await;
-    // A start held until its delivery was bound to its message can go out now.
+    // A user message's `message_started` event is held until the message is stored and
+    // the send that delivered it is bound to it, so its sender reads back; any held
+    // start that is now complete goes out.
     runner.settle_held_starts(reference);
     // The session's compaction provider hears of what was written.
     if wrote {
