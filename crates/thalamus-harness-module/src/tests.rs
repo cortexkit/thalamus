@@ -348,45 +348,43 @@ async fn runner_requests_are_routed_by_method_up_to_the_contract_frame_limit() {
 }
 
 /// The routing slot parses under `cortexkit-role-routing`'s own declaration parser,
-/// declares the one wire-API and login-method pair our hosts can drive, using values from
-/// that crate's `spellings` tables (the names every routing participant must use), and
-/// is published in the manifest.
+/// declares the wire-API and login-method pairs the shared OpenCode 2 server can drive,
+/// using values from that crate's `spellings` tables (the names every routing
+/// participant must use), and is published in the manifest.
 #[test]
 fn manifest_declares_this_runner_to_routing() {
-    let declarations = crate::wire::routing_declarations("opencode");
-    let slot = serde_json::Value::Object(
-        declarations[cortexkit_role_routing::ROLE_DECLARATIONS_KEY].clone(),
-    );
+    let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
+    let slot = manifest["role_declarations"][cortexkit_role_routing::ROLE_DECLARATIONS_KEY].clone();
     let parsed = cortexkit_role_routing::parse_consumer_declarations(&slot).unwrap();
     let runner = parsed.runner.expect("a runner declaration");
     assert!(runner.follows_account_choice);
     assert!(runner.starts_sessions);
     assert_eq!(
         runner.harnesses.as_deref(),
-        Some(&["opencode".to_owned()][..])
+        Some(&[crate::opencode2::HARNESS.to_owned()][..])
     );
-    assert_eq!(runner.default_harness.as_deref(), Some("opencode"));
-    assert_eq!(runner.pairs.len(), 1);
-    let pair = &runner.pairs[0];
-    assert!(cortexkit_role_routing::spellings::WIRE_APIS.contains(&pair.wire_api.as_str()));
-    assert!(cortexkit_role_routing::spellings::AUTH_METHODS.contains(&pair.auth_method.as_str()));
     assert_eq!(
-        (pair.wire_api.as_str(), pair.auth_method.as_str()),
-        ("anthropic.messages", "oauth")
+        runner.default_harness.as_deref(),
+        Some(crate::opencode2::HARNESS)
     );
-    // The OpenCode module declares itself to routing only once it hosts a harness.
-    let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
-    assert!(
-        manifest["role_declarations"]["routing/v1"].is_null(),
-        "{manifest}"
-    );
+    for pair in &runner.pairs {
+        assert!(cortexkit_role_routing::spellings::WIRE_APIS.contains(&pair.wire_api.as_str()));
+        assert!(
+            cortexkit_role_routing::spellings::AUTH_METHODS.contains(&pair.auth_method.as_str())
+        );
+    }
+    assert!(runner
+        .pairs
+        .iter()
+        .any(|pair| (pair.wire_api.as_str(), pair.auth_method.as_str())
+            == ("anthropic.messages", "oauth")));
 }
 
 /// Pi heads declare routing for the `pi` harness under their own module, and never as a
 /// runner routing may ask to start a session: a Pi head is the person's own process.
 #[test]
 fn pi_heads_declare_their_harness_to_routing() {
-    let declarations = crate::wire::routing_declarations("pi");
+    let declarations = crate::wire::routing_declarations("pi", &[("anthropic.messages", "oauth")]);
     let slot = serde_json::Value::Object(
         declarations[cortexkit_role_routing::ROLE_DECLARATIONS_KEY].clone(),
     );

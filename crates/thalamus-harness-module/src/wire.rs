@@ -73,6 +73,7 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
                 optional: vec![],
             },
         }))
+        .role_declarations(routing_declarations(crate::opencode2::HARNESS, OPENCODE2_PAIRS))
         .events(Some(
             crate::session_events::EVENT_NAMES
                 .iter()
@@ -83,6 +84,16 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
         .provenance(Some(cli::provenance(nonce)))
         .build()
 }
+
+/// The `(wire_api, auth_method)` pairs the shared OpenCode 2 server can drive: one per
+/// auth plugin it loads whose requests have been seen to work there. anthropic-auth
+/// drives Anthropic's Messages API with a Claude subscription. A pair is added once its
+/// plugin loads in the server's configuration and a request through it works.
+const OPENCODE2_PAIRS: &[(&str, &str)] = &[("anthropic.messages", "oauth")];
+
+/// The pairs Pi heads can drive: the Pi extension relays account choices for
+/// anthropic-auth, the auth plugin Pi heads load.
+const PI_PAIRS: &[(&str, &str)] = &[("anthropic.messages", "oauth")];
 
 pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
     if mode == ModuleMode::OpenCode {
@@ -112,7 +123,7 @@ pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>)
             vault_grants: vec![],
             identity: IdentityBinding { requires: vec![], optional: vec![] },
         }))
-        .role_declarations(routing_declarations("pi"))
+        .role_declarations(routing_declarations("pi", PI_PAIRS))
         .events(Some(
             crate::session_events::EVENT_NAMES
                 .iter()
@@ -129,19 +140,23 @@ pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>)
 /// `cortexkit-role-routing` (CONTRACT.md §1.2 there). Routing selects this runner for a
 /// route only when one declared pair matches both the route's wire family (for example
 /// `anthropic.messages`) and the login method of the vault account serving it (for
-/// example `oauth`). Our hosts load only anthropic-auth today, so the one pair they can drive
-/// is Anthropic's Messages API with a Claude subscription login. Add a pair only when
-/// another auth plugin loads in our hosts. The runner asks routing for each account
-/// choice through the `cortexkit.routing` relay its host plugin exposes, so it follows
-/// that choice. Routing selects this runner for a session only once its policy lists it.
-/// `harness` is the one harness the module hosts: `opencode` for this module, `pi` for
-/// Pi heads, whose relay lives in the Pi extension. Pi heads are the person's own Pi
-/// processes, so routing can't ask that module to start a session.
+/// example `oauth`); `pairs` are those the module's hosts can drive. The runner asks
+/// routing for each account choice through the `cortexkit.routing` relay its host
+/// plugin exposes, so it follows that choice. Routing selects this runner for a session
+/// only once its policy lists it. `harness` is the one harness the module hosts:
+/// `opencode2` for this module, `pi` for Pi heads, whose relay lives in the Pi
+/// extension. Pi heads are the person's own Pi processes, so routing can't ask that
+/// module to start a session.
 pub(crate) fn routing_declarations(
     harness: &str,
+    pairs: &[(&str, &str)],
 ) -> std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>> {
+    let pairs: Vec<serde_json::Value> = pairs
+        .iter()
+        .map(|(wire_api, auth_method)| serde_json::json!({"wire_api": wire_api, "auth_method": auth_method}))
+        .collect();
     let slot = serde_json::json!({"runner": {
-        "pairs": [{"wire_api": "anthropic.messages", "auth_method": "oauth"}],
+        "pairs": pairs,
         "follows_account_choice": true,
         "starts_sessions": harness != "pi",
         "harnesses": [harness],
