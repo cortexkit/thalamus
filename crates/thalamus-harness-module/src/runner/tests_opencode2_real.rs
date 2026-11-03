@@ -24,6 +24,9 @@ struct Rig {
     provider: Arc<FakeProvider>,
     root: std::path::PathBuf,
     port: u16,
+    store: Arc<cortexkit_store::SqliteStore>,
+    ledger: crate::management::SharedLedger,
+    config: crate::opencode2::Config,
     _model: Kill,
     _watcher: tokio::task::JoinHandle<()>,
 }
@@ -85,21 +88,51 @@ impl Rig {
             }),
             hosts: Default::default(),
         };
-        let host = Arc::new(crate::opencode2::Opencode2Host::new(
-            ledger.clone(),
-            config,
-            &root,
-        ));
         let provider = FakeProvider::with_modules(&["aft", "prefrontal-core"]);
         provider
             .texts
             .lock()
             .unwrap()
             .insert("prefrontal-core".into(), "Frozen OpenCode 2 system".into());
+        let (runner, running, watcher) =
+            Self::open(&store, &ledger, &config, &root, &provider, mc.as_ref()).await;
+        Self {
+            runner,
+            running,
+            provider,
+            root,
+            port,
+            store,
+            ledger,
+            config,
+            _model: model,
+            _watcher: watcher,
+        }
+    }
+
+    /// A runner, its OpenCode 2 host and the shared server over `store`, as a module
+    /// start brings them up.
+    async fn open(
+        store: &Arc<cortexkit_store::SqliteStore>,
+        ledger: &crate::management::SharedLedger,
+        config: &crate::opencode2::Config,
+        root: &std::path::Path,
+        provider: &Arc<FakeProvider>,
+        mc: Option<&Arc<super::test_providers::Mc>>,
+    ) -> (
+        Arc<Runner>,
+        crate::opencode2::Running,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let host = Arc::new(crate::opencode2::Opencode2Host::new(
+            ledger.clone(),
+            config.clone(),
+            root,
+        ));
         let runner = Runner::with_hosts(
             store.clone(),
-            crate::high_water::test_handle(&store),
-            ledger,
+            crate::high_water::test_handle(store),
+            ledger.clone(),
             std::collections::BTreeMap::from([(
                 crate::opencode2::HARNESS.to_owned(),
                 host.clone() as Arc<dyn super::host::Host>,
@@ -107,8 +140,8 @@ impl Rig {
             Some(Arc::new(ProviderHandle(provider.clone()))),
         )
         .unwrap();
-        if let Some(mc) = &mc {
-            super::test_providers::attach_to_runner(&runner, &store, mc);
+        if let Some(mc) = mc {
+            super::test_providers::attach_to_runner(&runner, store, mc);
         }
         // As a module start does: the watcher ends runs whose host went quiet.
         let watcher = runner.spawn_watcher();
@@ -118,15 +151,27 @@ impl Rig {
         host.start_server()
             .await
             .unwrap_or_else(|error| panic!("the OpenCode 2 server did not start: {error}"));
-        Self {
-            runner,
-            running,
-            provider,
-            root,
-            port,
-            _model: model,
-            _watcher: watcher,
-        }
+        (runner, running, watcher)
+    }
+
+    /// Stop the module and start it again over the same store, as a deploy does: the old
+    /// server stops, a new runner and server come up, and restart recovery runs.
+    async fn restart(&mut self) {
+        self.running.shutdown().await;
+        self._watcher.abort();
+        let (runner, running, watcher) = Self::open(
+            &self.store,
+            &self.ledger,
+            &self.config,
+            &self.root,
+            &self.provider,
+            None,
+        )
+        .await;
+        runner.background_recovery().await;
+        self.runner = runner;
+        self.running = running;
+        self._watcher = watcher;
     }
 
     /// The owner's binding for OpenCode 2 session `session` in its own project folder.
@@ -714,6 +759,42 @@ async fn real_opencode2_plan_change_applies_at_the_next_run() {
     );
     let baseline = rig.call(&binding, "session.baseline", json!({})).await;
     assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    rig.running.shutdown().await;
+}
+
+/// A module restart with a head on the shared server, as a deploy does: restart recovery
+/// brings the session back on its frozen plan, and its next turn runs with the same tools.
+/// The OpenCode 2 host installs a plan's tools per request rather than at launch, so its
+/// relaunch reports none; the session must not be ended for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_session_survives_a_module_restart() {
+    let mut rig = Rig::start("real-opencode2-restart").await;
+    let binding = rig.binding("ses_restartedhead001");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Before the restart.", "send_id": "restart-1",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    rig.restart().await;
+    // An ended session refuses this send (`session_ended`), which fails the test here.
+    let second = rig
+        .turn(
+            &binding,
+            json!({"prompt": "TOOL_TURN after the restart.", "send_id": "restart-2"}),
+        )
+        .await;
+    assert_eq!(second["state"], "completed", "{second}");
+    let offered = rig
+        .captures()
+        .iter()
+        .filter(|request| request.to_string().contains("TOOL_TURN after the restart."))
+        .flat_map(|request| offered(request))
+        .collect::<Vec<_>>();
+    assert!(offered.iter().any(|name| name == "bash"), "{offered:?}");
     rig.running.shutdown().await;
 }
 

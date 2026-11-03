@@ -242,9 +242,12 @@ impl Runner {
         {
             Ok(rows) => rows,
             Err(_) if session.ended_reason.is_some() => return Ok(()),
+            // A host that serves no newest page (OpenCode 2: the module reads its stored
+            // messages through the server's API as they change) leaves nothing here to
+            // seal; its runs end from what the host reports once it is back.
+            Err(thalamus_harness::read_surface::ReadError::Unsupported) => return Ok(()),
             Err(
                 error @ (thalamus_harness::read_surface::ReadError::SessionGone
-                | thalamus_harness::read_surface::ReadError::Unsupported
                 | thalamus_harness::read_surface::ReadError::InvalidLimit
                 | thalamus_harness::read_surface::ReadError::EntryTooLarge),
             ) => {
@@ -257,7 +260,6 @@ impl Runner {
                 .map_err(|_| Failure::transient("host_cleanup_unavailable"))?;
                 let reason = match error {
                     thalamus_harness::read_surface::ReadError::SessionGone => "session_gone",
-                    thalamus_harness::read_surface::ReadError::Unsupported => "history_unsupported",
                     thalamus_harness::read_surface::ReadError::InvalidLimit => {
                         "history_invalid_limit"
                     }
