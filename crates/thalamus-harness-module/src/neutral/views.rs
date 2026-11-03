@@ -16,6 +16,7 @@ use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::rules::ProviderRules;
 use cortexkit_role_compaction::view::{AppliedView, View, ViewRefusal};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Views {
@@ -29,6 +30,24 @@ pub struct Views {
     /// then seen written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker: Option<Marker>,
+    /// The session's latest model requests, oldest first: when each was rendered and
+    /// under which view. The host stamps a request's reply only after the request is
+    /// rendered, so a reply belongs to the latest request rendered before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<Rendered>,
+    /// The view each assistant message was produced under, by message id: the view
+    /// library binds signed reasoning to the history as rendered under it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub generated_under: BTreeMap<String, AppliedView>,
+}
+
+/// One model request as rendered: when, by the host's clock, and under which view (none
+/// before the first view applies).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Rendered {
+    pub at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<AppliedView>,
 }
 
 /// A compaction marker the runner asked its host to write at a view's cut. The

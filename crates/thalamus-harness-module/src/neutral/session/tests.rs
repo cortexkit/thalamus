@@ -289,3 +289,41 @@ async fn a_notice_in_flight_when_the_process_stopped_goes_again_with_its_events(
         "the events it carried go again"
     );
 }
+
+/// A reply is produced under the view of the latest request rendered before the host
+/// stamped it: none before any view applies, the applied one after. Once attributed it
+/// is kept, even after the requests it was attributed by are no longer kept.
+#[tokio::test]
+async fn each_reply_is_attributed_the_view_its_request_was_rendered_under() {
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer(
+            "compaction.ride",
+            vec![json!({"answer": "view", "view": drop_first_question(2)})],
+        );
+    let model = opus();
+    compaction.rendered("s1", 1_000).await.unwrap();
+    let mut before = warm(&model);
+    before.request_tokens = 170_000;
+    compaction
+        .before_step("s1", &facts(), &provider, &before, &entries(), 0)
+        .await
+        .unwrap();
+    compaction.rendered("s1", 2_000).await.unwrap();
+    let replies = vec![
+        ("before".to_owned(), 500),
+        ("unviewed".to_owned(), 1_500),
+        ("viewed".to_owned(), 2_500),
+    ];
+    let attributed = compaction.generated_under("s1", &replies).await.unwrap();
+    assert_eq!(attributed.len(), 1, "{attributed:?}");
+    assert_eq!(attributed["viewed"].version, 2);
+
+    for at in 0..super::RENDERED_KEPT as u64 {
+        compaction.rendered("s1", 3_000 + at).await.unwrap();
+    }
+    let attributed = compaction.generated_under("s1", &replies).await.unwrap();
+    assert_eq!(attributed["viewed"].version, 2, "an attribution is kept");
+    assert!(!attributed.contains_key("unviewed"));
+}

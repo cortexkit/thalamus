@@ -102,13 +102,18 @@ impl Runner {
 
     /// The session's contract entries, numbered: every finished message on its active
     /// path, mapped from the host's own store under the harness's rules (W4.2).
-    async fn compaction_entries(&self, session: &SessionRecord) -> Result<Vec<Entry>, Refusal> {
-        Ok(self.compaction_transcript(session).await?.1)
+    async fn compaction_entries(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<Vec<Entry>, Refusal> {
+        Ok(self.compaction_transcript(session_ref, session).await?.1)
     }
 
     /// The host's stored messages of the session, oldest first, and its numbered entries.
     async fn compaction_transcript(
         &self,
+        session_ref: &str,
         session: &SessionRecord,
     ) -> Result<(Vec<Value>, Vec<Entry>), Refusal> {
         let host = self.host_for(session)?;
@@ -122,7 +127,7 @@ impl Runner {
             .map_err(|error| {
                 unavailable(format!("the host's transcript is unreadable: {error:?}"))
             })?;
-        let known = crate::neutral::Known::default();
+        let known = self.compaction_known(session_ref, session, &rows).await?;
         let mapped = match session.harness.as_str() {
             crate::opencode2::HARNESS => crate::neutral::opencode2::entries(&rows, 1, &known),
             "pi" => crate::neutral::pi::entries(&rows, 1, &known),
@@ -144,6 +149,50 @@ impl Runner {
         })?;
         crate::neutral::number(0, &mut entries);
         Ok((rows, entries))
+    }
+
+    /// What the runner knows of the session's messages beyond the host's rows: which
+    /// user messages a module's send delivered (a notice: a sender other than the
+    /// session's owner, or a template send), and which view each reply was produced
+    /// under. The owner's own prompts are the session's turns, not notices.
+    async fn compaction_known(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        rows: &[Value],
+    ) -> Result<crate::neutral::Known, Refusal> {
+        let mut known = crate::neutral::Known::default();
+        let owner = match &session.owner.principal {
+            Principal::Reserved { module_id } => Some(module_id.as_str()),
+            _ => None,
+        };
+        let delivered = self
+            .store
+            .read(session_ref, |tx| tx.delivered_messages())
+            .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
+        known.notices = notice_origins(owner, delivered);
+        // OpenCode 2 stamps a reply's creation once its request was rendered.
+        let replies: Vec<(String, u64)> = match session.harness.as_str() {
+            crate::opencode2::HARNESS => rows
+                .iter()
+                .filter(|row| row["type"] == "assistant")
+                .filter_map(|row| {
+                    Some((
+                        row["id"].as_str()?.to_owned(),
+                        row["time"]["created"].as_u64()?,
+                    ))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        if let Some(compaction) = self.compaction() {
+            known.generated_under = compaction
+                .sessions
+                .generated_under(session_ref, &replies)
+                .await
+                .map_err(unavailable)?;
+        }
+        Ok(known)
     }
 
     /// The session's route to its compaction provider, bound to it under its scope.
@@ -190,7 +239,7 @@ impl Runner {
             return Ok(());
         };
         let route = self.compaction_route(&session, &facts)?;
-        let (rows, entries) = self.compaction_transcript(&session).await?;
+        let (rows, entries) = self.compaction_transcript(session_ref, &session).await?;
         let compaction = self
             .compaction()
             .expect("checked by implements_compaction_for");
@@ -279,7 +328,7 @@ impl Runner {
             .sessions
             .applied_cut(session_ref)
             .map_err(unavailable)?;
-        let (rows, _) = self.compaction_transcript(&session).await?;
+        let (rows, _) = self.compaction_transcript(session_ref, &session).await?;
         let end = rows
             .iter()
             .position(|row| row["id"] == marker)
@@ -303,10 +352,14 @@ impl Runner {
     /// Setup with none applied, the step must not reach the model (W1.3a): this records
     /// the refusal against the session's active run, which then ends `error` with
     /// `compaction_unavailable`, and answers it.
+    ///
+    /// `rendered_at_ms` is when the host renders the request, by the host's own clock:
+    /// its reply is stamped later, so the reply is attributed to this request's view.
     pub(crate) async fn compaction_step(
         &self,
         session_ref: &str,
         surface: &str,
+        rendered_at_ms: Option<u64>,
     ) -> Result<Option<StepPlan>, Refusal> {
         let session = self
             .session(session_ref)?
@@ -322,7 +375,7 @@ impl Runner {
             return Err(refuse(self, unavailable("this host can't render a view")));
         }
         let route = self.compaction_route(&session, &facts)?;
-        let entries = match self.compaction_entries(&session).await {
+        let entries = match self.compaction_entries(session_ref, &session).await {
             Ok(entries) => entries,
             Err(refusal) => return Err(refuse(self, refusal)),
         };
@@ -355,6 +408,13 @@ impl Runner {
             .before_step(session_ref, &facts, route.as_ref(), &before, &entries, 0)
             .await
             .map_err(|error| refuse(self, unavailable(error)))?;
+        if let Some(at_ms) = rendered_at_ms.filter(|_| step.managed) {
+            compaction
+                .sessions
+                .rendered(session_ref, at_ms)
+                .await
+                .map_err(unavailable)?;
+        }
         if !step.managed {
             return Err(refuse(
                 self,
@@ -435,7 +495,7 @@ impl Runner {
             .compaction_facts(&session)
             .await?
             .ok_or_else(|| not_permitted("no_compaction_item"))?;
-        let entries = self.compaction_entries(&session).await;
+        let entries = self.compaction_entries(&session_ref, &session).await;
         let compaction = self
             .compaction()
             .expect("checked by implements_compaction_for");
@@ -455,6 +515,28 @@ impl Runner {
     }
 }
 
+/// The notice origin of each delivered message, from `(message id, sender, template)`
+/// of the sends that delivered them: every send but the session owner's own plain
+/// prompts, which are the session's turns.
+fn notice_origins(
+    owner: Option<&str>,
+    delivered: Vec<super::store::DeliveredMessage>,
+) -> HashMap<String, cortexkit_role_compaction::read::NoticeOrigin> {
+    let mut notices = HashMap::new();
+    for (mid, sender, template) in delivered {
+        let Some(sender) = sender else { continue };
+        if template.is_none() && owner == Some(sender.as_str()) {
+            continue;
+        }
+        let mut origin = cortexkit_role_compaction::read::NoticeOrigin::new(sender);
+        if let Some(template) = template {
+            origin = origin.with_template(template);
+        }
+        notices.insert(mid, origin);
+    }
+    notices
+}
+
 /// A rough token count of a request carrying `entries`: their full detail at four bytes
 /// a token. Only the over-limit ride uses it, which the provider checks against its
 /// own counts.
@@ -464,4 +546,32 @@ fn estimate_tokens(entries: &[Entry]) -> u64 {
         .map(|entry| serde_json::to_vec(&entry.parts).map_or(0, |bytes| bytes.len()))
         .sum();
     u64::try_from(bytes / 4).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod notice_tests {
+    /// The owner's plain prompts are turns; a module's send, or any template send, is
+    /// a notice naming its sender and template.
+    #[test]
+    fn only_sends_other_than_the_owners_prompts_are_notices() {
+        let delivered = vec![
+            ("turn".to_owned(), Some("prefrontal-core".to_owned()), None),
+            (
+                "owner_template".to_owned(),
+                Some("prefrontal-core".to_owned()),
+                Some("wake".to_owned()),
+            ),
+            (
+                "reminder".to_owned(),
+                Some("magic-context".to_owned()),
+                None,
+            ),
+            ("unknown".to_owned(), None, None),
+        ];
+        let notices = super::notice_origins(Some("prefrontal-core"), delivered);
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert_eq!(notices["owner_template"].template.as_deref(), Some("wake"));
+        assert_eq!(notices["reminder"].sender, "magic-context");
+        assert_eq!(notices["reminder"].template, None);
+    }
 }

@@ -471,9 +471,13 @@ async fn real_opencode2_session_renders_its_compaction_view() {
             },
         )],
     );
-    let accepted = call(provider, "session.apply_view", json!({"view": view}))
-        .await
-        .unwrap_or_else(|refusal| panic!("session.apply_view refused: {refusal:?}"));
+    let accepted = call(
+        provider.clone(),
+        "session.apply_view",
+        json!({"view": view}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.apply_view refused: {refusal:?}"));
     assert_eq!(accepted["answer"], "accepted", "{accepted}");
 
     let status = rig
@@ -517,6 +521,29 @@ async fn real_opencode2_session_renders_its_compaction_view() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
+    // The view library binds signed reasoning to the history as rendered under the view
+    // a reply was produced under: the second turn's reply was produced under view 1,
+    // the first turn's under none.
+    let page = call(
+        provider,
+        "session.entries",
+        json!({"select": {"by": "after"}, "detail": "full"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.entries refused: {refusal:?}"));
+    let replies: Vec<&Value> = page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["role"] == "assistant")
+        .collect();
+    assert!(replies.len() >= 2, "{page}");
+    assert!(replies[0].get("generated_under").is_none(), "{page}");
+    assert_eq!(
+        replies.last().unwrap()["generated_under"]["version"],
+        1,
+        "{page}"
+    );
     rig.running.shutdown().await;
 }
 

@@ -29,7 +29,13 @@ use super::provider::{self, Route, SetupOutcome};
 use super::rides::Before;
 use super::setup::Session;
 use super::store::{CompactionStore, Stored};
-use super::views::Marker;
+use super::views::{Marker, Rendered};
+use cortexkit_role_compaction::view::AppliedView;
+
+/// How many of a session's latest model requests are kept to attribute replies by. A
+/// reply is attributed in the notice that follows its step, long before this many more
+/// requests are rendered.
+const RENDERED_KEPT: usize = 16;
 
 /// How long the runner waits for a marker it asked its host for before asking again.
 const MARKER_RETRY_MS: u64 = 10 * 60_000;
@@ -312,6 +318,55 @@ impl Compaction {
         };
         self.save(session_ref, &stored)?;
         Ok(due)
+    }
+
+    /// A model request of the session was rendered at `at_ms` (the host's clock) under
+    /// the view applied now.
+    pub async fn rendered(&self, session_ref: &str, at_ms: u64) -> Result<(), String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        let view = stored.views.applied_name();
+        let requests = &mut stored.views.requests;
+        requests.push(Rendered { at_ms, view });
+        if requests.len() > RENDERED_KEPT {
+            requests.drain(..requests.len() - RENDERED_KEPT);
+        }
+        self.save(session_ref, &stored)
+    }
+
+    /// The view each assistant message was produced under, by message id. `replies` are
+    /// the session's assistant messages with the time the host stamped each: one not yet
+    /// attributed belongs to the latest request rendered before it, and is recorded so.
+    /// Replies from before any recorded request (history from before the runner, a
+    /// moved session) have none.
+    pub async fn generated_under(
+        &self,
+        session_ref: &str,
+        replies: &[(String, u64)],
+    ) -> Result<HashMap<String, AppliedView>, String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        let mut changed = false;
+        for (mid, created) in replies {
+            if stored.views.generated_under.contains_key(mid) {
+                continue;
+            }
+            let view = stored
+                .views
+                .requests
+                .iter()
+                .rev()
+                .find(|request| request.at_ms <= *created)
+                .and_then(|request| request.view.clone());
+            if let Some(view) = view {
+                stored.views.generated_under.insert(mid.clone(), view);
+                changed = true;
+            }
+        }
+        if changed {
+            self.save(session_ref, &stored)?;
+        }
+        Ok(stored.views.generated_under.into_iter().collect())
     }
 
     /// The marker the host was asked for and hasn't written yet: what its compaction

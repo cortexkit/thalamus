@@ -35,6 +35,9 @@ pub(crate) mod model_digest;
 pub(crate) mod output_refs;
 pub(crate) mod projections;
 pub(crate) mod records;
+
+/// A message a send delivered: `(message id, the send's sender, its template)`.
+pub(crate) type DeliveredMessage = (String, Option<String>, Option<String>);
 pub(crate) mod session_usage;
 pub(crate) mod transcript;
 pub(crate) mod uploads;

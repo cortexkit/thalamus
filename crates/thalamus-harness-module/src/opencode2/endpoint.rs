@@ -160,7 +160,11 @@ impl Endpoint {
                     let digest = crate::runner::store::transcript::digest(
                         &json!({"system": surface["system_text"], "tools": surface["tools"]}),
                     );
-                    match self.runner.compaction_step(reference, &digest).await {
+                    match self
+                        .runner
+                        .compaction_step(reference, &digest, value["at_ms"].as_u64())
+                        .await
+                    {
                         Ok(Some(step)) => {
                             surface["plan"] =
                                 serde_json::to_value(&step.plan).map_err(|_| "shim_unavailable")?;

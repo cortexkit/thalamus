@@ -197,7 +197,10 @@ export function createThalamus({
   // With `step`, the surface of a model request: the module runs the session's
   // compaction first and answers the view's render plan, or refuses the request.
   async function surfaceOf(sessionID, step = false) {
-    const surface = await call("/oc2/surface", step ? { session_id: sessionID, step: true } : { session_id: sessionID });
+    // A request's `at_ms` is when it is rendered, by OpenCode's clock: its reply is
+    // stamped later, which is how the module knows the view it was produced under.
+    const surface = await call("/oc2/surface",
+      step ? { session_id: sessionID, step: true, at_ms: Date.now() } : { session_id: sessionID });
     if (surface?.managed !== true) throw failure("thalamus_session_not_hosted");
     if (typeof surface.refused === "string") throw failure(surface.refused);
     const tools = Array.isArray(surface.tools) ? surface.tools.filter((tool) => typeof tool?.name === "string") : [];

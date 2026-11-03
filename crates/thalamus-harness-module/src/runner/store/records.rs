@@ -676,6 +676,23 @@ impl Tx<'_> {
             params![self.session_ref, mid], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional().map(Option::unwrap_or_default)
     }
+    /// Every message a send delivered, with that send's sender and template: `(message
+    /// id, sender, template)`. A send's delivery is bound to the message it wrote once
+    /// the host reports it landed.
+    pub(crate) fn delivered_messages(&self) -> rusqlite::Result<Vec<super::DeliveredMessage>> {
+        let mut statement = self.tx.prepare(
+            "SELECT json_extract(d.receipt,'$.host_metadata.message_id'),
+                    COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')),
+                    json_extract(s.record,'$.ordered.template')
+             FROM harness_delivery d JOIN harness_runner_send s
+             ON s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=d.id
+             WHERE json_extract(d.receipt,'$.host_metadata.message_id') IS NOT NULL",
+        )?;
+        let rows = statement.query_map(params![self.session_ref], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        rows.collect()
+    }
     /// Whether a send's delivery was handed to the host and isn't yet bound to the
     /// message it wrote. Until it is, a user message the host just stored may be that
     /// delivery's, so its sender isn't known yet (runner contract `message_senders`).
