@@ -334,8 +334,8 @@ pub const OPS_PI: &[&str] = &[
 /// OpenCode 2's groups: what its host, its plugin and the shared runner serve end to end
 /// for a session on the shared OpenCode 2 server. A group joins this list only once its
 /// OpenCode 2 path is built: output references, held calls, step events, tool-call
-/// lists, attachments and structured output read OpenCode 1's message shape or need
-/// plugin behaviour OpenCode 2's plugin doesn't have yet, so they aren't declared.
+/// lists and structured output read OpenCode 1's message shape or need plugin behaviour
+/// OpenCode 2's plugin doesn't have yet, so they aren't declared.
 pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::PLANS,
     groups::ADOPT,
@@ -378,6 +378,10 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // Each tool call carries its durable key, `<message id>/<call id>`, and the schema pin
     // it ran under, on reads, display rows and live tool events.
     groups::CALL_IDENTITY,
+    // A send's uploads go into its prompt as OpenCode 2's inline files, refused by name
+    // when the model's listed input kinds lack their type; stored media is read back from
+    // the message OpenCode 2 holds.
+    groups::ATTACHMENTS,
     // Run limits: the plugin sets each request's output cap, a `tools: []` session is
     // offered no tools, and the module counts a run's stored steps, refuses a request
     // past the limit and doesn't run the last allowed step's tool calls.
@@ -417,6 +421,11 @@ pub const OPS_OPENCODE2: &[&str] = &[
     ops::SESSION_REFRESH,
     ops::SESSION_REFRESH_POLICY,
     ops::SESSION_FLUSH_PREFIX,
+    ops::SESSION_UPLOAD_BEGIN,
+    ops::SESSION_UPLOAD_APPEND,
+    ops::SESSION_UPLOAD_STATUS,
+    ops::SESSION_UPLOAD_COMMIT,
+    ops::SESSION_MEDIA_READ,
 ];
 /// The delivery list modes OpenCode 2 sessions take: its plugin can neither carry a send
 /// with a tool result nor send turn-scoped system text.

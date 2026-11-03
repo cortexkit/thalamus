@@ -83,7 +83,14 @@ impl Rig {
                     "npm": "@ai-sdk/openai-compatible",
                     "name": "Loopback probe",
                     "options": {"baseURL": format!("http://127.0.0.1:{port}/v1"), "apiKey": "fake"},
-                    "models": {"probe": {"name": "Probe", "limit": {"context": 32768, "output": 1024}}},
+                    // `probe` takes OpenCode 2's default inputs, text and images; `blind`
+                    // takes text alone. The launcher writes OpenCode 1's config keys, which
+                    // OpenCode 2 migrates: a model's input kinds are its `modalities`.
+                    "models": {
+                        "probe": {"name": "Probe", "limit": {"context": 32768, "output": 1024}},
+                        "blind": {"name": "Blind", "limit": {"context": 32768, "output": 1024},
+                            "modalities": {"input": ["text"], "output": ["text"]}},
+                    },
                 }},
             }),
             hosts: Default::default(),
@@ -681,6 +688,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "no_tools",
         "message_senders",
         "call_identity",
+        "attachments",
     ] {
         assert!(
             capabilities.iter().any(|c| c == declared),
@@ -692,7 +700,6 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "held_calls",
         "step_events",
         "run_tool_calls",
-        "attachments",
         "structured_output",
     ] {
         assert!(
@@ -766,6 +773,123 @@ async fn real_opencode2_plan_change_applies_at_the_next_run() {
     );
     let baseline = rig.call(&binding, "session.baseline", json!({})).await;
     assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    rig.running.shutdown().await;
+}
+
+/// A 1x1 PNG.
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+/// Upload `bytes` on `binding`'s session, as Occipital does before a send.
+async fn upload(rig: &Rig, binding: &super::Binding, bytes: &[u8]) -> String {
+    use base64::Engine;
+    let sha256 = cortexkit_role_llm_runner::content_digest::sha256_hex(bytes);
+    let begun = rig
+        .call(
+            binding,
+            "session.upload_begin",
+            json!({"mime": "image/png", "bytes": bytes.len(), "sha256": sha256}),
+        )
+        .await;
+    let id = begun["upload_id"]
+        .as_str()
+        .expect("an upload id")
+        .to_owned();
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    rig.call(
+        binding,
+        "session.upload_append",
+        json!({"upload_id": id, "offset": 0, "data": data}),
+    )
+    .await;
+    rig.call(binding, "session.upload_commit", json!({"upload_id": id}))
+        .await;
+    id
+}
+
+/// A send's uploaded image reaches the model in its prompt, and its bytes read back from
+/// the session (runner contract `attachments`). A session whose model takes no images
+/// refuses the same send as `media_unsupported`, and the session head says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back() {
+    use base64::Engine;
+    let rig = Rig::start("real-opencode2-uploads").await;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(PNG)
+        .unwrap();
+    let sha256 = cortexkit_role_llm_runner::content_digest::sha256_hex(&png);
+    let binding = rig.binding("ses_uploadsprompt01");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First.", "send_id": "uploads-1",
+                "model": model(), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let head = rig.call(&binding, "session.head", json!({})).await;
+    assert_eq!(head["input"]["attachments"], "yes", "{head}");
+    assert!(
+        head["input"]["mime_types"]
+            .as_array()
+            .is_some_and(|types| types.contains(&json!("image/png"))),
+        "{head}"
+    );
+    let id = upload(&rig, &binding, &png).await;
+    let second = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Look at this.", "send_id": "uploads-2",
+                "content": [{"type": "upload", "upload_id": id}]}),
+        )
+        .await;
+    assert_eq!(second["state"], "completed", "{second}");
+    let looked: Vec<String> = rig
+        .captures()
+        .into_iter()
+        .map(|request| request.to_string())
+        .filter(|request| request.contains("Look at this."))
+        .collect();
+    assert!(!looked.is_empty(), "the turn never reached the model");
+    assert!(
+        looked.iter().all(|request| request.contains(PNG)),
+        "the model's request didn't carry the image: {looked:?}"
+    );
+    let read = rig
+        .call(
+            &binding,
+            "session.media_read",
+            json!({"sha256": sha256, "offset": 0, "length": png.len()}),
+        )
+        .await;
+    assert_eq!(
+        read,
+        json!({"size": png.len(), "mime": "image/png", "data": PNG}),
+        "{read}"
+    );
+
+    let blind = rig.binding("ses_uploadsblind001");
+    let first = rig
+        .turn(
+            &blind,
+            json!({"prompt": "First.", "send_id": "blind-1",
+                "model": {"provider": "probe", "model": "blind"},
+                "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let head = rig.call(&blind, "session.head", json!({})).await;
+    assert_eq!(head["input"]["attachments"], "no", "{head}");
+    let id = upload(&rig, &blind, &png).await;
+    let body = json!({"method": "session.send", "params": {"prompt": "Look.",
+        "send_id": "blind-2", "content": [{"type": "upload", "upload_id": id}]}})
+    .to_string();
+    let refused = rig
+        .runner
+        .dispatch(&blind, body.as_bytes())
+        .await
+        .expect_err("a model that takes no images was sent one");
+    assert_eq!(refused.code, "media_unsupported", "{refused:?}");
     rig.running.shutdown().await;
 }
 

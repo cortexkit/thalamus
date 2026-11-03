@@ -111,6 +111,7 @@ pub async fn start(
     });
     let driver = driver::Driver::start(host.clone(), Arc::downgrade(runner));
     let _ = host.driver.set(Arc::downgrade(&driver));
+    let _ = host.runner.set(Arc::downgrade(runner));
     Ok(Running {
         host,
         _listener: listener,
@@ -203,6 +204,33 @@ pub struct Opencode2Host {
     /// The context window and output limit of each model the server offers, by
     /// (provider, model).
     limits: Mutex<BTreeMap<(String, String), (u64, u64)>>,
+    /// The input kinds (`text`, `image`, `pdf`, ...) each model the server offers takes,
+    /// by (provider, model).
+    inputs: Mutex<BTreeMap<(String, String), Vec<String>>>,
+    /// The runner, for the files a delivery's send attached.
+    runner: OnceLock<std::sync::Weak<crate::runner::Runner>>,
+}
+
+/// A session head's `input` facts for a model taking the input kinds `input`, or unknown
+/// when the server listed none. Images and PDF documents are the attachment types the
+/// prompt carries; other kinds are not inferred.
+fn head_input(input: Option<&[String]>) -> Value {
+    let Some(input) = input else {
+        return json!({"attachments": "unknown"});
+    };
+    let takes = |kind: &str| input.iter().any(|k| k == kind);
+    let mut mime_types = Vec::new();
+    if takes("image") {
+        mime_types.extend(["image/png", "image/jpeg", "image/webp"]);
+    }
+    if takes("pdf") {
+        mime_types.push("application/pdf");
+    }
+    json!({
+        "attachments": if input.iter().any(|k| k != "text") { "yes" } else { "no" },
+        "modalities": input,
+        "mime_types": mime_types,
+    })
 }
 
 /// Messages per page when reading a session's transcript from the server.
@@ -242,6 +270,8 @@ impl Opencode2Host {
             attached: Mutex::new(BTreeMap::new()),
             transcripts: tokio::sync::Mutex::new(BTreeMap::new()),
             limits: Mutex::new(BTreeMap::new()),
+            inputs: Mutex::new(BTreeMap::new()),
+            runner: OnceLock::new(),
         }
     }
 
@@ -251,24 +281,62 @@ impl Opencode2Host {
         if let Some(limits) = self.limits.lock().unwrap().get(&wanted) {
             return Some(*limits);
         }
-        let models = self.client().await.ok()?.models(directory).await.ok()?;
+        self.learn_models(directory).await;
+        self.limits.lock().unwrap().get(&wanted).copied()
+    }
+
+    /// The input kinds the server says `model` takes in `directory`, when it says.
+    async fn input_in(&self, model: &OpenModel, directory: &str) -> Option<Vec<String>> {
+        let wanted = (model.provider.clone(), model.id.clone());
+        if let Some(input) = self.inputs.lock().unwrap().get(&wanted) {
+            return Some(input.clone());
+        }
+        self.learn_models(directory).await;
+        self.inputs.lock().unwrap().get(&wanted).cloned()
+    }
+
+    /// Learn the limits and input kinds of every model the server offers in `directory`.
+    async fn learn_models(&self, directory: &str) {
+        let Ok(client) = self.client().await else {
+            return;
+        };
+        let Ok(models) = client.models(directory).await else {
+            return;
+        };
         let mut limits = self.limits.lock().unwrap();
+        let mut inputs = self.inputs.lock().unwrap();
         for info in models {
-            let (Some(provider), Some(context), Some(output)) = (
-                info["providerID"].as_str(),
-                info["limit"]["context"].as_u64(),
-                info["limit"]["output"].as_u64(),
-            ) else {
+            let Some(provider) = info["providerID"].as_str() else {
                 continue;
             };
-            for id in [info["id"].as_str(), info["modelID"].as_str()]
-                .into_iter()
-                .flatten()
-            {
-                limits.insert((provider.to_owned(), id.to_owned()), (context, output));
+            let ids = [info["id"].as_str(), info["modelID"].as_str()];
+            for id in ids.into_iter().flatten() {
+                let wanted = (provider.to_owned(), id.to_owned());
+                if let (Some(context), Some(output)) = (
+                    info["limit"]["context"].as_u64(),
+                    info["limit"]["output"].as_u64(),
+                ) {
+                    limits.insert(wanted.clone(), (context, output));
+                }
+                if let Some(input) = info["capabilities"]["input"].as_array() {
+                    let input = input
+                        .iter()
+                        .filter_map(|kind| kind.as_str().map(str::to_owned))
+                        .collect();
+                    inputs.insert(wanted, input);
+                }
             }
         }
-        limits.get(&wanted).copied()
+    }
+
+    /// The attached session `key`'s folder, when it is attached as `session`.
+    fn directory(&self, key: &str, session: &SessionId) -> Option<String> {
+        self.attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .filter(|attached| attached.session == *session)
+            .map(|attached| attached.directory.clone())
     }
 
     /// `native`'s finished messages, oldest first. The first call reads the whole session;
@@ -630,6 +698,22 @@ impl Host for Opencode2Host {
     }
 
     /// The window and output limit the server gives the model in the session's folder.
+    /// What `model` takes beside text, from the input kinds the server lists for it:
+    /// images (PNG, JPEG, WebP) and PDF documents. A model the server lists no input for
+    /// is unknown, never refused.
+    async fn model_input(
+        &self,
+        key: &str,
+        session: &SessionId,
+        model: &OpenModel,
+    ) -> Result<cortexkit_role_llm_runner::read::HeadInput, crate::Error> {
+        let input = match self.directory(key, session) {
+            Some(directory) => self.input_in(model, &directory).await,
+            None => None,
+        };
+        Ok(serde_json::from_value(head_input(input.as_deref()))?)
+    }
+
     async fn model_limits(
         &self,
         key: &str,
@@ -773,7 +857,7 @@ impl Host for Opencode2Host {
         let metadata = json!({
             crate::runner::store::entry_codec::opencode2::DELIVERY_KEY: {"mode": mode, "delivery_id": id.0},
         });
-        let body = json!({
+        let mut body = json!({
             "id": message,
             "text": request.text,
             "metadata": metadata,
@@ -782,6 +866,34 @@ impl Host for Opencode2Host {
                 _ => "queue",
             },
         });
+        // The files the send attached (its uploads), in order, as OpenCode 2's prompt
+        // files: a base64 data URL each, which OpenCode stores inline. The send recorded
+        // them before this delivery was handed over.
+        let files = self
+            .runner
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|runner| runner.delivery_uploads(&id.0))
+            .transpose()
+            .map_err(|_| DeliverError::TransportUnavailable)?
+            .unwrap_or_default();
+        if !files.is_empty() {
+            use base64::Engine;
+            body["files"] = Value::Array(
+                files
+                    .into_iter()
+                    .map(|(mime, bytes)| {
+                        json!({
+                            "uri": format!(
+                                "data:{mime};base64,{}",
+                                base64::engine::general_purpose::STANDARD.encode(bytes)
+                            ),
+                            "source": {"type": "inline"},
+                        })
+                    })
+                    .collect(),
+            );
+        }
         match client.prompt(&session.0, body).await {
             Ok(_) => Ok(receipt),
             Err(error) => {

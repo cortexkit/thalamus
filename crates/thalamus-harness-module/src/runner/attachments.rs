@@ -23,6 +23,17 @@ pub(super) fn upload_ids(object: &Map<String, Value>) -> Result<Vec<String>, Ref
 }
 
 impl Runner {
+    /// The files the send behind delivery `delivery_id` attached, in order: each upload's
+    /// type and bytes. A host that posts the files itself (OpenCode 2) reads them here.
+    pub(crate) fn delivery_uploads(
+        &self,
+        delivery_id: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, crate::Error> {
+        self.store.delivery_uploads(delivery_id)
+    }
+}
+
+impl Runner {
     fn upload_session(&self, binding: &Binding) -> Result<SessionRecord, Refusal> {
         let key = binding.session_ref()?;
         let session = self
@@ -327,8 +338,13 @@ enum Source {
 /// The decoded bytes `[start, end)` of a `data:<mime>;base64,<data>` URL, decoding only
 /// the base64 groups that hold them: each full four-character group encodes three
 /// bytes, and only a padded final group encodes fewer.
+/// The bytes `[start, end)` of stored media: a base64 data URL (OpenCode 1), or bare
+/// base64 (OpenCode 2's inline file `data`).
 pub(super) fn data_url_range(url: &str, start: u64, end: u64) -> Option<Vec<u8>> {
-    let (_, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    let data = match url.strip_prefix("data:") {
+        Some(rest) => rest.split_once(";base64,")?.1,
+        None => url,
+    };
     if end <= start {
         return Some(Vec::new());
     }
