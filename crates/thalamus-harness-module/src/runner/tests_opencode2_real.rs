@@ -683,3 +683,117 @@ async fn real_opencode2_plan_change_applies_at_the_next_run() {
     assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
     rig.running.shutdown().await;
 }
+
+/// The replies apps read from an OpenCode 2 session, recorded from a real 2.2.3 server:
+/// a turn with one plan tool call and a plain turn, then the reads Occipital makes. With
+/// `THALAMUS_RECORD_DIR` set (a folder relative to the repository root), each reply is
+/// written there as one file, with the test's scratch folder replaced by `/scratch`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_records_the_pages_apps_read() {
+    let rig = Rig::start("real-opencode2-pages").await;
+    let binding = rig.binding("ses_pagesrecorded01");
+    let send = json!({"prompt": "TOOL_TURN, then answer.", "send_id": "pages-1",
+        "client_message_id": "app-message-1",
+        "model": model(), "plan": plan(&["aft", "prefrontal-core"])});
+    let run_id = loop {
+        let reply = rig.call(&binding, "session.send", send.clone()).await;
+        if !reply["run_id"].is_null() {
+            break reply["run_id"].clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    let first = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let second = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Say hello.", "send_id": "pages-2", "client_message_id": "app-message-2"}),
+        )
+        .await;
+    assert_eq!(second["state"], "completed", "{second}");
+
+    let read = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await;
+    let facts = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+        )
+        .await;
+    let head = rig.call(&binding, "session.head", json!({})).await;
+    let history = rig
+        .call(&binding, "session.history", json!({"limit": 50}))
+        .await;
+    let display = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"limit": 50, "form": "display"}),
+        )
+        .await;
+    let newest = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"limit": 2, "form": "display"}),
+        )
+        .await;
+    let older = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"cursor": newest["older"], "limit": 2, "form": "display"}),
+        )
+        .await;
+    let status = rig
+        .call(&binding, "run.status", json!({"run_id": run_id}))
+        .await;
+    let describe = rig.call(&binding, "role.describe", json!({})).await;
+
+    // What the set has to show: every message numbered from 1, the person's message ids,
+    // the tool's display row and times, and both turns' runs.
+    let messages = read["messages"].as_array().expect("a read page");
+    assert!(messages.len() >= 5, "{read}");
+    assert_eq!(messages[0]["ordinal"], 1, "{read}");
+    let facts_text = facts.to_string();
+    assert!(facts_text.contains("app-message-1"), "{facts}");
+    assert!(facts_text.contains("started_at"), "{facts}");
+    let rows = display["messages"].as_array().expect("display rows");
+    assert!(
+        rows.iter().any(|row| row.to_string().contains("\"bash\"")),
+        "{display}"
+    );
+    assert!(newest.get("older").is_some(), "{newest}");
+    assert_eq!(status["state"], "completed", "{status}");
+
+    if let Some(dir) = std::env::var_os("THALAMUS_RECORD_DIR") {
+        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = repo.join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = rig.root.to_string_lossy().into_owned();
+        for (name, reply) in [
+            ("01-session-read.json", &read),
+            ("02-session-read-display-facts.json", &facts),
+            ("03-session-head.json", &head),
+            ("04-session-history.json", &history),
+            ("05-session-history-display.json", &display),
+            ("06-session-history-newest.json", &newest),
+            ("07-session-history-older.json", &older),
+            ("08-run-status.json", &status),
+            ("09-role-describe.json", &describe),
+        ] {
+            let text = serde_json::to_string_pretty(reply)
+                .unwrap()
+                .replace(&scratch, "/scratch");
+            std::fs::write(dir.join(name), text + "\n").unwrap();
+        }
+    }
+    rig.running.shutdown().await;
+}
