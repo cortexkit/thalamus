@@ -2382,6 +2382,17 @@ async fn only_an_outcome_of_a_runner_delivery_wakes_the_runner() {
 /// it: the module stops in between, so nothing wakes the next runner for that change.
 /// The next runner's watcher still finds it, because its sweep reads the receipt of
 /// every outstanding send from the ledger.
+/// Publish the host's delayed native writes in their allocated message order. The
+/// runner, not this fixture, must confirm them from an exact read or a pushed batch.
+pub(super) fn publish_first_delivery(f: &Fixture) {
+    let host = f.host.only();
+    let mut hosts = f.host.sessions.lock().unwrap();
+    let session = hosts.get_mut(&host).unwrap();
+    session
+        .rows
+        .splice(0..0, std::mem::take(&mut session.pending_user_rows));
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_outcome_recorded_just_before_a_restart_is_picked_up_by_the_next_runner() {
     use thalamus_harness::{contract::*, ledger::*};
@@ -2408,7 +2419,7 @@ async fn an_outcome_recorded_just_before_a_restart_is_picked_up_by_the_next_runn
     assert!(!delivered(&f.runner.poll(&mut stream).unwrap()));
 
     // The outcome is recorded, and the module stops before its runner records it.
-    steer_races::publish_first_delivery(&f);
+    publish_first_delivery(&f);
     f.ledger
         .lock()
         .unwrap()

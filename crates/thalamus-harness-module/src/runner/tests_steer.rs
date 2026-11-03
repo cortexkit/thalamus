@@ -23,17 +23,6 @@ fn begin_final_step(f: &Fixture) {
     }).to_string());
 }
 
-pub(super) fn publish_first_delivery(f: &Fixture) {
-    let host = f.host.only();
-    let mut hosts = f.host.sessions.lock().unwrap();
-    let session = hosts.get_mut(&host).unwrap();
-    // Publish delayed native writes in their allocated message order. The runner,
-    // not this fixture, must confirm it from an exact read or a pushed batch.
-    session
-        .rows
-        .splice(0..0, std::mem::take(&mut session.pending_user_rows));
-}
-
 fn finish_final_step(f: &Fixture) {
     let host = f.host.only();
     let mut hosts = f.host.sessions.lock().unwrap();
