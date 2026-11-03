@@ -1,7 +1,8 @@
 # Harness session events (v1)
 
-The harness module (`ck-thalamus-harness`, module id `thalamus-harness`) publishes four kinds
-of event about each agent session it runs. Each event is a past-tense fact about one session:
+The harness module (`ck-thalamus-harness`) publishes four kinds of event about each agent
+session it runs: as module `thalamus-harness` for its OpenCode 2 runner, and as module
+`thalamus-pi` for Pi heads. Each event is a past-tense fact about one session:
 a turn started, a turn ended, the session went idle, the host process went away. The intent is
 that CortexKit modules and flows follow sessions through these events instead of watching
 harness hosts themselves.
@@ -11,19 +12,18 @@ events live in `crates/thalamus-harness/src/session_events.rs`. Example payloads
 inputs that produce them and payloads a decoder must refuse, are in
 `crates/thalamus-harness/tests/vectors/session-events-v1.json`.
 
-Publication and body retrieval are disabled by default. Set `"session_events": true` in
-`THALAMUS_HARNESS_CONFIG` to enable both. The module subscribes to the admitted OpenCode 1
-and Pi runners' typed adapter streams, including their typed host-exit reasons, and passes
-each event through `from_adapter_event`. OpenCode 2, Codex and Claude Code are not publication
-sources in this implementation. OpenCode 1 labels its turn ends `weak`: an idle signal alone
-does not prove whether a turn completed, stopped or failed. This subscription does not read
-the transcript to establish that outcome, so these weak ends publish no `turn_ended`;
-neither a guessed completion nor an outcome inferred from idle is substituted.
+Turn events come from the runner's own run records: a run starting is a turn starting, and
+a run ending is the turn ending with the run's outcome (`completed`, `stopped` when the run
+was cancelled or interrupted, `failed` otherwise). The runner's record is definite, so these
+events are `strong` and come from `protocol`. The runners publish `turn_started` and
+`turn_ended` only; `idle` and `host_exited` keep their schema for other publishers. Codex and
+Claude Code are not publication sources in this implementation.
 
 ## Subjects
 
 ```
 ck.{acct}.event.thalamus-harness.{event}.v1
+ck.{acct}.event.thalamus-pi.{event}.v1
 ```
 
 - `{event}` is one of `turn_started`, `turn_ended`, `idle`, `host_exited`.
@@ -60,7 +60,7 @@ that should decode it as a big integer.
 |---|---|---|
 | `session_ref` | string | The session's correlation key, 32 lowercase hex characters (see "Identity"). |
 | `scope` | object or `null` | The scope the session runs under (see below), or `null`. The key is always present. |
-| `harness` | enum | Which harness runs the session: `opencode`, `pi`, `claude-code` or `codex`. |
+| `harness` | enum | Which harness runs the session: `opencode`, `opencode2`, `pi`, `claude-code` or `codex`. |
 | `seq` | integer | The session's event sequence number (see below). |
 | `at_ms` | integer | When the event was published, in Unix milliseconds. |
 
@@ -76,17 +76,13 @@ module. `scope` is `{"owner", "ref", "epoch"}`:
 `scope` is `null` when the session was started without a scope, for example a session the
 person opened directly in their own harness.
 
-**Sequence.** `seq` comes from the harness adapter. It increases within one session, across
-all four kinds, and may skip numbers (adapter events that publish nothing still use one). A
-redelivered event carries the same `seq` as the first delivery, so a consumer can drop
-duplicates by `(session_ref, seq)`. Events of different sessions are not ordered against each
-other. The adapters keep the counter in their durable session checkpoint, so it continues to
-increase when a session is resumed after the harness module restarts. A version-one
-agent-data move does not carry the checkpoint, so the destination uses a clock floor
-rather than guessing the source's last number. If an adapter has no project root
-at initialization, matching any imported record with the same harness and native id
-may conservatively skip additional numbers; missing that match could silently reuse
-event-bus ids. This does not promise contiguous delivery or numbering.
+**Sequence.** `seq` comes from the position of the run's start or end in the runner's
+durable event log for the session. It increases within one session, across all kinds, and
+skips numbers: most log entries are not turn events. A redelivered event carries the same
+`seq` as the first delivery, so a consumer can drop duplicates by `(session_ref, seq)`.
+Events of different sessions are not ordered against each other. The log is durable, so
+`seq` keeps increasing when the harness module restarts. This does not promise contiguous
+delivery or numbering.
 
 ### `turn_started`
 

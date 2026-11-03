@@ -57,6 +57,9 @@ fn pi_manifest_claims_no_opencode_reserved_capability() {
         serde_json::json!(["pi"])
     );
     assert_ne!(pi["role_declarations"], opencode["role_declarations"]);
+    // Pi heads publish the same session events, under their own module id.
+    assert_eq!(pi["events"], opencode["events"]);
+    assert_eq!(pi["flow_operations"], serde_json::json!(["events_get"]));
 }
 
 #[test]

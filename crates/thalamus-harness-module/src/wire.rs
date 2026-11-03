@@ -86,11 +86,17 @@ pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>)
     // Pi heads claim no OpenCode reserved services or app surface. They declare routing
     // for the `pi` harness: the Pi extension relays an auth plugin's account choice.
     // They read no project from a route's binding: a Pi head's folder comes from Pi.
+    // They publish the same session events as the harness module, under their own id,
+    // and serve their bodies through `events_get`.
     ModuleManifest::builder(mode.module_id(), env!("CARGO_PKG_VERSION"))
         .trust_tier(Some(TrustTier::FirstParty))
         .capabilities(Some(CapabilityDeclarations { provides: vec![subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into()], requires: vec![], must_never_reach: vec![] }))
         .provides(vec![ProviderRole::ManagementSurface {
-            operations: vec![],
+            operations: vec![ManagementOperation {
+                name: "events_get".into(),
+                kind: ManagementOperationKind::Query,
+                description: None,
+            }],
             config_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
             observability: vec![],
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
@@ -102,6 +108,13 @@ pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>)
             identity: IdentityBinding { requires: vec![], optional: vec![] },
         }))
         .role_declarations(routing_declarations("pi"))
+        .events(Some(
+            crate::session_events::EVENT_NAMES
+                .iter()
+                .map(|name| EventDeclaration::new(*name, 1).with_headers(vec!["session_ref".into(), "agent".into()]))
+                .collect(),
+        ))
+        .flow_operations(Some(vec!["events_get".into()]))
         .provenance(Some(cli::provenance(nonce)))
         .build()
 }
@@ -440,6 +453,13 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
         nonce.as_ref(),
         crate::PI_MODULE_ID,
     ));
+    // Pi heads' turn events, published under this module's own identity.
+    let events = crate::session_events::Publisher::open(store.clone(), &health)?;
+    events.start_with_bus(Arc::new(crate::session_events::live::LiveBus::new(
+        connection_file_path.clone(),
+        crate::PI_MODULE_ID,
+    )));
+    runner.set_step_publisher(events.clone());
     health.runner(&runner);
     let endpoint = crate::pi_head::open::Endpoint::new(
         runner.clone(),
@@ -461,7 +481,7 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
         Ok::<_, Error>(())
     });
     let result = tokio::select! {
-        result = serve_with_runner(&mut reader, &tx, health.clone(), None, Some(runner.clone())) => result,
+        result = serve_with_runner(&mut reader, &tx, health.clone(), Some(events), Some(runner.clone())) => result,
         result = &mut writer_task => match result { Ok(result) => result, Err(error) => Err(error.into()) },
     };
     writer_task.abort();

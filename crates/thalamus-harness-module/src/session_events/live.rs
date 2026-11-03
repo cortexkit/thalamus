@@ -65,6 +65,8 @@ pub struct LiveBus {
     credentials: Mutex<Option<Arc<dyn CredentialRpc>>>,
     // This handle renews before expiry and clears on every failed publish so the next use reconnects.
     connected: Mutex<Option<Connected>>,
+    /// The module whose events this bus publishes: their subjects carry its id.
+    module_id: &'static str,
 }
 impl LiveBus {
     pub fn new(connection_file: PathBuf, module_id: &'static str) -> Self {
@@ -75,6 +77,7 @@ impl LiveBus {
             }),
             credentials: Mutex::new(None),
             connected: Mutex::new(None),
+            module_id,
         }
     }
     async fn credentials(&self) -> Result<Arc<dyn CredentialRpc>, &'static str> {
@@ -251,7 +254,7 @@ impl Bus for LiveBus {
         }
         let mut slot = self.connected.lock().await;
         let connected = slot.as_ref().ok_or("bus_connect")?;
-        let result = match notice.subject(&connected.credential.acct) {
+        let result = match notice.subject_for(&connected.credential.acct, self.module_id) {
             Ok(subject) => tokio::time::timeout(
                 Duration::from_secs(2),
                 connected.connection.publish(subject, notice),
@@ -447,6 +450,7 @@ mod tests {
             factory: Arc::new(fake.clone()),
             credentials: Mutex::new(None),
             connected: Mutex::new(None),
+            module_id: crate::MODULE_ID,
         }
     }
 

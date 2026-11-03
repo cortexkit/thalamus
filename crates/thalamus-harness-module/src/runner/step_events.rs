@@ -1,4 +1,5 @@
 //! Content-free hints staged with live native entries and queued only after commit.
+//! The same publisher carries the runner's turn events (`turn_events`).
 //!
 //! A step recorded only through resync (for example, while the module was down)
 //! gets no hint. Consumers reconcile missed steps from durable reads.

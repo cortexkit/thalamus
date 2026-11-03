@@ -10,6 +10,9 @@ struct CapturedBus {
 #[async_trait::async_trait]
 impl Bus for CapturedBus {
     async fn publish(&self, notice: &Notice) -> Result<(), &'static str> {
+        if notice.event_name != crate::session_events::STEP_FINISHED {
+            return Ok(());
+        }
         let hint = decode_step_finished(&notice.subject("acme").unwrap(), notice.body.as_bytes())
             .expect("the exact published body satisfies the closed contract");
         let ordinal = self
@@ -42,19 +45,40 @@ fn publisher(f: &Fixture) -> (Arc<Publisher>, CapturedBus) {
     (publisher, bus)
 }
 
+/// The step hints queued. Turn events share the publisher's queue; these tests count
+/// and publish step hints only.
+fn steps_queued(publisher: &Publisher) -> usize {
+    publisher
+        .queued_for_test()
+        .iter()
+        .filter(|notice| notice.event_name == crate::session_events::STEP_FINISHED)
+        .count()
+}
+
+/// Publish the queued notices up to and including the next step hint.
+async fn flush_step(publisher: &Publisher, bus: &CapturedBus) {
+    loop {
+        let next = publisher.queued_for_test().into_iter().next();
+        publisher.flush_one(bus).await;
+        if next.is_none_or(|notice| notice.event_name == crate::session_events::STEP_FINISHED) {
+            return;
+        }
+    }
+}
+
 pub(super) async fn assert_native_hints(
     publisher: &Publisher,
     runner: Arc<Runner>,
     expected: usize,
 ) {
     assert!(expected > 0);
-    assert_eq!(publisher.snapshot()["queued"], expected);
+    assert_eq!(steps_queued(publisher), expected);
     let bus = CapturedBus {
         runner,
         notices: Mutex::new(Vec::new()),
     };
     for _ in 0..expected {
-        publisher.flush_one(&bus).await;
+        flush_step(publisher, &bus).await;
     }
     let notices = bus.notices.lock().unwrap();
     assert_eq!(notices.len(), expected);
@@ -102,24 +126,20 @@ async fn completed_live_step_publishes_one_content_free_hint_after_commit() {
     let f = fixture();
     let (publisher, bus) = publisher(&f);
     let (run, parent) = begin(&f).await;
-    assert_eq!(publisher.snapshot()["queued"], 0);
+    assert_eq!(steps_queued(&publisher), 0);
     f.host.push_raw(&step(&parent).to_string());
     idle(&f);
     let key = owner().session_ref().unwrap();
     f.observe(&key).await;
-    assert_eq!(
-        publisher.snapshot()["queued"],
-        1,
-        "completed step queued no hint"
-    );
+    assert_eq!(steps_queued(&publisher), 1, "completed step queued no hint");
     f.observe(&key).await;
     assert_eq!(
-        publisher.snapshot()["queued"],
+        steps_queued(&publisher),
         1,
         "replayed batch duplicated a hint"
     );
-    publisher.flush_one(&bus).await;
-    publisher.flush_one(&bus).await;
+    flush_step(&publisher, &bus).await;
+    flush_step(&publisher, &bus).await;
     let notices = bus.notices.lock().unwrap();
     assert_eq!(notices.len(), 1);
     let notice = &notices[0];
@@ -164,7 +184,7 @@ async fn completed_live_step_publishes_one_content_free_hint_after_commit() {
         .unwrap();
     assert_eq!(retained.0, notice.body);
     assert!(retained.1.is_some());
-    assert_eq!(publisher.snapshot()["queued"], 0);
+    assert_eq!(steps_queued(&publisher), 0);
 }
 
 #[tokio::test]
@@ -203,8 +223,8 @@ async fn rolled_back_live_entry_publishes_no_hint() {
             .unwrap(),
         None
     );
-    publisher.flush_one(&bus).await;
-    assert_eq!(publisher.snapshot()["queued"], 0);
+    flush_step(&publisher, &bus).await;
+    assert_eq!(steps_queued(&publisher), 0);
     assert!(bus.notices.lock().unwrap().is_empty());
 }
 
@@ -217,7 +237,7 @@ async fn resync_reingest_publishes_no_hint() {
     f.host.push_raw(&step(&parent).to_string());
     idle(&f);
     f.observe(&key).await;
-    publisher.flush_one(&bus).await;
+    flush_step(&publisher, &bus).await;
     assert_eq!(bus.notices.lock().unwrap().len(), 1);
     let old = f.runner.session(&key).unwrap().unwrap().lineage;
     let user = f
@@ -233,8 +253,8 @@ async fn resync_reingest_publishes_no_hint() {
         .snapshot(&key, |tx| tx.entry_ordinal(&new, "msg_native_1"))
         .unwrap()
         .is_some());
-    publisher.flush_one(&bus).await;
-    assert_eq!(publisher.snapshot()["queued"], 0);
+    flush_step(&publisher, &bus).await;
+    assert_eq!(steps_queued(&publisher), 0);
     assert_eq!(
         bus.notices.lock().unwrap().len(),
         1,
@@ -250,21 +270,21 @@ async fn nonincreasing_step_sequence_is_dropped_within_an_incarnation() {
     f.host.push_raw(&step(&parent).to_string());
     idle(&f);
     f.observe(&owner().session_ref().unwrap()).await;
-    publisher.flush_one(&bus).await;
+    flush_step(&publisher, &bus).await;
     let notice = bus.notices.lock().unwrap()[0].clone();
     let mut hint: StepFinished = serde_json::from_str(&notice.body).unwrap();
     for seq in [hint.seq, 0] {
         hint.seq = seq;
         publisher.enqueue(Notice::step_finished(&hint, None, None).unwrap());
-        publisher.flush_one(&bus).await;
+        flush_step(&publisher, &bus).await;
     }
-    assert_eq!(publisher.snapshot()["queued"], 0);
+    assert_eq!(steps_queued(&publisher), 0);
     assert_eq!(bus.notices.lock().unwrap().len(), 1);
     hint.log_incarnation = "another-lineage".into();
     let next = Notice::step_finished(&hint, None, None).unwrap();
     // An unrelated incarnation is not rejected by the prior incarnation's guard.
     publisher.enqueue(next);
-    assert_eq!(publisher.snapshot()["queued"], 1);
+    assert_eq!(steps_queued(&publisher), 1);
 }
 
 #[tokio::test]
@@ -296,7 +316,7 @@ async fn recorded_failed_cancelled_and_interrupted_steps_are_content_free_hints(
         f.host.push_raw(&row.to_string());
         idle(&f);
         f.observe(&key).await;
-        publisher.flush_one(&bus).await;
+        flush_step(&publisher, &bus).await;
         let notices = bus.notices.lock().unwrap();
         assert_eq!(notices.len(), 1, "no hint for {status}");
         let hint: StepFinished = serde_json::from_str(&notices[0].body).unwrap();

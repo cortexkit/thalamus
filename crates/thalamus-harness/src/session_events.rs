@@ -117,6 +117,8 @@ pub fn stream(acct: &str) -> Result<String, InvalidValue> {
 #[serde(rename_all = "kebab-case")]
 pub enum Harness {
     Opencode,
+    /// OpenCode 2, as the harness module's OpenCode 2 runner hosts it.
+    Opencode2,
     Pi,
     ClaudeCode,
     Codex,
@@ -126,6 +128,7 @@ impl Harness {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Opencode => "opencode",
+            Self::Opencode2 => "opencode2",
             Self::Pi => "pi",
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
@@ -137,12 +140,13 @@ impl Harness {
     pub fn for_identity(value: HarnessIdentity) -> Option<Self> {
         match value {
             HarnessIdentity::Opencode => Some(Self::Opencode),
+            HarnessIdentity::Opencode2 => Some(Self::Opencode2),
             HarnessIdentity::Pi => Some(Self::Pi),
             HarnessIdentity::ClaudeCode => Some(Self::ClaudeCode),
             HarnessIdentity::Codex => Some(Self::Codex),
-            // OMP and OpenCode 2 have no v1 wire value, and v1 readers refuse a harness
-            // they don't know, so publishing their events needs session-events v2.
-            HarnessIdentity::Omp | HarnessIdentity::Opencode2 => None,
+            // OMP has no v1 wire value. Its events wait until its readers agree to one,
+            // as Cerebellum and Basal did for `opencode2`.
+            HarnessIdentity::Omp => None,
         }
     }
 }

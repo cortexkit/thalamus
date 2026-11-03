@@ -692,6 +692,7 @@ fn v1_harness_mapping_refuses_omp_and_preserves_published_values() {
     );
     for (identity, harness, name) in [
         (HarnessIdentity::Opencode, Harness::Opencode, "opencode"),
+        (HarnessIdentity::Opencode2, Harness::Opencode2, "opencode2"),
         (HarnessIdentity::Pi, Harness::Pi, "pi"),
         (
             HarnessIdentity::ClaudeCode,

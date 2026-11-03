@@ -461,6 +461,28 @@ impl Tx<'_> {
     pub fn erase_content(&self) -> rusqlite::Result<()> {
         self.erase_session_tables()
     }
+    /// The turn events for the run starts and ends this transaction queued, read with
+    /// the session's record in the same transaction.
+    fn turn_notices(&self) -> rusqlite::Result<Vec<crate::session_events::Notice>> {
+        let runs = |event: &Value| event["event"] == "run_started" || event["event"] == "run_ended";
+        if !self.events.iter().any(runs) {
+            return Ok(Vec::new());
+        }
+        let Some(session) = self.session::<super::SessionRecord>()? else {
+            return Ok(Vec::new());
+        };
+        let log_seq: i64 = self.tx.query_row(
+            "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
+            [self.session_ref],
+            |r| r.get(0),
+        )?;
+        Ok(super::turn_events::notices(
+            &session,
+            &self.events,
+            u64::try_from(log_seq).unwrap_or(0),
+            crate::now().0,
+        ))
+    }
     /// Append the queued events. True when there were any, so the caller signals the
     /// session's subscribers once the transaction has committed.
     fn flush(mut self) -> rusqlite::Result<bool> {
@@ -740,7 +762,7 @@ impl Store {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         let changed = std::cell::RefCell::new(None);
-        let (value, appended, finished, hints) = self
+        let (value, appended, finished, hints, turns) = self
             .db
             .with_conn_fenced(|tx| {
                 let mut handle = Tx {
@@ -758,15 +780,23 @@ impl Store {
                 let lifetime = handle.lifetime_changed.get();
                 let finished = handle.finished_runs.take();
                 let hints = handle.step_hints.as_ref().map(|hints| hints.take());
+                let turns = match &hints {
+                    Some(_) => handle.turn_notices()?,
+                    None => Vec::new(),
+                };
                 let appended = handle.flush()?;
-                Ok((value, appended || lifetime, finished, hints))
+                Ok((value, appended || lifetime, finished, hints, turns))
             })
             .map_err(|error| typed_store_error(changed.into_inner(), error))?;
-        // The transaction has committed. Queueing a hint performs no store or bus I/O.
+        // The transaction has committed. Queueing a notice performs no store or bus I/O.
+        // A turn's start goes ahead of its steps, and its end after them.
         if let (Some(publisher), Some(mut hints)) = (publisher, hints) {
             hints.sort_by_key(crate::session_events::Notice::step_position);
-            for hint in hints {
-                publisher.enqueue(hint);
+            let (ended, started): (Vec<_>, Vec<_>) = turns
+                .into_iter()
+                .partition(|turn| turn.event_name == "turn_ended");
+            for notice in started.into_iter().chain(hints).chain(ended) {
+                publisher.enqueue(notice);
             }
         }
         self.finish_routing(session_ref, finished);

@@ -174,14 +174,16 @@ impl Notice {
         }
     }
     pub fn subject(&self, account: &str) -> Result<String, Error> {
+        self.subject_for(account, crate::MODULE_ID)
+    }
+    /// The subject `module` publishes this notice on: the harness module, or
+    /// `thalamus-pi` for Pi heads.
+    pub fn subject_for(&self, account: &str, module: &str) -> Result<String, Error> {
         if self.event_name == STEP_FINISHED {
             AccountNames::derive(account)?;
-            return Ok(format!(
-                "ck.{account}.live.{}.step.finished.v1",
-                crate::MODULE_ID
-            ));
+            return Ok(format!("ck.{account}.live.{module}.step.finished.v1"));
         }
-        Ok(AccountNames::derive(account)?.event_subject(crate::MODULE_ID, &self.event_name, 1)?)
+        Ok(AccountNames::derive(account)?.event_subject(module, &self.event_name, 1)?)
     }
     pub fn headers(&self) -> BTreeMap<String, String> {
         let mut headers = BTreeMap::from([
@@ -254,6 +256,16 @@ impl Publisher {
             }
             notified.await;
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn queued_for_test(&self) -> Vec<Notice> {
+        self.buffer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .notices
+            .iter()
+            .cloned()
+            .collect()
     }
     pub fn open(
         store: Arc<cortexkit_store::SqliteStore>,
