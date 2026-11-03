@@ -9,6 +9,7 @@
 // answers only for sessions it hosts.
 import { closeSync, readSync } from "node:fs";
 import { renderWithPlan } from "./render.mjs";
+import { installRouting } from "./routing.mjs";
 import { load } from "./vendor/compaction-view/index.mjs";
 
 // A call without a declared reply limit gets this long before the plugin gives up on
@@ -275,7 +276,10 @@ export function setupWith(ctx, makeCall) {
   let thalamus;
   let broken;
   try {
-    thalamus = createThalamus({ call: makeCall() });
+    const call = makeCall();
+    thalamus = createThalamus({ call });
+    // Auth plugins on this server choose accounts through routing, per session.
+    installRouting(call);
   } catch (error) {
     broken = failure(error?.code ?? "thalamus_unavailable");
   }
