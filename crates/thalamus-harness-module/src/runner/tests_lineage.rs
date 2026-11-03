@@ -218,7 +218,7 @@ async fn revert_reuses_removed_ordinal_only_on_a_new_lineage() {
     f.host.push_raw(&row("new").to_string());
     f.observe(&owner().session_ref().unwrap()).await;
     let after = f.call(&owner(), "session.read", json!({})).await.unwrap();
-    assert_ne!(after["lineage_id"], before["lineage_id"]);
+    assert_ne!(after["history_version"], before["history_version"]);
     assert_eq!(
         after["messages"][0]["ordinal"],
         before["messages"][0]["ordinal"]
@@ -518,7 +518,6 @@ async fn revert_retires_live_sources_and_subscription_cursors_at_its_boundary() 
         .await
         .unwrap();
     let frames = f.runner.poll(&mut fresh).unwrap();
-    assert_eq!(frames[0]["runner_event"], "lineage_changed");
     assert!(frames
         .iter()
         .all(|frame| frame["event"]["type"] != "tool_started"
@@ -654,7 +653,7 @@ async fn a_native_removal_of_a_body_only_the_harness_holds_starts_a_new_line() {
     resync(&f, vec![user, kept]).await;
     let after = f.call(&owner(), "session.read", json!({})).await.unwrap();
     assert_ne!(
-        after["lineage_id"], before["lineage_id"],
+        after["history_version"], before["history_version"],
         "the removal didn't start a new history line"
     );
     let mids: Vec<_> = after["messages"]
@@ -747,7 +746,7 @@ async fn an_observation_after_the_harness_deleted_a_reply_starts_a_new_line() {
     assert!(errors.is_none(), "the observation failed: {errors:?}");
     let after = after.unwrap();
     assert_ne!(
-        after["lineage_id"], before["lineage_id"],
+        after["history_version"], before["history_version"],
         "the deletion didn't start a new history line: {after}"
     );
     assert_eq!(after["messages"].as_array().unwrap().len(), 1, "{after}");

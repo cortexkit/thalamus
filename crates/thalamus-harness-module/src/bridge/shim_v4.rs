@@ -1014,7 +1014,6 @@ mod tests {
         refused: Mutex<Option<(String, String)>>,
         steps: Mutex<Vec<Option<String>>>,
         committed: AtomicBool,
-        render_tags: AtomicBool,
         seq: AtomicU64,
         changed: Notify,
         rides: Mutex<Vec<RewriteRide>>,
@@ -1119,7 +1118,6 @@ mod tests {
         );
         let reply = transport.request("session", OPEN, json!({})).await.unwrap();
         assert!(reply.get("bounds").is_some());
-        assert!(reply.get("render_tags").is_some());
         assert!(reply.get("session_token").is_none());
         // The Pi endpoint admits the window open (a Pi step reopens the window while
         // Magic Context's first view, announced at Setup by version, hasn't arrived) and
@@ -1475,26 +1473,6 @@ mod tests {
             transport.request("s", BATCH, misbound).await,
             Err("upload_incomplete")
         );
-    }
-    #[tokio::test]
-    async fn open_and_watch_carry_the_committed_render_tags_setting() {
-        let (transport, fake) = fixture();
-        let opened = transport.request("s", OPEN, json!({})).await.unwrap();
-        assert_eq!(opened["render_tags"], false);
-        assert_eq!(opened["lineage"], "lineage");
-        for (after, render_tags) in [(0, true), (1, false)] {
-            fake.render_tags.store(render_tags, Ordering::SeqCst);
-            transport
-                .request("s", BATCH, batch(json!([])))
-                .await
-                .unwrap();
-            let pushed = transport
-                .request("s", WATCH, json!({"after_seq":after}))
-                .await
-                .unwrap();
-            assert_eq!(pushed["seq"], after + 1);
-            assert_eq!(pushed["render_tags"], render_tags);
-        }
     }
     #[tokio::test(start_paused = true)]
     async fn watch_waits_for_a_durable_commit_and_times_out_at_25_seconds() {

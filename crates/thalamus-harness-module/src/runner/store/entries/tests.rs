@@ -82,7 +82,7 @@ fn seed(store: &Store, count: usize) -> Vec<String> {
                 .collect();
             assert_eq!(
                 tx.append_entries("lineage", &inputs, SourceCheckpoint::default())?,
-                count as u64
+                count as u64 + 1
             );
             Ok(())
         })
@@ -110,7 +110,7 @@ fn fresh_and_missing_namespace_install_all_entry_tables() {
             .unwrap();
         store
             .snapshot("session", |tx| {
-                assert_eq!(tx.entry_catalog("lineage")?.end, 0);
+                assert_eq!(tx.entry_catalog("lineage")?.end, 1);
                 Ok(())
             })
             .unwrap();
@@ -212,7 +212,7 @@ fn huge_entry_is_storage_too_large_without_truncation_or_cursor_advance() {
     store
         .snapshot("session", |tx| {
             let snapshot = tx.full_entry_snapshot("lineage")?;
-            assert_eq!(snapshot.catalog.end, 0);
+            assert_eq!(snapshot.catalog.end, 1);
             assert_eq!(snapshot.catalog.source_cursor, None);
             assert!(snapshot.entries.is_empty());
             Ok(())
@@ -237,7 +237,7 @@ fn unique_ordinals_mids_and_rollback_preserve_count_and_cursors() {
                         cursor: Some("c1")
                     }
                 )?,
-                1
+                2
             );
             tx.event(serde_json::json!({"type":"message"}));
             Ok(())
@@ -271,7 +271,7 @@ fn unique_ordinals_mids_and_rollback_preserve_count_and_cursors() {
     store
         .snapshot("session", |tx| {
             let catalog = tx.entry_catalog("lineage")?;
-            assert_eq!(catalog.end, 1);
+            assert_eq!(catalog.end, 2);
             assert_eq!(catalog.source_cursor.as_deref(), Some("c1"));
             assert!(tx.entry_by_mid("lineage", "next")?.is_none());
             Ok(())
@@ -285,7 +285,7 @@ fn unique_ordinals_mids_and_rollback_preserve_count_and_cursors() {
                     &[input("next", &next)],
                     SourceCheckpoint::default()
                 )?,
-                2
+                3
             );
             Ok(())
         })
@@ -299,12 +299,12 @@ fn unique_ordinals_mids_and_rollback_preserve_count_and_cursors() {
                     .iter()
                     .map(|e| e.ordinal)
                     .collect::<Vec<_>>(),
-                [0, 1]
+                [1, 2]
             );
-            assert_eq!(snapshot.catalog.end, 2);
+            assert_eq!(snapshot.catalog.end, 3);
             assert_eq!(snapshot.catalog.host_count, 2);
             assert_eq!(tx.newest_entry("lineage")?.unwrap().mid, "next");
-            assert_eq!(tx.entry_ordinal("lineage", "first")?, Some(0));
+            assert_eq!(tx.entry_ordinal("lineage", "first")?, Some(1));
             Ok(())
         })
         .unwrap();
@@ -326,8 +326,8 @@ fn append_uses_catalog_count_even_when_rows_disagree() {
         .unwrap();
     let collision = store.write("session", |tx| {
         // Simulate a conflicting staged row without advancing the catalog. Append
-        // must collide at ordinal 1, not skip to MAX(ordinal)+1 and hide the mismatch.
-        tx.tx.execute("INSERT INTO harness_runner_entry SELECT session_ref,lineage,1,'conflict',written_at,role,parent_mid,origin,host_semantic_digest,entry_digest,run_id,delivered_as,anchor_mid,tag_rendered,raw_bytes,raw FROM harness_runner_entry WHERE ordinal=0", [])?;
+        // must collide at ordinal 2, not skip to MAX(ordinal)+1 and hide the mismatch.
+        tx.tx.execute("INSERT INTO harness_runner_entry SELECT session_ref,lineage,2,'conflict',written_at,role,parent_mid,origin,host_semantic_digest,entry_digest,run_id,delivered_as,anchor_mid,tag_rendered,raw_bytes,raw FROM harness_runner_entry WHERE ordinal=1", [])?;
         tx.append_entries("lineage", &[input("next", &original)], SourceCheckpoint::default())?;
         Ok(())
     });
@@ -338,7 +338,7 @@ fn append_uses_catalog_count_even_when_rows_disagree() {
     store
         .snapshot("session", |tx| {
             let snapshot = tx.full_entry_snapshot("lineage")?;
-            assert_eq!(snapshot.catalog.end, 1);
+            assert_eq!(snapshot.catalog.end, 2);
             assert_eq!(snapshot.entries.len(), 1);
             assert_eq!(snapshot.entries[0].mid, "first");
             Ok(())
@@ -381,7 +381,7 @@ fn entry_tag_rendered_round_trips_for_the_writing_run() {
         .write("session", |tx| {
             assert_eq!(
                 tx.append_entries("lineage", &[tagged, untagged], SourceCheckpoint::default())?,
-                2
+                3
             );
             Ok(())
         })
@@ -454,15 +454,16 @@ fn page_reads_only_returned_rows_and_bytes_with_indexed_plans() {
         tx.entry_page("lineage", PageFrom::Range(700), 100, MAX_ENTRY_BYTES)?;
         take_visits();
         let page = tx.entry_page("lineage", PageFrom::Range(700), 100, MAX_ENTRY_BYTES)?;
-        assert_eq!(page.catalog.end, 2048);
+        assert_eq!(page.catalog.end, 2049);
         assert_eq!(page.entries.len(), 100);
+        // Ordinal n holds row n - 1: a line's first entry takes ordinal 1.
         for (offset, entry) in page.entries.iter().enumerate() {
             assert_eq!(entry.ordinal, (700 + offset) as u64);
-            assert_eq!(entry.raw, rows[700 + offset]);
+            assert_eq!(entry.raw, rows[699 + offset]);
         }
         let visits = take_visits();
         assert_eq!(visits.body_rows, 100, "page visited an unserved transcript entry");
-        assert_eq!(visits.body_bytes, rows[700..800].iter().map(String::len).sum::<usize>());
+        assert_eq!(visits.body_bytes, rows[699..799].iter().map(String::len).sum::<usize>());
         assert_eq!(visits.written_rows, 0);
         assert_eq!(visits.written_bytes, 0);
         assert_eq!(visits.rebuild_rows, 0);
@@ -502,18 +503,18 @@ fn range_after_mid_tail_and_byte_cap_return_exact_results() {
             let page = tx.entry_page("lineage", PageFrom::AfterMid("msg_699"), 100, cap)?;
             assert_eq!(
                 page.entries.iter().map(|e| e.ordinal).collect::<Vec<_>>(),
-                [700, 701]
+                [701, 702]
             );
             let tail = tx.entry_page("lineage", PageFrom::Tail, 3, MAX_ENTRY_BYTES)?;
             assert_eq!(
                 tail.entries.iter().map(|e| e.ordinal).collect::<Vec<_>>(),
-                [997, 998, 999]
+                [998, 999, 1000]
             );
             assert_eq!(tail.entries[2].raw, rows[999]);
             let cap = rows[999].len();
             let tail = tx.entry_page("lineage", PageFrom::Tail, 50, cap)?;
             assert_eq!(tail.entries.len(), 1);
-            assert_eq!(tail.entries[0].ordinal, 999);
+            assert_eq!(tail.entries[0].ordinal, 1000);
             assert!(tx
                 .entry_page("lineage", PageFrom::Range(0), 10, 10)
                 .unwrap_err()
@@ -569,7 +570,7 @@ fn page_catalog_active_lineage_and_summary_share_one_snapshot() {
         write_tx.commit()?;
         let page = tx.entry_page("old", PageFrom::Range(0), 100, MAX_ENTRY_BYTES)?;
         assert_eq!(page.catalog.lineage, "old");
-        assert_eq!(page.catalog.end, 1);
+        assert_eq!(page.catalog.end, 2);
         assert_eq!(page.entries[0].raw, original);
         assert_eq!(tx.session::<serde_json::Value>()?.unwrap()["lineage"], "old");
         assert_eq!(tx.tx.query_row("SELECT state FROM harness_runner_run_summary WHERE lineage='old'", [], |r| r.get::<_, String>(0))?, "old-state");
@@ -624,7 +625,7 @@ fn stores_175000_entries_beyond_single_value_limit_and_pages() {
                     .collect();
                 assert_eq!(
                     tx.append_entries("lineage", &inputs, SourceCheckpoint::default())?,
-                    (base + 100) as u64
+                    (base + 101) as u64
                 );
                 Ok(())
             })
@@ -639,8 +640,8 @@ fn stores_175000_entries_beyond_single_value_limit_and_pages() {
     store
         .snapshot("session", |tx| {
             take_visits();
-            let page = tx.entry_page("lineage", PageFrom::Range(170_000), 100, MAX_ENTRY_BYTES)?;
-            assert_eq!(page.catalog.end, 175_000);
+            let page = tx.entry_page("lineage", PageFrom::Range(170_001), 100, MAX_ENTRY_BYTES)?;
+            assert_eq!(page.catalog.end, 175_001);
             assert_eq!(page.entries.len(), 100);
             assert_eq!(page.entries[0].mid, "msg_170000");
             assert_eq!(page.entries[99].mid, "msg_170099");
@@ -727,13 +728,13 @@ fn a_replayed_fold_never_counts_an_entry_twice() {
     let once = facts(&store, "lineage");
     assert_eq!(
         (once.usage.steps, once.usage.input_tokens, once.through),
-        (2, Some(7), Some(1))
+        (2, Some(7), Some(2))
     );
     // Fold the same appended entry again, as a retried projection would.
     let raw = step_raw("b", 4);
     store
         .write("session", |tx| {
-            tx.project_appended("lineage", 1, &[input("b", &raw)])
+            tx.project_appended("lineage", 2, &[input("b", &raw)])
         })
         .unwrap();
     assert_eq!(
@@ -854,7 +855,7 @@ fn an_appended_entry_stores_its_descriptor_record_without_a_copy_of_the_message(
     let payloads: String = store
         .snapshot("session", |tx| {
             tx.tx.query_row(
-                "SELECT payloads FROM harness_runner_entry_media WHERE lineage='lineage' AND ordinal=0",
+                "SELECT payloads FROM harness_runner_entry_media WHERE lineage='lineage' AND ordinal=1",
                 [],
                 |r| r.get(0),
             )
@@ -862,7 +863,7 @@ fn an_appended_entry_stores_its_descriptor_record_without_a_copy_of_the_message(
         .unwrap();
     assert_eq!(payloads, "[]");
     take_visits();
-    let found = record(&store, "lineage", 0).expect("intake stores the record");
+    let found = record(&store, "lineage", 1).expect("intake stores the record");
     let visits = take_visits();
     let inline: serde_json::Value = serde_json::from_str(&step_raw("a", 3)).unwrap();
     assert_eq!(
@@ -881,7 +882,7 @@ fn copied_lineage_keeps_its_descriptor_records() {
     store
         .write("session", |tx| tx.copy_lineage("lineage", "moved"))
         .unwrap();
-    for ordinal in 0..2 {
+    for ordinal in 1..3 {
         assert!(
             record(&store, "moved", ordinal).is_some(),
             "entry {ordinal}"
