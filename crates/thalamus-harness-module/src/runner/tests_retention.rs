@@ -462,3 +462,61 @@ async fn expiry_erases_shim_journal_bodies() {
         "expired shim journal body remains: {remaining:?}"
     );
 }
+
+/// A store upgraded to llm-runner 0.8 lists the sessions it held, and the first start
+/// retires each one: its records are erased, it reads as deleted, and a send under the
+/// same id starts it fresh, above every history version it served. The listing comes
+/// from the namespace's own migration, run here over a store holding a session.
+#[tokio::test]
+async fn the_cutover_retires_every_session_from_before_0_8() {
+    let f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("before the switch", "old"))
+        .await
+        .unwrap();
+    f.host.answer(&f.host.only(), "answered", None);
+    f.observe(&owner().session_ref().unwrap()).await;
+    let key = owner().session_ref().unwrap();
+    let served = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    // As a store from before the switch: the cutover namespace not yet applied.
+    f.store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "DROP TABLE harness_runner_pre_0_8; DELETE FROM cortexkit_schema_version WHERE namespace='runner_contract';",
+            )
+        })
+        .unwrap();
+    super::store::contract::enable(&f.store).unwrap();
+    assert_eq!(
+        f.runner.store.pre_contract_sessions().unwrap(),
+        [key.clone()]
+    );
+    f.runner.cut_over().await.unwrap();
+    assert!(f.runner.store.pre_contract_sessions().unwrap().is_empty());
+    let session = f.runner.session(&key).unwrap().unwrap();
+    assert_eq!(session.ended_reason.as_deref(), Some("deleted"));
+    assert!(session.expired_at.is_some());
+    assert!(
+        f.call(&owner(), "run.status", json!({"run_id": first["run_id"]}))
+            .await
+            .is_err(),
+        "the retired run is still served"
+    );
+    // A send under the same id starts it fresh.
+    f.call(&owner(), "session.send", send("after the switch", "new"))
+        .await
+        .unwrap();
+    let head = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert!(
+        head["history_version"].as_u64() > served["history_version"].as_u64(),
+        "{head} against {served}"
+    );
+    assert_ne!(head["incarnation"], served["incarnation"]);
+    // A second start retires nothing more.
+    f.runner.cut_over().await.unwrap();
+    let session = f.runner.session(&key).unwrap().unwrap();
+    assert!(
+        session.expired_at.is_none(),
+        "the cutover retired a 0.8 session"
+    );
+}

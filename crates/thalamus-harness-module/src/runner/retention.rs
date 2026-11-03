@@ -74,6 +74,41 @@ impl Runner {
     }
 }
 
+impl Runner {
+    /// Retire every session the store held before this build moved to llm-runner 0.8,
+    /// once, before startup recovery can relaunch any of them. Their records number
+    /// messages from 0, and a session enters 0.8 only by moving in or starting fresh,
+    /// so each is retired through the explicit-deletion path: its runner records are
+    /// erased, its history-version floor rises past every version it served, and a
+    /// head's own database is kept for its move. A session retired here can be created
+    /// again under the same id. A failure leaves that session listed for the next start.
+    pub(super) async fn cut_over(&self) -> Result<(), Error> {
+        let pending = self.store.pre_contract_sessions()?;
+        for session_ref in pending {
+            let retired = match self.session(&session_ref)? {
+                Some(mut session) => {
+                    if session.expired_at.is_none() {
+                        session.ended_reason = Some("deleted".into());
+                        session.expired_at = Some(self.now());
+                    }
+                    self.expire(&session_ref, session).await
+                }
+                None => Ok(()),
+            };
+            match retired {
+                Ok(()) => {
+                    self.store.forget_pre_contract(&session_ref)?;
+                    tracing::info!(target: "runner", session = %session_ref, "retired a session from before llm-runner 0.8");
+                }
+                Err(error) => {
+                    tracing::warn!(target: "runner", session = %session_ref, reason = "cutover_retire_failed", error = %error, "a session from before llm-runner 0.8 stays listed for the next start");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// What a retired lifetime's removals-journal record names, in this order: the
 /// session, the lineage that was retired, when it expired (milliseconds) and why
 /// (`expired` or `deleted`). All four are needed to repeat the erase exactly on an

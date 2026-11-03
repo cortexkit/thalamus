@@ -583,6 +583,9 @@ impl Runner {
             .scan_needed = true;
         let runner = self.clone();
         async move {
+            if let Err(error) = runner.cut_over().await {
+                tracing::warn!(target: "runner", reason = "cutover_failed", error = %error, "sessions from before llm-runner 0.8 stay listed for the next start");
+            }
             if let Err(error) = runner.recover_pending().await {
                 tracing::warn!(target: "runner", reason = "recovery_scan_failed", error = %error, "startup recovery will retry from the watcher");
             }
