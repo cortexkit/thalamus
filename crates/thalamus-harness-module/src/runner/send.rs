@@ -1437,11 +1437,12 @@ impl Runner {
             client_message_id,
         };
         let interrupting = delivery == "interrupt" && active.is_some();
-        // A required plan change whose host restart failed: no prompt reaches the host,
-        // and the run ends `error`. A compaction Setup never blocks a send: without one
-        // the session runs uncompacted, or on the view it already applies.
+        // No prompt reaches the host, and the run ends `error`, when a required plan
+        // change's host restart failed, or when the plan names a compaction provider and
+        // the session has no view.
         let mut send = send;
-        let blocked = relaunch_failed.is_some();
+        let unmanaged = super::steps::compaction_unavailable(&session);
+        let blocked = relaunch_failed.is_some() || unmanaged.is_some();
         if blocked {
             send.prompt = None;
             send.delivery = if delivery.is_empty() {
@@ -1484,9 +1485,15 @@ impl Runner {
                 let mut run: RunRecord = tx.run(&run_id)?.expect("active run exists");
                 run.steers.push(send_id.clone());
                 tx.put_run(&run_id, &run)?;
-            } else if let Some(reason) = &relaunch_failed {
-                let class = cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
-                let error = cortexkit_role_llm_runner::run::RunError::new(class, reason.clone(), class);
+            } else if let Some(error) = relaunch_failed
+                .as_ref()
+                .map(|reason| {
+                    let class =
+                        cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
+                    cortexkit_role_llm_runner::run::RunError::new(class, reason.clone(), class)
+                })
+                .or_else(|| unmanaged.clone())
+            {
                 tx.put_run(
                     &run_id,
                     &RunRecord {

@@ -70,3 +70,43 @@ pub(crate) fn plan() -> Value {
 pub(crate) fn rendering_plan() -> Value {
     worker_plan()
 }
+
+/// A plan naming a compaction provider, with no view in place: the turn ends
+/// `compaction_unavailable` before any model call, and a step the host starts by itself
+/// (a person typing into an attached terminal) is refused too. Neither reaches the
+/// model with the host's unmanaged history.
+#[tokio::test]
+async fn a_compacting_plan_without_a_view_never_reaches_the_model() {
+    let f = fixture();
+    let mut params = send("hello there", "first");
+    params["plan"] = plan();
+    let reply = f.call(&owner(), "session.send", params).await.unwrap();
+    let run = f
+        .call(&owner(), "run.status", json!({"run_id": reply["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(run["state"], "error", "{run}");
+    assert_eq!(
+        run["error"]["provider_code"], "compaction_unavailable",
+        "{run}"
+    );
+    assert_eq!(run["error"]["provider"], "magic-context", "{run}");
+    let prompts = f
+        .host
+        .sessions
+        .lock()
+        .unwrap()
+        .values()
+        .map(|s| s.rows.len())
+        .sum::<usize>();
+    assert_eq!(prompts, 0, "a prompt reached the host");
+    use crate::bridge::shim::StepHook;
+    let steps = crate::runner::steps::Steps(Arc::downgrade(&f.runner));
+    assert_eq!(
+        steps
+            .hold(&owner().session_ref().unwrap())
+            .await
+            .unwrap_err(),
+        "compaction_unavailable"
+    );
+}

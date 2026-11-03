@@ -16,6 +16,15 @@ impl crate::bridge::shim::StepHook for Steps {
 
     async fn hold(&self, session_ref: &str) -> Result<crate::bridge::shim::View, &'static str> {
         let runner = self.0.upgrade().ok_or("runner_gone")?;
+        // A step the person types into the host reaches the model only through here.
+        let record: SessionRecord = runner
+            .session(session_ref)
+            .ok()
+            .flatten()
+            .ok_or(window::UNREADABLE)?;
+        if compaction_unavailable(&record).is_some() {
+            return Err(COMPACTION_UNAVAILABLE);
+        }
         let edits = runner
             .store
             .snapshot(session_ref, |tx| {
@@ -46,4 +55,28 @@ impl crate::bridge::shim::StepHook for Steps {
                 .insert(session_ref.to_owned(), (window, output));
         }
     }
+}
+
+/// Why a step or a turn ends before any model call when its plan names a compaction
+/// provider and no view is in place (compaction contract, Setup answers).
+pub(crate) const COMPACTION_UNAVAILABLE: &str = "compaction_unavailable";
+
+/// The run error a session's turn ends with instead of reaching the model, if its plan
+/// names a compaction provider and it has no view in place. Sending the host's whole
+/// history unmanaged could cost a moved session millions of tokens, so such a turn
+/// never runs: it ends `compaction_unavailable`, and the next send tries again.
+///
+/// This build calls no compaction provider yet, so a session whose plan names one
+/// never has a view.
+pub(crate) fn compaction_unavailable(
+    session: &SessionRecord,
+) -> Option<cortexkit_role_llm_runner::run::RunError> {
+    let provider = &session.compaction.as_ref()?.provider;
+    let mut error = cortexkit_role_llm_runner::run::RunError::new(
+        "compaction",
+        format!("no compaction view from {provider}"),
+        COMPACTION_UNAVAILABLE,
+    );
+    error.provider = Some(provider.clone());
+    Some(error)
 }
