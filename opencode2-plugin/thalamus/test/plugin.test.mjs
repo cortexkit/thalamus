@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DELIVERY_KEY, createThalamus, toolResult } from "../index.mjs";
+import { DELIVERY_KEY, createThalamus, setupWith, toolResult } from "../index.mjs";
 
 // A stand-in module endpoint: answers each route from `routes`, recording every call.
 function module(routes) {
@@ -15,14 +15,18 @@ function module(routes) {
   };
 }
 
-// A stand-in for the plugin context's tool registry.
+// A stand-in for one folder's plugin context: its tool registry and its hooks.
 function context() {
   const registered = new Map();
+  const hooks = new Map();
   let reloads = 0;
   return {
     registered,
+    hooks,
     get reloads() { return reloads; },
+    session: { async hook(name, callback) { hooks.set(name, callback); return { dispose: async () => {} }; } },
     tool: {
+      async hook(name, callback) { hooks.set(`tool.${name}`, callback); return { dispose: async () => {} }; },
       async transform(callback) {
         callback({
           get: (name) => registered.get(name),
@@ -36,31 +40,44 @@ function context() {
   };
 }
 
+const schema = { type: "object", properties: { path: { type: "string" } } };
 const plan = {
   managed: true,
   generation: 1,
   system_text: "You are the plan's agent.",
-  tools: [{ name: "board", description: "The board.", input_schema: { type: "object", properties: {} } }],
+  tools: [{ name: "board", description: "The board.", input_schema: schema }],
 };
 
-test("each request carries exactly the plan's system text and tools", async () => {
-  const endpoint = module({ "/oc2/surface": plan });
+test("a prompt registers the plan's tools once, top level", async () => {
   const ctx = context();
-  const thalamus = createThalamus({ call: endpoint.call });
-  const event = {
-    sessionID: "ses_1",
-    system: [{ type: "text", text: "OpenCode's own prompt" }],
-    tools: { board: { name: "board" }, shell: { name: "shell" } },
-  };
-  await thalamus.context(ctx, event);
-  assert.deepEqual(event.system, [{ type: "text", text: plan.system_text }]);
-  assert.deepEqual(Object.keys(event.tools), ["board"]);
+  const thalamus = createThalamus({ call: module({ "/oc2/surface": plan }).call });
+  const delivered = { sessionID: "ses_1", prompt: { text: "hi" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } };
+  await thalamus.prompt(ctx, delivered);
   assert.ok(ctx.registered.has("board"));
   assert.equal(ctx.registered.get("board").options.codemode, false);
   assert.equal(ctx.reloads, 1);
-  // The same definition isn't registered again on the next request.
-  await thalamus.context(ctx, { ...event, tools: {} });
+  await thalamus.prompt(ctx, delivered);
   assert.equal(ctx.reloads, 1);
+});
+
+test("each request carries exactly the plan's system text and its own tool definitions", async () => {
+  const thalamus = createThalamus({ call: module({ "/oc2/surface": plan }).call });
+  const event = {
+    sessionID: "ses_1",
+    system: [{ type: "text", text: "OpenCode's own prompt" }],
+    tools: { board: { description: "another session's board", input: {} }, execute: {}, shell: {} },
+  };
+  await thalamus.context(context(), event);
+  assert.deepEqual(event.system, [{ type: "text", text: plan.system_text }]);
+  assert.deepEqual(event.tools, { board: { description: "The board.", input: schema } });
+});
+
+test("a request missing a plan tool is refused, and the tool is registered for the next", async () => {
+  const ctx = context();
+  const thalamus = createThalamus({ call: module({ "/oc2/surface": plan }).call });
+  await assert.rejects(thalamus.context(ctx, { sessionID: "ses_1", tools: { execute: {} } }),
+    { code: "thalamus_plan_tools_unregistered" });
+  assert.ok(ctx.registered.has("board"));
 });
 
 test("a session the module doesn't host is refused", async () => {
@@ -71,7 +88,7 @@ test("a session the module doesn't host is refused", async () => {
 
 test("only the plan's tools run", async () => {
   const thalamus = createThalamus({ call: module({ "/oc2/surface": plan }).call });
-  await thalamus.context(context(), { sessionID: "ses_1", tools: {} });
+  await thalamus.context(context(), { sessionID: "ses_1", tools: { board: {} } });
   thalamus.gate({ sessionID: "ses_1", tool: "board" });
   assert.throws(() => thalamus.gate({ sessionID: "ses_1", tool: "shell" }), { code: "tool_not_selected" });
   assert.throws(() => thalamus.gate({ sessionID: "ses_2", tool: "board" }), { code: "tool_not_selected" });
@@ -83,26 +100,38 @@ test("an offered plan change is confirmed once applied", async () => {
     "/oc2/surface/confirm": { generation: 2 },
   });
   const thalamus = createThalamus({ call: endpoint.call });
-  await thalamus.context(context(), { sessionID: "ses_1", tools: {} });
+  await thalamus.context(context(), { sessionID: "ses_1", tools: { board: {} } });
   assert.deepEqual(endpoint.calls.at(-1),
     { path: "/oc2/surface/confirm", body: { session_id: "ses_1", generation: 2, verified: true } });
 });
 
 test("typed text passes the pre-user hooks; the runner's deliveries don't", async () => {
-  const endpoint = module({ "/oc2/pre_user": { blocks: ["[12:00] hello"] } });
+  const endpoint = module({ "/oc2/surface": plan, "/oc2/pre_user": { blocks: ["[12:00] hello"] } });
   const thalamus = createThalamus({ call: endpoint.call });
   const typed = { sessionID: "ses_1", prompt: { text: "hello" } };
-  await thalamus.prompt(typed);
+  await thalamus.prompt(context(), typed);
   assert.equal(typed.prompt.text, "[12:00] hello");
   const delivered = { sessionID: "ses_1", prompt: { text: "hi" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } };
-  await thalamus.prompt(delivered);
+  await thalamus.prompt(context(), delivered);
   assert.equal(delivered.prompt.text, "hi");
-  assert.equal(endpoint.calls.length, 1);
+  assert.equal(endpoint.calls.filter((call) => call.path === "/oc2/pre_user").length, 1);
 });
 
 test("a hook planned to refuse refuses the typed message", async () => {
-  const thalamus = createThalamus({ call: module({ "/oc2/pre_user": { refused: "pre_user_unavailable" } }).call });
-  await assert.rejects(thalamus.prompt({ sessionID: "ses_1", prompt: { text: "x" } }), { code: "pre_user_unavailable" });
+  const thalamus = createThalamus({
+    call: module({ "/oc2/surface": plan, "/oc2/pre_user": { refused: "pre_user_unavailable" } }).call,
+  });
+  await assert.rejects(thalamus.prompt(context(), { sessionID: "ses_1", prompt: { text: "x" } }),
+    { code: "pre_user_unavailable" });
+});
+
+test("a folder whose plugin can't reach the module refuses every request", async () => {
+  const ctx = context();
+  await Promise.all(setupWith(ctx, () => { throw Object.assign(new Error("x"), { code: "invalid_launch_settings" }); }));
+  for (const name of ["context", "prompt", "title", "generate"]) assert.ok(ctx.hooks.has(name), name);
+  assert.throws(() => ctx.hooks.get("context")({ sessionID: "ses_1", tools: {} }), { code: "invalid_launch_settings" });
+  assert.throws(() => ctx.hooks.get("tool.execute.before")({ sessionID: "ses_1", tool: "board" }),
+    { code: "invalid_launch_settings" });
 });
 
 test("tool results take OpenCode 2's content shape", () => {

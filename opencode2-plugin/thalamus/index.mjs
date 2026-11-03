@@ -25,6 +25,10 @@ function failure(code) {
   return Object.assign(new Error(code), { code });
 }
 
+// OpenCode 2 runs a plugin's setup once per project folder, but the token pipe can be
+// read only once, so every copy of the plugin in the process shares one read.
+const LINK = Symbol.for("thalamus.opencode2.link");
+
 // The token is read once per process and its descriptor closed, so no tool started
 // later inherits it.
 export function readToken(fd) {
@@ -48,12 +52,16 @@ export function readToken(fd) {
 }
 
 export function linkFromEnv(env) {
+  const shared = globalThis[LINK];
+  if (shared) return shared;
   const url = env.THALAMUS_BRIDGE_URL;
   const fd = Number(env.THALAMUS_BRIDGE_TOKEN_FD);
   if (typeof url !== "string" || !/^http:\/\/127\.0\.0\.1:\d+$/.test(url) || !Number.isSafeInteger(fd)) {
     throw failure("invalid_launch_settings");
   }
-  return { url, token: readToken(fd) };
+  const link = Object.freeze({ url, token: readToken(fd) });
+  globalThis[LINK] = link;
+  return link;
 }
 
 export function createClient(link, fetchImpl = fetch) {
@@ -161,17 +169,40 @@ export function createThalamus({ call, onError = (error) => process.stderr.write
     await ctx.tool.reload();
   }
 
-  // Each model request of a hosted session carries exactly its plan's system text and
-  // tools. A session the module doesn't host is refused: this server serves none.
-  async function context(ctx, event) {
-    const surface = await call("/oc2/surface", { session_id: event.sessionID });
+  // The session's surface: its plan's system text and tools. A session the module
+  // doesn't host is refused: this server serves none.
+  async function surfaceOf(sessionID) {
+    const surface = await call("/oc2/surface", { session_id: sessionID });
     if (surface?.managed !== true) throw failure("thalamus_session_not_hosted");
     const tools = Array.isArray(surface.tools) ? surface.tools.filter((tool) => typeof tool?.name === "string") : [];
-    await ensure(ctx, tools);
-    const names = new Set(tools.map((tool) => tool.name));
+    return { ...surface, tools };
+  }
+
+  // A request's tool list is fixed before its `context` hook runs, so the session's plan
+  // tools are registered when each prompt is admitted, ahead of the run's requests.
+  async function admit(ctx, sessionID) {
+    await ensure(ctx, (await surfaceOf(sessionID)).tools);
+  }
+
+  // Each model request of a hosted session carries exactly its plan's system text and
+  // tools, with this session's own definitions: OpenCode keeps one definition per name for
+  // every session in the folder, and the request takes the definitions the hook leaves.
+  async function context(ctx, event) {
+    const surface = await surfaceOf(event.sessionID);
+    const names = new Set(surface.tools.map((tool) => tool.name));
     allowed.set(event.sessionID, names);
+    const offered = event.tools ?? {};
+    const missing = surface.tools.filter((tool) => !offered[tool.name]);
+    if (missing.length) {
+      // Registered now for the next request; this one can't carry them.
+      await ensure(ctx, surface.tools);
+      throw failure("thalamus_plan_tools_unregistered");
+    }
     if (typeof surface.system_text === "string") event.system = [{ type: "text", text: surface.system_text }];
-    event.tools = Object.fromEntries(Object.entries(event.tools ?? {}).filter(([name]) => names.has(name)));
+    event.tools = Object.fromEntries(surface.tools.map((tool) => [tool.name, {
+      description: typeof tool.description === "string" ? tool.description : "",
+      input: structuredClone(inputSchema(tool)),
+    }]));
     if (surface.install === true) {
       const answer = await call("/oc2/surface/confirm",
         { session_id: event.sessionID, generation: surface.generation, verified: true });
@@ -185,9 +216,11 @@ export function createThalamus({ call, onError = (error) => process.stderr.write
     if (!names || !names.has(event?.tool)) throw failure("tool_not_selected");
   }
 
-  // Text the person typed into an attached terminal passes the session's pre-user hooks
-  // before OpenCode stores it. The runner's own deliveries passed them when written.
-  async function prompt(event) {
+  // Every prompt registers the session's plan tools first. Text the person typed into an
+  // attached terminal then passes the session's pre-user hooks before OpenCode stores it;
+  // the runner's own deliveries passed them when written.
+  async function prompt(ctx, event) {
+    await admit(ctx, event.sessionID);
     if (event?.metadata?.[DELIVERY_KEY]) return;
     const text = event?.prompt?.text;
     if (typeof text !== "string") return;
@@ -209,17 +242,35 @@ export function createThalamus({ call, onError = (error) => process.stderr.write
   return { context, gate, prompt, ensure };
 }
 
+// The plugin for one project folder. Its hooks are registered before anything that can
+// fail: if setup threw first, OpenCode would skip the plugin for the folder and send its
+// requests unmanaged. When the module can't be reached, every hook refuses instead.
+export function setupWith(ctx, makeCall) {
+  let thalamus;
+  let broken;
+  try {
+    thalamus = createThalamus({ call: makeCall() });
+  } catch (error) {
+    broken = failure(error?.code ?? "thalamus_unavailable");
+  }
+  const ready = () => {
+    if (broken) throw broken;
+    return thalamus;
+  };
+  return [
+    ctx.session.hook("context", (event) => ready().context(ctx, event)),
+    ctx.session.hook("prompt", (event) => ready().prompt(ctx, event)),
+    ctx.tool.hook("execute.before", (event) => ready().gate(event)),
+    // Auxiliary model requests have no plan: a title or summary run would send the
+    // session's history under OpenCode's own system text and tools.
+    ...["title", "generate"].map((kind) =>
+      ctx.session.hook(kind, () => { throw failure(`thalamus_${kind}_refused`); })),
+  ];
+}
+
 export default {
   id: "thalamus",
   async setup(ctx) {
-    const thalamus = createThalamus({ call: createClient(linkFromEnv(process.env)) });
-    await ctx.session.hook("context", (event) => thalamus.context(ctx, event));
-    await ctx.session.hook("prompt", (event) => thalamus.prompt(event));
-    await ctx.tool.hook("execute.before", (event) => thalamus.gate(event));
-    // Auxiliary model requests have no plan: a title or summary run would send the
-    // session's history under OpenCode's own system text and tools.
-    for (const kind of ["title", "generate"]) {
-      await ctx.session.hook(kind, () => { throw failure(`thalamus_${kind}_refused`); });
-    }
+    await Promise.all(setupWith(ctx, () => createClient(linkFromEnv(process.env))));
   },
 };
