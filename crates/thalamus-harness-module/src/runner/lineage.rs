@@ -599,10 +599,6 @@ impl Runner {
     /// session's history-version floor is raised past every version it served, so a
     /// session that comes back under the same id never reuses one.
     pub(super) fn erase_compaction(&self, session_ref: &str, served: u64) -> bool {
-        self.window_inputs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(session_ref);
         self.resync_windows
             .lock()
             .unwrap_or_else(|p| p.into_inner())

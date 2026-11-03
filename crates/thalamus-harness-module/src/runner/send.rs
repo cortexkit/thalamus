@@ -1104,12 +1104,6 @@ impl Runner {
                 Ok(())
             })?;
             self.publish_billing(None)?;
-            if let Err(failure) = self
-                .ensure_setup_guarded(session_ref, &mut session, guard)
-                .await?
-            {
-                tracing::warn!(target: "runner", reason = "head_setup_failed", code = %failure.code, "head Setup failed at host start; the next step retries it");
-            }
             return Ok(json!({"started": true}));
         }
         self.accept(
@@ -1320,13 +1314,6 @@ impl Runner {
             }
             session.last_activity = self.now();
         }
-        if !first {
-            self.retry_refused_setup(session_ref, &mut session)?;
-        }
-        let setup_failed = self
-            .ensure_setup_guarded(session_ref, &mut session, guard)
-            .await?
-            .err();
         // A required plan change whose host restart failed at this boundary: nothing runs
         // on the old definitions, so this send's run ends `error` with
         // `host_relaunch_failed`, and the change stays pending for the next boundary.
@@ -1450,11 +1437,11 @@ impl Runner {
             client_message_id,
         };
         let interrupting = delivery == "interrupt" && active.is_some();
-        // Setup runs before the session's first model call, and again on every send
-        // until an answer is recorded. Without one no prompt reaches the host: the run
-        // ends `error` with the provider's code.
+        // A required plan change whose host restart failed: no prompt reaches the host,
+        // and the run ends `error`. A compaction Setup never blocks a send: without one
+        // the session runs uncompacted, or on the view it already applies.
         let mut send = send;
-        let blocked = setup_failed.is_some() || relaunch_failed.is_some();
+        let blocked = relaunch_failed.is_some();
         if blocked {
             send.prompt = None;
             send.delivery = if delivery.is_empty() {
@@ -1497,49 +1484,6 @@ impl Runner {
                 let mut run: RunRecord = tx.run(&run_id)?.expect("active run exists");
                 run.steers.push(send_id.clone());
                 tx.put_run(&run_id, &run)?;
-            } else if let Some(failure) = &setup_failed {
-                let mut error = cortexkit_role_llm_runner::run::RunError::new(
-                    "compaction",
-                    failure.reason.clone(),
-                    failure.code.clone(),
-                );
-                if let Some(detail) = &failure.provider_code {
-                    error = error.with_provider_detail_code(detail.clone());
-                }
-                // Name the provider that failed Setup and its own reason, beside the
-                // role code, so a consumer can tell which module to fix and why.
-                error.provider = session
-                    .compaction
-                    .as_ref()
-                    .map(|c| c.provider.clone());
-                error.reason = Some(failure.reason.clone());
-                tx.put_run(
-                    &run_id,
-                    &RunRecord {
-                        held_calls: Vec::new(),
-                        tag_rendered: session.render_tags,
-                        directives: directives.clone().unwrap_or_default(),
-                        run_id: run_id.clone(),
-                        lineage: session.lineage.clone(),
-                        send_id: send_id.clone(),
-                        state: "error".into(),
-                        reason: None,
-                        error: Some(serde_json::to_value(error).expect("run error is JSON")),
-                        end_detail: None,
-                        context_ceiling: None,
-                        calls: vec![],
-                        call_cursors: BTreeMap::new(),
-                        calls_lineage_changed: false,
-                        start_message: None,
-                        steers: vec![],
-                        cancel_requested: false,
-                        started_at: None,
-                        ended_at: Some(now),
-                        structured_output: None,
-                        rich_ui: None,
-                    },
-                )?;
-                tx.event(json!({"event": "run_ended", "run_id": run_id, "state": "error"}));
             } else if let Some(reason) = &relaunch_failed {
                 let class = cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
                 let error = cortexkit_role_llm_runner::run::RunError::new(class, reason.clone(), class);

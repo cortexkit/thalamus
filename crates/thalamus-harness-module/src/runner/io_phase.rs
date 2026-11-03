@@ -105,7 +105,7 @@ impl Runner {
         let after = self.io_version(reference)?;
         let changed = match scope {
             Scope::Window => after != before,
-            Scope::Setup => after.session != before.session || after.applied != before.applied,
+            Scope::Setup => after.session != before.session,
             Scope::Host => after.session != before.session,
         };
         if changed {
