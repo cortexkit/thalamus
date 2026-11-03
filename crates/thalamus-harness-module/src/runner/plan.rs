@@ -526,8 +526,16 @@ pub async fn fetch(
             )
             .await
             {
-                Ok(answer) => answer.map_err(|e| failure(&e)),
-                Err(_) => Err(("timeout", None)),
+                Ok(answer) => answer.map_err(|error| {
+                    // The refusal names only the provider and a reason class; the
+                    // underlying error goes to the log so a refused start can be traced.
+                    tracing::warn!(target: "thalamus-harness.runner", module, scope = %scope.scope_ref, ?error, "a plan item's catalog fetch failed");
+                    failure(&error)
+                }),
+                Err(_) => {
+                    tracing::warn!(target: "thalamus-harness.runner", module, scope = %scope.scope_ref, "a plan item's catalog fetch ran past the admission deadline");
+                    Err(("timeout", None))
+                }
             }
         }
     };
