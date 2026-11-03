@@ -38,7 +38,7 @@ fn head_plan(compaction: bool, render_tags: bool, senders: bool) -> Value {
     ))
     .unwrap();
     if compaction {
-        plan["compaction_item"] = json!({"provider":"magic-context"});
+        plan["compaction_item"] = json!({"provider":"magic-context","preset":"head"});
     }
     if render_tags {
         plan["render_tags"] = json!(true);

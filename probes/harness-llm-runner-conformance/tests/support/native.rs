@@ -67,7 +67,9 @@ async fn append_unattributed(api: &HostApi) -> Result<AttributionFixture, Harnes
     let after = after
         .as_array()
         .ok_or_else(|| error("native messages are not an array"))?;
-    let ordinal = before.len() as u64;
+    // Ordinals count from 1, and this fixture's session holds no compaction pair, so the
+    // new message is entry `before.len() + 1`.
+    let ordinal = before.len() as u64 + 1;
     if after.len() != before.len() + 1
         || after[before.len()]["info"]["id"] != written["info"]["id"]
         || written["parts"][0]["text"] != marker

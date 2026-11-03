@@ -471,7 +471,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64f7de0690d84f63c1a830c8dedf99bc609cc3831589f13eedf8a7904dfcd7d3"
 dependencies = [
  "cortexkit-rich-ui-syntax",
- "cortexkit-role-tool-provider 0.15.0",
+ "cortexkit-role-tool-provider",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -510,20 +510,6 @@ dependencies = [
  "serde_json",
  "subc-protocol",
  "url",
-]
-
-[[package]]
-name = "cortexkit-role-tool-provider"
-version = "0.14.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b95ff0bf302237d110aba060076a12817712c59f9d9ce9536e38af0646af6b0"
-dependencies = [
- "cortexkit-role-tool-display",
- "serde",
- "serde_jcs",
- "serde_json",
- "sha2",
- "subc-protocol",
 ]
 
 [[package]]
@@ -2372,7 +2358,7 @@ dependencies = [
  "cortexkit-role-llm-runner 0.8.1",
  "cortexkit-role-routing",
  "cortexkit-role-step-transform-provider",
- "cortexkit-role-tool-provider 0.14.4",
+ "cortexkit-role-tool-provider",
  "cortexkit-store",
  "cortexkit-store-types",
  "cortexkit-test-support",
@@ -2504,7 +2490,7 @@ dependencies = [
  "cortexkit-paths",
  "cortexkit-role-compaction-provider",
  "cortexkit-role-llm-runner 0.7.48",
- "cortexkit-role-tool-provider 0.14.4",
+ "cortexkit-role-tool-provider",
  "cortexkit-store",
  "cortexkit-store-types",
  "cortexkit-test-support",

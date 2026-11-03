@@ -220,6 +220,55 @@ fn held_reason<'a>(tool: &CatalogTool, reply: &'a Value) -> Option<&'a str> {
         .as_str()
         .filter(|_| tool.result_format == Some(ResultFormat::ToolResultV1))
 }
+/// Text that replaces a refusal's message over tool-provider's 64 KiB limit. Unlike a
+/// result's size error, it doesn't say the tool ran: a refusal claims no execution.
+const REFUSAL_DISCARDED: &str = "The tool call was refused, and the refusal's message exceeded 64 KiB and was discarded. The call must not be repeated just to see the message.";
+
+/// A provider's answer as the model may see it, under tool-provider's 64 KiB limit
+/// (`result::MAX_MODEL_VISIBLE_BYTES`, inclusive). The size is measured on the body as
+/// the provider returned it, before any rendering, with the measure its negotiated
+/// format names. An oversized result is discarded whole and the call ends as a
+/// `tool_result_too_large` error, carrying the measured bytes and the limit, whose text
+/// says the tool ran and must not be run again just to see the output. An oversized
+/// refusal keeps its code and only its message is replaced. Nothing is shortened and the
+/// call is never sent again.
+fn bounded(tool: &CatalogTool, outcome: Outcome) -> Outcome {
+    use cortexkit_role_llm_runner::tool_result_limit as limit;
+    use cortexkit_role_tool_provider::result;
+    match outcome {
+        Outcome::Completed { result: reply } => {
+            let body = reply.get("result").unwrap_or(&reply);
+            let decoded = (tool.result_format == Some(ResultFormat::ToolResultV1))
+                .then(|| serde_json::from_value::<result::ToolResult>(body.clone()).ok())
+                .flatten();
+            let bytes = match &decoded {
+                Some(decoded) => result::model_visible_bytes(decoded),
+                None => result::legacy_model_visible_bytes(body),
+            };
+            if bytes <= limit::MAX_MODEL_VISIBLE_BYTES {
+                return Outcome::Completed { result: reply };
+            }
+            Outcome::ProviderError {
+                code: cortexkit_role_llm_runner::errors::tool_result_reasons::TOOL_RESULT_TOO_LARGE
+                    .into(),
+                message: limit::OUTPUT_DISCARDED.into(),
+                detail: serde_json::to_value(limit::SizeError::new(bytes))
+                    .expect("a size error is JSON"),
+            }
+        }
+        Outcome::ProviderError {
+            code,
+            message,
+            detail,
+        } if limit::refusal_oversized(&message) => Outcome::ProviderError {
+            code,
+            message: REFUSAL_DISCARDED.into(),
+            detail,
+        },
+        other => other,
+    }
+}
+
 #[async_trait]
 impl Provider for SubcProvider {
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
@@ -1011,7 +1060,8 @@ impl OwnerLane {
             .unwrap_or_else(|p| p.into_inner())
             .remove(call_id);
         self.calls.lock().await.remove(call_id);
-        outcome
+        // A held call is measured on its late result, the payload the model sees.
+        bounded(tool, outcome)
     }
     pub async fn cancel(&self, call_id: &str) {
         if let Some(tx) = self.calls.lock().await.remove(call_id) {

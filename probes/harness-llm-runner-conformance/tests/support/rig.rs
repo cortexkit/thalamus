@@ -7,7 +7,7 @@ use cortexkit_role_harness::{
 };
 use cortexkit_role_llm_runner_conformance::{
     Capability, LlmRunnerSubject, ModelRequestObservation, RunnerRoute as _, Script, ScriptedPart,
-    ScriptedTurn, ToolResultObservation,
+    ScriptedTurn, ToolResultLimitObservation, ToolResultObservation,
 };
 use cortexkit_test_support::ckdev_binary;
 use serde_json::{json, Map, Value};
@@ -1136,6 +1136,33 @@ impl LlmRunnerSubject for Subject {
             "completed" | "error" => Some(ToolResultObservation::new(true, "")),
             _ => None,
         }
+    }
+    fn oversized_tool_result(
+        &self,
+        message: &Value,
+        tool_call_id: &str,
+    ) -> Option<ToolResultLimitObservation> {
+        // OpenCode stores a call whose result the module discarded for size as an
+        // `error` tool part. Its error text is the module's outcome as JSON:
+        // `{"outcome":"provider_error","code":"tool_result_too_large","message":…,
+        // "detail":{"reason","bytes","limit"}}`, and the model reads that same text.
+        let part = message["parts"]
+            .as_array()?
+            .iter()
+            .find(|p| p["type"] == "tool" && p["callID"] == tool_call_id)?;
+        if part["state"]["status"] != "error" {
+            return None;
+        }
+        let text = part["state"]["error"].as_str()?;
+        let outcome: Value = serde_json::from_str(text).ok()?;
+        let detail = &outcome["detail"];
+        Some(ToolResultLimitObservation::new(
+            detail["reason"].as_str()?,
+            detail["bytes"].as_u64()?,
+            detail["limit"].as_u64()?,
+            text,
+            true,
+        ))
     }
     async fn tool_invocations(&self, arguments: &Value) -> usize {
         self.model
