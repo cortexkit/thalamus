@@ -1138,7 +1138,7 @@ impl Runner {
         }
         let refusal_error = refusal.filter(|_| refusal_live).map(|refusal| {
             // A step refused because the provider manages no view of the session ends
-            // its run as the compaction contract names it (W1.3a).
+            // its run `error` with `compaction_unavailable`.
             let error = (refusal.reason == super::steps::COMPACTION_UNAVAILABLE)
                 .then(|| super::steps::compaction_unavailable(&session))
                 .flatten()

@@ -360,8 +360,8 @@ async fn real_opencode2_sessions_each_get_their_own_plan_tools() {
 }
 
 /// A session whose plan names a compaction provider. Its first model request waits for
-/// Setup and goes out with no view (a session's first request rides only when it
-/// wouldn't fit). The provider then reads the session and hands a view over on its own
+/// Setup and goes out with no view: a session's first request asks the provider for a
+/// view first (a ride) only when it wouldn't fit. The provider then reads the session and hands a view over on its own
 /// `compaction-runner/v1` route, which only it may call; the next request renders from
 /// that view (a summary inserted at the start), and each turn's writes reach the
 /// provider in notices.

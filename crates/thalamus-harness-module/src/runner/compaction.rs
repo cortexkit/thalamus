@@ -32,8 +32,10 @@ pub(crate) const COMPACTION_RUNNER_OPS: [&str; 3] = [
 /// hosts' Anthropic accounts use.
 const CACHE_TTL_MS: u64 = 5 * 60_000;
 
-/// What the runner remembers of a session's previous model request, for ride detection.
-/// Memory only: after a restart the first step counts the cache as cold (RD3).
+/// What the runner remembers of a session's previous model request. Before each request
+/// it decides whether to ask the provider for a fresh view first (a ride): when the cache
+/// expired, the model or the tools and system text changed, or the request wouldn't fit.
+/// Memory only: after a restart the first request counts the cache as cold.
 #[derive(Clone)]
 struct LastRequest {
     at_ms: u64,

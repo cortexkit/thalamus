@@ -951,7 +951,8 @@ pub(crate) struct Compacting {
     pub(crate) sessions: crate::neutral::session::Compaction,
     pub(crate) routes: Arc<dyn crate::neutral::route::SessionRoutes>,
     pub(crate) modules: Arc<dyn crate::compaction::client::ModuleRoutes>,
-    /// Each session's previous model request, for ride detection.
+    /// Each session's previous model request: what decides whether the next one asks the
+    /// provider for a fresh view first (a ride, `compaction.ride`).
     pub(crate) last_requests: compaction::LastRequests,
 }
 

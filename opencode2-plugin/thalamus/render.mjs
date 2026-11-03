@@ -1,5 +1,6 @@
-// Render a model request of an OpenCode 2 session from a compaction view's render plan
-// (`cortexkit-role-compaction`, whose CONTRACT.md names its rules by id; this is W6.3).
+// Render a model request of an OpenCode 2 session from a compaction view's render plan:
+// the provider's edits over the session, resolved by the module into what each message
+// keeps (`cortexkit-role-compaction`, the crate whose CONTRACT.md defines views).
 // The module sends the plan as data (its `neutral::plan::HostPlan`): `items` in render
 // order, `drop` (by message id, the contract parts a kept message leaves out),
 // `through` (the newest entry the plan covers) and `last_tag`.
@@ -227,9 +228,10 @@ function inserted(item) {
 }
 
 // The request's messages rendered from `plan`. `rows` are the session's stored rows the
-// request was built from (OpenCode's session context), `clean` cleans a reply of the
-// model's own tag notation (the view library's `clean_reply`, contract W4.6). Rows up to
-// `through` that no item names are left out; newer rows go out as OpenCode built them.
+// request was built from (OpenCode's session context), and `clean` removes from a reply
+// the `§N§` numbers the model wrote into it itself (the view library's `clean_reply`).
+// Rows up to `through` that no item names are left out; newer rows go out as OpenCode
+// built them.
 export function renderWithPlan(messages, rows, plan, clean) {
   const traced = trace(messages, rows);
   const position = new Map(rows.map((row, index) => [row.id, index]));
