@@ -39,16 +39,30 @@ function assistantSent(message) {
   return aborted && parts(message).some((part) => part?.type !== "step-start" && part?.type !== "reasoning");
 }
 
+// The ids of the user messages that open a compaction pair whose summary completed: with
+// their summaries, these are the host's marker and not transcript entries (W4.2).
+export function completedOpeners(messages) {
+  return new Set(
+    messages.filter((message) => completedSummary(message?.info)).map((message) => message.info.parentID),
+  );
+}
+
+// Whether a message is a transcript entry (W4.2): every message but the two rows of a
+// compaction pair whose summary completed. A dead step and an unfinished pair are
+// entries, with no numbered parts.
+export function isEntry(message, openers) {
+  const info = message?.info ?? {};
+  if (completedSummary(info)) return false;
+  return !(openers.has(info.id) && parts(message).some((part) => part?.type === "compaction"));
+}
+
 // For each message, in order, the ids of its parts that take a number, in host order.
 // A message that isn't an entry, or holds no numbered part, gets an empty list.
 export function numberedPartIds(messages) {
-  const completed = new Set(
-    messages.filter((message) => completedSummary(message?.info)).map((message) => message.info.parentID),
-  );
+  const completed = completedOpeners(messages);
   return messages.map((message) => {
     const info = message?.info ?? {};
-    if (completedSummary(info)) return [];
-    if (completed.has(info.id) && parts(message).some((part) => part?.type === "compaction")) return [];
+    if (!isEntry(message, completed)) return [];
     if (info.role === "user") return parts(message).filter(userNumbered).map((part) => part.id);
     if (info.role !== "assistant" || !assistantSent(message)) return [];
     return parts(message).filter(assistantNumbered).map((part) => part.id);

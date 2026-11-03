@@ -6,6 +6,7 @@ import { createCost } from "./cost.mjs";
 import { numberParts as defaultNumberParts, exposeModelText as defaultExposeModelText } from "./tags.mjs";
 import { requestModel } from "./rides.mjs";
 import { stampRender } from "./queue.mjs";
+import { completedOpeners, isEntry } from "./numbered.mjs";
 
 // A dead step: an assistant with no parts, never completed and never marked with an
 // error. The running step's own assistant is created after the step loads its messages
@@ -16,18 +17,13 @@ const deadStep = (message) => message?.info?.role === "assistant" && Array.isArr
 // A dead step never changes again, so it must not hold back the messages after it.
 const finished = (message) => message?.info?.role === "user" || typeof message?.info?.time?.completed === "number" || message?.info?.error != null || deadStep(message);
 const midOf = (message) => message?.info?.id;
-// A counted message (llm-runner §4.8, OpenCode 1): every row except a finished
-// compaction summary (`summary` true or 1 with `finish: "stop"`), a message whose
-// every part is a `compaction` part, and a dead step, which OpenCode never sends to the
-// model (`message-v2.ts`, `toModelMessages`). The runner never stores, orders, numbers or
-// serves an uncounted row.
-export const counted = (message) => {
-  const info = message?.info ?? {};
-  if ((info.summary === true || info.summary === 1) && info.finish === "stop") return false;
-  if (deadStep(message)) return false;
-  const parts = message?.parts;
-  return !(Array.isArray(parts) && parts.length > 0 && parts.every((part) => part?.type === "compaction"));
-};
+// A counted message is a transcript entry (compaction contract W4.2, the rule llm-runner
+// 0.8 numbers by): every row but the two rows of a compaction pair whose summary
+// completed, which are the host's marker. A dead step and an unfinished pair count,
+// with no numbered parts. `openers` names the completed pairs' opening user messages,
+// found over the step's whole message list. The runner never stores, orders, numbers
+// or serves an uncounted row.
+export const counted = (message, openers = new Set()) => isEntry(message, openers);
 const lastPart = (message) => message?.parts?.at(-1)?.id ?? null;
 const invalid = () => Object.assign(new Error("invalid_window"), { code: "invalid_window" });
 const bytes = (text) => Buffer.byteLength(text ?? "");
@@ -64,6 +60,9 @@ function frozenMap(value) {
 }
 
 export function createWindow({ initial, numberParts = defaultNumberParts, exposeModelText = defaultExposeModelText, cost = createCost(), persist = () => {}, resync = () => {}, synchronize } = {}) {
+  // The opening user messages of the completed compaction pairs in the step's messages.
+  let openers = new Set();
+  const countedHere = (message) => counted(message, openers);
   if (typeof numberParts !== "function") throw invalid();
   const hash = (message, of = digest) => { cost.digested.increment(); return of(message); };
   let ordinals = ordinalMap(initial?.ordinals);
@@ -161,7 +160,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     for (const message of messages) {
       const mid = midOf(message), positions = [], fresh = [];
       let landingIndex = 0;
-      if (!counted(message)) {
+      if (!countedHere(message)) {
         slots.set(mid, message.parts.map(() => -1));
         landingSlots.set(mid, fresh);
         continue;
@@ -282,7 +281,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       for (let index = through; index >= 0; index--) {
         while (owned >= 0 && ownedRanges[owned][0] > ordinal) owned--;
         while (owned >= 0 && ordinal >= ownedRanges[owned][0] && ordinal < ownedRanges[owned][1]) { ordinal = ownedRanges[owned--][0] - 1; }
-        if (!hiddenMarker(source[index], state) && counted(source[index]) && !state.compiled.removedMessages.has(midOf(source[index])) && ordinal >= state.first_ordinal) {
+        if (!hiddenMarker(source[index], state) && countedHere(source[index]) && !state.compiled.removedMessages.has(midOf(source[index])) && ordinal >= state.first_ordinal) {
           const mid = midOf(source[index]);
           if (map.has(mid)) ordinal = map.get(mid);
           else map.set(mid, ordinal);
@@ -312,7 +311,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
       if (!finished(message)) break;
       positions.set(midOf(message), raw.length);
       raw.push(message);
-      if (current.cut && !current.cut.first_mid && !hiddenMarker(message, current) && counted(message)) {
+      if (current.cut && !current.cut.first_mid && !hiddenMarker(message, current) && countedHere(message)) {
         current.cut = { ...current.cut, first_mid: midOf(message) };
         inferredCut = true;
       }
@@ -368,7 +367,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
     const added = [];
     for (const message of messages) {
       const mid = midOf(message);
-      if (hiddenMarker(message, current) || !counted(message) || current.compiled.removedMessages.has(mid) || ordinals.has(mid) || entries.has(mid)) continue;
+      if (hiddenMarker(message, current) || !countedHere(message) || current.compiled.removedMessages.has(mid) || ordinals.has(mid) || entries.has(mid)) continue;
       const entry = { mid, message, tag_rendered: tagRendered.get(mid), tags: tags.get(mid) ?? [] };
       entries.set(mid, entry);
       unacknowledged.push(entry);
@@ -530,6 +529,7 @@ export function createWindow({ initial, numberParts = defaultNumberParts, expose
   // rebuild detector then sees the newest user's model, never a task assistant's.
   function prepare(messages) {
     if (deleted || !Array.isArray(messages)) throw invalid();
+    openers = completedOpeners(messages);
     if (pending) swapPending();
     let reason = started ? check(messages) : null;
     const rebuild = !started || !!reason;

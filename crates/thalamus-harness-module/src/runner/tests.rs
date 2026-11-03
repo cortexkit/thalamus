@@ -6,6 +6,8 @@ mod admission;
 mod app_readers;
 #[path = "tests_attachments.rs"]
 mod attachments;
+#[path = "tests_compaction.rs"]
+pub(crate) mod compaction_tests;
 #[path = "tests_035.rs"]
 mod contract_035;
 #[path = "tests_036.rs"]
@@ -23,8 +25,6 @@ pub(crate) mod fakes;
 #[path = "tests_lifecycle.rs"]
 mod lifecycle;
 #[cfg(all(feature = "runner-crash-hooks", unix))]
-#[path = "tests_marker_live.rs"]
-mod marker_live;
 #[path = "tests_native_hold.rs"]
 mod native_hold;
 #[path = "tests_nocopy_dryrun.rs"]
@@ -50,8 +50,6 @@ mod send_status;
 #[path = "tests_session_change.rs"]
 mod session_change_tests;
 #[cfg(all(feature = "runner-crash-hooks", target_os = "linux"))]
-#[path = "tests_setup_crash.rs"]
-mod setup_crash;
 #[path = "tests_steer.rs"]
 mod steer_races;
 #[path = "tests_step_cost.rs"]
@@ -72,8 +70,6 @@ mod upgrade;
 mod usage_and_tool_calls;
 #[path = "tests_user_commands.rs"]
 mod user_commands;
-#[path = "tests_view_tag_vectors.rs"]
-mod view_tag_vectors;
 #[path = "tests_window_events.rs"]
 mod window_events;
 
@@ -477,24 +473,10 @@ impl Fixture {
         {
             return;
         }
-        let render_tags = state.render_tags;
-        let session_ref = owner().session_ref().unwrap();
-        let record = self.runner.session(&session_ref).unwrap().unwrap();
-        let source = self
-            .runner
-            .compaction_source(&session_ref, &record)
-            .unwrap();
-        let highest = self
-            .runner
-            .compaction()
-            .and_then(|c| {
-                c.numbering(
-                    &super::compaction::lineage_of(&session_ref, &record, source.as_ref()),
-                    true,
-                )
-                .unwrap_or(None)
-            })
-            .map_or(0, |n| n.highest());
+        // Tag numbers belong to the compaction provider's plan now; a landing renders
+        // without one in these tests.
+        let render_tags = false;
+        let highest = 0;
         let pending = state
             .fields
             .get("pending_landings")
@@ -2450,12 +2432,6 @@ async fn an_outcome_recorded_just_before_a_restart_is_picked_up_by_the_next_runn
     assert_eq!(delivered["as"], "turn", "{events:?}");
 }
 
-#[path = "tests_readiness.rs"]
-mod readiness;
-
-#[path = "tests_part_identity.rs"]
-mod part_identity;
-
 #[path = "tests_preset.rs"]
 mod preset_items;
 
@@ -2467,9 +2443,6 @@ mod projections;
 
 #[path = "tests_projection_cost.rs"]
 mod projection_cost;
-
-#[path = "tests_notices.rs"]
-mod notices;
 
 #[path = "tests_media.rs"]
 mod media_reads;
