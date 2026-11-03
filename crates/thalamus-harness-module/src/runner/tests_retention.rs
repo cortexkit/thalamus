@@ -489,7 +489,7 @@ async fn the_cutover_retires_every_session_from_before_0_8() {
     super::store::contract::enable(&f.store).unwrap();
     assert_eq!(
         f.runner.store.pre_contract_sessions().unwrap(),
-        [key.clone()]
+        [key.as_str()]
     );
     f.runner.cut_over().await.unwrap();
     assert!(f.runner.store.pre_contract_sessions().unwrap().is_empty());
