@@ -299,8 +299,7 @@ connection runs the runner's shutdown hook and each owned host's stop ladder.
 Directly signalling the harness would bypass that hook and is not normal cleanup.
 The kit retains its main handle across cases, so `rig.rs` lazily relaunches its
 stopped daemon on the same durable root when the next case opens a route.
-`mc_rig.rs` likewise requests planned daemon shutdown before dropping its local
-observer and signer. `Drop` remains a fallback for failed assertions.
+`Drop` remains a fallback for failed assertions.
 
 Crash cuts still deliberately kill the harness rather than run planned shutdown.
 The existing dead-owner inventory sweep remains as an adapter fallback, but it
@@ -443,7 +442,7 @@ the workspace to llm-runner 0.7.0: **120 PASS, 4 FAIL, 102 SKIP, 57 N/A**. The f
 are the same three plus `session_ref_uses_runner_identity`, which is new in 0.14.0. That
 case checks the `session_ref` on each advance notice the subject observed, but this
 adapter's compaction observation reports no notices at all (`notices: Vec::new()` in
-`tests/support/compaction_capture.rs`), so the case fails before it compares anything.
+the adapter's compaction capture at the time), so the case fails before it compares anything.
 The runner's own reference is covered by its unit tests.
 
 ### Real-daemon integration tests
@@ -503,96 +502,6 @@ native binary on Intel Macs. Missing prerequisites fail; they never produce an
 early-return pass. The live test fails when any kit case fails or no named real kill
 occurred. A failed run keeps its private scratch root (daemon, module and OpenCode
 logs, stores) under `.scratch/run-*` and prints its path.
-
-## Scripted compaction and model-input capture
-
-The kit adapter starts a private NATS bus and throwaway signing chain for each
-daemon root, with an account observer subscribed before any send. Advance
-observations retain the headers actually received on
-`thalamus-harness.compaction.advanced.v1`, including the runner's `session_ref`.
-They are not rebuilt from the runner's store. The Linux wrappers build and pass
-`CK_BUS_BIN` alongside `CK_SUBC_BIN` from the same pinned subconscious source.
-`filtered-kit.sh` archives the attached read-only sibling into job-private storage;
-`KIT_SUBCONSCIOUS_SOURCE` can select a different attached full Git repository.
-
-`publish_compaction_view` translates the kit's replacement strings into OpenCode
-messages, preserving all ranges, message references and cut ordinals. It computes
-the contract digest, writes and syncs each numbered view in the scripted
-provider's private directory, then publishes `view_ready` on the bus. The real
-runner fetches the exact saved view through the provider's `view.get` route.
-Versions survive runner restarts and increase across lineages of the same session.
-The scripted provider is actually supervised as module `magic-context`, and both
-the session plan and view-ready subject name that identity. The pinned ck-bus
-provisions the runner's durable consumer for `magic-context.compaction.>`; publishing a
-`conformance-compaction` event would store an event the runner never receives.
-The separate `conformance-compaction` process remains only the command-collision
-fixture. Actual `view.get` request/route/answer observations are emitted as
-`KIT_PROVIDER_VIEW_GET`, outside the runner.
-
-`revert_session` uses the private host's authenticated `POST /session/:id/revert`
-API. OpenCode defers deletion of the reverted suffix until another prompt, so the
-adapter completes that deletion through its idle-only `DELETE
-/session/:id/message/:mid` API. It never edits either history database. The adapter
-checks each deletion acknowledgement and re-reads the exact surviving prefix.
-Both native fixtures obtain the private Linux child's credential only after checking its
-recorded process identity; credentials are not persisted in adapter observations.
-
-`seed_session_history` deliberately returns an unsupported error: importing
-150,000 finished messages behind a cut needs a host-level import path this
-adapter does not yet have. Kit 0.14.0 `src/cost.rs:54-61,78-85` turns that error
-into N/A for `per_step_cost_scales_with_new_messages`, not FAIL or PASS. The
-[separate scaling benchmark](../opencode-scaling/README.md#run-it) records the
-runner cost evidence; it does not enforce numeric pass/fail thresholds.
-
-OpenCode 1.18.35's source confirms `noReply` in
-`packages/opencode/src/session/prompt.ts:1494-1520`: the prompt path writes the
-user message and returns at `1069-1070` before the model loop. Its message/part
-updates emit `message.updated`, `message.part.updated` and `session.updated`
-(`session/session.ts:629-643,734-751`). The attribution fixture therefore exercises
-the runner's event-only ingestion path rather than silently modifying SQLite.
-
-For the kit's compaction cases the rig runs a scripted compaction provider: the
-`magic-context` module (`src/provider.rs`) answers `role.describe`, and
-answers `compaction.setup` from the case's `install_compaction_setup` script, held in
-the test process (`tests/support/model.rs`); `Unavailable` fails the call without an
-answer. Every Setup call's `request_id` is recorded there, outside the runner. A
-session with a scripted provider has its plan name it, and its model answers are held
-until `release_compaction_model`.
-
-`compaction_observation.model_inputs` comes from the runner itself: with the
-test-only `runner-crash-hooks` feature, each managed non-view model step records
-the model-view entries it rendered, whether or not it has a compaction provider
-(`src/compaction/model_capture.rs` in the module), into
-`crash/runner-model-inputs.jsonl`. Each entry identifies its source: the stored
-message's ordinal and id, or the Setup CompactionMessage and replacement range. Plain steps preserve
-stored message bytes; tagged steps apply their renderer's edits. This is the
-canonical model view, not the provider's wire request, which OpenCode assembles
-afterwards. A step under an applied view is not recorded, since 0.3.x views name
-no CompactionMessage for their replacements. A build
-without the feature contains none of this code (`tests/runner_crash_hooks.rs`).
-
-Capture lookup follows the instance used to open each session's route. The kit
-keeps its main instance alive while restart cases launch separate instances, so
-the most recently launched instance is not necessarily the one serving a session.
-Each observation appends `compaction-observations.jsonl` beside that session's
-instance state, recording its session reference, Setup request IDs, Setup-call
-count and model-input count separately. The kit uses one failure message for
-either incorrect count; these records distinguish a missing Setup retry from a
-capture lookup failure.
-
-Run on 2026-10-20 with daemon 481b9d4a and stock OpenCode 1.18.35, kit 0.8.3 and
-runner contract 0.3.4 (118 cases): **62 PASS, 4 FAIL, 46 SKIP, 6 N/A**. All seven tags
-cases, the four run-limit cases, the three `run_tool_calls` cases,
-`run_usage_counts_reported_steps` and `delivery_order_first_possible_mode` pass: a send
-naming `tool_result` first goes out appended to the next tool result OpenCode sends
-(`crates/thalamus-harness-module/src/runner/tool_result.rs`). The four failures:
-`crash_at_Admitted` and `crash_at_SendRecorded`, for the cause in the table under
-Status and checks below; `delivery_order_steer_receipt_durable_across_restart`, where a
-steer sent while a run waits on a held tool call answers `active` instead of `pending`;
-and `compaction_unavailable_distinct_from_refuse`, where the adapter read model-input
-captures from a restart case's instance instead of the session's main instance.
-The latter was an observation bug: Setup was retried, but the wrong capture file
-and project-root-derived session reference made the adapter report no model input.
 
 ## Person-only module commands
 
@@ -658,183 +567,6 @@ Linux tests cover the fixture plans, verbatim provider observations, pull cursor
 ordering, and actual HTTP menu parsing; they do not replace the opt-in Mac live
 test above.
 
-## Live compaction run (Magic Context)
-
-`live_compaction_with_magic_context` (`tests/compaction_live.rs`, opt-in) runs on Linux via
-`probes/live-mc-linux.sh`. It runs
-Magic Context's asynchronous compaction against the runner end to end: a private NATS
-bus and ck-bus from `cortexkit-bus-testkit`, a private daemon, Magic Context built from
-pinned source, the harness module from this workspace and real OpenCode 1.18.35. The model
-is a loopback fake (`tests/support/mc_model.rs`) that reports about four bytes of request
-per input token and refuses a request above its window as a provider would. Everything
-runs under private `TMPDIR` scratch in the Linux driver (or `.scratch/mc-live-*` for
-direct test invocations) with its own HOME and XDG homes; the daemon runs in its
-own process group. Planned daemon shutdown asks modules to stop their owned hosts;
-the inventory sweep reports live dead-owner hosts without signalling them. The Linux
-driver fails if any owned runtime process remains after teardown. Port 9999 and
-the operator's OpenCode data are never touched.
-
-It drives Setup, several tagged turns with advance notices, a fold by Magic Context's
-historian, one provider overflow, a view applied at a step boundary, a ceiling wait
-pushed past the window, and, in a second session, a harness restart with notices
-recorded while the bus was stopped, then reports each point of the live attach checklist
-as passed, failed or not exercised into `MC_LIVE_EVIDENCE` (subjects, headers, sizes and
-the probe's own text only). Set `MC_LIVE_FOLD_ONLY=1` to stop after the fold.
-
-Before the first Setup the probe waits for Magic Context's compaction bus: Magic Context
-connects that bus in the background after it registers and refuses Setup until it
-attaches. Its `health` answer reports the link under `metrics.async_bus`, so the probe
-polls it through the daemon (`supervisor.health_probe`) every 250 ms and asks for Setup
-only once the state is `connected`, giving up after 60 s with the last value seen. A
-missing `async_bus` member fails at once: it means the rig configured no bus, or the
-pinned Magic Context does not report its link.
-
-The fold: the rig writes Magic Context's user config with the historian model
-`fake/historian` (a second model of the fake provider, served by the same loopback) and
-`execute_threshold_percentage: 20`, then sends turns until the historian fires. The fake
-model answers ck-mc's historian prompt with the scripted historian
-(`tests/support/mc_historian.rs`, a port of the responder Magic Context supplied with its
-build at revision 67e09b9a, checked against its recorded pairs in `tests/support/historian_pairs/`).
-A successful historian firing only stores its summary; no view is expected from it
-alone. The summary reaches a view on the next pass that rebuilds the history's opening:
-an execute pass (usage at or above the execute threshold), a `ttl_expired`,
-`model_change` or `surface_change` ride, the force band, the ceiling, or a flush. So
-once the historian has completed, the probe keeps driving the same session (no second
-Setup, no second firing of its own making). Usage on this lane is the `est_tokens` the
-runner reports on its advance notices, as a share of the notice's `window`. The probe
-reads the newest notice, sends a filler prompt sized to take `est_tokens` to its target
-(the filler really is in the message; the usage report is never changed), and repeats
-from the new reading, up to four turns. The target is just under 90% of the window,
-lowered so the provider request stays inside the window: `est_tokens` counts message
-text only, so the request also carries an overhead (system text, tool definitions)
-that the probe measures from the notices themselves, as the largest `last_usage`
-request minus `est_tokens` on a notice that first carries that reading. With the
-fake model's 12,000-token window and about 2,600 tokens of overhead the target is
-about 75%: past Magic Context's default 65% execute threshold (and the rig's 20%),
-below its force band. Aiming the estimate at 88% made a 12,989-token request that the
-provider refused. A model-change request cannot be used here: plan-driven
-sessions freeze the model at admission and reject a different model on later
-`session.send`s.
-
-The rebuilt history head takes the summary into its baseline. Baseline
-coverage is the last message ordinal included in that rebuilt history head; a cut
-can advance only as far as a safe restart point within that coverage. The probe drives up to ten
-ordinary turns (or 300 seconds) until a view with a cut is applied, rather than stopping
-at the first stored, possibly non-cutting, view. Missing cuts are failures, not a reason
-to weaken the assertions or raise usage into the emergency band.
-
-The report names the runner's `session_ref` sent to Magic Context and each observed
-stored view's version, `cut`, and public `covers_through`. The engine retains only its
-applied and pending views, so a background sampler also records views during turns;
-the report includes `view_ready` announcement headers. Baseline coverage has no
-supported external read and is marked unavailable, never inferred from `covers_through`
-or debug logs. The rig enables ck-mc debug logs and prints ride/fold/view lines plus the
-runner's durable compaction state around the forcing step. The runner does not log
-successful ride RPC parameters; the report states that limitation instead of claiming
-the fake provider's measured usage proves an RPC was sent. No model-change ride is
-requested by this scenario.
-
-Named checks cover the cut, the new lineage (the identity of the retained history)
-and window start, `before_lineage_start`
-refusal for a read from 0 and for a read at the cut's last ordinal on the new lineage,
-native marker in OpenCode's database but not `session.read`, the marker pair's place in
-OpenCode's load order (`time_created`, then `id`: directly after the cut's last message
-and directly before the first retained one), and no dropped
-prompt or tag at the model, with retained tags unchanged. For exact post-cut tag
-comparison (including duplicates), the fake provider holds its response while the probe
-reads the session with the lineage ID from `session.head`, so a concurrent cut refuses
-the read instead of silently mixing histories, and waits for the current user prompt to appear.
-This excludes the new assistant response by timing, not by filtering read entries.
-The probe then releases the response and compares the rendered tag prefixes to the read
-tags. It stops on a failed fold check, preserving evidence rather than proceeding to
-overflow and restart scenarios after a missing cut or other failure.
-
-Whatever the outcome, before the rig stops the test writes `<label>-runtime-rows.json`
-into the evidence folder: Magic Context's `mc_pass_trace` row and
-`mc_pass_trace_history` rows (`kind, seq, entry`, ordered by kind and seq) for every
-engine session id (`mc-provider:<hex>:async:<generation>`) its log names, the harness
-store's `harness_compaction_setup` rows (Setup request and receipt) for the probe's
-session, and the full headers of every advance notice and `view_ready` announcement the
-observer saw. The Linux driver prints those rows (`LIVE_MC_PASS_TRACE`,
-`LIVE_MC_PASS_TRACE_HISTORY`, `LIVE_MC_HARNESS_SETUP`, `LIVE_MC_ADVANCE_NOTICE`,
-`LIVE_MC_VIEW_READY`) and then the report's steps and named checks
-(`LIVE_MC_KEY_RESULTS`) as the job's last output, since the job deletes its private
-folder when it ends.
-
-The Linux driver builds Magic Context at `7d33f2de9277ca60be9bd93856a276e8a986a55d`
-(`ck-mc 0.49.19`, with llm-runner 0.7.0) in a job-private checkout, stamps
-`MC_BUILD_SHA` from that checkout, then checks
-`ck-mc --version` and `--print-fences` (`context.db=103 store.db=74`) before use.
-The script reads the version, revision, fences and fixture digest from
-`tests/support/mc_rig.rs`; the test checks those reports again. This replaces the old platform-specific Mach-O
-checksum: Linux builds cannot have the same bytes. The context-v103 fixture remains
-pinned by its full SHA-256, `81db0c89e2d689e1a8db68e71ed701293a323d3778b2d6d3e078378f672d860f`.
-It is checked before copying into private scratch on every run, then checked again by
-the test before Magic Context opens a second private copy. Never commit the fixture.
-
-Prepare the fixture locally, outside a build job, from the read-only shared folder.
-The untracked destination must **not** be ignored when the remote job captures inputs:
-
-```sh
-mkdir -p probes/live-mc/fixture
-git check-ignore probes/live-mc/fixture/ck-mc-fixture.context-v103.db  # must exit 1
-cp ~/Work/Projects/CortexKit-scratch/shared-mc-thalamus/mode3/ck-mc-fixture.context-v103.db \
-  probes/live-mc/fixture/
-shasum -a 256 probes/live-mc/fixture/ck-mc-fixture.context-v103.db
-```
-
-The attached `../magic-context` checkout is read-only. If its remote mirror has the
-pinned commit, pass it directly to the driver. Mirrors that carry only the sibling's
-current HEAD need a source bundle exported locally first. This only reads the sibling;
-all Git writes go into this worktree's private scratch or the untracked bundle:
-
-```sh
-mc_pin=7d33f2de9277ca60be9bd93856a276e8a986a55d
-MC_SOURCE=/absolute/path/to/magic-context
-mkdir -p target/scratch/mc-source probes/live-mc/source
-git -C target/scratch/mc-source init --quiet
-git -C target/scratch/mc-source fetch "$MC_SOURCE" "$mc_pin"
-git -C target/scratch/mc-source checkout --quiet --detach FETCH_HEAD
-git -C target/scratch/mc-source bundle create "$PWD/probes/live-mc/source/magic-context.bundle" HEAD
-```
-
-Run only on the Linux build server (`runon: "linux,12c,net"`), never on the Mac:
-
-```sh
-probes/live-mc-linux.sh probes/live-mc/source/magic-context.bundle \
-  probes/live-mc/fixture/ck-mc-fixture.context-v103.db
-```
-
-The driver fetches a private daemon checkout at the workspace's
-`[workspace.metadata.subc-test-daemon]` pin, builds both `ck-subc` and `ck-bus`, and uses
-stock Linux OpenCode from `probes/opencode-linux/fetch.sh`. It requires Python 3.11+,
-Rust, Git, and `nats-server >= 2.10` on PATH. It runs under
-`probes/linux_resource_watchdog.py`, with the same resource caps as the other Linux
-lanes, and signals no process found by a PID scan. `LINUX_MC_JOBS` defaults to 12.
-`MC_LIVE_EVIDENCE` defaults to a private folder under
-`.cortexkit/internal-docs/investigations/`; it holds the checklist, build/version logs,
-resource samples, test exit status and owned-process teardown result. The checklist
-is also printed to the job output. Copy evidence out before an ephemeral job is removed.
-Remove the untracked fixture and source bundle after the run; keep both out of every commit.
-
-The stock executable is unchanged. A job-private launcher uses
-`probes/opencode-scaling/owner-watch.sh` to retain ownership of each OpenCode child
-and stop it when its harness exits. The intentional harness restart cannot run a
-shutdown hook, and an inventory sweep only reports orphaned servers; neither is
-authority to signal a saved PID. The launcher signals only children it started.
-
-Known limits of the run: the fake model returns no signed reasoning blocks (Anthropic's
-`thinking` blocks, which a provider rejects if history before them changes) and sets no
-prompt-cache lifetime, so the rules that depend on either aren't exercised. The
-historian model gets its own 200,000-token window (Magic Context sends its whole ~63 KB
-historian system prompt with every firing). Magic Context reads the
-runner's `role.describe` and sends only the run limits declared there; its historian
-needs `no_tools` and `max_steps`, which the runner declares while it enforces them.
-Magic Context may fire its historian while the over-window prompt waits; those requests
-go to the historian model, so the ceiling check compares each request with the window
-of the model it names. After the harness module restarts, the runner relaunches the
-session's OpenCode on its existing data and the session continues.
-
 ## Status and checks
 
 Last run on 2026-10-21 on macOS (arm64): runner contract 0.3.8, kit 0.8.7, stock
@@ -857,3 +589,10 @@ python3 probes/pin_reachability.py
 The ignored-test catalogue explicitly lists this workspace's `live` target,
 following `probes/harness-session-events-bus`. The main workspace `Cargo.lock`
 and daemon pin are unchanged by this workspace.
+
+## Compaction under llm-runner 0.8
+
+Conformance kit 0.17 carries no compaction cases: llm-runner 0.8 moved compaction to
+the separate runner and compaction-provider contract (`cortexkit-role-compaction`). The
+adapter's scripted compaction provider, its private bus, and the live compaction run
+against Magic Context were written for compaction-provider/v1 and are removed with it.
