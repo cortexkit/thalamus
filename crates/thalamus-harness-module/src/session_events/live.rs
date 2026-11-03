@@ -405,7 +405,6 @@ mod tests {
     fn bus(fake: &Fake) -> LiveBus {
         LiveBus {
             factory: Arc::new(fake.clone()),
-            module_id: crate::MODULE_ID,
             credentials: Mutex::new(None),
             connected: Mutex::new(None),
         }

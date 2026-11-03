@@ -79,69 +79,6 @@ fn sets(f: &Fixture, mid: &str) -> Vec<wire::Descriptor> {
 }
 
 #[tokio::test]
-async fn resolve_at_step_keeps_writing_numbering_and_never_later() {
-    let (f, session) = setup().await;
-    let number = capture(&f, &session);
-    let key = owner().session_ref().unwrap();
-    f.runner
-        .store
-        .write(&key, |tx| tx.bind_output_ref_request("reply"))
-        .unwrap();
-    // A newer render has a different anchor before the old response is stored.
-    f.runner
-        .store
-        .write(&key, |tx| {
-            tx.cut_numbering_anchor(100)?;
-            tx.capture_output_ref_request(&session)?;
-            let message = reply(&format!("$$tc({number})"));
-            insert(tx, &session, &message)?;
-            super::super::output_refs::record(tx, &session, &message)
-        })
-        .unwrap();
-    let descriptor = sets(&f, "reply").pop().unwrap();
-    let records = f
-        .runner
-        .store
-        .snapshot(&key, |tx| tx.output_ref_records(&descriptor.set_id))
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        records[0].state, "resolved",
-        "resolve_at_step used later numbering instead of the writing step"
-    );
-    assert_eq!(records[0].tag.as_deref(), Some(number.as_str()));
-    assert_eq!(records[0].call_key.as_deref(), Some("source-part"));
-    assert!(descriptor.check(&records));
-    let served = f
-        .runner
-        .output_refs(
-            &owner(),
-            "session.output_ref_read",
-            &json!({"ref_id":records[0].ref_id,"offset":0,"length":100}),
-        )
-        .unwrap();
-    assert_eq!(
-        served,
-        json!({"data":"Zml4ZWQgb3V0cHV0","size":12,"format":"text"})
-    );
-    f.runner
-        .store
-        .write(&key, |tx| {
-            tx.cut_numbering_anchor(200)?;
-            tx.capture_output_ref_request(&session)
-        })
-        .unwrap();
-    assert_eq!(
-        f.runner
-            .store
-            .snapshot(&key, |tx| tx.output_ref_records(&descriptor.set_id))
-            .unwrap()
-            .unwrap(),
-        records
-    );
-}
-
-#[tokio::test]
 async fn a_held_snapshot_keeps_its_call_key_and_placeholder() {
     let (f, _) = setup().await;
     let target = wire::Target::text("0", b"held placeholder".to_vec())
@@ -362,7 +299,6 @@ async fn plan_call_slots_freeze_before_the_message_finishes() {
     f.runner
         .store
         .write(&key, |tx| {
-            tx.cut_numbering_anchor(100)?;
             tx.capture_output_ref_request(&session)?;
             insert(tx, &session, &live)?;
             super::super::output_refs::record(tx, &session, &live)
