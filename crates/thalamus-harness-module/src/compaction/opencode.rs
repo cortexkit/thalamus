@@ -37,9 +37,9 @@ pub fn counted_rows(messages: &[Value]) -> Vec<bool> {
             let info = &message["info"];
             let opener = info["role"] == "user"
                 && info["id"].as_str().is_some_and(|id| completed.contains(id))
-                && message["parts"].as_array().is_some_and(|parts| {
-                    parts.iter().any(|part| part["type"] == "compaction")
-                });
+                && message["parts"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|part| part["type"] == "compaction"));
             !(completed_summary(info) || opener)
         })
         .collect()
@@ -524,9 +524,8 @@ mod counting_tests {
     /// then OpenCode sends the opener to the model, so it counts. A dead step counts too.
     #[test]
     fn only_a_completed_pair_is_left_out() {
-        let user = |id: &str, kind: &str| {
-            json!({"info":{"id":id,"role":"user"},"parts":[{"type":kind}]})
-        };
+        let user =
+            |id: &str, kind: &str| json!({"info":{"id":id,"role":"user"},"parts":[{"type":kind}]});
         let summary = |parent: &str, finish: Option<&str>| {
             json!({"info":{"id":format!("s-{parent}"),"role":"assistant","summary":true,
                 "parentID":parent,"finish":finish},"parts":[{"type":"text","text":"so far"}]})

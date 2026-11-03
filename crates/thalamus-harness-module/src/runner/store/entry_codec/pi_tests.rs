@@ -19,7 +19,15 @@ fn check_descriptors(row: &Value) -> Value {
     let (described, stored, _) = Pi.describe(row, false).unwrap();
     let mut read = ReadMessage::new(1, "pi-entry", described.serve(0).unwrap());
     read.digest = Some(described.digest);
-    read.part_digests = Some(crate::runner::media::media_digests(&described.part_digests));
+    // The descriptor code's part digests, in the contract's own type: both serialize
+    // as `{part, digest}`.
+    read.part_digests = Some(
+        described
+            .part_digests
+            .iter()
+            .map(|d| serde_json::from_value(json!({"part": d.part, "digest": d.digest})).unwrap())
+            .collect(),
+    );
     read = read.with_part_keys(stored.iter().map(|part| part.part.clone()).collect());
     read.check_descriptor_rows("pi").unwrap();
     read.message

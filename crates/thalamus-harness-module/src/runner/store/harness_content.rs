@@ -357,8 +357,4 @@ mod tests {
         assert_eq!(found["u"], edited);
         assert!(!found.contains_key("absent"));
     }
-
-    /// History before the window, read from a real Pi 1.4.0 journal: the active path back
-    /// from the window's first entry, past a context edit and a compaction, skipping the
-    /// abandoned branch and control entries, under cursors the same reader resumes from.
 }
