@@ -140,8 +140,9 @@ impl Harness {
             HarnessIdentity::Pi => Some(Self::Pi),
             HarnessIdentity::ClaudeCode => Some(Self::ClaudeCode),
             HarnessIdentity::Codex => Some(Self::Codex),
-            // OMP has no v1 wire value; publishing its events needs session-events v2.
-            HarnessIdentity::Omp => None,
+            // OMP and OpenCode 2 have no v1 wire value, and v1 readers refuse a harness
+            // they don't know, so publishing their events needs session-events v2.
+            HarnessIdentity::Omp | HarnessIdentity::Opencode2 => None,
         }
     }
 }

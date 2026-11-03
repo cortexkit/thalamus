@@ -303,8 +303,9 @@ impl Provider for SubcProvider {
 #[derive(Clone)]
 pub enum NoticeTarget {
     OpenCode(Runner),
-    /// A person-started Pi head, by its attachment key.
-    Pi(Arc<crate::pi_head::PiHeadHost>, String),
+    /// A session on a host the runner drives, by the session's host key: a Pi head or an
+    /// OpenCode 2 session.
+    Host(Arc<dyn crate::runner::host::Host>, String),
 }
 impl From<Runner> for NoticeTarget {
     fn from(runner: Runner) -> Self {
@@ -322,8 +323,8 @@ impl NoticeTarget {
             Self::OpenCode(runner) => {
                 let _ = runner.submit(session, request).await;
             }
-            Self::Pi(host, key) => {
-                let _ = crate::runner::host::Host::deliver(host.as_ref(), key, request).await;
+            Self::Host(host, key) => {
+                let _ = host.deliver(key, request).await;
             }
         }
     }

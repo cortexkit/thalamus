@@ -1,0 +1,658 @@
+//! The OpenCode 2 host. The module starts one sealed OpenCode 2 server the first time a
+//! session needs it and keeps it for every OpenCode 2 session: each worker and head is a
+//! session in its own project folder, so one server serves them all (measured on 2.2.3:
+//! nine 5,000-message sessions peak under 1 GB).
+//!
+//! The module drives sessions over the server's HTTP API: it creates them, posts each
+//! delivery under a message id it chooses and records before posting, interrupts and reads
+//! them. The plugin it loads into the server attaches each session to the module's head
+//! endpoint, which serves the per-request render, the plan's tools and the pre-user hook.
+//! The server's own config switches off project config, external skills and every built-in
+//! tool, so a session sees only its plan.
+use crate::{
+    management::{OpenModel, SharedLedger},
+    runner::{
+        host::{Host, HostState, Launch, Launched, SteerHandoff},
+        store::harness_content::ContentLocator,
+    },
+};
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{json, value::RawValue, Value};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, RwLock},
+};
+use thalamus_harness::{
+    contract::{
+        DeliverError, DeliveryClass, DeliveryId, HarnessIdentity, HostHandle, HostId,
+        InterruptError, LandedVia, MessageId, NativeSessionId, SessionHandle, SessionId,
+    },
+    ledger::{DeliveryRequest, HostDeliveryMetadata, LandedEvidence, Receipt, ReceiptState},
+    read_surface::{ReadError, Usage},
+};
+use thalamus_harness_opencode::{host as launcher, runner::ServerEndpoint, v2::Client};
+
+pub mod driver;
+pub mod endpoint;
+
+/// The harness name OpenCode 2 sessions carry on the wire and in the store.
+pub const HARNESS: &str = "opencode2";
+
+/// The encoding recorded with an OpenCode 2 landing: the receipt's message id is the id
+/// the runner chose for the message and posted it under, and there is no part id.
+pub const MESSAGE_ENCODING: &str = "host-message-v1";
+
+/// The OpenCode 2 section of the module's configuration file.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// The pinned OpenCode 2 executable.
+    pub executable: PathBuf,
+    /// The plugin directory loaded into the server (`opencode2-plugin/thalamus`).
+    pub plugin: PathBuf,
+    /// Provider configuration written into the server's own config file.
+    #[serde(default = "empty_object")]
+    pub providers: Value,
+    /// Auth plugins, their variables and login entries, as for every launched host.
+    #[serde(default)]
+    pub hosts: crate::opencode::Hosts,
+}
+
+fn empty_object() -> Value {
+    json!({})
+}
+
+/// The `opencode2` section of the module's configuration file, when there is one: the
+/// file `THALAMUS_HARNESS_CONFIG` names, or `config.json` in the module's data folder.
+/// Other sections are not read here.
+pub fn configured(root: &std::path::Path) -> Result<Option<Config>, crate::Error> {
+    let path = std::env::var_os("THALAMUS_HARNESS_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("config.json"));
+    if !path.exists() {
+        return Ok(None);
+    }
+    let file: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    match file.get("opencode2") {
+        None | Some(Value::Null) => Ok(None),
+        Some(section) => Ok(Some(serde_json::from_value(section.clone())?)),
+    }
+}
+
+/// The running parts of the OpenCode 2 host: its plugin endpoint's listener and the
+/// driver that brings finished messages in. Dropping it stops both.
+pub struct Running {
+    host: Arc<Opencode2Host>,
+    _listener: endpoint::Listener,
+    _driver: Arc<driver::Driver>,
+}
+
+impl Running {
+    /// Stop the shared server.
+    pub async fn shutdown(&self) {
+        self.host.shutdown().await;
+    }
+}
+
+/// Start the plugin endpoint and the driver for `host`. The server itself starts when its
+/// first session needs it.
+pub async fn start(
+    runner: &Arc<crate::runner::Runner>,
+    host: Arc<Opencode2Host>,
+) -> Result<Running, crate::Error> {
+    let endpoint = endpoint::Endpoint::new(runner.clone(), host.clone());
+    let token = endpoint.token().to_owned();
+    let listener = endpoint::listen(endpoint).await?;
+    host.set_link(PluginLink {
+        url: listener.url.clone(),
+        token,
+    });
+    let driver = driver::Driver::start(host.clone(), Arc::downgrade(runner));
+    Ok(Running {
+        host,
+        _listener: listener,
+        _driver: driver,
+    })
+}
+
+/// Where the plugin reaches the module, set once the head endpoint listens.
+pub struct PluginLink {
+    pub url: String,
+    pub token: String,
+}
+
+struct Server {
+    handle: launcher::HostHandle,
+    client: Arc<Client>,
+}
+
+struct Attached {
+    session: SessionId,
+    /// The runner's reference for the session, which every endpoint route acts on.
+    reference: String,
+}
+
+/// The live server's endpoint, for content reads that run outside any async task.
+static ENDPOINT: OnceLock<RwLock<Option<ServerEndpoint>>> = OnceLock::new();
+
+/// The endpoint of the running OpenCode 2 server, if one runs.
+pub(crate) fn server_endpoint() -> Option<ServerEndpoint> {
+    ENDPOINT.get()?.read().ok()?.clone()
+}
+
+fn publish_endpoint(endpoint: Option<ServerEndpoint>) {
+    *ENDPOINT
+        .get_or_init(|| RwLock::new(None))
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = endpoint;
+}
+
+pub struct Opencode2Host {
+    ledger: SharedLedger,
+    config: Config,
+    /// The server's private HOME, XDG roots and database live here.
+    state_dir: PathBuf,
+    inventory_dir: PathBuf,
+    link: OnceLock<PluginLink>,
+    server: tokio::sync::Mutex<Option<Server>>,
+    attached: Mutex<BTreeMap<String, Attached>>,
+}
+
+fn refusal(code: &str, message: impl std::fmt::Display) -> Value {
+    json!({"ok": false, "error": code, "message": message.to_string()})
+}
+
+impl Opencode2Host {
+    pub fn new(ledger: SharedLedger, config: Config, root: &std::path::Path) -> Self {
+        Self {
+            ledger,
+            config,
+            state_dir: root.join("opencode2-server"),
+            inventory_dir: root.join("hosts"),
+            link: OnceLock::new(),
+            server: tokio::sync::Mutex::new(None),
+            attached: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn ledger(&self) -> SharedLedger {
+        self.ledger.clone()
+    }
+
+    /// Set where the plugin reaches the module. The server is started only after this.
+    pub fn set_link(&self, link: PluginLink) {
+        let _ = self.link.set(link);
+    }
+
+    /// The running server's client, starting the server first if none runs or the last
+    /// one exited.
+    async fn client(&self) -> Result<Arc<Client>, Value> {
+        let mut server = self.server.lock().await;
+        if let Some(current) = server.as_ref() {
+            if current.client.healthy().await {
+                return Ok(current.client.clone());
+            }
+            if let Some(mut gone) = server.take() {
+                let _ = gone.handle.shutdown().await;
+            }
+            publish_endpoint(None);
+        }
+        let link = self
+            .link
+            .get()
+            .ok_or_else(|| refusal("host_unavailable", "the head endpoint isn't listening yet"))?;
+        let mut providers = self.config.providers.clone();
+        if !providers.is_object() {
+            providers = json!({});
+        }
+        // The launcher creates the server's folder itself on a first start, and resumes
+        // the database inside it after that.
+        let resume = self.state_dir.exists();
+        let host = launcher::HostConfig {
+            executable: self.config.executable.clone(),
+            state_dir: self.state_dir.clone(),
+            inventory_dir: self.inventory_dir.clone(),
+            head: None,
+            plugins: self.config.hosts.plugins.clone(),
+            env: self.config.hosts.env.clone(),
+            auth: self.config.hosts.auth.clone(),
+        };
+        let bridge = launcher::BridgeLaunch {
+            resume_session: None,
+            system: None,
+            plugin: self.config.plugin.clone(),
+            url: link.url.clone(),
+            token: link.token.clone(),
+            providers,
+            native_tools: false,
+            disabled_builtins: BUILTINS
+                .iter()
+                .map(|name| format!("opencode.tool.{name}"))
+                .collect(),
+            own_compaction: true,
+        };
+        let handle = if resume {
+            launcher::resume_managed(host, bridge).await
+        } else {
+            launcher::start_managed(host, bridge).await
+        }
+        .map_err(|error| {
+            tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server did not start");
+            refusal("host_unavailable", error)
+        })?;
+        let endpoint = ServerEndpoint {
+            base_url: handle.endpoint().base_url.clone(),
+            password: handle.endpoint().password.clone(),
+        };
+        let client = Arc::new(
+            Client::new(endpoint.clone()).map_err(|error| refusal("host_unavailable", error))?,
+        );
+        publish_endpoint(Some(endpoint));
+        *server = Some(Server {
+            handle,
+            client: client.clone(),
+        });
+        Ok(client)
+    }
+
+    /// Record that the server stored delivery `id` as message `message`: its receipt
+    /// lands, as the runner's reconciliation expects. A delivery whose post got no answer
+    /// is settled this way too, from the message the server holds.
+    pub(crate) fn land(&self, id: &str, message: &str) -> Result<(), crate::Error> {
+        let id = DeliveryId(id.into());
+        let mut ledger = self.ledger.lock().unwrap();
+        let receipt = ledger.record(&id)?.ok_or("delivery_unknown")?;
+        match receipt.state {
+            ReceiptState::Landed { .. } => Ok(()),
+            ReceiptState::OutcomeUnknown => {
+                ledger.transition(
+                    &id,
+                    ReceiptState::Landed {
+                        via: LandedVia::Native,
+                        evidence: LandedEvidence::HostHistory {
+                            message_id: MessageId(message.into()),
+                        },
+                    },
+                    crate::now(),
+                )?;
+                Ok(())
+            }
+            _ => {
+                ledger.land_named(
+                    &id,
+                    HostDeliveryMetadata {
+                        encoding: MESSAGE_ENCODING.into(),
+                        message_id: MessageId(message.into()),
+                        part_id: String::new(),
+                    },
+                    crate::now(),
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Start the server now if it isn't running, answering why when it can't start.
+    pub async fn start_server(&self) -> Result<(), Value> {
+        self.client().await.map(|_| ())
+    }
+
+    fn session(&self, key: &str) -> Option<SessionId> {
+        self.attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|attached| attached.session.clone())
+    }
+
+    /// The host key and runner reference of the session OpenCode 2 names `native`, when
+    /// the module hosts it.
+    pub(crate) fn hosted(&self, native: &str) -> Option<(String, String)> {
+        self.attached
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, attached)| attached.session.0 == native)
+            .map(|(key, attached)| (key.clone(), attached.reference.clone()))
+    }
+
+    /// Every hosted session, as (host key, runner reference, native id).
+    pub(crate) fn hosted_sessions(&self) -> Vec<(String, String, String)> {
+        self.attached
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, attached)| {
+                (
+                    key.clone(),
+                    attached.reference.clone(),
+                    attached.session.0.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// The running server's client, if the server is up, without starting it.
+    pub(crate) async fn running_client(&self) -> Option<Arc<Client>> {
+        self.server
+            .lock()
+            .await
+            .as_ref()
+            .map(|server| server.client.clone())
+    }
+
+    /// Stop the server, for module shutdown.
+    pub async fn shutdown(&self) {
+        if let Some(mut server) = self.server.lock().await.take() {
+            let _ = server.handle.shutdown().await;
+        }
+        publish_endpoint(None);
+    }
+}
+
+/// OpenCode 2's built-in tools, every one removed from the server: a session is offered
+/// only the tools its plan names, which run in the module.
+/// The ids are OpenCode 2.2.3's `opencode.tool.*` plugins.
+pub const BUILTINS: &[&str] = &[
+    "edit",
+    "glob",
+    "grep",
+    "image-generate",
+    "patch",
+    "question",
+    "read",
+    "schedule",
+    "shell",
+    "skill",
+    "subagent",
+    "todo",
+    "webfetch",
+    "websearch",
+    "write",
+];
+
+/// A session id OpenCode 2 accepts (`ses` followed by anything), derived from the launch's
+/// open id so a retried launch finds the session the first attempt created.
+fn session_id(open_id: &uuid::Uuid) -> String {
+    format!("ses_{}", open_id.simple())
+}
+
+/// A message id in OpenCode 2's own form (`msg_` and its ascending id): six bytes of
+/// time and counter as hex, then fourteen random base-62 characters.
+pub(crate) fn message_id() -> String {
+    use rand::RngCore;
+    static LAST: Mutex<(u64, u64)> = Mutex::new((0, 0));
+    let now = crate::now().0;
+    let counter = {
+        let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+        if last.0 != now {
+            *last = (now, 0);
+        }
+        last.1 += 1;
+        last.1
+    };
+    let value = now.wrapping_mul(0x1000).wrapping_add(counter);
+    let time: String = (0..6)
+        .map(|index| format!("{:02x}", (value >> (40 - 8 * index)) & 0xff))
+        .collect();
+    const CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut bytes = [0u8; 14];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let random: String = bytes
+        .iter()
+        .map(|byte| CHARS[usize::from(*byte) % 62] as char)
+        .collect();
+    format!("msg_{time}{random}")
+}
+
+fn model_ref(model: Option<&OpenModel>, variant: Option<&str>) -> Option<Value> {
+    let model = model?;
+    let mut reference = json!({"providerID": model.provider, "id": model.id});
+    if let Some(variant) = variant {
+        reference["variant"] = json!(variant);
+    }
+    Some(reference)
+}
+
+#[async_trait]
+impl Host for Opencode2Host {
+    /// OpenCode 2 holds a steer in its inbox and adds it at the next step boundary, so a
+    /// steer is posted like any delivery, marked `delivery: steer`.
+    fn steer_handoff(&self) -> SteerHandoff {
+        SteerHandoff::Delivered
+    }
+
+    /// A delivery lands when its row appears in the session's history, which OpenCode 2
+    /// writes as the step that carries it begins.
+    fn landing_proves_step(&self) -> bool {
+        true
+    }
+
+    /// The plugin sets each request's tools and system text, so a plan change installs at
+    /// the next run without restarting the shared server.
+    fn reinstalls_in_place(&self) -> bool {
+        true
+    }
+
+    async fn launch(
+        &self,
+        key: &str,
+        launch: &Launch,
+        _stamp: Option<&subc_protocol::scope::ScopeStamp>,
+    ) -> Result<Launched, Value> {
+        let client = self.client().await?;
+        let native = launch
+            .native_id
+            .clone()
+            .unwrap_or_else(|| NativeSessionId(session_id(&launch.open_id)));
+        let existing = client
+            .session(&native.0)
+            .await
+            .map_err(|error| refusal("host_unavailable", error))?;
+        if existing.is_none() {
+            if launch.native_id.is_some() {
+                return Err(refusal(
+                    "session_gone",
+                    "the OpenCode 2 server holds no session by this id",
+                ));
+            }
+            client
+                .create_session(
+                    &native.0,
+                    &launch.project_root,
+                    model_ref(launch.model.as_ref(), launch.variant.as_deref()),
+                )
+                .await
+                .map_err(|error| refusal("host_unavailable", error))?;
+        }
+        self.attached.lock().unwrap().insert(
+            key.into(),
+            Attached {
+                session: SessionId(native.0.clone()),
+                reference: launch.session_ref.clone(),
+            },
+        );
+        Ok(Launched {
+            session: SessionHandle {
+                id: SessionId(native.0.clone()),
+                native_id: native.clone(),
+                host: HostHandle {
+                    id: HostId("opencode2-server".into()),
+                    harness: HarnessIdentity::Opencode2,
+                },
+            },
+            registrations: Vec::new(),
+            model: launch.model.clone(),
+            content: Some(ContentLocator::Opencode2 { session: native.0 }),
+        })
+    }
+
+    async fn prepare_ids(
+        &self,
+        key: &str,
+        request: DeliveryRequest,
+    ) -> Result<Receipt, DeliverError> {
+        self.session(key)
+            .filter(|session| *session == request.session)
+            .ok_or(DeliverError::SessionGone)?;
+        self.ledger
+            .lock()
+            .unwrap()
+            .accept(request, crate::now())
+            .map(|admission| admission.receipt)
+            .map_err(|_| DeliverError::TransportUnavailable)
+    }
+
+    /// Accept, choose and record the message id, hand over, then post. The id is
+    /// recorded before posting, so a reply lost in transit leaves a receipt whose message
+    /// the session's history settles.
+    async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
+        let session = self
+            .session(key)
+            .filter(|session| *session == request.session)
+            .ok_or(DeliverError::SessionGone)?;
+        let client = self
+            .client()
+            .await
+            .map_err(|_| DeliverError::TransportUnavailable)?;
+        let id = request.delivery_id.clone();
+        let (receipt, message) = {
+            let mut ledger = self.ledger.lock().unwrap();
+            let receipt = ledger
+                .accept(request.clone(), crate::now())
+                .map_err(|_| DeliverError::TransportUnavailable)?
+                .receipt;
+            if receipt.state != ReceiptState::Accepted {
+                return Ok(receipt);
+            }
+            let message = receipt
+                .host_metadata
+                .as_ref()
+                .map(|metadata| metadata.message_id.0.clone())
+                .unwrap_or_else(message_id);
+            ledger
+                .bind_host_metadata(
+                    &id,
+                    HostDeliveryMetadata {
+                        encoding: MESSAGE_ENCODING.into(),
+                        message_id: MessageId(message.clone()),
+                        part_id: String::new(),
+                    },
+                )
+                .map_err(|_| DeliverError::TransportUnavailable)?;
+            let receipt = ledger
+                .transition(&id, ReceiptState::HandedToHost, crate::now())
+                .map_err(|_| DeliverError::TransportUnavailable)?;
+            (receipt, message)
+        };
+        // The stored message names its delivery: how it went in (the contract's entry
+        // delivery mode) and which receipt it settles.
+        let mode = match request.class {
+            DeliveryClass::Steer => cortexkit_role_llm_runner::delivery_order::modes::STEER,
+            _ => cortexkit_role_llm_runner::delivery_order::modes::IDLE_START,
+        };
+        let metadata = json!({
+            crate::runner::store::entry_codec::opencode2::DELIVERY_KEY: {"mode": mode, "delivery_id": id.0},
+        });
+        let body = json!({
+            "id": message,
+            "text": request.text,
+            "metadata": metadata,
+            "delivery": match request.class {
+                DeliveryClass::Steer => "steer",
+                _ => "queue",
+            },
+        });
+        match client.prompt(&session.0, body).await {
+            Ok(_) => Ok(receipt),
+            Err(error) => {
+                tracing::warn!(target: "opencode2", %error, delivery = %id.0, "a delivery's post had no answer; its message settles it");
+                self.ledger
+                    .lock()
+                    .unwrap()
+                    .transition(&id, ReceiptState::OutcomeUnknown, crate::now())
+                    .map_err(|_| DeliverError::TransportUnavailable)
+            }
+        }
+    }
+
+    async fn interrupt(&self, key: &str, session: &SessionId) -> Result<(), InterruptError> {
+        self.session(key)
+            .filter(|attached| attached == session)
+            .ok_or(InterruptError::SessionGone)?;
+        let client = self
+            .client()
+            .await
+            .map_err(|_| InterruptError::TransportUnavailable)?;
+        client
+            .interrupt(&session.0)
+            .await
+            .map(|_| ())
+            .map_err(|_| InterruptError::TransportUnavailable)
+    }
+
+    async fn message(
+        &self,
+        _key: &str,
+        session: &SessionId,
+        mid: &str,
+    ) -> Result<Option<Box<RawValue>>, ReadError> {
+        let client = self
+            .client()
+            .await
+            .map_err(|_| ReadError::TransportUnavailable)?;
+        let message = client
+            .message(&session.0, mid)
+            .await
+            .map_err(|_| ReadError::TransportUnavailable)?;
+        message
+            .map(|message| {
+                serde_json::value::to_raw_value(&message)
+                    .map_err(|_| ReadError::TransportUnavailable)
+            })
+            .transpose()
+    }
+
+    async fn newest(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+    ) -> Result<Vec<Box<RawValue>>, ReadError> {
+        Err(ReadError::Unsupported)
+    }
+
+    async fn state(
+        &self,
+        key: &str,
+        session: &SessionId,
+    ) -> Result<(HostState, Option<Usage>), ReadError> {
+        self.session(key)
+            .filter(|attached| attached == session)
+            .ok_or(ReadError::SessionGone)?;
+        let Ok(client) = self.client().await else {
+            return Ok((HostState::Unknown, None));
+        };
+        Ok(match client.active(&session.0).await {
+            Ok(true) => (HostState::Busy, None),
+            Ok(false) => (HostState::Idle, None),
+            Err(_) => (HostState::Unknown, None),
+        })
+    }
+
+    /// The shared server keeps running for its other sessions; only the session's
+    /// attachment ends here.
+    async fn stop(&self, key: &str, _session: &SessionId) -> Result<(), crate::Error> {
+        self.attached.lock().unwrap().remove(key);
+        Ok(())
+    }
+
+    async fn delete(&self, key: &str, session: &SessionId) -> bool {
+        self.attached.lock().unwrap().remove(key);
+        match self.client().await {
+            Ok(client) => client.remove(&session.0).await.is_ok(),
+            Err(_) => false,
+        }
+    }
+}

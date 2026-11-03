@@ -32,6 +32,7 @@ id!(
 #[serde(rename_all = "kebab-case")]
 pub enum HarnessIdentity {
     Opencode,
+    Opencode2,
     Pi,
     Omp,
     ClaudeCode,

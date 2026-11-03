@@ -40,7 +40,11 @@ pub enum HostLane {
 }
 
 /// Exact executable versions this module accepts, and the lane each one runs.
-pub const ACCEPTED: &[(&str, HostLane)] = &[("1.18.35", HostLane::V1), ("2.0.26", HostLane::V2)];
+pub const ACCEPTED: &[(&str, HostLane)] = &[
+    ("1.18.35", HostLane::V1),
+    ("2.0.26", HostLane::V2),
+    ("2.2.3", HostLane::V2),
+];
 
 /// The lane of an exact accepted version. Any other version, including a newer patch, is refused
 /// until its routes, plugin loader and process behaviour have been checked against this module

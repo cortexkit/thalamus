@@ -6,13 +6,14 @@
 //!
 //! The halves are kept in separate modules so they can be built and reviewed independently:
 //! `host` owns the private `opencode serve` process (spawn, version check, credential,
-//! process inventory and identity-checked shutdown) for both versions, while `runner` drives
+//! process inventory and identity-checked shutdown) for both versions, `runner` drives
 //! sessions on an OpenCode 1.x server over its v1 HTTP and event API and records deliveries
-//! in the receipt ledger.
+//! in the receipt ledger, and `v2` drives sessions on a shared OpenCode 2 server.
 
 mod history_projection;
 pub mod host;
 pub mod runner;
+pub mod v2;
 
 /// OpenCode 1 canonicalizes its directory on create; keep the caller's accepted
 /// spelling while verifying that the stored directory names the same project.

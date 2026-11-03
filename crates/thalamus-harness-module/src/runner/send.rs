@@ -964,6 +964,35 @@ impl Runner {
             )
             .await?
             .map_err(|reply| launch_refusal(reply, &offered))?;
+        // A host that installs the plan's tools itself (`reinstalls_in_place`) is given
+        // admission's own tools, which the module runs: there is no second fetch to drift.
+        let in_place = selected_host.reinstalls_in_place();
+        let mut launched = launched;
+        if in_place {
+            launched.registrations = admitted
+                .as_ref()
+                .map(|admitted| {
+                    admitted
+                        .tools
+                        .iter()
+                        .map(|(provider, names)| crate::native_tools::Registration {
+                            module_id: provider.clone(),
+                            preset: admitted
+                                .selections
+                                .iter()
+                                .find(|selection| &selection.module_id == provider)
+                                .and_then(|selection| selection.preset.clone()),
+                            names: names.clone(),
+                            dropped: Vec::new(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        let host_tools = admitted
+            .as_ref()
+            .filter(|_| in_place)
+            .map(|admitted| json!(admitted.tool_definitions));
         // The host registers the plan's tools from its own fetch. If it registered other
         // names than admission froze, the plan changed in between: refuse, and leave no
         // host behind.
@@ -1036,6 +1065,9 @@ impl Runner {
             })
             .collect();
         frozen.extend(super::run_params::frozen(&limits));
+        if let Some(host_tools) = host_tools {
+            frozen.insert(super::session_change::HOST_TOOLS.into(), host_tools);
+        }
         super::rich_ui::freeze(&mut frozen, rich_ui.as_ref());
         if let Some(value) = object
             .get(cortexkit_role_llm_runner::structured_output::FIELD)

@@ -22,6 +22,8 @@ pub enum ContentLocator {
     Opencode { database: PathBuf, session: String },
     /// A Pi session's JSONL journal and the session id its header names.
     Pi { file: PathBuf, session: String },
+    /// A session on the module's shared OpenCode 2 server, read through its HTTP API.
+    Opencode2 { session: String },
 }
 
 impl ContentLocator {
@@ -29,6 +31,7 @@ impl ContentLocator {
         match self {
             Self::Opencode { .. } => "opencode",
             Self::Pi { .. } => "pi",
+            Self::Opencode2 { .. } => crate::opencode2::HARNESS,
         }
     }
 
@@ -39,7 +42,7 @@ impl ContentLocator {
     /// the journal holds the same message.
     pub(crate) fn stored_before_report(&self) -> bool {
         match self {
-            Self::Opencode { .. } => true,
+            Self::Opencode { .. } | Self::Opencode2 { .. } => true,
             Self::Pi { .. } => false,
         }
     }
@@ -101,6 +104,9 @@ impl ContentSources {
             }
             ContentLocator::Pi { file, session } => Arc::new(PiJournal {
                 journal: Mutex::new(thalamus_harness_pi::content::Journal::new(file, session)),
+            }),
+            ContentLocator::Opencode2 { session } => Arc::new(Opencode2 {
+                session: session.clone(),
             }),
         };
         open.insert(session_ref.to_owned(), reader.clone());
@@ -217,6 +223,59 @@ impl HarnessContent for OpenCode {
 /// `serializer_profile::pi_served_body`).
 struct PiJournal {
     journal: Mutex<thalamus_harness_pi::content::Journal>,
+}
+
+/// OpenCode 2: messages as the module's shared server serves them over HTTP, which decodes
+/// its tables (rows, parts and stored media) the way its own readers do. Reads run on a
+/// short-lived thread with its own runtime, because a store read can run on any thread.
+struct Opencode2 {
+    session: String,
+}
+
+impl HarnessContent for Opencode2 {
+    fn profile(&self) -> &'static str {
+        crate::compaction::OPENCODE2_SERIALIZER_PROFILE
+    }
+
+    fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {
+        if mids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let endpoint = crate::opencode2::server_endpoint()
+            .ok_or("harness store unreadable: the OpenCode 2 server isn't running")?;
+        let session = self.session.clone();
+        let mids: Vec<String> = mids.iter().map(|mid| (*mid).to_owned()).collect();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| error.to_string())?;
+                    runtime.block_on(async move {
+                        let client = thalamus_harness_opencode::v2::Client::new(endpoint)
+                            .map_err(|error| error.to_string())?;
+                        let reads = mids.iter().map(|mid| client.message(&session, mid));
+                        let found = futures_util::future::join_all(reads).await;
+                        let mut out = HashMap::with_capacity(mids.len());
+                        for (mid, found) in mids.iter().zip(found) {
+                            match found {
+                                Ok(Some(message)) => {
+                                    out.insert(mid.clone(), message);
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    return Err(format!("harness store unreadable: {error}"))
+                                }
+                            }
+                        }
+                        Ok(out)
+                    })
+                })
+                .join()
+                .map_err(|_| "harness store unreadable: the read thread failed".to_owned())?
+        })
+    }
 }
 
 impl HarnessContent for PiJournal {

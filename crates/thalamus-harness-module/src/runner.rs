@@ -54,6 +54,8 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::fakes as test_fakes;
 #[cfg(test)]
+mod tests_opencode2_real;
+#[cfg(test)]
 mod tests_pi_history;
 #[cfg(test)]
 mod tests_pi_identity;

@@ -1,0 +1,225 @@
+// Thalamus's plugin for the module's shared OpenCode 2 server. The module creates and
+// drives every session on this server; the plugin makes each model request carry only
+// that session's plan: its system text, its tools, and the pre-user hooks on text the
+// person types. Plan tools run in the module, through the provider that serves them.
+//
+// The module passes its endpoint address in THALAMUS_BRIDGE_URL and a token through an
+// inherited pipe (THALAMUS_BRIDGE_TOKEN_FD), never the environment, which the shell
+// tool would pass on. Every route names the OpenCode session it acts for; the module
+// answers only for sessions it hosts.
+import { closeSync, readSync } from "node:fs";
+
+// A call without a declared reply limit gets this long before the plugin gives up on
+// the module's answer. The module enforces each tool's own limit first.
+const UNDECLARED_CALL_MS = 10 * 60_000;
+const REPLY_MARGIN_MS = 30_000;
+const ROUTE_MS = 10_000;
+export const PRE_USER_DEADLINE_MS = 3_000;
+// Where the runner marks a message it delivered, in the prompt's metadata.
+export const DELIVERY_KEY = "cortexkit_delivery";
+// OpenCode 2 wraps plugin tools into its code-mode `execute` tool unless they opt out;
+// plan tools are offered top level, as the plan names them.
+const TOOL_OPTIONS = Object.freeze({ codemode: false });
+
+function failure(code) {
+  return Object.assign(new Error(code), { code });
+}
+
+// The token is read once per process and its descriptor closed, so no tool started
+// later inherits it.
+export function readToken(fd) {
+  const chunks = [];
+  const buffer = Buffer.alloc(513);
+  let size = 0;
+  try {
+    while (true) {
+      const count = readSync(fd, buffer, 0, buffer.length, null);
+      if (count === 0) break;
+      size += count;
+      if (size > 512) throw failure("invalid_launch_settings");
+      chunks.push(Buffer.from(buffer.subarray(0, count)));
+    }
+  } finally {
+    try { closeSync(fd); } catch {}
+  }
+  const token = Buffer.concat(chunks).toString("latin1").trim();
+  if (!/^[0-9a-f]{64}$/.test(token)) throw failure("invalid_launch_settings");
+  return token;
+}
+
+export function linkFromEnv(env) {
+  const url = env.THALAMUS_BRIDGE_URL;
+  const fd = Number(env.THALAMUS_BRIDGE_TOKEN_FD);
+  if (typeof url !== "string" || !/^http:\/\/127\.0\.0\.1:\d+$/.test(url) || !Number.isSafeInteger(fd)) {
+    throw failure("invalid_launch_settings");
+  }
+  return { url, token: readToken(fd) };
+}
+
+export function createClient(link, fetchImpl = fetch) {
+  return async function call(path, body, ms = ROUTE_MS) {
+    const response = await fetchImpl(link.url + path, {
+      method: "POST",
+      headers: { authorization: `Bearer ${link.token}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(ms),
+    });
+    if (!response.ok) throw failure(`module_http_${response.status}`);
+    return response.json();
+  };
+}
+
+function deadline(tool, args) {
+  const reply = tool.reply;
+  if (!reply || !Number.isSafeInteger(reply.max_ms)) return UNDECLARED_CALL_MS + REPLY_MARGIN_MS;
+  const hold = reply.hold_argument;
+  if (!hold) return reply.max_ms + REPLY_MARGIN_MS;
+  const value = args?.[hold.name];
+  const ms = Number.isSafeInteger(value) && value >= 1 ? value : hold.default_ms;
+  return Math.min(ms + hold.grace_ms, reply.max_ms) + REPLY_MARGIN_MS;
+}
+
+// A provider's result in OpenCode 2's tool-result shape (`{content}`): text and files in
+// order. OpenCode 2's `output` field means structured output, so text goes in `content`.
+export function toolResult(result) {
+  if (typeof result === "string") return { content: result };
+  if (typeof result?.output === "string") return { content: result.output };
+  if (Array.isArray(result?.content)) {
+    const content = result.content.flatMap((part) => {
+      if (part?.type === "text" && typeof part.text === "string") return [{ type: "text", text: part.text }];
+      if (part?.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string") {
+        return [{ type: "file", uri: `data:${part.mimeType};base64,${part.data}`, mime: part.mimeType }];
+      }
+      return [];
+    });
+    return { content };
+  }
+  return { content: JSON.stringify(result) };
+}
+
+function inputSchema(tool) {
+  return tool.input_schema ?? { type: "object", properties: {} };
+}
+
+export function createThalamus({ call, onError = (error) => process.stderr.write(`thalamus: ${error?.message ?? error}\n`) }) {
+  // Each registered tool's definition, so a changed one is registered again. OpenCode
+  // keeps one definition per name for the whole server.
+  const registered = new Map();
+  // Per session, the plan tool names its newest surface offered.
+  const allowed = new Map();
+  let registration;
+
+  function definition(tool) {
+    return JSON.stringify([tool.description ?? "", inputSchema(tool), tool.reply ?? null]);
+  }
+
+  function executable(tool) {
+    return {
+      name: tool.name,
+      description: typeof tool.description === "string" ? tool.description : "",
+      input: inputSchema(tool),
+      options: { ...TOOL_OPTIONS },
+      async execute(input, context) {
+        const session_id = context?.sessionID;
+        const call_id = context?.id;
+        const cancel = () => { void call("/oc2/tools/cancel", { session_id, call_id }).catch(onError); };
+        context?.signal?.addEventListener?.("abort", cancel, { once: true });
+        try {
+          const reply = await call("/oc2/tools/execute",
+            { session_id, call_id, tool: tool.name, args: input ?? {} }, deadline(tool, input));
+          if (reply?.accepted === false) throw failure(reply.reason ?? "tool_refused");
+          const outcome = reply?.result;
+          if (outcome?.outcome === "completed") return toolResult(outcome.result);
+          throw failure(JSON.stringify(outcome ?? { outcome: "invalid_reply" }));
+        } finally {
+          context?.signal?.removeEventListener?.("abort", cancel);
+        }
+      },
+    };
+  }
+
+  // Register any tool the surface names that isn't registered with this definition yet,
+  // then reload so the server offers it from this request on.
+  async function ensure(ctx, tools) {
+    let changed = false;
+    for (const tool of tools) {
+      const value = definition(tool);
+      if (registered.get(tool.name)?.value === value) continue;
+      registered.set(tool.name, { value, tool });
+      changed = true;
+    }
+    if (!changed) return;
+    const all = [...registered.values()].map(({ tool }) => executable(tool));
+    const previous = registration;
+    registration = await ctx.tool.transform((editor) => {
+      for (const tool of all) {
+        if (editor.get(tool.name)) editor.remove(tool.name);
+        editor.add({ ...tool, input: structuredClone(tool.input) });
+      }
+    });
+    await previous?.dispose?.();
+    await ctx.tool.reload();
+  }
+
+  // Each model request of a hosted session carries exactly its plan's system text and
+  // tools. A session the module doesn't host is refused: this server serves none.
+  async function context(ctx, event) {
+    const surface = await call("/oc2/surface", { session_id: event.sessionID });
+    if (surface?.managed !== true) throw failure("thalamus_session_not_hosted");
+    const tools = Array.isArray(surface.tools) ? surface.tools.filter((tool) => typeof tool?.name === "string") : [];
+    await ensure(ctx, tools);
+    const names = new Set(tools.map((tool) => tool.name));
+    allowed.set(event.sessionID, names);
+    if (typeof surface.system_text === "string") event.system = [{ type: "text", text: surface.system_text }];
+    event.tools = Object.fromEntries(Object.entries(event.tools ?? {}).filter(([name]) => names.has(name)));
+    if (surface.install === true) {
+      const answer = await call("/oc2/surface/confirm",
+        { session_id: event.sessionID, generation: surface.generation, verified: true });
+      if (answer?.abort === true) throw failure("host_relaunch_failed");
+    }
+  }
+
+  // No tool runs for a hosted session unless its plan names it, whatever asked for it.
+  function gate(event) {
+    const names = allowed.get(event?.sessionID);
+    if (!names || !names.has(event?.tool)) throw failure("tool_not_selected");
+  }
+
+  // Text the person typed into an attached terminal passes the session's pre-user hooks
+  // before OpenCode stores it. The runner's own deliveries passed them when written.
+  async function prompt(event) {
+    if (event?.metadata?.[DELIVERY_KEY]) return;
+    const text = event?.prompt?.text;
+    if (typeof text !== "string") return;
+    let reply;
+    try {
+      reply = await call("/oc2/pre_user",
+        { session_id: event.sessionID, blocks: [text], deadline_ms: PRE_USER_DEADLINE_MS },
+        PRE_USER_DEADLINE_MS + 1_000);
+    } catch (error) {
+      onError(error);
+      return;
+    }
+    if (reply?.managed === false) return;
+    if (reply?.refused === "pre_user_unavailable") throw failure("pre_user_unavailable");
+    const blocks = reply?.blocks;
+    if (Array.isArray(blocks) && blocks.length === 1 && typeof blocks[0] === "string") event.prompt.text = blocks[0];
+  }
+
+  return { context, gate, prompt, ensure };
+}
+
+export default {
+  id: "thalamus",
+  async setup(ctx) {
+    const thalamus = createThalamus({ call: createClient(linkFromEnv(process.env)) });
+    await ctx.session.hook("context", (event) => thalamus.context(ctx, event));
+    await ctx.session.hook("prompt", (event) => thalamus.prompt(event));
+    await ctx.tool.hook("execute.before", (event) => thalamus.gate(event));
+    // Auxiliary model requests have no plan: a title or summary run would send the
+    // session's history under OpenCode's own system text and tools.
+    for (const kind of ["title", "generate"]) {
+      await ctx.session.hook(kind, () => { throw failure(`thalamus_${kind}_refused`); });
+    }
+  },
+};

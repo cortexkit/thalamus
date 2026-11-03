@@ -74,7 +74,10 @@ impl EntryCodec for OpenCode2 {
             mid: created.and(value["id"].as_str()),
             role,
             parent_mid: None,
-            origin: if delivery.is_object() { "runner" } else { "host" },
+            // Every row is one OpenCode stored itself, the runner's delivered prompts
+            // included: `runner` marks only an entry the runner holds and the host
+            // doesn't, which OpenCode 2 never has.
+            origin: "host",
             semantic_digest: content_digest(value),
             content_digest: content_digest(value),
             delivered_as,
@@ -226,8 +229,13 @@ fn part_chars(part: &Value) -> u64 {
 }
 
 fn chars(row: &Value) -> u64 {
-    let own = row["text"].as_str().map_or(0, |text| text.chars().count() as u64);
-    own + parts(row).into_iter().map(|(_, part)| part_chars(part)).sum::<u64>()
+    let own = row["text"]
+        .as_str()
+        .map_or(0, |text| text.chars().count() as u64);
+    own + parts(row)
+        .into_iter()
+        .map(|(_, part)| part_chars(part))
+        .sum::<u64>()
 }
 
 /// OpenCode 2 stores 0 for a count the provider didn't report, so all four at 0 is no
@@ -301,7 +309,12 @@ fn payloads(row: &Value) -> Vec<Payload> {
                     file_data(block, &block_at, &mut out);
                     media::strings(block, &block_at, &|key| key == "data", &mut out);
                 }
-                media::strings(item, &at, &|key| key == "state" || key == "native", &mut out);
+                media::strings(
+                    item,
+                    &at,
+                    &|key| key == "state" || key == "native",
+                    &mut out,
+                );
                 media::strings(
                     &item["state"],
                     &state_at,

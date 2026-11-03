@@ -52,7 +52,12 @@ pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
         .map(|raw| {
             let value: Value = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
             if value.get("info").is_none() && value["type"].is_string() {
-                return pi_row(raw, &value);
+                // Every Pi journal entry carries its RFC 3339 `timestamp`; an OpenCode 2
+                // row carries `time` in epoch milliseconds instead.
+                if value["timestamp"].is_string() {
+                    return pi_row(raw, &value);
+                }
+                return opencode2_row(raw, &value);
             }
             let info = &value["info"];
             let parts = value["parts"].as_array().cloned().unwrap_or_default();
@@ -133,6 +138,69 @@ fn pi_row(raw: Box<RawValue>, value: &Value) -> Row {
             .filter_map(|block| block["id"].as_str().map(str::to_owned))
             .collect(),
         raw,
+    }
+}
+
+/// An OpenCode 2 row as served by its API: id, type and time at the top level, an
+/// assistant row's `finish` and `error` beside them, and its text and tool calls as
+/// `content` items. Its error is put in the shape [`host_error`] reads. Like a Pi entry,
+/// an OpenCode 2 assistant row names no user row it answers; the caller that knows the
+/// run's newest user row sets `parent`.
+fn opencode2_row(raw: Box<RawValue>, value: &Value) -> Row {
+    let content = value["content"].as_array().cloned().unwrap_or_default();
+    let error = value
+        .get("error")
+        .filter(|error| error.is_object())
+        .map(|error| {
+            json!({
+                "name": error["type"].as_str().unwrap_or("error"),
+                "data": {"message": error["message"].as_str().unwrap_or("the provider failed")},
+            })
+        });
+    let mut text: Vec<String> = content
+        .iter()
+        .filter(|item| item["type"] == "text")
+        .filter_map(|item| item["text"].as_str().map(str::to_owned))
+        .collect();
+    if let Some(prompt) = value["text"].as_str() {
+        text.insert(0, prompt.to_owned());
+    }
+    Row {
+        id: value["id"].as_str().unwrap_or_default().to_owned(),
+        role: crate::runner::store::entry_codec::opencode2::model_role(value)
+            .unwrap_or_default()
+            .to_owned(),
+        parent: None,
+        time: value["time"].clone(),
+        finish: value["finish"].as_str().map(str::to_owned),
+        error,
+        completed: value["time"]["completed"].is_number(),
+        summary: false,
+        marker: value["type"] == "compaction",
+        text,
+        tool_calls: content
+            .iter()
+            .filter(|item| item["type"] == "tool")
+            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+            .collect(),
+        raw,
+    }
+}
+
+/// Whether `harness`'s assistant rows name the user row they answer. OpenCode 1's do
+/// (`parentID`); a Pi entry links to the previous journal entry and an OpenCode 2 row
+/// links to nothing, so for those the answer is found by numbering.
+pub(super) fn rows_name_their_prompt(harness: &str) -> bool {
+    harness == "opencode"
+}
+
+/// Where `harness` keeps a message's id: under `info` for OpenCode 1, at the top level
+/// otherwise.
+pub(super) fn message_id<'a>(harness: &str, message: &'a Value) -> Option<&'a str> {
+    if harness == "opencode" {
+        message["info"]["id"].as_str()
+    } else {
+        message["id"].as_str()
     }
 }
 
@@ -233,6 +301,16 @@ fn tool_times(
     pin: &dyn Fn(&str) -> Result<Option<String>, Refusal>,
 ) -> Result<Vec<cortexkit_role_llm_runner::read::ToolTime>, Refusal> {
     use cortexkit_role_llm_runner::read::ToolTime;
+    if harness == crate::opencode2::HARNESS {
+        return Ok(message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["type"] == "tool")
+            .filter_map(|item| item["id"].as_str())
+            .map(ToolTime::new)
+            .collect());
+    }
     if harness == "pi" {
         return Ok(message["message"]["content"]
             .as_array()
@@ -995,16 +1073,9 @@ impl Runner {
         };
         let found = self.stored_description(session_ref, session, ordinal, true)?;
         let base = &found.described.base;
-        // OpenCode keeps a message's id, role and time under `info`; a Pi journal entry
-        // keeps its id at the top level and its role on the message.
-        let pi = session.harness == "pi";
-        let mid = if pi {
-            base["id"].as_str()
-        } else {
-            base["info"]["id"].as_str()
-        }
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| unreadable("message_id_missing"))?;
+        let mid = message_id(&session.harness, base)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| unreadable("message_id_missing"))?;
         let run = match &found.run_id {
             Some(run_id) => Some(RunAttribution {
                 run_id: run_id.clone(),
@@ -1020,10 +1091,12 @@ impl Runner {
             .transpose()
             .map_err(|_| unreadable("delivery_not_json"))?;
         let placeholder = RawValue::from_string("null".into()).expect("null is JSON");
-        let role = if pi {
-            crate::compaction::pi::role(base)
-        } else {
-            base["info"]["role"].as_str()
+        let role = match session.harness.as_str() {
+            "pi" => crate::compaction::pi::role(base),
+            crate::opencode2::HARNESS => {
+                crate::runner::store::entry_codec::opencode2::model_role(base)
+            }
+            _ => base["info"]["role"].as_str(),
         }
         .unwrap_or_default();
         let rich_ui = entry_stamp(found.run_id.as_ref(), role)?;
@@ -1046,12 +1119,19 @@ impl Runner {
         } else {
             Vec::new()
         };
-        let pi_time = pi.then(|| json!({"created": found.written_at}));
+        // OpenCode 1 keeps a message's time under `info`, OpenCode 2 at the top level; a
+        // Pi entry's is the time it was written.
+        let pi_time = (session.harness == "pi").then(|| json!({"created": found.written_at}));
+        let time = match session.harness.as_str() {
+            "pi" => pi_time.as_ref().unwrap_or(&Value::Null),
+            crate::opencode2::HARNESS => &base["time"],
+            _ => &base["info"]["time"],
+        };
         let mut entry = Entry {
             ordinal: found.ordinal,
             mid,
             role,
-            time: pi_time.as_ref().unwrap_or(&base["info"]["time"]),
+            time,
             written_at: found.written_at,
             delivered_as,
             tool_calls: self.store.snapshot(session_ref, |tx| {

@@ -1,0 +1,6 @@
+{
+  "name": "@cortexkit/thalamus-opencode2",
+  "private": true,
+  "type": "module",
+  "main": "./index.mjs"
+}

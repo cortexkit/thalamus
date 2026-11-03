@@ -43,7 +43,11 @@ const LOCATION_PREFIX: &str = "The working directory has been changed to ";
 /// Map `rows`, a session's rows in `seq` order, to entries. The first entry takes ordinal
 /// `first_ordinal`. Parts carry no numbers yet: numbering needs the latest marker's cut
 /// ([`super::number`]).
-pub fn entries(rows: &[Value], first_ordinal: u64, known: &Known) -> Result<Vec<Entry>, Unreadable> {
+pub fn entries(
+    rows: &[Value],
+    first_ordinal: u64,
+    known: &Known,
+) -> Result<Vec<Entry>, Unreadable> {
     let mut out = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
         let id = row["id"].as_str().ok_or_else(|| Unreadable {
@@ -80,7 +84,13 @@ pub fn entries(rows: &[Value], first_ordinal: u64, known: &Known) -> Result<Vec<
         let written_at = row["time"]["created"]
             .as_u64()
             .ok_or_else(|| unreadable("message has no creation time"))?;
-        let mut entry = Entry::new(first_ordinal + out.len() as u64, id, role, written_at, parts);
+        let mut entry = Entry::new(
+            first_ordinal + out.len() as u64,
+            id,
+            role,
+            written_at,
+            parts,
+        );
         match kind {
             "user" | "synthetic" => {
                 if let Some(notice) = known.notices.get(id) {
@@ -105,7 +115,12 @@ pub fn entries(rows: &[Value], first_ordinal: u64, known: &Known) -> Result<Vec<
 /// One text part with id `id`, or none when the text is absent or empty.
 fn text_part(id: &str, text: Option<&str>) -> Vec<Part> {
     match text {
-        Some(text) if !text.is_empty() => vec![Part::new(id, PartBody::Text { text: text.to_owned() })],
+        Some(text) if !text.is_empty() => vec![Part::new(
+            id,
+            PartBody::Text {
+                text: text.to_owned(),
+            },
+        )],
         _ => Vec::new(),
     }
 }
@@ -123,7 +138,12 @@ fn user_parts(row: &Value) -> Vec<Part> {
     let mut out = Vec::new();
     for (index, skill) in array(&row["skills"]).iter().enumerate() {
         if let Some(text) = skill["text"].as_str() {
-            out.push(Part::new(format!("skill:{index}"), PartBody::Text { text: text.to_owned() }));
+            out.push(Part::new(
+                format!("skill:{index}"),
+                PartBody::Text {
+                    text: text.to_owned(),
+                },
+            ));
         }
     }
     out.extend(text_part("text", row["text"].as_str()));
@@ -254,13 +274,20 @@ fn tool(item: &Value, known: &Known) -> ToolPart {
     };
     // A streaming call's input is still JSON text; OpenCode sends it parsed when it parses.
     let input = match &state["input"] {
-        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| state["input"].clone()),
+        Value::String(text) => {
+            serde_json::from_str(text).unwrap_or_else(|_| state["input"].clone())
+        }
         input => input.clone(),
     };
-    let mut part = ToolPart::new(call_id.clone(), item["name"].as_str().unwrap_or_default(), input, status)
-        .with_provider_executed(item["executed"] == true)
-        .with_attachments(attachments(content))
-        .with_delivered(known.delivered.get(&call_id).cloned().unwrap_or_default());
+    let mut part = ToolPart::new(
+        call_id.clone(),
+        item["name"].as_str().unwrap_or_default(),
+        input,
+        status,
+    )
+    .with_provider_executed(item["executed"] == true)
+    .with_attachments(attachments(content))
+    .with_delivered(known.delivered.get(&call_id).cloned().unwrap_or_default());
     if let Some(output) = output {
         part = part
             .with_output_bytes(output.len() as u64)

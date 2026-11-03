@@ -408,6 +408,19 @@ thread_local! {
     /// transaction can then be overtaken by a commit made while it waits.
     pub(super) static WINDOW_STATE_PAUSE: std::cell::Cell<Option<Pause>> = const { std::cell::Cell::new(None) };
 }
+impl Runner {
+    /// Whether the runner has stored the host message `mid` in `session_ref`.
+    pub(crate) fn message_stored(
+        &self,
+        session_ref: &str,
+        mid: &str,
+    ) -> Result<bool, crate::Error> {
+        Ok(self
+            .store
+            .snapshot(session_ref, |tx| tx.message_assignment(mid))?
+            .is_some())
+    }
+}
 
 #[async_trait]
 impl WindowIngest for Runner {

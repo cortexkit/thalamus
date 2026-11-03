@@ -75,13 +75,20 @@ fn an_unfinished_step_is_not_settled_and_an_error_ends_the_run() {
 fn a_runner_delivery_is_marked_from_the_rows_metadata() {
     let row = json!({
         "id": "msg_u", "type": "user", "text": "hello", "time": {"created": 5},
-        "metadata": {DELIVERY_KEY: {"mode": "turn"}},
+        "metadata": {DELIVERY_KEY: {"mode": "idle_start", "delivery_id": "llmr:1"}},
     });
     let entry = OpenCode2.decode(&row);
-    assert_eq!(entry.origin, "runner");
+    // OpenCode stored it, so it is a host message; its delivery says how it went in.
+    assert_eq!(entry.origin, "host");
+    assert!(entry
+        .delivered_as
+        .as_deref()
+        .is_some_and(|d| d.contains("idle_start")));
     assert!(entry.compaction_facts.prompt);
     let typed = json!({"id": "msg_t", "type": "user", "text": "typed", "time": {"created": 6}});
-    assert_eq!(OpenCode2.decode(&typed).origin, "host");
+    let typed = OpenCode2.decode(&typed);
+    assert_eq!(typed.origin, "host");
+    assert!(typed.delivered_as.is_none());
 }
 
 #[test]
@@ -90,7 +97,10 @@ fn rows_the_model_never_sees_have_no_role_and_a_row_without_a_time_no_id() {
         (json!({"type": "user"}), Some("user")),
         (json!({"type": "synthetic"}), Some("user")),
         (json!({"type": "shell"}), Some("user")),
-        (json!({"type": "shell", "metadata": {"background": true}}), None),
+        (
+            json!({"type": "shell", "metadata": {"background": true}}),
+            None,
+        ),
         (json!({"type": "model-switched"}), Some("user")),
         (json!({"type": "system"}), Some("system")),
         (json!({"type": "compaction"}), None),

@@ -1847,10 +1847,11 @@ impl Runner {
                             entry.raw,
                         )
                         .expect("stored JSON")]);
-                        if session.harness == "pi" {
-                            // Pi's entries link to the previous journal entry, not to the
-                            // user message they answer. The answer follows the run's
-                            // newest user entry when it is numbered after it.
+                        if !super::read::rows_name_their_prompt(&session.harness) {
+                            // A Pi entry links to the previous journal entry and an
+                            // OpenCode 2 row to nothing, not to the user message they
+                            // answer. The answer follows the run's newest user entry when
+                            // it is numbered after it.
                             if let (Some(row), Some(user)) = (parsed.first_mut(), &latest_user) {
                                 let answer = tx.entry_ordinal(&session.lineage, &row.id)?;
                                 let asked = tx.entry_ordinal(&session.lineage, user)?;

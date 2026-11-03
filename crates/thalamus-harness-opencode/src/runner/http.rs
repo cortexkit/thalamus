@@ -9,7 +9,7 @@ use hyper_util::{
 use serde_json::Value;
 use std::time::Duration;
 
-pub(super) struct Http {
+pub(crate) struct Http {
     base: String,
     authorization: String,
     /// The OpenCode location every request is served in: the host's private session
@@ -18,7 +18,10 @@ pub(super) struct Http {
     client: Client<HttpConnector, Full<Bytes>>,
 }
 impl Http {
-    pub fn new(endpoint: ServerEndpoint, directory: Option<String>) -> Result<Self, RunnerError> {
+    pub(crate) fn new(
+        endpoint: ServerEndpoint,
+        directory: Option<String>,
+    ) -> Result<Self, RunnerError> {
         let uri: Uri = endpoint
             .base_url
             .parse()
@@ -70,14 +73,14 @@ impl Http {
             .await
             .map_err(|_| RunnerError::Transport)
     }
-    pub async fn history_json(
+    pub(crate) async fn history_json(
         &self,
         path: &str,
         budget: Duration,
     ) -> Result<Option<Value>, RunnerError> {
         self.json_mode("GET", path, None, budget, true).await
     }
-    pub async fn json(
+    pub(crate) async fn json(
         &self,
         method: &str,
         path: &str,
@@ -88,7 +91,7 @@ impl Http {
     }
     /// The response body exactly as the host sent it, for readers that must pass host
     /// rows on without re-encoding them. `None` when the host answers 404.
-    pub async fn raw_json(
+    pub(crate) async fn raw_json(
         &self,
         path: &str,
         budget: Duration,
@@ -145,7 +148,7 @@ impl Http {
         .await
         .map_err(|_| RunnerError::Transport)?
     }
-    pub async fn write(
+    pub(crate) async fn write(
         &self,
         path: &str,
         body: Value,
@@ -186,8 +189,16 @@ impl Http {
         .await
         .map_err(|_| RunnerError::Transport)?
     }
-    pub async fn stream(&self, budget: Duration) -> Result<Incoming, RunnerError> {
-        let response = tokio::time::timeout(budget, self.request("GET", "/event", None))
+    pub(crate) async fn stream(&self, budget: Duration) -> Result<Incoming, RunnerError> {
+        self.stream_at("/event", budget).await
+    }
+    /// The server-sent event stream at `path`.
+    pub(crate) async fn stream_at(
+        &self,
+        path: &str,
+        budget: Duration,
+    ) -> Result<Incoming, RunnerError> {
+        let response = tokio::time::timeout(budget, self.request("GET", path, None))
             .await
             .map_err(|_| RunnerError::Transport)??;
         if !response.status().is_success()
@@ -211,7 +222,7 @@ fn json_content_type(response: &Response<Incoming>) -> bool {
         .and_then(|v| v.split(';').next())
         == Some("application/json")
 }
-pub(super) fn segment(text: &str) -> String {
+pub(crate) fn segment(text: &str) -> String {
     text.bytes()
         .map(|b| {
             if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {

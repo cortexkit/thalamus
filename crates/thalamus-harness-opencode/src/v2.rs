@@ -1,0 +1,187 @@
+//! Sessions on an OpenCode 2 server, driven over its HTTP API (`/api/...`). One server
+//! hosts many sessions, so every call names its session. Routes and shapes are read from
+//! OpenCode 2.2.3's `packages/protocol/src/groups/session.ts` and `message.ts`; each
+//! answer arrives as `{data: ...}`.
+use crate::runner::http::{segment, Http};
+use crate::runner::{RunnerError, ServerEndpoint};
+use serde_json::{json, Value};
+use std::time::Duration;
+
+const BUDGET: Duration = Duration::from_secs(10);
+
+pub struct Client {
+    http: Http,
+}
+
+impl Client {
+    pub fn new(endpoint: ServerEndpoint) -> Result<Self, RunnerError> {
+        Ok(Self {
+            http: Http::new(endpoint, None)?,
+        })
+    }
+
+    /// Create a session in `directory` under the runner's chosen `id`, so a retried
+    /// create after a lost reply names the same session.
+    pub async fn create_session(
+        &self,
+        id: &str,
+        directory: &str,
+        model: Option<Value>,
+    ) -> Result<Value, RunnerError> {
+        let mut body = json!({"id": id, "location": {"directory": directory}});
+        if let Some(model) = model {
+            body["model"] = model;
+        }
+        self.data("POST", "/api/session", Some(body)).await
+    }
+
+    /// The session, or `None` when the server holds no session with that id.
+    pub async fn session(&self, id: &str) -> Result<Option<Value>, RunnerError> {
+        Ok(self
+            .http
+            .json(
+                "GET",
+                &format!("/api/session/{}", segment(id)),
+                None,
+                BUDGET,
+            )
+            .await?
+            .map(|reply| reply["data"].clone()))
+    }
+
+    /// Admit one input. `body` carries the message `id` the runner chose, the prompt's
+    /// `text` and `files`, `metadata`, `delivery` (`steer` or `queue`) and `resume`.
+    pub async fn prompt(&self, session: &str, body: Value) -> Result<Value, RunnerError> {
+        self.data(
+            "POST",
+            &format!("/api/session/{}/prompt", segment(session)),
+            Some(body),
+        )
+        .await
+    }
+
+    /// Admit a synthetic message (a template send), which the model reads as user text.
+    pub async fn synthetic(&self, session: &str, body: Value) -> Result<Value, RunnerError> {
+        self.data(
+            "POST",
+            &format!("/api/session/{}/synthetic", segment(session)),
+            Some(body),
+        )
+        .await
+    }
+
+    /// Stop the session's running execution. `false` when it was already idle.
+    pub async fn interrupt(&self, session: &str) -> Result<bool, RunnerError> {
+        let reply = self
+            .http
+            .json(
+                "POST",
+                &format!("/api/session/{}/interrupt", segment(session)),
+                Some(json!({})),
+                BUDGET,
+            )
+            .await?
+            .ok_or(RunnerError::Gone)?;
+        reply["interrupted"]
+            .as_bool()
+            .ok_or(RunnerError::InvalidResponse)
+    }
+
+    /// Whether the session is executing now: the server lists only active sessions.
+    pub async fn active(&self, session: &str) -> Result<bool, RunnerError> {
+        let reply = self
+            .http
+            .json("GET", "/api/session/active", None, BUDGET)
+            .await?
+            .ok_or(RunnerError::InvalidResponse)?;
+        let active = reply["data"]
+            .as_object()
+            .ok_or(RunnerError::InvalidResponse)?;
+        Ok(active.contains_key(session))
+    }
+
+    /// Whether the server answers its authenticated info route.
+    pub async fn healthy(&self) -> bool {
+        matches!(
+            self.http
+                .json("GET", "/api/info", None, Duration::from_secs(2))
+                .await,
+            Ok(Some(_))
+        )
+    }
+
+    /// Remove the session and its history. `true` when it is gone.
+    pub async fn remove(&self, session: &str) -> Result<(), RunnerError> {
+        self.http
+            .json(
+                "DELETE",
+                &format!("/api/session/{}", segment(session)),
+                None,
+                BUDGET,
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// One stored message as the server decodes it, or `None` when it holds none by that id.
+    pub async fn message(&self, session: &str, mid: &str) -> Result<Option<Value>, RunnerError> {
+        Ok(self
+            .http
+            .json(
+                "GET",
+                &format!("/api/session/{}/message/{}", segment(session), segment(mid)),
+                None,
+                BUDGET,
+            )
+            .await?
+            .map(|reply| reply["data"].clone()))
+    }
+
+    /// One page of the session's messages as the server decodes them, in `order` (`asc`
+    /// or `desc`) or continuing from `cursor`, with the cursors for the next page.
+    pub async fn messages(
+        &self,
+        session: &str,
+        order: &str,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<Value>, Value), RunnerError> {
+        let mut path = format!("/api/session/{}/message?limit={limit}", segment(session));
+        match cursor {
+            Some(cursor) => path.push_str(&format!("&cursor={}", segment(cursor))),
+            None => path.push_str(&format!("&order={order}")),
+        }
+        let reply = self
+            .http
+            .json("GET", &path, None, BUDGET)
+            .await?
+            .ok_or(RunnerError::Gone)?;
+        let rows = reply["data"]
+            .as_array()
+            .cloned()
+            .ok_or(RunnerError::InvalidResponse)?;
+        Ok((rows, reply["cursor"].clone()))
+    }
+
+    /// The server's event stream: one `data:` line per event, each a JSON object with
+    /// its `type`. It ends when the server stops.
+    pub async fn events(&self) -> Result<hyper::body::Incoming, RunnerError> {
+        self.http
+            .stream_at("/api/event", Duration::from_secs(10))
+            .await
+    }
+
+    async fn data(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, RunnerError> {
+        let reply = self
+            .http
+            .json(method, path, body, BUDGET)
+            .await?
+            .ok_or(RunnerError::Gone)?;
+        Ok(reply["data"].clone())
+    }
+}

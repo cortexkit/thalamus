@@ -18,7 +18,7 @@ mod adapter;
 pub mod builtins;
 mod events;
 pub mod host_text;
-mod http;
+pub(crate) mod http;
 mod ids;
 mod read_surface;
 pub use events::EventStamp;

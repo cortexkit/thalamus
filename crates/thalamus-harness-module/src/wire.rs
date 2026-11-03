@@ -290,6 +290,14 @@ pub fn open_ledger_for(
 /// {field: "harness"}` until one is), its routing relay and billing, and compaction.
 /// Each applies its own migration chains to the store, so a start's chains are the
 /// ones this function and [`open_ledger`] apply together.
+/// What a start opens after the ledger: the runner, its session-event publisher, and the
+/// OpenCode 2 host when the configuration names one.
+pub(crate) type OpenedRunner = (
+    Arc<crate::runner::Runner>,
+    Arc<crate::session_events::Publisher>,
+    Option<Arc<crate::opencode2::Opencode2Host>>,
+);
+
 pub(crate) fn open_runner(
     store: &Arc<SqliteStore>,
     ledger: &SharedLedger,
@@ -298,13 +306,7 @@ pub(crate) fn open_runner(
     health: &Arc<Health>,
     connection_file_path: &std::path::Path,
     nonce: Option<&subc_os::LaunchNonce>,
-) -> Result<
-    (
-        Arc<crate::runner::Runner>,
-        Arc<crate::session_events::Publisher>,
-    ),
-    Error,
-> {
+) -> Result<OpenedRunner, Error> {
     // Session events and step hints share one renewable bus credential.
     let bus = Arc::new(crate::session_events::live::LiveBus::new(
         connection_file_path.to_path_buf(),
@@ -312,11 +314,25 @@ pub(crate) fn open_runner(
     ));
     let events = crate::session_events::Publisher::open(store.clone(), health)?;
     events.start_with_bus(bus);
+    // The shared OpenCode 2 server, when the module's configuration names one. It
+    // starts when its first session needs it.
+    let opencode2 = crate::opencode2::configured(root)?.map(|config| {
+        Arc::new(crate::opencode2::Opencode2Host::new(
+            ledger.clone(),
+            config,
+            root,
+        ))
+    });
+    let mut hosts: std::collections::BTreeMap<String, Arc<dyn crate::runner::host::Host>> =
+        std::collections::BTreeMap::new();
+    if let Some(host) = &opencode2 {
+        hosts.insert(crate::opencode2::HARNESS.into(), host.clone());
+    }
     let runner = crate::runner::Runner::with_hosts(
         store.clone(),
         high_water.clone(),
         ledger.clone(),
-        std::collections::BTreeMap::new(),
+        hosts,
         Some(crate::native_tools::SubcProvider::shared(
             connection_file_path.to_path_buf(),
         )),
@@ -343,7 +359,7 @@ pub(crate) fn open_runner(
         connection_file_path.to_path_buf(),
         crate::MODULE_ID,
     )?;
-    Ok((runner, events))
+    Ok((runner, events, opencode2))
 }
 
 pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
@@ -499,7 +515,7 @@ async fn run_inner(
     let health = Arc::new(Health::default());
     health.connected(true);
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
-    let (ledger, runner, events) = match boot {
+    let (ledger, runner, events, opencode2) = match boot {
         Ok((store, ledger, root)) => {
             let high_water = ledger
                 .lock()
@@ -528,7 +544,7 @@ async fn run_inner(
             // wrote one is absent from every backup. The write is best effort, so its
             // failure is reported on health and the module keeps serving.
             health.engram_catalog(crate::engram_catalog::write_at_start_in(&root));
-            let (runner, events) = open_runner(
+            let (runner, events, opencode2) = open_runner(
                 &store,
                 &ledger,
                 &root,
@@ -538,12 +554,16 @@ async fn run_inner(
                 nonce.as_ref(),
             )?;
             observe(events.clone());
-            (Some(ledger), Some(runner), Some(events))
+            (Some(ledger), Some(runner), Some(events), opencode2)
         }
         Err(e) => {
             health.storage(Some(e.to_string()));
-            (None, None, None)
+            (None, None, None, None)
         }
+    };
+    let opencode2 = match (&runner, opencode2) {
+        (Some(runner), Some(host)) => Some(crate::opencode2::start(runner, host).await?),
+        _ => None,
     };
     let watcher = runner.as_ref().map(|runner| runner.spawn_watcher());
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -562,9 +582,14 @@ async fn run_inner(
     if let Some(watcher) = watcher {
         watcher.abort();
     }
+    let stop_opencode2 = async {
+        if let Some(opencode2) = &opencode2 {
+            opencode2.shutdown().await;
+        }
+    };
     if tokio::time::timeout_at(
         stop_deadline,
-        shutdown_with_hosts(runner.as_deref(), async {}),
+        shutdown_with_hosts(runner.as_deref(), stop_opencode2),
     )
     .await
     .is_err()

@@ -19,7 +19,7 @@ pub fn ref_kind(harness: HarnessIdentity) -> Option<&'static str> {
         HarnessIdentity::Opencode => Some(REF_KINDS[0]),
         HarnessIdentity::Pi => Some(REF_KINDS[1]),
         HarnessIdentity::ClaudeCode => Some(REF_KINDS[2]),
-        HarnessIdentity::Codex | HarnessIdentity::Omp => None,
+        HarnessIdentity::Codex | HarnessIdentity::Omp | HarnessIdentity::Opencode2 => None,
     }
 }
 

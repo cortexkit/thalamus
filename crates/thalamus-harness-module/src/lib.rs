@@ -32,6 +32,7 @@ pub mod compaction;
 pub mod config;
 pub mod engram_catalog;
 pub mod gateway_client;
+pub(crate) mod head_tools;
 pub mod health;
 pub mod high_water;
 pub(crate) mod host_db;
@@ -41,6 +42,7 @@ pub mod native_tools;
 pub mod neutral;
 #[allow(dead_code)]
 pub mod opencode;
+pub mod opencode2;
 pub mod pi_head;
 pub mod removals;
 pub mod restore_install;

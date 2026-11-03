@@ -55,14 +55,23 @@ fn markers_and_rows_the_model_never_sees_are_not_entries() {
             5,
             json!({"status": "completed", "reason": "manual", "summary": "s"}),
         ),
-        row("m6", "model-switched", 6, json!({"model": {"providerID": "a", "id": "b"}})),
+        row(
+            "m6",
+            "model-switched",
+            6,
+            json!({"model": {"providerID": "a", "id": "b"}}),
+        ),
         row("m7", "user", 7, json!({"text": "second"})),
     ];
     let entries = entries(&rows, 1, &Known::default()).unwrap();
     let ids: Vec<_> = entries.iter().map(|entry| entry.mid.as_str()).collect();
     assert_eq!(ids, ["m1", "m6", "m7"]);
     let ordinals: Vec<_> = entries.iter().map(|entry| entry.ordinal).collect();
-    assert_eq!(ordinals, [1, 2, 3], "numbers have no gaps for left-out rows");
+    assert_eq!(
+        ordinals,
+        [1, 2, 3],
+        "numbers have no gaps for left-out rows"
+    );
     assert!(
         entries[1].parts.is_empty(),
         "a model switch is an entry with no parts"

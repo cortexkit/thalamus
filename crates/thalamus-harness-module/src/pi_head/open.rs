@@ -52,9 +52,8 @@ pub struct Endpoint {
     transport: Arc<Transport>,
     boot: String,
     sessions: Mutex<BTreeMap<String, String>>,
-    /// Each attached session's plan tools, frozen from the plan's selections at its
-    /// first open. Pi calls them through `/pi/tools/execute`.
-    lanes: Mutex<BTreeMap<String, Arc<crate::native_tools::Lane>>>,
+    /// Each attached session's plan tools, which Pi calls through `/pi/tools/execute`.
+    tools: crate::head_tools::HeadTools,
     liveness: Arc<dyn Liveness>,
 }
 impl Endpoint {
@@ -67,6 +66,8 @@ impl Endpoint {
         let transport = Arc::new(Transport::default());
         transport.set_ingest(runner.clone());
         host.set_liveness(liveness.clone());
+        let tools =
+            crate::head_tools::HeadTools::new(runner.clone(), transport.clone(), host.ledger());
         Arc::new(Self {
             runner,
             host,
@@ -74,42 +75,9 @@ impl Endpoint {
             transport,
             boot: secret(),
             sessions: Mutex::new(BTreeMap::new()),
-            lanes: Mutex::new(BTreeMap::new()),
+            tools,
             liveness,
         })
-    }
-
-    /// The session's tool lane, frozen on first use from the plan its attach applied.
-    async fn lane(
-        &self,
-        reference: &str,
-        session: &str,
-    ) -> Result<Arc<crate::native_tools::Lane>, &'static str> {
-        if let Some(lane) = self.lanes.lock().unwrap().get(session) {
-            return Ok(lane.clone());
-        }
-        let record = self
-            .runner
-            .session(reference)
-            .map_err(|_| "shim_unavailable")?
-            .ok_or("session_missing")?;
-        let provider = self.runner.plan_provider().ok_or("lane_disabled")?;
-        let scope = record.launch.scope.clone().ok_or("lane_disabled")?;
-        let lane = crate::native_tools::Lane::freeze(
-            provider,
-            self.host.ledger(),
-            scope,
-            &record.launch.selections,
-        )
-        .await
-        .map_err(|_| "tool_catalog_unavailable")?;
-        Ok(self
-            .lanes
-            .lock()
-            .unwrap()
-            .entry(session.into())
-            .or_insert(lane)
-            .clone())
     }
 
     /// The extension's report on installing an offered plan change. A verified install
@@ -133,80 +101,9 @@ impl Endpoint {
             .await
             .map_err(|_| "shim_unavailable")?;
         if verified {
-            self.lanes.lock().unwrap().remove(session);
+            self.tools.forget(session);
         }
         Ok(answer)
-    }
-
-    /// One plan tool call from Pi, run through the provider that serves it. The
-    /// runner's committed lifetime is read first, so an ended session never reaches
-    /// its provider, and a tool the owner's pending plan drops is refused.
-    async fn tool(
-        &self,
-        reference: &str,
-        session: &str,
-        path: &str,
-        value: &Value,
-    ) -> Result<Value, &'static str> {
-        let call = value["call_id"]
-            .as_str()
-            .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
-            .ok_or("invalid_request")?;
-        let lane = self.lane(reference, session).await?;
-        if path == shim_v4::PI_TOOLS_CANCEL {
-            lane.cancel(call).await;
-            return Ok(json!({"accepted": true}));
-        }
-        let tool = value["tool"]
-            .as_str()
-            .filter(|tool| !tool.is_empty() && tool.len() <= 256)
-            .ok_or("invalid_request")?;
-        if !value["args"].is_object() {
-            return Err("invalid_request");
-        }
-        let record = self
-            .runner
-            .session(reference)
-            .map_err(|_| "shim_unavailable")?
-            .ok_or("session_missing")?;
-        if record.ended_reason.is_some() || record.expired_at.is_some() {
-            return Err("session_not_served");
-        }
-        let withheld = self
-            .transport
-            .lifetime(reference)
-            .map_err(|_| "shim_unavailable")?
-            .map(|lifetime| lifetime.withheld)
-            .unwrap_or_default();
-        if withheld.iter().any(|withheld| withheld == tool) {
-            return Ok(
-                json!({"result": crate::native_tools::Outcome::ProviderError {
-                    code: "tool_not_selected".into(),
-                    message: "the session's pending plan no longer offers this tool".into(),
-                    detail: Value::Null,
-                }}),
-            );
-        }
-        let handle = record.host.clone().ok_or("session_missing")?;
-        let dispatch = |module: &str, pin: &str| {
-            self.transport
-                .record_call_dispatch(reference, call, module, pin)
-                .map_err(|_| ())
-        };
-        let outcome = lane
-            .execute_identified(
-                crate::native_tools::NoticeTarget::Pi(self.host.clone(), record.key.clone()),
-                handle,
-                tool,
-                crate::native_tools::CallIdentity {
-                    tool_call_id: call,
-                    call_key: call,
-                    record: Some(&dispatch),
-                },
-                value["args"].clone(),
-            )
-            .await;
-        Ok(json!({"result": outcome}))
     }
 
     pub async fn exchange(&self, token: &str, path: &str, value: Value) -> (StatusCode, Value) {
@@ -306,7 +203,22 @@ impl Endpoint {
                 return Ok(json!({"accepted": true}));
             }
             shim_v4::PI_TOOLS_EXECUTE | shim_v4::PI_TOOLS_CANCEL => {
-                return self.tool(reference, session, path, &value).await
+                let record = self
+                    .runner
+                    .session(reference)
+                    .map_err(|_| "shim_unavailable")?
+                    .ok_or("session_missing")?;
+                let host: Arc<dyn crate::runner::host::Host> = self.host.clone();
+                return self
+                    .tools
+                    .call(
+                        crate::native_tools::NoticeTarget::Host(host, record.key),
+                        reference,
+                        session,
+                        path == shim_v4::PI_TOOLS_CANCEL,
+                        &value,
+                    )
+                    .await;
             }
             // No cut is prepared while compaction is off for Pi heads.
             shim_v4::PI_CUT_ACTIVATE | shim_v4::PI_CUT_CONFIRM => {
