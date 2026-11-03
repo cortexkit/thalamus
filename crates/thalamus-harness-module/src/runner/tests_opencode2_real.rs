@@ -674,7 +674,13 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         panic!("OpenCode 2 describe is invalid: {problems:?}");
     }
     let capabilities: Vec<String> = serde_json::from_value(value["capabilities"].clone()).unwrap();
-    for declared in ["live_events", "max_steps", "max_output_tokens", "no_tools"] {
+    for declared in [
+        "live_events",
+        "max_steps",
+        "max_output_tokens",
+        "no_tools",
+        "message_senders",
+    ] {
         assert!(
             capabilities.iter().any(|c| c == declared),
             "lacks {declared}"
@@ -688,7 +694,6 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "run_tool_calls",
         "attachments",
         "structured_output",
-        "message_senders",
     ] {
         assert!(
             !capabilities.iter().any(|c| c == absent),
@@ -761,6 +766,92 @@ async fn real_opencode2_plan_change_applies_at_the_next_run() {
     );
     let baseline = rig.call(&binding, "session.baseline", json!({})).await;
     assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    rig.running.shutdown().await;
+}
+
+/// Each user message a module sent names that module as its sender on its display row,
+/// and its start goes out only once that row is readable (runner contract
+/// `message_senders`): the owner's own prompt names the owner, and a plan-named sender's
+/// names that sender, with the client id it sent. An assistant row names no sender.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_display_rows_name_each_messages_sender() {
+    let rig = Rig::start("real-opencode2-senders").await;
+    let binding = rig.binding("ses_sendersnamed001");
+    let mut named = plan(&["prefrontal-core"]);
+    // Occipital may start a run on an idle session, as the apps' sends do.
+    named["senders"] = json!([{"module": "occipital", "idle_start": true}]);
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "From core.", "send_id": "senders-1",
+                "model": model(), "plan": named}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let mut phone = binding.clone();
+    phone.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "occipital".into(),
+    });
+    // A plan-named sender names how its message is delivered; the session is idle, so
+    // the phone's message starts a run.
+    let send = json!({"prompt": "From the phone.", "send_id": "phone-1",
+        "client_message_id": "app-message-1", "delivery": ["idle_start"]});
+    let run_id = loop {
+        let reply = rig.call(&phone, "session.send", send.clone()).await;
+        if !reply["run_id"].is_null() {
+            break reply["run_id"].clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    let second = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(second["state"], "completed", "{second}");
+
+    let display = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"limit": 50, "form": "display"}),
+        )
+        .await;
+    let rows = display["messages"].as_array().expect("display rows");
+    let row = |text: &str| {
+        rows.iter()
+            .find(|entry| entry["row"].to_string().contains(text))
+            .unwrap_or_else(|| panic!("no row holds {text}: {display}"))
+            .clone()
+    };
+    assert_eq!(
+        row("From core.")["row"]["sender"],
+        "prefrontal-core",
+        "{display}"
+    );
+    let phoned = row("From the phone.");
+    assert_eq!(phoned["row"]["sender"], "occipital", "{display}");
+    assert_eq!(
+        phoned["row"]["client_message_id"], "app-message-1",
+        "{display}"
+    );
+    assert!(
+        rows.iter()
+            .filter(|entry| entry["row"]["role"] == "assistant")
+            .all(|entry| entry["row"].get("sender").is_none()),
+        "{display}"
+    );
+    // The phone's message started on the stream once it was stored.
+    let mut live = rig
+        .runner
+        .subscribe(&binding, &json!({"from": "start"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    let mut events = Vec::new();
+    typed_events(&rig.runner, &mut live, &mut events);
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "message_started" && event["mid"] == phoned["mid"]),
+        "{events:?}"
+    );
     rig.running.shutdown().await;
 }
 

@@ -366,10 +366,15 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::CLIENT_MESSAGE_ID,
     // `session.subscribe` carries typed run, message and tool control events; a
     // message's control events are sent once the message is stored. No text streams
-    // before then: display deltas are best-effort under the contract, and none are sent
+    // before then: llm-runner makes display deltas best-effort, and this host sends none
     // yet.
     groups::STREAMING,
     groups::LIVE_EVENTS,
+    // A user message stored from a module's send names that module on its display row.
+    // The module lands each delivery before handing its message to the runner, and a
+    // stored message's start goes out only once it is stored, so the row is readable
+    // with its sender when `message_started` arrives.
+    groups::MESSAGE_SENDERS,
     // Run limits: the plugin sets each request's output cap, a `tools: []` session is
     // offered no tools, and the module counts a run's stored steps, refuses a request
     // past the limit and doesn't run the last allowed step's tool calls.
