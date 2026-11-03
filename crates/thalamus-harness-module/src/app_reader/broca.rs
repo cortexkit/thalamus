@@ -505,20 +505,33 @@ pub(crate) fn as_0_8(mut value: Value) -> Value {
 pub(crate) fn head_meta(
     value: &Value,
 ) -> Result<cortexkit_role_llm_runner::read::HeadMeta, String> {
+    checked_head(value).map(|(meta, _)| meta)
+}
+
+/// [`head_meta`], plus the head as its own contract's type reads it. A 0.7 head's
+/// `lineage_id` has no place in 0.8's shape, yet it is what changes when Broca rewrites a
+/// 0.7 session, so anything that must notice a rewrite (the activity token) hashes this
+/// value, not the 0.8 reading.
+fn checked_head(
+    value: &Value,
+) -> Result<(cortexkit_role_llm_runner::read::HeadMeta, Value), String> {
     if value.get("lineage_id").is_none() && value.get("incarnation").is_some() {
         let meta: cortexkit_role_llm_runner::read::HeadMeta =
             serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
         if !meta.snapshot_consistent() {
             return Err("session.head has an inconsistent snapshot".into());
         }
-        return Ok(meta);
+        let served = serde_json::to_value(&meta).map_err(|error| error.to_string())?;
+        return Ok((meta, served));
     }
     let old: llm_runner_07::read::HeadMeta =
         serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
     if !old.lineage_consistent() {
         return Err("session.head has inconsistent lineage metadata".into());
     }
-    serde_json::from_value(as_0_8(value.clone())).map_err(|error| error.to_string())
+    let served = serde_json::to_value(&old).map_err(|error| error.to_string())?;
+    let meta = serde_json::from_value(as_0_8(value.clone())).map_err(|error| error.to_string())?;
+    Ok((meta, served))
 }
 
 /// A runner's `role.describe`, checked under llm-runner 0.8's rules, or under 0.7's for
@@ -1026,7 +1039,8 @@ impl BrocaSource {
 
     async fn read_head(&self) -> Result<Head, ReadError> {
         let value = self.remote_read(ReadOp::Head, json!({})).await?;
-        let meta = head_meta(&value).map_err(|error| invalid(format!("Broca {error}")))?;
+        let (meta, served) =
+            checked_head(&value).map_err(|error| invalid(format!("Broca {error}")))?;
         let history_version = value.get("history_version").and_then(Value::as_u64);
         let lineage_id = value
             .get("lineage_id")
@@ -1061,7 +1075,7 @@ impl BrocaSource {
                 .iter()
                 .map(|change| json!([change.since_ms, change.network]))
                 .collect();
-            let facts = json!([meta, resolved.reference.session, resolved.network, policy]);
+            let facts = json!([served, resolved.reference.session, resolved.network, policy]);
             Some(format!(
                 "broca-activity-{:x}",
                 Sha256::digest(facts.to_string().as_bytes())

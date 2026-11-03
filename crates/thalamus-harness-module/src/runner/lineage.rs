@@ -190,9 +190,9 @@ impl Runner {
             .map(|raw| raw.get().to_owned())
             .collect();
         // A surviving cut keeps its lower bound; without a cut the line starts
-        // at zero. Native deletion can expose an intermediate suffix snapshot,
-        // which must not become a lineage with a missing prefix.
-        let first_ordinal = cut.as_ref().map_or(0, |cut| cut.first_ordinal);
+        // at its first ordinal, 1. Native deletion can expose an intermediate suffix
+        // snapshot, which must not become a lineage with a missing prefix.
+        let first_ordinal = cut.as_ref().map_or(1, |cut| cut.first_ordinal);
         if let Some(first) = raws.first() {
             let first: Value = serde_json::from_str(first).expect("batch JSON");
             let assigned = self

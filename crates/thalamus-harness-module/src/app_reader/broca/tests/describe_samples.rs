@@ -92,7 +92,7 @@ fn broca_0_7_describes_preserve_sender_grants_on_both_decoders() {
                         );
                         // A declaration makes an absent sender a known refusal.
                         head.as_object_mut().unwrap().remove("sender");
-                        let meta = serde_json::from_value(head).unwrap();
+                        let meta = crate::app_reader::broca::head_meta(&head).unwrap();
                         assert_eq!(
                             send_grant(&meta, Some(describe), false),
                             SendGrant::MayNotSend,
