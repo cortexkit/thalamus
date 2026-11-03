@@ -854,6 +854,34 @@ impl Runner {
     }
 }
 
+/// A Pi entry as the runner stores and serves it: the entry with the active path's last
+/// `context_edit` of it applied, the replacement content standing in for its own (or
+/// removed, for a null replacement). That body, not the journal line, is what its parts,
+/// tags and digest describe, and what the model sees. An unedited entry is unchanged.
+fn pi_served(message: &mut crate::bridge::shim_v4::Message) -> Result<(), &'static str> {
+    use cortexkit_role_llm_runner::serializer_profile::{pi_served_body, PiEdit};
+    let Some(edit) = message.edit.take() else {
+        return Ok(());
+    };
+    if message.live
+        || message.point_read
+        || edit["type"] != "context_edit"
+        || edit["targetId"].as_str() != Some(message.mid.as_str())
+    {
+        return Err("invalid_message");
+    }
+    let applied = if edit["replacement"].is_null() {
+        PiEdit::Removed
+    } else {
+        PiEdit::Replaced(&edit["replacement"])
+    };
+    let served = pi_served_body(&message.message, applied).map_err(|_| "invalid_message")?;
+    message.digest = store::transcript::digest(&served);
+    message.message = served;
+    message.model_digest = None;
+    Ok(())
+}
+
 #[cfg(test)]
 mod pi_served_tests {
     use super::*;

@@ -27,6 +27,22 @@ impl Hosted {
             .answer(&self.f.host.only(), "general kenobi", Some("call_1"));
         reply
     }
+    /// Freeze a compaction item naming Magic Context into the admitted session's
+    /// record: the state of a session admitted with one. This build refuses such a plan
+    /// at admission, so tests of what a recorded provider may do start from here.
+    pub fn freeze_provider(&self) {
+        let key = self.session_ref();
+        let mut record = self.f.runner.session(&key).unwrap().unwrap();
+        record.compaction = Some(
+            serde_json::from_value(json!({"provider":"magic-context","preset":"long-session"}))
+                .unwrap(),
+        );
+        self.f
+            .runner
+            .store
+            .write(&key, |tx| tx.put_session(&record, self.f.runner.now()))
+            .unwrap();
+    }
     pub async fn read(&self) -> Value {
         self.f
             .call(&owner(), "session.read", json!({}))

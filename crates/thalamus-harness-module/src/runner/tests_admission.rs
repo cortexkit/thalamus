@@ -173,12 +173,13 @@ async fn undeclared_provider_session_reads_are_refused_before_observation() {
 async fn another_sessions_provider_reads_are_refused_before_observation() {
     let h = compaction_tests::hosted();
     h.admit().await;
+    // Magic Context is the first session's provider, never the second's.
+    h.freeze_provider();
     let mut second_owner = owner();
     second_owner.identity = BindIdentity::new("opencode", "s2");
     second_owner.set_folder("/tmp/project");
     let mut params = send("another session", "first");
     params["plan"] = compaction_tests::plan();
-    params["plan"]["compaction_item"]["provider"] = json!("other-provider");
     let reply =
         h.f.call(&second_owner, "session.send", params)
             .await
@@ -194,6 +195,7 @@ async fn another_sessions_provider_reads_are_refused_before_observation() {
 async fn provider_reads_only(harness: &str) {
     let h = compaction_tests::hosted();
     let reply = h.admit().await;
+    h.freeze_provider();
     let binding = provider(harness);
     h.f.observe(&h.session_ref()).await;
     let page =
@@ -202,13 +204,8 @@ async fn provider_reads_only(harness: &str) {
             .expect("the recorded provider must read through either bind harness");
     assert_eq!(page["messages"].as_array().unwrap().len(), 2);
     let head = h.f.call(&binding, "session.head", json!({})).await.unwrap();
-    assert_eq!(head["lineage_id"], page["lineage_id"]);
-    let tag = &page["messages"][0]["tags"][0]["tag"];
-    let resolved =
-        h.f.call(&binding, "session.resolve", json!({"tag": tag}))
-            .await
-            .unwrap();
-    assert_eq!(resolved["content"], "hello there");
+    assert_eq!(head["history_version"], page["history_version"]);
+    assert_eq!(head["incarnation"], page["incarnation"]);
     // The provider expands ranges below the cut through the host's own history.
     h.f.call(&binding, "session.history", json!({"limit": 1}))
         .await
@@ -278,11 +275,9 @@ async fn owners_keep_every_served_session_operation() {
     for module in ["broca", "prefrontal-core"] {
         let mut binding = binding_as(module);
         binding.stamp = None;
-        let page = h.f.call(&binding, "session.read", json!({})).await.unwrap();
-        let tag = &page["messages"][0]["tags"][0]["tag"];
         for (method, params) in [
+            ("session.read", json!({})),
             ("session.head", json!({})),
-            ("session.resolve", json!({"tag": tag})),
             ("session.baseline", json!({})),
             ("send.status", json!({"send_id": "first"})),
             ("run.status", json!({"run_id": reply["run_id"]})),
@@ -359,6 +354,7 @@ async fn a_provider_that_is_also_a_plan_sender_keeps_only_its_delivery_grants() 
         "module": "magic-context", "idle_start": true, "templates": [template]
     }]);
     let owner_reply = h.f.call(&owner(), "session.send", first).await.unwrap();
+    h.freeze_provider();
     let binding = binding_as("magic-context");
     let params = json!({
         "send_id": "reminder", "delivery": ["turn_system", "steer"],
@@ -408,8 +404,11 @@ async fn a_provider_that_is_also_a_plan_sender_keeps_only_its_delivery_grants() 
         .unwrap();
 }
 
+/// A `part_tag` slot renders the number a part shows the model. This build renders no
+/// tags, so every such slot is refused `template_part_gone` naming the slot, a real part
+/// included, without changing the transcript or reading the host's history.
 #[tokio::test]
-async fn a_template_part_tag_renders_the_shown_number_and_a_part_not_shown_is_gone() {
+async fn a_template_part_tag_is_gone_while_no_part_is_numbered() {
     use cortexkit_role_llm_runner::delivery_order::{template_digest, Template};
     let h = compaction_tests::hosted();
     let template = json!({
@@ -423,42 +422,30 @@ async fn a_template_part_tag_renders_the_shown_number_and_a_part_not_shown_is_go
     h.f.call(&owner(), "session.send", first).await.unwrap();
     h.f.host
         .answer(&h.f.host.only(), "general kenobi", Some("call_1"));
-    let page = h.read().await;
-    let (mid, part, tag) = page["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find_map(|message| {
-            let row = message["tags"]
-                .as_array()?
-                .iter()
-                .find(|row| row["tag"].is_string())?;
-            Some((
-                message["mid"].clone(),
-                row["part"].clone(),
-                row["tag"].as_str().unwrap().to_owned(),
-            ))
-        })
-        .expect("the session shows a numbered part");
-    let binding = binding_as("magic-context");
-    let template_send = |send_id: &str, part: Value| {
-        json!({
-            "send_id": send_id, "delivery": ["turn_system", "steer"],
-            "template": {"id": "drop_hint", "digest": template_digest(&typed), "slots": {"part": part}}
-        })
-    };
     let before = h.read().await;
+    let shown_mid = before["messages"][0]["mid"].clone();
+    let binding = binding_as("magic-context");
     let history = h.f.host.history_reads.load(Ordering::SeqCst);
-    let error =
-        h.f.call(
-            &binding,
-            "session.send",
-            template_send("gone", json!({"mid": "msg_no_such_message", "part": "0"})),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, errors::TEMPLATE_PART_GONE, "{error:?}");
-    assert_eq!(error.detail, Some(json!({"slot": "part"})));
+    for (send_id, mid) in [("gone", json!("msg_no_such_message")), ("real", shown_mid)] {
+        let error =
+            h.f.call(
+                &binding,
+                "session.send",
+                json!({
+                    "send_id": send_id, "delivery": ["turn_system", "steer"],
+                    "template": {"id": "drop_hint", "digest": template_digest(&typed),
+                        "slots": {"part": {"mid": mid, "part": "0"}}}
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            errors::TEMPLATE_PART_GONE,
+            "{send_id}: {error:?}"
+        );
+        assert_eq!(error.detail, Some(json!({"slot": "part"})));
+    }
     assert_eq!(
         h.read().await,
         before,
@@ -468,33 +455,6 @@ async fn a_template_part_tag_renders_the_shown_number_and_a_part_not_shown_is_go
         h.f.host.history_reads.load(Ordering::SeqCst),
         history,
         "resolving a part_tag slot read the host's history"
-    );
-    let accepted =
-        h.f.call(
-            &binding,
-            "session.send",
-            template_send("shown", json!({"mid": mid, "part": part})),
-        )
-        .await
-        .unwrap();
-    assert_eq!(accepted["state"], "pending", "{accepted}");
-    h.f.call(&owner(), "session.send", send("next turn", "owner-next"))
-        .await
-        .unwrap();
-    h.f.confirm_step().await;
-    let delivered =
-        h.f.call(
-            &binding,
-            "session.send",
-            template_send("shown", json!({"mid": mid, "part": part})),
-        )
-        .await
-        .unwrap();
-    assert_eq!(delivered["delivered"]["as"], "step", "{delivered}");
-    let expected = format!("Consider dropping {tag}.");
-    assert!(
-        h.read().await.to_string().contains(&expected),
-        "the delivered template does not show {expected:?}"
     );
 }
 
@@ -507,7 +467,7 @@ async fn a_plan_named_sender_reads_the_head_and_no_history() {
     let reply = f.call(&owner(), "session.send", first).await.unwrap();
     let sender = binding_as("magic-context");
     let mut head = f.call(&sender, "session.head", json!({})).await.unwrap();
-    assert!(head["lineage_id"].is_string(), "{head}");
+    assert!(head["incarnation"].is_string(), "{head}");
     // Each caller is told its own grant: the plan's for the named sender.
     assert_eq!(
         head["sender"],
@@ -520,7 +480,6 @@ async fn a_plan_named_sender_reads_the_head_and_no_history() {
     assert_eq!(head, owners);
     for (method, params) in [
         ("session.read", json!({})),
-        ("session.resolve", json!({"tag": "§1§"})),
         ("session.subscribe", json!({"from": "start"})),
         ("run.status", json!({"run_id": reply["run_id"]})),
         ("run.result", json!({"run_id": reply["run_id"]})),
@@ -548,6 +507,7 @@ async fn the_compaction_provider_reads_a_session_whose_recovery_is_pending() {
     let mut first = send("owner prompt", "first");
     first["plan"] = compaction_tests::plan();
     h.f.call(&carrier, "session.send", first).await.unwrap();
+    h.freeze_provider();
     h.f.runner
         .mark_recovery_pending(&carrier.session_ref().unwrap());
     let body = json!({"method": "session.head", "params": {}}).to_string();
@@ -572,6 +532,7 @@ async fn admission_projects_only_owner_senders_and_provider_from_stored_records(
     first["plan"] = compaction_tests::plan();
     first["plan"]["senders"] = json!([{"module": "aft", "idle_start": true}]);
     h.f.call(&carrier, "session.send", first).await.unwrap();
+    h.freeze_provider();
     let session_ref = carrier.session_ref().unwrap();
     // Admission must not decode unrelated typed metadata, even after bodies move out.
     let stored: String = h.f.store.with_conn(|conn| {
@@ -685,14 +646,11 @@ async fn role_replies_leave_the_module_wrapped_in_one_result_member() {
     let run_id = serde_json::from_str::<Value>(&sent.1).unwrap()["run_id"].clone();
     h.f.host
         .answer(&h.f.host.only(), "general kenobi", Some("call_1"));
-    let page = h.f.call(&owner, "session.read", json!({})).await.unwrap();
-    let tag = page["messages"][0]["tags"][0]["tag"].clone();
     let answers = vec![
         sent,
         answer("role.describe", json!({})).await,
         answer("session.read", json!({})).await,
         answer("session.head", json!({})).await,
-        answer("session.resolve", json!({"tag": tag})).await,
         answer("run.status", json!({"run_id": run_id})).await,
     ];
     let request = subc_protocol::Frame::build(

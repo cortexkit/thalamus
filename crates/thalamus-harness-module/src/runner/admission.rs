@@ -205,8 +205,10 @@ impl Runner {
                 is_provider = provider == Some(module.as_str()), "session operation refused: caller is not the owner");
             // A refused read names nobody: the owner's principal would tell a stranger
             // who runs the session. The owner-only operations the contract lists keep
-            // the owner in their refusal's detail.
-            let owner = (!READ_OPS.contains(&method)).then_some(&session.owner);
+            // the owner in their refusal's detail; a method this runner doesn't serve,
+            // such as one an older contract had, names nobody either.
+            let owner_only = super::OPS.contains(&method) && !READ_OPS.contains(&method);
+            let owner = owner_only.then_some(&session.owner);
             return Err(Refusal::not_owner(owner));
         }
         window()

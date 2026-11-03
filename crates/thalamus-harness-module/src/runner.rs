@@ -1146,7 +1146,7 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     }
-    fn now(&self) -> u64 {
+    pub(crate) fn now(&self) -> u64 {
         (self.clock)()
     }
 
