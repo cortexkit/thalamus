@@ -289,27 +289,3 @@ async fn a_notice_in_flight_when_the_process_stopped_goes_again_with_its_events(
         "the events it carried go again"
     );
 }
-
-/// A session record's compaction item reads in both stored shapes: the flat item this
-/// build writes, and the `{item: {...}, ...}` shape builds before llm-runner 0.8 wrote,
-/// whose item is read and whose other members are dropped.
-#[test]
-fn a_stored_item_reads_in_both_shapes() {
-    #[derive(serde::Deserialize)]
-    struct Record {
-        #[serde(default, deserialize_with = "super::stored_item")]
-        compaction: Option<super::Item>,
-    }
-    let read = |value: Value| serde_json::from_value::<Record>(value).unwrap().compaction;
-    let flat = json!({"compaction": {"provider": "magic-context", "preset": "head",
-        "params": {"budget": 3}, "composition": {"providers": ["aft"]}}});
-    let earlier = json!({"compaction": {"applied_floor": 4, "tag_floor": 123120,
-        "item": {"provider": "magic-context", "preset": "head", "params": {"budget": 3},
-            "render_tags": true, "composition": {"providers": ["aft"]}}}});
-    let item = read(flat).expect("the flat item");
-    assert_eq!(item.provider, "magic-context");
-    assert_eq!(read(earlier), Some(item));
-    assert_eq!(read(json!({})), None);
-    assert_eq!(read(json!({"compaction": null})), None);
-    assert!(serde_json::from_value::<Record>(json!({"compaction": {"item": {}}})).is_err());
-}

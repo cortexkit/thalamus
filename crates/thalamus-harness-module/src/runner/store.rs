@@ -26,7 +26,6 @@ pub(crate) mod retention_fence;
 // Entry storage is installed but does not replace the legacy session record yet.
 pub(crate) mod call_identity;
 pub(crate) mod compaction_facts;
-pub(crate) mod contract;
 #[allow(dead_code)]
 pub(crate) mod entries;
 pub(crate) mod entry_codec;
@@ -664,9 +663,6 @@ impl Store {
         model_digest::enable(&store)?;
         call_identity::enable(&store)?;
         output_refs::enable(&store)?;
-        // Last: it lists the sessions the runner's tables hold now, before this build
-        // writes anything under llm-runner 0.8's rules.
-        contract::enable(&store)?;
         Ok(Self {
             db: store,
             content,

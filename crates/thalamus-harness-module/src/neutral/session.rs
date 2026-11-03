@@ -45,29 +45,6 @@ pub struct Item {
     pub composition: serde_json::Map<String, Value>,
 }
 
-/// A session's compaction item as stored, for `SessionRecord::compaction`. Builds before
-/// llm-runner 0.8 stored `{item: {provider, preset, params, composition, ...}, ...}` with
-/// their own compaction state beside it. That item is read as the item, and the rest is
-/// dropped: those sessions are only ever retired by the switch to 0.8, which has to read
-/// them first.
-pub(crate) fn stored_item<'de, D>(deserializer: D) -> Result<Option<Item>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error as _;
-    use serde::Deserialize as _;
-    let Some(value) = Option::<Value>::deserialize(deserializer)? else {
-        return Ok(None);
-    };
-    let value = match value.get("item") {
-        Some(item) if value.get("provider").is_none() => item.clone(),
-        _ => value,
-    };
-    serde_json::from_value(value)
-        .map(Some)
-        .map_err(D::Error::custom)
-}
-
 impl Item {
     /// Whether a plan change replaces the provider or the session's role, which the
     /// runner refuses for a live session: its provider state belongs to that pair.
