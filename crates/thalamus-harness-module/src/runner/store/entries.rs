@@ -812,6 +812,16 @@ impl Tx<'_> {
             params![self.session_ref, lineage, mid], |r| r.get(0)).optional()
     }
 
+    /// The id and stored checksum of the entry at `ordinal`, without reading its body.
+    pub(crate) fn entry_identity(
+        &self,
+        lineage: &str,
+        ordinal: u64,
+    ) -> rusqlite::Result<Option<(String, String)>> {
+        self.tx.query_row("SELECT mid,entry_digest FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+            params![self.session_ref, lineage, ordinal], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+    }
+
     pub(crate) fn entry_size(
         &self,
         lineage: &str,

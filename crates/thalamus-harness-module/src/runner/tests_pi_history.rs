@@ -1,5 +1,5 @@
-//! `session.history` on a Pi session: the window from the runner's store, the history
-//! before it from Pi's journal along the active path, under Pi's own cursors.
+//! `session.history` on a Pi session: the runner's index of Pi's active path, numbered
+//! from 1, with bodies read from Pi's journal and display rows from the Pi projection.
 use super::*;
 use std::io::Write;
 
@@ -21,7 +21,7 @@ fn entry(id: &str, parent: Option<&str>, role: &str, text: &str, at: u32) -> Val
 
 impl Rig {
     /// A Pi head whose journal holds e0..e9 on its active path plus one abandoned
-    /// branch; the runner's window holds e5..e9 as ordinals 0..4.
+    /// branch; the runner has indexed the active path, e0..e9, as ordinals 1..10.
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("session.jsonl");
@@ -87,7 +87,7 @@ impl Rig {
             .write(&reference, |tx| {
                 tx.put_session(&session, 1_000_000)?;
                 tx.put_content_locator(&locator)?;
-                for (at, row) in rows.iter().enumerate().skip(5) {
+                for (at, row) in rows.iter().enumerate() {
                     tx.append_transcript(
                         &session,
                         &[store::transcript::NewEntry {
@@ -159,58 +159,53 @@ fn ordinals(page: &Value) -> Vec<Option<u64>> {
         .collect()
 }
 
-/// Paging back from the newest page crosses from the window into the journal along the
-/// active path, and paging forward again comes back the same way.
+/// Paging back from the newest page reaches the session's first entry, and paging
+/// forward again comes back the same way, never through the abandoned branch.
 #[tokio::test]
-async fn history_pages_back_through_the_journal_and_forward_again() {
+async fn history_pages_back_over_the_whole_path_and_forward_again() {
     let rig = Rig::new().await;
     let newest = rig.history(json!({"limit": 3})).await.unwrap();
     assert_eq!(ids(&newest), ["e7", "e8", "e9"]);
-    assert_eq!(ordinals(&newest), [Some(2), Some(3), Some(4)]);
+    assert_eq!(ordinals(&newest), [Some(8), Some(9), Some(10)]);
     assert!(newest["newer"].is_null());
-    let window_start = rig
+    let middle = rig
         .history(json!({"cursor": newest["older"], "limit": 3}))
         .await
         .unwrap();
-    assert_eq!(ids(&window_start), ["e5", "e6"]);
-    let native = rig
-        .history(json!({"cursor": window_start["older"], "limit": 3}))
+    assert_eq!(ids(&middle), ["e4", "e5", "e6"]);
+    let early = rig
+        .history(json!({"cursor": middle["older"], "limit": 3}))
         .await
         .unwrap();
     assert_eq!(
-        ids(&native),
-        ["e2", "e3", "e4"],
+        ids(&early),
+        ["e1", "e2", "e3"],
         "the abandoned branch is not on the path"
     );
-    assert_eq!(
-        ordinals(&native),
-        [None, None, None],
-        "history before the window is never numbered on demand"
-    );
     let oldest = rig
-        .history(json!({"cursor": native["older"], "limit": 3}))
+        .history(json!({"cursor": early["older"], "limit": 3}))
         .await
         .unwrap();
-    assert_eq!(ids(&oldest), ["e0", "e1"]);
+    assert_eq!(ids(&oldest), ["e0"]);
+    assert_eq!(ordinals(&oldest), [Some(1)]);
     assert!(oldest["older"].is_null());
-    // Forward again: the rest of the journal before the window, then the window.
     let forward = rig
         .history(json!({"cursor": oldest["newer"], "limit": 3}))
         .await
         .unwrap();
-    assert_eq!(ids(&forward), ["e2", "e3", "e4"]);
-    let into_window = rig
+    assert_eq!(ids(&forward), ["e1", "e2", "e3"]);
+    let onward = rig
         .history(json!({"cursor": forward["newer"], "limit": 3}))
         .await
         .unwrap();
-    assert_eq!(ids(&into_window), ["e5", "e6", "e7"]);
-    assert_eq!(ordinals(&into_window), [Some(0), Some(1), Some(2)]);
+    assert_eq!(ids(&onward), ["e4", "e5", "e6"]);
+    assert_eq!(ordinals(&onward), [Some(5), Some(6), Some(7)]);
 }
 
-/// Anchors by message id resolve in the window by ordinal and before it on the path; an
-/// entry off the active path is unknown.
+/// Anchors by message id and by ordinal resolve on the path; an entry off the active
+/// path is unknown.
 #[tokio::test]
-async fn history_anchors_resolve_in_the_window_and_before_it() {
+async fn history_anchors_resolve_on_the_active_path() {
     let rig = Rig::new().await;
     let from = rig
         .history(json!({"from_mid": "e1", "limit": 3}))
@@ -221,14 +216,14 @@ async fn history_anchors_resolve_in_the_window_and_before_it() {
         .history(json!({"before_mid": "e6", "limit": 3}))
         .await
         .unwrap();
-    assert_eq!(ids(&before), ["e5"]);
-    let before_native = rig
+    assert_eq!(ids(&before), ["e3", "e4", "e5"]);
+    let first = rig
         .history(json!({"before_mid": "e3", "limit": 3}))
         .await
         .unwrap();
-    assert_eq!(ids(&before_native), ["e0", "e1", "e2"]);
+    assert_eq!(ids(&first), ["e0", "e1", "e2"]);
     let from_ordinal = rig
-        .history(json!({"from_ordinal": 3, "limit": 3}))
+        .history(json!({"from_ordinal": 9, "limit": 3}))
         .await
         .unwrap();
     assert_eq!(ids(&from_ordinal), ["e8", "e9"]);
@@ -252,5 +247,4 @@ async fn history_display_rows_use_the_pi_projection() {
     assert_eq!(rows[0]["row"]["role"], "user");
     assert_eq!(rows[1]["row"]["role"], "assistant");
     assert_eq!(rows[1]["row"]["text"], "text 1");
-    assert!(page.to_string().contains("text 1"), "{page}");
 }
