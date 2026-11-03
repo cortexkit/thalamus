@@ -79,6 +79,14 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::real_system_tests::real_opencode1_asks_for_the_catalog_output_limit_up_to_128000",
     "thalamus-harness-module runner::real_system_tests::real_opencode1_head_instance_resumes_a_seeded_session",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery",
+    # PI_BIN (Pi 1.4.0) and python3 (loopback model): a real Pi head takes
+    # ordered and template sends from a plan-named sender, stops a running turn on a
+    # plan sender's interrupt, applies a plan change at its next run, and passes typed
+    # and sent prompts through the pre_user hook.
+    "thalamus-harness-module pi_head::open::tests::a_plan_named_sender_delivers_ordered_and_template_sends",
+    "thalamus-harness-module pi_head::open::tests::a_plan_named_sender_stops_a_running_pi_turn",
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_plan_change_at_the_next_run",
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_passes_typed_and_sent_prompts_through_pre_user",
     "thalamus-harness-module runner::real_system_tests::real_opencode1_submit_result_ends_the_run_with_the_validated_value",
     # THALAMUS_OPENCODE_BIN (must be OpenCode 1.18.35), git and python3 (loopback model):
     # a runner session whose plan root is a scratch git repository loads none of its
