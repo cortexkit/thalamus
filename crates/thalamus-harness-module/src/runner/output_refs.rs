@@ -148,16 +148,18 @@ pub(super) fn record(
     let Some(request) = tx.output_ref_request(mid)? else {
         return Ok(());
     };
-    if !request.render_tags {
-        return Ok(());
-    }
     let catalog: Catalog = tx.output_ref_catalog(&request.plan_id)?;
-    let wanted: std::collections::BTreeSet<u64> =
+    // A session that shows the model no tags has no numbers to resolve against: each
+    // reference is still recorded, unresolved as `unknown_tag` (llm-runner §9.13).
+    let wanted: std::collections::BTreeSet<u64> = if request.render_tags {
         scan(message, &catalog, &existing, &BTreeMap::new())
             .iter()
             .flat_map(|(_, resolution)| resolution.records.iter().take(wire::MAX_REFERENCES))
             .filter_map(|record| record.tag.as_deref()?.parse().ok())
-            .collect();
+            .collect()
+    } else {
+        Default::default()
+    };
     let mut targets = BTreeMap::new();
     let mut sources = BTreeMap::new();
     for number in wanted {
