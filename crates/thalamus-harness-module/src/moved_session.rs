@@ -6,6 +6,12 @@
 //! before the adoption cut, and the last of them, which the move folds. Magic Context's
 //! move writes the certificate into the marker key and the Setup checkpoint, so the
 //! runner's lineage starts at that count and `session.head.cut` names that message.
+//!
+//! `export-moved-session messages` writes the list Magic Context's move-in renumbers
+//! its stored summaries by: every message row of the session in OpenCode's order, each
+//! with the compaction contract's entry ordinal and whether the standalone plugin
+//! counted it as a finished summary.
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -46,46 +52,80 @@ struct Args {
     out: PathBuf,
 }
 
-/// Parse `certificate --db <path> --session <ses_…> --cut <mid> --out <dir>`. Every
-/// argument is required, each once; anything else is refused before a file is opened.
+/// The `--name value` pairs after a step's name, each of `allowed` exactly once.
+/// Anything missing, repeated or unknown is refused before a file is opened.
+fn flags(
+    args: impl IntoIterator<Item = OsString>,
+    allowed: &[&'static str],
+) -> Result<BTreeMap<&'static str, OsString>, Error> {
+    let mut args = args.into_iter();
+    let mut values = BTreeMap::new();
+    while let Some(flag) = args.next() {
+        let name = flag
+            .to_str()
+            .and_then(|flag| flag.strip_prefix("--"))
+            .and_then(|flag| allowed.iter().find(|name| **name == flag))
+            .ok_or_else(|| format!("unknown argument {flag:?}"))?;
+        let value = args
+            .next()
+            .ok_or_else(|| format!("{flag:?} needs a value"))?;
+        if values.insert(*name, value).is_some() {
+            return Err(format!("{flag:?} given twice").into());
+        }
+    }
+    if let Some(missing) = allowed.iter().find(|name| !values.contains_key(*name)) {
+        return Err(format!("--{missing} is required").into());
+    }
+    Ok(values)
+}
+
+fn text(values: &mut BTreeMap<&'static str, OsString>, name: &str) -> Result<String, Error> {
+    values
+        .remove(name)
+        .ok_or_else(|| format!("--{name} is required"))?
+        .into_string()
+        .map_err(|_| format!("--{name} is not UTF-8").into())
+}
+
+/// Parse `certificate --db <path> --session <ses_…> --cut <mid> --out <dir>`.
 fn parse(args: Vec<OsString>) -> Result<Args, Error> {
     let mut args = args.into_iter();
     if args.next().as_deref() != Some("certificate".as_ref()) {
         return Err(format!("usage: ck-thalamus-harness {SUBCOMMAND} certificate --db <opencode.db> --session <id> --cut <mid> --out <dir>").into());
     }
-    let (mut db, mut session, mut cut, mut out) = (None, None, None, None);
-    while let Some(flag) = args.next() {
-        let slot = match flag.to_str() {
-            Some("--db") => &mut db,
-            Some("--session") => &mut session,
-            Some("--cut") => &mut cut,
-            Some("--out") => &mut out,
-            _ => return Err(format!("unknown argument {flag:?}").into()),
-        };
-        let value = args
-            .next()
-            .ok_or_else(|| format!("{flag:?} needs a value"))?;
-        if slot.replace(value).is_some() {
-            return Err(format!("{flag:?} given twice").into());
-        }
-    }
-    let text = |value: Option<OsString>, name: &str| -> Result<String, Error> {
-        value
-            .ok_or_else(|| format!("--{name} is required"))?
-            .into_string()
-            .map_err(|_| format!("--{name} is not UTF-8").into())
-    };
+    let mut values = flags(args, &["db", "session", "cut", "out"])?;
     Ok(Args {
-        db: db.ok_or("--db is required")?.into(),
-        session: text(session, "session")?,
-        cut: text(cut, "cut")?,
-        out: out.ok_or("--out is required")?.into(),
+        db: values.remove("db").expect("required").into(),
+        session: text(&mut values, "session")?,
+        cut: text(&mut values, "cut")?,
+        out: values.remove("out").expect("required").into(),
     })
+}
+
+/// The `messages` step's name.
+pub const MESSAGES_STEP: &str = "messages";
+
+/// Parse `--db <path> --session <ses_…> --out <dir>`, after the step's name.
+fn parse_messages(
+    args: impl IntoIterator<Item = OsString>,
+) -> Result<(PathBuf, String, PathBuf), Error> {
+    let mut values = flags(args, &["db", "session", "out"])?;
+    Ok((
+        values.remove("db").expect("required").into(),
+        text(&mut values, "session")?,
+        values.remove("out").expect("required").into(),
+    ))
 }
 
 /// Run the subcommand: 0 on success, 2 on a refusal (printed on stderr, nothing written).
 pub fn run(args: Vec<OsString>) -> i32 {
-    let outcome = if args.first().is_some_and(|step| step == pi::STEP) {
+    let outcome = if args.first().is_some_and(|step| step == MESSAGES_STEP) {
+        parse_messages(args.into_iter().skip(1)).and_then(|(db, session, out)| {
+            let list = move_in_messages(&db, &session)?;
+            write_new(&out.join("messages.json"), &list)?;
+            Ok(json!({"session": session, "messages": list["messages"].as_array().map_or(0, Vec::len), "newest": list["newest"]}))
+        })
+    } else if args.first().is_some_and(|step| step == pi::STEP) {
         pi::parse(args.into_iter().skip(1)).and_then(|args| {
             let certificate = pi::certificate(&args.journal, &args.session, &args.cut)?;
             write_new(&args.out.join("certificate.json"), &certificate)?;
@@ -146,6 +186,51 @@ pub fn certificate(db: &Path, session: &str, cut: &str) -> Result<Certificate, E
         message_count: count,
         head_cut: cortexkit_role_llm_runner::read::HeadCut::new(mid, described.digest, written_at),
     })
+}
+
+/// The list Magic Context's move-in renumbers its stored summaries by, read from a
+/// stopped copy of the session's OpenCode database: `{session, messages, newest}`.
+///
+/// - `messages` holds every message row in OpenCode's order `(time_created, id)`, each
+///   `{mid, entry, finished_summary}`.
+/// - `entry` is the row's ordinal under the compaction contract's OpenCode 1 rule (W4.2),
+///   counted from 1, and null for both rows of a completed compaction pair.
+/// - `finished_summary` is a different rule on purpose: the standalone Magic Context
+///   plugin's, exactly `summary: true` and `finish: "stop"`, with or without an error.
+///   Move-in rebuilds that plugin's old numbering from it.
+/// - `newest` is the last entry, `{mid, ordinal}`.
+///
+/// A session whose newest message is still being written is refused, since the list
+/// must not change after it is taken.
+pub fn move_in_messages(db: &Path, session: &str) -> Result<Value, Error> {
+    let reader = crate::opencode_rows::readonly_database(db)?;
+    let messages = reader.read(|conn| session_messages(conn, session))?;
+    let last = messages.last().ok_or("the session has no messages")?;
+    if unfinished(last) {
+        return Err(format!("message {} is unfinished", last["info"]["id"]).into());
+    }
+    let counted = crate::compaction::opencode::counted_rows(&messages);
+    let mut ordinal = 0u64;
+    let mut newest = None;
+    let mut rows = Vec::with_capacity(messages.len());
+    for (message, counted) in messages.iter().zip(counted) {
+        let info = &message["info"];
+        let mid = info["id"].as_str().ok_or("a message has no id")?;
+        let entry = if counted {
+            ordinal += 1;
+            newest = Some(json!({"mid": mid, "ordinal": ordinal}));
+            Some(ordinal)
+        } else {
+            None
+        };
+        let finished_summary = info["summary"] == true && info["finish"] == "stop";
+        rows.push(json!({"mid": mid, "entry": entry, "finished_summary": finished_summary}));
+    }
+    Ok(json!({
+        "session": session,
+        "messages": rows,
+        "newest": newest.ok_or("the session has no entries")?,
+    }))
 }
 
 /// Every message of `session` in OpenCode's order `(time_created, id)`, as OpenCode's
@@ -423,6 +508,83 @@ mod tests {
         .is_err());
         assert!(parse(args(&["certificate", "--db", "a.db", "--bad", "x"])).is_err());
         assert!(parse(args(&["pages"])).is_err());
+    }
+
+    /// Every row is listed in OpenCode's order. Entries follow W4.2 from 1 (a completed
+    /// pair's two rows are null; the standalone marker counts), and `finished_summary`
+    /// follows the plugin's own rule: a summary that stopped on `length` still ends a
+    /// completed pair under W4.2 (any finish value), yet the plugin never treated it as
+    /// a finished summary.
+    #[test]
+    fn the_move_in_list_numbers_every_row_by_w4_2_and_marks_the_plugins_summaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database(dir.path());
+        let list = move_in_messages(&db, "ses_a").unwrap();
+        let rows: Vec<(String, Value, bool)> = list["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["mid"].as_str().unwrap().to_owned(),
+                    row["entry"].clone(),
+                    row["finished_summary"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("m1".into(), json!(1), false),
+                ("m2".into(), json!(2), false),
+                ("m3".into(), Value::Null, false),
+                ("m4".into(), Value::Null, true),
+                ("m5".into(), json!(3), false),
+                ("m6".into(), json!(4), false),
+                ("m7".into(), json!(5), false),
+            ]
+        );
+        assert_eq!(list["newest"], json!({"mid": "m7", "ordinal": 5}));
+        // A summary that stopped on length: W4.2 still leaves its pair out, and the
+        // plugin doesn't mark it.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE message SET data=json_set(data,'$.finish','length') WHERE id='m4'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let list = move_in_messages(&db, "ses_a").unwrap();
+        let m3_m4: Vec<(Value, Value)> = list["messages"].as_array().unwrap()[2..4]
+            .iter()
+            .map(|row| (row["entry"].clone(), row["finished_summary"].clone()))
+            .collect();
+        assert_eq!(
+            m3_m4,
+            [(Value::Null, json!(false)), (Value::Null, json!(false))]
+        );
+        assert_eq!(list["newest"]["ordinal"], 5);
+    }
+
+    #[test]
+    fn the_move_in_list_refuses_a_turn_still_being_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database(dir.path());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES ('m8','ses_a',11,11,'{\"role\":\"assistant\",\"time\":{\"created\":11}}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('prt_m8_0','m8','ses_a',11,11,'{\"type\":\"text\",\"text\":\"partial\"}')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let error = move_in_messages(&db, "ses_a").unwrap_err().to_string();
+        assert!(error.contains("unfinished"), "{error}");
+        assert!(parse_messages(["--db", "a", "--session", "s"].map(OsString::from)).is_err());
     }
 
     #[test]
