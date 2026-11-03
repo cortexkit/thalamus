@@ -298,14 +298,10 @@ fn role_describe_reply_is_pinned() {
         hm::runner::describe(),
         json!({
             "majors": [{"version": "llm-runner/v1", "ops": [
-                "session.output_refs", "session.output_ref_read", "role.describe", "session.baseline", "session.send", "send.status", "session.read", "session.history", "session.head",
-                "run.result", "run.status", "run.cancel", "session.retract", "session.subscribe", "run.tool_calls",
-                "session.resolve", "session.user_command", "session.user_command_status",
-                "session.upload_begin", "session.upload_append", "session.upload_status", "session.upload_commit", "session.media_read",
-                "session.adopt", "session.refresh", "session.refresh_policy", "session.flush_prefix"
+                "session.output_refs", "session.output_ref_read", "role.describe", "session.baseline", "session.send", "session.send_status", "send.status", "session.read", "session.history", "session.head", "run.result", "run.status", "run.cancel", "session.retract", "session.subscribe", "run.tool_calls", "session.user_command", "session.user_command_status", "session.upload_begin", "session.upload_append", "session.upload_status", "session.upload_commit", "session.media_read", "session.adopt", "session.refresh", "session.refresh_policy", "session.flush_prefix"
             ], "stability": "alpha"}],
             "implementation_version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["output_refs", "app_readers", "sender_succession", "read_display_facts", "call_identity", "transcript_reads", "host_history", "history_display", "client_message_id", "run_ops", "run_status", "held_calls", "run_cancel", "run_cancel_by_interrupt", "queue", "steer", "interrupt", "retract", "streaming", "live_events", "step_events", "plans", "system_text_default", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "tags", "compaction", "tag_checkpoint", "message_checkpoint", "user_commands", "attachments", "adopt", "structured_output", "submit_streamed_siblings", "structured_output_per_session", "session_usage", "head_sender", "session_change", "refresh_relaunch", "rich_ui_stamp", "finish_reason", "message_senders"],
+            "capabilities": ["output_refs", "app_readers", "sender_succession", "read_display_facts", "call_identity", "transcript_reads", "host_history", "history_display", "client_message_id", "run_ops", "run_status", "held_calls", "run_cancel", "run_cancel_by_interrupt", "queue", "steer", "interrupt", "retract", "streaming", "live_events", "step_events", "plans", "system_text_default", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "user_commands", "attachments", "adopt", "structured_output", "submit_streamed_siblings", "structured_output_per_session", "session_usage", "head_sender", "session_change", "refresh_relaunch", "rich_ui_stamp", "finish_reason", "message_senders"],
             "step_events": {"granularity": "per_completed_step", "history_key": "harness"},
             "delivery_order_modes": ["tool_result", "steer", "idle_start"],
             "session_capabilities_from": "admission",
@@ -368,9 +364,10 @@ fn role_describe_documentation_lists_actual_ops_and_groups() {
 }
 
 /// `session.read {from_ordinal: 1}` after one send answered with text and one tool call.
-/// The envelope is the runner's; `message` is the fake host's row byte for byte. Every
-/// part has a `tags` row; this runner hosts no compaction provider, so none is tagged.
-const PINNED_PAGE: &str = r#"{"lineage_id":"lin_92bd7b2fbdff7f46fd28e0da","messages":[{"ordinal":1,"mid":"msg_0004","role":"assistant","time":{"completed":4,"created":4},"written_at":4,"tool_calls":[{"tool_call_id":"call_read_1","call_key":"prt_4b","indeterminate":false}],"run":{"run_id":"run_dc4f61717328c0038fe8dbb4","episode":"1","final":true},"tags":[{"part":"0"},{"part":"1"}],"message":{"info":{"finish":"stop","id":"msg_0004","parentID":"msg_0003","path":{"cwd":"/project","root":"/project"},"role":"assistant","sessionID":"ses_fake1","time":{"completed":4,"created":4}},"parts":[{"id":"prt_4a","text":"Read it.","type":"text"},{"callID":"call_read_1","id":"prt_4b","metadata":{"providerExecuted":true},"state":{"input":{"filePath":"/x"},"output":"ok","status":"completed"},"tool":"read","type":"tool"}]}}],"head":{"sub_index":0,"wal_seq":5}}"#;
+/// Ordinals count from 1, so the prompt is 1 and the answer 2. The envelope is the
+/// runner's; each `message` is the fake host's row byte for byte. `{INCARNATION}` stands
+/// for the session record's incarnation, minted at random when the record is created.
+const PINNED_PAGE: &str = r#"{"history_version":0,"incarnation":"{INCARNATION}","messages":[{"ordinal":1,"mid":"msg_0003","role":"user","time":{"created":3},"written_at":3,"tool_calls":[],"run":{"run_id":"run_dc4f61717328c0038fe8dbb4","episode":"1","final":false},"message":{"info":{"agent":"build","id":"msg_0003","model":{"modelID":"claude-opus-5","providerID":"anthropic"},"role":"user","sessionID":"ses_fake1","time":{"created":3}},"parts":[{"id":"prt_3","messageID":"msg_0003","sessionID":"ses_fake1","text":"Read /x.","type":"text"}]}},{"ordinal":2,"mid":"msg_0004","role":"assistant","time":{"completed":4,"created":4},"written_at":4,"tool_calls":[{"tool_call_id":"call_read_1","call_key":"prt_4b","indeterminate":false}],"run":{"run_id":"run_dc4f61717328c0038fe8dbb4","episode":"1","final":true},"message":{"info":{"finish":"stop","id":"msg_0004","parentID":"msg_0003","path":{"cwd":"/project","root":"/project"},"role":"assistant","sessionID":"ses_fake1","time":{"completed":4,"created":4}},"parts":[{"id":"prt_4a","text":"Read it.","type":"text"},{"callID":"call_read_1","id":"prt_4b","metadata":{"providerExecuted":true},"state":{"input":{"filePath":"/x"},"output":"ok","status":"completed"},"tool":"read","type":"tool"}]}}],"head":{"sub_index":0,"wal_seq":5}}"#;
 
 #[tokio::test]
 async fn request_and_reply_vectors_are_pinned() {
@@ -399,7 +396,16 @@ async fn request_and_reply_vectors_are_pinned() {
         )
         .await
         .unwrap();
-    assert_eq!(page, PINNED_PAGE, "the page bytes changed");
+    let incarnation = serde_json::from_str::<Value>(&page).unwrap()["incarnation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(incarnation.starts_with("inc_"), "{incarnation}");
+    assert_eq!(
+        page,
+        PINNED_PAGE.replace("{INCARNATION}", &incarnation),
+        "the page bytes changed"
+    );
     // A row the runner didn't write (a person's own turn), in the JSON form the
     // plugin submits. It comes back with no run attached. It has a part, because a user row with no parts may be one
     // OpenCode is still writing: the runner takes such a row only once it's been
@@ -411,7 +417,7 @@ async fn request_and_reply_vectors_are_pinned() {
         .runner
         .dispatch(
             &owner(),
-            json!({"method": "session.read", "params": {"from_ordinal": 2}})
+            json!({"method": "session.read", "params": {"from_ordinal": 3}})
                 .to_string()
                 .as_bytes(),
         )
@@ -425,7 +431,7 @@ async fn request_and_reply_vectors_are_pinned() {
         !typed.contains(r#""run":"#),
         "a row the runner did not write was attributed: {typed}"
     );
-    let mid = serde_json::from_str::<Value>(&page).unwrap()["messages"][0]["mid"]
+    let mid = serde_json::from_str::<Value>(&page).unwrap()["messages"][1]["mid"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -442,7 +448,7 @@ async fn request_and_reply_vectors_are_pinned() {
     let usage = json!({"steps": 1, "unreported_steps": 1, "by_model": [{"provider": "", "model": "", "steps": 1, "unreported_steps": 1}]});
     assert_eq!(
         result,
-        json!({"run_id": run_id, "state": "completed", "final_message": {"ordinal": 1, "mid": mid, "text": "Read it."}, "usage": usage, "finish": "stop"})
+        json!({"run_id": run_id, "state": "completed", "final_message": {"ordinal": 2, "mid": mid, "text": "Read it."}, "usage": usage, "finish": "stop"})
     );
     let status = call(
         &s.runner,
