@@ -498,8 +498,10 @@ impl Runner {
         // `session.read`.
         let Some(session) = self.session(&reference)? else {
             let (version, incarnation) = self.unwritten_identity(&reference);
-            return Ok(serde_json::to_string(&HistoryPage::new(version, incarnation, Vec::new()))
-                .expect("page is JSON"));
+            return Ok(
+                serde_json::to_string(&HistoryPage::new(version, incarnation, Vec::new()))
+                    .expect("page is JSON"),
+            );
         };
         let session = self
             .awaken_for_read(&reference, guard)

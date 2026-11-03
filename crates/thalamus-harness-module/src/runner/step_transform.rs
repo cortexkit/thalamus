@@ -243,7 +243,10 @@ impl super::Runner {
         let harness = session.harness.clone();
         let id = session.session.clone();
         move |provider| {
-            let route = compaction.as_ref()?.routes.hooks(provider, &harness, &id, scope.clone()?);
+            let route = compaction
+                .as_ref()?
+                .routes
+                .hooks(provider, &harness, &id, scope.clone()?);
             Some(Box::new(route) as Box<dyn Route>)
         }
     }

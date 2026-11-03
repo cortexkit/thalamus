@@ -553,7 +553,11 @@ impl Runner {
             .saturating_add(1);
         session.lineage_generation = generation;
         session.restore_recovery = true;
-        self.move_lineage(&lost.session, &mut session, lineage_id(&lost.session, generation))
+        self.move_lineage(
+            &lost.session,
+            &mut session,
+            lineage_id(&lost.session, generation),
+        )
     }
 
     /// Move the session to a new history line id, keeping its stored entries. The

@@ -989,7 +989,9 @@ impl BrocaSource {
             let old: llm_runner_07::read::HeadMeta = serde_json::from_value(value.clone())
                 .map_err(|error| invalid(error.to_string()))?;
             if !old.lineage_consistent() {
-                return Err(invalid("Broca session.head has inconsistent lineage metadata"));
+                return Err(invalid(
+                    "Broca session.head has inconsistent lineage metadata",
+                ));
             }
             let mut shaped = value.clone();
             if let Some(object) = shaped.as_object_mut() {
@@ -1000,7 +1002,8 @@ impl BrocaSource {
                 .map_err(|error| invalid(error.to_string()))?
         } else {
             let meta: cortexkit_role_llm_runner::read::HeadMeta =
-                serde_json::from_value(value.clone()).map_err(|error| invalid(error.to_string()))?;
+                serde_json::from_value(value.clone())
+                    .map_err(|error| invalid(error.to_string()))?;
             if !meta.snapshot_consistent() {
                 return Err(invalid("Broca session.head has an inconsistent snapshot"));
             }

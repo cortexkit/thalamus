@@ -46,7 +46,13 @@ impl Routes {
         session: &str,
         scope: crate::management::SessionScope,
     ) -> ProviderRoute {
-        self.with_role(provider, harness, session, scope, cortexkit_role_compaction::COMPACTION_ROLE)
+        self.with_role(
+            provider,
+            harness,
+            session,
+            scope,
+            cortexkit_role_compaction::COMPACTION_ROLE,
+        )
     }
 
     /// The route to step-transform `provider` for one session's hooks.

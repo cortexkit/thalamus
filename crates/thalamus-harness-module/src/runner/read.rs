@@ -1086,7 +1086,9 @@ impl Runner {
             self.observe_locked(&session_ref, &mut _guard).await;
         }
         let Some(session) = self.readable_snapshot(&session_ref)? else {
-            return Ok(serde_json::to_value(self.unwritten_head(&session_ref)).expect("head is JSON"));
+            return Ok(
+                serde_json::to_value(self.unwritten_head(&session_ref)).expect("head is JSON")
+            );
         };
         let session = self
             .awaken_for_read(&session_ref, &mut _guard)
@@ -1096,7 +1098,9 @@ impl Runner {
         let input = self.model_input_cached(&session).await?;
         _guard = Some(self.lock(&session_ref).await);
         let Some(current) = self.readable_snapshot(&session_ref)? else {
-            return Ok(serde_json::to_value(self.unwritten_head(&session_ref)).expect("head is JSON"));
+            return Ok(
+                serde_json::to_value(self.unwritten_head(&session_ref)).expect("head is JSON")
+            );
         };
         // Model metadata is host-specific, not lineage-specific. A cut does not
         // invalidate it, but a replaced host or model must not inherit it.

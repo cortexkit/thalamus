@@ -46,10 +46,6 @@ const READ_OPS: &[&str] = &[
     ops::SESSION_SEND_STATUS,
 ];
 
-/// A stored transcript entry that cannot be read back as an OpenCode message with an
-
-}
-
 /// What the in-process app reader may call on a session it doesn't own.
 pub(crate) const APP_READER_OPS: [&str; 8] = [
     ops::SESSION_OUTPUT_REFS,
