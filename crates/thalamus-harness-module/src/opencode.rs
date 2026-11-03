@@ -54,6 +54,10 @@ pub struct Hosts {
     pub env: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub auth: serde_json::Map<String, Value>,
+    /// Unattended logins run before a fresh host first starts, such as an auth plugin's
+    /// vault method.
+    #[serde(default)]
+    pub logins: Vec<thalamus_harness_opencode::host::Login>,
 }
 
 /// The state folder name of the head instance that serves native session `native`. Its
@@ -811,6 +815,7 @@ impl Manager {
                 plugins: self.config.hosts.plugins.clone(),
                 env: self.config.hosts.env.clone(),
                 auth: self.config.hosts.auth.clone(),
+                logins: self.config.hosts.logins.clone(),
             };
             let bridge_config = host::BridgeLaunch {
                 resume_session: native.map(|native| native.0.clone()),

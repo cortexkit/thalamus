@@ -100,7 +100,22 @@ pub struct HostConfig {
     /// Entries written into a fresh host's own `auth.json` (OpenCode's login file), so
     /// a provider an auth plugin serves counts as logged in. An existing file is kept.
     pub auth: serde_json::Map<String, serde_json::Value>,
+    /// Logins run once, before a fresh host first starts, with OpenCode's own
+    /// `auth login <provider> --method <method>`: an auth plugin's login method that needs
+    /// no browser or prompt stores the provider's login in OpenCode's own format.
+    pub logins: Vec<Login>,
 }
+
+/// One unattended login: an auth plugin's method for a provider.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Login {
+    pub provider: String,
+    pub method: String,
+}
+
+/// How long one unattended login may take before the launch is refused.
+const LOGIN_DEADLINE: Duration = Duration::from_secs(60);
 
 /// A head instance: the private host that serves one person-driven head session, seeded
 /// from the person's own OpenCode database. It keeps the private HOME, XDG roots and
@@ -799,6 +814,70 @@ impl ServerEndpoint {
     }
 }
 
+/// Run `config.logins` with OpenCode's `auth login` under the host's private roots. The
+/// command loads only the host's own plugins, so the login method comes from the auth
+/// plugin and nothing else; each login must exit 0 within [`LOGIN_DEADLINE`].
+fn login(executable: &Path, state_dir: &Path, config: &HostConfig) -> Result<(), HostError> {
+    let plugins = config
+        .plugins
+        .iter()
+        .map(|plugin| Ok(serde_json::json!(file_uri(&fs::canonicalize(plugin)?)?)))
+        .collect::<Result<Vec<_>, HostError>>()?;
+    let login_config = state_dir.join("login-opencode.json");
+    let mut file = private_file(&login_config)?;
+    serde_json::to_writer(&mut file, &serde_json::json!({ "plugin": plugins }))
+        .map_err(|e| HostError::Health(e.to_string()))?;
+    file.sync_all()?;
+    drop(file);
+    for each in &config.logins {
+        let mut command = std::process::Command::new(executable);
+        command
+            .args(["auth", "login", &each.provider, "--method", &each.method])
+            .current_dir(state_dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", state_dir.join("home"))
+            .env("XDG_CONFIG_HOME", state_dir.join("config"))
+            .env("XDG_DATA_HOME", state_dir.join("data"))
+            .env("XDG_STATE_HOME", state_dir.join("state"))
+            .env("XDG_CACHE_HOME", state_dir.join("cache"))
+            .env("TMPDIR", state_dir.join("tmp"))
+            .env("OPENCODE_CONFIG", &login_config)
+            .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
+            .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+            .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true")
+            .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
+            .envs(&config.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn()?;
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if started.elapsed() > LOGIN_DEADLINE {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(HostError::Health(format!(
+                    "login for {} with {} did not finish",
+                    each.provider, each.method
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if !status.success() {
+            return Err(HostError::Health(format!(
+                "login for {} with {} failed: {status}",
+                each.provider, each.method
+            )));
+        }
+    }
+    fs::remove_file(&login_config)?;
+    Ok(())
+}
+
 struct ConnectionTask(tokio::task::JoinHandle<()>);
 impl Drop for ConnectionTask {
     fn drop(&mut self) {
@@ -1217,6 +1296,11 @@ fn prepare_spawn_mode(
             // from the finished command's environment, and only those inside the launch
             // directory are seeded.
             config_dirs::seed_owned(&command, &state_dir, &version)?;
+        }
+        // A fresh host's logins run before it first starts, under its own private roots
+        // and its plugins' variables, so they land in the database it will serve from.
+        if !resume && !config.logins.is_empty() {
+            login(&executable, &state_dir, &config)?;
         }
         // OpenCode cannot inherit our temporary listening socket, so release its chosen port
         // before spawn. If another listener claims the port, it cannot pass authenticated

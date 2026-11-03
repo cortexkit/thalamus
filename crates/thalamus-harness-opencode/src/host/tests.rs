@@ -135,6 +135,7 @@ impl Fixture {
             plugins: Vec::new(),
             env: Default::default(),
             auth: Default::default(),
+            logins: Vec::new(),
         };
         Self { scratch, config }
     }
@@ -2344,4 +2345,67 @@ async fn session_folder_is_its_own_project_root_and_survives_a_relaunch() {
         fs::canonicalize(&folder).unwrap()
     );
     resumed.shutdown().await.unwrap();
+}
+
+/// A login runs OpenCode's `auth login` under the host's private roots and its plugins'
+/// variables, loading only the host's plugins; a login that fails refuses the launch.
+#[test]
+fn logins_run_under_the_hosts_private_roots_and_a_failed_one_refuses() {
+    let root = crate::test_scratch_dir("opencode-login");
+    fs::create_dir_all(&root).unwrap();
+    let scratch = Scratch(root);
+    let state_dir = scratch.path().join("launch");
+    for name in ["home", "config", "data", "state", "cache", "tmp"] {
+        fs::create_dir_all(state_dir.join(name)).unwrap();
+    }
+    let plugin = scratch.path().join("auth-plugin");
+    fs::create_dir_all(&plugin).unwrap();
+    let seen = scratch.path().join("seen");
+    let executable = scratch.path().join("opencode");
+    fs::write(
+        &executable,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" \"$XDG_DATA_HOME\" \"$AUTH_ENROLLMENT\" \"$(cat \"$OPENCODE_CONFIG\")\" > {}\n[ \"$5\" = native-claude-vault ]\n",
+            seen.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = HostConfig {
+        executable: executable.clone(),
+        state_dir: state_dir.clone(),
+        inventory_dir: scratch.path().join("inventory"),
+        head: None,
+        plugins: vec![plugin.clone()],
+        env: [("AUTH_ENROLLMENT".to_owned(), "/enrolled.json".to_owned())].into(),
+        auth: Default::default(),
+        logins: vec![Login {
+            provider: "anthropic".into(),
+            method: "native-claude-vault".into(),
+        }],
+    };
+    login(&executable, &state_dir, &config).unwrap();
+    let seen_text = fs::read_to_string(&seen).unwrap();
+    let lines: Vec<&str> = seen_text.lines().collect();
+    assert_eq!(
+        lines[0],
+        "auth login anthropic --method native-claude-vault"
+    );
+    assert_eq!(lines[1], state_dir.join("data").display().to_string());
+    assert_eq!(lines[2], "/enrolled.json");
+    let loaded: serde_json::Value = serde_json::from_str(lines[3]).unwrap();
+    assert_eq!(
+        loaded,
+        serde_json::json!({"plugin": [file_uri(&fs::canonicalize(&plugin).unwrap()).unwrap()]}),
+        "the login loads the host's plugins and nothing else"
+    );
+    assert!(!state_dir.join("login-opencode.json").exists());
+    config.logins[0].method = "browser".into();
+    let refused = login(&executable, &state_dir, &config).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("login for anthropic with browser failed"),
+        "{refused}"
+    );
 }

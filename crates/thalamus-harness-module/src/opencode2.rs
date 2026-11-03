@@ -144,6 +144,30 @@ pub(crate) fn server_endpoint() -> Option<ServerEndpoint> {
     ENDPOINT.get()?.read().ok()?.clone()
 }
 
+/// Write the running server's address and password owner-only to `path`, replacing the
+/// previous server's, so a person can attach a terminal: `OPENCODE_PASSWORD=<password>
+/// <executable> --server <url> --session <session>`. A failure is logged; it never stops
+/// the server.
+fn write_attach(path: &std::path::Path, endpoint: &ServerEndpoint, executable: &std::path::Path) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let body = json!({
+        "url": endpoint.base_url,
+        "password": endpoint.password,
+        "executable": executable,
+    });
+    let _ = std::fs::remove_file(path);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut file| file.write_all(body.to_string().as_bytes()));
+    if let Err(error) = written {
+        tracing::warn!(target: "opencode2", %error, "the server's attach file was not written");
+    }
+}
+
 fn publish_endpoint(endpoint: Option<ServerEndpoint>) {
     *ENDPOINT
         .get_or_init(|| RwLock::new(None))
@@ -157,6 +181,9 @@ pub struct Opencode2Host {
     /// The server's private HOME, XDG roots and database live here.
     state_dir: PathBuf,
     inventory_dir: PathBuf,
+    /// Where the running server's address and password are written, owner-only, so a
+    /// person can attach a terminal to a session on it (`opencode --server`).
+    attach_file: PathBuf,
     link: OnceLock<PluginLink>,
     server: tokio::sync::Mutex<Option<Server>>,
     attached: Mutex<BTreeMap<String, Attached>>,
@@ -193,6 +220,7 @@ impl Opencode2Host {
             config,
             state_dir: root.join("opencode2-server"),
             inventory_dir: root.join("hosts"),
+            attach_file: root.join("opencode2-attach.json"),
             link: OnceLock::new(),
             server: tokio::sync::Mutex::new(None),
             attached: Mutex::new(BTreeMap::new()),
@@ -323,6 +351,7 @@ impl Opencode2Host {
             plugins: self.config.hosts.plugins.clone(),
             env: self.config.hosts.env.clone(),
             auth: self.config.hosts.auth.clone(),
+            logins: self.config.hosts.logins.clone(),
         };
         let bridge = launcher::BridgeLaunch {
             resume_session: None,
@@ -354,6 +383,7 @@ impl Opencode2Host {
         let client = Arc::new(
             Client::new(endpoint.clone()).map_err(|error| refusal("host_unavailable", error))?,
         );
+        write_attach(&self.attach_file, &endpoint, &self.config.executable);
         publish_endpoint(Some(endpoint));
         *server = Some(Server {
             handle,
