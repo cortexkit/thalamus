@@ -861,7 +861,11 @@ pub(crate) struct SessionRecord {
     /// The plan's compaction item. The provider's state for the session is kept apart
     /// (`neutral::store`), since its view (the provider's edits over the transcript) can
     /// be several megabytes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::neutral::session::stored_item",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub compaction: Option<crate::neutral::session::Item>,
     /// How many times this admission's lineage was replaced; lineage ids the runner
     /// mints after admission name it, so none repeats.

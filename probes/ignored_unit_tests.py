@@ -47,7 +47,11 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # Ignored lib/bins tests that are known to need the local capture corpus. Each
 # reads a directory named by an environment variable and fails when it is
 # absent, so none can pass without the evidence it claims to check.
-CORPUS_REPLAYS: set[str] = set()
+CORPUS_REPLAYS: set[str] = {
+    # THALAMUS_STORE_COPY: a private copy of the module's live store, run on the machine
+    # that holds it before a deploy, never uploaded.
+    "thalamus-harness-module runner::tests_admission::a_store_from_before_0_8_starts_and_retires_its_sessions",
+}
 
 # Ignored lib tests that drive a real third-party program CI doesn't install. Each reads
 # the program's path from an environment variable and fails when it is absent; they are
@@ -80,6 +84,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_renders_its_compaction_view",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_head_starts_without_a_turn_and_takes_its_first_send",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_plan_change_applies_at_the_next_run",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_the_pages_apps_read",
     # THALAMUS_OPENCODE_BIN (1.18.35): a private server stopped as a module restart does,
     # then deletion of its owned state; no prompts, operator database, provider
     # credentials, or model requests.
