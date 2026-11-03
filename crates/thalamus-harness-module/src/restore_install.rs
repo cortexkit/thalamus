@@ -54,14 +54,6 @@ pub(crate) fn chains() -> Vec<(&'static str, &'static [Migration])> {
             crate::neutral::store::FLOOR_MIGRATIONS,
         ),
         (
-            thalamus_runner_core::compaction::store::NAMESPACE,
-            thalamus_runner_core::compaction::store::MIGRATIONS,
-        ),
-        (
-            thalamus_runner_core::NAMESPACE,
-            thalamus_runner_core::MIGRATIONS,
-        ),
-        (
             crate::session_events::store::NAMESPACE,
             crate::session_events::store::MIGRATIONS,
         ),

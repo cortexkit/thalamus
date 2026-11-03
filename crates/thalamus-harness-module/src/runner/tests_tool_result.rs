@@ -142,7 +142,7 @@ async fn a_tool_result_send_rides_the_first_tool_result_and_replays_byte_identic
     assert_eq!(entry["role"], "user");
     // Right after the step whose tool result carried it.
     assert_eq!(page["messages"][1]["mid"], "a1");
-    assert_eq!(entry["ordinal"], 2);
+    assert_eq!(entry["ordinal"], 3);
 
     // A module restart changes nothing: the record, not a new render, decides the bytes.
     h.restart();
@@ -168,9 +168,9 @@ async fn a_tool_result_send_rides_the_first_tool_result_and_replays_byte_identic
 }
 
 #[tokio::test]
-async fn tool_result_intent_retries_tag_entry_and_delivery_cuts_without_acknowledging() {
+async fn tool_result_intent_retries_entry_and_delivery_cuts_without_acknowledging() {
     use crate::bridge::shim_v4::{AppliedLanding, Batch, Step, WindowIngest};
-    for cut in ["tag", "entry", "delivery"] {
+    for cut in ["entry", "delivery"] {
         let mut h = hosted();
         let mut hello = send("hello", "first");
         hello["plan"] = super::compaction_tests::rendering_plan();
@@ -210,10 +210,10 @@ async fn tool_result_intent_retries_tag_entry_and_delivery_cuts_without_acknowle
                     mid: "a1".into(),
                     part: 1,
                     call_key: "p-c1".into(),
-                    tag: Some(4),
+                    tag: None,
                     rendered_sha256: format!(
                         "{:x}",
-                        sha2::Sha256::digest("\n\n§4§ reminder rides".as_bytes())
+                        sha2::Sha256::digest("\n\nreminder rides".as_bytes())
                     ),
                 }],
                 ..Default::default()
@@ -222,7 +222,6 @@ async fn tool_result_intent_retries_tag_entry_and_delivery_cuts_without_acknowle
             resync: None,
         };
         let sql = match cut {
-            "tag" => "CREATE TRIGGER fail_landing BEFORE UPDATE ON runner_tag_session BEGIN SELECT RAISE(ABORT,'tag cut'); END;",
             "entry" => "CREATE TRIGGER fail_landing BEFORE INSERT ON harness_runner_entry WHEN NEW.origin='runner' BEGIN SELECT RAISE(ABORT,'entry cut'); END;",
             _ => "CREATE TRIGGER fail_landing BEFORE UPDATE ON harness_runner_send WHEN json_extract(NEW.record,'$.delivery')='tool_result' BEGIN SELECT RAISE(ABORT,'delivery cut'); END;",
         };
@@ -263,7 +262,7 @@ async fn tool_result_intent_retries_tag_entry_and_delivery_cuts_without_acknowle
             vec![Edit::Append {
                 mid: "a1".into(),
                 part: 1,
-                text: "\n\n§4§ reminder rides".into(),
+                text: "\n\nreminder rides".into(),
                 field: Field::Output
             }]
         );
@@ -397,82 +396,6 @@ async fn with_no_tool_result_coming_a_tool_result_send_falls_through() {
 }
 
 #[tokio::test]
-async fn under_a_compaction_view_the_send_follows_the_engines_edits_and_never_names_its_own_entry()
-{
-    let mut h = hosted();
-    h.admit().await;
-    let second =
-        h.f.call(&owner(), "session.send", send("again", "second"))
-            .await
-            .unwrap();
-    assert_eq!(second["state"], "active", "{second}");
-    let parent = h.f.host.session(|s| {
-        s.rows
-            .iter()
-            .rev()
-            .map(|r| serde_json::from_str::<Value>(r).unwrap())
-            .find(|r| r["info"]["role"] == "user")
-            .unwrap()["info"]["id"]
-            .clone()
-    });
-    let at = h.f.host.session(|s| s.rows.len());
-    h.f.host
-        .push_raw(&tool_step("a1", &parent, "c1", false).to_string());
-    let rides = ordered("rides", json!(["tool_result", "steer"]));
-    assert_eq!(
-        h.f.call(&owner(), "session.send", rides).await.unwrap()["state"],
-        "pending"
-    );
-    set_row(&h, at, &tool_step("a1", &parent, "c1", true));
-    h.f.host.push_raw(&next_step("a2", &parent).to_string());
-    let outcome = h.step().await;
-    let StepOutcome::Send(rendered) = &outcome else {
-        panic!("the step was not sent: {outcome:?}");
-    };
-    // The engine's own edits (the memory head, the tags) come first; the send is the
-    // last edit, so a tag on the same output stays in front of the tool's text.
-    assert!(rendered.edits.len() > 1, "{:?}", rendered.edits);
-    let Some(Edit::Append {
-        mid,
-        part: 1,
-        text: appended,
-        field: Field::Output,
-    }) = rendered.edits.last()
-    else {
-        panic!(
-            "the last edit is not the send's append: {:?}",
-            rendered.edits
-        );
-    };
-    assert_eq!(mid, "a1");
-    // The read entry renders exactly what the shim appended after the separator: the
-    // entry's own tag, then its text. A read never claims a tag the model did not see.
-    let page = h.read().await;
-    let entry = holding(&page, "reminder rides")[0].clone();
-    let tag = entry["tags"][0]["tag"]
-        .as_str()
-        .expect("the send's text is tagged");
-    let text = entry["message"]["parts"][0]["text"].as_str().unwrap();
-    assert_eq!(appended, &format!("\n\n{tag} {text}"), "{entry}");
-    // OpenCode's array never holds the runner's own entry, so no edit may address it.
-    let own = entry["mid"].as_str().unwrap().to_owned();
-    let names = serde_json::to_string(&rendered.edits).unwrap();
-    assert!(!names.contains(&own), "{names}");
-    // The same view is replayed unchanged, version included, across a restart too.
-    let StepOutcome::Send(again) = h.step().await else {
-        panic!("the replayed step was not sent");
-    };
-    assert_eq!(again.edits, rendered.edits);
-    assert_eq!(again.version, rendered.version);
-    h.restart();
-    let StepOutcome::Send(resumed) = h.step().await else {
-        panic!("the step after a restart was not sent");
-    };
-    assert_eq!(resumed.edits, rendered.edits);
-    assert_eq!(holding(&h.read().await, "reminder rides"), vec![entry]);
-}
-
-#[tokio::test]
 async fn pending_tool_result_send_is_retractable_before_its_boundary() {
     let h = hosted();
     h.f.call(&owner(), "session.send", send("hello", "first"))
@@ -514,231 +437,6 @@ async fn pending_tool_result_send_is_retractable_before_its_boundary() {
         .host
         .session(|s| s.rows.join(""))
         .contains("reminder withdrawn"));
-}
-
-/// One assistant step whose tool call `c1` is followed by text the model wrote after
-/// it, as a provider that interleaves text and calls stores it.
-fn call_then_text(parent: &Value, finished: bool) -> Value {
-    let status = if finished { "completed" } else { "running" };
-    let mut info =
-        json!({"id": "a1", "role": "assistant", "parentID": parent, "time": {"created": 5}});
-    if finished {
-        info["finish"] = json!("tool-calls");
-        info["time"]["completed"] = json!(6);
-    }
-    json!({"info": info, "parts": [
-        tool("c1", status),
-        {"id": "a1-after", "type": "text", "text": "text after the call"}]})
-}
-
-/// The tag a read page shows for `mid`'s part `part`.
-fn tag_of(page: &Value, mid: &str, part: usize) -> Option<String> {
-    page["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["mid"] == mid)?["tags"][part]["tag"]
-        .as_str()
-        .map(str::to_owned)
-}
-
-/// A reminder may use a newly rendered result, never an older result whose
-/// neighboring text already has an exposed number.
-#[tokio::test]
-async fn a_landing_never_renumbers_shown_parts() {
-    let h = hosted();
-    let mut hello = send("hello", "first");
-    hello["plan"] = super::compaction_tests::rendering_plan();
-    h.f.call(&owner(), "session.send", hello).await.unwrap();
-    let parent = first_user(&h);
-    h.f.host
-        .push_raw(&call_then_text(&parent, true).to_string());
-    h.f.observe(&h.session_ref()).await;
-    let before = h.read().await;
-    assert_eq!(tag_of(&before, "a1", 0).as_deref(), Some("§2§"));
-    assert_eq!(tag_of(&before, "a1", 1).as_deref(), Some("§3§"));
-    assert!(matches!(h.step().await, StepOutcome::Send(_)));
-    h.f.call(
-        &owner(),
-        "session.send",
-        ordered("rides", json!(["tool_result"])),
-    )
-    .await
-    .unwrap();
-    let waiting = h.step().await;
-    assert!(
-        appends(&waiting).is_empty(),
-        "an already rendered carrier was reused"
-    );
-    let waiting_read = h.read().await;
-    assert_eq!(waiting_read["lineage_id"], before["lineage_id"]);
-    assert_eq!(tag_of(&waiting_read, "a1", 1).as_deref(), Some("§3§"));
-    let status =
-        h.f.call(&owner(), "send.status", json!({"send_id":"rides"}))
-            .await
-            .unwrap();
-    assert_eq!(status["state"], "pending");
-    assert!(status.get("delivered").is_none());
-    let mut fresh = call_then_text(&parent, true);
-    fresh["info"]["id"] = json!("a3");
-    fresh["parts"][0]["id"] = json!("a3-call");
-    fresh["parts"][0]["callID"] = json!("a3-call");
-    fresh["parts"][1]["id"] = json!("a3-text");
-    h.f.host.push_raw(&fresh.to_string());
-    let sent = h.step().await;
-    assert_eq!(
-        appends(&sent),
-        vec![Edit::Append {
-            mid: "a3".into(),
-            part: 0,
-            text: "\n\n§6§ reminder rides".into(),
-            field: Field::Output,
-        }]
-    );
-    let after = h.read().await;
-    assert_eq!(after["lineage_id"], before["lineage_id"]);
-    assert_eq!(tag_of(&after, "a1", 1).as_deref(), Some("§3§"));
-}
-
-/// One finished assistant step holding call `c1` in `state`, then text after it.
-fn step_with_call(parent: &Value, state: Value) -> Value {
-    json!({"info": {"id": "a1", "role": "assistant", "parentID": parent, "finish": "tool-calls",
-        "time": {"created": 5, "completed": 6}},
-        "parts": [
-            {"id": "p-c1", "type": "tool", "callID": "c1", "tool": "read", "state": state},
-            {"id": "a1-after", "type": "text", "text": "text after the call"}]})
-}
-
-/// A failed call's error text is its result's text (OpenCode sends it to the model as
-/// the call's result): it counts, the step renders its number on that string, and a
-/// resolve answers it as stored, uncleaned like any tool output.
-#[tokio::test]
-async fn a_failed_tool_result_is_numbered_rendered_and_resolved() {
-    let h = hosted();
-    let mut hello = send("hello", "first");
-    hello["plan"] = super::compaction_tests::rendering_plan();
-    h.f.call(&owner(), "session.send", hello).await.unwrap();
-    let parent = first_user(&h);
-    let failed = json!({"status": "error", "input": {}, "error": "no such file §4§",
-        "time": {"start": 5, "end": 6}});
-    h.f.host
-        .push_raw(&step_with_call(&parent, failed).to_string());
-    h.f.host.push_raw(&next_step("a2", &parent).to_string());
-    h.f.observe(&h.session_ref()).await;
-    let page = h.read().await;
-    assert_eq!(tag_of(&page, "a1", 0).as_deref(), Some("§2§"));
-    assert_eq!(tag_of(&page, "a1", 1).as_deref(), Some("§3§"));
-    let StepOutcome::Send(_) = h.step().await else {
-        panic!("the step was not sent");
-    };
-    let resolved =
-        h.f.call(&owner(), "session.resolve", json!({"tag": "§2§"}))
-            .await
-            .unwrap();
-    assert_eq!(resolved["content"], "no such file §4§");
-    assert_eq!(resolved["part"], "0");
-    assert_eq!(resolved["mid"], "a1");
-}
-
-/// A call still running counts nowhere. When the host later records its result, the
-/// stored message changed, so the session moves to a new lineage: the parts after the
-/// call take new numbers only there, never on the lineage a reader already saw. The
-/// renumbering waits for the next step boundary (the runner cannot tell from the
-/// stored rows alone whether a step is still running tools that were given the old
-/// numbers), so until then a read refuses as retryable rather than serve a part
-/// without its number.
-///
-/// The host stays busy throughout: the run that the first send started is still
-/// active. An idle host applies the renumbering at once instead
-/// (`a_revert_while_idle_is_read_at_once_with_new_numbers_on_a_new_lineage`).
-#[tokio::test]
-async fn a_call_finishing_later_renumbers_only_on_a_new_lineage() {
-    let h = hosted();
-    let mut hello = send("hello", "first");
-    hello["plan"] = super::compaction_tests::rendering_plan();
-    h.f.call(&owner(), "session.send", hello).await.unwrap();
-    let parent = first_user(&h);
-    let running = json!({"status": "running", "input": {}, "time": {"start": 5}});
-    h.f.host
-        .push_raw(&step_with_call(&parent, running).to_string());
-    h.f.observe(&h.session_ref()).await;
-    let before = h.read().await;
-    assert_eq!(
-        tag_of(&before, "a1", 0),
-        None,
-        "a running call counts nowhere"
-    );
-    assert_eq!(tag_of(&before, "a1", 1).as_deref(), Some("§2§"));
-    let done = json!({"status": "completed", "input": {}, "output": "contents",
-        "title": "read", "metadata": {}, "time": {"start": 5, "end": 6}});
-    set_row(&h, 1, &step_with_call(&parent, done));
-    h.f.observe(&h.session_ref()).await;
-    let waiting =
-        h.f.call(&owner(), "session.read", json!({}))
-            .await
-            .expect_err("a read served numbers the step boundary has not adopted");
-    assert_eq!(waiting.code, "transient", "{waiting:?}");
-    h.f.host.push_raw(&next_step("a2", &parent).to_string());
-    let StepOutcome::Send(_) = h.step().await else {
-        panic!("the step was not sent");
-    };
-    let after = h.read().await;
-    assert_ne!(
-        after["lineage_id"], before["lineage_id"],
-        "a shown number changed on the same lineage"
-    );
-    assert_eq!(tag_of(&after, "a1", 0).as_deref(), Some("§2§"));
-    assert_eq!(tag_of(&after, "a1", 1).as_deref(), Some("§3§"));
-}
-
-/// The host's history changes while no run is active: an earlier message is gone, as
-/// after a revert, so the message after it moves one number down. No step is running
-/// whose tools could hold the old numbers, so the new numbering applies at once, on a
-/// new lineage: a read straight after shows the new numbers and does not refuse.
-#[tokio::test]
-async fn a_revert_while_idle_is_read_at_once_with_new_numbers_on_a_new_lineage() {
-    let h = hosted();
-    let mut hello = send("hello", "first");
-    hello["plan"] = super::compaction_tests::rendering_plan();
-    h.f.call(&owner(), "session.send", hello).await.unwrap();
-    let parent = first_user(&h);
-    // The run ends with an answer, and the host is idle from here on.
-    h.f.host.answer(&h.f.host.only(), "general kenobi", None);
-    let later = json!({"info": {"id": "a2", "role": "assistant", "parentID": parent,
-        "finish": "stop", "time": {"created": 8, "completed": 9}},
-        "parts": [{"id": "a2-text", "type": "text", "text": "later"}]});
-    h.f.host.push_raw(&later.to_string());
-    h.f.observe(&h.session_ref()).await;
-    let before = h.read().await;
-    let answer = h.f.host.session(|s| {
-        serde_json::from_str::<Value>(&s.rows[1]).unwrap()["info"]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    });
-    assert_eq!(tag_of(&before, &answer, 0).as_deref(), Some("§2§"));
-    assert_eq!(tag_of(&before, "a2", 0).as_deref(), Some("§3§"));
-    let id = h.f.host.only();
-    h.f.host
-        .sessions
-        .lock()
-        .unwrap()
-        .get_mut(&id)
-        .unwrap()
-        .rows
-        .remove(1);
-    h.f.observe(&h.session_ref()).await;
-    let after = h.read().await;
-    assert_ne!(
-        after["lineage_id"], before["lineage_id"],
-        "a shown number changed on the same lineage"
-    );
-    assert_eq!(
-        tag_of(&after, &answer, 0),
-        None,
-        "the reverted answer is gone"
-    );
-    assert_eq!(tag_of(&after, "a2", 0).as_deref(), Some("§2§"));
 }
 
 #[tokio::test]

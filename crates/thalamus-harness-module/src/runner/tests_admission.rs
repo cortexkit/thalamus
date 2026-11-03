@@ -354,7 +354,6 @@ async fn a_provider_that_is_also_a_plan_sender_keeps_only_its_delivery_grants() 
         "module": "magic-context", "idle_start": true, "templates": [template]
     }]);
     let owner_reply = h.f.call(&owner(), "session.send", first).await.unwrap();
-    h.freeze_provider();
     let binding = binding_as("magic-context");
     let params = json!({
         "send_id": "reminder", "delivery": ["turn_system", "steer"],
@@ -398,6 +397,8 @@ async fn a_provider_that_is_also_a_plan_sender_keeps_only_its_delivery_grants() 
         refused_without_effects(&h.f, &binding, method, params).await;
     }
     // The role declaration is still required for this sender's separate provider grant.
+    // (Recorded only now: this build ends every run of a session with a provider.)
+    h.freeze_provider();
     refused_without_effects(&h.f, &binding, "session.read", json!({})).await;
     h.f.call(&provider("opencode"), "session.read", json!({}))
         .await

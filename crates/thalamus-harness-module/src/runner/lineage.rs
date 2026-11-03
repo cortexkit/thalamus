@@ -426,6 +426,9 @@ impl Runner {
                     transport["refusal"] = refusal.clone();
                 }
                 tx.put_transport(&transport)?;
+                // The new line's first stream event: a subscription `from: "start"`
+                // begins here, so no event of a removed message replays to it.
+                tx.event(json!({"event":"lineage_changed","lineage_id":session.lineage}));
                 for (fresh, value) in &fresh {
                     if *fresh {
                         super::subscribe::record_message(tx, value, true)?;

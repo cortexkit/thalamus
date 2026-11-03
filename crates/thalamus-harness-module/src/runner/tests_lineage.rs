@@ -518,6 +518,7 @@ async fn revert_retires_live_sources_and_subscription_cursors_at_its_boundary() 
         .await
         .unwrap();
     let frames = f.runner.poll(&mut fresh).unwrap();
+    assert_eq!(frames[0]["runner_event"], "lineage_changed");
     assert!(frames
         .iter()
         .all(|frame| frame["event"]["type"] != "tool_started"

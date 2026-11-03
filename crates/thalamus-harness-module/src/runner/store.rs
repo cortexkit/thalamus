@@ -155,7 +155,7 @@ impl Tx<'_> {
             .query_row(
                 "SELECT json_extract(record, '$.owner'),
                         json_extract(record, '$.senders'),
-                        json_extract(record, '$.compaction.item.provider'),
+                        json_extract(record, '$.compaction.provider'),
                         json_extract(record, '$.awaiting_adopt'),
                         json_extract(record, '$.launch.scope'),
                         json_extract(record, '$.readers')

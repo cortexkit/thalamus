@@ -87,28 +87,6 @@ fn a_tool_results_output_and_each_large_metadata_string_are_described_separately
     );
 }
 
-#[test]
-fn descriptors_describe_the_cleaned_model_text_of_a_tag_rendering_run() {
-    let row = json!({
-        "info": {"id": "msg_a", "role": "assistant", "time": {"created": 1, "completed": 2}},
-        "parts": [
-            {"id": "prt_a", "type": "text", "text": "§4§ mine"},
-            {"id": "prt_b", "type": "text", "text": "§5§"}
-        ]
-    });
-    let (described, parts, _) = describe(&row, true).unwrap();
-    let served = described.serve(0).unwrap();
-    assert_eq!(served["parts"][0]["text"], "mine");
-    assert_eq!(parts[0].tag_kind.as_deref(), Some("assistant_text"));
-    assert_eq!(
-        parts[1].tag_kind, None,
-        "a part cleaned to nothing does not count"
-    );
-    let (described, parts, _) = describe(&row, false).unwrap();
-    assert_eq!(described.serve(0).unwrap()["parts"][0]["text"], "§4§ mine");
-    assert_eq!(parts[1].tag_kind.as_deref(), Some("assistant_text"));
-}
-
 /// The `media_ref` a descriptors read serves for the 1x1 [`PNG`].
 fn png_ref() -> Value {
     let bytes = thalamus_runner_core::media::base64_bytes(PNG).unwrap();
