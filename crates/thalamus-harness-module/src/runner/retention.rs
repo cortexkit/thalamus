@@ -85,7 +85,10 @@ impl Runner {
     pub(super) async fn cut_over(&self) -> Result<(), Error> {
         let pending = self.store.pre_contract_sessions()?;
         for session_ref in pending {
-            let retired = match self.session(&session_ref)? {
+            let session = self
+                .session(&session_ref)
+                .map_err(|refusal| format!("session record unreadable: {refusal:?}"))?;
+            let retired = match session {
                 Some(mut session) => {
                     if session.expired_at.is_none() {
                         session.ended_reason = Some("deleted".into());
