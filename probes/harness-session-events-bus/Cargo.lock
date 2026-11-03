@@ -2222,6 +2222,7 @@ dependencies = [
  "thalamus-harness",
  "tokio",
  "tokio-stream",
+ "tracing",
 ]
 
 [[package]]
