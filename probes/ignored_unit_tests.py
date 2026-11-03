@@ -50,7 +50,7 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 CORPUS_REPLAYS: set[str] = {
     # THALAMUS_STORE_COPY: a private copy of the module's live store, run on the machine
     # that holds it before a deploy, never uploaded.
-    "thalamus-harness-module runner::tests_admission::a_store_from_before_0_8_starts_and_retires_its_sessions",
+    "thalamus-harness-module runner::tests::admission::a_store_from_before_0_8_starts_and_retires_its_sessions",
 }
 
 # Ignored lib tests that drive a real third-party program CI doesn't install. Each reads

@@ -821,7 +821,26 @@ async fn a_store_from_before_0_8_starts_and_retires_its_sessions() {
             copy(&from, &root.join(name));
         }
     }
-    let (store, ledger) = crate::tests::open(&root.join("store.db"));
+    // Opened as the daemon hands the module its store: its storage namespace is the
+    // account's `default`, which the store recorded as its owner.
+    let ack = subc_protocol::ModuleHelloAckBody {
+        negotiated_ver: 2,
+        subc_ops: vec![],
+        subc_capabilities: vec![],
+        machine_id: None,
+        storage: Some(
+            serde_json::to_value(cortexkit_store_types::StorageDescriptor {
+                module_id: crate::MODULE_ID.into(),
+                storage_namespace: "default".into(),
+                isolation: cortexkit_store_types::Isolation::Module,
+                backend: cortexkit_store_types::StorageBackend::Sqlite {
+                    path: root.join("store.db").display().to_string(),
+                },
+            })
+            .unwrap(),
+        ),
+    };
+    let (store, ledger, _) = crate::wire::open_ledger(&ack).expect("the module opens this store");
     let high_water = ledger.lock().unwrap().high_water().unwrap();
     let (runner, _events, _opencode2) = crate::wire::open_runner(
         &store,

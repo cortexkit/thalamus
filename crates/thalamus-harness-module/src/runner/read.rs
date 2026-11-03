@@ -432,18 +432,21 @@ impl RunMeta {
 
 /// The attested caller's grant on its next send (the `head_sender` group): every mode
 /// with interruption for the owner, the plan's grant for a sender the plan names, and
-/// none for anyone else.
+/// none for anyone else. Only modes the session's runner takes are granted (`declared`,
+/// its `delivery_order_modes`): Pi and OpenCode 2 sessions take no `tool_result`.
 fn head_sender(
     binding: &Binding,
     session: &SessionRecord,
+    declared: &[String],
 ) -> Option<cortexkit_role_llm_runner::read::HeadSender> {
     use cortexkit_role_llm_runner::read::HeadSender;
     let modes = |idle_start: bool| {
-        let mut modes = vec!["tool_result".to_owned(), "steer".to_owned()];
-        if idle_start {
-            modes.push("idle_start".to_owned());
-        }
-        modes
+        ["tool_result", "steer", "idle_start"]
+            .into_iter()
+            .filter(|mode| idle_start || *mode != "idle_start")
+            .filter(|mode| declared.iter().any(|declared| declared == mode))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
     };
     if session.owner.admits(binding) {
         return Some(HeadSender::for_owner(modes(true)));
@@ -1314,7 +1317,10 @@ impl Runner {
         if let Some(model) = self.head_model(&session_ref, &session)? {
             meta = meta.with_model(model);
         }
-        if let Some(sender) = head_sender(binding, &session) {
+        let declared = super::delivery_describe(self.mode, &session.harness)
+            .delivery_order_modes
+            .unwrap_or_default();
+        if let Some(sender) = head_sender(binding, &session, &declared) {
             meta = meta.with_sender(sender);
         }
         Ok(serde_json::to_value(meta).expect("head is JSON"))

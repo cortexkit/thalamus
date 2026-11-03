@@ -772,6 +772,12 @@ async fn real_opencode2_records_the_pages_apps_read() {
     );
     assert!(newest.get("older").is_some(), "{newest}");
     assert_eq!(status["state"], "completed", "{status}");
+    // The owner is granted only the delivery modes OpenCode 2 sessions take.
+    assert_eq!(
+        head["sender"]["modes"],
+        json!(["steer", "idle_start"]),
+        "{head}"
+    );
 
     if let Some(dir) = std::env::var_os("THALAMUS_RECORD_DIR") {
         let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
