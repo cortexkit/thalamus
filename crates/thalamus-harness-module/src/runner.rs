@@ -364,8 +364,8 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::HISTORY_DISPLAY,
     groups::READ_DISPLAY_FACTS,
     groups::CLIENT_MESSAGE_ID,
-    // `session.subscribe` carries typed run, message and tool control events, each
-    // message's once it is stored. No text streams before then: display deltas are
+    // `session.subscribe` carries typed run, message and tool control events; a
+    // message's control events are sent once the message is stored. No text streams before then: display deltas are
     // best-effort under the contract, and none are sent yet.
     groups::STREAMING,
     groups::LIVE_EVENTS,

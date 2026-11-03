@@ -724,8 +724,8 @@ fn message_control(tx: &mut store::Tx<'_>, event: Value) {
 /// The control events of a message OpenCode 2 stored, all at once. OpenCode 2's messages
 /// reach the runner only once finished (`opencode2::driver`), so the message starts, each
 /// of its tool calls starts and finishes with the times OpenCode 2 recorded on the call
-/// (`ran` and `completed`), and the message finishes, carrying its unit (runner contract
-/// `live_events`). A call OpenCode 2 left neither completed nor failed was cut off, so it
+/// (`ran` and `completed`), and the message finishes with its id, its ordinal once
+/// assigned and its role (runner contract `live_events`). A call OpenCode 2 left neither completed nor failed was cut off, so it
 /// finishes `interrupted`.
 pub(super) fn record_stored_opencode2(
     tx: &mut store::Tx<'_>,
