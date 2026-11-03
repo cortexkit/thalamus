@@ -60,7 +60,6 @@ test("a_first_walk_appends_unless_the_runner_line_disagrees", async (t) => {
 
 for (const [name, change] of [
   ["cursor_not_found", (manager) => { manager.byId.delete("m2"); }],
-  ["foreign_compaction", (manager) => manager.append({ type: "compaction", id: "cut", parentId: "m2", firstKeptEntryId: "m1", summary: "foreign" })],
   ["context_edit", (manager) => manager.append({ type: "context_edit", id: "edit", parentId: "m2", targetId: "m0", replacement: null })],
   ["branch_changed", (manager) => { manager.branch("m0"); manager.append(message("branch", "m0")); }],
   ["cursor_digest_mismatch", (manager) => { manager.byId.get("m2").message.content = "edited"; }],
@@ -186,20 +185,25 @@ test("raw_resync_keeps_native_references_and_skips_control_parents", async (t) =
   assert.equal(Object.hasOwn(reply, "parent_mid"), false);
 });
 
-test("own_compaction_does_not_resync_and_recovery_stops_at_retained_start", async (t) => {
-  const r = rig(t, chain(1000), { isOwnCompaction: (entry) => entry.details?.cortexkit?.cut_id === "ours" });
+// A compaction entry, whoever wrote it, is a marker and never an entry: it resyncs
+// nothing, and recovery still reports the whole active path from the first entry,
+// because the runner numbers every entry from 1.
+test("a_compaction_is_a_marker_and_recovery_reports_the_whole_path", async (t) => {
+  const r = rig(t, chain(1000));
   await r.start();
-  r.manager.append({ type: "compaction", id: "own-cut", parentId: "m999", firstKeptEntryId: "m998", summary: "ours", details: { cortexkit: { cut_id: "ours" } } });
+  r.manager.append({ type: "compaction", id: "cut", parentId: "m999", firstKeptEntryId: "m998", summary: "foreign" });
   assert.equal(r.window.context({}, r.manager).reason, null);
   await r.window.queue.idle();
   assert.equal(r.batches.some((batch) => batch.resync), false);
+  assert.equal(r.batches.flatMap((batch) => batch.messages).some((item) => item.mid === "cut"), false);
   r.window.branchChanged();
-  r.manager.resetCounters();
   assert.equal(r.window.context({}, r.manager).reason, "branch_changed");
-  assert.ok(r.manager.calls.getEntry <= 4, `recovery visited ${r.manager.calls.getEntry} entries`);
   await r.window.queue.idle();
   const report = r.batches.find((batch) => batch.resync);
-  assert.deepEqual(report.messages.map((item) => [item.mid, item.parent_mid]), [["m998", "m997"], ["m999", "m998"]]);
+  const reported = report.messages.map((item) => [item.mid, item.parent_mid]);
+  assert.equal(reported.length, 1000);
+  assert.deepEqual(reported[0], ["m0", null]);
+  assert.deepEqual(reported.at(-1), ["m999", "m998"]);
 });
 
 test("overlapping_hooks_replay_undrained_entries_without_loss", async (t) => {

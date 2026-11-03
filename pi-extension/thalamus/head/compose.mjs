@@ -58,16 +58,13 @@ export function registerManagedHead(pi, {
   });
 
   function create({ pi: host, sessionID, connection, initial }) {
-    // The cut and the window refer to each other: the cut waits on the window's queue
-    // and installs the successor line in it; the window asks the cut which compaction
-    // entries are its own.
+    // The cut waits on the window's queue and installs the successor line in it.
     let window;
     const cut = createCut({ connection, onError,
       window: { queue: { idle: () => window.queue.idle() }, install: (state) => window.install(state) } });
     cut.install(initial ?? {});
     window = createDeliveryWindow({
       pi: host, initial, renderer: renderers.get(sessionID), onError,
-      isOwnCompaction: (entry) => cut.isOwnCompaction(entry),
       client: {
         // The shared queue sends each message as its encoded text; the connector
         // takes the request as one value.

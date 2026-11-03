@@ -18,7 +18,7 @@ export function counted(entry) {
 // connector adapter supplies it; this module neither opens nor writes Pi files.
 // `open()` returns the module's current window state for the session, running a due
 // Setup first; a step uses it only while a promised view is still pending.
-export function createWindow({ client, initial, persist = () => {}, isOwnCompaction = () => false,
+export function createWindow({ client, initial, persist = () => {},
   queueOptions = {}, renderer, open, now = Date.now,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
   let state = initial;
@@ -71,14 +71,14 @@ export function createWindow({ client, initial, persist = () => {}, isOwnCompact
     return { message: entry, parent_mid: parentMid(entry), tags: renderEvidence.get(entry.id) ?? [] };
   }
 
-  // Only recovery walks behind the local handoff cursor. The latest compaction
-  // names the retained start, so an old session's discarded prefix stays cold.
+  // Only recovery walks behind the local handoff cursor, and it walks the whole active
+  // path back to the session's first entry: the runner numbers every entry from 1
+  // (llm-runner 0.8), whatever a compaction hides from the model.
   function snapshot(manager) {
     const reverse = [];
     const nextEdits = new Map();
     const visited = new Set();
     let id = manager.getLeafId();
-    let kept;
     while (id !== null && id !== undefined) {
       if (visited.has(id)) break;
       visited.add(id);
@@ -87,11 +87,6 @@ export function createWindow({ client, initial, persist = () => {}, isOwnCompact
       reverse.push(entry);
       // Walking back from the leaf, the first edit of a target met is the path's last.
       if (entry.type === "context_edit" && !nextEdits.has(entry.targetId)) nextEdits.set(entry.targetId, entry);
-      if (kept === undefined && entry.type === "compaction") {
-        kept = entry.firstKeptEntryId;
-        if (kept === null) break;
-      }
-      if (kept !== undefined && entry.id === kept) break;
       id = entry.parentId;
     }
     const ordered = reverse.reverse();
@@ -146,7 +141,6 @@ export function createWindow({ client, initial, persist = () => {}, isOwnCompact
         visited.add(id);
         const entry = manager.getEntry(id);
         if (!entry) { reason = "cursor_not_found"; break; }
-        if (entry.type === "compaction" && !isOwnCompaction(entry)) { reason = "foreign_compaction"; break; }
         if (entry.type === "context_edit") { reason = "context_edit"; break; }
         next.push(entry);
         id = entry.parentId;
