@@ -26,7 +26,8 @@ pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
 CREATE TABLE runner_compaction_session (
     session_ref TEXT PRIMARY KEY NOT NULL,
     views TEXT NOT NULL,
-    outbox TEXT NOT NULL
+    outbox TEXT NOT NULL,
+    setup TEXT NOT NULL
 );",
 }];
 pub(crate) const FLOOR_NAMESPACE: &str = "runner_history_floor";
@@ -44,6 +45,20 @@ CREATE TABLE runner_history_floor (
 pub struct Stored {
     pub views: Views,
     pub outbox: Outbox,
+    pub setup: SetupState,
+}
+
+/// Whether the provider manages the session (contract S1-S3).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SetupState {
+    /// Setup was answered `ready`, and the provider hasn't said since that it lost the
+    /// session.
+    #[serde(default)]
+    pub ready: bool,
+    /// When the last Setup failed or was refused, so the next one waits for the next
+    /// step instead of being sent in a loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_at_ms: Option<u64>,
 }
 
 pub struct CompactionStore(Arc<SqliteStore>);
@@ -66,17 +81,24 @@ impl CompactionStore {
     pub fn load(&self, session_ref: &str) -> Result<Stored, crate::Error> {
         let row = self.0.with_read(|conn| {
             conn.query_row(
-                "SELECT views,outbox FROM runner_compaction_session WHERE session_ref=?1",
+                "SELECT views,outbox,setup FROM runner_compaction_session WHERE session_ref=?1",
                 params![session_ref],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
             )
             .optional()
         })?;
         match row {
             None => Ok(Stored::default()),
-            Some((views, outbox)) => Ok(Stored {
+            Some((views, outbox, setup)) => Ok(Stored {
                 views: serde_json::from_str(&views)?,
                 outbox: serde_json::from_str(&outbox)?,
+                setup: serde_json::from_str(&setup)?,
             }),
         }
     }
@@ -84,11 +106,12 @@ impl CompactionStore {
     pub fn save(&self, session_ref: &str, stored: &Stored) -> Result<(), crate::Error> {
         let views = serde_json::to_string(&stored.views)?;
         let outbox = serde_json::to_string(&stored.outbox)?;
+        let setup = serde_json::to_string(&stored.setup)?;
         self.0.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO runner_compaction_session(session_ref,views,outbox) VALUES(?1,?2,?3) \
-                 ON CONFLICT(session_ref) DO UPDATE SET views=excluded.views,outbox=excluded.outbox",
-                params![session_ref, views, outbox],
+                "INSERT INTO runner_compaction_session(session_ref,views,outbox,setup) VALUES(?1,?2,?3,?4) \
+                 ON CONFLICT(session_ref) DO UPDATE SET views=excluded.views,outbox=excluded.outbox,setup=excluded.setup",
+                params![session_ref, views, outbox, setup],
             )
             .map(drop)
         })?;

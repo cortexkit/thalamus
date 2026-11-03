@@ -1,0 +1,362 @@
+//! A session's compaction as the runner runs it: Setup, the notice after each durable
+//! write, the ride before a step's request, the views the provider hands over, and the
+//! plan each step renders from.
+//!
+//! The session's entries come from the caller, mapped from the host's own store
+//! (`super::opencode1`, `super::pi`) and numbered; this module keeps only the provider
+//! state (`super::store`).
+//!
+//! No provider call is made while this module holds a session's lock: the provider
+//! reads the session (`session.entries`) and hands views over (`session.apply_view`)
+//! while it answers a Setup, a notice or a ride, and serving those takes the same lock.
+//! So each operation loads the state, decides, releases the lock, calls, and takes the
+//! lock again to record the answer.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use cortexkit_role_compaction::notice::{Conditions, Event};
+use cortexkit_role_compaction::read::{Cursor, Entry};
+use cortexkit_role_compaction::ride::RideRequest;
+use cortexkit_role_compaction::rules::ProviderRules;
+use cortexkit_role_compaction::setup::ModelRef;
+use cortexkit_role_compaction::wire::Refusal;
+use serde_json::Value;
+
+use super::notices::After;
+use super::plan::HostPlan;
+use super::provider::{self, Route, SetupOutcome};
+use super::rides::Before;
+use super::setup::Session;
+use super::store::{CompactionStore, Stored};
+
+/// What the runner knows about a session that its compaction needs.
+#[derive(Clone, Debug)]
+pub struct Facts {
+    /// The plan's compaction item: the provider module and the preset, the session's
+    /// role (`head`, `worker`), passed to Setup unchanged.
+    pub provider: String,
+    pub preset: String,
+    pub model: ModelRef,
+    pub context_window: u64,
+    pub output_reserve: u64,
+}
+
+impl Facts {
+    fn rules(&self) -> ProviderRules {
+        super::setup::rules(&self.model)
+    }
+
+    fn conditions(&self) -> Conditions {
+        Conditions::new(
+            self.model.clone(),
+            self.context_window,
+            self.output_reserve,
+            self.rules(),
+        )
+    }
+
+    fn setup_session(&self) -> Session<'_> {
+        Session {
+            preset: &self.preset,
+            model: &self.model,
+            context_window: self.context_window,
+            output_reserve: self.output_reserve,
+        }
+    }
+}
+
+/// What a step renders with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepPlan {
+    pub plan: HostPlan,
+    /// The version of the view the plan applies; `None` before the provider's first.
+    pub view_version: Option<u64>,
+}
+
+pub struct Compaction {
+    store: CompactionStore,
+    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Sessions whose stored state this process has loaded once. A notice recorded as
+    /// in flight by an earlier process was never answered to this one, so its events go
+    /// with the next notice.
+    recovered: Mutex<HashSet<String>>,
+}
+
+impl Compaction {
+    pub fn new(store: CompactionStore) -> Self {
+        Self {
+            store,
+            locks: Mutex::new(HashMap::new()),
+            recovered: Mutex::new(HashSet::new()),
+        }
+    }
+
+    fn lock(&self, session_ref: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.locks
+            .lock()
+            .expect("compaction lock table")
+            .entry(session_ref.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    fn load(&self, session_ref: &str) -> Result<Stored, String> {
+        let mut stored = self.store.load(session_ref).map_err(|e| e.to_string())?;
+        let first = self
+            .recovered
+            .lock()
+            .expect("recovered set")
+            .insert(session_ref.to_owned());
+        if first && stored.outbox.in_flight {
+            stored.outbox.answered(None);
+        }
+        Ok(stored)
+    }
+
+    fn save(&self, session_ref: &str, stored: &Stored) -> Result<(), String> {
+        self.store
+            .save(session_ref, stored)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Call Setup now. `newest` is the session's newest entry, `None` for an empty
+    /// transcript.
+    pub async fn setup(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        route: &dyn Route,
+        newest: Option<Cursor>,
+        now_ms: u64,
+    ) -> Result<SetupOutcome, String> {
+        let applied = {
+            let _guard = self.lock(session_ref).lock_owned().await;
+            self.load(session_ref)?.views.applied_name()
+        };
+        let request = super::setup::request(&facts.setup_session(), applied, newest, now_ms);
+        let outcome = provider::setup(route, &request).await;
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        match &outcome {
+            SetupOutcome::Ready => {
+                stored.setup.ready = true;
+                stored.setup.failed_at_ms = None;
+                // Everything the provider was told before it lost the session is told
+                // again by the next notice.
+                stored.outbox.sent_newest = None;
+                stored.outbox.wrote();
+            }
+            SetupOutcome::Refused(refusal) => {
+                tracing::warn!(target: "runner", session_ref, provider = %facts.provider,
+                    code = %refusal.code, "compaction setup refused");
+                stored.setup.ready = false;
+                stored.setup.failed_at_ms = Some(now_ms);
+            }
+            SetupOutcome::Unavailable(reason) => {
+                tracing::warn!(target: "runner", session_ref, provider = %facts.provider,
+                    reason = %reason, "compaction setup failed");
+                stored.setup.ready = false;
+                stored.setup.failed_at_ms = Some(now_ms);
+            }
+        }
+        self.save(session_ref, &stored)?;
+        Ok(outcome)
+    }
+
+    /// The transcript changed durably: entries were written, or from `changed_from` on
+    /// they differ from what the provider was told (a revert, a branch switch). Sends
+    /// notices until none is owed, one at a time.
+    pub async fn wrote(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        route: &dyn Route,
+        entries: &[Entry],
+        changed_from: Option<u64>,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        {
+            let _guard = self.lock(session_ref).lock_owned().await;
+            let mut stored = self.load(session_ref)?;
+            match changed_from {
+                Some(from) => stored.outbox.changed_from(from),
+                None => stored.outbox.wrote(),
+            }
+            self.save(session_ref, &stored)?;
+        }
+        self.send_notices(session_ref, facts, route, entries, now_ms)
+            .await
+    }
+
+    async fn send_notices(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        route: &dyn Route,
+        entries: &[Entry],
+        now_ms: u64,
+    ) -> Result<(), String> {
+        loop {
+            let notice = {
+                let _guard = self.lock(session_ref).lock_owned().await;
+                let mut stored = self.load(session_ref)?;
+                if !stored.setup.ready {
+                    // A session the provider doesn't manage gets Setup first; the step
+                    // path calls it, and Setup's success sends what is owed.
+                    return Ok(());
+                }
+                let applied = stored.views.applied_name();
+                let Some(notice) = stored.outbox.next(entries, applied, facts.conditions()) else {
+                    return Ok(());
+                };
+                self.save(session_ref, &stored)?;
+                notice
+            };
+            let answer = provider::notice(route, &notice).await;
+            let after = {
+                let _guard = self.lock(session_ref).lock_owned().await;
+                let mut stored = self.load(session_ref)?;
+                let after = stored.outbox.answered(answer);
+                if after == After::Setup {
+                    stored.setup.ready = false;
+                }
+                self.save(session_ref, &stored)?;
+                after
+            };
+            match after {
+                After::Idle => return Ok(()),
+                After::SendNext => continue,
+                After::Setup => {
+                    let newest = entries.last().map(cursor);
+                    if self
+                        .setup(session_ref, facts, route, newest, now_ms)
+                        .await?
+                        != SetupOutcome::Ready
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Before a step's request: Setup if the provider doesn't manage the session yet, a
+    /// ride when the request rewrites the cache anyway or wouldn't fit, then the pending
+    /// view if it still fits. Returns the plan the step renders.
+    ///
+    /// `entries` are the session's entries after its latest marker's cut, numbered from
+    /// `checkpoint`.
+    pub async fn before_step(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        route: &dyn Route,
+        before: &Before<'_>,
+        entries: &[Entry],
+        checkpoint: u64,
+    ) -> Result<StepPlan, String> {
+        let (ready, failed_at, applied) = {
+            let _guard = self.lock(session_ref).lock_owned().await;
+            let stored = self.load(session_ref)?;
+            (
+                stored.setup.ready,
+                stored.setup.failed_at_ms,
+                stored.views.applied_name(),
+            )
+        };
+        // A failed Setup is called again at the next step, never twice in one.
+        if !ready && failed_at.is_none_or(|at| at < before.now_ms) {
+            self.setup(
+                session_ref,
+                facts,
+                route,
+                entries.last().map(cursor),
+                before.now_ms,
+            )
+            .await?;
+        }
+        let ride = super::rides::ride(before);
+        let ridden = match &ride {
+            Some(ride) => {
+                let mut request =
+                    RideRequest::new(ride.causes.clone(), ride.deadline_ms, facts.conditions());
+                if let Some(applied) = applied {
+                    request = request.with_applied_view(applied);
+                }
+                if let Some(tokens) = ride.request_tokens {
+                    request = request.with_request_tokens(tokens);
+                }
+                Some(provider::ride(route, &request).await)
+            }
+            None => None,
+        };
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        let rules = facts.rules();
+        if let Some(outcome) = ridden {
+            if outcome.setup_required {
+                stored.setup.ready = false;
+            }
+            if let Some(view) = outcome.view {
+                let version = view.version;
+                if let Err(refusal) = stored.views.accept(view, entries, &rules) {
+                    stored.outbox.event(Event::ViewRefused { version, refusal });
+                }
+            }
+        }
+        if let Some((version, refusal)) = stored.views.at_step_boundary(entries, &rules) {
+            stored.outbox.event(Event::ViewRefused { version, refusal });
+        }
+        let plan = match super::plan::host_plan(entries, stored.views.applied.as_ref(), checkpoint)
+        {
+            Ok(plan) => plan,
+            Err(refusal) => {
+                // The applied view no longer fits (a revert removed what it names): the
+                // step renders without it, and the provider is told.
+                if let Some(applied) = stored.views.applied.take() {
+                    stored.outbox.event(Event::ViewRefused {
+                        version: applied.version,
+                        refusal,
+                    });
+                }
+                super::plan::host_plan(entries, None, checkpoint)
+                    .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?
+            }
+        };
+        let view_version = stored.views.applied.as_ref().map(|view| view.version);
+        self.save(session_ref, &stored)?;
+        Ok(StepPlan { plan, view_version })
+    }
+
+    /// Serve the provider's call on the session's `compaction-runner/v1` route.
+    /// `entries` gives the session's numbered entries on the active path, in full.
+    pub async fn serve(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        method: &str,
+        request: Value,
+        entries: impl FnOnce() -> Result<Vec<Entry>, Refusal>,
+    ) -> Result<Value, Refusal> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self
+            .load(session_ref)
+            .map_err(|e| Refusal::new("internal", e, None))?;
+        let served = super::serve::serve(method, request, entries, &facts.rules(), &mut stored)?;
+        if served.changed {
+            // An accepted view is saved before the answer goes out, so a restart can't
+            // lose a view the provider was told was accepted.
+            self.save(session_ref, &stored)
+                .map_err(|e| Refusal::new("internal", e, None))?;
+        }
+        Ok(served.answer)
+    }
+}
+
+fn cursor(entry: &Entry) -> Cursor {
+    Cursor::new(entry.ordinal, entry.mid.clone(), entry.digest.clone())
+}
+
+#[cfg(test)]
+mod tests;
