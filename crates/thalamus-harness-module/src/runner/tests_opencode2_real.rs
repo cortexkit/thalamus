@@ -265,6 +265,23 @@ async fn real_opencode2_session_runs_a_turn_and_stores_it() {
         entries[0]["message"].to_string().contains("Say hello."),
         "{read}"
     );
+    // Apps read the session as display rows, built by the contract's OpenCode 2 rules.
+    let history = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"limit": 20, "form": "display"}),
+        )
+        .await;
+    let rows = history["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("not a display page: {history}"));
+    let roles: Vec<&str> = rows
+        .iter()
+        .filter_map(|entry| entry["row"]["role"].as_str())
+        .collect();
+    assert_eq!(roles, ["user", "assistant"], "{history}");
+    assert!(rows[0].to_string().contains("Say hello."), "{history}");
     rig.running.shutdown().await;
 }
 

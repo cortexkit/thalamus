@@ -253,17 +253,21 @@ impl Runner {
         };
         let codec = store::entry_codec::for_session(&session)
             .map_err(|_| Refusal::transient("this session's harness has no history projection"))?;
-        let pi = codec.profile() == crate::compaction::PI_SERIALIZER_PROFILE;
+        let profile = codec.profile();
         let encode = |page: &HistoryPage| -> Result<String, Refusal> {
             if request.form() != HistoryForm::Display {
                 return serde_json::to_string(page)
                     .map_err(|_| Refusal::transient("history page unavailable"));
             }
             let display = DisplayPage::from_history(page, |entry| {
-                let projected = if pi {
-                    display::pi(&entry.message, request.limits.as_ref())
-                } else {
-                    display::opencode_aisdk(&entry.message, request.limits.as_ref())
+                // Each harness's rows project through the contract's own display rules.
+                let limits = request.limits.as_ref();
+                let projected = match profile {
+                    crate::compaction::PI_SERIALIZER_PROFILE => display::pi(&entry.message, limits),
+                    crate::compaction::OPENCODE2_SERIALIZER_PROFILE => {
+                        display::opencode_v2(&entry.message, limits)
+                    }
+                    _ => display::opencode_aisdk(&entry.message, limits),
                 };
                 let mut row = projected
                     .map_err(|_| Refusal::transient("host display projection unavailable"))?;
@@ -286,7 +290,8 @@ impl Runner {
                             .and_then(|run| run.rich_ui);
                     }
                 }
-                if !pi {
+                // Call keys and output references are read from OpenCode 1's tool parts.
+                if profile == crate::compaction::SERIALIZER_PROFILE {
                     self.store.snapshot(reference, |tx| {
                         super::call_identity::display(tx, &entry.message, &mut row)?;
                         super::output_refs::display(tx, &entry.mid, &mut row)
