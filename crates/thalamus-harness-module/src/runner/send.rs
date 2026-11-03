@@ -36,11 +36,12 @@ pub(crate) const REFUSED_FIELDS: &[&str] = &[
     "on_restart",
     "context_management",
 ];
-/// Every member a send may carry: the contract's own request fields, then the runner
-/// params this runner declares a group for (`model`, `template`, `expires_at_ms` and
-/// `dedupe_key` for ordered sends, `client_message_id`, `structured_output`,
-/// `directives`, and the run limits), then [`FROZEN_FIELDS`]. Any other member is
-/// refused naming it, before anything is written, rather than ignored.
+/// Every member a send may carry: the contract's own request fields (the caller's
+/// routing decision, `route_decision_id`, among them), then the runner params this
+/// runner declares a group for (`model`, `template`, `expires_at_ms` and `dedupe_key`
+/// for ordered sends, `client_message_id`, `structured_output`, `directives`, and the
+/// run limits), then [`FROZEN_FIELDS`]. Any other member is refused naming it, before
+/// anything is written, rather than ignored.
 const ACCEPTED_FIELDS: &[&str] = &[
     "send_id",
     "prompt",
@@ -50,6 +51,7 @@ const ACCEPTED_FIELDS: &[&str] = &[
     "plan",
     "retention",
     "retention_policy",
+    "route_decision_id",
     "model",
     "template",
     "expires_at_ms",
@@ -185,6 +187,16 @@ fn launch_id(session_ref: &str, lineage_no: u64, launch: u64) -> uuid::Uuid {
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     uuid::Builder::from_random_bytes(bytes).into_uuid()
+}
+
+/// The send's optional `route_decision_id`: the caller's routing decision for the run
+/// the send starts, a non-empty string. Anything else refuses the send naming it.
+fn route_decision_id(object: &Map<String, Value>) -> Result<Option<String>, Refusal> {
+    match object.get("route_decision_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) if !id.is_empty() => Ok(Some(id.clone())),
+        Some(_) => Err(Refusal::invalid("route_decision_id")),
+    }
 }
 
 /// The send's `model` as the host's model and its optional variant.
@@ -1112,6 +1124,7 @@ impl Runner {
             ordered,
             super::directives::requested(&object)?,
             client_message_id(&object)?,
+            route_decision_id(&object)?,
             Some(interactive),
             Some(reference_slots),
             super::attachments::upload_ids(&object)?,
@@ -1244,6 +1257,7 @@ impl Runner {
             ordered,
             super::directives::requested(&object)?,
             client_message_id(&object)?,
+            route_decision_id(&object)?,
             None,
             None,
             super::attachments::upload_ids(&object)?,
@@ -1268,6 +1282,7 @@ impl Runner {
         ordered: Option<delivery::OrderedSend>,
         directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
         client_message_id: Option<String>,
+        route_decision_id: Option<String>,
         interactive: Option<bool>,
         reference_slots: Option<super::output_refs::Catalog>,
         uploads: Vec<String>,
@@ -1394,6 +1409,18 @@ impl Runner {
         {
             return Err(Refusal::invalid("directives"));
         }
+        // A run keeps the decision it started under: a joining send may omit it, but
+        // may not name another one.
+        if may_join {
+            let mut request = cortexkit_role_llm_runner::send::SendRequest::new("", "");
+            request.route_decision_id = route_decision_id.clone();
+            // `Some(None)`: the active run started without a decision, so naming one
+            // now is a different value too.
+            let running = active.as_ref().map(|run| run.route_decision_id.as_deref());
+            request
+                .check_route_decision_id(running)
+                .map_err(Refusal::invalid)?;
+        }
         let run_id = match (&active, joins) {
             (Some(active), true) => active.run_id.clone(),
             _ => format!(
@@ -1430,6 +1457,7 @@ impl Runner {
             reconcile_deadline_ms: None,
             prompt: Some(prompt.clone()),
             client_message_id,
+            route_decision_id: route_decision_id.clone(),
         };
         let interrupting = delivery == "interrupt" && active.is_some();
         // No prompt reaches the host, and the run ends `error`, when a required plan
@@ -1513,6 +1541,7 @@ impl Runner {
                         ended_at: Some(now),
                         structured_output: None,
                         rich_ui: None,
+                        route_decision_id: route_decision_id.clone(),
                     },
                 )?;
                 tx.event(json!({"event": "run_ended", "run_id": run_id, "state": "error"}));
@@ -1544,6 +1573,7 @@ impl Runner {
                         // to the host as active before it lands, and its stamp then.
                         // Landing overwrites it from the plan in effect at that point.
                         rich_ui: super::rich_ui::of_frozen(&session.frozen),
+                        route_decision_id: route_decision_id.clone(),
                     },
                 )?;
             }
@@ -1582,7 +1612,17 @@ impl Runner {
                         })
                 }))
             })?;
-        if let Some(request) = (send.ordered.is_none() && !blocked && !queued_steers)
+        let starts_now = send.ordered.is_none() && !blocked && !queued_steers;
+        // A run started under the caller's routing decision checks it with routing
+        // before its prompt reaches the host; a refused decision ends the run there.
+        let decision_refused = match route_decision_id.as_deref() {
+            Some(decision) if starts_now && !joins => {
+                self.route_decision_refused(session_ref, guard, &session, &run_id, decision)
+                    .await?
+            }
+            _ => false,
+        };
+        if let Some(request) = (starts_now && !decision_refused)
             .then(|| Self::delivery_request(&session, &send, &prompt))
             .flatten()
         {
@@ -2010,4 +2050,96 @@ fn newer_scope(
             epoch: stamp.scope_epoch,
             project_id: stamp.project_id.clone(),
         })
+}
+
+/// Routing's refusal of a caller's decision it doesn't know, expired decisions included.
+const UNKNOWN_DECISION: &str = "unknown_decision";
+
+impl Runner {
+    /// Before a run started under the caller's routing decision hands its prompt to the
+    /// host, ask routing for the run's account under that decision. The run's later
+    /// account requests reuse routing's answer. When routing refuses the decision as
+    /// `unknown_decision`, the run ends `error` with `routing_decision_refused` before
+    /// any model call, and this returns true: otherwise the host's auth plugin, getting
+    /// no account from the runner, would pick one itself. Without a routing relay, or
+    /// without a model to ask about, nothing is checked here, and the plugin's own
+    /// account requests carry the decision.
+    pub(super) async fn route_decision_refused(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        session: &SessionRecord,
+        run_id: &str,
+        decision: &str,
+    ) -> Result<bool, Refusal> {
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let model = session
+            .launch
+            .model
+            .as_ref()
+            .map(|m| (m.provider.clone(), m.id.clone()))
+            .or_else(|| {
+                session
+                    .host_model
+                    .as_ref()
+                    .map(|m| (m.provider.clone(), m.id.clone()))
+            });
+        let (Some(relay), Some((provider, model))) = (relay, model) else {
+            return Ok(false);
+        };
+        // The session lock is released while routing answers (module calls never run
+        // under it).
+        let selection = self
+            .session_io(
+                session_ref,
+                guard,
+                relay.select(
+                    session_ref,
+                    run_id,
+                    &provider,
+                    &model,
+                    None,
+                    Some(decision),
+                    || self.now(),
+                ),
+            )
+            .await?;
+        if selection.refused.as_deref() != Some(UNKNOWN_DECISION) {
+            return Ok(false);
+        }
+        let mut error = cortexkit_role_llm_runner::run::RunError::new(
+            "provider",
+            "routing refused the run's routing decision",
+            cortexkit_role_llm_runner::errors::provider_codes::ROUTING_DECISION_REFUSED,
+        )
+        .with_reason(UNKNOWN_DECISION);
+        error.provider = Some(provider);
+        let error = serde_json::to_value(error).expect("run error is JSON");
+        let now = self.now();
+        self.store.write(session_ref, |tx| {
+            let Some(mut run) = tx.run::<RunRecord>(run_id)? else {
+                return Ok(());
+            };
+            if run.terminal() {
+                return Ok(());
+            }
+            run.state = "error".into();
+            run.error = Some(error.clone());
+            run.ended_at = Some(now);
+            tx.put_run(run_id, &run)?;
+            if let Some(mut send) = tx.send::<SendRecord>(&run.send_id)? {
+                send.prompt = None;
+                send.delivered = Some(Delivered::new("not_sent"));
+                tx.put_send(&run.send_id, &send)?;
+            }
+            tx.event(json!({"event": "run_ended", "run_id": run_id, "state": "error"}));
+            Ok(())
+        })?;
+        Ok(true)
+    }
 }

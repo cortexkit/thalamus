@@ -808,6 +808,10 @@ pub(crate) struct SendRecord {
     /// message's display row (the `client_message_id` group).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_message_id: Option<String>,
+    /// The caller's routing decision (`route_decision_id`), for the run this send starts,
+    /// even when that run starts later than the send (an ordered send).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_decision_id: Option<String>,
 }
 
 /// One run: started by a queue or interrupt send (or a steer with no run active), and
@@ -861,6 +865,11 @@ pub(crate) struct RunRecord {
     /// later plan change never restamps it. Absent for an unstamped plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
+    /// The caller's routing decision the run was started under (`route_decision_id`),
+    /// fixed for the run: routing answers the run's account requests for that decision,
+    /// and a send joining the run may not name another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_decision_id: Option<String>,
 }
 impl RunRecord {
     fn terminal(&self) -> bool {

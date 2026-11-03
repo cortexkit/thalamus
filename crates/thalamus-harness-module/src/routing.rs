@@ -74,6 +74,13 @@ enum AccountForError {
     Refused(Value),
 }
 
+/// What routing answered for one account request: the choice the auth plugin gets
+/// (null when there is none), and routing's refusal code when it refused.
+pub(crate) struct Selection {
+    pub choice: Value,
+    pub refused: Option<String>,
+}
+
 pub(crate) struct Relay {
     provider: Arc<dyn Provider>,
     latest: Mutex<BTreeMap<String, Admission>>,
@@ -166,6 +173,7 @@ impl Relay {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn account_for(
         &self,
         session: &str,
@@ -175,6 +183,36 @@ impl Relay {
         hold_wait_max_s: Option<u64>,
         now: impl Fn() -> u64,
     ) -> Value {
+        self.select(session, run, provider, model, hold_wait_max_s, None, now)
+            .await
+            .choice
+    }
+
+    /// The account routing most recently chose for `run`, if it chose one.
+    pub(crate) fn run_choice(&self, session: &str, run: &str) -> Option<Value> {
+        self.admissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_owned(), run.to_owned()))
+            .and_then(|admissions| admissions.last())
+            .map(|admission| admission.account.clone())
+    }
+
+    /// Asks routing for the account of `run`, under the caller's routing decision when
+    /// the run was started with one (`decision_id`, llm-runner's `route_decision_id`):
+    /// routing then answers for that decision's provider and model, or refuses it by
+    /// name (`unknown_decision`), and the runner never picks another account itself.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn select(
+        &self,
+        session: &str,
+        run: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        decision_id: Option<&str>,
+        now: impl Fn() -> u64,
+    ) -> Selection {
         let counters = &self.counters.account_for;
         counters.total.fetch_add(1, Ordering::Relaxed);
         // An origin must describe the API actually served, not a URL supplied by a plugin.
@@ -198,6 +236,9 @@ impl Relay {
             if let Some(seconds) = hold_wait_max_s {
                 params["hold_wait_max_s"] = json!(seconds);
             }
+            if let Some(decision) = decision_id {
+                params["decision_id"] = json!(decision);
+            }
             let answer = self
                 .provider
                 .call(&module, "route.account_for", params)
@@ -206,6 +247,10 @@ impl Relay {
             Ok::<_, AccountForError>((module, answer))
         })
         .await;
+        let refused = match &result {
+            Ok(Err(AccountForError::Refused(error))) => error["code"].as_str().map(str::to_owned),
+            _ => None,
+        };
         let (outcome, counter, choice) = match result {
             Ok(Ok((module, answer))) => {
                 let account = &answer["account"];
@@ -264,7 +309,7 @@ impl Relay {
         {
             tracing::info!(target: "routing", session_ref = session, run_id = run, outcome, "account selection returned no choice");
         }
-        choice
+        Selection { choice, refused }
     }
 
     fn observe(&self, admission: &Admission, sequence: &str, kind: &str, mut fields: Value) {

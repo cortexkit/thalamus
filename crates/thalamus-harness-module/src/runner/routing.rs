@@ -62,16 +62,30 @@ impl Runner {
                 let Some(run) = run else {
                     return Value::Null;
                 };
-                let choice = relay
-                    .account_for(
-                        session,
-                        &run.run_id,
-                        provider,
-                        model,
-                        hold_wait_max_s,
-                        || self.now(),
-                    )
-                    .await;
+                // A run started under the caller's routing decision checked it with
+                // routing at its start: its later requests reuse that answer, and any
+                // request it still makes carries the decision.
+                let reused = run
+                    .route_decision_id
+                    .as_ref()
+                    .and_then(|_| relay.run_choice(session, &run.run_id));
+                let choice = match reused {
+                    Some(choice) => choice,
+                    None => {
+                        relay
+                            .select(
+                                session,
+                                &run.run_id,
+                                provider,
+                                model,
+                                hold_wait_max_s,
+                                run.route_decision_id.as_deref(),
+                                || self.now(),
+                            )
+                            .await
+                            .choice
+                    }
+                };
                 // A run may end while the provider answers. Never leave that late
                 // admission pinned, or offer it to a host whose run has ended.
                 let ended = self
@@ -167,5 +181,85 @@ mod tests {
             f.runner.route_account(&session, &request).await,
             Value::Null
         );
+    }
+
+    /// A run started under the caller's routing decision asks routing once, before its
+    /// prompt reaches the host, and the run's later account requests reuse that answer.
+    /// A send joining the run may not name another decision.
+    #[tokio::test]
+    async fn a_run_under_a_routing_decision_asks_once_and_keeps_its_decision() {
+        let f = super::super::tests::fixture();
+        let binding = super::super::tests::owner();
+        let session = binding.session_ref().unwrap();
+        let fake = Fake::new();
+        f.runner.set_routing(Relay::new(fake.clone()));
+        f.call(&binding, "session.send", json!({"prompt":"hello", "send_id":"decided", "route_decision_id":"d1", "model":{"provider":"anthropic","model":"opus"}})).await.unwrap();
+        let asked = |fake: &Fake| {
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, method, _)| method == "route.account_for")
+                .map(|(_, _, params)| params.clone())
+                .collect::<Vec<_>>()
+        };
+        let first = asked(&fake);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0]["decision_id"], "d1");
+        assert_eq!(
+            (first[0]["provider"].as_str(), first[0]["model"].as_str()),
+            (Some("anthropic"), Some("opus"))
+        );
+        f.observe(&session).await;
+        let request = json!({"op":"account_for","provider":"anthropic","model":"opus"});
+        assert_eq!(
+            f.runner.route_account(&session, &request).await["account_id"],
+            "a"
+        );
+        assert_eq!(asked(&fake).len(), 1, "the run asked routing again");
+        let refused = f.call(&binding, "session.send", json!({"prompt":"more", "send_id":"other", "delivery":"steer", "route_decision_id":"d2"})).await.unwrap_err();
+        assert_eq!(
+            refused.detail.as_ref().unwrap()["field"],
+            "route_decision_id",
+            "{refused:?}"
+        );
+    }
+
+    /// When routing refuses the caller's decision, the run ends before any model call
+    /// and its prompt never reaches the host.
+    #[tokio::test]
+    async fn a_refused_routing_decision_ends_the_run_before_the_host_sees_its_prompt() {
+        let f = super::super::tests::fixture();
+        let binding = super::super::tests::owner();
+        let session = binding.session_ref().unwrap();
+        let fake = Fake::new();
+        f.runner.set_routing(Relay::new(fake.clone()));
+        f.call(&binding, "session.send", json!({"prompt":"hello", "send_id":"first", "model":{"provider":"anthropic","model":"opus"}})).await.unwrap();
+        f.observe(&session).await;
+        f.host.answer(&f.host.only(), "done", None);
+        f.observe(&session).await;
+        let rows = |f: &super::super::tests::Fixture| f.host.session(|host| host.rows.len());
+        let before = rows(&f);
+        *fake.answer.lock().unwrap() = Err(json!({"code":"unknown_decision"}));
+        let reply = f
+            .call(
+                &binding,
+                "session.send",
+                json!({"prompt":"again", "send_id":"expired", "route_decision_id":"stale"}),
+            )
+            .await
+            .unwrap();
+        let run = f
+            .call(&binding, "run.status", json!({"run_id": reply["run_id"]}))
+            .await
+            .unwrap();
+        assert_eq!(run["state"], "error", "{run}");
+        assert_eq!(
+            run["error"]["provider_code"], "routing_decision_refused",
+            "{run}"
+        );
+        assert_eq!(run["error"]["reason"], "unknown_decision", "{run}");
+        f.observe(&session).await;
+        assert_eq!(rows(&f), before, "the prompt reached the host");
     }
 }

@@ -1257,6 +1257,7 @@ impl Runner {
                         // prompt was handed to the host as active before it lands, and
                         // its stamp then. Landing overwrites it from the plan in effect.
                         rich_ui: super::rich_ui::of_frozen(&session.frozen),
+                        route_decision_id: send.route_decision_id.clone(),
                     });
                     changed_runs.insert(send.run_id.clone());
                 }

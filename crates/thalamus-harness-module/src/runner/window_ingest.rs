@@ -469,6 +469,8 @@ impl Runner {
                                 ended_at: None,
                                 structured_output: None,
                                 rich_ui: super::rich_ui::of_frozen(&session.frozen),
+                                // A run the person started in the host carries no decision.
+                                route_decision_id: None,
                             },
                         )?;
                         tx.event(super::rich_ui::run_started(
