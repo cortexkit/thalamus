@@ -1192,6 +1192,59 @@ impl LlmRunnerSubject for Subject {
         .await
         .map_err(error)
     }
+    async fn hold_next_model_step(&self, session: &str) -> Result<(), HarnessError> {
+        let model = self.model(session);
+        self.model
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .model_holds
+            .insert(model, model::ModelHold::Armed);
+        Ok(())
+    }
+    async fn await_model_step(&self, session: &str) -> Result<(), HarnessError> {
+        let model = self.model(session);
+        let shared = self.model.shared.clone();
+        tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            let mut state = shared.0.lock().unwrap();
+            while state.model_holds.get(&model) == Some(&model::ModelHold::Armed)
+                && std::time::Instant::now() < deadline
+            {
+                state = shared
+                    .1
+                    .wait_timeout(state, Duration::from_millis(100))
+                    .unwrap()
+                    .0;
+            }
+            if state.model_holds.get(&model) == Some(&model::ModelHold::Armed) {
+                Err("the held model step's request never reached the scripted model")
+            } else {
+                Ok(())
+            }
+        })
+        .await
+        .map_err(error)?
+        .map_err(error)
+    }
+    async fn release_model_step(&self, session: &str) -> Result<(), HarnessError> {
+        let model = self.model(session);
+        let mut state = self.model.shared.0.lock().unwrap();
+        match state.model_holds.get(&model) {
+            Some(model::ModelHold::Received) => {
+                state.model_holds.insert(model, model::ModelHold::Released);
+            }
+            // Released before the request arrived: the step goes out unheld.
+            Some(model::ModelHold::Armed) => {
+                state.model_holds.remove(&model);
+            }
+            _ => {}
+        }
+        drop(state);
+        self.model.shared.1.notify_all();
+        Ok(())
+    }
     async fn release_tool_call(&self, arguments: &Value) -> Result<(), HarnessError> {
         self.model
             .shared

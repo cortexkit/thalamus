@@ -26,6 +26,17 @@ pub struct State {
     pub released: Vec<String>,
     pub requests: Vec<Value>,
     pub user_commands: BTreeMap<String, UserCommandScript>,
+    /// Model steps the kit holds, by scripted model id ([`ModelHold`]).
+    pub model_holds: BTreeMap<String, ModelHold>,
+}
+
+/// A held model step: armed before the send, received once the model request arrives
+/// and its answer is held back, released when the kit lets that answer go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelHold {
+    Armed,
+    Received,
+    Released,
 }
 
 pub type Shared = Arc<(Mutex<State>, Condvar)>;
@@ -442,7 +453,26 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         let mut state = shared.0.lock().unwrap();
         state.requests.push(body.clone());
         let model = body["model"].as_str().unwrap_or("").to_owned();
+        // A held step: the request counts as received at once, and its answer waits
+        // for the kit's release (cancellation must reach the runner during the step).
+        let mut timed_out = false;
+        if state.model_holds.get(&model) == Some(&ModelHold::Armed) {
+            state.model_holds.insert(model.clone(), ModelHold::Received);
+            shared.1.notify_all();
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            while state.model_holds.get(&model) == Some(&ModelHold::Received)
+                && std::time::Instant::now() < deadline
+            {
+                state = shared
+                    .1
+                    .wait_timeout(state, Duration::from_millis(100))
+                    .unwrap()
+                    .0;
+            }
+            timed_out = state.model_holds.remove(&model) == Some(ModelHold::Received);
+        }
         let turn = match state.scripts.get(&model) {
+            _ if timed_out => Err("held model step timed out without release".into()),
             None => Err(format!("unknown scripted model: {}", body["model"])),
             Some(_) if !body["messages"].is_array() => Err("model request lacks messages".into()),
             Some(script) => select(script, &body).map(|turn| capped(turn, output_cap(&body))),
