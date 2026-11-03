@@ -1203,7 +1203,9 @@ impl Runner {
                 let tool_due = busy
                     && !ordered.tool_result_passed
                     && (live_rows.as_deref().is_some_and(super::tool_result::due) || open_tools);
-                let Some(mode) = super::delivery::choose(ordered, busy, tool_due, self.mode) else {
+                let Some(mode) =
+                    super::delivery::choose(ordered, busy, tool_due, self.mode, &session.harness)
+                else {
                     continue;
                 };
                 if mode == cortexkit_role_llm_runner::delivery_order::Mode::ToolResult {

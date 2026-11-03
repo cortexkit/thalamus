@@ -359,8 +359,6 @@ remove those prerequisites:
 - `probes/opencode-agent-data/probe.py run`
 - `probes/opencode2/question_surface.py`
 - `probes/opencode/question_surface_probe.mjs`
-- `probes/opencode-scaling/drive.py` (otherwise documented as a Mac benchmark)
-- `probes/opencode-scaling/seed.py` (a one-shot real-OpenCode import)
 - `opencode-plugin/thalamus/test/live.py`
 - `opencode-plugin/thalamus/test/live-v2.py`
 - `opencode-plugin/thalamus/test/mc-ui-live.py`

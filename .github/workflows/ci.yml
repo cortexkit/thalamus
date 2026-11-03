@@ -212,15 +212,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s probes/opencode -p 'test_*.py'
 
-      # The scaling rig's launcher and survivor reaper, against real child processes.
-      - name: Scaling rig process tests
-        if: ${{ !cancelled() }}
-        run: python3 -m unittest discover -s probes/opencode-scaling -p 'test_rig.py'
-
-      - name: Scaling seed tests
-        if: ${{ !cancelled() }}
-        run: python3 -m unittest discover -s probes/opencode-scaling -p 'test_seed.py'
-
       # The repository scans (external path dependencies, ignored-test registry,
       # test names) run on planted inputs here, so a scan that stops refusing
       # what it exists to refuse fails before a landing relies on it.

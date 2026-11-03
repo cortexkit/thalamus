@@ -330,6 +330,81 @@ pub const OPS_PI: &[&str] = &[
     ops::SESSION_FLUSH_PREFIX,
 ];
 
+/// OpenCode 2's groups: what its host, its plugin and the shared runner serve end to end
+/// for a session on the shared OpenCode 2 server. A group joins this list only once its
+/// OpenCode 2 path is built: output references, held calls, live message events, step
+/// events, tool-call lists, attachments and structured output read OpenCode 1's message
+/// shape or need plugin behaviour OpenCode 2's plugin doesn't have yet, so they aren't
+/// declared.
+pub const GROUPS_OPENCODE2: &[&str] = &[
+    groups::PLANS,
+    groups::ADOPT,
+    groups::QUEUE,
+    // A steer joins the running turn as OpenCode 2's own `steer` delivery.
+    groups::STEER,
+    groups::INTERRUPT,
+    groups::INTERRUPT_REASON,
+    groups::RETRACT,
+    groups::SEND_STATUS,
+    groups::RUN_STATUS,
+    groups::RUN_OPS,
+    groups::RUN_USAGE,
+    groups::SESSION_USAGE,
+    groups::FINISH_REASON,
+    groups::RUN_CANCEL,
+    groups::RUN_CANCEL_BY_INTERRUPT,
+    // Plan-named senders and ordered delivery lists, narrowed to `steer` and
+    // `idle_start` (`OPENCODE2_DELIVERY_MODES`).
+    groups::DELIVERY_ORDER,
+    groups::HEAD_SENDER,
+    groups::SENDER_SUCCESSION,
+    groups::APP_READERS,
+    groups::TRANSCRIPT_READS,
+    groups::HOST_HISTORY,
+    groups::HISTORY_DISPLAY,
+    groups::READ_DISPLAY_FACTS,
+    groups::CLIENT_MESSAGE_ID,
+    // `session.subscribe` carries run lifecycle; live message and text events aren't
+    // built for OpenCode 2 yet.
+    groups::STREAMING,
+    groups::TURN_DIRECTIVES,
+    groups::USER_COMMANDS,
+    groups::RICH_UI_STAMP,
+    groups::SYSTEM_TEXT_DEFAULT,
+    groups::RETENTION,
+    // Mid-session plan changes install in place: the plugin sets each request's tools
+    // and system text from the plan in effect, and a change due at a run's first model
+    // request is put in effect there once the plugin confirms it. A change the plugin
+    // can't install stays pending, and a failed `required` one stops the run with
+    // `host_relaunch_failed`.
+    groups::SESSION_CHANGE,
+    groups::REFRESH_RELAUNCH,
+];
+pub const OPS_OPENCODE2: &[&str] = &[
+    ops::ROLE_DESCRIBE,
+    ops::SESSION_BASELINE,
+    ops::SESSION_SEND,
+    ops::SESSION_SEND_STATUS,
+    ops::SEND_STATUS,
+    ops::SESSION_READ,
+    ops::SESSION_HISTORY,
+    ops::SESSION_HEAD,
+    ops::RUN_RESULT,
+    ops::RUN_STATUS,
+    ops::RUN_CANCEL,
+    ops::SESSION_RETRACT,
+    ops::SESSION_SUBSCRIBE,
+    ops::SESSION_USER_COMMAND,
+    ops::SESSION_USER_COMMAND_STATUS,
+    ops::SESSION_ADOPT,
+    ops::SESSION_REFRESH,
+    ops::SESSION_REFRESH_POLICY,
+    ops::SESSION_FLUSH_PREFIX,
+];
+/// The delivery list modes OpenCode 2 sessions take: its plugin can neither carry a send
+/// with a tool result nor send turn-scoped system text.
+const OPENCODE2_DELIVERY_MODES: &[&str] = &["steer", "idle_start"];
+
 /// Each Pi slice enables its groups here only after both halves are implemented.
 pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[(groups::INTERRUPT, "H9a/H14")];
 
@@ -344,12 +419,59 @@ pub(crate) fn groups_for(mode: crate::config::ModuleMode) -> &'static [&'static 
     }
 }
 
+/// The capability groups a session on `harness` is checked against in `mode`: Pi's in
+/// the Pi heads module, OpenCode 2's for its sessions, and the full list otherwise (the
+/// OpenCode 1 stand-in the shared runner's tests drive).
+pub(crate) fn groups_for_harness(
+    mode: crate::config::ModuleMode,
+    harness: &str,
+) -> &'static [&'static str] {
+    if mode == crate::config::ModuleMode::PiHeads {
+        GROUPS_PI
+    } else if harness == crate::opencode2::HARNESS {
+        GROUPS_OPENCODE2
+    } else {
+        GROUPS
+    }
+}
+
 /// Whether the runner serving `harness` declares `group`.
 pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
     match harness {
         "pi" => GROUPS_PI.contains(&group),
+        crate::opencode2::HARNESS => GROUPS_OPENCODE2.contains(&group),
         _ => GROUPS.contains(&group),
     }
+}
+
+/// The `role.describe` of the module serving OpenCode 2 sessions.
+pub fn describe_opencode2() -> Value {
+    let mut value =
+        serde_json::to_value(describe_opencode2_contract()).expect("role.describe is JSON");
+    value["extensions"] = json!([HOST_START_EXTENSION]);
+    value["step_hooks"] = json!(STEP_HOOKS);
+    value
+}
+
+fn describe_opencode2_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {
+    cortexkit_role_llm_runner::describe::RoleDescribe::new(
+        vec![Major::new(
+            cortexkit_role_llm_runner::PROVIDES,
+            OPS_OPENCODE2.iter().map(|op| (*op).to_owned()).collect(),
+            "alpha",
+        )],
+        env!("CARGO_PKG_VERSION"),
+    )
+    .with_capabilities(GROUPS_OPENCODE2.iter().map(|g| (*g).to_owned()).collect())
+    .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
+    .with_session_capabilities_from(groups::source::ADMISSION)
+    .with_delivery_order_modes(
+        OPENCODE2_DELIVERY_MODES
+            .iter()
+            .map(|m| (*m).to_owned())
+            .collect(),
+    )
+    .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
 }
 
 pub fn describe_pi() -> Value {
@@ -375,13 +497,16 @@ fn describe_pi_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {
     .with_delivery_order_modes(PI_DELIVERY_MODES.iter().map(|m| (*m).to_owned()).collect())
 }
 
-/// The description send admission checks a delivery list against in `mode`: which
-/// delivery modes the runner takes.
+/// The description send admission checks a delivery list against for a session on
+/// `harness` in `mode`: which delivery modes the runner takes.
 pub(crate) fn delivery_describe(
     mode: crate::config::ModuleMode,
+    harness: &str,
 ) -> cortexkit_role_llm_runner::describe::RoleDescribe {
     if mode == crate::config::ModuleMode::PiHeads {
         describe_pi_contract()
+    } else if harness == crate::opencode2::HARNESS {
+        describe_opencode2_contract()
     } else {
         describe_contract(host::RunLimitSupport::default())
     }
@@ -1306,7 +1431,7 @@ impl Runner {
             ops::SESSION_SEND | ops::SESSION_REFRESH | ops::SESSION_ADOPT
         ) {
             if let Some(plan) = params.get("plan") {
-                plan::check_output_refs(plan, groups_for(self.mode))?;
+                plan::check_output_refs(plan, groups_for_harness(self.mode, binding.harness()))?;
             }
         }
         if method != ops::ROLE_DESCRIBE && !self.reads_as_provider(binding, method) {
@@ -1321,6 +1446,10 @@ impl Runner {
             ops::ROLE_DESCRIBE => {
                 if self.mode == crate::config::ModuleMode::PiHeads {
                     return text(describe_pi());
+                }
+                // The module serving OpenCode 2 sessions describes what they get.
+                if self.hosts.contains_key(crate::opencode2::HARNESS) {
+                    return text(describe_opencode2());
                 }
                 // Advertised limits must be enforced by every registered host.
                 let limits = self

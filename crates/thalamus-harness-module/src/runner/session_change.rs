@@ -19,7 +19,8 @@
 //! per-call check, so a removal never waits for a restart to succeed.
 
 use super::{
-    errors, host, plan, session_lock::SessionGuard, Binding, Refusal, Runner, SessionRecord,
+    errors, host, plan, session_lock::SessionGuard, Binding, Refusal, RunRecord, Runner,
+    SessionRecord,
 };
 use crate::native_tools::{Registration, Selection};
 use cortexkit_role_llm_runner::{
@@ -323,7 +324,7 @@ impl Runner {
         let spec = plan::PlanSpec::decode(
             &request.plan,
             self.implements_compaction_for(&session.harness),
-            super::groups_for(self.mode),
+            super::groups_for_harness(self.mode, &session.harness),
         )?;
         // A change replaces the tools, the system text and the plan's senders. The
         // compaction provider and whether the session is interactive are fixed for its
@@ -368,8 +369,10 @@ impl Runner {
             self.admit_step_items(&spec, &session.project_root, session.launch.scope.as_ref()),
         )
         .await??;
-        let senders =
-            super::delivery::validate_senders(&request.plan, super::groups_for(self.mode))?;
+        let senders = super::delivery::validate_senders(
+            &request.plan,
+            super::groups_for_harness(self.mode, &session.harness),
+        )?;
         // The fetch ran without the session's guard: start again from its record.
         let Some(mut session) = self.owned(binding)? else {
             return Err(Refusal::not_owner(None));
@@ -789,6 +792,32 @@ impl Runner {
             }
             None => surface(&session),
         })
+    }
+
+    /// The session's surface in effect, offering no pending change: what a later model
+    /// request of a run that already started gets, since a change applies only at a run
+    /// boundary.
+    pub(crate) async fn surface_in_effect(&self, session_ref: &str) -> Result<Value, Refusal> {
+        let _guard = self.lock(session_ref).await;
+        let session = self
+            .session(session_ref)?
+            .ok_or_else(|| Refusal::invalid("session_id"))?;
+        Ok(surface(&session))
+    }
+
+    /// The run the runner holds active for the session, if any.
+    pub(crate) fn active_run_id(&self, session_ref: &str) -> Option<String> {
+        self.store
+            .read(session_ref, |tx| {
+                Ok(tx
+                    .live_runs::<RunRecord>()?
+                    .into_iter()
+                    .rev()
+                    .find(|run| run.state == "active")
+                    .map(|run| run.run_id))
+            })
+            .ok()
+            .flatten()
     }
 
     /// The host found a model request of a running run carrying tools other than the

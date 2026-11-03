@@ -220,21 +220,6 @@ class PythonProbeSites(unittest.TestCase):
         self.assertEqual(recorder.dispatched(), [])
         self.assertEqual(child.kill.call_count, 0, "the probe sent a second signal to a reaped child")
 
-    def test_scaling_driver_reaps_only_recorded_identities(self):
-        """No table sweep, no group, and no scratch folder means no targets at all."""
-        recorder = Recorder()
-        namespace = definitions("probes/opencode-scaling/drive.py",
-                                ["process_identity", "readable_identities", "survivors", "reap"],
-                                dict(json=json, os=types.SimpleNamespace(kill=recorder.kill, killpg=recorder.killpg),
-                                     signal=signal, time=types.SimpleNamespace(monotonic=lambda: 0),
-                                     subprocess=types.SimpleNamespace(run=Mock(return_value=types.SimpleNamespace(
-                                         stdout="6 1 harness-real-opencode1-scaling-other owner-watch.sh\n",
-                                         returncode=0))),
-                                     Path=Path))
-        namespace["process_identity"] = lambda pid: {"start_time": "old", "pgid": pid}
-        self.assertEqual(namespace["reap"](None, wait_s=0), [])
-        self.assertEqual(recorder.dispatched(), [])
-
     def test_pi_probe_reports_its_exact_sleep_survivors(self):
         """A process found by command text is reported, never killed."""
         recorder = Recorder()
@@ -249,19 +234,6 @@ class PythonProbeSites(unittest.TestCase):
         rows = namespace["long_tool_processes"]()
         self.assertEqual(rows, [[6100, 6100, 4230]], "the measured row was not found by the test")
         namespace["report_survivors"]("test", rows)
-        self.assertEqual(recorder.dispatched(), [])
-
-    def test_legacy_replay_reports_stragglers(self):
-        """A pgrep match is reported, not killed."""
-        recorder = Recorder()
-        namespace = definitions("probes/cc_legacy_replay/legacy_replay.py", ["find_stragglers"],
-                                dict(subprocess=types.SimpleNamespace(run=Mock(return_value=types.SimpleNamespace(
-                                    stdout="6100 0")), CompletedProcess=subprocess.CompletedProcess),
-                                    os=types.SimpleNamespace(getpid=lambda: 9999, kill=recorder.kill,
-                                                             killpg=recorder.killpg),
-                                    log=Mock(), Path=Path))
-        found = namespace["find_stragglers"](Path("/private/run"))
-        self.assertEqual([row["pid"] for row in found], [6100])
         self.assertEqual(recorder.dispatched(), [])
 
 
@@ -346,31 +318,6 @@ const spawnSync = () => ({status: 1, stdout: ''});
 })();
 """
         self.assertEqual(self.run_node(prelude + functions + checks), "refused")
-
-
-class ShellSites(unittest.TestCase):
-    """Shell and Node signal sites."""
-
-    def run_owner_watch(self):
-        """Run the launcher's cleanup against a recording `kill`, with no real processes."""
-        source = (ROOT / "probes/opencode-scaling/owner-watch.sh").read_text()
-        prelude = (
-            "owner=$1; child=$2\n"
-            "kill() { printf 'RECORDED %s\\n' \"$*\"; if [ \"$1\" = -0 ]; then return 1; fi; }\n"
-            "readonly -f kill\n"
-            "sleep() { :; }\n")
-        # `--` ends the option list, so the launcher's "$3" is the name of the stand-in
-        # command it would run; nothing is executed before the first recorded signal anyway.
-        return subprocess.run(["sh", "-c", prelude + source, "owner-watch", "3000", "4100", "--", "true"],
-                              text=True, capture_output=True)
-
-    def test_owner_watch_never_signals_its_callers_group(self):
-        """The escalation to `kill -KILL 0` is gone; only the child pid is signalled."""
-        result = self.run_owner_watch()
-        self.assertNotIn("-KILL 0", result.stdout)
-        self.assertNotIn("-KILL -", result.stdout)
-        self.assertNotIn("-TERM 0", result.stdout)
-        self.assertNotIn("-TERM -", result.stdout)
 
 
 if __name__ == "__main__":

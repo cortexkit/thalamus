@@ -522,6 +522,9 @@ async fn real_opencode2_session_renders_its_compaction_view() {
 async fn real_opencode2_head_starts_without_a_turn_and_takes_its_first_send() {
     let rig = Rig::start("real-opencode2-host-start").await;
     let binding = rig.binding("ses_corechosenhead0001");
+    // The module serving OpenCode 2 describes what OpenCode 2 sessions get.
+    let described = rig.call(&binding, "role.describe", json!({})).await;
+    assert_eq!(described, super::describe_opencode2());
     let head_plan = plan(&["prefrontal-core"]);
     let started = rig
         .call(
@@ -580,5 +583,103 @@ async fn real_opencode2_head_starts_without_a_turn_and_takes_its_first_send() {
             .contains("First words from the person."),
         "{read}"
     );
+    rig.running.shutdown().await;
+}
+
+/// OpenCode 2 sessions are described by what their host, plugin and the shared runner
+/// serve for them: the description is valid under the contract, and it leaves out every
+/// group whose OpenCode 2 path isn't built.
+#[test]
+fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
+    let value = super::describe_opencode2();
+    if let Err(problems) = cortexkit_role_llm_runner::describe::check_describe(&value) {
+        panic!("OpenCode 2 describe is invalid: {problems:?}");
+    }
+    let capabilities: Vec<String> = serde_json::from_value(value["capabilities"].clone()).unwrap();
+    for absent in [
+        "output_refs",
+        "call_identity",
+        "held_calls",
+        "live_events",
+        "step_events",
+        "run_tool_calls",
+        "attachments",
+        "structured_output",
+        "message_senders",
+        "max_steps",
+        "max_output_tokens",
+        "no_tools",
+    ] {
+        assert!(
+            !capabilities.iter().any(|c| c == absent),
+            "declares {absent}"
+        );
+    }
+    assert_eq!(
+        value["delivery_order_modes"],
+        json!(["steer", "idle_start"])
+    );
+    assert_eq!(value["extensions"], json!([super::HOST_START_EXTENSION]));
+}
+
+/// A plan change on a running OpenCode 2 session: the owner narrows its tools with an
+/// `immediately` refresh, the change is put in effect at the next run's first model
+/// request once the plugin confirms it, and that request offers only the new plan's
+/// tools, with no server restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_plan_change_applies_at_the_next_run() {
+    let rig = Rig::start("real-opencode2-plan-change").await;
+    let binding = rig.binding("ses_planchange");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Before the change.", "send_id": "before",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": plan(&["prefrontal-core"]), "policy": "immediately", "generation": 1}),
+        )
+        .await;
+    assert_eq!(reply["accepted_generation"], 1, "{reply}");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "After the change.", "send_id": "after"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let requests = rig.captures();
+    // The second turn's requests carry the first turn's prompt too, so each turn is
+    // found by its own prompt: the first request with it, and the last with the second.
+    let carrying = |marker: &str| -> Vec<&Value> {
+        requests
+            .iter()
+            .filter(|request| request["body"]["messages"].to_string().contains(marker))
+            .collect()
+    };
+    let before = offered(carrying("Before the change.")[0]);
+    let after = offered(
+        carrying("After the change.")
+            .last()
+            .expect("the second turn"),
+    );
+    assert!(before.iter().any(|name| name == "bash"), "{before:?}");
+    let expected: Vec<String> = before
+        .iter()
+        .filter(|name| !matches!(name.as_str(), "bash" | "edit" | "read"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        after, expected,
+        "the next run wasn't offered the new plan's tools"
+    );
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
     rig.running.shutdown().await;
 }

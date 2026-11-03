@@ -900,7 +900,7 @@ impl Runner {
                 let spec = plan::PlanSpec::decode(
                     plan,
                     self.implements_compaction_for(&binding.identity.harness),
-                    super::groups_for(self.mode),
+                    super::groups_for_harness(self.mode, &binding.identity.harness),
                 )?;
                 compaction_item = spec.compaction.clone();
                 interactive = spec.interactive;
@@ -1128,7 +1128,10 @@ impl Runner {
             content: launched.content,
             registrations: launched.registrations,
             plan_identity,
-            senders: delivery::plan_senders(&object, super::groups_for(self.mode))?,
+            senders: delivery::plan_senders(
+                &object,
+                super::groups_for_harness(self.mode, &binding.identity.harness),
+            )?,
             readers: delivery::plan_readers(&object)?,
             baseline,
             admission_send_id: send_id.clone(),

@@ -302,13 +302,26 @@ fn tool_times(
 ) -> Result<Vec<cortexkit_role_llm_runner::read::ToolTime>, Refusal> {
     use cortexkit_role_llm_runner::read::ToolTime;
     if harness == crate::opencode2::HARNESS {
+        // OpenCode 2 stores a tool's times on its item: `ran` when it started running and
+        // `completed` when it ended. Call keys and schema pins belong to `call_identity`,
+        // which OpenCode 2 sessions don't declare yet.
         return Ok(message["content"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|item| item["type"] == "tool")
-            .filter_map(|item| item["id"].as_str())
-            .map(ToolTime::new)
+            .filter_map(|item| item["id"].as_str().map(|id| (item, id)))
+            .map(|(item, id)| {
+                let time = &item["time"];
+                let mut call = ToolTime::new(id);
+                if let Some(start) = time["ran"].as_u64() {
+                    call = call.with_started_at(start);
+                }
+                if let Some(end) = time["completed"].as_u64() {
+                    call = call.with_finished_at(end);
+                }
+                call
+            })
             .collect());
     }
     if harness == "pi" {
@@ -606,7 +619,7 @@ impl Runner {
             ],
         )?;
         request
-            .check_display_facts(super::groups_for(self.mode))
+            .check_display_facts(super::groups_for_harness(self.mode, binding.harness()))
             .map_err(Refusal::invalid)?;
         let mode = request.mode().map_err(Refusal::invalid)?;
         let session_ref = binding.session_ref()?;
@@ -1617,6 +1630,28 @@ fn normalized_finish(
 #[cfg(test)]
 mod loop_tests {
     use super::*;
+
+    /// An OpenCode 2 tool's display facts come from its stored item: `ran` and
+    /// `completed` as its times. No call key or schema pin: OpenCode 2 sessions don't
+    /// declare `call_identity`.
+    #[test]
+    fn opencode2_tool_times_come_from_the_stored_tool_item() {
+        let message = json!({"type":"assistant","content":[
+            {"type":"text","text":"working"},
+            {"type":"tool","id":"call_1","name":"read","time":{"created":5,"ran":7,"completed":9},
+                "state":{"status":"completed","input":{},"content":[]}},
+            {"type":"tool","id":"call_2","name":"bash","time":{"created":11},
+                "state":{"status":"running","input":{}}}]});
+        let pin = |_: &str| Ok(Some("tp1:read:abc:1".to_owned()));
+        let times = tool_times(crate::opencode2::HARNESS, &message, &pin).unwrap();
+        assert_eq!(
+            serde_json::to_value(&times).unwrap(),
+            json!([
+                {"tool_call_id":"call_1","started_at":7,"finished_at":9},
+                {"tool_call_id":"call_2"}
+            ])
+        );
+    }
 
     #[test]
     fn stop_and_length_finish_only_without_a_local_tool_continuation() {

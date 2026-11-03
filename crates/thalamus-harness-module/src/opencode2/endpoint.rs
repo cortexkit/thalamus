@@ -32,6 +32,23 @@ pub struct Endpoint {
     transport: Arc<Transport>,
     tools: crate::head_tools::HeadTools,
     token: String,
+    /// The run whose first model request each session last served, by session
+    /// reference: a pending plan change is offered only on a run's first request.
+    stepped: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
+
+/// Whether a model request of session `reference` is the first of its run `active`,
+/// recording that run as stepped. A request whose run the runner hasn't recorded yet
+/// counts as first: a turn the person typed is recorded once the host reports it.
+fn runs_first_request(
+    stepped: &mut std::collections::HashMap<String, String>,
+    reference: &str,
+    active: Option<String>,
+) -> bool {
+    match active {
+        Some(run) => stepped.insert(reference.to_owned(), run.clone()).as_ref() != Some(&run),
+        None => true,
+    }
 }
 
 /// 32 bytes from the operating system's generator, as 64 lowercase hex characters.
@@ -66,6 +83,7 @@ impl Endpoint {
             transport,
             tools,
             token: secret(),
+            stepped: Default::default(),
         })
     }
 
@@ -108,15 +126,26 @@ impl Endpoint {
     ) -> Result<Value, &'static str> {
         match path {
             SURFACE => {
-                let mut surface = self
-                    .runner
-                    .run_start_surface(reference)
-                    .await
-                    .map_err(|_| "shim_unavailable")?;
+                // A plan change applies only at a run boundary: a model request is offered
+                // a pending change only when it is its run's first (or its run isn't
+                // recorded yet); later requests of the run get the surface in effect.
+                let step = value["step"] == true;
+                let first = !step
+                    || runs_first_request(
+                        &mut self.stepped.lock().unwrap_or_else(|p| p.into_inner()),
+                        reference,
+                        self.runner.active_run_id(reference),
+                    );
+                let surface = if first {
+                    self.runner.run_start_surface(reference).await
+                } else {
+                    self.runner.surface_in_effect(reference).await
+                };
+                let mut surface = surface.map_err(|_| "shim_unavailable")?;
                 surface["managed"] = json!(true);
                 // Before a model request (`step: true`), the session's compaction runs
                 // first: the request renders from the plan it answers, or is refused.
-                if value["step"] == true {
+                if step {
                     let digest = crate::runner::store::transcript::digest(
                         &json!({"system": surface["system_text"], "tools": surface["tools"]}),
                     );
@@ -252,4 +281,33 @@ pub async fn listen(endpoint: Arc<Endpoint>) -> Result<Listener, crate::Error> {
         }
     });
     Ok(Listener { task, url })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runs_first_request;
+
+    /// A pending plan change is offered only on a run's first model request: later
+    /// requests of the same run are not first, and a new run's first request is.
+    #[test]
+    fn only_a_runs_first_request_is_first() {
+        let mut stepped = std::collections::HashMap::new();
+        let run = |id: &str| Some(id.to_owned());
+        assert!(runs_first_request(&mut stepped, "s1", run("r1")));
+        assert!(!runs_first_request(&mut stepped, "s1", run("r1")));
+        assert!(!runs_first_request(&mut stepped, "s1", run("r1")));
+        assert!(
+            runs_first_request(&mut stepped, "s2", run("r1")),
+            "another session"
+        );
+        assert!(
+            runs_first_request(&mut stepped, "s1", run("r2")),
+            "the next run"
+        );
+        assert!(
+            runs_first_request(&mut stepped, "s1", None),
+            "a run not yet recorded"
+        );
+        assert!(!runs_first_request(&mut stepped, "s1", run("r2")));
+    }
 }

@@ -105,6 +105,22 @@ test("an offered plan change is confirmed once applied", async () => {
     { path: "/oc2/surface/confirm", body: { session_id: "ses_1", generation: 2, verified: true } });
 });
 
+test("a plan change that can't be installed is reported, and a required one stops the run", async () => {
+  const offer = { ...plan, generation: 3, install: true, required: true };
+  const endpoint = module({
+    "/oc2/surface": offer,
+    // The module's answer to a failed required change names why the run must stop.
+    "/oc2/surface/confirm": { generation: 2, abort: "host_relaunch_failed" },
+  });
+  const thalamus = createThalamus({ call: endpoint.call });
+  await assert.rejects(thalamus.context(context(), { sessionID: "ses_1", tools: { execute: {} } }),
+    { code: "host_relaunch_failed" });
+  assert.deepEqual(endpoint.calls.at(-1), {
+    path: "/oc2/surface/confirm",
+    body: { session_id: "ses_1", generation: 3, verified: false, reason: "plan_tools_unregistered" },
+  });
+});
+
 test("typed text passes the pre-user hooks; the runner's deliveries don't", async () => {
   const endpoint = module({ "/oc2/surface": plan, "/oc2/pre_user": { blocks: ["[12:00] hello"] } });
   const thalamus = createThalamus({ call: endpoint.call });

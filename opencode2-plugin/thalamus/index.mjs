@@ -216,8 +216,13 @@ export function createThalamus({
     const offered = event.tools ?? {};
     const missing = surface.tools.filter((tool) => !offered[tool.name]);
     if (missing.length) {
-      // Registered now for the next request; this one can't carry them.
+      // Registered now for the next request; this one can't carry them. A plan change
+      // offered for install is reported not installed, so it stays pending (and a
+      // required one stops the run).
       await ensure(ctx, surface.tools);
+      if (surface.install === true) {
+        await confirm(event.sessionID, surface.generation, false, "plan_tools_unregistered");
+      }
       throw failure("thalamus_plan_tools_unregistered");
     }
     if (typeof surface.system_text === "string") event.system = [{ type: "text", text: surface.system_text }];
@@ -230,11 +235,18 @@ export function createThalamus({
       description: typeof tool.description === "string" ? tool.description : "",
       input: structuredClone(inputSchema(tool)),
     }]));
-    if (surface.install === true) {
-      const answer = await call("/oc2/surface/confirm",
-        { session_id: event.sessionID, generation: surface.generation, verified: true });
-      if (answer?.abort === true) throw failure("host_relaunch_failed");
-    }
+    if (surface.install === true) await confirm(event.sessionID, surface.generation, true);
+  }
+
+  // Report whether an offered plan change is in effect on this request. The module puts a
+  // verified change in effect; an unverified one stays pending, and when it was required
+  // the module answers `abort` (its reason, such as `host_relaunch_failed`): the run must
+  // stop before any model request.
+  async function confirm(sessionID, generation, verified, reason) {
+    const body = { session_id: sessionID, generation, verified };
+    if (reason) body.reason = reason;
+    const answer = await call("/oc2/surface/confirm", body);
+    if (answer?.abort) throw failure("host_relaunch_failed");
   }
 
   // No tool runs for a hosted session unless its plan names it, whatever asked for it.

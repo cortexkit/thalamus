@@ -121,7 +121,7 @@ pub(super) fn prepare(
     mode: crate::config::ModuleMode,
     numbering: impl FnOnce() -> Result<Option<Arc<dyn PartNumbers>>, Refusal>,
 ) -> Result<(String, String, Option<OrderedSend>), Refusal> {
-    let groups = super::groups_for(mode);
+    let groups = super::groups_for_harness(mode, binding.harness());
     let caller = sender(binding)?;
     let plan_senders = match session {
         Some(session) => session.senders.clone(),
@@ -183,7 +183,7 @@ pub(super) fn prepare(
         ..
     }) = list
     {
-        check_declared(&modes, &super::delivery_describe(mode))?;
+        check_declared(&modes, &super::delivery_describe(mode, binding.harness()))?;
         Some(OrderedSend {
             modes,
             sender: caller,
@@ -231,6 +231,7 @@ pub(super) fn choose(
     busy: bool,
     tool_due: bool,
     mode: crate::config::ModuleMode,
+    harness: &str,
 ) -> Option<Mode> {
     let mut boundary = if busy {
         Boundary::default().with_run_in_progress()
@@ -241,7 +242,7 @@ pub(super) fn choose(
         boundary = boundary.with_tool_result();
     }
     order::choose(
-        &declared_modes(&ordered.modes, &super::delivery_describe(mode)),
+        &declared_modes(&ordered.modes, &super::delivery_describe(mode, harness)),
         &boundary,
     )
 }
