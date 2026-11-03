@@ -42,6 +42,18 @@ ck.acme.event.thalamus-harness.*.v1
 
 The subject names the event kind; the payload does not repeat it.
 
+`turn_started` and `turn_ended` also go out as live hints, after their stored event:
+
+```
+ck.{acct}.live.thalamus-harness.{turn_started|turn_ended}.v1
+ck.{acct}.live.thalamus-pi.{turn_started|turn_ended}.v1
+```
+
+A hint is a plain NATS message that no stream keeps, for a listener that follows turns
+only while it is subscribed. It carries the stored event's headers (`Nats-Msg-Id` with the
+event key, `Ck-Content-Digest`, `session_ref` and `agent` when known) and no body. Hints
+are best-effort: one lost while the bus was unreachable is not sent again.
+
 There is no separate error event. An error during a turn is part of that turn's `turn_ended`;
 an error outside any turn (a failed attach, a crash) is part of `host_exited`.
 

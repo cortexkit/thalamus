@@ -95,6 +95,8 @@ pub(crate) fn host_observation(
 }
 
 pub const EVENT_NAMES: [&str; 4] = ["turn_started", "turn_ended", "idle", "host_exited"];
+/// The events also sent as live hints (`ck.{acct}.live.{module}.{event}.v1`).
+pub(crate) const TURN_EVENTS: [&str; 2] = ["turn_started", "turn_ended"];
 pub const DIGEST_HEADER: &str = "Ck-Content-Digest";
 #[derive(Clone, Copy)]
 pub struct Viewer<'a> {
@@ -175,6 +177,13 @@ impl Notice {
     }
     pub fn subject(&self, account: &str) -> Result<String, Error> {
         self.subject_for(account, crate::MODULE_ID)
+    }
+    /// The live-hint subject `module` sends this notice on, beside its stored subject.
+    pub fn live_subject_for(&self, account: &str, module: &str) -> Result<String, Error> {
+        // The stored subject checks the account, module and event names; the live hint's
+        // subject differs from it only in its root (`cortexkit-bus-naming`'s `live`).
+        self.subject_for(account, module)?;
+        Ok(format!("ck.{account}.live.{module}.{}.v1", self.event_name))
     }
     /// The subject `module` publishes this notice on: the harness module, or
     /// `thalamus-pi` for Pi heads.

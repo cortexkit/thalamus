@@ -125,6 +125,9 @@ impl LiveBus {
 #[async_trait]
 trait Connection: Send + Sync {
     async fn publish(&self, subject: String, notice: &Notice) -> Result<(), &'static str>;
+    /// Send `notice` as a plain live hint on `subject`: the notice's headers and no body,
+    /// never stored. A listener holding no stream follows turns this way.
+    async fn hint(&self, subject: String, notice: &Notice) -> Result<(), &'static str>;
     /// The connection has stopped trying to reach the bus: ck-bus revoked its credential
     /// or refused it until the reconnect attempts ran out. Nothing sent on it arrives.
     fn closed(&self) -> bool {
@@ -265,6 +268,24 @@ impl Bus for LiveBus {
         };
         if result.is_err() {
             *slot = None;
+            return result;
+        }
+        // A turn's start and end also go out as live hints, for listeners that follow
+        // turns without a stream. A hint is best-effort: the stored event already went
+        // out, and a lost hint is not sent again.
+        if super::TURN_EVENTS.contains(&notice.event_name.as_str()) {
+            let hint = match notice.live_subject_for(&connected.credential.acct, self.module_id) {
+                Ok(subject) => tokio::time::timeout(
+                    Duration::from_secs(2),
+                    connected.connection.hint(subject, notice),
+                )
+                .await
+                .unwrap_or(Err("bus_publish_timeout")),
+                Err(_) => Err("bus_subject"),
+            };
+            if let Err(reason) = hint {
+                tracing::warn!(target: "session_events", reason, event = %notice.event_key, "a turn's live hint was not sent");
+            }
         }
         result
     }
@@ -295,6 +316,14 @@ impl Connection for NatsConnection {
                 .map_err(|_| "bus_ack")?;
             Ok(())
         }
+    }
+    async fn hint(&self, subject: String, notice: &Notice) -> Result<(), &'static str> {
+        let (headers, payload) = wire(notice);
+        self.client()
+            .publish_with_headers(subject, headers, payload)
+            .await
+            .map_err(|_| "bus_publish")?;
+        self.client().flush().await.map_err(|_| "bus_publish")
     }
 }
 
@@ -444,6 +473,10 @@ mod tests {
             self.0.subjects.lock().unwrap().push(subject);
             Ok(())
         }
+        async fn hint(&self, subject: String, _: &Notice) -> Result<(), &'static str> {
+            self.0.subjects.lock().unwrap().push(subject);
+            Ok(())
+        }
     }
     fn bus(fake: &Fake) -> LiveBus {
         LiveBus {
@@ -485,6 +518,27 @@ mod tests {
         assert_eq!(
             fake.0.subjects.lock().unwrap().as_slice(),
             ["ck.credential_account.event.thalamus-harness.idle.v1"]
+        );
+    }
+
+    /// A turn's start or end goes out stored and then as a live hint; other events only
+    /// stored.
+    #[tokio::test]
+    async fn a_turn_event_also_goes_out_as_a_live_hint() {
+        let fake = Fake::default();
+        let bus = bus(&fake);
+        let idle = crate::session_events::tests::notice();
+        let mut ended = idle.clone();
+        ended.event_name = "turn_ended".into();
+        bus.publish(&idle).await.unwrap();
+        bus.publish(&ended).await.unwrap();
+        assert_eq!(
+            fake.0.subjects.lock().unwrap().as_slice(),
+            [
+                "ck.credential_account.event.thalamus-harness.idle.v1",
+                "ck.credential_account.event.thalamus-harness.turn_ended.v1",
+                "ck.credential_account.live.thalamus-harness.turn_ended.v1",
+            ]
         );
     }
 
