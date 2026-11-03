@@ -112,6 +112,19 @@ pub async fn start(
     let driver = driver::Driver::start(host.clone(), Arc::downgrade(runner));
     let _ = host.driver.set(Arc::downgrade(&driver));
     let _ = host.runner.set(Arc::downgrade(runner));
+    // A session's messages are read from the server, so a module that restarts holding
+    // sessions starts the server before serving reads, not when a session next runs.
+    match runner.holds_live_session(HARNESS) {
+        Ok(true) => {
+            if let Err(error) = host.start_server().await {
+                tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server did not start; reads of its sessions are refused until a session starts it");
+            }
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(target: "opencode2", %error, "could not tell whether OpenCode 2 sessions are recorded");
+        }
+    }
     Ok(Running {
         host,
         _listener: listener,
@@ -154,17 +167,22 @@ pub(crate) fn server_endpoint(server: &str) -> Option<ServerEndpoint> {
 /// the server.
 fn write_attach(path: &std::path::Path, endpoint: &ServerEndpoint, executable: &std::path::Path) {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let body = json!({
         "url": endpoint.base_url,
         "password": endpoint.password,
         "executable": executable,
     });
     let _ = std::fs::remove_file(path);
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Owner-only where the system has file modes; on Windows the file takes its folder's
+    // permissions, which the module's private data folder already restricts.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options
         .open(path)
         .and_then(|mut file| file.write_all(body.to_string().as_bytes()));
     if let Err(error) = written {
@@ -342,7 +360,7 @@ impl Opencode2Host {
     /// `native`'s finished messages, oldest first. The first call reads the whole session;
     /// later ones read newest first back to the last message already held. A held message
     /// the server no longer has (a revert) makes the next call read the session again.
-    async fn finished_messages(&self, native: &str) -> Result<Vec<Value>, ReadError> {
+    pub(crate) async fn finished_messages(&self, native: &str) -> Result<Vec<Value>, ReadError> {
         let client = self
             .client()
             .await
@@ -490,37 +508,7 @@ impl Opencode2Host {
     /// lands, as the runner's reconciliation expects. A delivery whose post got no answer
     /// is settled this way too, from the message the server holds.
     pub(crate) fn land(&self, id: &str, message: &str) -> Result<(), crate::Error> {
-        let id = DeliveryId(id.into());
-        let mut ledger = self.ledger.lock().unwrap();
-        let receipt = ledger.record(&id)?.ok_or("delivery_unknown")?;
-        match receipt.state {
-            ReceiptState::Landed { .. } => Ok(()),
-            ReceiptState::OutcomeUnknown => {
-                ledger.transition(
-                    &id,
-                    ReceiptState::Landed {
-                        via: LandedVia::Native,
-                        evidence: LandedEvidence::HostHistory {
-                            message_id: MessageId(message.into()),
-                        },
-                    },
-                    crate::now(),
-                )?;
-                Ok(())
-            }
-            _ => {
-                ledger.land_named(
-                    &id,
-                    HostDeliveryMetadata {
-                        encoding: MESSAGE_ENCODING.into(),
-                        message_id: MessageId(message.into()),
-                        part_id: String::new(),
-                    },
-                    crate::now(),
-                )?;
-                Ok(())
-            }
-        }
+        land(&self.ledger, id, message)
     }
 
     /// Start the server now if it isn't running, answering why when it can't start.
@@ -645,6 +633,43 @@ fn model_ref(model: Option<&OpenModel>, variant: Option<&str>) -> Option<Value> 
     Some(reference)
 }
 
+/// Record in `ledger` that the server stored delivery `id` as message `message`: its
+/// receipt lands, as the runner's reconciliation expects. A delivery whose post got no
+/// answer is settled this way too, from the message the server holds.
+pub(crate) fn land(ledger: &SharedLedger, id: &str, message: &str) -> Result<(), crate::Error> {
+    let id = DeliveryId(id.into());
+    let mut ledger = ledger.lock().unwrap();
+    let receipt = ledger.record(&id)?.ok_or("delivery_unknown")?;
+    match receipt.state {
+        ReceiptState::Landed { .. } => Ok(()),
+        ReceiptState::OutcomeUnknown => {
+            ledger.transition(
+                &id,
+                ReceiptState::Landed {
+                    via: LandedVia::Native,
+                    evidence: LandedEvidence::HostHistory {
+                        message_id: MessageId(message.into()),
+                    },
+                },
+                crate::now(),
+            )?;
+            Ok(())
+        }
+        _ => {
+            ledger.land_named(
+                &id,
+                HostDeliveryMetadata {
+                    encoding: MESSAGE_ENCODING.into(),
+                    message_id: MessageId(message.into()),
+                    part_id: String::new(),
+                },
+                crate::now(),
+            )?;
+            Ok(())
+        }
+    }
+}
+
 #[async_trait]
 impl Host for Opencode2Host {
     /// OpenCode 2 holds a steer in its inbox and adds it at the next step boundary, so a
@@ -676,6 +701,16 @@ impl Host for Opencode2Host {
     /// The plugin renders each model request from the view's render plan.
     fn renders_compaction(&self) -> bool {
         true
+    }
+
+    /// The driver learns of the server's changes from its event stream, which can trail
+    /// an operation: an operation first reads the session's newest messages itself, so it
+    /// never serves a message a person already undid.
+    async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
+        if self.session(key).as_ref() != Some(session) {
+            return Ok(());
+        }
+        self.bring_in(&session.0).await
     }
 
     async fn place_marker(&self, key: &str, session: &SessionId, id: &str) -> Result<(), String> {

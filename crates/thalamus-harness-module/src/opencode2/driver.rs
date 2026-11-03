@@ -109,7 +109,9 @@ impl Driver {
             .map_err(|refusal| format!("{refusal:?}"))?
             .ok_or("session_missing")?;
         // Newest first, back to the newest message the runner holds.
+        let newest_held = runner.newest_stored_mid(&reference)?;
         let mut fresh = Vec::new();
+        let mut survivor = None;
         let mut cursor: Option<String> = None;
         'pages: loop {
             let (rows, cursors) = client
@@ -119,6 +121,7 @@ impl Driver {
             for row in rows {
                 let id = row["id"].as_str().ok_or("message without an id")?;
                 if runner.message_stored(&reference, id)? {
+                    survivor = Some(id.to_owned());
                     break 'pages;
                 }
                 fresh.push(row);
@@ -129,60 +132,112 @@ impl Driver {
             }
         }
         fresh.reverse();
-        // A message the runner delivered names its delivery: its receipt lands before the
-        // runner reads the message, so the run it belongs to knows its prompt arrived.
-        for row in &fresh {
-            let delivery =
-                &row["metadata"][crate::runner::store::entry_codec::opencode2::DELIVERY_KEY];
-            if let (Some(id), Some(mid)) = (delivery["delivery_id"].as_str(), row["id"].as_str()) {
-                if let Err(error) = self.host.land(id, mid) {
-                    tracing::warn!(target: "opencode2", session = %native, delivery = %id, %error, "a delivered message's receipt did not land");
+        let mut lineage = record.lineage;
+        // OpenCode removes a session's newest messages when a person undoes turns. The
+        // newest message the server still has that the runner stored isn't the newest
+        // one the runner stored, or none survived: the runner keeps only the survivors.
+        if newest_held.is_some() && survivor != newest_held {
+            let survivors: Vec<Value> = match &survivor {
+                Some(id) => {
+                    let rows = self
+                        .host
+                        .finished_messages(native)
+                        .await
+                        .map_err(|error| format!("{error:?}"))?;
+                    let through = rows
+                        .iter()
+                        .position(|row| row["id"].as_str() == Some(id.as_str()))
+                        .ok_or("the surviving message is missing from the transcript")?;
+                    rows.into_iter()
+                        .take(through + 1)
+                        .filter(|row| model_role(row).is_some())
+                        .collect()
                 }
-            }
-        }
-        let mut messages = Vec::new();
-        let mut replies = Vec::new();
-        for row in fresh {
-            if model_role(&row).is_none() {
-                continue;
-            }
-            if row["type"] == "assistant" && !row["time"]["completed"].is_number() {
-                break;
-            }
-            if row["type"] == "assistant" {
-                replies.push(row.clone());
-            }
-            messages.push(message(row)?);
-        }
-        let wrote = !messages.is_empty();
-        while !messages.is_empty() {
-            let rest = messages.split_off(messages.len().min(BATCH));
-            let batch = Batch {
-                lineage: record.lineage.clone(),
-                base: None,
-                messages,
-                steps: Vec::new(),
-                refusal: None,
-                resync: None,
+                None => Vec::new(),
             };
-            runner.as_ref().batch(&reference, batch).await?;
-            messages = rest;
+            tracing::info!(target: "opencode2", session = %native, survivors = survivors.len(), "messages the runner held were removed; keeping the survivors on a new history line");
+            runner.keep_surviving_history(&reference, survivors).await?;
+            lineage = runner
+                .session(&reference)
+                .map_err(|refusal| format!("{refusal:?}"))?
+                .ok_or("session_missing")?
+                .lineage;
         }
-        // Each reply's output references, against the numbers its request showed.
-        if !replies.is_empty() {
-            runner
-                .record_opencode2_output_refs(&reference, &replies)
-                .await;
-        }
-        runner.host_reported(&reference).await;
-        // A start held until its delivery was bound to its message can go out now.
-        runner.settle_held_starts(&reference);
-        // The session's compaction provider hears of what was written.
-        if wrote {
+        let host = self.host.clone();
+        ingest(&runner, &reference, &lineage, fresh, |id, mid| {
+            host.land(id, mid)
+        })
+        .await?;
+        if newest_held.is_some() && survivor != newest_held {
+            // The provider hears of the removal even when nothing new was written.
             runner.compaction_wrote(&reference);
         }
         Ok(client.active(native).await.unwrap_or(false))
     }
+}
+
+/// Hand `fresh`, the session's messages newer than any the runner holds (oldest first),
+/// to the runner, as the driver does after each read. A message the runner delivered
+/// names its delivery, and `land` settles that receipt before the runner reads the
+/// message, so the run it belongs to knows its prompt arrived. Messages up to the first
+/// unfinished reply are stored; the rest wait for a later pass.
+pub(crate) async fn ingest(
+    runner: &Arc<Runner>,
+    reference: &str,
+    lineage: &str,
+    fresh: Vec<Value>,
+    land: impl Fn(&str, &str) -> Result<(), crate::Error>,
+) -> Result<(), crate::Error> {
+    for row in &fresh {
+        let delivery = &row["metadata"][crate::runner::store::entry_codec::opencode2::DELIVERY_KEY];
+        if let (Some(id), Some(mid)) = (delivery["delivery_id"].as_str(), row["id"].as_str()) {
+            if let Err(error) = land(id, mid) {
+                tracing::warn!(target: "opencode2", session = %reference, delivery = %id, %error, "a delivered message's receipt did not land");
+            }
+        }
+    }
+    let mut messages = Vec::new();
+    let mut replies = Vec::new();
+    for row in fresh {
+        if model_role(&row).is_none() {
+            continue;
+        }
+        if row["type"] == "assistant" && !row["time"]["completed"].is_number() {
+            break;
+        }
+        if row["type"] == "assistant" {
+            replies.push(row.clone());
+        }
+        messages.push(message(row)?);
+    }
+    let wrote = !messages.is_empty();
+    while !messages.is_empty() {
+        let rest = messages.split_off(messages.len().min(BATCH));
+        let batch = Batch {
+            lineage: lineage.to_owned(),
+            base: None,
+            messages,
+            steps: Vec::new(),
+            refusal: None,
+            resync: None,
+        };
+        runner.batch(reference, batch).await?;
+        messages = rest;
+    }
+    // Each reply's output references, against the numbers its request showed.
+    if !replies.is_empty() {
+        runner
+            .record_opencode2_output_refs(reference, &replies)
+            .await;
+    }
+    runner.host_reported(reference).await;
+    // A start held until its delivery was bound to its message can go out now.
+    runner.settle_held_starts(reference);
+    // The session's compaction provider hears of what was written.
+    if wrote {
+        runner.compaction_wrote(reference);
+    }
+    Ok(())
 }
 
 fn message(row: Value) -> Result<Message, crate::Error> {

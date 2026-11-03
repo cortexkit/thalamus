@@ -12,7 +12,6 @@ use crate::runner::descriptor::{self as media, Described, Payload};
 use crate::runner::media::{json_path, MediaPart, StoredPart};
 use crate::runner::usage::EntryFacts;
 use cortexkit_role_llm_runner::content_digest::content_digest;
-use cortexkit_role_llm_runner::run::StepUsage;
 use serde_json::Value;
 
 /// The `metadata` member that marks a message the runner delivered, holding the
@@ -125,7 +124,7 @@ impl EntryCodec for OpenCode2 {
                     .to_owned(),
                 model: value["model"]["id"].as_str().unwrap_or_default().to_owned(),
                 variant: value["model"]["variant"].as_str().map(str::to_owned),
-                usage: step_usage(counts),
+                usage: crate::runner::usage::step(value),
             },
             created: created.unwrap_or(0),
             native: delivery["mode"] != "tool_result",
@@ -247,18 +246,6 @@ fn usage(row: &Value) -> Option<(u64, u64, u64, u64)> {
     let write = tokens["cache"]["write"].as_u64()?;
     let output = tokens["output"].as_u64()? + tokens["reasoning"].as_u64().unwrap_or(0);
     (input != 0 || read != 0 || write != 0 || output != 0).then_some((input, read, write, output))
-}
-
-fn step_usage(counts: Option<(u64, u64, u64, u64)>) -> StepUsage {
-    let mut usage = StepUsage::unreported();
-    if let Some((input, read, write, output)) = counts {
-        let known = |n: u64| Some(n).filter(|&n| n > 0);
-        usage.input_tokens = known(input);
-        usage.cached_input_tokens = known(read);
-        usage.cache_write_tokens = known(write);
-        usage.output_tokens = known(output);
-    }
-    usage
 }
 
 /// Every payload location of `row`: inline file data and tool arguments, reasoning and

@@ -136,7 +136,7 @@ impl Runner {
     /// within its bridge deadline ([`crate::bridge::shim_v4::SESSION_LOCK_WAIT`],
     /// [`crate::bridge::shim_v4::STORE_WAIT`]), or the named retryable refusal. The lock
     /// comes first so the writer is checked right before the request's own writes.
-    async fn bridge_lock(
+    pub(super) async fn bridge_lock(
         &self,
         session_ref: &str,
     ) -> Result<super::session_lock::SessionGuard, &'static str> {
@@ -419,6 +419,34 @@ impl Runner {
             .store
             .snapshot(session_ref, |tx| tx.message_assignment(mid))?
             .is_some())
+    }
+
+    /// Whether a session hosted on `harness` is recorded and not expired.
+    pub(crate) fn holds_live_session(&self, harness: &str) -> Result<bool, crate::Error> {
+        self.store.holds_live_session(harness)
+    }
+
+    /// The id of the newest message the runner holds in `session_ref`'s history, read
+    /// from the index alone: the message itself may already be gone from the host.
+    pub(crate) fn newest_stored_mid(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<String>, crate::Error> {
+        let Some(session) = self
+            .session(session_ref)
+            .map_err(|refusal| refusal.message)?
+        else {
+            return Ok(None);
+        };
+        self.store.snapshot(session_ref, |tx| {
+            let end = tx.entry_catalog(&session.lineage)?.end;
+            match end.checked_sub(1) {
+                Some(newest) => Ok(tx
+                    .entry_identity(&session.lineage, newest)?
+                    .map(|(mid, _)| mid)),
+                None => Ok(None),
+            }
+        })
     }
 }
 

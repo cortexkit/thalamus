@@ -2348,9 +2348,10 @@ async fn session_folder_is_its_own_project_root_and_survives_a_relaunch() {
 }
 
 /// A login runs OpenCode's `auth login` under the host's private roots and its plugins'
-/// variables, loading only the host's plugins; a login that fails refuses the launch.
+/// variables, loading only the host's plugins. One that succeeded is recorded and not
+/// run again; one that fails is answered, not recorded, and runs again next time.
 #[test]
-fn logins_run_under_the_hosts_private_roots_and_a_failed_one_refuses() {
+fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried() {
     let root = crate::test_scratch_dir("opencode-login");
     fs::create_dir_all(&root).unwrap();
     let scratch = Scratch(root);
@@ -2384,7 +2385,7 @@ fn logins_run_under_the_hosts_private_roots_and_a_failed_one_refuses() {
             method: "native-claude-vault".into(),
         }],
     };
-    login(&executable, &state_dir, &config).unwrap();
+    assert!(login(&executable, &state_dir, &config).unwrap().is_empty());
     let seen_text = fs::read_to_string(&seen).unwrap();
     let lines: Vec<&str> = seen_text.lines().collect();
     assert_eq!(
@@ -2400,12 +2401,28 @@ fn logins_run_under_the_hosts_private_roots_and_a_failed_one_refuses() {
         "the login loads the host's plugins and nothing else"
     );
     assert!(!state_dir.join("login-opencode.json").exists());
-    config.logins[0].method = "browser".into();
-    let refused = login(&executable, &state_dir, &config).unwrap_err();
-    assert!(
-        refused
-            .to_string()
-            .contains("login for anthropic with browser failed"),
-        "{refused}"
+    // A login that ran is recorded and not run again; one added later runs on its own.
+    fs::remove_file(&seen).unwrap();
+    assert!(login(&executable, &state_dir, &config).unwrap().is_empty());
+    assert!(!seen.exists(), "a login that succeeded is not run again");
+    config.logins.push(Login {
+        provider: "openai".into(),
+        method: "native-claude-vault".into(),
+    });
+    assert!(login(&executable, &state_dir, &config).unwrap().is_empty());
+    assert_eq!(
+        fs::read_to_string(&seen).unwrap().lines().next().unwrap(),
+        "auth login openai --method native-claude-vault",
+        "only the added login runs"
     );
+    config.logins.truncate(1);
+    config.logins[0].method = "browser".into();
+    for _ in 0..2 {
+        let failed = login(&executable, &state_dir, &config).unwrap();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(
+            failed[0].contains("login for anthropic with browser failed"),
+            "{failed:?}"
+        );
+    }
 }

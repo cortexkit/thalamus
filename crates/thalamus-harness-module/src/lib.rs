@@ -38,6 +38,7 @@ pub mod high_water;
 pub(crate) mod host_db;
 mod lanes;
 pub mod management;
+pub mod moved_view;
 pub mod native_tools;
 pub mod neutral;
 #[allow(dead_code)]
@@ -49,6 +50,7 @@ pub mod restore_install;
 mod routing;
 pub mod runner;
 pub mod session_events;
+pub mod session_rows;
 mod stream_digest;
 pub mod wire;
 

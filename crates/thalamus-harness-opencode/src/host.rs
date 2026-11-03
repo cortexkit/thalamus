@@ -814,10 +814,45 @@ impl ServerEndpoint {
     }
 }
 
-/// Run `config.logins` with OpenCode's `auth login` under the host's private roots. The
-/// command loads only the host's own plugins, so the login method comes from the auth
-/// plugin and nothing else; each login must exit 0 within [`LOGIN_DEADLINE`].
-fn login(executable: &Path, state_dir: &Path, config: &HostConfig) -> Result<(), HostError> {
+/// The file in a host's folder listing the logins that have succeeded there, as
+/// `[provider, method]` pairs, so a login added to the configuration later still runs
+/// when the host resumes, and one that ran is not run again.
+const LOGINS_DONE: &str = "logins-done.json";
+
+/// Run the `config.logins` that haven't succeeded in this host's folder yet, with
+/// OpenCode's `auth login` under the host's private roots. The command loads only the
+/// host's own plugins, so the login method comes from the auth plugin and nothing else;
+/// each login must exit 0 within [`LOGIN_DEADLINE`], and is recorded once it has.
+///
+/// Answers the logins that failed. One provider's login failing (its vault account
+/// gone, its enrollment not approved yet) leaves only that provider unusable, so it
+/// doesn't stop the host, which may serve many sessions; it is tried again at the next
+/// start. Only being unable to run logins at all refuses the launch.
+fn login(
+    executable: &Path,
+    state_dir: &Path,
+    config: &HostConfig,
+) -> Result<Vec<String>, HostError> {
+    let done_file = state_dir.join(LOGINS_DONE);
+    let mut done: Vec<(String, String)> = match fs::read(&done_file) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| HostError::Health(format!("{LOGINS_DONE} is unreadable: {e}")))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let pending: Vec<&Login> = config
+        .logins
+        .iter()
+        .filter(|each| {
+            !done
+                .iter()
+                .any(|(provider, method)| *provider == each.provider && *method == each.method)
+        })
+        .collect();
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut failed = Vec::new();
     let plugins = config
         .plugins
         .iter()
@@ -829,7 +864,7 @@ fn login(executable: &Path, state_dir: &Path, config: &HostConfig) -> Result<(),
         .map_err(|e| HostError::Health(e.to_string()))?;
     file.sync_all()?;
     drop(file);
-    for each in &config.logins {
+    for each in pending {
         let mut command = std::process::Command::new(executable);
         command
             .args(["auth", "login", &each.provider, "--method", &each.method])
@@ -855,27 +890,42 @@ fn login(executable: &Path, state_dir: &Path, config: &HostConfig) -> Result<(),
         let started = std::time::Instant::now();
         let status = loop {
             if let Some(status) = child.try_wait()? {
-                break status;
+                break Some(status);
             }
             if started.elapsed() > LOGIN_DEADLINE {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(HostError::Health(format!(
-                    "login for {} with {} did not finish",
-                    each.provider, each.method
-                )));
+                break None;
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        if !status.success() {
-            return Err(HostError::Health(format!(
-                "login for {} with {} failed: {status}",
-                each.provider, each.method
-            )));
+        match status {
+            Some(status) if status.success() => {}
+            Some(status) => {
+                failed.push(format!(
+                    "login for {} with {} failed: {status}",
+                    each.provider, each.method
+                ));
+                continue;
+            }
+            None => {
+                failed.push(format!(
+                    "login for {} with {} did not finish",
+                    each.provider, each.method
+                ));
+                continue;
+            }
         }
+        done.push((each.provider.clone(), each.method.clone()));
+        let staged = state_dir.join(format!("{LOGINS_DONE}.new"));
+        let mut file = private_file(&staged)?;
+        serde_json::to_writer(&mut file, &done).map_err(|e| HostError::Health(e.to_string()))?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&staged, &done_file)?;
     }
     fs::remove_file(&login_config)?;
-    Ok(())
+    Ok(failed)
 }
 
 struct ConnectionTask(tokio::task::JoinHandle<()>);
@@ -1297,10 +1347,14 @@ fn prepare_spawn_mode(
             // directory are seeded.
             config_dirs::seed_owned(&command, &state_dir, &version)?;
         }
-        // A fresh host's logins run before it first starts, under its own private roots
-        // and its plugins' variables, so they land in the database it will serve from.
-        if !resume && !config.logins.is_empty() {
-            login(&executable, &state_dir, &config)?;
+        // Logins run before the host serves, under its own private roots and its plugins'
+        // variables, so they land in the database it serves from: on a first start, and on
+        // a resume for any login added since that hasn't run in this folder yet.
+        if !config.logins.is_empty() {
+            for failure in login(&executable, &state_dir, &config)? {
+                tracing::warn!(target: "opencode-host", %failure,
+                    "a provider login failed; that provider is unusable until a later start's login succeeds");
+            }
         }
         // OpenCode cannot inherit our temporary listening socket, so release its chosen port
         // before spawn. If another listener claims the port, it cannot pass authenticated

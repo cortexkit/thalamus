@@ -4,7 +4,7 @@
 //! module's owner-only attach file, and a session's OpenCode 2 id from the runner's
 //! session record.
 use cortexkit_role_harness::HarnessError;
-use cortexkit_role_llm_runner_conformance::{AttributionFixture, Reply, RunnerRoute};
+use cortexkit_role_llm_runner_conformance::{Reply, RunnerRoute};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -91,48 +91,6 @@ async fn messages(client: &Client, native: &str) -> Result<Vec<Value>, HarnessEr
 
 fn api(native: &str, rest: &str) -> String {
     format!("/api/session/{native}/{rest}")
-}
-
-/// Write a user message no send produced, as a person's own client can: OpenCode 2
-/// admits it with `resume: false`, so no model step runs. The marker's ordinal is read
-/// back from the runner once it holds the message.
-pub async fn install_unattributed<R: RunnerRoute + ?Sized>(
-    root: &Path,
-    name: &str,
-    route: &R,
-) -> Result<AttributionFixture, HarnessError> {
-    let (client, native) = host(root, name)?;
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(error)?
-        .as_nanos();
-    let marker = format!("UNATTRIBUTED_NATIVE_IMPORT_{unique}");
-    client
-        .request(
-            "POST",
-            &api(&native, "prompt"),
-            Some(json!({"text": marker, "resume": false})),
-        )
-        .await
-        .map_err(error)?
-        .ok_or_else(|| error("the server holds no such session"))?;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        if let Some(page) =
-            public_value(route, "session.history", json!({"limit": 20})).await
-        {
-            let found = page["messages"].as_array().into_iter().flatten().find(|entry| {
-                entry.to_string().contains(&marker)
-            });
-            if let Some(ordinal) = found.and_then(|entry| entry["ordinal"].as_u64()) {
-                return Ok(AttributionFixture::Installed { ordinal, marker });
-            }
-        }
-        if tokio::time::Instant::now() > deadline {
-            return Err(error("the runner never took in the unattributed message"));
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
 }
 
 /// The names in the server's command menu that the runner registered.
@@ -432,7 +390,11 @@ async fn observe_revert_with_budget<R: RunnerRoute + ?Sized>(
 pub async fn person_turn(root: &Path, name: &str, prompt: &str) -> Result<(), HarnessError> {
     let (client, native) = host(root, name)?;
     client
-        .request("POST", &api(&native, "prompt"), Some(json!({"text": prompt})))
+        .request(
+            "POST",
+            &api(&native, "prompt"),
+            Some(json!({"text": prompt})),
+        )
         .await
         .map_err(error)?
         .ok_or_else(|| error("the server holds no such session"))?;

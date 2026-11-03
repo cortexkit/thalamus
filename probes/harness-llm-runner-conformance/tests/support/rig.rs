@@ -1086,15 +1086,16 @@ impl LlmRunnerSubject for Subject {
         model::install(&self.model.shared, session, script);
         Ok(())
     }
+    /// OpenCode 2 stores a user message only when a model step takes it: a prompt that
+    /// doesn't resume stays in the session's inbox and never becomes a message. Every
+    /// stored user message therefore starts a run or joins one, and the runner records
+    /// that run; there is no message whose run it can't determine.
     async fn install_attribution_fixture(
         &self,
-        handle: &Instance,
-        session: &str,
+        _handle: &Instance,
+        _session: &str,
     ) -> Result<cortexkit_role_llm_runner_conformance::AttributionFixture, HarnessError> {
-        let route = self
-            .bound_root(&handle.root, session, &self.owner_stamp())
-            .await?;
-        native::install_unattributed(&handle.root, session, &route).await
+        Ok(cortexkit_role_llm_runner_conformance::AttributionFixture::CannotHoldUnattributable)
     }
     /// The runner reads no model catalog, so a route's stated support changes nothing
     /// and `Some(false)` or `None` needs no arrangement. Enforcement can't be arranged:
@@ -1134,20 +1135,14 @@ impl LlmRunnerSubject for Subject {
         message: &Value,
         tool_call_id: &str,
     ) -> Option<ToolResultObservation> {
-        // OpenCode stores a call the plugin blocked before it ran as an `error` tool
-        // part whose error text is the plugin's never-executed result,
-        // `THALAMUS_TOOL_NOT_EXECUTED: <reason>`: `max_steps` at the step limit,
-        // `skipped_after_submit` after the step's counted submit_result.
-        let part = message["parts"]
-            .as_array()?
-            .iter()
-            .find(|p| p["type"] == "tool" && p["callID"] == tool_call_id)?;
-        let reason = part["state"]["error"].as_str().and_then(|error| {
-            let (_, rest) = error.split_once("THALAMUS_TOOL_NOT_EXECUTED: ")?;
-            rest.split_whitespace().next()
-        });
-        match part["state"]["status"].as_str()? {
-            "error" if reason.is_some() => Some(ToolResultObservation::new(false, reason?)),
+        // OpenCode 2 stores a call the module refused before it ran (in the run's last
+        // allowed step) as an `error` tool item whose error message is the module's
+        // reason, `not_executed_at_step_limit` (the module's NOT_EXECUTED_AT_STEP_LIMIT).
+        let (status, text) = tool_error(message, tool_call_id)?;
+        match status {
+            "error" if text == Some("not_executed_at_step_limit") => {
+                Some(ToolResultObservation::new(false, "max_steps"))
+            }
             "completed" | "error" => Some(ToolResultObservation::new(true, "")),
             _ => None,
         }
@@ -1157,18 +1152,15 @@ impl LlmRunnerSubject for Subject {
         message: &Value,
         tool_call_id: &str,
     ) -> Option<ToolResultLimitObservation> {
-        // OpenCode stores a call whose result the module discarded for size as an
-        // `error` tool part. Its error text is the module's outcome as JSON:
+        // OpenCode 2 stores a call whose result the module discarded for size as an
+        // `error` tool item. Its error message is the module's outcome as JSON:
         // `{"outcome":"provider_error","code":"tool_result_too_large","message":…,
         // "detail":{"reason","bytes","limit"}}`, and the model reads that same text.
-        let part = message["parts"]
-            .as_array()?
-            .iter()
-            .find(|p| p["type"] == "tool" && p["callID"] == tool_call_id)?;
-        if part["state"]["status"] != "error" {
+        let (status, text) = tool_error(message, tool_call_id)?;
+        if status != "error" {
             return None;
         }
-        let text = part["state"]["error"].as_str()?;
+        let text = text?;
         let outcome: Value = serde_json::from_str(text).ok()?;
         let detail = &outcome["detail"];
         Some(ToolResultLimitObservation::new(
@@ -1490,4 +1482,19 @@ fn user_command_fixture_plans_are_admitted_and_collision_has_two_providers() {
             );
         }
     }
+}
+
+/// The status of tool call `tool_call_id` in OpenCode 2 message `message`, and the message
+/// of its error when it failed. A tool call is a `content` item `{type: "tool", id, state}`;
+/// a failed one's `state.error` is `{type, message}`.
+fn tool_error<'a>(message: &'a Value, tool_call_id: &str) -> Option<(&'a str, Option<&'a str>)> {
+    let item = message["content"]
+        .as_array()?
+        .iter()
+        .find(|item| item["type"] == "tool" && item["id"] == tool_call_id)?;
+    let state = &item["state"];
+    Some((
+        state["status"].as_str()?,
+        state["error"]["message"].as_str(),
+    ))
 }

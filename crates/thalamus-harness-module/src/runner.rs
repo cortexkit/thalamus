@@ -1113,6 +1113,9 @@ pub(crate) struct Compacting {
     /// Each session's previous model request: what decides whether the next one asks the
     /// provider for a fresh view first (a ride, `compaction.ride`).
     pub(crate) last_requests: compaction::LastRequests,
+    /// Where a moved session's first view waits to be installed before its first step
+    /// (`install-moved-view`), or `None` when this module takes no moved sessions.
+    pub(crate) moved_views: Option<std::path::PathBuf>,
 }
 
 impl SessionRecord {
@@ -1354,6 +1357,22 @@ impl Runner {
         })
     }
 
+    /// Let the session's host report what changed since its last look, before an
+    /// operation acts on the session (`Host::catch_up`). Holds no session lock, since the
+    /// host's report takes it. A failure is logged and the operation goes on with what
+    /// the runner holds.
+    async fn catch_up(&self, session_ref: &str) {
+        let Ok(Some(session)) = self.session(session_ref) else {
+            return;
+        };
+        let (Some(handle), Ok(host)) = (session.host.as_ref(), self.host_for(&session)) else {
+            return;
+        };
+        if let Err(error) = host.catch_up(&session.key, &handle.id).await {
+            tracing::warn!(target: "runner", session = %session_ref, %error, "the host did not report its changes before an operation");
+        }
+    }
+
     fn host_for(&self, session: &SessionRecord) -> Result<&Arc<dyn host::Host>, Error> {
         self.hosts.get(&session.harness).ok_or_else(|| {
             format!(
@@ -1471,6 +1490,9 @@ impl Runner {
         if method != ops::ROLE_DESCRIBE && !self.reads_as_provider(binding, method) {
             self.wait_for_recovery(&binding.session_ref()?, deadline)
                 .await?;
+        }
+        if method != ops::ROLE_DESCRIBE {
+            self.catch_up(&binding.session_ref()?).await;
         }
         if matches!(method, ops::SESSION_SEND | ops::SESSION_USER_COMMAND) {
             let reference = binding.session_ref()?;

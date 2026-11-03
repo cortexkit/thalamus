@@ -99,6 +99,13 @@ impl Runner {
         // provider, whose own check below still applies. Thalamus's own app reader is one
         // more module here, read only when listed. Other ops keep their own rules.
         if let Some(readers) = &session.readers {
+            // A media read is admitted exactly as a read of the session is
+            // (llm-runner `attachments`).
+            let method = if method == ops::SESSION_MEDIA_READ {
+                ops::SESSION_READ
+            } else {
+                method
+            };
             if APP_READ_OPS.contains(&method) {
                 let plan = json!({"readers": readers,
                     "compaction_item": session.provider.as_ref().map(|provider| json!({"provider": provider}))});

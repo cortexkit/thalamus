@@ -42,6 +42,35 @@ pub struct Views {
     /// history as rendered under this view.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub generated_under: BTreeMap<String, AppliedView>,
+    /// Set when the session moved here from another host with its provider's first
+    /// view installed before its first step ([`Views::install_moved`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<Moved>,
+}
+
+/// How a moved session's parts are numbered. Its provider numbered the moved history
+/// on the old host and gave the highest of those numbers, `checkpoint`, with its first
+/// view, whose cut ends at message `through`. Parts after `through` are numbered from
+/// one above `checkpoint`; the moved parts keep the numbers the runner gives them by
+/// position, which no request shows, since the view cuts them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moved {
+    pub through: String,
+    pub checkpoint: u64,
+}
+
+/// Why a moved session's first view wasn't installed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InstallRefusal {
+    /// The session already has a view, so it isn't a newly moved session.
+    HasView,
+    /// The view has no cut, so it wouldn't cover the moved history.
+    NoCut,
+    /// The view doesn't apply to the session's transcript, as `session.apply_view`
+    /// would refuse it.
+    Refused(ViewRefusal),
+    /// The session's compaction state couldn't be read or written.
+    Store(String),
 }
 
 /// One model request as rendered: when, by the host's clock, under which view (none
@@ -154,6 +183,33 @@ impl Views {
         Ok(())
     }
 
+    /// Install `view`, the first view of a session moved here from another host, before
+    /// its first step: checked as `session.apply_view` checks a view (against no earlier
+    /// view, since it is the session's first), then applied at once, with the numbering
+    /// `checkpoint` its provider gave.
+    pub fn install_moved(
+        &mut self,
+        view: View,
+        checkpoint: u64,
+        entries: &[Entry],
+        rules: &ProviderRules,
+    ) -> Result<(), InstallRefusal> {
+        if self.applied.is_some() || self.pending.is_some() || self.moved.is_some() {
+            return Err(InstallRefusal::HasView);
+        }
+        let through = cut_through(&view).ok_or(InstallRefusal::NoCut)?.clone();
+        self.accept(view, entries, rules)
+            .map_err(InstallRefusal::Refused)?;
+        if let Some((_, refusal)) = self.at_step_boundary(entries, rules) {
+            return Err(InstallRefusal::Refused(refusal));
+        }
+        self.moved = Some(Moved {
+            through,
+            checkpoint,
+        });
+        Ok(())
+    }
+
     /// At a step boundary, start rendering with the pending view if it still fits the
     /// transcript. A pending view that no longer fits is dropped, and its refusal is
     /// returned for the next notice (`view_refused`); the applied view stays.
@@ -171,6 +227,14 @@ impl Views {
             Err(refusal) => Some((pending.version, refusal)),
         }
     }
+}
+
+/// The id of the last message `view`'s cut leaves out, if it has one.
+pub fn cut_through(view: &View) -> Option<&String> {
+    view.edits.iter().find_map(|edit| match &edit.op {
+        cortexkit_role_compaction::view::EditOp::Cut { through } => Some(through),
+        _ => None,
+    })
 }
 
 /// Whether `view`'s edits apply to `entries` (their shape: every message, part, anchor

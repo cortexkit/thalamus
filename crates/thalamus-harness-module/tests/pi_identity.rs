@@ -47,6 +47,15 @@ fn pi_manifest_claims_no_opencode_reserved_capability() {
         .as_array()
         .unwrap()
         .is_empty());
+    // The harness module serves its OpenCode 2 sessions' compaction provider, which a
+    // plan composer needs declared before it gives a session a compaction item. Pi heads
+    // don't serve it yet, so they don't declare it.
+    assert!(opencode["capabilities"]["provides"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(
+            cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES
+        )));
     assert_eq!(pi["provides"].as_array().unwrap().len(), 1);
     // Its one role declaration is routing's runner slot for the `pi` harness, never the
     // OpenCode runner's.

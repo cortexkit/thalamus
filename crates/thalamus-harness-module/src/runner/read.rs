@@ -143,17 +143,23 @@ fn pi_row(raw: Box<RawValue>, value: &Value) -> Row {
 
 /// An OpenCode 2 row as served by its API: id, type and time at the top level, an
 /// assistant row's `finish` and `error` beside them, and its text and tool calls as
-/// `content` items. Its error is put in the shape [`host_error`] reads. Like a Pi entry,
-/// an OpenCode 2 assistant row names no user row it answers; the caller that knows the
-/// run's newest user row sets `parent`.
+/// `content` items. Its error is put in the shape [`host_error`] reads: OpenCode 2 marks
+/// an interrupted step `{type: "aborted"}`, which reads as an abort, as OpenCode 1's
+/// `MessageAbortedError` does. Like a Pi entry, an OpenCode 2 assistant row names no user
+/// row it answers; the caller that knows the run's newest user row sets `parent`.
 fn opencode2_row(raw: Box<RawValue>, value: &Value) -> Row {
     let content = value["content"].as_array().cloned().unwrap_or_default();
     let error = value
         .get("error")
         .filter(|error| error.is_object())
         .map(|error| {
+            let name = match error["type"].as_str() {
+                Some("aborted") => "MessageAbortedError",
+                Some(other) => other,
+                None => "error",
+            };
             json!({
-                "name": error["type"].as_str().unwrap_or("error"),
+                "name": name,
                 "data": {"message": error["message"].as_str().unwrap_or("the provider failed")},
             })
         });
@@ -1724,6 +1730,27 @@ mod loop_tests {
                 {"tool_call_id":"call_2"}
             ])
         );
+    }
+
+    /// OpenCode 2 marks an interrupted step `{type: "aborted"}`: its run ends
+    /// `interrupted`, or `cancelled` when a caller asked to stop it, never `error`.
+    #[test]
+    fn an_aborted_opencode2_step_ends_its_run_as_an_abort() {
+        let row = json!({"id":"msg_answer","type":"assistant","time":{"created":1,"completed":2},
+            "error":{"type":"aborted","message":"Step interrupted"},"content":[]});
+        let rows = parse_rows(vec![RawValue::from_string(row.to_string()).unwrap()]);
+        let rows: Vec<&Row> = rows.iter().collect();
+        assert_eq!(
+            outcome(&rows, false, None),
+            Some(("interrupted".into(), None))
+        );
+        assert_eq!(outcome(&rows, true, None), Some(("cancelled".into(), None)));
+        let failed = json!({"id":"msg_answer","type":"assistant","time":{"created":1,"completed":2},
+            "error":{"type":"provider","message":"overloaded"},"content":[]});
+        let rows = parse_rows(vec![RawValue::from_string(failed.to_string()).unwrap()]);
+        let (state, error) = outcome(&rows.iter().collect::<Vec<_>>(), false, None).unwrap();
+        assert_eq!(state, "error");
+        assert!(error.is_some());
     }
 
     #[test]

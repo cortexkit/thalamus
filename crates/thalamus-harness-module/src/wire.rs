@@ -37,10 +37,15 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
     ModuleManifest::builder(MODULE_ID, env!("CARGO_PKG_VERSION"))
         .trust_tier(Some(TrustTier::FirstParty))
         .capabilities(Some(CapabilityDeclarations {
+            // `compaction-runner/v1`: this module serves a compaction provider's calls
+            // on its sessions (`session.entries`, `session.apply_view`,
+            // `session.applied_view`). A plan composer gives a session a compaction
+            // item only when its runner declares it.
             provides: vec![
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(),
                 subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),
+                cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES.into(),
             ],
             requires: vec![],
             must_never_reach: vec![],
@@ -157,6 +162,7 @@ fn open_compaction(
     high_water: Arc<thalamus_high_water::HighWater>,
     connection_file: std::path::PathBuf,
     module_id: &'static str,
+    root: &std::path::Path,
 ) -> Result<(), Error> {
     let compaction = crate::runner::Compacting {
         sessions: crate::neutral::session::Compaction::new(
@@ -171,6 +177,7 @@ fn open_compaction(
             module_id,
         )),
         last_requests: Default::default(),
+        moved_views: Some(crate::moved_view::folder(root)),
     };
     restore_runner_sessions(runner, store, &high_water, Arc::new(compaction))
 }
@@ -372,6 +379,7 @@ pub(crate) fn open_runner(
         high_water,
         connection_file_path.to_path_buf(),
         crate::MODULE_ID,
+        root,
     )?;
     Ok((runner, events, opencode2))
 }
@@ -447,6 +455,7 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
         high_water,
         connection_file_path.clone(),
         crate::PI_MODULE_ID,
+        &root,
     )?;
     runner.set_routing(crate::routing::Relay::live(
         connection_file_path.clone(),

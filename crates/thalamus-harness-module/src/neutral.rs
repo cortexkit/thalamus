@@ -64,6 +64,22 @@ pub fn number(checkpoint: u64, entries: &mut [Entry]) {
     cortexkit_compaction_view::tags::assign_tags(checkpoint, entries);
 }
 
+/// Number the parts of all of a session's `entries` by position from 1, except that a
+/// session moved here from another host numbers the parts after its first cut from one
+/// above the checkpoint its provider gave ([`views::Moved`]). The moved parts keep their
+/// positional numbers, so their checksums are the same before and after the install.
+/// When the cut's message is gone (a revert removed it), every entry is newer than the
+/// moved history and is numbered above the checkpoint.
+pub fn number_session(entries: &mut [Entry], moved: Option<&views::Moved>) {
+    number(0, entries);
+    let Some(moved) = moved else { return };
+    let after = entries
+        .iter()
+        .position(|entry| entry.mid == moved.through)
+        .map_or(0, |at| at + 1);
+    number(moved.checkpoint, &mut entries[after..]);
+}
+
 /// An entry in compact form: its parts compacted, everything else, its checksum
 /// included, unchanged, since the checksum covers the full parts.
 pub fn compact(entry: &Entry) -> Entry {

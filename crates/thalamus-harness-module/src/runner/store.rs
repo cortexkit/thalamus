@@ -967,6 +967,16 @@ impl Store {
                 .collect()
         })?)
     }
+    /// Whether a session hosted on `harness` is recorded and not expired.
+    pub fn holds_live_session(&self, harness: &str) -> Result<bool, Error> {
+        Ok(self.db.with_conn(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE json_valid(record) AND json_extract(record,'$.harness')=?1 AND json_extract(record,'$.expired_at') IS NULL)",
+                [harness],
+                |r| r.get::<_, bool>(0),
+            )
+        })?)
+    }
     pub fn session_refs(&self) -> Result<Vec<String>, Error> {
         Ok(self.db.with_conn(|c| {
             // Leave malformed records to per-session recovery: decoding one bad

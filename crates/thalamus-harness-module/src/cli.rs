@@ -14,6 +14,10 @@ pub enum Command {
     RunPiHeads(PathBuf),
     /// `restore-install` and the arguments after it, which its own parser reads.
     RestoreInstall(Vec<OsString>),
+    /// `session-rows` and the arguments after it, which its own parser reads.
+    SessionRows(Vec<OsString>),
+    /// `install-moved-view` and the arguments after it, which its own parser reads.
+    InstallMovedView(Vec<OsString>),
 }
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error> {
@@ -24,6 +28,20 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
     {
         args.next();
         return Ok(Command::RestoreInstall(args.collect()));
+    }
+    if args
+        .peek()
+        .is_some_and(|arg| arg == crate::session_rows::SUBCOMMAND)
+    {
+        args.next();
+        return Ok(Command::SessionRows(args.collect()));
+    }
+    if args
+        .peek()
+        .is_some_and(|arg| arg == crate::moved_view::SUBCOMMAND)
+    {
+        args.next();
+        return Ok(Command::InstallMovedView(args.collect()));
     }
     let mut command = None;
     let mut pi_heads = false;

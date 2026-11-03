@@ -541,6 +541,95 @@ impl Runner {
 }
 
 impl Runner {
+    /// The host removed messages the runner held (a person undid turns), and `rows` are
+    /// the session's messages that survived, oldest first: each one a message the runner
+    /// already stored, ending with the newest survivor. The session moves to a new history
+    /// line holding only those, under their numbers, which raises its history version, so
+    /// a reader's pages and cursors from before the removal expire and a removed message's
+    /// number is unknown until a new message takes it. Messages newer than the survivors
+    /// are stored afterwards by the usual intake.
+    pub(crate) async fn keep_surviving_history(
+        &self,
+        session_ref: &str,
+        rows: Vec<Value>,
+    ) -> Result<(), &'static str> {
+        let mut guard = Some(self.bridge_lock(session_ref).await?);
+        let mut session = self
+            .session(session_ref)
+            .map_err(unreadable!())?
+            .ok_or("session_missing")?;
+        let old = session.lineage.clone();
+        let (entries, cut) = self
+            .store
+            .snapshot(session_ref, |tx| {
+                Ok((tx.full_entry_index(&old)?.entries, tx.window_cut(&old)?))
+            })
+            .map_err(unreadable!())?;
+        let raws: Vec<String> = rows.iter().map(Value::to_string).collect();
+        let parsed = super::read::parse_rows(
+            raws.iter()
+                .map(|raw| {
+                    serde_json::value::RawValue::from_string(raw.clone()).expect("batch JSON")
+                })
+                .collect(),
+        );
+        // A surviving message keeps the run it belonged to.
+        let owners: std::collections::BTreeMap<_, _> = entries
+            .iter()
+            .filter_map(|entry| Some((entry.mid.clone(), entry.run_id.clone()?)))
+            .collect();
+        let attribution = super::read::attribute(&parsed, &owners);
+        let kept: std::collections::BTreeSet<&str> =
+            parsed.iter().map(|row| row.id.as_str()).collect();
+        session.lineage_generation = session
+            .lineage_generation
+            .max(self.store.lineage_floor())
+            .saturating_add(1);
+        session.lineage = lineage_id(session_ref, session.lineage_generation);
+        let now = self.now();
+        let snapshot = store::transcript::FullSnapshot {
+            seed: cut.as_ref().and_then(|cut| cut.fold_seed.clone()),
+            cut,
+            written_at: rows
+                .iter()
+                .map(|row| super::read::written_at(&row["time"], now))
+                .collect(),
+            history: raws,
+            entries,
+            lineage: old.clone(),
+        };
+        self.store
+            .write(session_ref, |tx| {
+                let mut runs = Vec::<RunRecord>::new();
+                for id in attribution
+                    .iter()
+                    .flatten()
+                    .collect::<std::collections::BTreeSet<_>>()
+                {
+                    if let Some(run) = tx.run_state(id)? {
+                        runs.push(run);
+                    }
+                }
+                tx.retarget_lineage(&old, &session.lineage)?;
+                tx.finish_output_ref_request("")?;
+                for entry in &snapshot.entries {
+                    if !kept.contains(entry.mid.as_str()) {
+                        tx.remove_output_refs(&entry.mid)?;
+                    }
+                }
+                tx.put_transcript(&session, &snapshot, &attribution, &runs, None)?;
+                tx.put_session(&session, now)?;
+                // The new line's first stream event: a subscription `from: "start"`
+                // begins here, so no event of a removed message replays to it.
+                tx.event(json!({"event":"lineage_changed","lineage_id":session.lineage}));
+                Ok(())
+            })
+            .map_err(unreadable!())?;
+        self.observe_locked(session_ref, &mut guard).await;
+        self.store.window_changed(session_ref);
+        Ok(())
+    }
+
     /// A restore of an older store: the session moves to a new history line, which
     /// raises its history version, so a reader's pages from before the restore reload.
     pub(crate) fn continue_after_restore(

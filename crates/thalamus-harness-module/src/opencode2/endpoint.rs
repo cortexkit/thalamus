@@ -46,6 +46,10 @@ pub struct Endpoint {
 /// The code a model request past its run's step limit is refused with. The module makes
 /// this refusal itself, so the plugin doesn't report it back.
 pub const MAX_STEPS_REACHED: &str = "max_steps_reached";
+/// The code a model request is refused with when OpenCode continues a run with an output
+/// limit after it ended: OpenCode asks again after an answer cut at its output limit.
+/// The module makes this refusal itself, so the plugin doesn't report it back.
+pub const OUTPUT_LIMIT_REACHED: &str = "output_limit_reached";
 /// The reason a tool call in a run's last allowed step is not run.
 pub const NOT_EXECUTED_AT_STEP_LIMIT: &str = "not_executed_at_step_limit";
 
@@ -147,10 +151,20 @@ impl Endpoint {
     ) -> Result<Value, &'static str> {
         match path {
             SURFACE => {
+                let step = value["step"] == true;
+                // OpenCode stores a turn's prompt before it asks for the model request, so
+                // the session's new messages are brought in first: the runner then knows
+                // the request's run, and reads made while the request is in flight serve
+                // the prompt it carries.
+                if step {
+                    self.host
+                        .bring_in(session)
+                        .await
+                        .map_err(|_| "shim_unavailable")?;
+                }
                 // A plan change applies only at a run boundary: a model request is offered
                 // a pending change only when it is its run's first (or its run isn't
                 // recorded yet); later requests of the run get the surface in effect.
-                let step = value["step"] == true;
                 let first = !step
                     || runs_first_request(
                         &mut self.stepped.lock().unwrap_or_else(|p| p.into_inner()),
@@ -288,10 +302,11 @@ impl Endpoint {
     }
 
     /// Put the run limits the session froze on a model request's surface, and answer a
-    /// refusal code when the request is past its run's step limit. Steps are counted
-    /// from the run's stored answers, so the session's finished messages are brought in
-    /// first. A request in the run's last allowed step is remembered, so its tool calls
-    /// are not run.
+    /// refusal code when the request is past its run's step limit, or continues a run
+    /// that already ended. Steps are counted from the run's stored answers, so the
+    /// session's finished messages are brought in first. A request in the run's last
+    /// allowed step, or any request of a run with an output limit, is remembered: the
+    /// first so its tool calls are not run, both so a continuation is refused.
     async fn step_limits(
         &self,
         reference: &str,
@@ -319,19 +334,21 @@ impl Endpoint {
         if limits["reached"] == true {
             return Ok(Some(MAX_STEPS_REACHED));
         }
-        // A request after the run whose last allowed step this session was in has ended,
-        // with no new run since: OpenCode is continuing that turn, past its limit. (A run
-        // ends `max_steps` as soon as its last step is stored with a tool call, and
-        // OpenCode then asks again with the call's failed result.) A turn the person types
-        // clears this first (`PRE_USER`).
-        if limits["max_steps"].is_u64()
-            && limits["run_id"].is_null()
-            && finals.contains_key(reference)
-        {
-            return Ok(Some(MAX_STEPS_REACHED));
+        // A request after the remembered run has ended, with no new run since: OpenCode
+        // is continuing that turn past its limit. A run ends `max_steps` as soon as its
+        // last step is stored with a tool call, and OpenCode then asks again with the
+        // call's failed result; an answer cut at its output limit ends its run, and
+        // OpenCode asks again to continue it. A turn the person types clears this first
+        // (`PRE_USER`).
+        if limits["run_id"].is_null() && finals.contains_key(reference) {
+            return Ok(Some(if limits["max_steps"].is_u64() {
+                MAX_STEPS_REACHED
+            } else {
+                OUTPUT_LIMIT_REACHED
+            }));
         }
         match limits["run_id"].as_str() {
-            Some(run) if limits["final_step"] == true => {
+            Some(run) if limits["final_step"] == true || limits["max_output_tokens"].is_u64() => {
                 finals.insert(reference.to_owned(), run.to_owned());
             }
             _ => {

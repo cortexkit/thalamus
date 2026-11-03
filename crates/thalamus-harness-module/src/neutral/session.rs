@@ -40,13 +40,7 @@ const RENDERED_KEPT: usize = 16;
 /// How long the runner waits for a marker it asked its host for before asking again.
 const MARKER_RETRY_MS: u64 = 10 * 60_000;
 
-/// The id of the last message `view`'s cut leaves out, if it has one.
-fn cut_through(view: &cortexkit_role_compaction::view::View) -> Option<&String> {
-    view.edits.iter().find_map(|edit| match &edit.op {
-        cortexkit_role_compaction::view::EditOp::Cut { through } => Some(through),
-        _ => None,
-    })
-}
+use super::views::{cut_through, InstallRefusal, Moved};
 
 /// The numbering checkpoint of a marker at a cut through message `through`: the
 /// highest number on `entries` up to and including that message, 0 when none is
@@ -276,12 +270,19 @@ impl Compaction {
                 stored.outbox.event(Event::MarkerWritten { version });
             }
         }
+        // A moved session's numbers after its first cut continue above the checkpoint
+        // its provider gave, so no marker at or after that cut records a lower one.
+        let floor = stored
+            .views
+            .moved
+            .as_ref()
+            .map_or(0, |moved| moved.checkpoint);
         let cut = stored.views.applied.as_ref().and_then(|view| {
             let through = cut_through(view)?;
             Some((
                 view.version,
                 through.clone(),
-                checkpoint_through(entries, through)?,
+                checkpoint_through(entries, through)?.max(floor),
             ))
         });
         let due = match cut {
@@ -622,6 +623,12 @@ impl Compaction {
                     .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?
             }
         };
+        // A moved session numbers its new messages from above its provider's checkpoint,
+        // so the plan's highest number is that, until a newer message is numbered.
+        let mut plan = plan;
+        if let Some(moved) = &stored.views.moved {
+            plan.last_tag = last_number_after(entries, moved);
+        }
         let view_version = stored.views.applied.as_ref().map(|view| view.version);
         let managed = stored.setup.ready || view_version.is_some();
         self.save(session_ref, &stored)?;
@@ -630,6 +637,31 @@ impl Compaction {
             view_version,
             managed,
         })
+    }
+
+    /// How the session's parts are numbered when it moved here from another host.
+    pub fn moved(&self, session_ref: &str) -> Result<Option<Moved>, String> {
+        Ok(self.load(session_ref)?.views.moved)
+    }
+
+    /// Install the first view of a session moved here from another host, with the
+    /// numbering `checkpoint` its provider gave ([`super::views::Views::install_moved`]).
+    /// `entries` are the session's entries as the runner numbers them before the install.
+    pub async fn install_moved(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        view: cortexkit_role_compaction::view::View,
+        checkpoint: u64,
+        entries: &[Entry],
+    ) -> Result<(), InstallRefusal> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref).map_err(InstallRefusal::Store)?;
+        stored
+            .views
+            .install_moved(view, checkpoint, entries, &facts.rules())?;
+        self.save(session_ref, &stored)
+            .map_err(InstallRefusal::Store)
     }
 
     /// Serve the provider's call on the session's `compaction-runner/v1` route.
@@ -655,6 +687,21 @@ impl Compaction {
         }
         Ok(served.answer)
     }
+}
+
+/// The highest number of a moved session's parts after its first cut, or the
+/// provider's checkpoint when none is numbered yet.
+fn last_number_after(entries: &[Entry], moved: &Moved) -> u64 {
+    let after = entries
+        .iter()
+        .position(|entry| entry.mid == moved.through)
+        .map_or(0, |at| at + 1);
+    entries[after..]
+        .iter()
+        .flat_map(|entry| entry.parts.iter().filter_map(|part| part.tag))
+        .max()
+        .unwrap_or(moved.checkpoint)
+        .max(moved.checkpoint)
 }
 
 fn cursor(entry: &Entry) -> Cursor {

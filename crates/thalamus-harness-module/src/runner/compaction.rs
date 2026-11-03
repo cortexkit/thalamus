@@ -147,7 +147,14 @@ impl Runner {
                 Some(json!({"mid": unreadable.message})),
             )
         })?;
-        crate::neutral::number(0, &mut entries);
+        let moved = match self.compaction() {
+            Some(compaction) => compaction
+                .sessions
+                .moved(session_ref)
+                .map_err(unavailable)?,
+            None => None,
+        };
+        crate::neutral::number_session(&mut entries, moved.as_ref());
         Ok((rows, entries))
     }
 
@@ -375,6 +382,11 @@ impl Runner {
             return Err(refuse(self, unavailable("this host can't render a view")));
         }
         let route = self.compaction_route(&session, &facts)?;
+        // A session moved here from another host has its provider's first view waiting
+        // to be installed before its first step; a step never runs without it.
+        if let Err(refusal) = self.install_moved_view(session_ref, &session, &facts).await {
+            return Err(refuse(self, refusal));
+        }
         let entries = match self.compaction_entries(session_ref, &session).await {
             Ok(entries) => entries,
             Err(refusal) => return Err(refuse(self, refusal)),
@@ -442,6 +454,65 @@ impl Runner {
                 },
             );
         Ok(Some(step))
+    }
+
+    /// Install the first view of a session moved here from another host, if one waits
+    /// for it in the module's moved-views folder (`install-moved-view` puts it there):
+    /// checked as `session.apply_view` checks a view, then applied with the numbering
+    /// checkpoint its provider gave, and the waiting file removed. A session that already
+    /// holds its moved view only has a leftover file removed. A view that is refused stays
+    /// waiting, and the step is refused, so the moved history never reaches the model
+    /// uncompacted.
+    async fn install_moved_view(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        facts: &Facts,
+    ) -> Result<(), Refusal> {
+        let compaction = self
+            .compaction()
+            .ok_or_else(|| unavailable("this module holds no compaction state"))?;
+        let Some(dir) = &compaction.moved_views else {
+            return Ok(());
+        };
+        let Some(waiting) =
+            crate::moved_view::waiting(dir, &session.session).map_err(unavailable)?
+        else {
+            return Ok(());
+        };
+        if compaction
+            .sessions
+            .moved(session_ref)
+            .map_err(unavailable)?
+            .is_none()
+        {
+            let entries = self.compaction_entries(session_ref, session).await?;
+            let version = waiting.view.version;
+            if let Err(refusal) = compaction
+                .sessions
+                .install_moved(
+                    session_ref,
+                    facts,
+                    waiting.view,
+                    waiting.tag_checkpoint,
+                    &entries,
+                )
+                .await
+            {
+                tracing::warn!(target: "runner", session = %session_ref, version,
+                    refusal = ?refusal, "a moved session's first view was refused; its steps are refused until one installs");
+                return Err(unavailable(format!(
+                    "the moved session's first view was refused: {refusal:?}"
+                )));
+            }
+            tracing::info!(target: "runner", session = %session_ref, version,
+                checkpoint = waiting.tag_checkpoint, "installed a moved session's first view");
+        }
+        if let Err(error) = crate::moved_view::remove(dir, &session.session) {
+            tracing::warn!(target: "runner", session = %session_ref, %error,
+                "an installed moved view's file was not removed; removed at the next step");
+        }
+        Ok(())
     }
 
     /// Record that the active run's step was refused for `reason`, so the run ends with

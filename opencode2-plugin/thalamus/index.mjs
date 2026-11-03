@@ -21,7 +21,7 @@ const REPLY_MARGIN_MS = 30_000;
 const ROUTE_MS = 10_000;
 export const PRE_USER_DEADLINE_MS = 3_000;
 // Step refusals the module decided and recorded itself.
-const MODULE_REFUSALS = new Set(["compaction_unavailable", "host_relaunch_failed", "max_steps_reached"]);
+const MODULE_REFUSALS = new Set(["compaction_unavailable", "host_relaunch_failed", "max_steps_reached", "output_limit_reached"]);
 // Where the runner marks a message it delivered, in the prompt's metadata.
 export const DELIVERY_KEY = "cortexkit_delivery";
 // OpenCode 2 wraps plugin tools into its code-mode `execute` tool unless they opt out;

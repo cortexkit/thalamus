@@ -45,8 +45,9 @@ fn reading(value: &Value) -> Option<u64> {
         .map(|v| v as u64)
 }
 
-/// What one assistant row's step reported, in the contract's fields.
-pub(super) fn step(info: &Value) -> StepUsage {
+/// What one assistant row's step reported, in the contract's fields. OpenCode 1 keeps
+/// the counts in the row's `info`, OpenCode 2 at the row's top level, in the same shape.
+pub(crate) fn step(info: &Value) -> StepUsage {
     let tokens = &info["tokens"];
     let reasoning = reading(&tokens["reasoning"]);
     let output = match (reading(&tokens["output"]), reasoning) {

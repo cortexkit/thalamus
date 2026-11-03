@@ -18,10 +18,18 @@ fn main() -> Result<(), Error> {
         }
         Command::Help => println!(
             "ck-thalamus-harness [--pi-heads] --subc <connection-file> | --version | --migration-chains\n\
-             ck-thalamus-harness restore-install <restored-db> [--into <dir>]"
+             ck-thalamus-harness restore-install <restored-db> [--into <dir>]\n\
+             ck-thalamus-harness session-rows --attach <attach-file> --session <id> [--head]\n\
+             ck-thalamus-harness install-moved-view --data <module data folder> --session <id> --from <file>"
         ),
         Command::RestoreInstall(args) => {
             std::process::exit(thalamus_harness_module::restore_install::run(args))
+        }
+        Command::SessionRows(args) => {
+            std::process::exit(thalamus_harness_module::session_rows::run(args))
+        }
+        Command::InstallMovedView(args) => {
+            std::process::exit(thalamus_harness_module::moved_view::run(args))
         }
         command @ (Command::Run(_) | Command::RunPiHeads(_)) => {
             let (mode, path) = match command {

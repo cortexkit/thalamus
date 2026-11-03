@@ -130,6 +130,13 @@ pub trait Host: Send + Sync {
     fn renders_compaction(&self) -> bool {
         false
     }
+    /// Bring the runner up to date with what the host stored for the session since its
+    /// last look, before an operation reads or writes it: new messages, and messages a
+    /// person removed. A host that reports every change itself as it happens needs nothing
+    /// here.
+    async fn catch_up(&self, _key: &str, _session: &SessionId) -> Result<(), crate::Error> {
+        Ok(())
+    }
     /// Ask the host to write its own compaction marker for the session as message `id`,
     /// at the session's tail once it is idle (`cortexkit-role-compaction`). The host
     /// asks the runner for the marker's text when it writes it.

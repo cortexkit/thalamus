@@ -62,6 +62,19 @@ async fn readers_restrict_session_reads_to_listed_modules() {
         .await
         .unwrap_err();
     assert_eq!(refused.code, "scope_owner_mismatch");
+    // A media read is admitted exactly as a read of the session: the listed reader
+    // gets past admission to the digest check, an unlisted module doesn't.
+    let probe = json!({"sha256": "0".repeat(64), "offset": 0, "length": 0});
+    for (caller, code) in [
+        ("occipital", "unknown_media"),
+        ("aft", "scope_owner_mismatch"),
+    ] {
+        let refused = f
+            .call(&binding_as(caller), "session.media_read", probe.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, code, "{caller}");
+    }
 }
 
 /// Without `readers`, the runner's own admission stands: its app reader reads, and a
