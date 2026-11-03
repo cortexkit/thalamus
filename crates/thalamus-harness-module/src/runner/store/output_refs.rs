@@ -40,9 +40,8 @@ impl Tx<'_> {
     pub(crate) fn capture_output_ref_request(
         &self,
         session: &super::super::SessionRecord,
-        through: &str,
     ) -> rusqlite::Result<()> {
-        let mut request = Request {
+        let request = Request {
             render_tags: session.render_tags,
             lineage: session.lineage.clone(),
             plan_id: session.plan_identity.clone().unwrap_or_default(),

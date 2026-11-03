@@ -46,16 +46,6 @@ pub(crate) struct CrashEdit {
 }
 
 impl Tx<'_> {
-    pub(crate) fn expose_landing_tag(
-        &self,
-        tags: &thalamus_runner_core::TagStore,
-        number: u64,
-    ) -> rusqlite::Result<()> {
-        tags.expose_in(self.tx, self.session_ref, number)?
-            .map(|_| ())
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-    }
-
     pub(crate) fn native_part_position(
         &self,
         lineage: &str,
@@ -393,25 +383,6 @@ impl Tx<'_> {
         self.tx.query_row("SELECT old_lineage FROM harness_runner_transition WHERE session_ref=?1 AND new_lineage=?2 AND completed=0", params![self.session_ref,lineage], |r| r.get(0)).optional()
     }
 
-    pub(crate) fn complete_transition(&self, lineage: &str) -> rusqlite::Result<()> {
-        self.tx.execute("UPDATE harness_runner_transition SET completed=1 WHERE session_ref=?1 AND new_lineage=?2", params![self.session_ref,lineage])?;
-        // Control events keep only pointers and lifecycle metadata. Subscription
-        // replay fences their cursors at the current lineage boundary.
-        for table in [
-            "harness_runner_entry",
-            "harness_runner_entry_media",
-            "harness_runner_media",
-            "harness_runner_entry_part",
-            "harness_runner_lineage",
-            "harness_runner_run_summary",
-            "harness_runner_entry_fact",
-            "harness_runner_window_tag",
-        ] {
-            self.tx.execute(&format!("DELETE FROM {table} WHERE session_ref=?1 AND lineage IN (SELECT old_lineage FROM harness_runner_transition WHERE session_ref=?1 AND completed=1) AND lineage NOT IN (SELECT old_lineage FROM harness_runner_transition WHERE session_ref=?1 AND completed=0) AND lineage!=?2"), params![self.session_ref,lineage])?;
-        }
-        Ok(())
-    }
-
     /// Copies a lineage's rows to a new lineage inside SQLite, so moving a session to a new
     /// lineage without changing its stored entries never loads a transcript body into memory.
     pub(crate) fn copy_lineage(&self, old: &str, new: &str) -> rusqlite::Result<()> {
@@ -432,60 +403,6 @@ impl Tx<'_> {
             self.tx.execute(&format!("UPDATE {table} SET record=json_set(record,'$.lineage',?3) WHERE session_ref=?1 AND json_extract(record,'$.lineage')=?2"), params![self.session_ref,old,new])?;
         }
         self.tx.execute("UPDATE harness_runner_run SET record=json_set(record,'$.lineage',?3),summary=json_set(summary,'$.lineage',?3) WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=?2", params![self.session_ref,old,new])?;
-        Ok(())
-    }
-
-    pub(crate) fn begin_cut_transition(&self, old: &str, new: &str) -> rusqlite::Result<()> {
-        self.tx.execute("INSERT INTO harness_runner_transition(session_ref,old_lineage,new_lineage,prefix_count) VALUES (?1,?2,?3,0)", params![self.session_ref,old,new])?;
-        Ok(())
-    }
-
-    pub(crate) fn discard_prepared_lineage(&self, lineage: &str) -> rusqlite::Result<()> {
-        let active = self
-            .session::<Value>()?
-            .is_some_and(|session| session["lineage"] == lineage);
-        if active {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-        for table in [
-            "harness_runner_entry",
-            "harness_runner_entry_media",
-            "harness_runner_media",
-            "harness_runner_entry_part",
-            "harness_runner_lineage",
-            "harness_runner_run_summary",
-            "harness_runner_entry_fact",
-            "harness_runner_window_tag",
-            "harness_runner_window",
-        ] {
-            self.tx.execute(
-                &format!("DELETE FROM {table} WHERE session_ref=?1 AND lineage=?2"),
-                params![self.session_ref, lineage],
-            )?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn cut_part_state(&self, old: &str, new: &str) -> rusqlite::Result<()> {
-        self.tx.execute("DELETE FROM runner_compaction_strip WHERE session=?1 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1 AND e.lineage=?2 AND e.mid=runner_compaction_strip.mid)",params![self.session_ref,new])?;
-        self.tx.execute("INSERT INTO runner_compaction_part_map VALUES (?1,?2,?3,'[]') ON CONFLICT(session) DO UPDATE SET old_lineage=excluded.old_lineage,lineage=excluded.lineage,mapping=excluded.mapping",params![self.session_ref,old,new])?;
-        Ok(())
-    }
-
-    pub(crate) fn copy_lineage_tail(&self, old: &str, new: &str) -> rusqlite::Result<()> {
-        let from = self.entry_catalog(new)?.entry_count;
-        let end = self.entry_catalog(old)?.entry_count;
-        if from == end {
-            return Ok(());
-        }
-        self.tx.execute("INSERT INTO harness_runner_entry (session_ref,lineage,ordinal,mid,written_at,role,parent_mid,origin,host_semantic_digest,entry_digest,run_id,delivered_as,anchor_mid,tag_rendered,raw_bytes,raw) SELECT session_ref,?3,ordinal,mid,written_at,role,parent_mid,origin,host_semantic_digest,entry_digest,run_id,delivered_as,anchor_mid,tag_rendered,raw_bytes,raw FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?4", params![self.session_ref,old,new,from])?;
-        self.tx.execute("INSERT INTO harness_runner_entry_media (session_ref,lineage,ordinal,digest,parts,payloads) SELECT session_ref,?3,ordinal,digest,parts,payloads FROM harness_runner_entry_media WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?4", params![self.session_ref,old,new,from])?;
-        self.tx.execute("INSERT INTO harness_runner_media SELECT p.session_ref,?3,p.sha256,p.mid,p.path,p.mime,p.size FROM harness_runner_media p JOIN harness_runner_entry e ON e.session_ref=p.session_ref AND e.lineage=p.lineage AND e.mid=p.mid WHERE p.session_ref=?1 AND p.lineage=?2 AND e.ordinal>=?4", params![self.session_ref,old,new,from])?;
-        self.tx.execute("INSERT INTO harness_runner_entry_part SELECT p.session_ref,?3,p.mid,p.wire_part,p.native_id,p.native_position,p.content_digest FROM harness_runner_entry_part p JOIN harness_runner_entry e ON e.session_ref=p.session_ref AND e.lineage=p.lineage AND e.mid=p.mid WHERE p.session_ref=?1 AND p.lineage=?2 AND e.ordinal>=?4", params![self.session_ref,old,new,from])?;
-        self.tx.execute("INSERT INTO harness_runner_entry_fact SELECT session_ref,?3,ordinal,mid,parts,chars_through,model_user,marker_user,path_entry,reading,overflow,turn_user,facts FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?4", params![self.session_ref,old,new,from])?;
-        self.tx.execute("INSERT INTO harness_runner_window_tag SELECT p.session_ref,?3,p.mid,p.part_id,p.n FROM harness_runner_window_tag p JOIN harness_runner_entry e ON e.session_ref=p.session_ref AND e.lineage=p.lineage AND e.mid=p.mid WHERE p.session_ref=?1 AND p.lineage=?2 AND e.ordinal>=?4", params![self.session_ref,old,new,from])?;
-        self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=NULL,last_mid=(SELECT last_mid FROM harness_runner_lineage WHERE session_ref=?1 AND lineage=?4),last_assistant_ordinal=(SELECT last_assistant_ordinal FROM harness_runner_lineage WHERE session_ref=?1 AND lineage=?4),latest_attributed_run=(SELECT latest_attributed_run FROM harness_runner_lineage WHERE session_ref=?1 AND lineage=?4) WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,new,end,old])?;
-        self.tx.execute("UPDATE harness_runner_window SET row_count=row_count+(SELECT COUNT(*) FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?4) WHERE session_ref=?1 AND lineage=?3", params![self.session_ref,old,new,from])?;
         Ok(())
     }
 

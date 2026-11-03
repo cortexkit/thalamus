@@ -1189,7 +1189,6 @@ async fn session_read_page_visits_only_served_entries() {
 
     // A byte cap stops the page after a few entries: one more entry is read to learn it
     // does not fit, and nothing after it.
-    let lineage = current(&f).lineage;
     let capped = page(
         &f,
         ReadMode::After {

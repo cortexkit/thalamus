@@ -607,18 +607,14 @@ impl Runner {
         )?;
         if let Some(session) = record.as_ref().filter(|s| s.expired_at.is_none()) {
             if let Some(host) = &session.host {
-                let ceiling = match self
+                let ceiling = self
                     .session_io_host(
                         &session_ref,
                         &mut _guard,
                         self.host_for(session)?
                             .context_ceiling(&session.key, &host.id),
                     )
-                    .await?
-                {
-                    Some(detail) => Some(detail),
-                    None => None,
-                };
+                    .await?;
                 if let Some(detail) = ceiling {
                     return Err(Refusal::new(
                         errors::CONTEXT_CEILING,
@@ -1089,8 +1085,8 @@ impl Runner {
         };
         if head.is_some() {
             // Host start applies the plan and starts the host; it writes no message and
-            // starts no run. Setup runs now, so the head's first model call finds it.
-            let mut session = session;
+            // starts no run.
+            let session = session;
             let now = self.now();
             self.store.write(session_ref, |tx| {
                 tx.activate_setup_lifetime(&session.lineage)?;

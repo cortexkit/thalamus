@@ -56,7 +56,7 @@ fn capture(f: &Fixture, session: &SessionRecord) -> String {
         .store
         .write(&reference, |tx| {
             insert(tx, session, &output())?;
-            tx.capture_output_ref_request(session, "source")?;
+            tx.capture_output_ref_request(session)?;
             let request = tx.output_ref_request("")?.unwrap();
             Ok(request
                 .numbers
@@ -92,7 +92,7 @@ async fn resolve_at_step_keeps_writing_numbering_and_never_later() {
         .store
         .write(&key, |tx| {
             tx.cut_numbering_anchor(100)?;
-            tx.capture_output_ref_request(&session, "source")?;
+            tx.capture_output_ref_request(&session)?;
             let message = reply(&format!("$$tc({number})"));
             insert(tx, &session, &message)?;
             super::super::output_refs::record(tx, &session, &message)
@@ -128,7 +128,7 @@ async fn resolve_at_step_keeps_writing_numbering_and_never_later() {
         .store
         .write(&key, |tx| {
             tx.cut_numbering_anchor(200)?;
-            tx.capture_output_ref_request(&session, "reply")
+            tx.capture_output_ref_request(&session)
         })
         .unwrap();
     assert_eq!(
@@ -363,7 +363,7 @@ async fn plan_call_slots_freeze_before_the_message_finishes() {
         .store
         .write(&key, |tx| {
             tx.cut_numbering_anchor(100)?;
-            tx.capture_output_ref_request(&session, "source")?;
+            tx.capture_output_ref_request(&session)?;
             insert(tx, &session, &live)?;
             super::super::output_refs::record(tx, &session, &live)
         })
@@ -391,7 +391,7 @@ async fn an_image_only_tool_output_reads_the_stored_image_bytes() {
         .store
         .write(&key, |tx| {
             insert(tx, &session, &source)?;
-            tx.capture_output_ref_request(&session, "source")?;
+            tx.capture_output_ref_request(&session)?;
             let request = tx.output_ref_request("")?.unwrap();
             let number = request
                 .numbers
@@ -436,7 +436,7 @@ async fn repeated_snapshots_count_toward_the_set_budget_even_when_deduplicated()
         .store
         .write(&key, |tx| {
             insert(tx, &session, &source)?;
-            tx.capture_output_ref_request(&session, "source")?;
+            tx.capture_output_ref_request(&session)?;
             let request = tx.output_ref_request("")?.unwrap();
             let number = request
                 .numbers
@@ -497,7 +497,7 @@ async fn raw_snapshot_bytes_and_read_bounds_survive_a_cut() {
             .store
             .write(&key, |tx| {
                 insert(tx, &session, &source)?;
-                tx.capture_output_ref_request(&session, "source")?;
+                tx.capture_output_ref_request(&session)?;
                 let request = tx.output_ref_request("")?.unwrap();
                 let number = request
                     .numbers

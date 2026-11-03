@@ -226,14 +226,6 @@ impl Tx<'_> {
         self.put_session_kind(record, now, false)
     }
 
-    pub(crate) fn put_cut_session<T: Serialize>(
-        &self,
-        record: &T,
-        now: u64,
-    ) -> rusqlite::Result<()> {
-        self.put_session_kind(record, now, true)
-    }
-
     fn put_session_kind<T: Serialize>(
         &self,
         record: &T,

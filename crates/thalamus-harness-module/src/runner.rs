@@ -767,15 +767,6 @@ pub(crate) struct SessionRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) step_items: Vec<step_transform::StepItem>,
 }
-impl SessionRecord {
-    fn project_id(&self) -> Option<&str> {
-        self.launch
-            .scope
-            .as_ref()
-            .and_then(|scope| scope.project_id.as_deref())
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SendState {
@@ -888,7 +879,6 @@ pub struct Runner {
     billing: std::sync::RwLock<Option<Arc<billing::Billing>>>,
     locks: Mutex<BTreeMap<String, Arc<session_lock::SessionMutex>>>,
     send_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    setup_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     observation_errors: Mutex<BTreeMap<String, String>>,
     resync_windows: Mutex<BTreeMap<String, lineage::ResyncWindow>>,
     wake: Arc<tokio::sync::Notify>,
@@ -1108,7 +1098,6 @@ impl Runner {
             billing: std::sync::RwLock::new(None),
             locks: Mutex::new(BTreeMap::new()),
             send_gates: Mutex::new(BTreeMap::new()),
-            setup_gates: Mutex::new(BTreeMap::new()),
             observation_errors: Mutex::new(BTreeMap::new()),
             model_inputs: Mutex::new(BTreeMap::new()),
             model_limits: Mutex::new(BTreeMap::new()),
@@ -1197,16 +1186,6 @@ impl Runner {
         gate.lock_owned().await
     }
 
-    async fn setup_gate(&self, reference: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let gate = self
-            .setup_gates
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(reference.to_owned())
-            .or_default()
-            .clone();
-        gate.lock_owned().await
-    }
     /// One session's mutations run one at a time.
     #[track_caller]
     fn lock(
@@ -1221,17 +1200,6 @@ impl Runner {
             .or_insert_with(|| Arc::new(session_lock::SessionMutex::new(session_ref)))
             .clone();
         lock.lock(std::panic::Location::caller())
-    }
-
-    #[track_caller]
-    fn try_lock(&self, session_ref: &str) -> Option<session_lock::SessionGuard> {
-        self.locks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(session_ref.to_owned())
-            .or_insert_with(|| Arc::new(session_lock::SessionMutex::new(session_ref)))
-            .clone()
-            .try_lock(std::panic::Location::caller())
     }
 
     /// Serve one request. The reply is JSON text, so host message bodies pass through

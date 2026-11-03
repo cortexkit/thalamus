@@ -11,24 +11,7 @@ use crate::compaction::opencode::{
     message_facts, part_shapes, MessageFacts, Overflow, PartShapes, RunFold,
 };
 
-/// Facts about the first entries of a lineage, each as the slice function named on it
-/// would answer over those entries.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LineageFacts {
-    /// The newest user message that names its model (`opencode::model_of`).
-    pub model: Option<(String, String)>,
-    /// The newest step's four usage counts (`opencode::last_usage`).
-    pub usage: Option<(u64, u64, u64, u64)>,
-    /// The newest measured request, as `(ordinal, tokens)` (`opencode::measured_input`).
-    pub reading: Option<(u64, u64)>,
-    /// The newest provider overflow refusal and its ordinal.
-    pub overflow: Option<(u64, Overflow)>,
-    /// The entries' size in characters.
-    pub chars: u64,
-}
-
-/// Facts folded entry by entry: what the store keeps beside each entry so a reader can
-/// answer [`LineageFacts`] for any prefix from one row.
+/// Facts folded entry by entry: what the store keeps beside each entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Folded {
     /// The characters of the entries through this one.
@@ -58,24 +41,6 @@ impl Folded {
             turn_user: newest(own.run.starts, base.turn_user),
         }
     }
-}
-
-/// Facts about the first entries of a lineage, read from the newest of their rows.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StoredFacts {
-    pub facts: LineageFacts,
-    /// The newest user message that starts a new run: every entry before it belongs to
-    /// a run that has ended.
-    pub turn_user: Option<u64>,
-    /// Whether the newest entry completes its own turn.
-    pub settled: bool,
-    /// The newest assistant entry when only user messages follow it and the next
-    /// request carries its tool call forward (`RunFold::pair`).
-    pub pair: Option<u64>,
-    /// The newest user message with a `model` object, and the newest message with a
-    /// working path: what a native marker is attributed to.
-    pub marker_user: Option<u64>,
-    pub path: Option<u64>,
 }
 
 fn text<T: serde::Serialize>(value: &T) -> rusqlite::Result<String> {
@@ -302,111 +267,6 @@ impl Tx<'_> {
         }
     }
 
-    /// Facts about the first `count` entries of `lineage`, from at most four rows and
-    /// no transcript body.
-    pub(crate) fn compaction_facts(
-        &self,
-        lineage: &str,
-        count: u64,
-    ) -> rusqlite::Result<StoredFacts> {
-        let Some(last) = count.checked_sub(1) else {
-            return Ok(StoredFacts::default());
-        };
-        let (folded, own) = self
-            .fact_row(lineage, last)?
-            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        let own_at = |ordinal: Option<u64>| -> rusqlite::Result<Option<(u64, MessageFacts)>> {
-            let Some(ordinal) = ordinal else {
-                return Ok(None);
-            };
-            if ordinal == last {
-                return Ok(Some((ordinal, own.clone())));
-            }
-            Ok(self
-                .fact_row(lineage, ordinal)?
-                .map(|(_, own)| (ordinal, own)))
-        };
-        let model = own_at(folded.model_user)?.and_then(|(_, own)| own.model);
-        let reading = own_at(folded.reading)?;
-        // Input estimates ignore responses with missing or zero input-side counts, but a notice
-        // must still use the newest assistant response rather than an older measured one.
-        let newest_assistant = self
-            .tx
-            .query_row(
-                "SELECT ordinal FROM harness_runner_entry
-                 WHERE session_ref=?1 AND lineage=?2 AND role='assistant' AND ordinal < ?3
-                 ORDER BY ordinal DESC LIMIT 1",
-                params![self.session_ref, lineage, count],
-                |row| row.get::<_, u64>(0),
-            )
-            .optional()?;
-        let usage = own_at(newest_assistant)?.and_then(|(_, own)| own.usage);
-        let overflow = own_at(folded.overflow)?
-            .and_then(|(ordinal, own)| own.overflow.map(|overflow| (ordinal, overflow)));
-        Ok(StoredFacts {
-            facts: LineageFacts {
-                model,
-                usage,
-                reading: reading
-                    .and_then(|(ordinal, own)| own.reading.map(|tokens| (ordinal, tokens))),
-                overflow,
-                chars: folded.chars_through,
-            },
-            turn_user: folded.turn_user,
-            settled: own.settled,
-            pair: own.run.pair,
-            marker_user: folded.marker_user,
-            path: folded.path,
-        })
-    }
-
-    /// The characters of ordinals `0..=ordinal`.
-    pub(crate) fn chars_through(
-        &self,
-        lineage: &str,
-        ordinal: u64,
-    ) -> rusqlite::Result<Option<u64>> {
-        self.tx
-            .query_row(
-                "SELECT chars_through FROM harness_runner_entry_fact
-                 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
-                params![self.session_ref, lineage, ordinal],
-                |r| r.get(0),
-            )
-            .optional()
-    }
-
-    /// The ordinal and part shapes of each message in `mids` that `lineage` holds below
-    /// `count`, through the message-id index of the fact rows; no body is read.
-    pub(crate) fn part_shapes_of(
-        &self,
-        lineage: &str,
-        mids: &[&str],
-        count: u64,
-    ) -> rusqlite::Result<Vec<(String, u64, PartShapes)>> {
-        let mut found = Vec::new();
-        for chunk in mids.chunks(256) {
-            let marks = (0..chunk.len())
-                .map(|n| format!("?{}", n + 4))
-                .collect::<Vec<_>>()
-                .join(",");
-            let mut statement = self.tx.prepare(&format!(
-                "SELECT mid, ordinal, parts FROM harness_runner_entry_fact
-                 WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3 AND mid IN ({marks})"
-            ))?;
-            let mut values: Vec<&dyn rusqlite::ToSql> = vec![&self.session_ref, &lineage, &count];
-            for mid in chunk {
-                values.push(mid);
-            }
-            let mut rows = statement.query(rusqlite::params_from_iter(values))?;
-            while let Some(row) = rows.next()? {
-                let parts: String = row.get(2)?;
-                found.push((row.get(0)?, row.get(1)?, parse(&parts)?));
-            }
-        }
-        Ok(found)
-    }
-
     /// The message id at `ordinal`, from the entry's index columns; no body is read.
     pub(crate) fn entry_mid(
         &self,
@@ -418,73 +278,6 @@ impl Tx<'_> {
                 "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
                 params![self.session_ref, lineage, ordinal],
                 |r| r.get(0),
-            )
-            .optional()
-    }
-
-    /// The entries at ordinals `from..to`, bodies included.
-    pub(crate) fn entry_range(
-        &self,
-        lineage: &str,
-        from: u64,
-        to: u64,
-    ) -> rusqlite::Result<Vec<Entry>> {
-        if from >= to {
-            return Ok(Vec::new());
-        }
-        let mut statement = self.tx.prepare(&format!(
-            "SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
-             AND ordinal>=?3 AND ordinal<?4 ORDER BY ordinal"
-        ))?;
-        let entries: Vec<Entry> = statement
-            .query_map(params![self.session_ref, lineage, from, to], extract)?
-            .collect::<rusqlite::Result<_>>()?;
-        let entries = self.hydrate(entries)?;
-        let catalog = self.entry_catalog(lineage)?;
-        let retained = self.window_len(lineage)?;
-        let dense = retained == catalog.entry_count - catalog.first_ordinal;
-        if dense
-            && (entries
-                .iter()
-                .enumerate()
-                .any(|(at, entry)| entry.ordinal != from + at as u64)
-                || entries.len() as u64 != to - from)
-            || from == catalog.first_ordinal
-                && to == catalog.entry_count
-                && entries.len() as u64 != retained
-        {
-            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
-                EntryError::Invalid("entry catalog is not contiguous"),
-            )));
-        }
-        Ok(entries)
-    }
-
-    /// Every entry before `count`, for a deliberate rebuild: counted apart from the
-    /// bounded reads so a test can tell an expected rebuild from an accidental one.
-    pub(crate) fn rebuild_entries(
-        &self,
-        lineage: &str,
-        count: u64,
-    ) -> rusqlite::Result<Vec<Entry>> {
-        let entries = self.entry_range(lineage, self.window_first(lineage)?, count)?;
-        #[cfg(test)]
-        visit(|v| v.rebuild_rows += entries.len());
-        Ok(entries)
-    }
-
-    /// The lineage `lineage` replaced, while the move is not recorded complete, and how
-    /// many leading entries the two share unchanged.
-    pub(crate) fn pending_transition_prefix(
-        &self,
-        lineage: &str,
-    ) -> rusqlite::Result<Option<(String, u64)>> {
-        self.tx
-            .query_row(
-                "SELECT old_lineage, prefix_count FROM harness_runner_transition
-                 WHERE session_ref=?1 AND new_lineage=?2 AND completed=0",
-                params![self.session_ref, lineage],
-                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
     }

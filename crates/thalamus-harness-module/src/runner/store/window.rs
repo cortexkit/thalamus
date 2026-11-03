@@ -123,21 +123,6 @@ impl Tx<'_> {
         )
     }
 
-    pub(crate) fn window_writers(
-        &self,
-        lineage: &str,
-    ) -> rusqlite::Result<Vec<(u64, String, bool)>> {
-        self.tx.prepare("SELECT ordinal,mid,tag_rendered FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal")?.query_map(params![self.session_ref,lineage],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?.collect()
-    }
-
-    pub(crate) fn ordinal_at_index(
-        &self,
-        lineage: &str,
-        index: usize,
-    ) -> rusqlite::Result<Option<u64>> {
-        self.tx.query_row("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal LIMIT 1 OFFSET ?3", params![self.session_ref,lineage,index], |row| row.get(0)).optional()
-    }
-
     pub(crate) fn message_assignment(&self, mid: &str) -> rusqlite::Result<Option<Assigned>> {
         self.tx.query_row("SELECT ordinal,written_at FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2", params![self.session_ref,mid], |r| Ok(Assigned { mid: mid.to_owned(), ordinal: r.get(0)?, written_at: r.get(1)? })).optional()
     }
@@ -209,12 +194,6 @@ impl Tx<'_> {
         let mut state = self.lineage_transport(lineage)?;
         state["adoption"] = serde_json::json!({"lineage": lineage, "cut": adoption});
         self.put_transport(&state).map(drop)
-    }
-
-    /// Whether the plugin has told the module where a head's window starts: the key on
-    /// its first window message, or that it has none (`window_marker` on open).
-    pub(crate) fn anchor_checked(&self, lineage: &str) -> rusqlite::Result<bool> {
-        Ok(self.transport()?.1["anchor_checked"] == lineage)
     }
 
     pub(crate) fn set_anchor_checked(&self, lineage: &str) -> rusqlite::Result<()> {
@@ -484,37 +463,6 @@ impl Tx<'_> {
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
         })
         .transpose()
-    }
-
-    pub(crate) fn put_prepared_cut<T: Serialize>(&self, prepared: &T) -> rusqlite::Result<()> {
-        let raw = serde_json::to_string(prepared)
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        self.tx.execute("INSERT INTO harness_runner_resync VALUES (?1,?2) ON CONFLICT(session_ref) DO UPDATE SET record=excluded.record", params![self.session_ref,raw])?;
-        Ok(())
-    }
-
-    pub(crate) fn clear_prepared_cut(&self) -> rusqlite::Result<()> {
-        self.tx.execute(
-            "DELETE FROM harness_runner_resync WHERE session_ref=?1",
-            [self.session_ref],
-        )?;
-        Ok(())
-    }
-
-    /// The session's tag checkpoint, read in this transaction together with the lineage
-    /// it belongs to. A cut commits both at once.
-    pub(crate) fn tag_checkpoint(
-        &self,
-        tags: &thalamus_runner_core::TagStore,
-    ) -> rusqlite::Result<u64> {
-        let anchor = tags
-            .anchor_on(self.tx, self.session_ref)?
-            .map_err(|error| {
-                tracing::warn!(target: "runner", %error, "tag anchor unreadable");
-                rusqlite::Error::InvalidQuery
-            })?;
-        let thalamus_runner_core::computed::AnchorSource::Stored { checkpoint, .. } = anchor;
-        Ok(checkpoint)
     }
 
     pub(crate) fn cut_numbering_anchor(&self, checkpoint: u64) -> rusqlite::Result<()> {
@@ -860,24 +808,6 @@ mod tests {
             .snapshot(&s.key, |tx| tx.message_assignment("m0"))
             .unwrap()
             .is_some());
-    }
-
-    fn prompt(mid: &str, model: &str) -> Value {
-        json!({"info":{"id":mid,"role":"user","model":{"providerID":"anthropic","modelID":model}},"parts":[{"id":format!("p-{mid}"),"type":"text","text":"prompt"}]})
-    }
-
-    fn tool_step(mid: &str, finish: Option<&str>, status: &str, error: Option<&str>) -> Value {
-        let mut m = json!({"info":{"id":mid,"role":"assistant","time":{"completed":2}},"parts":[
-            {"id":format!("r-{mid}"),"type":"reasoning","text":"plan","metadata":{"anthropic":{"signature":"sig"}}},
-            {"id":format!("t-{mid}"),"type":"tool","callID":"call","tool":"read","state":{"status":status,"input":{},"output":"out","error":"aborted","metadata":{"interrupted":status=="error"}}}
-        ]});
-        if let Some(finish) = finish {
-            m["info"]["finish"] = json!(finish);
-        }
-        if let Some(error) = error {
-            m["info"]["error"] = json!({"name":error});
-        }
-        m
     }
 
     #[tokio::test]

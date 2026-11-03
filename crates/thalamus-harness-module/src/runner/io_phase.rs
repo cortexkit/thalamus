@@ -30,7 +30,7 @@ pub(super) fn stale(error: &crate::Error) -> bool {
 
 impl Runner {
     fn io_version(&self, reference: &str) -> Result<Version, crate::Error> {
-        let (session, transport, entries, retired) = self.store.snapshot(reference, |tx| {
+        let (session, transport, entries, _) = self.store.snapshot(reference, |tx| {
             let row = tx.session::<Value>()?.unwrap_or(Value::Null);
             let retired = !row["expired_at"].is_null();
             // A retained tombstone names the erased lineage until fresh admission.

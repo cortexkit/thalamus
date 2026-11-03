@@ -206,18 +206,6 @@ fn items(
     Ok(out)
 }
 
-/// The tool list each provider offers under `plan`'s composition, for a caller that
-/// answers a head's admission from the plan alone (the offline moved-session export).
-pub(crate) fn composed_tools_by_provider(
-    plan: &Map<String, Value>,
-) -> Result<BTreeMap<String, Tools>, Refusal> {
-    let composition = plan
-        .get("composition")
-        .and_then(Value::as_object)
-        .ok_or_else(|| invalid("plan.composition"))?;
-    composed(composition)
-}
-
 /// The composition's tool list for each provider, after checking it is in canonical
 /// order (providers by id, tools by name, each tool's capabilities, all bytewise and
 /// without repeats).

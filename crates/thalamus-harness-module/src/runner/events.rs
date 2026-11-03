@@ -473,7 +473,7 @@ impl Runner {
             tracing::warn!(target:"runner", error=%error, "pending native prefix could not be drained");
         }
         match self.observe_inner(session_ref, false, guard).await {
-            Ok(host_state) => {
+            Ok(_) => {
                 if let Ok(Some(error)) = self.store.read(session_ref, |tx| {
                     Ok(tx.transport()?.1["ingest_error"]
                         .as_str()
@@ -1065,18 +1065,14 @@ impl Runner {
         let mut changed_sends = Vec::new();
         let mut changed_runs = BTreeSet::new();
         let now = self.now();
-        let ceiling = match self
+        let ceiling = self
             .session_io(
                 session_ref,
                 guard,
                 self.host_for(&session)?
                     .context_ceiling(&session.key, &host.id),
             )
-            .await?
-        {
-            Some(ceiling) => Some(ceiling),
-            None => None,
-        };
+            .await?;
         // A prompt the idle host refused before its first model step (an unknown model,
         // say) has no answer to end its run, so the host's own report ends it.
         let refused = if state == host::HostState::Idle {

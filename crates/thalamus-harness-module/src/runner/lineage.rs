@@ -1,7 +1,7 @@
 //! Exceptional window replacement uses only the array supplied by the plugin.
 use super::*;
 use crate::bridge::shim_v4::{Assigned, Batch, BatchAck};
-use store::window::{CutHead, WindowCut};
+use store::window::WindowCut;
 
 use super::window::unreadable;
 

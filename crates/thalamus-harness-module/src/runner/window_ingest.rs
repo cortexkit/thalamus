@@ -623,7 +623,7 @@ impl Runner {
                                 }
                             }
                             if let Some((_, through)) = preceding {
-                                tx.capture_output_ref_request(&session, through)?;
+                                tx.capture_output_ref_request(&session)?;
                             }
                         }
                         super::output_refs::record(tx, &session, &message.message)?;
@@ -638,7 +638,7 @@ impl Runner {
                     .rev()
                     .find_map(|step| step.included_through_mid.as_deref())
                 {
-                    tx.capture_output_ref_request(&session, through)?;
+                    tx.capture_output_ref_request(&session)?;
                 }
                 for live in batch.steps.iter().filter_map(|step| step.live.as_ref()) {
                     let Some(mid) = live["info"]["id"].as_str() else {
