@@ -42,7 +42,7 @@ fn cut_through(view: &cortexkit_role_compaction::view::View) -> Option<&String> 
     })
 }
 
-/// The numbering checkpoint of a marker at a cut through message `through` (T2): the
+/// The numbering checkpoint of a marker at a cut through message `through`: the
 /// highest number on `entries` up to and including that message, 0 when none is
 /// numbered. `None` when the message isn't among `entries`.
 fn checkpoint_through(entries: &[Entry], through: &str) -> Option<u64> {
@@ -246,7 +246,7 @@ impl Compaction {
         Ok(outcome)
     }
 
-    /// The host compaction marker for the applied view's cut (M1). `markers` are the ids
+    /// The host compaction marker for the applied view's cut. `markers` are the ids
     /// of the compaction marker messages in the host's transcript: a marker the host was
     /// asked for and that is now there is recorded written, and the next notice reports
     /// it. Returns the marker to ask the host for now: when the applied view has a cut no

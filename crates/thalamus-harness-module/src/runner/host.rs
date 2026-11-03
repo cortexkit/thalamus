@@ -131,7 +131,7 @@ pub trait Host: Send + Sync {
         false
     }
     /// Ask the host to write its own compaction marker for the session as message `id`,
-    /// at the session's tail once it is idle (`cortexkit-role-compaction` M1). The host
+    /// at the session's tail once it is idle (`cortexkit-role-compaction`). The host
     /// asks the runner for the marker's text when it writes it.
     async fn place_marker(
         &self,

@@ -194,7 +194,7 @@ impl Runner {
         let compaction = self
             .compaction()
             .expect("checked by implements_compaction_for");
-        // The host's own compaction marker for the applied view's cut (M1): recorded once
+        // The host's own compaction marker for the applied view's cut: recorded once
         // it's in the transcript, so this notice reports it, and asked for when due.
         let markers: Vec<String> = rows
             .iter()
@@ -235,7 +235,7 @@ impl Runner {
     }
 
     /// The text and checkpoint of the compaction marker the session's host is writing:
-    /// the one the runner asked for (M1). `None` when it asked for none, so the host
+    /// the one the runner asked for. `None` when it asked for none, so the host
     /// writes no compaction of its own.
     pub(crate) fn compaction_marker(&self, session_ref: &str) -> Result<Option<Value>, Refusal> {
         let Some(session) = self.session(session_ref)? else {
