@@ -827,6 +827,33 @@ impl Runner {
                 ));
             }
         }
+        // Only a plain scope's owner may create a session under it (llm-runner 0.8.2).
+        // This runner admits no creation from a flow or run scope, which the contract
+        // lets a runner refuse, so it never freezes a sender.
+        if let Some(stamp) = &binding.stamp {
+            use cortexkit_role_llm_runner::scope_admission::{check_start, ScopeKind, StartPolicy};
+            let attributes = &stamp.attributes;
+            let kind = match (attributes.flow_id.as_deref(), attributes.run_id.as_deref()) {
+                (Some(flow_id), _) => ScopeKind::Flow { flow_id },
+                (None, Some(run_id)) => ScopeKind::Run { run_id },
+                (None, None) => ScopeKind::Plain,
+            };
+            let key = |principal: &Principal| serde_json::to_string(principal).unwrap_or_default();
+            let opener = binding.principal.as_ref().map(key).unwrap_or_default();
+            if let Err((code, field)) = check_start(
+                &key(&stamp.owner),
+                &opener,
+                kind,
+                attributes.agent_id.as_deref(),
+                StartPolicy::new(false, false),
+            ) {
+                return Err(Refusal::new(
+                    code,
+                    "only the scope's owner may start a session under it",
+                    field.map(|field| json!({"field": field})),
+                ));
+            }
+        }
         let scope = binding.stamp.as_ref().map(|stamp| SessionScope {
             owner: stamp.owner.clone(),
             scope_ref: stamp.scope_ref.clone(),

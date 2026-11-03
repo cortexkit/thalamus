@@ -266,13 +266,11 @@ async fn owners_keep_every_served_session_operation() {
     let h = compaction_tests::hosted();
     let mut first = send("hello there", "first");
     first["plan"] = compaction_tests::plan();
-    let reply =
-        h.f.call(&binding_as("broca"), "session.send", first)
-            .await
-            .unwrap();
+    let reply = h.f.call(&owner(), "session.send", first).await.unwrap();
     h.f.host
         .answer(&h.f.host.only(), "general kenobi", Some("call_1"));
-    for module in ["broca", "prefrontal-core"] {
+    // The scope's owner started the session, so it alone is its owner.
+    for module in ["prefrontal-core"] {
         let mut binding = binding_as(module);
         binding.stamp = None;
         for (method, params) in [
@@ -286,13 +284,9 @@ async fn owners_keep_every_served_session_operation() {
             ("session.retract", json!({"submission_id": "not-pending"})),
             ("run.cancel", json!({"run_id": reply["run_id"]})),
         ] {
-            let result = h.f.call(&binding, method, params).await;
-            // Status IDs remain sender-namespaced even for the scope owner.
-            if method == "send.status" && module == "prefrontal-core" {
-                assert_eq!(result.unwrap_err().code, errors::UNKNOWN_SEND);
-            } else {
-                result.unwrap_or_else(|error| panic!("owner refused on {method}: {error:?}"));
-            }
+            h.f.call(&binding, method, params)
+                .await
+                .unwrap_or_else(|error| panic!("owner refused on {method}: {error:?}"));
         }
         assert!(h
             .f
@@ -504,7 +498,7 @@ async fn a_plan_named_sender_reads_the_head_and_no_history() {
 #[tokio::test]
 async fn the_compaction_provider_reads_a_session_whose_recovery_is_pending() {
     let h = compaction_tests::hosted();
-    let carrier = binding_as("broca");
+    let carrier = owner();
     let mut first = send("owner prompt", "first");
     first["plan"] = compaction_tests::plan();
     h.f.call(&carrier, "session.send", first).await.unwrap();
@@ -528,7 +522,7 @@ async fn the_compaction_provider_reads_a_session_whose_recovery_is_pending() {
 #[tokio::test]
 async fn admission_projects_only_owner_senders_and_provider_from_stored_records() {
     let h = compaction_tests::hosted();
-    let carrier = binding_as("broca");
+    let carrier = owner();
     let mut first = send("owner prompt", "first");
     first["plan"] = compaction_tests::plan();
     first["plan"]["senders"] = json!([{"module": "aft", "idle_start": true}]);
@@ -552,7 +546,7 @@ async fn admission_projects_only_owner_senders_and_provider_from_stored_records(
             .snapshot(&session_ref, |tx| tx.admission())
             .expect("admission must not decode history")
             .unwrap();
-    assert_eq!(admission.owner.principal, principal("broca"));
+    assert_eq!(admission.owner.principal, principal("prefrontal-core"));
     assert_eq!(
         admission.owner.scope_owner,
         Some(principal("prefrontal-core"))
@@ -595,7 +589,7 @@ async fn admission_projects_only_owner_senders_and_provider_from_stored_records(
             .snapshot(&session_ref, |tx| tx.admission())
             .unwrap()
             .unwrap();
-    assert_eq!(admission.owner.principal, principal("broca"));
+    assert_eq!(admission.owner.principal, principal("prefrontal-core"));
     assert!(admission.senders.is_empty());
     assert!(admission.provider.is_none());
     assert_eq!(
@@ -628,7 +622,7 @@ async fn admission_projects_only_owner_senders_and_provider_from_stored_records(
 #[tokio::test]
 async fn role_replies_leave_the_module_wrapped_in_one_result_member() {
     let h = compaction_tests::hosted();
-    let owner = binding_as("broca");
+    let owner = owner();
     let answer = |method: &'static str, params: Value| {
         let body = json!({"method": method, "params": params}).to_string();
         let runner = h.f.runner.clone();

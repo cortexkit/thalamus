@@ -1020,12 +1020,19 @@ async fn only_an_attested_owner_sends_and_reads_the_baseline() {
         .unwrap_err();
     assert_eq!(error.code, "scope_owner_mismatch");
     assert_eq!(f.sessions_written(), 0);
-    // A carrier admits the session under core's scope: both are owners from then on.
-    let carrier = binding_as("broca");
-    f.call(&carrier, "session.send", send("hello", "a"))
+    // Only the scope's owner starts a session under it (llm-runner 0.8.2): a module
+    // carrying core's scope is refused, and core's own send starts it.
+    let error = f
+        .call(&binding_as("broca"), "session.send", send("hello", "a"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "scope_owner_mismatch");
+    assert_eq!(f.sessions_written(), 0);
+    let starter = owner();
+    f.call(&starter, "session.send", send("hello", "a"))
         .await
         .unwrap();
-    f.call(&carrier, "session.baseline", json!({}))
+    f.call(&starter, "session.baseline", json!({}))
         .await
         .unwrap();
     let before = f.sessions_written();
