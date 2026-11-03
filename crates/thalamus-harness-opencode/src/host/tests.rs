@@ -2366,7 +2366,7 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
     fs::write(
         &executable,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" \"$XDG_DATA_HOME\" \"$AUTH_ENROLLMENT\" \"$(cat \"$OPENCODE_CONFIG\")\" > {}\n[ \"$5\" = native-claude-vault ]\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" \"$XDG_DATA_HOME\" \"$AUTH_ENROLLMENT\" \"$(cat \"$OPENCODE_CONFIG\")\" > {}\n[ \"$5\" = native-claude-vault ] || {{ echo '│  ■  Approve vault access first'; exit 1; }}\n",
             seen.display()
         ),
     )
@@ -2389,8 +2389,8 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
     let seen_text = fs::read_to_string(&seen).unwrap();
     let lines: Vec<&str> = seen_text.lines().collect();
     assert_eq!(
-        lines[0],
-        "auth login anthropic --method native-claude-vault"
+        lines[0], "auth login anthropic --method native-claude-vault --standalone",
+        "the login runs on a private server that ends with it"
     );
     assert_eq!(lines[1], state_dir.join("data").display().to_string());
     assert_eq!(lines[2], "/enrolled.json");
@@ -2412,7 +2412,7 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
     assert!(login(&executable, &state_dir, &config).unwrap().is_empty());
     assert_eq!(
         fs::read_to_string(&seen).unwrap().lines().next().unwrap(),
-        "auth login openai --method native-claude-vault",
+        "auth login openai --method native-claude-vault --standalone",
         "only the added login runs"
     );
     config.logins.truncate(1);
@@ -2424,5 +2424,10 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
             failed[0].contains("login for anthropic with browser failed"),
             "{failed:?}"
         );
+        assert!(
+            failed[0].ends_with(": Approve vault access first"),
+            "a failure says what the login printed: {failed:?}"
+        );
+        assert!(!state_dir.join("login-output.txt").exists());
     }
 }

@@ -859,15 +859,34 @@ fn login(
         .map(|plugin| Ok(serde_json::json!(file_uri(&fs::canonicalize(plugin)?)?)))
         .collect::<Result<Vec<_>, HostError>>()?;
     let login_config = state_dir.join("login-opencode.json");
+    // Files these logins write are new each time: one an interrupted start left behind
+    // is removed first, since they are created only if absent.
+    let _ = fs::remove_file(&login_config);
     let mut file = private_file(&login_config)?;
     serde_json::to_writer(&mut file, &serde_json::json!({ "plugin": plugins }))
         .map_err(|e| HostError::Health(e.to_string()))?;
     file.sync_all()?;
     drop(file);
+    let output_file = state_dir.join("login-output.txt");
     for each in pending {
+        // `--standalone`: the login runs on a private server that ends with the command.
+        // Without it, OpenCode 2 runs the login through its background service, starting
+        // one on a fixed port if none answers: that service outlives the login, keeps
+        // the database open, and keeps serving the plugins it started with, so a plugin
+        // added later can never log in. (OpenCode 1 has no background service and ignores
+        // the flag.)
+        let _ = fs::remove_file(&output_file);
+        let output = private_file(&output_file)?;
         let mut command = std::process::Command::new(executable);
         command
-            .args(["auth", "login", &each.provider, "--method", &each.method])
+            .args([
+                "auth",
+                "login",
+                &each.provider,
+                "--method",
+                &each.method,
+                "--standalone",
+            ])
             .current_dir(state_dir)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -884,8 +903,8 @@ fn login(
             .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
             .envs(&config.env)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(output.try_clone()?)
+            .stderr(output);
         let mut child = command.spawn()?;
         let started = std::time::Instant::now();
         let status = loop {
@@ -899,18 +918,20 @@ fn login(
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        let said = login_output(&output_file);
+        let _ = fs::remove_file(&output_file);
         match status {
             Some(status) if status.success() => {}
             Some(status) => {
                 failed.push(format!(
-                    "login for {} with {} failed: {status}",
+                    "login for {} with {} failed: {status}: {said}",
                     each.provider, each.method
                 ));
                 continue;
             }
             None => {
                 failed.push(format!(
-                    "login for {} with {} did not finish",
+                    "login for {} with {} did not finish: {said}",
                     each.provider, each.method
                 ));
                 continue;
@@ -918,6 +939,7 @@ fn login(
         }
         done.push((each.provider.clone(), each.method.clone()));
         let staged = state_dir.join(format!("{LOGINS_DONE}.new"));
+        let _ = fs::remove_file(&staged);
         let mut file = private_file(&staged)?;
         serde_json::to_writer(&mut file, &done).map_err(|e| HostError::Health(e.to_string()))?;
         file.sync_all()?;
@@ -926,6 +948,30 @@ fn login(
     }
     fs::remove_file(&login_config)?;
     Ok(failed)
+}
+
+/// The end of what a login printed, as one line for the log: its last 600 bytes of
+/// text, with the drawing characters of OpenCode's prompts and line breaks folded into
+/// single spaces. The unattended vault logins print no secret: only which accounts
+/// they connect, or why they refused.
+fn login_output(path: &Path) -> String {
+    let text = fs::read(path).unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
+    let mut line = String::new();
+    for word in text
+        .split(|c: char| c.is_whitespace() || ('\u{2500}'..='\u{25ff}').contains(&c))
+        .filter(|word| !word.is_empty())
+    {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    let mut start = line.len().saturating_sub(600);
+    while !line.is_char_boundary(start) {
+        start += 1;
+    }
+    line[start..].to_owned()
 }
 
 struct ConnectionTask(tokio::task::JoinHandle<()>);
