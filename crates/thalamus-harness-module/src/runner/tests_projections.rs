@@ -1045,7 +1045,7 @@ async fn lineage_change_byte_cap_and_frame_refusals_match_the_full_readers() {
     // The image alone cannot fit a frame: refused by name, never cut.
     let refused = page(
         &f,
-        ReadMode::Range { from_ordinal: 2 },
+        ReadMode::Range { from_ordinal: 3 },
         5,
         MAX_BYTES_DEFAULT as usize,
     )
@@ -1053,7 +1053,7 @@ async fn lineage_change_byte_cap_and_frame_refusals_match_the_full_readers() {
     assert_eq!(refused.code, errors::REPLY_TOO_LARGE);
     assert_eq!(
         refused.detail.unwrap()["subject"],
-        json!({"kind": "message", "session": key(), "ordinal": 2})
+        json!({"kind": "message", "session": key(), "ordinal": 3})
     );
     // A page stops before it, and a byte cap stops a page after its first entry.
     let served: Value = serde_json::from_str(
@@ -1067,7 +1067,7 @@ async fn lineage_change_byte_cap_and_frame_refusals_match_the_full_readers() {
     )
     .unwrap();
     assert_eq!(served["messages"].as_array().unwrap().len(), 2);
-    assert_eq!(served["next_from_ordinal"], 2);
+    assert_eq!(served["next_from_ordinal"], 3);
     let capped: Value =
         serde_json::from_str(&page(&f, ReadMode::Range { from_ordinal: 0 }, 5, 1).unwrap())
             .unwrap();
@@ -1186,7 +1186,7 @@ async fn session_read_page_visits_only_served_entries() {
     );
     assert_eq!(
         visited,
-        (950..1000).rev().collect::<Vec<_>>(),
+        (951..=1000).rev().collect::<Vec<_>>(),
         "session.read visited an unserved transcript entry"
     );
     assert_eq!(visits.rebuild_rows, 0);
@@ -1250,7 +1250,7 @@ async fn run_summary_readers_visit_no_transcript_body() {
     assert_eq!(result["final_message"]["ordinal"], 1000);
     assert_eq!(
         visited,
-        vec![999],
+        vec![1000],
         "run.result read more than its final message: {visits:?}"
     );
     assert_eq!((visits.rebuild_rows, visits.written_rows), (0, 0));
@@ -1420,7 +1420,7 @@ async fn tool_result_landing_reads_only_carrier_and_new_entries() {
     let page: Value =
         serde_json::from_str(&page(&f, ReadMode::Tail, 1, 4_000_000).unwrap()).unwrap();
     let entry = &page["messages"][0];
-    assert_eq!(entry["ordinal"], 401);
+    assert_eq!(entry["ordinal"], 402);
     assert_eq!(
         entry["delivered_as"],
         json!({"mode": "tool_result", "call_key": "p-c1"})

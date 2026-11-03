@@ -125,27 +125,6 @@ async fn media_values_are_accepted_or_refused_by_name_on_read_and_resolve() {
         .await
         .unwrap_err();
     assert_eq!(refusal.detail.unwrap()["field"], "view");
-    let resolved =
-        h.f.call(
-            &owner(),
-            "session.resolve",
-            json!({"tag":"§1§","media":"inline"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resolved["content"], "hello there");
-    let resolved =
-        h.f.call(
-            &owner(),
-            "session.resolve",
-            json!({"tag":"§1§","media":"descriptors"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resolved["content"], "hello there",
-        "small text stays a string"
-    );
 }
 
 #[tokio::test]

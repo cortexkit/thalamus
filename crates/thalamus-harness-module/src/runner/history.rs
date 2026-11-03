@@ -736,14 +736,17 @@ mod tests {
             "an append moved the cursor"
         );
         let key = owner().session_ref().unwrap();
-        // A rewrite raises the history version; the restart drops the runner's cached
-        // session record, so the next read sees the raised version.
+        // A rewrite moves the session to a new line of the same entries, which raises
+        // its history version, and then changes one entry's stored checksum there. The
+        // restart drops the runner's cached session record.
         let rewrite = |f: &mut Fixture, sql: &str| {
             f.runner
                 .store
                 .write(&key, |tx| {
                     let mut session: SessionRecord = tx.session()?.unwrap();
-                    session.history_version += 1;
+                    let line = format!("{}-rewritten", session.lineage);
+                    tx.copy_lineage(&session.lineage, &line)?;
+                    session.lineage = line;
                     tx.put_session(&session, 1)
                 })
                 .unwrap();
