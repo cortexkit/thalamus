@@ -402,14 +402,15 @@ impl PlanSpec {
             .get("composition")
             .and_then(Value::as_object)
             .ok_or_else(|| invalid("plan.composition"))?;
+        // The item's own shape is checked first, so an item without its required
+        // preset is refused naming `plan.compaction_item.preset` on every runner.
+        let compaction = compaction_item(plan, composition)?;
         // Without a compaction service a plan naming a provider is refused in either
         // spelling (`compaction_item` or `composition.compaction`).
-        let carries_compaction = plan.get("compaction_item").is_some_and(|v| !v.is_null())
-            || composition.contains_key("compaction");
+        let carries_compaction = compaction.is_some() || composition.contains_key("compaction");
         if carries_compaction && !compaction_declared {
             return Err(invalid(PLAN_COMPACTION_ITEM_FIELD));
         }
-        let compaction = compaction_item(plan, composition)?;
         let step_items = super::step_transform::decode(plan)?;
         // `tool-provider/v1` §3 takes a catalog request's `preset` as optional, so items
         // name one or none. A preset-less `system_text` item is checked against the daemon

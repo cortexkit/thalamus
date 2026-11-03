@@ -3,10 +3,10 @@
 //!
 //! `tool-provider/v1` §3 takes a catalog request's `preset` as optional on tool items
 //! ("Absent means the provider's default variant; an encoder omits the member rather than
-//! sending `null`"), and `llm-runner/v1` §10.1 makes the compaction item's optional too
-//! ("When `compaction_item` carries no `preset`, the runner's calls to that compaction
-//! provider carry none either: it never invents one and never sends an empty string").
-//! A preset-less `system_text` item also needs its provider to declare
+//! sending `null`"). llm-runner 0.8 requires the compaction item's: a plan whose item
+//! lacks one is refused naming `plan.compaction_item.preset`, before the runner says
+//! whether it serves compaction at all. A preset-less `system_text` item also needs its
+//! provider to declare
 //! `system-text-default/v1` (see `tests_admission`); step transforms are refused whole,
 //! since hooks are undeclared.
 use super::*;
@@ -249,4 +249,21 @@ async fn a_step_transform_item_without_subscriptions_is_refused_by_its_index() {
         );
         assert_eq!(f.sessions_written(), 0);
     }
+}
+
+/// A compaction item without its required preset is refused naming the preset, even by
+/// a runner that serves no compaction, and nothing is written or launched.
+#[tokio::test]
+async fn a_compaction_item_without_a_preset_is_refused_by_its_preset() {
+    let f = fixture();
+    let mut params = send("hello", "no-compaction-preset");
+    params["plan"] = worker_plan();
+    params["plan"]["compaction_item"] = json!({"provider": "magic-context"});
+    let refusal = f.call(&owner(), "session.send", params).await.unwrap_err();
+    assert_eq!(refusal.code, "invalid_params");
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"field": "plan.compaction_item.preset"}))
+    );
+    assert!(f.host.launches.lock().unwrap().is_empty());
 }
