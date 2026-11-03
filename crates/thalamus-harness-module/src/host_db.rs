@@ -5,9 +5,9 @@
 //! present is live: it is opened normally, read-only. One with neither is closed: it
 //! is opened with `immutable=1`, so SQLite reads it without creating either file, and
 //! every read checks afterwards that the file is unchanged and no log appeared. One
-//! with only one of the two files is mid-change and refused by name. A read that sees
-//! the file replaced or rewritten under it is refused `database_read_busy`, and the
-//! caller reads again.
+//! with only one of the two files is mid-change, and opening it is refused with
+//! `database_wal_pair_incomplete`. A read that sees the file replaced or rewritten
+//! under it is refused with `database_read_busy`, and the caller reads again.
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;

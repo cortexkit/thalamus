@@ -2,7 +2,6 @@
 use cortexkit_test_support::ckdev_binary;
 use serde_json::{json, Value};
 use std::{
-    path::PathBuf,
     process::{Command, Stdio},
     time::Duration,
 };
@@ -151,28 +150,6 @@ async fn real_daemon_handshake_role_describe_and_clean_eof() {
     let daemon_binary = ckdev_binary(&source);
     let wrapper = rig.join("witness.sh");
     let exit_file = rig.join("module.exit");
-    let executable = rig.join("opencode");
-    std::fs::write(
-        &executable,
-        include_str!("../../thalamus-harness-opencode/src/host/fake_opencode.py").replace(
-            r#"result = {"id": "ses_fake"}"#,
-            r#"result = {"id": "ses_fake", "directory": self.headers.get("x-opencode-directory")}"#,
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(rig.join("options.json"), json!({"bridge":true}).to_string()).unwrap();
-    let plugin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../opencode-plugin/thalamus/index.mjs")
-        .canonicalize()
-        .unwrap();
-    let harness_config = rig.join("harness.json");
-    std::fs::write(
-        &harness_config,
-        serde_json::to_vec(&json!({"allowed_roots":[rig],"executable":executable,"plugin":plugin}))
-            .unwrap(),
-    )
-    .unwrap();
     // The shell records wait's exit status for the module, independently of the
     // daemon. Kill only the daemon PID: killing the group would also kill the
     // module and could not prove that observing socket EOF makes it exit itself.
@@ -196,7 +173,7 @@ async fn real_daemon_handshake_role_describe_and_clean_eof() {
         config.join("subc.jsonc"),
         serde_json::to_vec_pretty(&json!({
             "version":1,"storage":{"backend":"sqlite","data_home":data},
-            "modules":{MODULE_ID:{"program":wrapper,"reserved":true,"args":[],"env":{"THALAMUS_HARNESS_CONFIG":harness_config}}}
+            "modules":{MODULE_ID:{"program":wrapper,"reserved":true,"args":[]}}
         }))
         .unwrap(),
     )
