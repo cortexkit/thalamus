@@ -129,21 +129,6 @@ impl Tx<'_> {
         self.tx.prepare(&format!("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal {order} LIMIT ?4"))?.query_map(params![self.session_ref,lineage,from.unwrap_or(0),limit], |row| row.get(0))?.collect()
     }
 
-    pub(crate) fn indexed_mid(&self, ordinal: u64) -> rusqlite::Result<Option<String>> {
-        let active: Option<String> = self.tx.query_row("SELECT e.mid FROM harness_runner_entry e JOIN harness_runner_session s ON e.session_ref=s.session_ref AND e.lineage=json_extract(s.record,'$.lineage') WHERE e.session_ref=?1 AND e.ordinal=?2", params![self.session_ref,ordinal], |row|row.get(0)).optional()?;
-        if active.is_some() {
-            return Ok(active);
-        }
-        let mids = self.tx.prepare("SELECT mid FROM harness_runner_message_index WHERE session_ref=?1 AND ordinal=?2 ORDER BY mid LIMIT 2")?.query_map(params![self.session_ref,ordinal], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        match mids.as_slice() {
-            [] => Ok(None),
-            [mid] => Ok(Some(mid.clone())),
-            _ => Err(rusqlite::Error::InvalidParameterName(
-                "ambiguous_message_ordinal".into(),
-            )),
-        }
-    }
-
     pub(crate) fn window_cut(&self, lineage: &str) -> rusqlite::Result<Option<WindowCut>> {
         let raw: Option<String> = self
             .tx

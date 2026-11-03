@@ -95,16 +95,3 @@ pub(crate) fn describe(
 #[cfg(test)]
 mod tests;
 
-/// Part digests in the contract's own type. The shared descriptor code computes them in
-/// an earlier contract crate's type; both serialize as `{part, digest}`.
-pub(crate) fn media_digests(
-    digests: &[thalamus_runner_core::media::PartDigest],
-) -> Vec<cortexkit_role_llm_runner::read::descriptors::PartDigest> {
-    digests
-        .iter()
-        .map(|d| {
-            serde_json::from_value(serde_json::json!({"part": d.part, "digest": d.digest}))
-                .expect("a part digest is a part key and a sha256 digest")
-        })
-        .collect()
-}

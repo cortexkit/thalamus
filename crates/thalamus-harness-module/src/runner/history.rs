@@ -424,7 +424,7 @@ mod tests {
     use super::super::tests::{fixture, owner, Fixture};
     use super::*;
     use store::entries::EntryInput;
-    use store::transcript::SourceCheckpoint;
+    use store::entries::SourceCheckpoint;
 
     #[tokio::test]
     async fn display_sender_is_joined_per_send_without_changing_raw_reads() {
@@ -732,11 +732,10 @@ mod tests {
                 .write(&key, |tx| {
                     let mut session: SessionRecord = tx.session()?.unwrap();
                     session.history_version += 1;
-                    tx.put_session(&session, 1)?;
-                    tx.tx.execute(sql, [])?;
-                    Ok(())
+                    tx.put_session(&session, 1)
                 })
-                .unwrap()
+                .unwrap();
+            f.store.with_conn(|conn| conn.execute(sql, [])).unwrap();
         };
         // A rewrite above the cursor's entry (ordinal 16) leaves it valid.
         rewrite("UPDATE harness_runner_entry SET entry_digest='changed' WHERE ordinal=24");
