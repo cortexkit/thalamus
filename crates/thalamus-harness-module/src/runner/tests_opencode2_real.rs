@@ -521,9 +521,9 @@ async fn real_opencode2_session_renders_its_compaction_view() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    // The view library binds signed reasoning to the history as rendered under the view
-    // a reply was produced under: the second turn's reply was produced under view 1,
-    // the first turn's under none.
+    // Each reply names the view it was produced under, which the view library
+    // (`cortexkit-compaction-view`) needs to keep a provider's signed reasoning valid:
+    // the second turn's reply was produced under view 1, the first turn's under none.
     let page = call(
         provider,
         "session.entries",
