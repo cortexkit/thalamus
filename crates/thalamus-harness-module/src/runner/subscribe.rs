@@ -702,7 +702,6 @@ const OPEN_MARKER_CHARS: usize = 16;
 /// could still make it a marker, and showing it would put a marker on the screen that
 /// the stored message never shows.
 fn showable(raw: &str, kind: &str, clean: bool) -> String {
-    use cortexkit_role_llm_runner::tags::{exposed_model_text, TextWriter};
     if !clean || kind != "text" {
         return raw.to_owned();
     }
@@ -715,7 +714,7 @@ fn showable(raw: &str, kind: &str, clean: bool) -> String {
         }
         _ => raw,
     };
-    exposed_model_text(TextWriter::TagRenderingRun, settled).into_owned()
+    cortexkit_compaction_view::clean::clean_reply(settled).text
 }
 
 fn message_control(tx: &mut store::Tx<'_>, event: Value) {

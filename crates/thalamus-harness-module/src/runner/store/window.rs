@@ -51,6 +51,14 @@ pub(crate) struct CutHead {
     pub checkpoint: u64,
 }
 
+/// A moved session's adoption cut: its history line starts at `message_count`, and
+/// `session.head.cut` reports `head_cut`, the last message the move folded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub(crate) struct Adoption {
+    pub message_count: u64,
+    pub head_cut: cortexkit_role_llm_runner::read::HeadCut,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct WindowHead {
     pub first_ordinal: u64,
@@ -104,7 +112,7 @@ impl Tx<'_> {
         if !installed {
             return Ok(0);
         }
-        Ok(self.tx.query_row("SELECT first_ordinal FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage], |r| r.get(0)).optional()?.unwrap_or(0))
+        Ok(self.tx.query_row("SELECT first_ordinal FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage], |r| r.get(0)).optional()?.unwrap_or(1))
     }
 
     pub(crate) fn window_len(&self, lineage: &str) -> rusqlite::Result<u64> {
@@ -188,10 +196,7 @@ impl Tx<'_> {
     /// The adoption cut recorded for `lineage`: where a moved session's lineage starts and
     /// the last message the move folded (llm-runner §4.3). Kept in the session's
     /// transport state, beside the lineage it belongs to.
-    pub(crate) fn adoption(
-        &self,
-        lineage: &str,
-    ) -> rusqlite::Result<Option<crate::compaction::service::Adoption>> {
+    pub(crate) fn adoption(&self, lineage: &str) -> rusqlite::Result<Option<Adoption>> {
         let (_, state) = self.transport()?;
         let adoption = &state["adoption"];
         if adoption["lineage"] != lineage {
@@ -200,11 +205,7 @@ impl Tx<'_> {
         Ok(serde_json::from_value(adoption["cut"].clone()).ok())
     }
 
-    pub(crate) fn set_adoption(
-        &self,
-        lineage: &str,
-        adoption: &crate::compaction::service::Adoption,
-    ) -> rusqlite::Result<()> {
+    pub(crate) fn set_adoption(&self, lineage: &str, adoption: &Adoption) -> rusqlite::Result<()> {
         let mut state = self.lineage_transport(lineage)?;
         state["adoption"] = serde_json::json!({"lineage": lineage, "cut": adoption});
         self.put_transport(&state).map(drop)

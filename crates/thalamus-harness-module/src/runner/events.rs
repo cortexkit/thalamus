@@ -1093,9 +1093,7 @@ impl Runner {
         };
         // A refused model step ends only the run it belonged to. A record whose run is no
         // longer waiting (it ended, or the lineage moved on) is dropped unused.
-        let refusal = self
-            .compaction()
-            .and_then(|compaction| compaction.step_refusal(session_ref));
+        let refusal = self.step_refusal(session_ref);
         let refusal_live = refusal.as_ref().is_some_and(|refusal| {
             runs.iter().any(|r| {
                 r.run_id == refusal.run_id
@@ -1104,17 +1102,15 @@ impl Runner {
             })
         });
         if refusal.is_some() && !refusal_live {
-            if let Some(compaction) = self.compaction() {
-                compaction.set_step_refusal(session_ref, None);
-            }
+            self.set_step_refusal(session_ref, None);
         }
         let refusal_error = refusal.filter(|_| refusal_live).map(|refusal| {
             (
                 refusal.run_id,
                 cortexkit_role_llm_runner::run::RunError::new(
-                    "compaction",
+                    "runner",
                     format!("the model step was refused: {}", refusal.reason),
-                    errors::provider_codes::COMPACTION_UNAVAILABLE,
+                    "step_refused",
                 )
                 .with_reason(refusal.reason.clone()),
             )
@@ -2117,9 +2113,7 @@ impl Runner {
         }
         if refusal_reported {
             // The refusal has ended its run; a later run must not end from it.
-            if let Some(compaction) = self.compaction() {
-                compaction.set_step_refusal(session_ref, None);
-            }
+            self.set_step_refusal(session_ref, None);
         }
         // This transaction is where ingested host rows become durable: a tool call's
         // result (on its finished row) and a run's terminal state. The runner observes

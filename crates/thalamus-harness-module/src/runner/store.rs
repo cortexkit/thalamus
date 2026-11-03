@@ -148,13 +148,6 @@ impl<'a> Tx<'a> {
 }
 
 impl Tx<'_> {
-    pub(crate) fn activate_compaction_cut(
-        &self,
-        cut: &crate::compaction::service::NativeCutCommit,
-    ) -> rusqlite::Result<()> {
-        cut.write(self.tx)
-    }
-
     /// Read only the stored owner, senders, and provider for admission, without
     /// deserializing transcript history.
     pub fn admission(&self) -> rusqlite::Result<Option<Admission>> {
@@ -280,13 +273,14 @@ impl Tx<'_> {
             .as_str()
             .filter(|_| next["expired_at"].is_null())
         {
+            // A line's first entry takes ordinal 1 (`Tx::create_lineage`).
             let created = self.tx.execute(
-                "INSERT OR IGNORE INTO harness_runner_lineage(session_ref,lineage) VALUES (?1,?2)",
+                "INSERT OR IGNORE INTO harness_runner_lineage(session_ref,lineage,entry_count) VALUES (?1,?2,1)",
                 params![self.session_ref, lineage],
             )?;
             if created > 0 {
                 self.tx.execute(
-                    "INSERT INTO harness_runner_window(session_ref,lineage) VALUES (?1,?2)",
+                    "INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,?2,1)",
                     params![self.session_ref, lineage],
                 )?;
             }

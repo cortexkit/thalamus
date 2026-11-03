@@ -208,10 +208,10 @@ impl Runner {
                         .map(|run| run.run_id))
                 })
                 .map_err(unreadable!())?;
-            if let (Some(run_id), Some(compaction)) = (run, self.compaction()) {
-                compaction.set_step_refusal(
+            if let Some(run_id) = run {
+                self.set_step_refusal(
                     session_ref,
-                    Some(crate::compaction::service::StepRefusal {
+                    Some(super::StepRefusal {
                         run_id,
                         reason: "transcript_unreadable".into(),
                     }),
@@ -888,7 +888,7 @@ fn adopt_from_marker_key(
 pub(super) fn adopt(
     tx: &store::Tx<'_>,
     session: &super::SessionRecord,
-    adoption: &crate::compaction::service::Adoption,
+    adoption: &super::store::window::Adoption,
 ) -> rusqlite::Result<()> {
     if tx.adoption(&session.lineage)?.is_some() {
         return Ok(());
@@ -905,7 +905,7 @@ pub(super) fn adopt(
 pub(super) fn marker_key_adoption(
     message: &Value,
     native_session: &str,
-) -> Option<crate::compaction::service::Adoption> {
+) -> Option<super::store::window::Adoption> {
     message["parts"]
         .as_array()?
         .iter()
@@ -919,16 +919,12 @@ pub(super) fn marker_key_adoption(
 pub(super) fn key_adoption(
     key: &Value,
     native_session: &str,
-) -> Option<crate::compaction::service::Adoption> {
-    let key: cortexkit_role_llm_runner::tags::MarkerCheckpoint =
-        serde_json::from_value(key.clone()).ok()?;
-    if key.session != native_session {
-        return None;
-    }
-    Some(crate::compaction::service::Adoption {
-        message_count: key.message_count?,
-        head_cut: key.head_cut?,
-    })
+) -> Option<super::store::window::Adoption> {
+    // A session moves in under the compaction contract by its provider's move, which
+    // installs a view and writes a marker (compaction A13); no earlier marker key
+    // anchors a history line.
+    let _ = (key, native_session);
+    None
 }
 
 #[cfg(test)]

@@ -24,7 +24,7 @@ pub(super) const FRAME_LIMIT: u64 = cortexkit_role_llm_runner::TRANSPORT_FRAME_L
 pub(super) const FRAME_HEADER: u64 = 21;
 pub(super) const DEFAULT_LIMIT: u64 = 50;
 pub(super) const MAX_LIMIT: u64 = 500;
-/// Room a descriptors page keeps for its own members (`lineage_id`, `head`,
+/// Room a descriptors page keeps for its own members (`history_version`, `head`,
 /// `next_from_ordinal`) beside its entries.
 const PAGE_ENVELOPE_ROOM: usize = 64 * 1024;
 
@@ -292,9 +292,6 @@ pub(super) struct Entry<'a> {
     /// Each tool call's stored times, served only when the read asks for display facts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
-    /// One `{part, tag}` row per part, numbered or not. Within one lineage a part's
-    /// number never changes.
-    pub tags: Vec<cortexkit_role_llm_runner::tags::PartTag>,
     pub message: &'a RawValue,
     /// Content digests of the inline message and its parts: sent on descriptors reads,
     /// absent on inline ones, which therefore stay exactly as before.
@@ -421,9 +418,6 @@ fn encoded(delivery: &cortexkit_role_llm_runner::delivery_order::EntryDelivery) 
     serde_json::to_string(delivery).expect("an entry delivery is JSON")
 }
 
-/// An entry's tag rows from its ordinal, message id and whether each part counts.
-type TagRows<'a> = dyn Fn(usize, &str, &[bool]) -> Result<Vec<cortexkit_role_llm_runner::tags::PartTag>, Refusal>
-    + 'a;
 /// Looks up the rich UI stamp an entry carries from its run id and role (llm-runner
 /// §9.17), `None` unless the read asked for stamps.
 type EntryStamp<'a> = dyn Fn(
@@ -490,12 +484,19 @@ impl Runner {
     }
 
     pub(super) async fn read(&self, binding: &Binding, params: &Value) -> Result<String, Refusal> {
+        // A 0.7 caller still names the history line it read from; it is ignored, and an
+        // `after_mid` without `history_version` is refused like any other stale cursor.
+        let mut params = params.clone();
+        if let Some(object) = params.as_object_mut() {
+            object.remove("lineage_id");
+        }
+        let params = &params;
         let request: ReadRequest = decode_strict(
             params,
             &[
                 "from_ordinal",
                 "after_mid",
-                "lineage_id",
+                "history_version",
                 "limit",
                 "max_bytes",
                 "include_originals",
@@ -521,14 +522,11 @@ impl Runner {
         let Some(session) = self.readable_snapshot(&session_ref)? else {
             return Ok(json!({"messages": []}).to_string());
         };
-        if request
-            .lineage_id
-            .as_ref()
-            .is_some_and(|l| *l != session.lineage)
-        {
+        // A cursor after a message is bound to the history version it was read under.
+        if request.after_mid.is_some() && request.history_version != Some(session.history_version) {
             return Err(Refusal::new(
-                errors::LINEAGE_CHANGED,
-                "the session's lineage changed",
+                errors::HISTORY_CHANGED,
+                "the session's history changed since the cursor was read",
                 None,
             ));
         }
@@ -573,27 +571,16 @@ impl Runner {
         let catalog = self
             .store
             .snapshot(session_ref, |tx| tx.entry_catalog(&session.lineage))?;
-        let before_start = || {
-            Refusal::new(
-                "before_lineage_start",
-                "the position is before the current lineage",
-                Some(json!({"first_ordinal":catalog.first_ordinal})),
-            )
-        };
-        match mode {
+        // Reads cover the whole active path from ordinal 1; a read from below its first
+        // stored entry (0 aliases the first) starts at that entry.
+        let mode = match mode {
             ReadMode::Range { from_ordinal } if from_ordinal < catalog.first_ordinal => {
-                return Err(before_start())
+                ReadMode::Range {
+                    from_ordinal: catalog.first_ordinal,
+                }
             }
-            ReadMode::After { mid, .. }
-                if self
-                    .store
-                    .snapshot(session_ref, |tx| tx.message_assignment(mid))?
-                    .is_some_and(|entry| entry.ordinal < catalog.first_ordinal) =>
-            {
-                return Err(before_start())
-            }
-            _ => {}
-        }
+            other => other,
+        };
         // A run's entry is marked final when the run has ended and this is the newest
         // entry it owns. Each run on the page is looked up once.
         let finals: std::cell::RefCell<BTreeMap<String, Option<u64>>> = Default::default();
@@ -643,62 +630,10 @@ impl Runner {
                 _ => Ok(None),
             }
         };
-        let compaction = self.compaction();
-        // An entry whose stored bytes or tags cannot be read refuses the whole page as
-        // retryable: a provider must never see an entry with its tags missing.
+        // An entry whose stored bytes cannot be read refuses the whole page as retryable.
         let unreadable = |index: usize, problem: &str| {
             tracing::warn!(target: "runner", reason = "read_entry_unreadable", ordinal = index, problem, "session.read page refused");
             Refusal::transient("a transcript entry cannot be read right now")
-        };
-        // The session's numbering as the model sees it. The one kept in memory is
-        // tried first; a page holding a part it does not number brings it up to date
-        // once, from the whole lineage.
-        let numbering = std::cell::RefCell::new(match (&compaction, session.render_tags) {
-            (Some(compaction), true) => compaction.current_numbering(session_ref, &session.lineage),
-            _ => None,
-        });
-        let refreshed = std::cell::Cell::new(false);
-        let refresh = || -> Result<(), Refusal> {
-            let Some(compaction) = &compaction else {
-                return Ok(());
-            };
-            let source = self
-                .compaction_source(session_ref, session)
-                .map_err(|_| unreadable(0, "transcript_unreadable"))?;
-            let fresh = compaction
-                .numbering(
-                    &super::compaction::lineage_of(session_ref, session, source.as_ref()),
-                    false,
-                )
-                .map_err(|error| unreadable(0, &error.to_string()))?;
-            *numbering.borrow_mut() = fresh;
-            refreshed.set(true);
-            Ok(())
-        };
-        if session.render_tags && numbering.borrow().is_none() {
-            refresh()?;
-        }
-        // One entry's tag rows from whether each of its parts counts, the same way for
-        // both read modes: a part the numbering does not hold brings it up to date once.
-        let tag_rows = |index: usize,
-                        mid: &str,
-                        counts: &[bool]|
-         -> Result<Vec<cortexkit_role_llm_runner::tags::PartTag>, Refusal> {
-            let rows = || {
-                crate::compaction::service::Compaction::stored_part_tags(
-                    numbering.borrow().as_deref(),
-                    mid,
-                    counts.iter().copied(),
-                )
-            };
-            match rows() {
-                Ok(tags) => Ok(tags),
-                Err(_) if !refreshed.get() => {
-                    refresh()?;
-                    rows().map_err(|error| unreadable(index, &error.to_string()))
-                }
-                Err(error) => Err(unreadable(index, &error.to_string())),
-            }
         };
         let encode = |stored: &super::store::entries::Entry| -> Result<String, Refusal> {
             let index = stored.ordinal as usize;
@@ -712,42 +647,16 @@ impl Runner {
             }
             let message: Value =
                 serde_json::from_str(row.raw.get()).map_err(|_| unreadable(index, "not_json"))?;
-            let counts: Vec<bool> = if session.harness == "pi" {
-                // Which Pi parts count was decided by the session's codec at intake and
-                // stored with the entry's description; OpenCode's classifier below reads
-                // OpenCode's part shapes only.
-                self.stored_description(session_ref, session, stored.ordinal, false)?
-                    .parts
-                    .iter()
-                    .map(|part| {
-                        part.tag_kind.as_ref().is_some_and(|kind| {
-                            serde_json::from_value::<cortexkit_role_llm_runner::tags::PartKind>(
-                                Value::String(kind.clone()),
-                            )
-                            .is_ok_and(cortexkit_role_llm_runner::tags::counts)
-                        })
-                    })
-                    .collect()
-            } else {
-                crate::compaction::service::Compaction::counted_kinds(stored.tag_rendered, &message)
-                    .map_err(|error| unreadable(index, &error.to_string()))?
-                    .iter()
-                    .map(Option::is_some)
-                    .collect()
-            };
-            let tags = tag_rows(index, &row.id, &counts)?;
-            // The model's text is served cleaned where the run that wrote it rendered
-            // tags; every other message keeps its stored bytes.
-            let cleaned = crate::compaction::opencode::exposed(&message, stored.tag_rendered);
+            // Entries are served as the host stored them; inline reads put attachments
+            // in place.
             let rendered = if media == MediaMode::Inline {
-                super::attachments::inline(cleaned.as_ref().unwrap_or(&message))
+                super::attachments::inline(&message)
             } else {
                 None
             };
             let exposed = rendered
-                .or(cleaned)
-                .map(|cleaned| {
-                    RawValue::from_string(cleaned.to_string())
+                .map(|rendered| {
+                    RawValue::from_string(rendered.to_string())
                         .map_err(|_| unreadable(index, "not_json"))
                 })
                 .transpose()?;
@@ -808,7 +717,6 @@ impl Runner {
                 rich_ui,
                 client_message_id,
                 tool_times,
-                tags,
                 message: exposed.as_deref().unwrap_or(&row.raw),
                 digest: found.as_ref().map(|found| found.digest.as_str()),
                 part_digests: found.as_ref().map(|found| {
@@ -910,7 +818,6 @@ impl Runner {
                     session_ref,
                     session,
                     index as u64,
-                    &tag_rows,
                     &final_of,
                     &entry_stamp,
                     options.display_facts,
@@ -957,8 +864,9 @@ impl Runner {
                 .or(start)
                 .filter(|next| *next < catalog.entry_count as usize);
             let mut page = format!(
-                "{{\"lineage_id\":{},\"messages\":[{}]",
-                json!(session.lineage),
+                "{{\"history_version\":{},\"incarnation\":{},\"messages\":[{}]",
+                session.history_version,
+                json!(session.incarnation()),
                 picked
                     .iter()
                     .map(|(_, e)| e.as_str())
@@ -1043,7 +951,6 @@ impl Runner {
         session_ref: &str,
         session: &SessionRecord,
         ordinal: u64,
-        tag_rows: &TagRows<'_>,
         final_of: &dyn Fn(&str) -> Result<Option<u64>, Refusal>,
         entry_stamp: &EntryStamp<'_>,
         display_facts: bool,
@@ -1064,24 +971,6 @@ impl Runner {
         }
         .filter(|id| !id.is_empty())
         .ok_or_else(|| unreadable("message_id_missing"))?;
-        // A stored kind is one the contract counts; an unknown one is a record this
-        // runner did not write, never a part shown without its number.
-        let mut counts = Vec::with_capacity(found.parts.len());
-        for part in &found.parts {
-            counts.push(match &part.tag_kind {
-                Some(kind) => {
-                    let kind: cortexkit_role_llm_runner::tags::PartKind =
-                        serde_json::from_value(Value::String(kind.clone()))
-                            .map_err(|_| unreadable("tag_kind_invalid"))?;
-                    if !cortexkit_role_llm_runner::tags::counts(kind) {
-                        return Err(unreadable("tag_kind_invalid"));
-                    }
-                    true
-                }
-                None => false,
-            });
-        }
-        let tags = tag_rows(ordinal as usize, mid, &counts)?;
         let run = match &found.run_id {
             Some(run_id) => Some(RunAttribution {
                 run_id: run_id.clone(),
@@ -1138,7 +1027,6 @@ impl Runner {
             rich_ui,
             client_message_id,
             tool_times,
-            tags,
             message: &placeholder,
             digest: Some(&found.digest),
             part_digests: Some(
@@ -1421,7 +1309,7 @@ impl Runner {
                 },
                 None => "unknown",
             };
-            return Ok(json!({"state": state, "lineage_id": session.lineage}));
+            return Ok(json!({"state": state}));
         };
         let Some(run) = self.run_in(&session_ref, &session, &run_id)? else {
             return Ok(json!({"state": "unknown"}));
@@ -1575,17 +1463,16 @@ impl Runner {
                 // The final text as every exposure shows it: cleaned of tag notation
                 // when this run rendered tags, as written otherwise, and never cleaned
                 // when it is a structured output's final text.
-                let writer = if super::structured::raw_final_text(&session.frozen) {
-                    cortexkit_role_llm_runner::tags::TextWriter::StructuredOutputFinal
-                } else {
-                    thalamus_runner_core::computed::writer(run.tag_rendered)
-                };
+                let clean = run.tag_rendered && !super::structured::raw_final_text(&session.frozen);
                 let parts: Vec<String> = row
                     .text
                     .iter()
                     .map(|text| {
-                        cortexkit_role_llm_runner::tags::exposed_model_text(writer, text)
-                            .into_owned()
+                        if clean {
+                            cortexkit_compaction_view::clean::clean_reply(text).text
+                        } else {
+                            text.clone()
+                        }
                     })
                     .collect();
                 cortexkit_role_llm_runner::run::join_text_parts(&parts)

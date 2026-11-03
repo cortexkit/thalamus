@@ -139,14 +139,13 @@ impl EntryCodec for Pi {
         })
     }
 
-    fn exposed(&self, value: &Value, tag_rendered: bool) -> Value {
-        pi::exposed(value, tag_rendered)
+    fn exposed(&self, value: &Value, _tag_rendered: bool) -> Value {
+        value.clone()
     }
 
-    fn describe(&self, value: &Value, tag_rendered: bool) -> super::Description {
-        let exposed = pi::exposed(value, tag_rendered);
+    fn describe(&self, value: &Value, _tag_rendered: bool) -> super::Description {
+        let exposed = value.clone();
         let parts = pi::parts(&exposed)?;
-        let kinds = pi::kinds(pi::role(&exposed).unwrap_or_default(), &parts, tag_rendered);
         let borrowed: Vec<_> = parts
             .iter()
             .map(|(key, part)| (key.clone(), part))
@@ -173,17 +172,10 @@ impl EntryCodec for Pi {
         let stored = described
             .part_digests
             .iter()
-            .zip(kinds)
-            .map(|(part, kind)| StoredPart {
+            .map(|part| StoredPart {
                 part: part.part.clone(),
                 digest: part.digest.clone(),
-                tag_kind: kind.map(|kind| {
-                    serde_json::to_value(kind)
-                        .expect("part kind serializes")
-                        .as_str()
-                        .expect("part kind is a string")
-                        .to_owned()
-                }),
+                tag_kind: None,
             })
             .collect();
         Ok((described, stored, media))

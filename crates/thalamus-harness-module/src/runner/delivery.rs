@@ -4,7 +4,6 @@ use cortexkit_role_llm_runner::{
     delivery_order::{self as order, Boundary, DeliveryOrder, Mode, PlanSender},
     send::{Delivery, SendRequest},
 };
-use thalamus_runner_core::computed::Numbering;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct OrderedSend {
@@ -106,6 +105,12 @@ pub(super) fn request(object: &Map<String, Value>) -> Result<SendRequest, Refusa
     Ok(request)
 }
 
+/// The numbers a session's next model request shows its parts under, by message id and
+/// part id.
+pub(crate) trait PartNumbers: Send + Sync {
+    fn number_of(&self, mid: &str, part: &str) -> Option<u64>;
+}
+
 /// `numbering` answers the tag numbers the session's next model request shows; it is
 /// asked only when the send uses a template. `mode` names the runner, whose groups and
 /// delivery modes the send is checked against.
@@ -114,7 +119,7 @@ pub(super) fn prepare(
     session: Option<&SessionRecord>,
     request: &SendRequest,
     mode: crate::config::ModuleMode,
-    numbering: impl FnOnce() -> Result<Option<Arc<Numbering>>, Refusal>,
+    numbering: impl FnOnce() -> Result<Option<Arc<dyn PartNumbers>>, Refusal>,
 ) -> Result<(String, String, Option<OrderedSend>), Refusal> {
     let groups = super::groups_for(mode);
     let caller = sender(binding)?;
@@ -207,27 +212,14 @@ pub(super) fn prepare(
 }
 
 impl Runner {
-    /// The tag numbers the session's next model request shows, numbered from the
-    /// runner's stored window as `session.read` numbers them (never from the host's
-    /// own history). `None` when the session renders no tags.
+    /// The numbers the session's next model request shows its parts under. `None`
+    /// while the session has no compaction provider rendering numbers.
     pub(super) fn shown_numbering(
         &self,
-        session_ref: &str,
-        session: Option<&SessionRecord>,
-    ) -> Result<Option<Arc<Numbering>>, Refusal> {
-        let Some(session) = session.filter(|session| session.render_tags) else {
-            return Ok(None);
-        };
-        let Some(compaction) = self.compaction() else {
-            return Ok(None);
-        };
-        let source = self.compaction_source(session_ref, session)?;
-        compaction
-            .numbering(
-                &super::compaction::lineage_of(session_ref, session, source.as_ref()),
-                false,
-            )
-            .map_err(|error| Refusal::transient(&error.to_string()))
+        _session_ref: &str,
+        _session: Option<&SessionRecord>,
+    ) -> Result<Option<Arc<dyn PartNumbers>>, Refusal> {
+        Ok(None)
     }
 }
 

@@ -155,8 +155,12 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
             crate::bridge::shim::MIGRATION_VERSION,
         ),
         (
-            crate::compaction::service::NAMESPACE,
-            crate::compaction::service::MIGRATION_VERSION,
+            crate::neutral::store::NAMESPACE,
+            last(crate::neutral::store::MIGRATIONS),
+        ),
+        (
+            crate::neutral::store::FLOOR_NAMESPACE,
+            last(crate::neutral::store::FLOOR_MIGRATIONS),
         ),
         (
             thalamus_runner_core::compaction::store::NAMESPACE,

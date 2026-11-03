@@ -852,7 +852,6 @@ impl Runner {
             .map_or(1, |p| p.lineage_no + 1)
             .max(self.store.lineage_floor().saturating_add(1));
         let mut compaction_item = None;
-        let mut render_tags = false;
         let mut interactive = true;
         let limits = super::run_params::parse(&object)?;
         let mut step_items = Vec::new();
@@ -870,7 +869,6 @@ impl Runner {
                     super::groups_for(self.mode),
                 )?;
                 compaction_item = spec.compaction.clone();
-                render_tags = spec.render_tags;
                 interactive = spec.interactive;
                 let scope = scope.as_ref().ok_or_else(|| {
                     Refusal::new(
@@ -1051,9 +1049,6 @@ impl Runner {
         let mut launch = launch;
         launch.native_id = Some(launched.session.native_id.clone());
         let session = SessionRecord {
-            setup_lineage: None,
-            setup_failure: None,
-            descends_from: None,
             harness: binding.harness().to_owned(),
             project_root,
             session: binding.identity.session.clone(),
@@ -1079,17 +1074,12 @@ impl Runner {
             restore_recovery: false,
             launches: 1,
             expired_at: None,
-            compaction: compaction_item.map(|item| crate::compaction::service::SessionCompaction {
-                item,
-                setup: None,
-                tag_floor: 0,
-                applied_floor: 0,
-                notice_floor: 0,
-            }),
+            compaction: compaction_item,
             lineage_generation: self.store.lineage_floor(),
             host_model: launched.model,
-            render_tags,
+            render_tags: false,
             ended_reason: None,
+            incarnation: super::new_incarnation(),
             head: head.is_some(),
             awaiting_adopt: head.is_some(),
             change: Box::new(super::session_change::ChangeState {

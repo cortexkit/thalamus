@@ -208,15 +208,9 @@ impl super::Runner {
         let root = super::canonical_root(std::path::Path::new(project_root)).ok();
         let scope = scope.cloned();
         move |provider| {
-            let (compaction, root) = (compaction.as_ref()?, root.as_deref()?);
-            Some(compaction.provider_client(
-                provider,
-                crate::compaction::service::Project {
-                    root,
-                    id: scope.as_ref().and_then(|scope| scope.project_id.as_deref()),
-                    scope: scope.as_ref(),
-                },
-            ))
+            let compaction = compaction.as_ref()?;
+            root.as_ref()?;
+            Some(compaction.modules.client(provider, scope.as_ref()))
         }
     }
 

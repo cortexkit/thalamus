@@ -25,8 +25,6 @@ mod lifecycle;
 #[cfg(all(feature = "runner-crash-hooks", unix))]
 #[path = "tests_marker_live.rs"]
 mod marker_live;
-#[path = "tests_moved_export.rs"]
-mod moved_export;
 #[path = "tests_native_hold.rs"]
 mod native_hold;
 #[path = "tests_nocopy_dryrun.rs"]

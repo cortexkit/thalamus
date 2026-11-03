@@ -179,23 +179,13 @@ impl Runner {
                     last_activity: self.now(),
                     launches: 1,
                     expired_at: None,
-                    compaction: spec.compaction.map(|item| {
-                        crate::compaction::service::SessionCompaction {
-                            item,
-                            setup: None,
-                            tag_floor: 0,
-                            applied_floor: 0,
-                            notice_floor: 0,
-                        }
-                    }),
+                    compaction: spec.compaction,
                     lineage_generation: self.store.lineage_floor(),
-                    setup_lineage: None,
-                    setup_failure: None,
-                    descends_from: None,
                     host_model: Some(request.model.model.clone()),
-                    render_tags: spec.render_tags,
+                    render_tags: false,
                     awaiting_adopt: true,
                     ended_reason: None,
+                    incarnation: super::new_incarnation(),
                     head: true,
                     change: Box::new(super::session_change::ChangeState {
                         tools_digest: Some(tools_digest),

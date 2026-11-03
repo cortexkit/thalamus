@@ -92,20 +92,16 @@ impl EntryCodec for OpenCode {
         })
     }
 
-    fn exposed(&self, message: &Value, tag_rendered: bool) -> Value {
-        crate::compaction::opencode::exposed(message, tag_rendered)
-            .unwrap_or_else(|| message.clone())
+    fn exposed(&self, message: &Value, _tag_rendered: bool) -> Value {
+        message.clone()
     }
 
     fn describe(
         &self,
         message: &Value,
-        tag_rendered: bool,
+        _tag_rendered: bool,
     ) -> Result<(Described, Vec<StoredPart>, Vec<MediaPart>), String> {
-        let kinds = crate::compaction::service::Compaction::counted_kinds(tag_rendered, message)
-            .map_err(|error| error.to_string())?;
-        let cleaned = crate::compaction::opencode::exposed(message, tag_rendered);
-        let exposed = cleaned.as_ref().unwrap_or(message);
+        let exposed = message;
         let parts: Vec<(String, &Value)> = exposed["parts"]
             .as_array()
             .into_iter()
@@ -135,16 +131,10 @@ impl EntryCodec for OpenCode {
         let stored = described
             .part_digests
             .iter()
-            .zip(kinds)
-            .map(|(digest, kind)| StoredPart {
+            .map(|digest| StoredPart {
                 part: digest.part.clone(),
                 digest: digest.digest.clone(),
-                tag_kind: kind.map(|kind| {
-                    serde_json::to_value(kind)
-                        .ok()
-                        .and_then(|kind| kind.as_str().map(str::to_owned))
-                        .unwrap_or_default()
-                }),
+                tag_kind: None,
             })
             .collect();
         Ok((described, stored, media))

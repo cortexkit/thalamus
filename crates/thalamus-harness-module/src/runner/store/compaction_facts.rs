@@ -7,10 +7,58 @@
 //! before the table existed) gets them from [`Tx::rebuild_compaction_facts`], an
 //! explicit pass over its entries; ordinary appends never take it.
 use super::{entries::*, params, OptionalExtension, Tx};
-use crate::compaction::{
-    opencode::{message_facts, part_shapes, MessageFacts, PartShapes, RunFold},
-    source::{Folded, LineageFacts},
+use crate::compaction::opencode::{
+    message_facts, part_shapes, MessageFacts, Overflow, PartShapes, RunFold,
 };
+
+/// Facts about the first entries of a lineage, each as the slice function named on it
+/// would answer over those entries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LineageFacts {
+    /// The newest user message that names its model (`opencode::model_of`).
+    pub model: Option<(String, String)>,
+    /// The newest step's four usage counts (`opencode::last_usage`).
+    pub usage: Option<(u64, u64, u64, u64)>,
+    /// The newest measured request, as `(ordinal, tokens)` (`opencode::measured_input`).
+    pub reading: Option<(u64, u64)>,
+    /// The newest provider overflow refusal and its ordinal.
+    pub overflow: Option<(u64, Overflow)>,
+    /// The entries' size in characters.
+    pub chars: u64,
+}
+
+/// Facts folded entry by entry: what the store keeps beside each entry so a reader can
+/// answer [`LineageFacts`] for any prefix from one row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Folded {
+    /// The characters of the entries through this one.
+    pub chars_through: u64,
+    /// The newest entry so far, for each property, by ordinal.
+    pub model_user: Option<u64>,
+    pub marker_user: Option<u64>,
+    pub path: Option<u64>,
+    pub reading: Option<u64>,
+    pub overflow: Option<u64>,
+    /// The newest user message that starts a new run (`RunFold::starts`).
+    pub turn_user: Option<u64>,
+}
+
+impl Folded {
+    /// The row of entry `ordinal`, from the row before it (`None` for the first).
+    pub fn next(previous: Option<&Folded>, ordinal: u64, own: &MessageFacts) -> Folded {
+        let base = previous.cloned().unwrap_or_default();
+        let newest = |is: bool, before: Option<u64>| if is { Some(ordinal) } else { before };
+        Folded {
+            chars_through: base.chars_through + own.chars,
+            model_user: newest(own.model.is_some(), base.model_user),
+            marker_user: newest(own.marker_user, base.marker_user),
+            path: newest(own.path, base.path),
+            reading: newest(own.reading.is_some(), base.reading),
+            overflow: newest(own.overflow.is_some(), base.overflow),
+            turn_user: newest(own.run.starts, base.turn_user),
+        }
+    }
+}
 
 /// Facts about the first entries of a lineage, read from the newest of their rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

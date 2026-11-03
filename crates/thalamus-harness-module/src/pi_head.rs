@@ -63,11 +63,10 @@ pub struct OpenRequest {
     pub cwd: String,
     pub pi_version: String,
     pub model: Model,
-    /// The newest compaction Thalamus had Pi write on Pi's current leaf path, found by
-    /// the extension when it attaches. The open settles a cut a restart interrupted:
-    /// one Pi appended is confirmed, one it never appended is rolled back.
+    /// The newest compaction the extension found on Pi's current leaf path when it
+    /// attached. Accepted and not used until compaction runs on Pi heads again.
     #[serde(default)]
-    pub newest_compaction: Option<crate::runner::pi_cut::CompactionReport>,
+    pub newest_compaction: Option<serde_json::Value>,
     /// `details.cortexkit_checkpoint` on the in-effect compaction entry, whoever wrote
     /// it. A head Magic Context moved in from standalone carries its adoption cut here,
     /// and the session's first open starts numbering at it.

@@ -182,8 +182,11 @@ impl Tx<'_> {
             .collect();
         let crash_edits = self.crash_edits()?;
         for (position, raw) in snapshot.history.iter().enumerate().skip(start) {
-            let value = super::super::compaction::entry(position as u64, raw)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            let value = stored_entry(raw).map_err(|problem| {
+                rusqlite::Error::InvalidParameterName(format!(
+                    "unreadable entry at {position}: {problem}"
+                ))
+            })?;
             let decoded = super::entry_codec::for_session(session)?.decode(&value);
             let mid = decoded.mid.ok_or(rusqlite::Error::InvalidQuery)?;
             let run_id = attribution.get(position).and_then(Option::as_deref);
@@ -510,4 +513,26 @@ impl Tx<'_> {
         )?;
         Ok(())
     }
+}
+
+/// A stored host message as JSON, with the members every reader relies on: a Pi
+/// journal row's top-level id, or an OpenCode message's id, role and parts.
+pub(crate) fn stored_entry(text: &str) -> Result<Value, &'static str> {
+    let message: Value = serde_json::from_str(text).map_err(|_| "not_json")?;
+    if crate::compaction::pi::is_row(&message) {
+        if message["id"].as_str().is_none_or(str::is_empty) {
+            return Err("message_id_missing");
+        }
+        return Ok(message);
+    }
+    if message["info"]["id"].as_str().is_none_or(str::is_empty) {
+        return Err("message_id_missing");
+    }
+    if !message["info"]["role"].is_string() {
+        return Err("role_missing");
+    }
+    if !message["parts"].is_array() {
+        return Err("parts_missing");
+    }
+    Ok(message)
 }

@@ -743,6 +743,11 @@ pub(crate) struct SessionRecord {
     /// which admits its reads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_adopt: bool,
+    /// This session record's incarnation (llm-runner 0.8): minted when the record is
+    /// created, and new whenever a session id's record is discarded and the session
+    /// moves in again, so a reader's cached pages from before never bind to it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub incarnation: String,
     /// Why the session ended for good. Set only when re-admitting its OpenCode host
     /// fails in a way a retry can't fix, or its history can no longer be read; a
     /// transient failure such as a startup timeout leaves it unset, and recovery retries.
@@ -904,11 +909,21 @@ pub struct Runner {
     /// The context window and output limit each session's host last reported for its
     /// model, from the host's system hook.
     model_limits: Mutex<BTreeMap<String, (Option<u64>, Option<u64>)>>,
+    /// A model step the host refused before sending it, by session: the run it belonged
+    /// to ends with that refusal once the host goes idle without an answer.
+    step_refusals: Mutex<BTreeMap<String, StepRefusal>>,
     live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
     lifecycle: lifecycle::Lifecycle,
     late_landing_proofs: std::sync::atomic::AtomicU64,
     history_read_retries: std::sync::atomic::AtomicU64,
     history_changing_refusals: std::sync::atomic::AtomicU64,
+}
+
+/// A model step the host refused before sending it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StepRefusal {
+    pub run_id: String,
+    pub reason: String,
 }
 
 /// What the runner needs to host compaction providers: each session's provider state,
@@ -918,6 +933,25 @@ pub(crate) struct Compacting {
     pub(crate) sessions: crate::neutral::session::Compaction,
     pub(crate) routes: Arc<crate::neutral::route::Routes>,
     pub(crate) modules: Arc<crate::compaction::client::SubcRoutes>,
+}
+
+impl SessionRecord {
+    /// The incarnation readers bind pages to. A record written before incarnations
+    /// existed gets one derived from its session and history version, stable for it.
+    pub(crate) fn incarnation(&self) -> String {
+        if !self.incarnation.is_empty() {
+            return self.incarnation.clone();
+        }
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(format!("{}:{}:incarnation", self.session, self.lineage));
+        let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        format!("inc_{hex}")
+    }
+}
+
+/// A fresh incarnation for a session record being created.
+pub(crate) fn new_incarnation() -> String {
+    format!("inc_{}", uuid::Uuid::new_v4().simple())
 }
 
 impl Runner {
@@ -1079,6 +1113,7 @@ impl Runner {
             observation_errors: Mutex::new(BTreeMap::new()),
             model_inputs: Mutex::new(BTreeMap::new()),
             model_limits: Mutex::new(BTreeMap::new()),
+            step_refusals: Mutex::new(BTreeMap::new()),
             resync_windows: Mutex::new(BTreeMap::new()),
             wake,
             clock,
@@ -1106,6 +1141,20 @@ impl Runner {
         self.plans.clone()
     }
 
+    pub(crate) fn step_refusal(&self, session_ref: &str) -> Option<StepRefusal> {
+        self.step_refusals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_ref)
+            .cloned()
+    }
+    pub(crate) fn set_step_refusal(&self, session_ref: &str, refusal: Option<StepRefusal>) {
+        let mut refusals = self.step_refusals.lock().unwrap_or_else(|p| p.into_inner());
+        match refusal {
+            Some(refusal) => refusals.insert(session_ref.to_owned(), refusal),
+            None => refusals.remove(session_ref),
+        };
+    }
     pub(crate) fn compaction(&self) -> Option<Arc<Compacting>> {
         self.compaction
             .read()

@@ -308,16 +308,9 @@ impl Endpoint {
             shim_v4::PI_TOOLS_EXECUTE | shim_v4::PI_TOOLS_CANCEL => {
                 return self.tool(reference, session, path, &value).await
             }
+            // No cut is prepared while compaction is off for Pi heads.
             shim_v4::PI_CUT_ACTIVATE | shim_v4::PI_CUT_CONFIRM => {
-                // The cut requests are decoded strictly, so the transport's own fields
-                // come off first.
-                let mut value = value;
-                if let Some(object) = value.as_object_mut() {
-                    for field in ["protocol_version", "request_id", "session_id"] {
-                        object.remove(field);
-                    }
-                }
-                return self.runner.pi_cut_dispatch(reference, path, value).await;
+                return Ok(json!({"accepted": false, "reason": "no_cut_pending"}));
             }
             shim_v4::WATCH => {}
             shim_v4::BATCH => {
@@ -449,18 +442,6 @@ impl Endpoint {
                 return Ok(json!({"accepted":false,"reason":error.code,"detail":error.detail}))
             }
         };
-        if let Err(reason) = self
-            .runner
-            .pi_cut_on_open(
-                &reference,
-                crate::runner::pi_cut::CutOpen {
-                    newest_compaction: request.newest_compaction.clone(),
-                },
-            )
-            .await
-        {
-            return Ok(json!({"accepted":false,"reason":reason}));
-        }
         let mut reply = self
             .transport
             .request(&reference, shim_v4::OPEN, json!({}))
