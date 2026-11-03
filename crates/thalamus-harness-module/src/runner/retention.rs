@@ -79,8 +79,9 @@ impl Runner {
     /// once, before startup recovery can relaunch any of them. Their records number
     /// messages from 0, and a session enters 0.8 only by moving in or starting fresh,
     /// so each is retired through the explicit-deletion path: its runner records are
-    /// erased, its history-version floor rises past every version it served, and a
-    /// head's own database is kept for its move. A session retired here can be created
+    /// erased and its history-version floor rises past every version it served. A head
+    /// (a long-lived agent session) keeps its own OpenCode database, from which Magic
+    /// Context can move the session back in. A session retired here can be created
     /// again under the same id. A failure leaves that session listed for the next start.
     pub(super) async fn cut_over(&self) -> Result<(), Error> {
         let pending = self.store.pre_contract_sessions()?;

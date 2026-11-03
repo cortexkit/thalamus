@@ -1,8 +1,8 @@
-//! `session.history` (llm-runner §4.6, §4.7). Every entry of the active path is
-//! numbered when it is stored, from ordinal 1, so a history page is a range of the
-//! runner's own index: the same entries, ordinals and bytes `session.read` serves,
-//! with backward navigation and opaque cursors. Bodies come from the harness's own
-//! store, through the same reader as `session.read`.
+//! `session.history`, as `cortexkit-role-llm-runner`'s contract defines it. Every entry
+//! of the active path is numbered when it is stored, from ordinal 1, so a history page is
+//! a range of the runner's own index: the same entries, ordinals and bytes
+//! `session.read` serves, with backward navigation and opaque cursors. Bodies come from
+//! the harness's own store, through the same reader as `session.read`.
 use super::read::{FRAME_HEADER, FRAME_LIMIT};
 use super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -683,8 +683,8 @@ mod tests {
     #[tokio::test]
     async fn a_byte_cap_keeps_the_nearest_entries_and_the_cursor_resumes_there() {
         let f = seeded(20).await;
-        // The size of a one-entry page as the runner encodes it, before the reply
-        // envelope; a cap just above it leaves room for exactly that entry.
+        // The size of a one-entry page as the runner encodes it, before it is wrapped
+        // in the reply; a cap just above it leaves room for exactly that entry.
         let size = |params: Value| {
             let f = &f;
             async move {

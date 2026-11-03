@@ -119,8 +119,9 @@ pub(super) fn hide_dropped(
     if crash_edits.is_empty() {
         return;
     }
-    // The runner's edits address the filtered transcript; the shim still receives
-    // native part indexes, including the parts the crash seal removes from that request.
+    // The runner's edits address the transcript with crash-recovery edits applied (the
+    // calls a restart cut off are removed); the OpenCode plugin still addresses parts by
+    // their index in OpenCode's own message, removed parts included.
     for edit in edits.iter_mut() {
         let (mid, part) = match edit {
             Edit::Prepend { mid, part, .. }

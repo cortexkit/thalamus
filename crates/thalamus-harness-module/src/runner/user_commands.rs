@@ -190,8 +190,8 @@ impl From<&SessionRecord> for CommandRoute {
     }
 }
 
-/// The session a user command acts on: the route's. A 0.7 caller still names it as
-/// `session_ref`, which llm-runner 0.8.1 accepts and ignores.
+/// The session a user command acts on: the route's. A caller written for llm-runner 0.7
+/// still names it as `session_ref`, which llm-runner 0.8.1 accepts and ignores.
 fn request_session(binding: &Binding, _params: &Value) -> Result<String, Refusal> {
     binding.session_ref()
 }

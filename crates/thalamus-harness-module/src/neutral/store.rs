@@ -48,7 +48,7 @@ pub struct Stored {
     pub setup: SetupState,
 }
 
-/// Whether the provider manages the session (contract S1-S3).
+/// Whether the provider manages the session.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SetupState {
     /// Setup was answered `ready`, and the provider hasn't said since that it lost the

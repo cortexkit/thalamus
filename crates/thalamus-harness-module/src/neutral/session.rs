@@ -33,7 +33,8 @@ use super::store::{CompactionStore, Stored};
 /// The plan's compaction item, frozen with the session: the provider module, the
 /// session's role (`preset`, which llm-runner requires and Setup carries unchanged),
 /// and the provider's own parameters. `composition` is the plan's tool composition,
-/// sent with step-transform declarations.
+/// sent along when the runner fetches step-transform providers' declarations (the
+/// hooks they serve).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Item {
     pub provider: String,
@@ -297,8 +298,10 @@ impl Compaction {
     /// ride when the request rewrites the cache anyway or wouldn't fit, then the pending
     /// view if it still fits. Returns the plan the step renders.
     ///
-    /// `entries` are the session's entries after its latest marker's cut, numbered from
-    /// `checkpoint`.
+    /// `entries` are the session's entries from the first one its host still sends:
+    /// the first kept entry of the host's latest compaction marker (OpenCode's compaction
+    /// message, Pi's compaction entry), or the first entry when there is none. Their parts
+    /// are numbered from `checkpoint`, the highest tag number before that entry.
     pub async fn before_step(
         &self,
         session_ref: &str,

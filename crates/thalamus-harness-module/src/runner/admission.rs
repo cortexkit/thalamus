@@ -123,8 +123,9 @@ impl Runner {
             }
         }
         // A daemon-attested bind under the session's exact scope epoch has already
-        // checked the carrier's principal and target grant. ScopeStamp intentionally
-        // omits the carrier list; a stamp for any other scope grants no access here.
+        // checked that the scope lets this caller reach this module. The route's scope
+        // stamp doesn't list the modules the scope admits, so a stamp for any other scope
+        // grants no access here.
         if matches!(
             method,
             ops::SESSION_OUTPUT_REFS | ops::SESSION_OUTPUT_REF_READ
@@ -204,9 +205,9 @@ impl Runner {
             tracing::info!(target: "runner", method, caller = %module, runner_role_declared = declared,
                 is_provider = provider == Some(module.as_str()), "session operation refused: caller is not the owner");
             // A refused read names nobody: the owner's principal would tell a stranger
-            // who runs the session. The owner-only operations the contract lists keep
-            // the owner in their refusal's detail; a method this runner doesn't serve,
-            // such as one an older contract had, names nobody either.
+            // who runs the session. A refusal of any other operation this runner serves
+            // keeps the owner in its detail; a method this runner doesn't serve names
+            // nobody either.
             let owner_only = super::OPS.contains(&method) && !READ_OPS.contains(&method);
             let owner = owner_only.then_some(&session.owner);
             return Err(Refusal::not_owner(owner));

@@ -58,7 +58,7 @@ impl crate::bridge::shim::StepHook for Steps {
 }
 
 /// Why a step or a turn ends before any model call when its plan names a compaction
-/// provider and no view is in place (compaction contract, Setup answers).
+/// provider and no view from that provider is in place.
 pub(crate) const COMPACTION_UNAVAILABLE: &str = "compaction_unavailable";
 
 /// The run error a session's turn ends with instead of reaching the model, if its plan

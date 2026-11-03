@@ -1,6 +1,7 @@
 //! Routes to provider modules for the runner's calls that need no session route: a
-//! step-transform provider's declarations at plan admission, and Astrocyte's billing
-//! watermark.
+//! step-transform provider's declarations (the hooks it serves for a preset, with their
+//! time budgets), fetched when a plan is admitted, and Astrocyte's billing watermark,
+//! the time up to which Astrocyte has read the worker sessions' model usage.
 use async_trait::async_trait;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
@@ -182,8 +183,8 @@ impl SubcRoutes {
     }
 }
 /// Module-level routes to provider modules, for calls that name no session: a
-/// step-transform provider's declaration at plan admission. Tests script providers
-/// behind this.
+/// step-transform provider's declaration, fetched when a plan is admitted. Tests
+/// script providers behind this.
 pub(crate) trait ModuleRoutes: Send + Sync {
     fn client(&self, provider: &str, scope: Option<&crate::management::SessionScope>) -> Client;
 }

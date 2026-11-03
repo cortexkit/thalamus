@@ -193,8 +193,9 @@ pub fn certificate(db: &Path, session: &str, cut: &str) -> Result<Certificate, E
 ///
 /// - `messages` holds every message row in OpenCode's order `(time_created, id)`, each
 ///   `{mid, entry, finished_summary}`.
-/// - `entry` is the row's ordinal under the compaction contract's OpenCode 1 rule (W4.2),
-///   counted from 1, and null for both rows of a completed compaction pair.
+/// - `entry` is the row's ordinal under the runner's OpenCode 1 counting
+///   ([`crate::compaction::opencode::counted_rows`]), counted from 1, and null for both
+///   rows of a completed compaction pair.
 /// - `finished_summary` is a different rule on purpose: the standalone Magic Context
 ///   plugin's, exactly `summary: true` and `finish: "stop"`, with or without an error.
 ///   Move-in rebuilds that plugin's old numbering from it.
@@ -513,8 +514,8 @@ mod tests {
     /// Every row is listed in OpenCode's order. Entries follow W4.2 from 1 (a completed
     /// pair's two rows are null; the standalone marker counts), and `finished_summary`
     /// follows the plugin's own rule: a summary that stopped on `length` still ends a
-    /// completed pair under W4.2 (any finish value), yet the plugin never treated it as
-    /// a finished summary.
+    /// completed pair for the runner's counting (any finish value), yet the plugin never
+    /// treated it as a finished summary.
     #[test]
     fn the_move_in_list_numbers_every_row_by_w4_2_and_marks_the_plugins_summaries() {
         let dir = tempfile::tempdir().unwrap();
@@ -545,8 +546,8 @@ mod tests {
             ]
         );
         assert_eq!(list["newest"], json!({"mid": "m7", "ordinal": 5}));
-        // A summary that stopped on length: W4.2 still leaves its pair out, and the
-        // plugin doesn't mark it.
+        // A summary that stopped on length: the runner's counting still leaves its pair
+        // out, and the plugin doesn't mark it.
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute(
             "UPDATE message SET data=json_set(data,'$.finish','length') WHERE id='m4'",

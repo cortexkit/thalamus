@@ -354,8 +354,9 @@ pub trait WindowIngest: Send + Sync {
     async fn hold(&self, _session: &str, _estimate: u64) -> Result<Value, &'static str> {
         Err("hold_unsupported")
     }
-    /// Return the current lineage and first ordinal, the cut (window-start
-    /// marker), acknowledged cursor, view (the runner's own edits) and run limits.
+    /// Return the current lineage and first ordinal, the cut (window-start marker), the
+    /// newest message the runner has stored from the plugin (its acknowledged position),
+    /// the view (the runner's own edits) and the run limits.
     async fn open(&self, session: &str) -> Result<OpenState, &'static str>;
     async fn batch(&self, session: &str, batch: Batch) -> Result<BatchAck, &'static str>;
     /// Durably end the active run with this reason and block later steps while mid

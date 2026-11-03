@@ -1,5 +1,7 @@
 //! The route a runner opens to one session's provider: its compaction provider for
-//! Setup, notices and rides, or a step-transform provider for its hooks.
+//! Setup, notices and rides (asking for a view right before a model request that
+//! rewrites the prompt cache anyway or wouldn't fit), or a step-transform provider for
+//! its hooks.
 //!
 //! Both contracts bind every call to one session: the route's binding names the
 //! session's harness and id, the route opens under the session's scope (which gives the

@@ -14,11 +14,11 @@ pub fn finished(message: &Value) -> bool {
 }
 
 /// Which of a session's stored OpenCode 1 messages, in host order, are entries the
-/// runner counts and serves (compaction contract W4.2): every message except the two
-/// rows of a compaction pair whose summary completed, that is the assistant summary
-/// (`summary`, a `finish`, no `error`) and the user message carrying the `compaction`
-/// part it answers. Until its summary completes, the opener is an entry: OpenCode sends
-/// it to the model. A step that died before its model call counts.
+/// runner counts and serves (W4.2 in `cortexkit-role-compaction`'s contract): every
+/// message except the two rows of a compaction pair whose summary completed, that is the
+/// assistant summary (`summary`, a `finish`, no `error`) and the user message carrying
+/// the `compaction` part it answers. Until its summary completes, the opener is an entry:
+/// OpenCode sends it to the model. A step that died before its model call counts.
 pub fn counted_rows(messages: &[Value]) -> Vec<bool> {
     let completed_summary = |info: &Value| {
         info["role"] == "assistant"

@@ -504,8 +504,9 @@ impl Runner {
     }
 
     pub(super) async fn read(&self, binding: &Binding, params: &Value) -> Result<String, Refusal> {
-        // A 0.7 caller still names the history line it read from; it is ignored, and an
-        // `after_mid` without `history_version` is refused like any other stale cursor.
+        // A caller written for llm-runner 0.7 still names the history line it read from
+        // (`lineage_id`); it is ignored, and an `after_mid` without `history_version` is
+        // refused like any other stale cursor.
         let mut params = params.clone();
         if let Some(object) = params.as_object_mut() {
             object.remove("lineage_id");
@@ -534,8 +535,8 @@ impl Runner {
         let mut _guard = Some(self.lock(&session_ref).await);
         self.observe_locked(&session_ref, &mut _guard).await;
         let Some(session) = self.readable_snapshot(&session_ref)? else {
-            // Every 0.8 page names the history it was read from, a session this runner
-            // holds no record of included.
+            // Every page names the history version and incarnation it was read from,
+            // including for a session this runner holds no record of.
             let (version, incarnation) = self.unwritten_identity(&session_ref);
             if request
                 .history_version

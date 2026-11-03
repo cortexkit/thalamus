@@ -663,7 +663,8 @@ impl Store {
         model_digest::enable(&store)?;
         call_identity::enable(&store)?;
         output_refs::enable(&store)?;
-        // Last: it lists the sessions the runner's tables hold now, before any 0.8 write.
+        // Last: it lists the sessions the runner's tables hold now, before this build
+        // writes anything under llm-runner 0.8's rules.
         contract::enable(&store)?;
         Ok(Self {
             db: store,

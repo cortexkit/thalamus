@@ -719,7 +719,8 @@ pub(crate) struct SessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expired_at: Option<u64>,
     /// The plan's compaction item. The provider's state for the session is kept apart
-    /// (`neutral::store`), since a view can be several megabytes.
+    /// (`neutral::store`), since its view (the provider's edits over the transcript) can
+    /// be several megabytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<crate::neutral::session::Item>,
     /// How many times this admission's lineage was replaced; lineage ids the runner

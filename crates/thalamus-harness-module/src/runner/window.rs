@@ -205,8 +205,8 @@ impl Runner {
     /// [`Runner::prepare_window`] under a session lock the caller already holds.
     ///
     /// The window's view holds only the edits the runner makes itself: sends delivered
-    /// with a tool result, and calls a crash recovery sealed. Compaction views reach the
-    /// host as a render plan instead.
+    /// with a tool result, and calls a restart cut off, which crash recovery removes.
+    /// Compaction views reach the host as a render plan instead.
     async fn prepare_window_guarded(
         &self,
         session_ref: &str,
