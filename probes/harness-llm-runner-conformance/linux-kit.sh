@@ -9,8 +9,8 @@ fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 repository="$(cd "$1" && pwd)"
-THALAMUS_OPENCODE_BIN="$(realpath "$2")"
-export THALAMUS_OPENCODE_BIN
+THALAMUS_OPENCODE2_BIN="$(realpath "$2")"
+export THALAMUS_OPENCODE2_BIN
 pin="$(python3 - "$root/Cargo.toml" <<'PY'
 import sys, tomllib
 with open(sys.argv[1], 'rb') as f:
@@ -22,7 +22,7 @@ if [[ ${3:-$pin} != "$pin" ]]; then
     exit 2
 fi
 [[ $(git -C "$repository" rev-parse "$pin^{commit}") == "$pin" ]]
-[[ $("$THALAMUS_OPENCODE_BIN" --version) == 1.18.35 ]]
+[[ $("$THALAMUS_OPENCODE2_BIN" --version) == "opencode v2.2.3" ]]
 export RUSTC_WRAPPER='' CARGO_BUILD_RUSTC_WRAPPER=''
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/linux-kit}"
 mkdir -p "$CARGO_TARGET_DIR"
@@ -61,8 +61,8 @@ export THALAMUS_SUBCONSCIOUS_ROOT="$sub"
 {
     printf 'Runner revision: '; git rev-parse HEAD
     printf 'Daemon revision: '; git -C "$sub" rev-parse HEAD
-    printf 'OpenCode: '; "$THALAMUS_OPENCODE_BIN" --version
-    sha256sum "$THALAMUS_OPENCODE_BIN"
+    printf 'OpenCode: '; "$THALAMUS_OPENCODE2_BIN" --version
+    sha256sum "$THALAMUS_OPENCODE2_BIN"
     rustc --version
     cargo --version
     python3 --version
@@ -167,10 +167,8 @@ for p in pathlib.Path(sys.argv[1]).glob('run-*'):
         shutil.move(str(p), str(pathlib.Path(sys.argv[3]) / p.name))
 PY
 set +e
-# The scaling benchmark needs its own driver and is not a conformance test.
 cargo test --locked -p thalamus-harness-module --lib -j "$jobs" -- \
-    real_opencode real_private_host_delete_after_shutdown --ignored --nocapture \
-    --test-threads=1 --skip real_opencode1_scaling_step_cost \
+    runner::tests_opencode2_real:: --ignored --nocapture --test-threads=1 \
     2>&1 | tee "$evidence/real-opencode.log"
 real_status=${PIPESTATUS[0]}
 set -e

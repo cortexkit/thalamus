@@ -99,7 +99,7 @@ git -C "$source_repository" rev-parse --path-format=absolute --git-path objects 
 git -C "$work/sub" update-ref --no-deref HEAD "$pin"
 export THALAMUS_SUBCONSCIOUS_ROOT="$work/sub"
 "$root/probes/opencode-linux/fetch.sh" "$work/opencode"
-export THALAMUS_OPENCODE_BIN="$work/opencode/opencode"
+export THALAMUS_OPENCODE2_BIN="$work/opencode/opencode"
 cargo build --locked --manifest-path "$work/sub/Cargo.toml" --bin ck-subc --bin ck-bus -j 8 \
     --target-dir "$CARGO_TARGET_DIR/daemon-$pin" --message-format=json-render-diagnostics \
     > "$evidence/daemon-build.jsonl"

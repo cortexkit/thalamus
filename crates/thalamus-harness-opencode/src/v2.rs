@@ -197,6 +197,21 @@ impl Client {
             .await
     }
 
+    /// Call any other route, as a person's own client would: the answer's `data`, `Null`
+    /// for a route that answers with no content, or `None` when the server answers 404.
+    pub async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Option<Value>, RunnerError> {
+        Ok(self
+            .http
+            .json(method, path, body, BUDGET)
+            .await?
+            .map(|reply| reply.get("data").cloned().unwrap_or(Value::Null)))
+    }
+
     async fn data(
         &self,
         method: &str,

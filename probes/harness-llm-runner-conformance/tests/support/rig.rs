@@ -312,8 +312,8 @@ impl Subject {
             "private daemon source does not match root workspace pin"
         );
         let opencode = PathBuf::from(
-            std::env::var_os("THALAMUS_OPENCODE_BIN")
-                .expect("set THALAMUS_OPENCODE_BIN to private stock OpenCode 1.18.35"),
+            std::env::var_os("THALAMUS_OPENCODE2_BIN")
+                .expect("set THALAMUS_OPENCODE2_BIN to private stock OpenCode 2.2.3"),
         );
         let version_root = tempfile::tempdir().unwrap();
         let version = Command::new(&opencode)
@@ -324,7 +324,10 @@ impl Subject {
             .output()
             .unwrap();
         assert!(version.status.success());
-        assert_eq!(String::from_utf8(version.stdout).unwrap().trim(), "1.18.35");
+        assert_eq!(
+            String::from_utf8(version.stdout).unwrap().trim(),
+            "opencode v2.2.3"
+        );
         let daemon = ckdev_binary(PathBuf::from(
             std::env::var_os("CK_SUBC_BIN").expect("set CK_SUBC_BIN to the pinned build artifact"),
         ));
@@ -386,7 +389,7 @@ impl Subject {
         let harness_config = root.join("harness.json");
         json_file(
             &harness_config,
-            &json!({"allowed_roots":[root.join("project")],"executable":self.opencode,"plugin":self.repo.join("opencode-plugin/thalamus/index.mjs"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models}}},"native_tools":{"enabled":true,"connection_file":root.join("runtime/subc-connection.json"),"project_root":root.join("project")}}),
+            &json!({"opencode2":{"executable":self.opencode,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models}}}}}),
         )?;
         let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json")),"CONFORMANCE_WORKDIR":root.join("project")});
         json_file(
@@ -486,7 +489,7 @@ impl Subject {
             serde_json::from_slice(&std::fs::read(root.join(format!("{id}.json"))).map_err(error)?)
                 .map_err(error)?;
         // The principal and scope in the bind are produced by the daemon, not injected into the runner.
-        let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":root.join("project"),"harness":"opencode","session":native::bound_name(session)},"consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":id},"ref":"conformance","scope_epoch":1}});
+        let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":root.join("project"),"harness":"opencode2","session":native::bound_name(session)},"consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":id},"ref":"conformance","scope_epoch":1}});
         let route = route::Route::open(&root.join("runtime/subc-connection.json"), request).await?;
         self.captures.lock().unwrap().routed(session, root)?;
         Ok(route)
@@ -598,7 +601,7 @@ impl LlmRunnerSubject for Subject {
         let reference =
             cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
                 runner: self.runner_id(),
-                harness: "opencode",
+                harness: "opencode2",
                 session,
             });
         Ok((reference, fields))
@@ -658,7 +661,7 @@ impl LlmRunnerSubject for Subject {
             .user_commands(session, calls, requests, host_commands)
     }
     fn capabilities(&self) -> BTreeSet<Capability> {
-        let mut declared = advertised(thalamus_harness_module::runner::GROUPS);
+        let mut declared = advertised(thalamus_harness_module::runner::GROUPS_OPENCODE2);
         // The one fixture capability the rig implements: the provider holds a call
         // with `hold: true` until the case releases it.
         declared.insert(Capability::HoldToolCalls);
@@ -837,10 +840,9 @@ impl LlmRunnerSubject for Subject {
         }
         plan.as_object().cloned()
     }
-    /// Starts the session the way a person's own OpenCode does: OpenCode's import seeds
-    /// an empty session into the head folder, `harness.host_start` starts the head with
-    /// `plan` (as core starts a head), and the person's turn, if any, goes straight to the
-    /// head's OpenCode, not through the role.
+    /// Starts the session the way core starts a head: `harness.host_start` creates it on
+    /// the shared OpenCode 2 server with `plan`, and the person's turn, if any, goes
+    /// straight to the server, not through the role.
     async fn start_host_session(
         &self,
         handle: &Instance,
@@ -850,7 +852,6 @@ impl LlmRunnerSubject for Subject {
     ) -> Result<(), HarnessError> {
         use cortexkit_role_llm_runner_conformance::RunnerRoute as _;
         let native = native::bound_name(session);
-        native::seed_head(&handle.root, &self.opencode, &native)?;
         let model = self.model(session);
         let route = self.bound(handle, session, &self.owner_stamp()).await?;
         let started = route
@@ -865,13 +866,7 @@ impl LlmRunnerSubject for Subject {
             return Err(error(format!("harness.host_start refused: {body:?}")));
         }
         if let Some(prompt) = prompt {
-            native::person_turn(
-                &handle.root,
-                session,
-                prompt,
-                &json!({"providerID": "conformance", "modelID": model}),
-            )
-            .await?;
+            native::person_turn(&handle.root, session, prompt).await?;
             // The turn has started once the runner holds it as a run: OpenCode stores the
             // message first, and the plugin reports it to the runner afterwards.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -1053,28 +1048,37 @@ impl LlmRunnerSubject for Subject {
     fn tool_provider_module(&self) -> String {
         "conformance-tools".into()
     }
-    /// OpenCode 1 keeps a tool's images in the tool part's `state.attachments`, so the
-    /// image is nested in its tool result whether or not the case asks for nesting. It
-    /// reaches OpenCode the real way: the provider answers an MCP image block, and the
-    /// Thalamus plugin stores it as a data-URL attachment.
+    /// OpenCode 2 keeps a tool's images as blocks of the tool item's `state.content`, so
+    /// the image is nested in its tool result whether or not the case asks for nesting.
+    /// It reaches OpenCode the real way: the provider answers an MCP image block, and the
+    /// Thalamus plugin hands it to OpenCode as a media block.
     fn media_tool_result(&self, bytes: &[u8], _nested: bool, _scenario: &str) -> Option<Value> {
         Some(image_result(bytes))
     }
-    /// OpenCode 1 stores a tool's text as one `state.output` string, so separate text
-    /// payloads ride as an MCP `structuredContent`, which the Thalamus plugin stores under
-    /// `state.metadata`; the runner describes each string there separately.
+    /// Separate text payloads ride as an MCP `structuredContent`; the runner describes
+    /// each string a tool result stores separately.
     fn multipart_tool_result(&self, texts: &[String]) -> Option<Value> {
         Some(structured_result(texts))
     }
-    /// The runner keys a message's parts by position in `parts`, as its tags and
-    /// digest rows name them, not by OpenCode's part ids.
+    /// The runner keys an OpenCode 2 message's parts as its digest rows name them: an
+    /// assistant row's `content` items by position, a user row's attached files as
+    /// `file:<i>`.
     fn read_parts(&self, message: &Value) -> Vec<(String, Value)> {
-        message["parts"]
+        if message["type"] == "assistant" {
+            return message["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(index, part)| (index.to_string(), part.clone()))
+                .collect();
+        }
+        message["files"]
             .as_array()
             .into_iter()
             .flatten()
             .enumerate()
-            .map(|(index, part)| (index.to_string(), part.clone()))
+            .map(|(index, file)| (format!("file:{index}"), file.clone()))
             .collect()
     }
     async fn install_script(&self, session: &str, script: Script) -> Result<(), HarnessError> {
@@ -1087,7 +1091,10 @@ impl LlmRunnerSubject for Subject {
         handle: &Instance,
         session: &str,
     ) -> Result<cortexkit_role_llm_runner_conformance::AttributionFixture, HarnessError> {
-        native::install_unattributed(&handle.root, session).await
+        let route = self
+            .bound_root(&handle.root, session, &self.owner_stamp())
+            .await?;
+        native::install_unattributed(&handle.root, session, &route).await
     }
     /// The runner reads no model catalog, so a route's stated support changes nothing
     /// and `Some(false)` or `None` needs no arrangement. Enforcement can't be arranged:

@@ -128,6 +128,11 @@ impl Http {
             if response.status() == 404 {
                 return Ok(None);
             }
+            // A route that answers with no content (OpenCode 2's deletes and commits)
+            // succeeded with nothing to decode.
+            if response.status() == 204 {
+                return Ok(Some(Value::Null));
+            }
             if !response.status().is_success() || !json_content_type(&response) {
                 return Err(RunnerError::InvalidResponse);
             }
