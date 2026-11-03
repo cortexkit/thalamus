@@ -374,14 +374,15 @@ impl Compaction {
         Ok(stored.views.generated_under.into_iter().collect())
     }
 
-    /// The part numbers the request that wrote a reply stamped at `created` (the host's
-    /// clock) showed the model: the latest request rendered before it. `None` when that
-    /// request is no longer kept, or showed no numbers.
+    /// The request that wrote a reply stamped at `created` (the host's clock): when it
+    /// was rendered, and the part numbers it showed the model. It's the latest request
+    /// rendered before the reply. `None` when that request is no longer kept, or showed
+    /// no numbers.
     pub async fn writing_request(
         &self,
         session_ref: &str,
         created: u64,
-    ) -> Result<Option<super::views::Shown>, String> {
+    ) -> Result<Option<(u64, super::views::Shown)>, String> {
         let _guard = self.lock(session_ref).lock_owned().await;
         let stored = self.load(session_ref)?;
         Ok(stored
@@ -390,14 +391,19 @@ impl Compaction {
             .iter()
             .rev()
             .find(|request| request.at_ms <= created)
-            .and_then(|request| request.shown.clone()))
+            .and_then(|request| Some((request.at_ms, request.shown.clone()?))))
     }
 
-    /// Record the numbers of `entries`' parts that no earlier step recorded: from the
-    /// newest entry back to the first one already recorded. A number is never given to
-    /// another part; one the transcript now gives a different part (after a revert) is
-    /// marked unusable.
-    pub fn record_numbers(&self, session_ref: &str, entries: &[Entry]) -> Result<(), String> {
+    /// Record the numbers of `entries`' parts, shown by a request rendered at `at_ms`,
+    /// that no earlier step recorded: from the newest entry back to the first one already
+    /// recorded. A number a revert gave to a new part gets a new record, and the record
+    /// from before stays for references written before then.
+    pub fn record_numbers(
+        &self,
+        session_ref: &str,
+        at_ms: u64,
+        entries: &[Entry],
+    ) -> Result<(), String> {
         let mut new = Vec::new();
         for entry in entries.iter().rev() {
             if self
@@ -417,18 +423,19 @@ impl Compaction {
             return Ok(());
         }
         self.store
-            .record_numbers(session_ref, &new)
+            .record_numbers(session_ref, at_ms, &new)
             .map_err(|error| error.to_string())
     }
 
-    /// The message and part number `number` was given, unless it was given to two.
+    /// The message and part `number` named for a request rendered at `at_ms`.
     pub fn numbered(
         &self,
         session_ref: &str,
         number: u64,
+        at_ms: u64,
     ) -> Result<Option<(String, String)>, String> {
         self.store
-            .numbered(session_ref, number)
+            .numbered(session_ref, number, at_ms)
             .map_err(|error| error.to_string())
     }
 

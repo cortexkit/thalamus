@@ -295,6 +295,23 @@ pub(super) struct ReadOptions {
 /// declares `call_identity`, each call also carries its call key (the durable part id
 /// once the call was handed to execution) and the schema pin `pin` finds stored for that
 /// key, each left out when there is none.
+/// When the host recorded an assistant message's finish, in Unix milliseconds: OpenCode's
+/// `time.completed`, or a Pi entry's own time once it has a stop reason, since Pi writes
+/// an entry only when its message ends. `None` for other roles and for a message the
+/// host hasn't finished. `time` is the row's time as the read serves it.
+fn completed_at(harness: &str, message: &Value, role: &str, time: &Value) -> Option<u64> {
+    if role != "assistant" {
+        return None;
+    }
+    if harness == "pi" {
+        return message["message"]["stopReason"]
+            .is_string()
+            .then(|| time["created"].as_u64())
+            .flatten();
+    }
+    time["completed"].as_u64()
+}
+
 fn tool_times(
     harness: &str,
     message: &Value,
@@ -388,6 +405,10 @@ pub(super) struct Entry<'a> {
     /// Each tool call's stored times, served only when the read asks for display facts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
+    /// When the host recorded an assistant message's finish, served only when the read
+    /// asks for display facts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<u64>,
     pub message: &'a RawValue,
     /// Content digests of the inline message and its parts: sent on descriptors reads,
     /// absent on inline ones, which therefore stay exactly as before.
@@ -821,6 +842,10 @@ impl Runner {
             } else {
                 Vec::new()
             };
+            let completed_at = options
+                .display_facts
+                .then(|| completed_at(&session.harness, &message, &row.role, &row.time))
+                .flatten();
             let delivered_as = stored
                 .delivered_as
                 .as_deref()
@@ -852,6 +877,7 @@ impl Runner {
                 rich_ui,
                 client_message_id,
                 tool_times,
+                completed_at,
                 message: exposed.as_deref().unwrap_or(&row.raw),
                 digest: found.as_ref().map(|found| found.digest.as_str()),
                 part_digests: found.as_ref().map(|found| {
@@ -1148,6 +1174,9 @@ impl Runner {
             crate::opencode2::HARNESS => &base["time"],
             _ => &base["info"]["time"],
         };
+        let completed_at = display_facts
+            .then(|| completed_at(&session.harness, base, role, time))
+            .flatten();
         let mut entry = Entry {
             ordinal: found.ordinal,
             mid,
@@ -1162,6 +1191,7 @@ impl Runner {
             rich_ui,
             client_message_id,
             tool_times,
+            completed_at,
             message: &placeholder,
             digest: Some(&found.digest),
             part_digests: Some(
@@ -1645,6 +1675,38 @@ mod loop_tests {
     /// An OpenCode 2 tool's display facts come from its stored item: `ran` and
     /// `completed` as its times. No call key or schema pin: OpenCode 2 sessions don't
     /// declare `call_identity`.
+    #[test]
+    fn completed_at_is_the_hosts_finish_on_finished_assistant_messages() {
+        let finished = json!({"completed": 7, "created": 3});
+        let unfinished = json!({"created": 3});
+        // OpenCode 1 and 2: the row's own finish time.
+        assert_eq!(
+            completed_at("opencode2", &json!({}), "assistant", &finished),
+            Some(7)
+        );
+        assert_eq!(
+            completed_at("opencode", &json!({}), "assistant", &finished),
+            Some(7)
+        );
+        assert_eq!(
+            completed_at("opencode2", &json!({}), "assistant", &unfinished),
+            None
+        );
+        assert_eq!(
+            completed_at("opencode2", &json!({}), "user", &finished),
+            None
+        );
+        // Pi writes an entry when its message ends, so a stopped entry's time is its finish.
+        let stopped = json!({"message": {"role": "assistant", "stopReason": "stop"}});
+        assert_eq!(
+            completed_at("pi", &stopped, "assistant", &unfinished),
+            Some(3)
+        );
+        let open = json!({"message": {"role": "assistant"}});
+        assert_eq!(completed_at("pi", &open, "assistant", &unfinished), None);
+        assert_eq!(completed_at("pi", &stopped, "user", &unfinished), None);
+    }
+
     #[test]
     fn opencode2_tool_times_come_from_the_stored_tool_item() {
         let message = json!({"type":"assistant","content":[

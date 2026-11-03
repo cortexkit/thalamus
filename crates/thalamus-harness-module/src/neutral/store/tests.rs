@@ -49,3 +49,25 @@ fn erasing_a_session_keeps_its_history_floor_which_only_rises() {
     );
     assert_eq!(compaction.history_floor("s2").unwrap(), 0);
 }
+
+/// A revert can give a removed part's number to a new part. A reference keeps the part
+/// its number named when the reply was written, before or after the reuse.
+#[test]
+fn a_reused_number_resolves_to_the_part_shown_at_the_time() {
+    let (_dir, store) = open();
+    let first = [(5, "m1".to_owned(), "0".to_owned())];
+    store.record_numbers("s1", 100, &first).unwrap();
+    // Shown again unchanged: no new record.
+    store.record_numbers("s1", 150, &first).unwrap();
+    store
+        .record_numbers("s1", 200, &[(5, "m2".to_owned(), "1".to_owned())])
+        .unwrap();
+    let named = |at| store.numbered("s1", 5, at).unwrap();
+    assert_eq!(named(99), None);
+    assert_eq!(named(150), Some(("m1".to_owned(), "0".to_owned())));
+    assert_eq!(named(199), Some(("m1".to_owned(), "0".to_owned())));
+    assert_eq!(named(200), Some(("m2".to_owned(), "1".to_owned())));
+    assert_eq!(store.numbered("s2", 5, 300).unwrap(), None);
+    store.erase("s1").unwrap();
+    assert_eq!(named(300), None);
+}

@@ -4,10 +4,10 @@
 //! Views and the outbox live in their own table, not in the session record: a view can
 //! be several megabytes, and the session record is rewritten on every update.
 //!
-//! The numbers a session's parts were given are kept too, one row per number, so a
-//! reply's output references resolve to the part the model was shown under that number
-//! even after the transcript changed: a number, once given, is never given to another
-//! part.
+//! The numbers a session's parts were given are kept too, so a reply's output references
+//! resolve to the part the model was shown under a number when the reply was written. A
+//! revert can give a removed part's number to a new part, so each number keeps every
+//! part it was given, with when it was first shown for that part.
 //!
 //! The history-version floor is in a separate table that erasing a session's
 //! compaction state never touches: a session id must never serve a history version it
@@ -42,10 +42,10 @@ pub(crate) const NUMBERS_MIGRATIONS: &[Migration] = &[Migration {
 CREATE TABLE runner_part_number (
     session_ref TEXT NOT NULL,
     number INTEGER NOT NULL,
+    since_ms INTEGER NOT NULL,
     mid TEXT NOT NULL,
     part TEXT NOT NULL,
-    conflicted INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY(session_ref, number)
+    PRIMARY KEY(session_ref, number, since_ms)
 ) WITHOUT ROWID;
 CREATE INDEX runner_part_number_mid ON runner_part_number(session_ref, mid);",
 }];
@@ -175,21 +175,34 @@ impl CompactionStore {
             .is_some())
     }
 
-    /// Record each `(number, mid, part)`. A number already given to another part is
-    /// marked conflicted, so it resolves to neither.
+    /// Record that each `(number, mid, part)` was shown at `at_ms`. A number whose
+    /// latest part is the same keeps its record; one now given to another part gets a
+    /// new record from `at_ms`.
     pub fn record_numbers(
         &self,
         session_ref: &str,
+        at_ms: u64,
         numbers: &[(u64, String, String)],
     ) -> Result<(), crate::Error> {
+        let at_ms = i64::try_from(at_ms).unwrap_or(i64::MAX);
         self.0.with_conn(|conn| {
             for (number, mid, part) in numbers {
                 let number = i64::try_from(*number).unwrap_or(i64::MAX);
+                let latest: Option<(String, String)> = conn
+                    .query_row(
+                        "SELECT mid,part FROM runner_part_number \
+                         WHERE session_ref=?1 AND number=?2 ORDER BY since_ms DESC LIMIT 1",
+                        params![session_ref, number],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                if latest.as_ref() == Some(&(mid.clone(), part.clone())) {
+                    continue;
+                }
                 conn.execute(
-                    "INSERT INTO runner_part_number(session_ref,number,mid,part) VALUES(?1,?2,?3,?4) \
-                     ON CONFLICT(session_ref,number) DO UPDATE SET conflicted=1 \
-                     WHERE mid<>excluded.mid OR part<>excluded.part",
-                    params![session_ref, number, mid, part],
+                    "INSERT OR IGNORE INTO runner_part_number(session_ref,number,since_ms,mid,part) \
+                     VALUES(?1,?2,?3,?4,?5)",
+                    params![session_ref, number, at_ms, mid, part],
                 )?;
             }
             Ok(())
@@ -197,18 +210,22 @@ impl CompactionStore {
         Ok(())
     }
 
-    /// The message and part `number` was given, unless it was given to two.
+    /// The message and part `number` named for a request rendered at `at_ms`: the
+    /// latest part it was given at or before then.
     pub fn numbered(
         &self,
         session_ref: &str,
         number: u64,
+        at_ms: u64,
     ) -> Result<Option<(String, String)>, crate::Error> {
         let number = i64::try_from(number).unwrap_or(i64::MAX);
+        let at_ms = i64::try_from(at_ms).unwrap_or(i64::MAX);
         Ok(self.0.with_read(|conn| {
             conn.query_row(
                 "SELECT mid,part FROM runner_part_number \
-                 WHERE session_ref=?1 AND number=?2 AND conflicted=0",
-                params![session_ref, number],
+                 WHERE session_ref=?1 AND number=?2 AND since_ms<=?3 \
+                 ORDER BY since_ms DESC LIMIT 1",
+                params![session_ref, number, at_ms],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()

@@ -1323,6 +1323,20 @@ async fn real_opencode2_subscription_carries_typed_run_message_and_tool_events()
     assert_eq!(entry["tool_times"][0]["schema_pin"], pin, "{entry}");
     assert_eq!(entry["tool_calls"][0]["call_key"], json!(key), "{entry}");
     assert_eq!(entry["tool_calls"][0]["dispatched_to"], "aft", "{entry}");
+    // A finished assistant message carries when OpenCode recorded its finish (llm-runner
+    // 0.8.3 `completed_at`); a user message never does.
+    assert_eq!(
+        entry["completed_at"], entry["message"]["time"]["completed"],
+        "{entry}"
+    );
+    assert!(entry["completed_at"].is_u64(), "{entry}");
+    let prompt = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["role"] == "user")
+        .unwrap_or_else(|| panic!("no user entry: {read}"));
+    assert!(prompt.get("completed_at").is_none(), "{prompt}");
     rig.running.shutdown().await;
 }
 

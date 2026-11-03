@@ -302,8 +302,8 @@ fn opencode2_scan(
 impl Runner {
     /// Resolve and record the output references in `rows`, finished OpenCode 2 assistant
     /// messages the runner just took in. A reference resolves only to a number the
-    /// request that wrote the reply showed the model, and to the part that number was
-    /// given when it was first shown (llm-runner `output_refs`); a session without a
+    /// request that wrote the reply showed the model, and to the part that number named
+    /// in that request (llm-runner `output_refs`); a session without a
     /// compaction provider shows no numbers, so its references stay unresolved. A message
     /// whose sets are recorded is left as it is: sets never change.
     pub(crate) async fn record_opencode2_output_refs(&self, session_ref: &str, rows: &[Value]) {
@@ -347,7 +347,7 @@ impl Runner {
                 _ => None,
             };
             let mut targets = BTreeMap::new();
-            if let (Some(shown), Some(compaction)) = (&shown, &compaction) {
+            if let (Some((rendered_at, shown)), Some(compaction)) = (&shown, &compaction) {
                 let wanted: std::collections::BTreeSet<u64> =
                     opencode2_scan(row, &catalog, &BTreeMap::new())
                         .iter()
@@ -360,7 +360,7 @@ impl Runner {
                 for number in wanted {
                     let Some((source_mid, part)) = compaction
                         .sessions
-                        .numbered(session_ref, number)
+                        .numbered(session_ref, number, *rendered_at)
                         .map_err(|error| Refusal::transient(&error))?
                     else {
                         continue;

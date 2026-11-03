@@ -414,7 +414,7 @@ impl Runner {
             // shows.
             compaction
                 .sessions
-                .record_numbers(session_ref, &entries)
+                .record_numbers(session_ref, at_ms, &entries)
                 .map_err(unavailable)?;
             compaction
                 .sessions
