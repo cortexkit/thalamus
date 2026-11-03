@@ -762,10 +762,10 @@ async fn real_opencode2_plan_change_applies_at_the_next_run() {
     rig.running.shutdown().await;
 }
 
-/// A module restart with a head on the shared server, as a deploy does: restart recovery
-/// brings the session back on its frozen plan, and its next turn runs with the same tools.
-/// The OpenCode 2 host installs a plan's tools per request rather than at launch, so its
-/// relaunch reports none; the session must not be ended for that.
+/// A module restart after a session has run a turn on the shared server, as in a deploy:
+/// restart recovery brings the session back on its frozen plan, and its next turn runs
+/// with the same tools. The OpenCode 2 host installs a plan's tools per request rather
+/// than at launch, so its relaunch reports none; the session must not be ended for that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_session_survives_a_module_restart() {
