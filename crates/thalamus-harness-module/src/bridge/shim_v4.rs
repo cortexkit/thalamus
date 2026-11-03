@@ -1041,7 +1041,6 @@ mod tests {
                 self.release_open.notified().await;
             }
             Ok(OpenState {
-                render_tags: self.render_tags.load(Ordering::SeqCst),
                 fields: serde_json::from_value(json!({"lineage":"lineage","first_ordinal":0,"cut":null,"acked":null,
                     "view":null,"limits":{},"ceiling":null,"cache_ttl":null,"step_budget_ms":300000})).unwrap(),
             })
@@ -1103,7 +1102,6 @@ mod tests {
                     assert!(self.committed.load(Ordering::SeqCst));
                     return Ok(WatchState {
                         seq,
-                        render_tags: self.render_tags.load(Ordering::SeqCst),
                         fields: serde_json::from_value(json!({"limits":{"final_step":true}}))
                             .unwrap(),
                     });

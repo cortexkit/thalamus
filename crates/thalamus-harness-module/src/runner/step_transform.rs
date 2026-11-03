@@ -326,26 +326,31 @@ impl super::Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compaction::client::{Error, Transport};
+    use crate::neutral::provider::CallError;
     use std::sync::{Arc, Mutex};
 
-    /// A provider answering every `transform.hook` with `answer`, recording each request.
+    /// A provider's session route answering every `transform.hook` with `answer`,
+    /// recording each request.
     struct Provider {
         answer: Option<Value>,
         seen: Mutex<Vec<Value>>,
     }
     #[async_trait::async_trait]
-    impl Transport for Provider {
-        async fn request(&self, body: Vec<u8>, _: Duration) -> Result<Vec<u8>, Error> {
+    impl Route for Arc<Provider> {
+        async fn call(&self, body: Vec<u8>, _: Duration) -> Result<Vec<u8>, CallError> {
             self.seen
                 .lock()
                 .unwrap()
                 .push(serde_json::from_slice(&body).unwrap());
             match &self.answer {
                 Some(answer) => Ok(serde_json::to_vec(&json!({"result": answer})).unwrap()),
-                None => Err(Error::Unavailable),
+                None => Err(CallError::Failed("provider down".into())),
             }
         }
+    }
+
+    fn route(provider: &Arc<Provider>) -> impl Fn(&str) -> Option<Box<dyn Route>> + '_ {
+        move |_| Some(Box::new(provider.clone()) as Box<dyn Route>)
     }
 
     fn item(on_unavailable: &str) -> StepItem {
@@ -362,9 +367,8 @@ mod tests {
     fn context() -> PreUser<'static> {
         PreUser {
             session: "ses_1",
-            harness: "opencode",
-            lineage: Some("lin_1"),
             delivery: Some("queue"),
+            at_ms: 1_700_000_000_000,
         }
     }
 
@@ -377,10 +381,9 @@ mod tests {
             ]})),
             seen: Mutex::default(),
         });
-        let transport: Arc<dyn Transport> = provider.clone();
         let blocks = pre_user(
             &[item("pass")],
-            |_| Some(Client::new(transport.clone())),
+            route(&provider),
             context(),
             vec!["hello".into()],
         )
@@ -391,20 +394,22 @@ mod tests {
         assert_eq!(seen[0]["method"], "transform.hook");
         assert_eq!(seen[0]["params"]["hook"], "pre_user");
         assert_eq!(seen[0]["params"]["blocks"], json!(["hello"]));
-        assert_eq!(seen[0]["params"]["session"], "ses_1");
+        // The route names the session; the request carries the item and the time.
+        assert!(seen[0]["params"].get("session").is_none());
         assert_eq!(seen[0]["params"]["preset"], "head");
         assert_eq!(seen[0]["params"]["delivery"], "queue");
+        assert_eq!(seen[0]["params"]["at_ms"], 1_700_000_000_000u64);
     }
 
     #[tokio::test]
     async fn an_unavailable_hook_passes_or_refuses_as_planned() {
-        let transport: Arc<dyn Transport> = Arc::new(Provider {
+        let provider = Arc::new(Provider {
             answer: None,
             seen: Mutex::default(),
         });
         let passed = pre_user(
             &[item("pass")],
-            |_| Some(Client::new(transport.clone())),
+            route(&provider),
             context(),
             vec!["hello".into()],
         )
@@ -413,7 +418,7 @@ mod tests {
         assert_eq!(passed, ["hello"]);
         let refused = pre_user(
             &[item("refuse")],
-            |_| Some(Client::new(transport.clone())),
+            route(&provider),
             context(),
             vec!["hello".into()],
         )
@@ -425,7 +430,7 @@ mod tests {
     #[tokio::test]
     async fn an_answer_outside_the_subscription_passes_the_prompt_unchanged() {
         // `replace` was never subscribed.
-        let transport: Arc<dyn Transport> = Arc::new(Provider {
+        let provider = Arc::new(Provider {
             answer: Some(
                 json!({"answer": "ops", "ops": [{"op": "replace", "block": 0, "value": "x"}]}),
             ),
@@ -433,7 +438,7 @@ mod tests {
         });
         let blocks = pre_user(
             &[item("pass")],
-            |_| Some(Client::new(transport.clone())),
+            route(&provider),
             context(),
             vec!["hello".into()],
         )

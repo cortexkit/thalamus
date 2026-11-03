@@ -358,14 +358,12 @@ async fn assert_landing_and_setup_erased(explicit: bool) {
         .compaction
         .as_mut()
         .unwrap()
-        .item
         .params
         .insert("text".into(), json!("PRIVATE_CONFIG"));
     session
         .compaction
         .as_mut()
         .unwrap()
-        .item
         .composition
         .insert("text".into(), json!("PRIVATE_CONFIG"));
     h.f.runner

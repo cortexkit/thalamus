@@ -147,7 +147,6 @@ async fn reconnect_reoffers_each_unconfirmed_push_exactly_once() {
     assert_eq!(pushes(&host, &f.session), expected);
     assert_eq!(pushes(&host, &f.session), expected);
     let snapshot = host.watch_snapshot(KEY, &f.session).unwrap();
-    assert!(snapshot.render_tags);
     assert_eq!(snapshot.fields["limits"], json!({"max_steps":3}));
     host.deliver(KEY, request(&f.session, "a")).await.unwrap();
     assert_eq!(pushes(&host, &f.session), expected);

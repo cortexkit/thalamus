@@ -412,7 +412,7 @@ async fn dropping_one_pending_call_preserves_executed_siblings_and_native_part_i
         }],
     };
     let edits = f.runner.store.read(&key, |tx| tx.crash_edits()).unwrap();
-    super::super::recovery::hide_dropped(&edits, &mut view);
+    super::super::recovery::hide_dropped(&edits, &mut view.edits);
     assert!(matches!(view.edits[0], Edit::Append { part: 1, .. }));
     assert!(matches!(view.edits[1], Edit::RemovePart { part: 0, .. }));
     f.runner.recover().await.unwrap();

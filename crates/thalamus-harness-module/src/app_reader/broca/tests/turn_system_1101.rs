@@ -76,9 +76,20 @@ fn every_head_decodes_and_its_send_grant_only_gains_the_mode() {
             serde_json::from_value(result(side, "role-describe.response.json")).unwrap();
         for head in HEADS {
             let value = result(side, &format!("{head}.response.json"));
+            // Broca's recorded heads are 0.7 heads: held to 0.7's rule, then read as the
+            // app reader reads them.
+            let old: llm_runner_07::read::HeadMeta = serde_json::from_value(value.clone())
+                .unwrap_or_else(|error| panic!("{side} {head}: {error}"));
+            assert!(old.lineage_consistent(), "{side} {head}");
+            let mut value = value;
+            value["history_version"] = value["history_version"]
+                .clone()
+                .as_u64()
+                .unwrap_or(0)
+                .into();
+            value["incarnation"] = value.get("incarnation").cloned().unwrap_or(json!(""));
             let meta: HeadMeta = serde_json::from_value(value)
                 .unwrap_or_else(|error| panic!("{side} {head}: {error}"));
-            assert!(meta.lineage_consistent(), "{side} {head}");
             let _ = send_grant(&meta, Some(&describe), false);
         }
     }

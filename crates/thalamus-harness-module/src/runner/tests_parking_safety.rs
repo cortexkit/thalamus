@@ -75,37 +75,6 @@ async fn an_unknown_delivery_label_does_not_prove_a_settled_send() {
 }
 
 #[tokio::test]
-async fn clearing_deferred_recovery_preserves_committed_compaction_floors() {
-    let h = finished().await;
-    let reference = key();
-    let mut guard = Some(h.f.runner.lock(&reference).await);
-    let mut older = h.f.runner.session(&reference).unwrap().unwrap();
-    older.parked_recovery = true;
-    h.f.runner
-        .store
-        .write(&reference, |tx| {
-            let mut current: SessionRecord = tx.session()?.unwrap();
-            let compaction = current.compaction.as_mut().unwrap();
-            compaction.tag_floor = 999;
-            compaction.notice_floor = 888;
-            current.parked_recovery = true;
-            tx.put_session(&current, h.f.runner.now())
-        })
-        .unwrap();
-    // Sealing may commit compaction progress through a separately loaded record.
-    // Clearing its caller's flag must not write that caller's older floors back.
-    h.f.runner
-        .finish_parked_recovery(&reference, &mut older, &mut guard)
-        .await
-        .unwrap();
-    let current = h.f.runner.session(&reference).unwrap().unwrap();
-    assert!(!current.parked_recovery);
-    let compaction = current.compaction.unwrap();
-    assert_eq!(compaction.tag_floor, 999);
-    assert_eq!(compaction.notice_floor, 888);
-}
-
-#[tokio::test]
 async fn orderly_shutdown_retains_unobserved_native_tail_reconciliation() {
     let mut h = finished().await;
     let parent = h.f.host.session(|host| {

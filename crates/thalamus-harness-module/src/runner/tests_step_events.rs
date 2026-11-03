@@ -168,33 +168,6 @@ async fn completed_live_step_publishes_one_content_free_hint_after_commit() {
 }
 
 #[tokio::test]
-async fn refused_plugin_step_publishes_no_hint() {
-    let h = compaction_tests::hosted();
-    h.admit().await;
-    h.read().await;
-    let (publisher, bus) = publisher(&h.f);
-    let reply =
-        h.f.call(&owner(), "session.send", send("second", "second"))
-            .await
-            .unwrap();
-    let key = owner().session_ref().unwrap();
-    h.f.runner
-        .refuse_compaction_step(&key, "host_compaction_enabled")
-        .await
-        .unwrap();
-    idle(&h.f);
-    let status =
-        h.f.call(&owner(), "run.status", json!({"run_id":reply["run_id"]}))
-            .await
-            .unwrap();
-    assert_eq!(status["state"], "error");
-    assert_eq!(status["error"]["provider_code"], "compaction_unavailable");
-    publisher.flush_one(&bus).await;
-    assert_eq!(publisher.snapshot()["queued"], 0);
-    assert!(bus.notices.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
 async fn rolled_back_live_entry_publishes_no_hint() {
     use crate::runner::store::{transcript::NewEntry, window::WindowInput};
     let f = fixture();

@@ -85,8 +85,6 @@ async fn quiescence_requires_complete_and_settled_window_evidence() {
         "retired_lineage_reconciliation",
         "native_pending",
         "settled_native",
-        "prepared_cut",
-        "preparing_cut",
         "live_control",
         "pending_command",
         "missing_window",
@@ -99,13 +97,6 @@ async fn quiescence_requires_complete_and_settled_window_evidence() {
             "{obstruction}: fixture was not idle"
         );
         match obstruction {
-            "preparing_cut" => {
-                h.f.runner
-                    .preparing_cuts
-                    .lock()
-                    .unwrap()
-                    .insert(reference.clone());
-            }
             "pending_command" | "missing_window" | "unreadable_window" => {
                 h.f.store.with_conn_fenced(|conn| {
                     match obstruction {
@@ -151,7 +142,6 @@ async fn quiescence_requires_complete_and_settled_window_evidence() {
                                 obstruction == "settled_native",
                             )?;
                         }
-                        "prepared_cut" => tx.put_prepared_cut(&json!({"ready":false}))?,
                         "live_control" => {
                             let (_, mut transport) = tx.transport()?;
                             transport["live_controls"] = json!({"control":{}});
@@ -224,39 +214,6 @@ async fn a_native_held_call_blocks_parking_even_after_the_run_ended() {
         .unwrap());
     assert!(!h.f.host.session(|host| host.ended));
     assert!(!h.f.runner.session(&reference).unwrap().unwrap().parked);
-}
-
-#[tokio::test]
-async fn a_cut_announced_during_stop_retains_eager_recovery() {
-    let h = finished().await;
-    let reference = key();
-    let (entered_tx, entered) = tokio::sync::oneshot::channel();
-    let (release, released) = tokio::sync::oneshot::channel();
-    *h.f.host.pause_next_stop.lock().unwrap() = Some((entered_tx, released));
-    let runner = h.f.runner.clone();
-    let key = reference.clone();
-    let parking = tokio::spawn(async move {
-        let mut guard = Some(runner.lock(&key).await);
-        let mut session = runner.session(&key).unwrap().unwrap();
-        runner
-            .park_quiescent(&key, &mut session, &mut guard, false)
-            .await
-    });
-    entered.await.unwrap();
-    h.f.runner
-        .preparing_cuts
-        .lock()
-        .unwrap()
-        .insert(reference.clone());
-    release.send(()).unwrap();
-    assert!(parking.await.unwrap().is_err());
-    let current = h.f.runner.session(&reference).unwrap().unwrap();
-    assert!(!current.parked);
-    assert!(current.parked_recovery);
-    assert!(!h.f.runner.recovery_status()["pending"]
-        .as_array()
-        .unwrap()
-        .is_empty());
 }
 
 #[tokio::test]

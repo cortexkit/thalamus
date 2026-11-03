@@ -578,11 +578,11 @@ pub(super) fn populated(count: u64) -> Arc<FakeRoute> {
         let messages: Vec<_> = (ordinal..(ordinal + 2).min(count))
             .map(|n| {
                 DisplayEntry::new(
+                    n,
                     format!("m{n}"),
                     705,
                     DisplayRow::new("user", vec![]).with_client_message_id(format!("phone-{n}")),
                 )
-                .with_ordinal(n)
             })
             .collect();
         route.history_replies.lock().unwrap().insert(

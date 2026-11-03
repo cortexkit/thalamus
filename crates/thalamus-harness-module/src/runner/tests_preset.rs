@@ -278,9 +278,9 @@ async fn compaction_item_preset_is_optional_and_absent_stays_absent() {
                 .snapshot(&session_ref, |tx| tx.session::<SessionRecord>())
                 .unwrap()
                 .expect("the plan session was recorded");
-        let item = record.compaction.expect("the plan's item was frozen").item;
+        let item = record.compaction.expect("the plan's item was frozen");
         assert_eq!(item.provider, "magic-context");
-        assert_eq!(item.preset.as_deref(), preset);
+        assert_eq!(Some(item.preset.as_str()), preset);
         if preset.is_none() {
             // An absent preset is never written back as `null`, `""` or a default.
             let stored = serde_json::to_string(&item).unwrap();

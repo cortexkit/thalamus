@@ -172,13 +172,12 @@ async fn descriptors_pages_describe_media_in_place_with_full_inline_digests() {
         serde_json::from_value(page(&h, json!({"from_ordinal":0,"media":"descriptors"})).await)
             .unwrap();
     assert_eq!(described.messages.len(), inline.messages.len());
-    assert_eq!(described.lineage_id, inline.lineage_id);
+    assert_eq!(described.history_version, inline.history_version);
     let blocks: ReadPage =
         serde_json::from_value(page(&h, json!({"from_ordinal":0,"media":"blocks"})).await).unwrap();
     for (index, (old, new)) in inline.messages.iter().zip(&described.messages).enumerate() {
         let stored = &blocks.messages[index];
         assert_eq!((new.ordinal, &new.mid), (old.ordinal, &old.mid));
-        assert_eq!(new.tags, old.tags, "tag rows match the inline read");
         assert_eq!(new.tool_calls, old.tool_calls);
         assert_eq!(new.run, old.run);
         assert_eq!((&new.role, new.written_at), (&old.role, old.written_at));
@@ -248,72 +247,6 @@ async fn blocks_pages_reuse_stored_digests_and_backfill_legacy_entries() {
             media_rows(&h),
             records,
             "legacy digests are stored for reuse"
-        );
-    }
-}
-
-/// On a session whose plan renders tags, a descriptors page numbers exactly the parts
-/// the inline page numbers, with the same computed numbers: text, a tool's result text
-/// and an image-only result all count. The model's text, written by a run that rendered
-/// tags, is served cleaned of the notation it wrote in both modes, and the descriptors
-/// digest is of that cleaned message.
-#[tokio::test]
-async fn descriptors_and_inline_pages_carry_the_same_computed_numbers() {
-    let h = hosted();
-    let mut hello = send("hello", "first");
-    hello["plan"] = super::compaction_tests::rendering_plan();
-    h.f.call(&owner(), "session.send", hello).await.unwrap();
-    h.f.host
-        .answer(&h.f.host.only(), "§7§ general kenobi", Some("call_1"));
-    assistant(
-        &h,
-        "msg_image",
-        json!([image_tool("call_img", PNG), {"id":"prt_t","type":"text","text":"after"}]),
-    );
-    let inline: ReadPage =
-        serde_json::from_value(page(&h, json!({"from_ordinal":0})).await).unwrap();
-    let described: ReadPage =
-        serde_json::from_value(page(&h, json!({"from_ordinal":0,"media":"descriptors"})).await)
-            .unwrap();
-    assert_eq!(described.lineage_id, inline.lineage_id);
-    let rows = |page: &ReadPage| {
-        page.messages
-            .iter()
-            .map(|m| (m.mid.clone(), m.tags.clone()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        rows(&described),
-        rows(&inline),
-        "tag rows differ by read mode"
-    );
-    let shown: Vec<String> = inline
-        .messages
-        .iter()
-        .flat_map(|m| m.tags.iter().filter_map(|t| t.tag.clone()))
-        .collect();
-    assert_eq!(shown, ["§1§", "§2§", "§3§", "§4§", "§5§"]);
-    let answer = inline
-        .messages
-        .iter()
-        .position(|m| {
-            m.message["parts"][0]["text"].is_string() && m.role.as_deref() == Some("assistant")
-        })
-        .unwrap();
-    assert_eq!(
-        inline.messages[answer].message["parts"][0]["text"],
-        "general kenobi"
-    );
-    assert_eq!(
-        described.messages[answer].message["parts"][0]["text"], "general kenobi",
-        "a descriptors page serves the model's text uncleaned"
-    );
-    let blocks: ReadPage =
-        serde_json::from_value(page(&h, json!({"from_ordinal":0,"media":"blocks"})).await).unwrap();
-    for (old, new) in blocks.messages.iter().zip(&described.messages) {
-        assert_eq!(
-            new.digest.as_deref(),
-            Some(content_digest(&old.message).as_str())
         );
     }
 }

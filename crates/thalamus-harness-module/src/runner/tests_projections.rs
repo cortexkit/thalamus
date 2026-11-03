@@ -282,13 +282,7 @@ fn full_status(f: &Fixture, run_id: &str) -> Value {
     } else {
         run.state.as_str()
     };
-    let waiting = (state == "active")
-        .then(|| f.runner.compaction().and_then(|c| c.waiting(&session_ref)))
-        .flatten();
-    let mut status = match waiting {
-        Some(waiting) => RunStatus::context_ceiling_wait(waiting.deadline_ms),
-        None => RunStatus::new(state),
-    };
+    let mut status = RunStatus::new(state);
     status.context_ceiling = run.context_ceiling.clone();
     if let Some(reason) = &run.reason {
         status = status.with_reason(RunReason::from(reason.clone()));
@@ -496,7 +490,7 @@ async fn assert_parity(f: &Fixture, what: &str) {
         });
         modes.push(ReadMode::After {
             mid: &rows[at].id,
-            lineage_id: &lineage,
+            history_version: current(&f).history_version,
         });
     }
     modes.push(ReadMode::Range {
@@ -504,7 +498,7 @@ async fn assert_parity(f: &Fixture, what: &str) {
     });
     modes.push(ReadMode::After {
         mid: "no-such-message",
-        lineage_id: &lineage,
+        history_version: current(&f).history_version,
     });
     for mode in modes {
         for (limit, cap) in [
@@ -1200,7 +1194,7 @@ async fn session_read_page_visits_only_served_entries() {
         &f,
         ReadMode::After {
             mid: "seed-299",
-            lineage_id: &lineage,
+            history_version: current(&f).history_version,
         },
         50,
         2_400,

@@ -164,10 +164,6 @@ try {
         at_sync_read["messages"][0]["message"], before_read["messages"][0]["message"],
         "surviving metadata changed: {order}"
     );
-    let session = f.runner.session(&key).unwrap().unwrap();
-    let descent = serde_json::to_value(session.descends_from).unwrap();
-    assert_eq!(descent["lineage_id"], before["lineage_id"], "order={order}");
-    assert_eq!(descent["through_ordinal"], 1, "order={order}");
     let after = f.runner.head(&owner(), &json!({})).await.unwrap();
     assert_eq!(
         after["history_version"], at_sync["history_version"],

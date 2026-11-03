@@ -47,7 +47,6 @@ impl Rig {
             thalamus_harness::contract::NativeSessionId("pi-cost".into());
         record.head = true;
         record.compaction = None;
-        record.setup_lineage = None;
         record.render_tags = true;
         drop(template);
         let dir = tempfile::tempdir().unwrap();

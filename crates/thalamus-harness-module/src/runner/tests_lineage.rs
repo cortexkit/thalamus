@@ -60,11 +60,6 @@ pub(super) async fn resync(f: &Fixture, values: Vec<Value>) {
 }
 
 #[tokio::test]
-async fn a_partial_native_suffix_snapshot_cannot_commit_a_gapped_window() {
-    partial_native_snapshot(true).await;
-}
-
-#[tokio::test]
 async fn an_uncut_native_snapshot_cannot_start_above_zero() {
     partial_native_snapshot(false).await;
 }
@@ -73,9 +68,6 @@ async fn partial_native_snapshot(has_cut: bool) {
     let mut h = compaction_tests::hosted();
     h.admit().await;
     h.read().await;
-    if has_cut {
-        cut(&h, 1, 0).await;
-    }
     h.f.call(&owner(), "session.send", send("later input", "later"))
         .await
         .unwrap();
@@ -202,16 +194,7 @@ async fn unrevert_without_cleanup_keeps_lineage_and_setup() {
             .unwrap();
         h.f.observe(&h.session_ref()).await;
     }
-    assert_eq!(h.read().await["lineage_id"], before["lineage_id"]);
-    assert_eq!(
-        h.mc.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|call| call["method"] == "compaction.setup")
-            .count(),
-        1
-    );
+    assert_eq!(h.read().await["history_version"], before["history_version"]);
 }
 
 #[tokio::test]
@@ -351,11 +334,6 @@ async fn revert_read_stays_window_sized() {
                     Ok(())
                 })
                 .unwrap();
-            if rendered {
-                h.compaction()
-                    .restart_numbering(&key, (first + 1) as u64)
-                    .unwrap();
-            }
             f.runner.observe(&key).await;
             f.host
                 .sessions
@@ -394,7 +372,7 @@ async fn revert_read_stays_window_sized() {
                 .insert(key.clone(), surviving);
             assert!(matches!(
                 h.step().await,
-                crate::compaction::service::StepOutcome::Send(_)
+                super::compaction_tests::StepOutcome::Send(_)
             ));
             let head = f.runner.head(&owner(), &json!({})).await.unwrap();
             let cost = store::entries::take_visits();
