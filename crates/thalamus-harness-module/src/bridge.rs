@@ -53,9 +53,7 @@ pub(crate) const NATIVE_CALL_LIMIT: usize = MAX_DELIVERED_FRAME_LEN - NATIVE_CAL
 
 /// The request-body cap for bridge `path`.
 fn body_limit(path: &str) -> usize {
-    if path.starts_with("/bridge/v2/ui/") {
-        crate::mc_ui::MAX_BYTES
-    } else if path == NATIVE_EXECUTE {
+    if path == NATIVE_EXECUTE {
         NATIVE_CALL_LIMIT
     } else {
         LIMIT
@@ -70,10 +68,6 @@ struct LaunchState {
     sink: Option<(Runner, SessionHandle)>,
     native_tools: Option<Arc<crate::native_tools::Lane>>,
     scope_missing: bool,
-    ui_route: Option<Arc<crate::mc_ui::route::Session>>,
-    ui: Option<Arc<crate::mc_ui::Session>>,
-    ui_binding: Option<(crate::management::SessionScope, std::path::PathBuf, String)>,
-    ui_workers: Option<Arc<crate::mc_ui::Workers>>,
     /// The runner owns this session's history: admission tells the plugin to route
     /// model steps through its thin shim, and only then may it call the shim routes.
     runner_managed: bool,
@@ -115,16 +109,6 @@ impl Launch {
             .map(|lane| lane.held_calls())
             .unwrap_or_default()
     }
-    pub(crate) fn ui_route(&self, route: Arc<crate::mc_ui::route::Session>) {
-        let mut state = self.state.lock().expect("bridge state");
-        if let Some(old) = state.ui_route.take() {
-            old.close();
-        }
-        if let Some(ui) = state.ui.take() {
-            ui.close();
-        }
-        state.ui_route = Some(route);
-    }
     pub(crate) async fn native_scope(&self, scope: crate::management::SessionScope) {
         let lane = self
             .state
@@ -136,21 +120,6 @@ impl Launch {
             let rebound = lane.rebind(scope).await;
             self.state.lock().expect("bridge state").native_tools = Some(rebound);
         }
-    }
-    pub fn ui_scope(
-        &self,
-        scope: Option<crate::management::SessionScope>,
-        root: std::path::PathBuf,
-        harness: String,
-    ) {
-        let mut state = self.state.lock().expect("bridge state");
-        let binding = scope.map(|scope| (scope, root, harness));
-        if state.ui_binding != binding {
-            if let Some(ui) = state.ui.take() {
-                ui.close();
-            }
-        }
-        state.ui_binding = binding;
     }
     /// Why the plugin's admission on this launch was refused, if it was refused for a
     /// named reason (today only [`BRIDGE_PROTOCOL_MISMATCH`]).
@@ -207,12 +176,6 @@ impl Launch {
     }
     pub fn revoke(&self) {
         if let Ok(mut state) = self.state.lock() {
-            if let Some(route) = &state.ui_route {
-                route.close();
-            }
-            if let Some(ui) = &state.ui {
-                ui.close();
-            }
             if let Some(lane) = state.native_tools.clone() {
                 // Let pending executions settle to typed cancellation before their
                 // owner route is closed; never abort the HTTP execution task here.
@@ -232,8 +195,6 @@ struct State {
     launches: Mutex<BTreeMap<String, Arc<Mutex<LaunchState>>>>,
     health: Arc<Health>,
     observations: mpsc::Sender<(Runner, SessionHandle, Value)>,
-    ui_routes: Arc<crate::mc_ui::route::Routes>,
-    ui_workers: Option<Arc<crate::mc_ui::Workers>>,
     shim: Arc<shim::Shim>,
     shim_v4: Arc<shim_v4::Transport>,
 }
@@ -275,28 +236,14 @@ impl Bridge {
         }
     }
     pub fn start(health: Arc<Health>) -> Result<Self, Error> {
-        Self::with_mc_ui(health, &crate::mc_ui::Config::default(), None)
+        Self::with_executor(health, None, None)
     }
-    pub fn with_mc_ui(
+    /// A bridge whose shim routes store their journal in `store`.
+    pub fn with_store(
         health: Arc<Health>,
-        ui: &crate::mc_ui::Config,
         store: Option<Arc<cortexkit_store::SqliteStore>>,
     ) -> Result<Self, Error> {
-        let ui_routes = crate::mc_ui::route::Routes::configured(
-            &crate::mc_ui::route::Config {
-                connection_file: ui.connection_file.clone(),
-            },
-            ui.enabled,
-        )?;
-        let workers = if ui.enabled {
-            let store = store.as_ref().cloned().ok_or("mc_ui_store_unavailable")?;
-            Some(crate::mc_ui::Workers::new(Arc::new(
-                crate::ledger_ui::Outbox::open(store)?,
-            )))
-        } else {
-            None
-        };
-        Self::with_routes(health, ui_routes, workers, store)
+        Self::with_executor(health, store, None)
     }
     /// A bridge whose shim routes store their journal in `store`.
     #[cfg(test)]
@@ -304,19 +251,7 @@ impl Bridge {
         health: Arc<Health>,
         store: Arc<cortexkit_store::SqliteStore>,
     ) -> Result<Self, Error> {
-        let routes = crate::mc_ui::route::Routes::configured(
-            &crate::mc_ui::route::Config::default(),
-            false,
-        )?;
-        Self::with_routes(health, routes, None, Some(store))
-    }
-    #[cfg(test)]
-    pub(super) fn with_ui_workers_for_tests(
-        health: Arc<Health>,
-        routes: Arc<crate::mc_ui::route::Routes>,
-        ui: Option<Arc<crate::mc_ui::Workers>>,
-    ) -> Result<Self, Error> {
-        Self::with_routes(health, routes, ui, None)
+        Self::with_executor(health, Some(store), None)
     }
     /// Serve on the test's runtime so its paused clock controls connection and
     /// handler deadlines together, rather than only the HTTP client's timers.
@@ -325,30 +260,10 @@ impl Bridge {
         health: Arc<Health>,
         store: Option<Arc<cortexkit_store::SqliteStore>>,
     ) -> Result<Self, Error> {
-        let routes = crate::mc_ui::route::Routes::configured(
-            &crate::mc_ui::route::Config::default(),
-            false,
-        )?;
-        Self::with_executor(
-            health,
-            routes,
-            None,
-            store,
-            Some(tokio::runtime::Handle::current()),
-        )
-    }
-    fn with_routes(
-        health: Arc<Health>,
-        ui_routes: Arc<crate::mc_ui::route::Routes>,
-        ui: Option<Arc<crate::mc_ui::Workers>>,
-        shim_store: Option<Arc<cortexkit_store::SqliteStore>>,
-    ) -> Result<Self, Error> {
-        Self::with_executor(health, ui_routes, ui, shim_store, None)
+        Self::with_executor(health, store, Some(tokio::runtime::Handle::current()))
     }
     fn with_executor(
         health: Arc<Health>,
-        ui_routes: Arc<crate::mc_ui::route::Routes>,
-        ui: Option<Arc<crate::mc_ui::Workers>>,
         shim_store: Option<Arc<cortexkit_store::SqliteStore>>,
         executor: Option<tokio::runtime::Handle>,
     ) -> Result<Self, Error> {
@@ -361,8 +276,6 @@ impl Bridge {
             launches: Mutex::new(BTreeMap::new()),
             health,
             observations,
-            ui_routes,
-            ui_workers: ui,
             shim: Arc::new(shim::Shim::new(shim_store)),
             shim_v4: Arc::new(shim_v4::Transport::default()),
         });
@@ -389,11 +302,11 @@ impl Bridge {
                                  accepted = listener.accept(), if connections.len() < 64 => {
                                      let Ok((stream, _)) = accepted else { break; };
                                      let state = shared.clone();
-                // Native tools, UI routes and model steps use their own operation budgets.
+                // Native tools and model steps use their own operation budgets.
                 // A model step may wait for an updated compacted context, so the ordinary
                 // two-second overall connection timeout must not cut it short. The header
                 // read below still has its separate two-second timeout.
-                    let native = state.launches.lock().ok().is_some_and(|launches| launches.values().any(|launch| launch.lock().ok().is_some_and(|s| s.native_tools.is_some() || s.ui_route.is_some() || s.runner_managed)));
+                    let native = state.launches.lock().ok().is_some_and(|launches| launches.values().any(|launch| launch.lock().ok().is_some_and(|s| s.native_tools.is_some() || s.runner_managed)));
                                      connections.spawn(async move {
                                         let service = service_fn(move |request| exchange(state.clone(), request));
                                          let mut builder = hyper::server::conn::http1::Builder::new();
@@ -440,13 +353,6 @@ impl Bridge {
     pub fn launch(&self) -> Result<Launch, Error> {
         self.launch_with_native_tools(None)
     }
-    pub(crate) fn ui_route_session(
-        &self,
-        scope: Option<crate::management::SessionScope>,
-        harness: String,
-    ) -> Arc<crate::mc_ui::route::Session> {
-        self.state.ui_routes.session(scope, harness)
-    }
     pub fn launch_with_native_tools(
         &self,
         native_tools: Option<Arc<crate::native_tools::Lane>>,
@@ -455,7 +361,6 @@ impl Bridge {
         let state = Arc::new(Mutex::new(LaunchState {
             active: true,
             native_tools,
-            ui_workers: self.state.ui_workers.clone(),
             gate: tool_gate::GateState::new(),
             ..LaunchState::default()
         }));
@@ -487,18 +392,6 @@ impl Bridge {
 }
 impl Drop for Bridge {
     fn drop(&mut self) {
-        if let Ok(launches) = self.state.launches.lock() {
-            for launch in launches.values() {
-                if let Ok(launch) = launch.lock() {
-                    if let Some(route) = &launch.ui_route {
-                        route.close();
-                    }
-                    if let Some(ui) = &launch.ui {
-                        ui.close();
-                    }
-                }
-            }
-        }
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -562,9 +455,6 @@ async fn dispatch(
     let Some(launch) = launch else {
         return denied().map(BodyExt::boxed);
     };
-    if request.uri().path().starts_with("/bridge/v2/ui/") {
-        return ui::exchange(&launch, request).await;
-    }
     if request.uri().path() == shim_v4::WATCH && request.method() == "GET" {
         let value = shim_v4::watch_query(request.uri().query().unwrap_or_default());
         return shim_v4::exchange(&state.shim_v4, &launch, shim_v4::WATCH, value)
@@ -631,9 +521,6 @@ pub mod shim;
 pub mod shim_v4;
 pub mod tool_gate;
 mod upload;
-
-#[path = "bridge/ui.rs"]
-mod ui;
 
 /// What a native tool request may use once the launch has authorized it: the frozen
 /// lane, the attached runner sink, and the runner session this launch serves.
@@ -1223,24 +1110,6 @@ mod tests {
         .await;
         assert_eq!(reply["decision"], "allow", "{reply}");
         assert_eq!(launch.admission_refusal(), None);
-    }
-    /// The plugin shipped beside this module declares exactly the versions it expects;
-    /// a bump on one side alone fails here, before either ships.
-    #[test]
-    fn the_shipped_plugin_declares_this_modules_bridge_protocols() {
-        let output = std::process::Command::new("node")
-            .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-            .args([
-                "--input-type=module",
-                "-e",
-                "import { BRIDGE_PROTOCOLS } from './opencode-plugin/thalamus/transport.mjs'; \
-                 process.stdout.write(JSON.stringify(BRIDGE_PROTOCOLS));",
-            ])
-            .output()
-            .expect("node runs the plugin's transport module");
-        assert!(output.status.success(), "{output:?}");
-        let declared: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(declared, bridge_protocols());
     }
     #[tokio::test]
     async fn unsupported_bridge_shapes_and_loss_are_visible() {

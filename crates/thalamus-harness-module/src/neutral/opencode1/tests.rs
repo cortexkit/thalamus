@@ -342,10 +342,8 @@ fn an_empty_text_separator_between_signed_thinking_is_not_a_part() {
 /// against (`shim/numbered.mjs`), so the module and the plugin number alike.
 #[test]
 fn the_shared_numbering_vectors_hold() {
-    let vectors: Value = serde_json::from_str(include_str!(
-        "../../../../../opencode-plugin/thalamus/test/vectors/neutral-numbering-opencode1.json"
-    ))
-    .unwrap();
+    let vectors: Value =
+        serde_json::from_str(include_str!("../vectors/neutral-numbering-opencode1.json")).unwrap();
     let cases = vectors["cases"].as_array().unwrap();
     assert!(!cases.is_empty());
     for case in cases {

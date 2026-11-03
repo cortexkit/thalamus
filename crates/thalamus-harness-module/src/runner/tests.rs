@@ -18,8 +18,6 @@ mod contract_042;
 mod crash_points;
 #[path = "tests_entry_authority.rs"]
 mod entry_authority;
-#[path = "tests_export_reads.rs"]
-mod export_reads;
 #[path = "../../tests/support/runner_fakes.rs"]
 pub(crate) mod fakes;
 #[path = "tests_lifecycle.rs"]
@@ -29,20 +27,14 @@ mod lineage;
 #[cfg(all(feature = "runner-crash-hooks", unix))]
 #[path = "tests_native_hold.rs"]
 mod native_hold;
-#[path = "tests_nocopy_dryrun.rs"]
-mod nocopy_dryrun;
 #[path = "tests_parking_safety.rs"]
 mod parking_safety;
 #[path = "fixtures/pi/contract_tests.rs"]
 mod pi_fixtures;
-#[path = "tests_plugin_contract.rs"]
-mod plugin_contract;
 #[path = "tests_recovery.rs"]
 mod recovery;
 #[path = "tests_registry.rs"]
 mod registry;
-#[path = "tests_removal_sync.rs"]
-mod removal_sync;
 #[path = "tests_retention.rs"]
 mod retention_tests;
 #[path = "tests_run_limits.rs"]
@@ -60,8 +52,6 @@ mod step_cost_wiring;
 mod step_events;
 #[path = "tests_subscribe.rs"]
 mod subscribe;
-#[path = "tests_subscribe_live.rs"]
-mod subscribe_live;
 #[path = "tests_tool_gate.rs"]
 mod tool_gate;
 #[path = "tests_tool_result.rs"]
@@ -1922,7 +1912,6 @@ async fn real_opencode1_llm_runner_session() {
         plugin: repo.join("opencode-plugin/thalamus/index.mjs"),
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
         native_tools: Default::default(),
-        mc_ui: Default::default(),
         hosts: Default::default(),
     };
     let health = Arc::new(crate::health::Health::default());
@@ -2087,7 +2076,7 @@ async fn real_opencode1_llm_runner_session() {
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode(format!("opencode:{}", endpoint.password))
     );
-    let posted = super::real_system_tests::http(
+    let posted = super::system_tests::http(
         &format!("{}/session/{}/message", endpoint.base_url, session.host.as_ref().unwrap().native_id.0),
         Some(&auth), "POST",
         json!({"noReply":true,"parts":[{"type":"text","text":"unattributed native noReply input"}]}),
@@ -2167,7 +2156,6 @@ async fn the_send_model_variant_reaches_every_opencode_prompt() {
         plugin,
         providers: json!({}),
         native_tools: Default::default(),
-        mc_ui: Default::default(),
         hosts: Default::default(),
     };
     let manager = Arc::new(

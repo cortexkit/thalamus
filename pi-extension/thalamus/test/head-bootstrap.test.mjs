@@ -154,7 +154,7 @@ test("configured_magic_context_paths_refuse_even_if_disabled_or_not_loaded", asy
 });
 
 test("normal_pi_tools_and_settings_do_not_require_lifecycle_only_constraints", async () => {
-  const f = fixture({ settings: { ...safe(), retry: { enabled: true }, steeringMode: "one-at-a-time", extensions: ["/plugins/mc-ui/index.mjs"] },
+  const f = fixture({ settings: { ...safe(), retry: { enabled: true }, steeringMode: "one-at-a-time", extensions: ["/plugins/example/index.mjs"] },
     tools: [{ name: "bash" }, { name: "read" }], commands: [{ name: "ctx" }, { name: "context" }] });
   await f.start();
   assert(f.head.session("person-session"));

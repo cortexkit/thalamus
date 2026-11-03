@@ -122,7 +122,8 @@ fn with_no_view_everything_is_kept_and_an_empty_session_counts_from_the_checkpoi
 /// Where the render vectors live: the plugin's test of `shim/plan.mjs` renders each
 /// case's plan with the view library's WebAssembly build and compares the texts the
 /// model sees with `expected`, which the library's own rendering produced here.
-const RENDER_VECTORS: &str = "opencode-plugin/thalamus/test/vectors/render-plan-opencode1.json";
+const RENDER_VECTORS: &str =
+    "crates/thalamus-harness-module/src/neutral/vectors/render-plan-opencode1.json";
 
 fn digest_of(entries: &[cortexkit_role_compaction::read::Entry], mid: &str, part: &str) -> String {
     let entry = entries.iter().find(|entry| entry.mid == mid).unwrap();

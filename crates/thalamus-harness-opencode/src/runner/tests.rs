@@ -359,7 +359,7 @@ fn options() -> RunnerOptions {
 impl Fixture {
     async fn new() -> Self {
         let mock = Mock::start().await;
-        let scratch = thalamus_core::test_scratch_dir("opencode-runner");
+        let scratch = crate::test_scratch_dir("opencode-runner");
         std::fs::create_dir_all(&scratch).unwrap();
         let descriptor = StorageDescriptor {
             module_id: "thalamus-harness".into(),
@@ -1808,7 +1808,7 @@ async fn stream_handshake_timeout_reconciles_before_queue_handoff() {
 #[tokio::test]
 async fn version_one_receipts_upgrade_without_changing_states() {
     let f = Fixture::new().await;
-    let scratch = thalamus_core::test_scratch_dir("opencode-v1-ledger-upgrade");
+    let scratch = crate::test_scratch_dir("opencode-v1-ledger-upgrade");
     std::fs::create_dir_all(&scratch).unwrap();
     let descriptor = StorageDescriptor {
         module_id: "thalamus-harness".into(),

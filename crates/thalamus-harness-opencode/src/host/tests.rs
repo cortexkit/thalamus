@@ -121,7 +121,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(options: serde_json::Value) -> Self {
-        let root = thalamus_core::test_scratch_dir("opencode-host");
+        let root = crate::test_scratch_dir("opencode-host");
         fs::create_dir_all(&root).unwrap();
         let scratch = Scratch(root);
         let executable = scratch.path().join("opencode");
@@ -171,7 +171,7 @@ fn write_fixture_executable(path: &Path, script: &str, before_write: impl FnOnce
 #[test]
 #[cfg(target_os = "linux")]
 fn fixture_executable_is_not_busy_while_an_unrelated_child_waits_to_exec() {
-    let root = thalamus_core::test_scratch_dir("opencode-fixture-fork");
+    let root = crate::test_scratch_dir("opencode-fixture-fork");
     fs::create_dir_all(&root).unwrap();
     let scratch = Scratch(root);
     let executable = scratch.path().join("fixture");
@@ -954,7 +954,6 @@ impl Fixture {
             token: random_token(),
             providers: serde_json::json!({}),
             native_tools: false,
-            mc_ui: false,
             disabled_builtins: Vec::new(),
             own_compaction: false,
             system: None,
@@ -1108,49 +1107,6 @@ fn launch_settings_preserve_tool_output_limits_for_both_lanes() {
         let settings = launch_settings(lane, Some(&bridge)).unwrap();
         assert_eq!(settings["tool_output"], limits, "lane {lane:?}");
     }
-}
-
-#[tokio::test]
-async fn v1_mc_ui_opt_in_writes_both_private_plugin_entries() {
-    let fixture = Fixture::new(serde_json::json!({}));
-    let mut bridge = fixture.bridge(HostLane::V1);
-    bridge.mc_ui = true;
-    let tui = bridge.plugin.parent().unwrap().join("mc-ui/tui.mjs");
-    fs::create_dir_all(tui.parent().unwrap()).unwrap();
-    fs::write(&tui, "export default {tui:async()=>{}};").unwrap();
-    let mut host = start_managed(fixture.config.clone(), bridge.clone())
-        .await
-        .unwrap();
-    let state_dir = host.record().unwrap().state_dir.clone();
-    let settings: serde_json::Value =
-        serde_json::from_slice(&fs::read(state_dir.join("opencode.json")).unwrap()).unwrap();
-    assert_eq!(
-        settings["plugin"],
-        serde_json::json!([[file_uri(&fs::canonicalize(&bridge.plugin).unwrap()).unwrap(), {"mcUi":true}]])
-    );
-    let settings: serde_json::Value =
-        serde_json::from_slice(&fs::read(state_dir.join("tui.json")).unwrap()).unwrap();
-    assert_eq!(
-        settings["plugin"],
-        // The host writes resolved plugin paths, as for the server entry above; macOS
-        // spells the temporary folder both /var/... and /private/var/....
-        serde_json::json!([[file_uri(&fs::canonicalize(&tui).unwrap()).unwrap(), {"enabled":true, "stateRoot":state_dir.join("state/thalamus/mc-ui")}]])
-    );
-    assert_eq!(
-        fs::metadata(state_dir.join("tui.json"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    let env: serde_json::Value =
-        serde_json::from_slice(&fs::read(state_dir.join("captured.json")).unwrap()).unwrap();
-    assert_eq!(
-        env["OPENCODE_TUI_CONFIG"],
-        state_dir.join("tui.json").to_str().unwrap()
-    );
-    host.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1394,7 +1350,6 @@ impl Rig {
             token: token.into(),
             providers: self.providers(),
             native_tools: false,
-            mc_ui: false,
             disabled_builtins: Vec::new(),
             own_compaction: false,
             system: None,
@@ -2084,7 +2039,7 @@ fn assert_seeded_shape(dir: &Path) {
 
 #[test]
 fn seeded_config_dir_makes_opencode_npm_install_a_no_op() {
-    let root = thalamus_core::test_scratch_dir("opencode-config-seed");
+    let root = crate::test_scratch_dir("opencode-config-seed");
     fs::create_dir_all(&root).unwrap();
     let scratch = Scratch(root);
     let dir = scratch.path().join("config/opencode");
@@ -2282,7 +2237,7 @@ async fn v1_launch_sets_output_token_cap_over_any_inherited_value() {
 /// and any other value keeps the upward walk.
 #[test]
 fn config_directories_drop_project_dirs_when_project_config_is_off() {
-    let root = thalamus_core::test_scratch_dir("opencode-config-dirs-flag");
+    let root = crate::test_scratch_dir("opencode-config-dirs-flag");
     fs::create_dir_all(&root).unwrap();
     let scratch = Scratch(root);
     let home = scratch.path().join("home");

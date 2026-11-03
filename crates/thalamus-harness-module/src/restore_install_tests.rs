@@ -7,12 +7,12 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::high_water::runner_state::TAGS;
 use cortexkit_store::SqliteStore;
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use subc_protocol::ModuleHelloAckBody;
 use thalamus_high_water::restore_install::{install, Fault, Refusal, Request};
 use thalamus_high_water::{Deficit, HighWater, Raise, SIDECAR_FILE};
-use thalamus_runner_core::high_water::TAGS;
 
 use super::{chains, module};
 use crate::MODULE_ID;
@@ -177,7 +177,7 @@ fn a_copy_newer_than_this_harness_is_refused() {
     let rig = rig();
     let conn = rusqlite::Connection::open(&rig.restored).unwrap();
     conn.execute(
-        "INSERT INTO cortexkit_schema_version VALUES ('harness_head_backup', 9, 0)",
+        "INSERT OR REPLACE INTO cortexkit_schema_version VALUES ('harness_runner', 99, 0)",
         [],
     )
     .unwrap();
@@ -185,7 +185,7 @@ fn a_copy_newer_than_this_harness_is_refused() {
     let before = snapshot(&rig.live);
     let refusal = install(&module(rig.live.clone()), &request(&rig), Fault::None).unwrap_err();
     assert!(
-        matches!(&refusal, Refusal::NamespaceAhead { namespace, recorded: 9, .. } if namespace == "harness_head_backup"),
+        matches!(&refusal, Refusal::NamespaceAhead { namespace, recorded: 99, .. } if namespace == "harness_runner"),
         "a chain applied only at start is still checked against --migration-chains: {refusal:?}"
     );
     assert_eq!(snapshot(&rig.live), before);
@@ -249,67 +249,57 @@ fn a_harness_backup_placed_in_a_fresh_directory_starts_and_writes() {
     hand_out_a_tag(&store, &handle);
 }
 
-/// The head-backup tables, created the way `Backup::open` creates them, holding the
-/// streams `refs`.
-fn add_streams(store: &SqliteStore, refs: &[&str]) {
-    store
-        .migrate(
-            "harness_head_backup",
-            &[cortexkit_store::Migration {
-                version: 1,
-                statements: include_str!("head_backup/schema.sql"),
-            }],
+/// The removals the store file at `path` has applied, read without opening it as a
+/// store. The store creates its record of applied removals with the first one, so a
+/// store without that table has applied none.
+fn applied(path: &Path) -> u64 {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let recorded: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cortexkit_removals')",
+            [],
+            |r| r.get(0),
         )
         .unwrap();
+    if !recorded {
+        return 0;
+    }
+    conn.query_row(
+        "SELECT applied_removal_seq FROM cortexkit_removals WHERE id = 1",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Journal the removal of `session`, a session the store doesn't hold, as runner
+/// retention does on expiry.
+fn retire(store: &SqliteStore, session: &str) {
     store
-        .with_conn(|c| {
-            for reference in refs {
-                c.execute("INSERT INTO hb_state VALUES (?1, '{}')", [reference])?;
-            }
-            Ok(())
-        })
+        .remove(
+            crate::removals::RUNNER_SESSION,
+            [session, "lin", "0", "expired"],
+            |_, _| Ok(()),
+        )
         .unwrap();
 }
 
-fn streams(path: &Path) -> Vec<String> {
-    let conn = rusqlite::Connection::open(path).unwrap();
-    let mut statement = conn
-        .prepare("SELECT ref FROM hb_state ORDER BY ref")
-        .unwrap();
-    let rows = statement
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<String>>>()
-        .unwrap();
-    rows
-}
-
-fn prune(store: &SqliteStore, reference: &str) {
-    store
-        .remove(crate::removals::HEAD_BACKUP_STREAM, [reference], |tx, _| {
-            crate::head_backup::erase_stream(tx, reference)
-        })
-        .unwrap();
-}
-
-/// A backup taken before a head-backup stream was pruned: placing it must not bring
-/// the stream back. The live journal's record is replayed onto the copy before the
-/// live files move, so the placed `store.db` never holds the rows, even before the
-/// module's next start.
+/// A backup taken before a removal: the live journal's record is replayed onto the
+/// copy before the live files move, so the placed `store.db` has applied it even
+/// before the module's next start.
 #[test]
-fn a_backup_from_before_a_prune_is_placed_without_the_pruned_stream() {
+fn a_backup_from_before_a_removal_is_placed_with_the_removal_applied() {
     let root = tempfile::tempdir().unwrap();
     let live = root.path().join(MODULE_ID);
     std::fs::create_dir(&live).unwrap();
     let restored = root.path().join("restored.db");
     {
         let (store, handle) = start(&live);
-        add_streams(&store, &["kept", "pruned"]);
         backup(&live, &restored);
-        prune(&store, "pruned");
+        retire(&store, "expired");
         handle.close().unwrap();
     }
-    assert_eq!(streams(&restored), ["kept", "pruned"]);
+    assert_eq!(applied(&restored), 0);
     let placed = install(
         &module(live.clone()),
         &Request {
@@ -319,7 +309,7 @@ fn a_backup_from_before_a_prune_is_placed_without_the_pruned_stream() {
         Fault::None,
     )
     .unwrap();
-    assert_eq!(streams(&placed.store), ["kept"]);
+    assert_eq!(applied(&placed.store), 1);
     let (store, handle) = start(&live);
     assert_eq!(store.applied_removal_seq().unwrap(), 1);
     handle.close().unwrap();
@@ -336,10 +326,9 @@ fn a_copy_ahead_of_the_live_journal_is_refused() {
     let journal = live.join("removals").join("journal");
     let older = {
         let (store, handle) = start(&live);
-        add_streams(&store, &["a", "b"]);
-        prune(&store, "a");
+        retire(&store, "a");
         let older = std::fs::read(&journal).unwrap();
-        prune(&store, "b");
+        retire(&store, "b");
         backup(&live, &restored);
         handle.close().unwrap();
         older

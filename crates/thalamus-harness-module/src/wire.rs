@@ -33,25 +33,50 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub(crate) const RUNNER_FRAME_LIMIT: usize = cortexkit_role_llm_runner::TRANSPORT_FRAME_LIMIT;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-const DECLARE_AGENT_DATA: bool = true;
-
-fn agent_data_roles(declare_agent_data: bool) -> Vec<ProviderRole> {
-    if !declare_agent_data {
-        return Vec::new();
-    }
-    vec![ProviderRole::InternalService {
-        service_id: cortexkit_role_agent_data::SERVICE_ID.into(),
-        transport: InternalTransport::Bulk,
-        agent_facing: false,
-        operations: cortexkit_role_agent_data::REQUIRED_OPS
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-    }]
-}
-
 pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
-    manifest_declaring(nonce, DECLARE_AGENT_DATA)
+    ModuleManifest::builder(MODULE_ID, env!("CARGO_PKG_VERSION"))
+        .trust_tier(Some(TrustTier::FirstParty))
+        .capabilities(Some(CapabilityDeclarations {
+            provides: vec![
+                subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(),
+                subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(),
+                subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),
+            ],
+            requires: vec![],
+            must_never_reach: vec![],
+        }))
+        .provides(vec![ProviderRole::ManagementSurface {
+            operations: vec![ManagementOperation {
+                name: "events_get".into(),
+                kind: ManagementOperationKind::Query,
+                description: None,
+            }],
+            config_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+            observability: vec![],
+            identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
+            concurrency: Concurrency::ModuleManaged,
+        }])
+        .bindings(Some(Bindings {
+            storage: StorageBinding {
+                kind: StorageKind::Sqlite,
+                scope: StorageScope::Project,
+                owns_schema: true,
+            },
+            vault_grants: vec![],
+            identity: IdentityBinding {
+                requires: vec![],
+                optional: vec![],
+            },
+        }))
+        .events(Some(
+            crate::session_events::EVENT_NAMES
+                .iter()
+                .map(|name| EventDeclaration::new(*name, 1).with_headers(vec!["session_ref".into(), "agent".into()]))
+                .collect(),
+        ))
+        .flow_operations(Some(vec!["events_get".into()]))
+        .provenance(Some(cli::provenance(nonce)))
+        .build()
 }
 
 pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
@@ -110,71 +135,6 @@ pub(crate) fn routing_declarations(
     std::collections::BTreeMap::from([("routing/v1".to_owned(), slot)])
 }
 
-/// Allow tests to exercise discovery with the agent-data participant declared or omitted.
-pub(crate) fn manifest_declaring(
-    nonce: Option<subc_os::LaunchNonceSource>,
-    declare_agent_data: bool,
-) -> ModuleManifest {
-    ModuleManifest::builder(MODULE_ID, env!("CARGO_PKG_VERSION"))
-        .trust_tier(Some(TrustTier::FirstParty))
-        .capabilities(Some(CapabilityDeclarations {
-            provides: if declare_agent_data {
-                vec![cortexkit_role_agent_data::PROVIDES.into(), subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(), subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(), subc_protocol::peer::OPERATOR_APP_CAPABILITY.into(), subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into()]
-            } else {
-                vec![subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(), subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(), subc_protocol::peer::OPERATOR_APP_CAPABILITY.into(), subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into()]
-            },
-            requires: vec![],
-            must_never_reach: vec![],
-        }))
-        .provides(agent_data_roles(declare_agent_data).into_iter().chain([ProviderRole::ManagementSurface {
-            operations: vec![
-                ManagementOperation { name: "events_get".into(), kind: ManagementOperationKind::Query, description: None },
-            ].into_iter().chain(crate::app_reader::operations()).collect(),
-            // The supervisor supplies THALAMUS_HARNESS_CONFIG with these module-owned launch settings.
-            config_schema: serde_json::json!({"type":"object","properties":{"allowed_roots":{"type":"array","items":{"type":"string"},"default":[]},"session_events":{"type":"boolean","default":false},"executable":{"type":"string"},"plugin":{"type":"string"},"providers":{"type":"object"},"opencode_rows":{"type":"object","properties":{"database":{"type":"string"},"server_url":{"type":"string"},"busy_timeout_ms":{"type":"integer","minimum":0}},"required":["database","server_url"],"additionalProperties":false},"native_tools":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"},"project_root":{"type":"string"}},"additionalProperties":false},"mc_ui":{"type":"object","properties":{"enabled":{"type":"boolean","default":false},"connection_file":{"type":"string"}},"additionalProperties":false}},"required":["executable","plugin"],"additionalProperties":false}),
-            observability: vec![],
-            identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
-            concurrency: Concurrency::ModuleManaged,
-        }]).collect())
-        .bindings(Some(Bindings {
-            storage: StorageBinding {
-                kind: StorageKind::Sqlite,
-                scope: StorageScope::Project,
-                owns_schema: true,
-            },
-            vault_grants: vec![],
-            identity: IdentityBinding {
-                requires: vec![],
-                optional: vec![],
-            },
-        }))
-        .events(Some(
-            crate::session_events::EVENT_NAMES
-                .iter()
-                .map(|name| EventDeclaration::new(*name, 1).with_headers(vec!["session_ref".into(), "agent".into()]))
-                .collect(),
-        ))
-        .operation_delivery(crate::app_reader::operation_delivery())
-        .flow_operations(Some(vec!["events_get".into()]))
-        .role_declarations(routing_declarations("opencode"))
-        // Only `upload.chunk` takes a raw payload, up to 8 MiB per framed request.
-        .operation_payload(crate::app_reader::uploads::operation_payload())
-        .provenance(Some(cli::provenance(nonce)))
-        .build()
-}
-/// Host compaction only after every restored runner session has a fresh history line.
-fn start_compaction(
-    runner: &Arc<crate::runner::Runner>,
-    manager: &Arc<crate::opencode::Manager>,
-    store: &Arc<cortexkit_store::SqliteStore>,
-    high_water: Arc<thalamus_high_water::HighWater>,
-    connection_file: std::path::PathBuf,
-) -> Result<(), Error> {
-    open_compaction(runner, store, high_water, connection_file, crate::MODULE_ID)?;
-    manager.set_runner(runner);
-    Ok(())
-}
-
 /// The runner's compaction: each session's provider state and the routes to
 /// providers, attesting `module_id`. Sessions a store restore affected move to fresh
 /// history lines first.
@@ -211,7 +171,7 @@ pub(crate) fn restore_runner_sessions(
     compaction: Arc<crate::runner::Compacting>,
 ) -> Result<(), Error> {
     runner.set_compaction(compaction);
-    thalamus_runner_core::high_water::settle_lost_sessions(
+    crate::high_water::runner_state::settle_lost_sessions(
         store,
         high_water,
         &mut crate::high_water::Transition(runner),
@@ -261,9 +221,6 @@ pub async fn handshake_for<S: AsyncRead + AsyncWrite + Unpin>(
     .await
     .map_err(|_| "HELLO_ACK timed out")?
 }
-
-/// The host-readiness reason when the OpenCode adapter has no usable configuration.
-pub(crate) const OPENCODE_CONFIG_UNAVAILABLE: &str = "OpenCode configuration missing or unreadable";
 
 fn storage_descriptor_for(
     ack: &ModuleHelloAckBody,
@@ -328,214 +285,65 @@ pub fn open_ledger_for(
     Ok((store, Arc::new(Mutex::new(ledger)), root))
 }
 
-/// The stores and services a start opens over the ledger's store, in that order.
-pub(crate) struct Opened {
-    pub(crate) manager: Option<Arc<crate::opencode::Manager>>,
-    pub(crate) participant: Option<Arc<crate::agent_data::Participant>>,
-    pub(crate) runner: Option<Arc<crate::runner::Runner>>,
-    /// Session events and compaction notices share one renewable bus credential.
-    pub(crate) bus: Arc<crate::session_events::live::LiveBus>,
-    /// Receipts that answer a repeated app send without sending it again.
-    pub(crate) app_sends: Arc<crate::app_reader::send_store::Receipts>,
-    /// The phone's file uploads: their rows in the store, their blobs in the data
-    /// directory.
-    pub(crate) uploads: Arc<crate::app_reader::uploads::Uploads>,
-    #[cfg(test)]
-    pub(crate) scan_move: tokio::sync::watch::Receiver<bool>,
-}
-
-/// Everything a start opens after the ledger: the agent-data participant and head
-/// backup, the OpenCode manager, and the runner with its compaction service. Each
-/// applies its own migration chains to the store, so a start's chains are the ones
-/// this function and [`open_ledger`] apply together.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn open_runtime(
-    runtime: RuntimeConfig,
+/// Everything a start opens after the ledger: session events, the runner (with no
+/// host registered yet: a send naming a harness is refused `invalid_params
+/// {field: "harness"}` until one is), its routing relay and billing, and compaction.
+/// Each applies its own migration chains to the store, so a start's chains are the
+/// ones this function and [`open_ledger`] apply together.
+pub(crate) fn open_runner(
     store: &Arc<SqliteStore>,
     ledger: &SharedLedger,
     root: &std::path::Path,
-    high_water: &Arc<thalamus_high_water::HighWater>,
+    high_water: Arc<thalamus_high_water::HighWater>,
     health: &Arc<Health>,
     connection_file_path: &std::path::Path,
     nonce: Option<&subc_os::LaunchNonce>,
-    machine_id: Option<subc_protocol::MachineId>,
-) -> Result<Opened, Error> {
-    let (config, rows, backup) = runtime;
-    let opencode1 = config
-        .as_ref()
-        .ok()
-        .filter(|c| !c.executable.as_os_str().is_empty())
-        .map(|c| c.native_tools.clone());
-    let head_source = backup.as_ref().filter(|c| c.enabled).map(|config| {
-        use crate::head_backup::source::{CoreHeads, LiveQueries, NativeEvidence, RegistryRoots};
-        let queries = Arc::new(LiveQueries::new(connection_file_path.to_path_buf(), nonce));
-        let evidence = NativeEvidence {
-            store: Some(store.clone()),
-            opencode: rows.clone(),
-            pi_sessions: config.pi_sessions.clone(),
-        };
-        Arc::new(CoreHeads::new(
-            queries.clone(),
-            RegistryRoots::new(queries, evidence),
-            machine_id,
-        )) as Arc<dyn crate::head_backup::HeadSource>
-    });
-    // The scan cache's one-time move out of store.db can take tens of seconds
-    // on a large store, so it runs after opening, on its own thread, while the
-    // module serves; head backup and agent-data operations wait for it.
-    let participant =
-        crate::agent_data::Participant::open_configured_with(store.clone(), rows, backup, true)?
-            .map(Arc::new);
-    if let (Some(participant), Some(source)) = (&participant, head_source) {
-        participant.set_head_source(source);
-    }
-    #[cfg(test)]
-    let (scan_done, scan_move) = tokio::sync::watch::channel(false);
-    if let Some(participant) = &participant {
-        let health = health.clone();
-        participant.start_scan_move(move |reason| {
-            #[cfg(test)]
-            if reason.as_deref() != Some("scan_cache_moving") {
-                let _ = scan_done.send(true);
-            }
-            health.scan_cache(reason);
-        })?;
-    }
-    let manager = configure_opencode(
-        config,
-        root.to_path_buf(),
-        ledger.clone(),
-        store.clone(),
-        health.clone(),
-    );
-    // Session events and compaction notices share one renewable bus credential.
+) -> Result<
+    (
+        Arc<crate::runner::Runner>,
+        Arc<crate::session_events::Publisher>,
+    ),
+    Error,
+> {
+    // Session events and step hints share one renewable bus credential.
     let bus = Arc::new(crate::session_events::live::LiveBus::new(
         connection_file_path.to_path_buf(),
         crate::MODULE_ID,
     ));
-    let runner = match (&manager, opencode1) {
-        (Some(manager), Some(native_tools)) => {
-            let plans = crate::native_tools::SubcProvider::from_config(&native_tools)
-                .ok()
-                .flatten();
-            let runner = crate::runner::Runner::new(
-                store.clone(),
-                high_water.clone(),
-                ledger.clone(),
-                manager.clone(),
-                plans,
-            )?;
-            let step_publisher = match &manager.session_events {
-                Some(publisher) => publisher.clone(),
-                None => {
-                    // Step hints are a runner capability even when lifecycle events
-                    // are disabled. They still share the renewable bus connection.
-                    let publisher = crate::session_events::Publisher::open(store.clone(), health)?;
-                    publisher.start_with_bus(bus.clone());
-                    publisher
-                }
-            };
-            runner.set_step_publisher(step_publisher);
-            runner.set_routing(crate::routing::Relay::live(
-                connection_file_path.to_path_buf(),
-                nonce,
-                crate::MODULE_ID,
-            ));
-            let routes = crate::compaction::client::SubcRoutes::new(
-                connection_file_path.to_path_buf(),
-                crate::MODULE_ID,
-            );
-            runner.enable_billing(
-                root,
-                // Astrocyte serves `watermark.get` on its management surface.
-                Some(routes.management_transport("astrocyte")),
-            )?;
-            start_compaction(
-                &runner,
-                manager,
-                store,
-                high_water.clone(),
-                connection_file_path.to_path_buf(),
-            )?;
-            Some(runner)
-        }
-        _ => None,
-    };
-    let app_sends = crate::app_reader::send_store::Receipts::open(store.clone())?;
-    let uploads = crate::app_reader::uploads::Uploads::open(store.clone(), root)?;
-    Ok(Opened {
-        manager,
-        participant,
-        runner,
-        bus,
-        app_sends,
-        uploads,
-        #[cfg(test)]
-        scan_move,
-    })
-}
-
-pub(crate) fn configure_opencode(
-    config: Result<crate::opencode::Config, Error>,
-    root: PathBuf,
-    ledger: SharedLedger,
-    store: Arc<SqliteStore>,
-    health: Arc<Health>,
-) -> Option<Arc<crate::opencode::Manager>> {
-    match config.and_then(|config| {
-        crate::opencode::Manager::new_with_store(config, root, ledger, health.clone(), Some(store))
-    }) {
-        Ok(manager) => Some(Arc::new(manager)),
-        Err(_) => {
-            health.host(Some(OPENCODE_CONFIG_UNAVAILABLE.into()));
-            // No session has been launched, so there is no handshake failure to report.
-            // Configuration failure belongs to host readiness, not bridge handshake health.
-            None
-        }
-    }
-}
-
-type RuntimeConfig = (
-    Result<crate::opencode::Config, Error>,
-    Option<crate::opencode_rows::Config>,
-    Option<crate::head_backup::Config>,
-);
-
-fn runtime_config() -> Result<RuntimeConfig, Error> {
-    let Some(path) = std::env::var_os("THALAMUS_HARNESS_CONFIG") else {
-        return Ok((crate::opencode::Config::from_env(), None, None));
-    };
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(_) => return Ok((crate::opencode::Config::from_env(), None, None)),
-    };
-    match serde_json::from_slice::<serde_json::Value>(&bytes) {
-        Ok(value) if value.get("opencode_rows").is_some() || value.get("head_backup").is_some() => {
-            parse_runtime_config(&bytes)
-        }
-        _ => Ok((crate::opencode::Config::from_env(), None, None)),
-    }
-}
-
-pub(crate) fn parse_runtime_config(bytes: &[u8]) -> Result<RuntimeConfig, Error> {
-    let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
-    let rows = value
-        .as_object_mut()
-        .and_then(|v| v.remove("opencode_rows"));
-    let rows = rows.map(serde_json::from_value).transpose()?;
-    // Manager::new_with_store still validates executable/plugin paths and host
-    // feature combinations. Only the rows block is removed before decoding the
-    // launch settings; their other unknown keys continue to refuse.
-    let backup = value
-        .as_object_mut()
-        .and_then(|v| v.remove("head_backup"))
-        .map(serde_json::from_value)
-        .transpose()?;
-    Ok((
-        serde_json::from_value(value).map_err(Error::from),
-        rows,
-        backup,
-    ))
+    let events = crate::session_events::Publisher::open(store.clone(), health)?;
+    events.start_with_bus(bus);
+    let runner = crate::runner::Runner::with_hosts(
+        store.clone(),
+        high_water.clone(),
+        ledger.clone(),
+        std::collections::BTreeMap::new(),
+        Some(crate::native_tools::SubcProvider::shared(
+            connection_file_path.to_path_buf(),
+        )),
+    )?;
+    runner.set_step_publisher(events.clone());
+    runner.set_routing(crate::routing::Relay::live(
+        connection_file_path.to_path_buf(),
+        nonce,
+        crate::MODULE_ID,
+    ));
+    let routes = crate::compaction::client::SubcRoutes::new(
+        connection_file_path.to_path_buf(),
+        crate::MODULE_ID,
+    );
+    runner.enable_billing(
+        root,
+        // Astrocyte serves `watermark.get` on its management surface.
+        Some(routes.management_transport("astrocyte")),
+    )?;
+    open_compaction(
+        &runner,
+        store,
+        high_water,
+        connection_file_path.to_path_buf(),
+        crate::MODULE_ID,
+    )?;
+    Ok((runner, events))
 }
 
 pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
@@ -636,7 +444,7 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
         Ok::<_, Error>(())
     });
     let result = tokio::select! {
-        result = serve_with_runner(&mut reader, &tx, Some(ledger.clone()), health.clone(), None, Some(runner.clone())) => result,
+        result = serve_with_runner(&mut reader, &tx, health.clone(), None, Some(runner.clone())) => result,
         result = &mut writer_task => match result { Ok(result) => result, Err(error) => Err(error.into()) },
     };
     writer_task.abort();
@@ -690,15 +498,8 @@ async fn run_inner(
     })?;
     let health = Arc::new(Health::default());
     health.connected(true);
-    // HELLO_ACK supplies the local machine name, not peer authentication.
-    // Without it we cannot identify local heads, so backup remains unavailable.
-    let machine_id = ack
-        .machine_id
-        .as_deref()
-        .and_then(|id| subc_protocol::MachineId::parse(id).ok());
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
-    let (ledger, manager, door, participant, runner, app_sends, uploads, agent_lookup) = match boot
-    {
+    let (ledger, runner, events) = match boot {
         Ok((store, ledger, root)) => {
             let high_water = ledger
                 .lock()
@@ -727,94 +528,24 @@ async fn run_inner(
             // wrote one is absent from every backup. The write is best effort, so its
             // failure is reported on health and the module keeps serving.
             health.engram_catalog(crate::engram_catalog::write_at_start_in(&root));
-            let door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync> = Arc::new(
-                crate::engram_door::EngramDoor::new(crate::engram_door::LiveClient::new(
-                    connection_file_path.clone(),
-                    nonce.as_ref(),
-                )),
-            );
-            let Opened {
-                manager,
-                participant,
-                runner,
-                bus,
-                app_sends,
-                uploads,
-                ..
-            } = open_runtime(
-                runtime_config()?,
+            let (runner, events) = open_runner(
                 &store,
                 &ledger,
                 &root,
-                &high_water,
+                high_water,
                 &health,
                 &connection_file_path,
                 nonce.as_ref(),
-                machine_id.clone(),
             )?;
-            if let Some(events) = manager
-                .as_ref()
-                .and_then(|manager| manager.session_events.as_ref())
-            {
-                events.start_with_bus(bus);
-                observe(events.clone());
-            }
-            (
-                Some(ledger),
-                manager,
-                door,
-                participant,
-                runner,
-                Some(app_sends),
-                Some(uploads),
-                Some(Arc::new(crate::agent_data::resolve::LiveLookup::new(
-                    connection_file_path.clone(),
-                    nonce.as_ref(),
-                ))
-                    as Arc<dyn crate::app_reader::resolve::Entorhinal>),
-            )
+            observe(events.clone());
+            (Some(ledger), Some(runner), Some(events))
         }
         Err(e) => {
             health.storage(Some(e.to_string()));
-            (
-                None,
-                None,
-                Arc::new(thalamus_harness::agent_data::UnwiredDoor)
-                    as Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
+            (None, None, None)
         }
     };
     let watcher = runner.as_ref().map(|runner| runner.spawn_watcher());
-    let backup_watcher = match participant
-        .as_ref()
-        .map(|participant| participant.spawn_backup(door.clone()))
-        .transpose()
-    {
-        Ok(watcher) => watcher.flatten(),
-        Err(error) => {
-            tracing::warn!(target: "head_backup", reason = "head_backup_priority_failed", error = %error, "head backup worker disabled");
-            None
-        }
-    };
-    let app_resolver = Arc::new(crate::app_reader::broca::LazyBrocaSources::live(
-        connection_file_path.clone(),
-        nonce
-            .as_ref()
-            .map(|nonce| subc_client_rs::ConsumerIdentity {
-                module_id: crate::MODULE_ID.into(),
-                launch_nonce: nonce.value().into(),
-            }),
-        runner.as_ref().map(|runner| {
-            Arc::new(crate::app_reader::local::LocalRoutes::new(Arc::downgrade(
-                runner,
-            ))) as Arc<dyn crate::app_reader::broca::BrocaRoutes>
-        }),
-    ));
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
     let mut writer_task = tokio::spawn(async move {
@@ -824,39 +555,19 @@ async fn run_inner(
         Ok::<_, Error>(())
     });
     let result = tokio::select! {
-        result = serve_with_app_participant(&mut reader, &tx, ledger.clone(), health.clone(), manager.clone(), door, participant, runner.clone(), AppReaderInit::Lazy(app_resolver, app_sends, uploads), agent_lookup) => result,
+        result = serve_with_runner(&mut reader, &tx, health.clone(), events, runner.clone()) => result,
         result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
     };
     let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
-    if let Some(watcher) = backup_watcher {
-        watcher.shutdown().await;
-    }
     if let Some(watcher) = watcher {
         watcher.abort();
     }
-    if let Some(manager) = &manager {
-        // Reserve the runner's five-second sealing budget within the daemon's stop
-        // budget. OPEN, BATCH, and CHUNK have no request timeout and can remain active;
-        // this timeout stops waiting, not their work. An unfinished durable runner
-        // write follows the existing crash-recovery path at the next start.
-        if tokio::time::timeout_at(
-            stop_deadline - Duration::from_secs(5),
-            manager.drain_runner_bridge(),
-        )
-        .await
-        .is_err()
-        {
-            tracing::warn!(target: "runner", reason = "bridge_drain_budget_exhausted", "window ingest did not drain before shutdown sealing");
-        }
-    }
-    let shutdown = shutdown_with_hosts(runner.as_deref(), async {
-        if let Some(manager) = manager {
-            manager.shutdown().await;
-        }
-    });
-    if tokio::time::timeout_at(stop_deadline, shutdown)
-        .await
-        .is_err()
+    if tokio::time::timeout_at(
+        stop_deadline,
+        shutdown_with_hosts(runner.as_deref(), async {}),
+    )
+    .await
+    .is_err()
     {
         tracing::warn!(target: "runner", reason = "host_shutdown_budget_exhausted", "shutdown sealing or host teardown exhausted the stop budget");
     }
@@ -914,183 +625,33 @@ pub(crate) async fn send(tx: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), E
     Ok(())
 }
 
+/// Serve control requests only, with no runner: what a start whose store didn't open
+/// serves, and what tests of the control surface use.
 pub async fn serve<R: AsyncRead + Unpin>(
     reader: &mut R,
     tx: &mpsc::Sender<Frame>,
-    ledger: Option<SharedLedger>,
     health: Arc<Health>,
 ) -> Result<(), Error> {
-    serve_with_manager(reader, tx, ledger, health, None).await
-}
-pub async fn serve_with_manager<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    tx: &mpsc::Sender<Frame>,
-    ledger: Option<SharedLedger>,
-    health: Arc<Health>,
-    manager: Option<Arc<crate::opencode::Manager>>,
-) -> Result<(), Error> {
-    serve_with_door(
-        reader,
-        tx,
-        ledger,
-        health,
-        manager,
-        Arc::new(thalamus_harness::agent_data::UnwiredDoor),
-    )
-    .await
+    serve_with_runner(reader, tx, health, None, None).await
 }
 
-pub async fn serve_with_door<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    tx: &mpsc::Sender<Frame>,
-    ledger: Option<SharedLedger>,
-    health: Arc<Health>,
-    manager: Option<Arc<crate::opencode::Manager>>,
-    door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
-) -> Result<(), Error> {
-    serve_with_participant(reader, tx, ledger, health, manager, door, None, None).await
-}
+/// The daemon peer's identity stamps on a bound route, kept per (channel, epoch).
+type RouteBinding = (
+    Option<subc_protocol::Principal>,
+    subc_protocol::RouteTarget,
+    Option<subc_protocol::scope::ScopeStamp>,
+    Option<subc_protocol::BindIdentity>,
+);
 
-/// Serve with the `llm-runner/v1` surface wired to `runner`, as the module does when it
-/// hosts OpenCode 1 sessions.
+/// Serve the control channel, `events_get`, and the `llm-runner/v1` surface wired to
+/// `runner`.
 pub async fn serve_with_runner<R: AsyncRead + Unpin>(
     reader: &mut R,
     tx: &mpsc::Sender<Frame>,
-    ledger: Option<SharedLedger>,
     health: Arc<Health>,
-    manager: Option<Arc<crate::opencode::Manager>>,
+    events: Option<Arc<crate::session_events::Publisher>>,
     runner: Option<Arc<crate::runner::Runner>>,
 ) -> Result<(), Error> {
-    serve_with_participant(
-        reader,
-        tx,
-        ledger,
-        health,
-        manager,
-        Arc::new(thalamus_harness::agent_data::UnwiredDoor),
-        None,
-        runner,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn serve_with_participant<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    tx: &mpsc::Sender<Frame>,
-    ledger: Option<SharedLedger>,
-    health: Arc<Health>,
-    manager: Option<Arc<crate::opencode::Manager>>,
-    door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
-    participant: Option<Arc<crate::agent_data::Participant>>,
-    runner: Option<Arc<crate::runner::Runner>>,
-) -> Result<(), Error> {
-    serve_with_app_participant(
-        reader,
-        tx,
-        ledger,
-        health,
-        manager,
-        door,
-        participant,
-        runner,
-        AppReaderInit::Ready(Arc::new(crate::app_reader::AppReader::default())),
-        None,
-    )
-    .await
-}
-
-enum AppReaderInit {
-    Ready(Arc<crate::app_reader::AppReader>),
-    /// The daemon-backed reader and sender, with the store that keeps send receipts
-    /// (absent when the store could not be opened: sends then go unrecorded, and
-    /// only the runner's own key keeps a repeat from being delivered twice).
-    Lazy(
-        Arc<crate::app_reader::broca::LazyBrocaSources>,
-        Option<Arc<crate::app_reader::send_store::Receipts>>,
-        Option<Arc<crate::app_reader::uploads::Uploads>>,
-    ),
-}
-
-#[cfg(test)]
-pub(crate) async fn serve_with_lazy_app_reader<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    tx: &mpsc::Sender<Frame>,
-    health: Arc<Health>,
-    app_resolver: Arc<crate::app_reader::broca::LazyBrocaSources>,
-) -> Result<(), Error> {
-    serve_with_app_participant(
-        reader,
-        tx,
-        None,
-        health,
-        None,
-        Arc::new(thalamus_harness::agent_data::UnwiredDoor),
-        None,
-        None,
-        AppReaderInit::Lazy(app_resolver, None, None),
-        None,
-    )
-    .await
-}
-
-/// Supply source resolution and the session display hub without changing the transport path.
-pub async fn serve_with_app_reader<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    tx: &mpsc::Sender<Frame>,
-    health: Arc<Health>,
-    app: Arc<crate::app_reader::AppReader>,
-) -> Result<(), Error> {
-    serve_with_app_participant(
-        reader,
-        tx,
-        None,
-        health,
-        None,
-        Arc::new(thalamus_harness::agent_data::UnwiredDoor),
-        None,
-        None,
-        AppReaderInit::Ready(app),
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn serve_with_app_participant<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    tx: &mpsc::Sender<Frame>,
-    ledger: Option<SharedLedger>,
-    health: Arc<Health>,
-    manager: Option<Arc<crate::opencode::Manager>>,
-    door: Arc<dyn thalamus_harness::agent_data::Door + Send + Sync>,
-    participant: Option<Arc<crate::agent_data::Participant>>,
-    runner: Option<Arc<crate::runner::Runner>>,
-    app: AppReaderInit,
-    agent_lookup: Option<Arc<dyn crate::app_reader::resolve::Entorhinal>>,
-) -> Result<(), Error> {
-    let (app, background) = match app {
-        AppReaderInit::Ready(app) => (app, Vec::new()),
-        AppReaderInit::Lazy(app_resolver, receipts, uploads) => {
-            let sends = Arc::new(crate::app_reader::send::Sender::new(
-                app_resolver.clone(),
-                receipts,
-            ));
-            // Receipt pruning, and the sweep that resumes worker steers held when
-            // the module last stopped; both run in the background.
-            let mut background = sends.start();
-            // Expired and finished uploads are cleaned up off the request path.
-            background.extend(uploads.as_ref().map(|uploads| uploads.start()));
-            (
-                Arc::new(
-                    crate::app_reader::AppReader::with_sender(app_resolver, sends)
-                        .with_uploads(uploads),
-                ),
-                background,
-            )
-        }
-    };
-    let mut app_connection = crate::app_reader::Connection::new(app);
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     if let Some(runner) = &runner {
         health.runner(runner);
@@ -1099,304 +660,263 @@ async fn serve_with_app_participant<R: AsyncRead + Unpin>(
     let mut subscriptions =
         std::collections::HashMap::<(u16, u32, u64), tokio::task::AbortHandle>::new();
     let mut runner_jobs = tokio::task::JoinSet::new();
-    let events = manager.as_ref().and_then(|m| m.session_events.clone());
-    let mut routes =
-        std::collections::BTreeMap::<(u16, u32), crate::app_reader::RouteBinding>::new();
+    let mut routes = std::collections::BTreeMap::<(u16, u32), RouteBinding>::new();
     // The role versions each route's consumer declared at route.bind, kept beside
     // `routes` under the same key.
     let mut role_versions =
         std::collections::BTreeMap::<(u16, u32), std::collections::BTreeMap<String, String>>::new();
-    let mut agent_jobs = tokio::task::JoinSet::new();
+    let mut event_jobs = tokio::task::JoinSet::new();
     let mut closing = std::collections::BTreeSet::new();
     let result = async {
-    loop {
-        let mut frame = match read_frame(reader).await? {
-            Some(frame) => frame,
-            None => return Ok(()),
-        };
-        match frame.header.ty {
-            FrameType::Goodbye if frame.header.channel == 0 => return Ok(()),
-            FrameType::Goodbye => {
-                let key = (frame.header.channel, frame.header.epoch);
-                app_connection.end_route(key.0, key.1);
-                routes.remove(&key);
-                role_versions.remove(&key);
-                closing.remove(&key);
-            }
-            FrameType::Push if frame.header.channel == 0 => {
-                if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&frame.body) {
-                    if matches!(body["op"].as_str(), Some("route.closing" | "route.closed")) {
-                        let channels: Vec<u16> = body["channels"].as_array().into_iter().flatten()
-                            .filter_map(|v| v.as_u64().and_then(|n| u16::try_from(n).ok())).collect();
-                        let affected: Vec<_> = routes.keys().copied().filter(|(c, _)| channels.contains(c)).collect();
-                        for key in affected {
-                            if body["op"] == "route.closing" {
-                                closing.insert(key);
-                            } else {
-                                app_connection.end_route(key.0, key.1);
-                                routes.remove(&key);
-                                role_versions.remove(&key);
-                                closing.remove(&key);
-                            }
-                        }
-                    }
+        loop {
+            let frame = match read_frame(reader).await? {
+                Some(frame) => frame,
+                None => return Ok(()),
+            };
+            match frame.header.ty {
+                FrameType::Goodbye if frame.header.channel == 0 => return Ok(()),
+                FrameType::Goodbye => {
+                    let key = (frame.header.channel, frame.header.epoch);
+                    routes.remove(&key);
+                    role_versions.remove(&key);
+                    closing.remove(&key);
                 }
-            }
-            FrameType::Ping if frame.header.channel == 0 => {
-                let pong = Frame::build_with_version(
-                    frame.header.ver,
-                    FrameType::Pong,
-                    frame.header.flags,
-                    0,
-                    frame.header.epoch,
-                    frame.header.corr,
-                    vec![],
-                )?;
-                send(tx, pong).await?;
-            }
-            FrameType::Request if frame.header.channel == 0 => {
-                let response = control(&frame, &health).await;
-                if let Ok((_, peer)) = &response {
+                FrameType::Push if frame.header.channel == 0 => {
                     if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&frame.body) {
-                        if body["op"] == "route.bind" {
-                            if let Some(channel) = body["route_channel"]
-                                .as_u64()
-                                .and_then(|n| u16::try_from(n).ok())
-                            {
-                                // The authenticated daemon stamps scope/principal on route.bind.
-                                // Use those stamps to isolate callers, never identity claimed in an RPC body.
-                                if let Some(epoch) =
-                                    body["epoch"].as_u64().and_then(|n| u32::try_from(n).ok())
-                                {
-                                    let principal =
-                                        serde_json::from_value(body["principal"].clone()).ok();
-                                    if let Ok(target) =
-                                        serde_json::from_value(body["target"].clone())
-                                    {
-                                        for (old_channel, old_epoch) in routes.keys().filter(|(c, _)| *c == channel) {
-                                            app_connection.end_route(*old_channel, *old_epoch);
-                                        }
-                                        closing.retain(|(c, _)| *c != channel);
-                                        routes.retain(|(bound_channel, _), _| {
-                                            *bound_channel != channel
-                                        });
-                                        role_versions.retain(|(bound_channel, _), _| {
-                                            *bound_channel != channel
-                                        });
-                                        if let Ok(versions) =
-                                            serde_json::from_value(body["role_versions"].clone())
-                                        {
-                                            role_versions.insert((channel, epoch), versions);
-                                        }
-                                        routes.insert(
-                                            (channel, epoch),
-                                            (
-                                                principal,
-                                                target,
-                                                serde_json::from_value(body["scope"].clone()).ok(),
-                                                serde_json::from_value(body["identity"].clone())
-                                                    .ok(),
-                                                peer.operator_app.clone(),
-                                            ),
-                                        );
-                                    }
+                        if matches!(body["op"].as_str(), Some("route.closing" | "route.closed")) {
+                            let channels: Vec<u16> = body["channels"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|v| v.as_u64().and_then(|n| u16::try_from(n).ok()))
+                                .collect();
+                            let affected: Vec<_> = routes
+                                .keys()
+                                .copied()
+                                .filter(|(c, _)| channels.contains(c))
+                                .collect();
+                            for key in affected {
+                                if body["op"] == "route.closing" {
+                                    closing.insert(key);
+                                } else {
+                                    routes.remove(&key);
+                                    role_versions.remove(&key);
+                                    closing.remove(&key);
                                 }
                             }
                         }
                     }
                 }
-                let response =
-                    response.map(|(frame, _)| frame).or_else(|e| error(&frame, "invalid_request", &e.to_string()));
-                send(tx, response?).await?;
-            }
-            FrameType::Request => {
-                let binding = routes
-                    .get(&(frame.header.channel, frame.header.epoch))
-                    .cloned();
-                if let Some(crate::app_reader::AppRequest { method, params, payload }) = crate::app_reader::request(&mut frame) {
-                    let key = (frame.header.channel, frame.header.epoch);
-                    let refusal = if closing.contains(&key) {
-                        Some(("route_closing", "route admission is closed"))
-                    } else if binding.is_none() {
-                        if routes.keys().any(|(channel, _)| *channel == key.0) {
-                            Some(("stale_route_epoch", "the request names a stale route epoch"))
-                        } else {
-                            Some(("unknown_channel", "the request names an absent channel"))
+                FrameType::Ping if frame.header.channel == 0 => {
+                    let pong = Frame::build_with_version(
+                        frame.header.ver,
+                        FrameType::Pong,
+                        frame.header.flags,
+                        0,
+                        frame.header.epoch,
+                        frame.header.corr,
+                        vec![],
+                    )?;
+                    send(tx, pong).await?;
+                }
+                FrameType::Request if frame.header.channel == 0 => {
+                    let response = control(&frame, &health).await;
+                    if response.is_ok() {
+                        if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&frame.body) {
+                            if body["op"] == "route.bind" {
+                                if let Some(channel) = body["route_channel"]
+                                    .as_u64()
+                                    .and_then(|n| u16::try_from(n).ok())
+                                {
+                                    // The authenticated daemon stamps scope/principal on route.bind.
+                                    // Use those stamps to isolate callers, never identity claimed in an RPC body.
+                                    if let Some(epoch) =
+                                        body["epoch"].as_u64().and_then(|n| u32::try_from(n).ok())
+                                    {
+                                        let principal =
+                                            serde_json::from_value(body["principal"].clone()).ok();
+                                        if let Ok(target) =
+                                            serde_json::from_value(body["target"].clone())
+                                        {
+                                            closing.retain(|(c, _)| *c != channel);
+                                            routes.retain(|(bound_channel, _), _| {
+                                                *bound_channel != channel
+                                            });
+                                            role_versions.retain(|(bound_channel, _), _| {
+                                                *bound_channel != channel
+                                            });
+                                            if let Ok(versions) = serde_json::from_value(
+                                                body["role_versions"].clone(),
+                                            ) {
+                                                role_versions.insert((channel, epoch), versions);
+                                            }
+                                            routes.insert(
+                                                (channel, epoch),
+                                                (
+                                                    principal,
+                                                    target,
+                                                    serde_json::from_value(body["scope"].clone())
+                                                        .ok(),
+                                                    serde_json::from_value(
+                                                        body["identity"].clone(),
+                                                    )
+                                                    .ok(),
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    } else { None };
-                    if let Some((code, message)) = refusal {
-                        send(tx, error(&frame, code, message)?).await?;
-                    } else {
-                        app_connection.dispatch(frame, binding, method, params, payload, tx).await?;
                     }
-                    continue;
+                    let response = response
+                        .map(|(frame, _)| frame)
+                        .or_else(|e| error(&frame, "invalid_request", &e.to_string()));
+                    send(tx, response?).await?;
                 }
-                if binding.as_ref().is_some_and(|(_, target, _, _, _)| matches!(target, subc_protocol::RouteTarget::InternalService { module_id, service_id } if module_id == MODULE_ID && service_id == cortexkit_role_agent_data::SERVICE_ID)) {
-                    let principal = binding.and_then(|(p, _, _, _, _)| p);
-                    if !crate::agent_data::admitted(principal.as_ref()) {
-                        send(tx, error(&frame, "caller_forbidden", "only entorhinal may move agent data")?).await?;
-                        continue;
-                    }
-                    while agent_jobs.try_join_next().is_some() {}
-                    if agent_jobs.len() >= QUEUE_CAPACITY {
-                        send(tx, error(&frame, "unavailable", "bounded agent-data queue full")?).await?;
-                        continue;
-                    }
-                    let shared = ledger.clone();
-                    let egress = tx.clone();
-                    let door = door.clone();
-                    let participant = participant.clone();
-                    let agent_lookup = agent_lookup.clone();
-                    agent_jobs.spawn(async move {
-                        let bytes = frame.body.clone();
-                        let result = tokio::task::spawn_blocking(move || crate::agent_data::dispatch_with_lookup(shared.as_ref(), principal.as_ref(), &bytes, door.as_ref(), participant.as_deref(), &crate::agent_data_files::NativeFiles::from_home(), agent_lookup.as_deref())).await;
-                        let result = result.unwrap_or_else(|e| Err(cortexkit_role_agent_data::errors::ErrorBody::new(cortexkit_role_agent_data::errors::RefusalCode::Unavailable, e.to_string())));
-                        let response = match result {
-                            Ok(value) => reply(&frame, FrameType::Response, serde_json::json!({"result":value})),
-                            Err(body) => serde_json::to_value(body).map_err(Error::from).and_then(|body| reply(&frame, FrameType::Error, body)),
-                        };
-                        if let Ok(response) = response { let _ = send(&egress, response).await; }
-                    });
-                    continue;
-                }
-                if event_operation(&frame).is_some() {
-                    while agent_jobs.try_join_next().is_some() {}
-                    if agent_jobs.len() >= QUEUE_CAPACITY {
-                        send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
-                        continue;
-                    }
-                    let events = events.clone();
-                    let stamp = binding.as_ref().and_then(|(_, _, stamp, _, _)| stamp.clone());
-                    let principal = binding
-                        .as_ref()
-                        .and_then(|(principal, _, _, _, _)| principal.clone());
-                    let egress = tx.clone();
-                    agent_jobs.spawn(async move {
-                        let response = tokio::task::spawn_blocking(move || {
-                            event_request(
-                                &frame,
-                                events.as_deref(),
-                                crate::session_events::Viewer {
-                                    principal: principal.as_ref(),
-                                    stamp: stamp.as_ref(),
-                                },
-                            )
-                        })
-                        .await;
-                        if let Ok(Ok(response)) = response {
-                            let _ = send(&egress, response).await;
-                        }
-                    });
-                    continue;
-                }
-                if let Some(operation) = runner_operation(&frame) {
-                    let (method, params) = match operation {
-                        Ok(operation) => operation,
-                        Err(refusal) => {
-                            send(tx, refusal_frame(&frame, &refusal)?).await?;
+                FrameType::Request => {
+                    let binding = routes
+                        .get(&(frame.header.channel, frame.header.epoch))
+                        .cloned();
+                    if event_operation(&frame).is_some() {
+                        while event_jobs.try_join_next().is_some() {}
+                        if event_jobs.len() >= QUEUE_CAPACITY {
+                            send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
                             continue;
                         }
-                    };
-                    while runner_jobs.try_join_next().is_some() {}
-                    subscriptions.retain(|_, handle| !handle.is_finished());
-                    let Some(runner) = runner.clone() else {
-                        send(
-                            tx,
-                            error(
-                                &frame,
-                                "transient",
-                                "the llm-runner surface is not available",
-                            )?,
-                        )
-                        .await?;
-                        continue;
-                    };
-                    if !runner.serves_method(&method) {
-                        send(tx, refusal_frame(&frame, &crate::runner::Refusal::invalid("method"))?).await?;
-                        continue;
-                    }
-                    let Some(identity) = binding
-                        .as_ref()
-                        .and_then(|(_, _, _, identity, _)| identity.clone())
-                    else {
-                        send(
-                            tx,
-                            error(&frame, "invalid_params", "the route has no bind identity")?,
-                        )
-                        .await?;
-                        continue;
-                    };
-                    if runner_jobs.len() + subscriptions.len() >= QUEUE_CAPACITY {
-                        send(tx, error(&frame, "transient", "bounded runner queue full")?).await?;
-                        continue;
-                    }
-                    let runner_binding = crate::runner::Binding {
-                        identity,
-                        principal: binding
+                        let events = events.clone();
+                        let stamp = binding.as_ref().and_then(|(_, _, stamp, _)| stamp.clone());
+                        let principal = binding
                             .as_ref()
-                            .and_then(|(principal, _, _, _, _)| principal.clone()),
-                        stamp: binding.as_ref().and_then(|(_, _, stamp, _, _)| stamp.clone()),
-                        role_versions: role_versions
-                            .get(&(frame.header.channel, frame.header.epoch))
-                            .cloned(),
-                    };
-                    let egress = tx.clone();
-                    if method == cortexkit_role_llm_runner::ops::SESSION_SUBSCRIBE {
-                        let key = (frame.header.channel, frame.header.epoch, frame.header.corr);
-                        let handle = runner_jobs.spawn(subscribe_stream(
-                            runner,
-                            runner_binding,
-                            params,
-                            frame,
-                            egress,
-                        ));
-                        subscriptions.insert(key, handle);
-                    } else {
-                        runner_jobs.spawn(async move {
-                            let response = match runner.dispatch(&runner_binding, &frame.body).await
-                            {
-                                Ok(text) => runner_reply(&frame, &text),
-                                Err(refusal) => refusal_frame(&frame, &refusal),
-                            };
-                            if let Ok(frame) = response {
-                                let _ = send(&egress, frame).await;
+                            .and_then(|(principal, _, _, _)| principal.clone());
+                        let egress = tx.clone();
+                        event_jobs.spawn(async move {
+                            let response = tokio::task::spawn_blocking(move || {
+                                event_request(
+                                    &frame,
+                                    events.as_deref(),
+                                    crate::session_events::Viewer {
+                                        principal: principal.as_ref(),
+                                        stamp: stamp.as_ref(),
+                                    },
+                                )
+                            })
+                            .await;
+                            if let Ok(Ok(response)) = response {
+                                let _ = send(&egress, response).await;
                             }
                         });
+                        continue;
                     }
-                    continue;
-                }
-                // Every operation this module serves is matched above; anything else
-                // is refused.
-                let message = if frame.header.flags.is_binary() {
-                    match subc_protocol::framed_body::decode(&frame.body) {
-                        Err(error) => format!("malformed framed body: {error}"),
-                        Ok(_) => "unknown management method".into(),
+                    if let Some(operation) = runner_operation(&frame) {
+                        let (method, params) = match operation {
+                            Ok(operation) => operation,
+                            Err(refusal) => {
+                                send(tx, refusal_frame(&frame, &refusal)?).await?;
+                                continue;
+                            }
+                        };
+                        while runner_jobs.try_join_next().is_some() {}
+                        subscriptions.retain(|_, handle| !handle.is_finished());
+                        let Some(runner) = runner.clone() else {
+                            send(
+                                tx,
+                                error(
+                                    &frame,
+                                    "transient",
+                                    "the llm-runner surface is not available",
+                                )?,
+                            )
+                            .await?;
+                            continue;
+                        };
+                        if !runner.serves_method(&method) {
+                            send(
+                                tx,
+                                refusal_frame(&frame, &crate::runner::Refusal::invalid("method"))?,
+                            )
+                            .await?;
+                            continue;
+                        }
+                        let Some(identity) = binding
+                            .as_ref()
+                            .and_then(|(_, _, _, identity)| identity.clone())
+                        else {
+                            send(
+                                tx,
+                                error(&frame, "invalid_params", "the route has no bind identity")?,
+                            )
+                            .await?;
+                            continue;
+                        };
+                        if runner_jobs.len() + subscriptions.len() >= QUEUE_CAPACITY {
+                            send(tx, error(&frame, "transient", "bounded runner queue full")?)
+                                .await?;
+                            continue;
+                        }
+                        let runner_binding = crate::runner::Binding {
+                            identity,
+                            principal: binding
+                                .as_ref()
+                                .and_then(|(principal, _, _, _)| principal.clone()),
+                            stamp: binding.as_ref().and_then(|(_, _, stamp, _)| stamp.clone()),
+                            role_versions: role_versions
+                                .get(&(frame.header.channel, frame.header.epoch))
+                                .cloned(),
+                        };
+                        let egress = tx.clone();
+                        if method == cortexkit_role_llm_runner::ops::SESSION_SUBSCRIBE {
+                            let key = (frame.header.channel, frame.header.epoch, frame.header.corr);
+                            let handle = runner_jobs.spawn(subscribe_stream(
+                                runner,
+                                runner_binding,
+                                params,
+                                frame,
+                                egress,
+                            ));
+                            subscriptions.insert(key, handle);
+                        } else {
+                            runner_jobs.spawn(async move {
+                                let response =
+                                    match runner.dispatch(&runner_binding, &frame.body).await {
+                                        Ok(text) => runner_reply(&frame, &text),
+                                        Err(refusal) => refusal_frame(&frame, &refusal),
+                                    };
+                                if let Ok(frame) = response {
+                                    let _ = send(&egress, frame).await;
+                                }
+                            });
+                        }
+                        continue;
                     }
-                } else if frame.body.len() <= MAX_REQUEST_BYTES {
-                    "unknown management method".into()
-                } else {
-                    "request exceeds 64 KiB".into()
-                };
-                send(tx, error(&frame, "invalid_request", &message)?).await?;
-            }
-            FrameType::Cancel => {
-                app_connection.cancel((frame.header.channel, frame.header.epoch, frame.header.corr));
-                if let Some(handle) = subscriptions.remove(&(
-                    frame.header.channel,
-                    frame.header.epoch,
-                    frame.header.corr,
-                )) {
-                    handle.abort();
+                    // Every operation this module serves is matched above; anything else
+                    // is refused.
+                    let message = if frame.header.flags.is_binary() {
+                        match subc_protocol::framed_body::decode(&frame.body) {
+                            Err(error) => format!("malformed framed body: {error}"),
+                            Ok(_) => "unknown management method".into(),
+                        }
+                    } else if frame.body.len() <= MAX_REQUEST_BYTES {
+                        "unknown management method".into()
+                    } else {
+                        "request exceeds 64 KiB".into()
+                    };
+                    send(tx, error(&frame, "invalid_request", &message)?).await?;
                 }
+                FrameType::Cancel => {
+                    if let Some(handle) = subscriptions.remove(&(
+                        frame.header.channel,
+                        frame.header.epoch,
+                        frame.header.corr,
+                    )) {
+                        handle.abort();
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
-    }.await;
-    app_connection.shutdown().await;
-    for task in background {
-        task.abort();
-    }
+    .await;
     result
 }
 

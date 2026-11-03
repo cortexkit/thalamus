@@ -131,7 +131,7 @@ async fn media_values_are_accepted_or_refused_by_name_on_read_and_resolve() {
 async fn descriptors_pages_describe_media_in_place_with_full_inline_digests() {
     let h = hosted();
     h.admit().await;
-    let bytes = thalamus_runner_core::media::base64_bytes(PNG).unwrap();
+    let bytes = crate::runner::descriptor::base64_bytes(PNG).unwrap();
     assistant(
         &h,
         "msg_image",
@@ -284,7 +284,7 @@ async fn a_descriptors_page_of_a_long_image_session_reads_no_entry_body() {
     // Each image is a distinct 512 KiB payload, so nothing could be shared or cached.
     let mut digests = Vec::new();
     for n in 0..IMAGES {
-        let mut bytes = thalamus_runner_core::media::base64_bytes(PNG).unwrap();
+        let mut bytes = crate::runner::descriptor::base64_bytes(PNG).unwrap();
         bytes.resize(512 * 1024, n as u8);
         digests.push(sha256_hex(&bytes));
         let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);

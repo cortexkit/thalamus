@@ -1,3 +1,0 @@
-# Private harness homes, dummy-provider traffic, and captured screens are evidence,
-# not reusable fixtures. Keep them out of commits.
-.question-surface-runtime/

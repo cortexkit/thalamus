@@ -7,7 +7,6 @@ pub mod frozen_ref;
 pub mod high_water;
 pub mod ledger;
 pub mod liveness;
-pub mod mc_ui;
 pub mod mcp_front;
 pub mod owner_watch;
 pub mod process_identity;

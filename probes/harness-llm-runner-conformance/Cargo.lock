@@ -382,19 +382,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cortexkit-role-compaction-provider"
-version = "0.7.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1301223c458d6236d9e331663e50ee0a27a41c07e114db10a996a351f185de07"
-dependencies = [
- "cortexkit-role-llm-runner 0.7.48",
- "serde",
- "serde_jcs",
- "serde_json",
- "sha2",
-]
-
-[[package]]
 name = "cortexkit-role-harness"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2188,17 +2175,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "thalamus-app-reader"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "cortexkit-role-llm-runner 0.8.1",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "thalamus-harness"
 version = "0.1.0"
 dependencies = [
@@ -2282,14 +2258,12 @@ dependencies = [
  "subc-os",
  "subc-protocol",
  "subc-transport",
- "thalamus-app-reader",
  "thalamus-harness",
  "thalamus-harness-claude",
  "thalamus-harness-opencode",
  "thalamus-harness-pi",
  "thalamus-high-water",
  "thalamus-host-supervisor",
- "thalamus-runner-core",
  "tokio",
  "tracing",
  "uuid",
@@ -2349,21 +2323,6 @@ name = "thalamus-host-supervisor"
 version = "0.1.0"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "thalamus-runner-core"
-version = "0.1.0"
-dependencies = [
- "base64",
- "cortexkit-role-compaction-provider",
- "cortexkit-role-llm-runner 0.7.48",
- "cortexkit-store",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "thalamus-high-water",
 ]
 
 [[package]]

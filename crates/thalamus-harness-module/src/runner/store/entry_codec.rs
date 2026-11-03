@@ -4,9 +4,9 @@ mod opencode;
 mod pi;
 
 use crate::compaction::opencode::{MessageFacts, PartShapes};
+use crate::runner::descriptor::Described;
 use crate::runner::{media, usage::EntryFacts, SessionRecord};
 use serde_json::Value;
-use thalamus_runner_core::media::Described;
 
 pub(crate) type Description =
     Result<(Described, Vec<media::StoredPart>, Vec<media::MediaPart>), String>;

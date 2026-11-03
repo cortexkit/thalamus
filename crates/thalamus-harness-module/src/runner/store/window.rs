@@ -430,7 +430,7 @@ impl Tx<'_> {
                 "retired session writer".into(),
             ));
         }
-        thalamus_runner_core::retention::activate(self.tx, self.session_ref)
+        crate::runner::store::retention_fence::activate(self.tx, self.session_ref)
     }
 
     pub(crate) fn record_renders(&self, count: u64) -> rusqlite::Result<u64> {

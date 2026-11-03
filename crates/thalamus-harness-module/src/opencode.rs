@@ -37,8 +37,6 @@ pub struct Config {
     pub providers: Value,
     #[serde(default)]
     pub native_tools: crate::native_tools::Config,
-    #[serde(default)]
-    pub mc_ui: crate::mc_ui::Config,
     /// Settings for every host the module launches, heads and workers alike: plugins
     /// loaded before the bridge (the person's auth plugins), the variables those plugins
     /// read, and the provider entries OpenCode needs in its own `auth.json` before it
@@ -167,15 +165,6 @@ impl Config {
     fn check(&self) -> Result<(), Error> {
         if self.allowed_roots.iter().any(|root| !root.is_absolute()) {
             return Err("allowed_roots must be absolute".into());
-        }
-        if self.mc_ui.enabled
-            && !self
-                .mc_ui
-                .connection_file
-                .as_ref()
-                .is_some_and(|path| path.is_absolute())
-        {
-            return Err("mc_ui_connection_file_must_be_absolute".into());
         }
         if !self.providers.is_object() {
             return Err("provider_configuration_invalid".into());
@@ -594,12 +583,9 @@ impl Manager {
         } else {
             None
         };
-        if config.mc_ui.enabled && store.is_none() {
-            return Err("mc_ui_store_unavailable".into());
-        }
         let native_provider = crate::native_tools::SubcProvider::from_config(&config.native_tools)?;
         health.native_tools_configured(config.native_tools.enabled);
-        let bridge = Bridge::with_mc_ui(health.clone(), &config.mc_ui, store)?;
+        let bridge = Bridge::with_store(health.clone(), store)?;
         Ok(Self {
             open_locks: Mutex::new(BTreeMap::new()),
             session_events,
@@ -801,15 +787,6 @@ impl Manager {
         launch.set_runner_session(runner_session_ref);
         launch.require_scope(self.config.native_tools.enabled && scope.is_none());
         launch.set_submit(submit.cloned());
-        if self.config.mc_ui.enabled {
-            let root = project_root.unwrap_or(&self.root).to_path_buf();
-            let harness: String = "opencode".into();
-            let route = self
-                .bridge
-                .ui_route_session(scope.cloned(), harness.clone());
-            launch.ui_scope(scope.cloned(), root.clone(), harness);
-            launch.ui_route(route);
-        }
         let current: Arc<dyn runner::Currentness> = Arc::new(Current(self.ledger.clone()));
         let effective_model = self.effective_model(model);
         let (mut host, runner, opened) = {
@@ -891,7 +868,6 @@ impl Manager {
                 // The plugin loads its tool catalog when the runner offers it any tool,
                 // its own `submit_result` included.
                 native_tools: offered || submit.is_some(),
-                mc_ui: self.config.mc_ui.enabled,
                 disabled_builtins: Vec::new(),
                 // A runner-managed session's history belongs to the runner and its
                 // compaction provider: OpenCode must never summarize or prune it.

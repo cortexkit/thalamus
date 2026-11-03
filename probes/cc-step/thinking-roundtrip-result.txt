@@ -1,6 +1,0 @@
-Evidence runner: Python 3.9.6
-cargo 1.99.0 (5f94df478 2026-08-27)
-rustc 1.99.0 (b940084d7 2026-09-28)
-{"blocks":[{"block":0,"bytes_codec":596,"bytes_in":596,"bytes_out":596,"sha256_codec":"eac84e20534d8d851e3b12132c384df9948642ea2acc235d44898c92a6bd0b18","sha256_in":"eac84e20534d8d851e3b12132c384df9948642ea2acc235d44898c92a6bd0b18","sha256_out":"eac84e20534d8d851e3b12132c384df9948642ea2acc235d44898c92a6bd0b18","type":"thinking"}],"capture":"13858","messages_in":12,"messages_out":14,"signed_blocks":1}
-{"blocks":[{"block":0,"bytes_codec":484,"bytes_in":484,"bytes_out":484,"sha256_codec":"6ccbe4855661000c88778deebb81345e915a382706520fc68e15dcdc542a9b08","sha256_in":"6ccbe4855661000c88778deebb81345e915a382706520fc68e15dcdc542a9b08","sha256_out":"6ccbe4855661000c88778deebb81345e915a382706520fc68e15dcdc542a9b08","type":"thinking"}],"capture":"13954","messages_in":9,"messages_out":11,"signed_blocks":1}
-{"checks_passed":6,"pairs":2,"redacted_thinking":0,"signed_blocks":2}

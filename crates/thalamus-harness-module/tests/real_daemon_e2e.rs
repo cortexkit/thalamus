@@ -13,7 +13,7 @@ use tokio::{
     net::TcpStream,
     time::{timeout, Instant},
 };
-#[path = "../../thalamus-module/tests/support/pinned_daemon.rs"]
+#[path = "support/pinned_daemon.rs"]
 mod pinned_daemon;
 #[path = "support/scratch.rs"]
 mod scratch;

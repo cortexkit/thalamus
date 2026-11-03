@@ -12,13 +12,13 @@
 //! refused with the contract's own code, and a refusal writes nothing.
 mod attachments;
 mod billing;
-mod part_identity;
 // Test-only crash points for the conformance kit; see the module's doc.
 mod admission;
 mod call_identity;
 #[cfg(feature = "runner-crash-hooks")]
 pub(crate) mod crash_hook;
 mod delivery;
+pub(crate) mod descriptor;
 mod directives;
 mod events;
 mod history;
@@ -31,8 +31,6 @@ mod native_window;
 mod output_refs;
 pub mod plan;
 mod read;
-#[cfg(test)]
-mod real_system_tests;
 mod recovery;
 mod retention;
 mod rich_ui;
@@ -910,6 +908,7 @@ pub struct Runner {
     model_inputs: Mutex<BTreeMap<String, cortexkit_role_llm_runner::read::HeadInput>>,
     /// The context window and output limit each session's host last reported for its
     /// model, from the host's system hook.
+    #[allow(dead_code)] // Read through OpenCode 1's bridge only; see `crate::bridge`.
     model_limits: Mutex<BTreeMap<String, ModelLimits>>,
     /// A model step the host refused before sending it, by session: the run it belonged
     /// to ends with that refusal once the host goes idle without an answer.

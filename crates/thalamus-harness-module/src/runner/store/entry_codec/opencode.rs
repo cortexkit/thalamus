@@ -1,10 +1,10 @@
 //! OpenCode's existing entry and payload extraction rules.
 use super::{DecodedEntry, EntryCodec, NativePart};
 use crate::compaction::opencode::{message_facts, part_shapes};
+use crate::runner::descriptor::{self as media, Described, Payload};
 use crate::runner::media::{json_path, MediaPart, StoredPart};
 use crate::runner::store::transcript::digest;
 use serde_json::{json, Value};
-use thalamus_runner_core::media::{self, Described, Payload};
 
 pub(super) struct OpenCode;
 

@@ -186,7 +186,6 @@ async fn new_lineage_refreezes_even_if_an_old_prefix_row_remains() {
 
 #[tokio::test]
 async fn bridge_system_route_serves_the_modules_durable_composition() {
-    use super::real_system_tests::http;
     let (f, key, native) = admitted().await;
     let bridge = crate::bridge::Bridge::with_shim_store_for_tests(
         Arc::new(crate::health::Health::default()),
@@ -212,7 +211,6 @@ async fn bridge_system_route_serves_the_modules_durable_composition() {
 /// status. Later requests replay the frozen bytes whatever the host sends.
 #[tokio::test]
 async fn system_text_names_the_plan_root_instead_of_the_session_folder() {
-    use super::real_system_tests::http;
     let (f, key, native) = admitted().await;
     let bridge = crate::bridge::Bridge::with_shim_store_for_tests(
         Arc::new(crate::health::Health::default()),
@@ -359,4 +357,36 @@ async fn magic_context_missing_tool_text_refusal_reaches_caller_by_provider_and_
         assert_eq!(f.sessions_written(), 0);
         assert!(f.host.launches.lock().unwrap().is_empty());
     }
+}
+
+/// POST or GET `url` with a JSON body, returning the JSON reply (`null` when empty). A
+/// server error on a POST is a reply some tests read; anything else unsuccessful fails.
+pub(super) async fn http(url: &str, auth: Option<&str>, method: &str, body: Value) -> Value {
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Bytes;
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build_http::<Full<Bytes>>();
+    let mut request = hyper::Request::builder()
+        .method(method)
+        .uri(url)
+        .header("content-type", "application/json");
+    if let Some(auth) = auth {
+        request = request.header("authorization", auth);
+    }
+    let response = client
+        .request(
+            request
+                .body(Full::new(Bytes::from(body.to_string())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        status.is_success() || (method == "POST" && status.is_server_error()),
+        "HTTP {status}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
 }

@@ -1,7 +1,7 @@
 use super::*;
+use crate::runner::descriptor::{DESCRIPTOR_MESSAGE_MAX, PART_INLINE_MAX};
 use cortexkit_role_llm_runner::content_digest::{content_digest, sha256_hex};
 use serde_json::json;
-use thalamus_runner_core::media::{DESCRIPTOR_MESSAGE_MAX, PART_INLINE_MAX};
 
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8ioAAAAASUVORK5CYII=";
@@ -89,7 +89,7 @@ fn a_tool_results_output_and_each_large_metadata_string_are_described_separately
 
 /// The `media_ref` a descriptors read serves for the 1x1 [`PNG`].
 fn png_ref() -> Value {
-    let bytes = thalamus_runner_core::media::base64_bytes(PNG).unwrap();
+    let bytes = crate::runner::descriptor::base64_bytes(PNG).unwrap();
     json!({"type":"media_ref","kind":"image","mime":"image/png","byte_size":bytes.len(),"sha256":sha256_hex(&bytes),"width":1,"height":1})
 }
 

@@ -65,7 +65,7 @@ fn target(
             .find_map(|attachment| {
                 let (mime, bytes) = attachment["url"]
                     .as_str()
-                    .and_then(thalamus_runner_core::media::data_url)?;
+                    .and_then(crate::runner::descriptor::data_url)?;
                 let mime = attachment["mime"].as_str().unwrap_or(mime);
                 mime.starts_with("image/").then(|| (mime.to_owned(), bytes))
             })

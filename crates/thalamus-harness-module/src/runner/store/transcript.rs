@@ -260,12 +260,6 @@ impl Tx<'_> {
                         == serde_json::from_str::<Value>(b).ok()
                 })
                 .count();
-            super::super::part_identity::replace(
-                self.tx,
-                self.session_ref,
-                snapshot,
-                &session.lineage,
-            )?;
             self.tx.execute("INSERT INTO harness_runner_transition(session_ref,old_lineage,new_lineage,prefix_count) VALUES (?1,?2,?3,?4)", params![self.session_ref,snapshot.lineage,session.lineage,prefix])?;
         }
         // An older entry can change run when a delivery receipt arrives after it was

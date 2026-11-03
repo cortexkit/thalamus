@@ -23,3 +23,28 @@ pub fn same_project_root(requested: &str, actual: &str) -> bool {
             .zip(std::fs::canonicalize(actual).ok())
             .is_some_and(|(a, b)| a == b)
 }
+
+/// A fresh scratch directory for one test, under one owner-only root in the system
+/// temp folder, so a suite leaves a single entry there. The name joins the process id
+/// and a per-process counter, so two tests never share a path.
+#[cfg(test)]
+pub(crate) fn test_scratch_dir(label: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().join("thalamus-tests");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root);
+    }
+    #[cfg(not(unix))]
+    let _ = std::fs::create_dir_all(&root);
+    root.join(format!(
+        "{label}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}

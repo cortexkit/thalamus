@@ -123,7 +123,7 @@ impl ContentSources {
 struct OpenCode {
     database: PathBuf,
     session: String,
-    reader: Mutex<Option<crate::opencode_rows::native::Reader>>,
+    reader: Mutex<Option<crate::host_db::Reader>>,
 }
 
 impl OpenCode {
@@ -152,7 +152,7 @@ impl HarnessContent for OpenCode {
         let mut slot = self.reader.lock().unwrap_or_else(|p| p.into_inner());
         if slot.is_none() {
             *slot = Some(
-                crate::opencode_rows::readonly_database(&self.database)
+                crate::host_db::open_readonly(&self.database)
                     .map_err(|e| format!("harness store unreadable: {e}"))?,
             );
         }

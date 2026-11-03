@@ -22,6 +22,7 @@ use std::{
 use tokio::sync::watch;
 
 mod retention;
+pub(crate) mod retention_fence;
 // Entry storage is installed but does not replace the legacy session record yet.
 pub(crate) mod call_identity;
 pub(crate) mod compaction_facts;
@@ -236,7 +237,7 @@ impl Tx<'_> {
         let mut next = serde_json::to_value(record)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         if next["expired_at"].is_null() {
-            thalamus_runner_core::retention::activate(self.tx, self.session_ref)?;
+            crate::runner::store::retention_fence::activate(self.tx, self.session_ref)?;
         }
         let old = self.session::<Value>()?.unwrap_or(Value::Null);
         // The render fence belongs to the session, not a lineage or its window.

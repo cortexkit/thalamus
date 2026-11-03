@@ -47,17 +47,7 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # Ignored lib/bins tests that are known to need the local capture corpus. Each
 # reads a directory named by an environment variable and fails when it is
 # absent, so none can pass without the evidence it claims to check.
-CORPUS_REPLAYS = {
-    "thalamus-core reduce_intercept::tests::replay_captured_anthropic_response_is_semantically_complete",
-    # THALAMUS_DRYRUN_STORE and THALAMUS_DRYRUN_HEADS: copies of a live harness store and of
-    # the OpenCode database behind each long-running agent session it hosts. Those exist only
-    # on the machine where the sessions run.
-    "thalamus-harness-module runner::tests::nocopy_dryrun::dry_run_no_copy_on_a_store_copy",
-    # THALAMUS_EXPORT_STORE (a copy of a live harness store), THALAMUS_EXPORT_SESSION,
-    # THALAMUS_EXPORT_LINEAGE and THALAMUS_EXPORT_OUT: a session's head and reads exported
-    # from that copy, for a provider rehearsing on the live session.
-    "thalamus-harness-module runner::tests::export_reads::export_reads_from_a_store_copy",
-}
+CORPUS_REPLAYS: set[str] = set()
 
 # Ignored lib tests that drive a real third-party program CI doesn't install. Each reads
 # the program's path from an environment variable and fails when it is absent; they are
@@ -73,7 +63,6 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_OPENCODE_BIN (1.18.35), python3: the llm-runner/v1 surface admits a private
     # session, sends, steers, reads, checks status and subscribes; loopback fake model.
     "thalamus-harness-module runner::tests::real_opencode1_llm_runner_session",
-    "thalamus-harness-module runner::tests::subscribe_live::real_opencode1_subscribe_streams_reasoning_and_a_tool",
     "thalamus-harness-module runner::real_system_tests::real_opencode1_frozen_system_and_fail_closed",
     "thalamus-harness-module runner::real_system_tests::real_opencode1_run_limits_reach_the_provider_request",
     "thalamus-harness-module runner::real_system_tests::real_opencode1_asks_for_the_catalog_output_limit_up_to_128000",
@@ -87,7 +76,6 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::a_plan_named_sender_stops_a_running_pi_turn",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_plan_change_at_the_next_run",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_passes_typed_and_sent_prompts_through_pre_user",
-    "thalamus-harness-module runner::real_system_tests::real_opencode1_submit_result_ends_the_run_with_the_validated_value",
     # THALAMUS_OPENCODE_BIN (must be OpenCode 1.18.35), git and python3 (loopback model):
     # a runner session whose plan root is a scratch git repository loads none of its
     # .opencode plugin, agents, commands, opencode.json, AGENTS.md or skills, offers only the
@@ -137,7 +125,6 @@ LOCAL_HOST_BINARY = {
     # requests with new empty HOME/config directories and a private Thalamus plugin
     # copy against fake_provider.mjs. THALAMUS_NODE_BIN optionally names Node.
     # No operator ~/.claude, production gateway, or provider quota.
-    "thalamus-core upstream_credential::shape::tests::real_claude_dummy_key_native_shape_recording",
     # Needs CK_SUBC_BIN (a ck-subc built at the subconscious commit pinned in Cargo.toml)
     # and a privately installed standard OpenCode 1.18.35. Drives the llm-runner
     # conformance kit over real daemon management routes, with a scripted loopback
@@ -179,22 +166,14 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-claude mcp::tests::live::real_claude_subagent_tool_attribution",
 }
 
-# These two tests print release-mode timing and write-volume samples, not pass/fail
-# correctness claims. Running them in CI's debug build would measure a different
-# workload; ordinary step-ledger and step-lane regressions remain non-ignored.
-LOCAL_BENCHMARKS = {
-    "thalamus-core mid::cc_step_state::tests::store_cost_per_edit_at_conversation_sizes",
-    "thalamus-harness-module opencode_rows::tests::timing::activation_lock_window",
-    "thalamus-runner-core compaction::performance::long_session_boundary_benchmark",
-}
+# Tests that print release-mode timing and write-volume samples, not pass/fail
+# correctness claims. Running them in CI's debug build would measure a different workload.
+LOCAL_BENCHMARKS: set[str] = set()
 
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic
 # rows exceed SQLite's single-value limit (prints time, peak RSS and database/WAL size).
 LOCAL_CAPACITY = {
     "thalamus-harness-module runner::store::entries::tests::stores_175000_entries_beyond_single_value_limit_and_pages",
-    # Builds a store with about 2.1 GB of head-backup scan tables and prints how long
-    # moving them into scan.db takes and the peak extra disk it uses.
-    "thalamus-harness-module opencode_rows::tests::scan_cache::scan_table_move_time_and_peak_disk_at_production_size",
 }
 
 

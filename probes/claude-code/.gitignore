@@ -1,5 +1,0 @@
-.question-surface-runtime/
-.ask-during-mcp-runtime/
-live-step-report*.json
-live_step_*report*.json
-cc-drop-failure-*/

@@ -3,14 +3,14 @@ import test from "node:test";
 import { readFile, readdir } from "node:fs/promises";
 import { shimFiles, sourceDirectory, copyDirectory } from "../../../scripts/sync-pi-shim.mjs";
 
-test("shim_copies_match_opencode_sources", async () => {
+test("shim_copies_match_the_shared_sources", async () => {
   const expectedFiles = [...shimFiles].sort();
   assert.deepEqual((await readdir(sourceDirectory)).sort(), expectedFiles, "sync manifest covers every neutral source");
   assert.deepEqual((await readdir(copyDirectory)).sort(), expectedFiles, "Pi shim contains only neutral copies");
   for (const file of shimFiles) {
     const source = await readFile(new URL(file, sourceDirectory));
     const copy = await readFile(new URL(file, copyDirectory));
-    assert.ok(copy.equals(source), `${file} differs from its OpenCode neutral source; run node scripts/sync-pi-shim.mjs`);
+    assert.ok(copy.equals(source), `${file} differs from its shared source in host-shim/neutral; run node scripts/sync-pi-shim.mjs`);
   }
 });
 

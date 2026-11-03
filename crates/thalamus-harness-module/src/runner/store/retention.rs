@@ -46,7 +46,7 @@ const CONTENT_TABLES: &[&str] = &[
 ];
 
 pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    thalamus_runner_core::retention::enable(db)?;
+    crate::runner::store::retention_fence::enable(db)?;
     if db.migrate("harness_runner_cleanup", &[cortexkit_store::Migration {
         version: 1,
         statements: "CREATE TABLE harness_runner_cleanup (session_ref TEXT NOT NULL, lineage TEXT NOT NULL, compaction INTEGER NOT NULL, shim INTEGER NOT NULL, host INTEGER NOT NULL, PRIMARY KEY(session_ref,lineage));
@@ -118,7 +118,7 @@ impl Tx<'_> {
                 [native],
             )?;
         }
-        thalamus_runner_core::retention::retire(self.tx, self.session_ref)?;
+        crate::runner::store::retention_fence::retire(self.tx, self.session_ref)?;
         self.install_retention_fences()
     }
 

@@ -23,9 +23,9 @@ use cortexkit_store::{
 };
 use rusqlite::{Connection, Transaction};
 
-/// A head-backup stream pruned by retention. Ids are stream references (`hb_state.ref`),
-/// derived from the harness, project root and native session id, so the same stream has
-/// the same id in every copy of the store.
+/// A head-backup stream pruned by retention, written by builds that still backed up
+/// heads. This build has no head backup, so nothing of a stream is left to erase, but a
+/// journal holding such a record must still open.
 pub const HEAD_BACKUP_STREAM: &str = "head_backup_stream";
 
 /// A runner session lifetime retired by retention expiry (reason `expired`), or erased
@@ -45,17 +45,12 @@ pub static REMOVALS: Removals = Removals;
 impl RemovalsHandler for Removals {
     /// Runs on every open for each record the database has not applied, including on
     /// restore-install's scratch copy before its migrations run, so each erase skips a
-    /// table the copy does not have yet. Database only: files outside `store.db` (the
-    /// spool directory of a pruned stream) are the live path's job.
+    /// table the copy does not have yet. Database only: files outside `store.db` are the
+    /// live path's job.
     fn replay(&self, tx: &Transaction<'_>, record: &RemovalRecord) -> rusqlite::Result<()> {
         match record.kind.as_str() {
             RUNNER_SESSION => crate::runner::replay_removal(tx, &record.ids, record.at_ms),
-            HEAD_BACKUP_STREAM => {
-                for reference in &record.ids {
-                    crate::head_backup::erase_stream(tx, reference)?;
-                }
-                Ok(())
-            }
+            HEAD_BACKUP_STREAM => Ok(()),
             // A record this build cannot apply must stop the open: serving without it
             // would serve content the journal says was removed. This happens only when
             // a newer build wrote the journal and an older one opens it.

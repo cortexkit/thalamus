@@ -6,7 +6,7 @@ export const shimFiles = Object.freeze([
   "deadline.mjs", "digest.mjs", "events.mjs", "persist.mjs", "queue.mjs",
   "rides.mjs", "tags.mjs", "transport.mjs", "core.test.mjs",
 ]);
-export const sourceDirectory = new URL("../opencode-plugin/thalamus/shim/neutral/", import.meta.url);
+export const sourceDirectory = new URL("../host-shim/neutral/", import.meta.url);
 export const copyDirectory = new URL("../pi-extension/thalamus/shim/", import.meta.url);
 
 // Copy whole files, including the neutral tests: neither imports nor bytes are

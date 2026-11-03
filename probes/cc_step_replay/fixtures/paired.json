@@ -1,7 +1,0 @@
-[
-  {"name":"scalar-escapes","mid":"fixture-scalar","part_index":0,"number":1,"original":"{\"role\":\"user\",\"content\":\"line\\n\\u00e9\\\\\\\"\"}","served":"{\"role\":\"user\",\"content\":\"§1§ line\\n\\u00e9\\\\\\\"\"}"},
-  {"name":"blocks-markers","mid":"fixture-blocks","part_index":0,"number":2,"original":"{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"café\"}]}","served":"{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"§2§ café\"}]}","wire":"{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"§2§ café\",\"cache_control\":{\"type\":\"ephemeral\"}}]}"},
-  {"name":"signed-thinking","mid":"fixture-thinking","part_index":1,"number":3,"original":"{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"private\\u0020thought\",\"signature\":\"sig\\u003d\"},{\"type\":\"text\",\"text\":\"answer\"}]}","served":"{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"private\\u0020thought\",\"signature\":\"sig\\u003d\"},{\"type\":\"text\",\"text\":\"§3§ answer\"}]}"},
-  {"name":"tool-result","mid":"fixture-tool","part_index":0,"number":4,"original":"{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-1\",\"content\":\" result\"}]}","served":"{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tool-1\",\"content\":\"§4§  result\"}]}"},
-  {"name":"empty-text","mid":"fixture-empty","part_index":0,"number":5,"original":"{\"role\":\"user\",\"content\":\"\"}","served":"{\"role\":\"user\",\"content\":\"§5§ \"}"}
-]

@@ -30,8 +30,10 @@ pub(crate) fn chains() -> Vec<(&'static str, &'static [Migration])> {
             crate::runner::store::call_identity::MIGRATIONS,
         ),
         (ledger::HARNESS_LEDGER_NAMESPACE, ledger::MIGRATIONS),
-        (ledger::delete::NAMESPACE, ledger::delete::MIGRATIONS),
-        (ledger::open::NAMESPACE, ledger::open::MIGRATIONS),
+        (
+            crate::bridge::shim::NAMESPACE,
+            crate::bridge::shim::MIGRATIONS,
+        ),
         (
             ledger::llm_runner::NAMESPACE,
             ledger::llm_runner::MIGRATIONS,
@@ -39,11 +41,6 @@ pub(crate) fn chains() -> Vec<(&'static str, &'static [Migration])> {
         (
             thalamus_high_water::NAMESPACE,
             thalamus_high_water::MIGRATIONS,
-        ),
-        (crate::ledger_ui::NAMESPACE, crate::ledger_ui::MIGRATIONS),
-        (
-            crate::bridge::shim::NAMESPACE,
-            crate::bridge::shim::MIGRATIONS,
         ),
         (
             crate::neutral::store::NAMESPACE,

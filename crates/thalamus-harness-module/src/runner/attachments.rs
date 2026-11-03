@@ -380,7 +380,7 @@ pub(super) fn check_model(input: &HeadInput, mime: &str) -> Result<(), Refusal> 
 }
 
 fn file(file: &Value) -> Option<(String, Vec<u8>)> {
-    let (mime, bytes) = thalamus_runner_core::media::data_url(file["url"].as_str()?)?;
+    let (mime, bytes) = crate::runner::descriptor::data_url(file["url"].as_str()?)?;
     Some((file["mime"].as_str().unwrap_or(mime).to_owned(), bytes))
 }
 pub(super) fn has_media_refs(message: &Value) -> bool {
@@ -402,7 +402,7 @@ pub(super) fn has_media_refs(message: &Value) -> bool {
 fn marker(attachment: &Value) -> Option<String> {
     let (mime, bytes) = file(attachment)?;
     Some(wire::marker(
-        thalamus_runner_core::media::media_kind(&mime),
+        crate::runner::descriptor::media_kind(&mime),
         &mime,
         bytes.len() as u64,
         &cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes),

@@ -1,6 +1,0 @@
-{
-  "name": "thalamus-hook-probe",
-  "version": "0.1.0",
-  "description": "Records that a compaction reached a function hook, without altering it.",
-  "author": { "name": "CortexKit" }
-}

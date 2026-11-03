@@ -292,7 +292,7 @@ mod tests {
 
     impl Collector {
         fn new() -> Self {
-            let root = thalamus_core::test_scratch_dir("opencode-idle-log");
+            let root = crate::test_scratch_dir("opencode-idle-log");
             std::fs::create_dir_all(&root).unwrap();
             let path = root.join("server.log");
             let (log, stdout, stderr) =

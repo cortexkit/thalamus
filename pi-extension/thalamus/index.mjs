@@ -1,6 +1,5 @@
 import { createBridge } from "./bridge.mjs";
 import { takeLaunchSettings } from "./launch.mjs";
-import { createMcUi } from "../mc-ui/index.mjs";
 import { registerLifecycle } from "./lifecycle.mjs";
 import { registerManagedHead } from "./head/compose.mjs";
 
@@ -21,5 +20,4 @@ export default function thalamus(pi, { env = process.env, headOptions, compose =
     process.stderr.write(JSON.stringify({ code: "THALAMUS_LAUNCH_SETTINGS_INVALID" }) + "\n");
   }
   bridge.register(pi);
-  createMcUi({ settings }).register(pi);
 }

@@ -288,15 +288,6 @@ impl Manager {
         if let (Some(old), Some(new)) = (&live.scope, scope) {
             if old.owner == new.owner && old.scope_ref == new.scope_ref {
                 live.launch.native_scope(new.clone()).await;
-                let root = live
-                    .project_root
-                    .clone()
-                    .unwrap_or_else(|| self.root.clone());
-                let harness = "opencode".to_owned();
-                live.launch
-                    .ui_scope(Some(new.clone()), root.clone(), harness.clone());
-                live.launch
-                    .ui_route(self.bridge.ui_route_session(Some(new.clone()), harness));
                 live.scope = Some(new.clone());
             }
         }

@@ -124,10 +124,6 @@ pub struct BridgeLaunch {
     /// Provider configuration is supplied by the module, never inherited from the operator.
     pub providers: serde_json::Value,
     pub native_tools: bool,
-    /// Enables the Magic Context screens: the bridge's own command and action channel in the
-    /// server plugin, plus a second plugin that OpenCode 1.x loads into its terminal UI to
-    /// draw the sidebar and dialogs.
-    pub mc_ui: bool,
     /// OpenCode 2 built-in plugin ids to remove, such as `opencode.tool.shell`, for built-ins a
     /// module tool replaces under another name. Must be empty on V1, which has no such switch.
     pub disabled_builtins: Vec<String>,
@@ -887,15 +883,7 @@ fn launch_settings(
             settings[key] = value.clone();
         }
     }
-    let mut options = serde_json::Map::new();
-    if lane == HostLane::V1 && launch.mc_ui {
-        options.insert("mcUi".into(), true.into());
-    }
-    settings["plugin"] = if options.is_empty() {
-        serde_json::json!([file_uri(&plugin)?])
-    } else {
-        serde_json::json!([[file_uri(&plugin)?, options]])
-    };
+    settings["plugin"] = serde_json::json!([file_uri(&plugin)?]);
     if launch.own_compaction {
         // OpenCode 1.x also prunes old tool output when `prune` is on; either would
         // change history behind its owner's back.
@@ -1079,23 +1067,6 @@ fn prepare_spawn_mode(
         serde_json::to_writer(&mut file, &settings)
             .map_err(|e| HostError::Health(e.to_string()))?;
         file.sync_all()?;
-        if lane == HostLane::V1 && bridge.as_ref().is_some_and(|b| b.mc_ui) {
-            let plugin = fs::canonicalize(&bridge.as_ref().unwrap().plugin)?;
-            let tui = plugin
-                .parent()
-                .ok_or_else(|| HostError::InvalidLaunch("UI plugin has no parent".into()))?
-                .join("mc-ui/tui.mjs");
-            fs::read(&tui)?;
-            let mut file = private_file(&state_dir.join("tui.json"))?;
-            serde_json::to_writer(
-                &mut file,
-                &serde_json::json!({"plugin":[[file_uri(&tui)?, {
-                    "enabled":true, "stateRoot":state_dir.join("state/thalamus/mc-ui")
-                }]]}),
-            )
-            .map_err(|e| HostError::Health(e.to_string()))?;
-            file.sync_all()?;
-        }
         let token_fd = bridge
             .as_ref()
             .map(|launch| token_pipe(&launch.token))
@@ -1175,9 +1146,6 @@ fn prepare_spawn_mode(
         command
             .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
             .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
-        if lane == HostLane::V1 && bridge.as_ref().is_some_and(|b| b.mc_ui) {
-            command.env("OPENCODE_TUI_CONFIG", state_dir.join("tui.json"));
-        }
         match lane {
             HostLane::V1 => {
                 // OpenCode 1.18.35 limits each model reply to min(the model's catalog output

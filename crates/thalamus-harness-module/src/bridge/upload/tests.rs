@@ -10,7 +10,7 @@ struct Refusal {
     status: u16,
 }
 
-fn refusals(bridge: &Bridge, f: &crate::mc_ui::tests::Fixture) -> Vec<Refusal> {
+fn refusals(bridge: &Bridge) -> Vec<Refusal> {
     let mut cases = Vec::new();
     let mut add = |name: &str, path: &str, method, headers: String, mode: &str, status| {
         let launch = bridge.launch().unwrap();
@@ -18,29 +18,9 @@ fn refusals(bridge: &Bridge, f: &crate::mc_ui::tests::Fixture) -> Vec<Refusal> {
             let mut l = launch.state.lock().unwrap();
             l.recorded = true;
             l.session = Some("session-1".into());
-            l.ui_route = Some(f.route.clone());
-            l.ui = Some(f.session.clone());
-            l.ui_binding = Some((
-                f.session.binding.scope.clone(),
-                f.session.binding.root.clone(),
-                f.session.binding.harness.clone(),
-            ));
             match mode {
                 "inactive" => l.active = false,
                 "unrecorded" => l.recorded = false,
-                "session-missing" => {
-                    l.ui = None;
-                    l.session = None;
-                }
-                "scope-missing" => {
-                    l.ui = None;
-                    l.ui_binding = None;
-                }
-                "route-missing" => {
-                    l.ui = None;
-                    l.ui_route = None;
-                }
-                "ui-disabled" => l.ui_workers = None,
                 _ => {}
             }
         }
@@ -102,108 +82,6 @@ fn refusals(bridge: &Bridge, f: &crate::mc_ui::tests::Fixture) -> Vec<Refusal> {
             400,
         );
     }
-    let ui = "X-Thalamus-Session: session-1\r\nContent-Type: application/json\r\n";
-    for (name, mode, status) in [
-        ("auth", "bad-token", 401),
-        ("disabled", "ui-disabled", 404),
-        ("lock", "poisoned", 404),
-        ("inactive", "inactive", 400),
-        ("unrecorded", "unrecorded", 400),
-        ("scope", "scope-missing", 400),
-        ("native", "session-missing", 400),
-        ("route", "route-missing", 400),
-    ] {
-        add(
-            &format!("ui-{name}"),
-            "/bridge/v2/ui/request",
-            "POST",
-            ui.into(),
-            mode,
-            status,
-        );
-    }
-    add(
-        "ui-query",
-        "/bridge/v2/ui/request?credential=bad",
-        "POST",
-        ui.into(),
-        "",
-        400,
-    );
-    add(
-        "ui-session",
-        "/bridge/v2/ui/request",
-        "POST",
-        ui.replace("session-1", "other"),
-        "",
-        400,
-    );
-    add(
-        "ui-session-header-missing",
-        "/bridge/v2/ui/request",
-        "POST",
-        "Content-Type: application/json\r\n".into(),
-        "",
-        400,
-    );
-    add("ui-method", "/bridge/v2/ui/ack", "PUT", ui.into(), "", 400);
-    add(
-        "ui-type",
-        "/bridge/v2/ui/ack",
-        "POST",
-        ui.replace("application/json", "text/plain"),
-        "",
-        400,
-    );
-    add(
-        "ui-cursor-missing",
-        "/bridge/v2/ui/events",
-        "GET",
-        ui.into(),
-        "",
-        400,
-    );
-    add(
-        "ui-cursor-invalid",
-        "/bridge/v2/ui/events",
-        "GET",
-        format!("{ui}X-UI-After-Sequence: invalid\r\n"),
-        "",
-        400,
-    );
-    add(
-        "ui-cursor-ahead",
-        "/bridge/v2/ui/events",
-        "GET",
-        format!("{ui}X-UI-After-Sequence: 1\r\n"),
-        "",
-        400,
-    );
-    // Parser and routing errors already consume their bodies, and must stay so.
-    add(
-        "ui-invalid-call",
-        "/bridge/v2/ui/request",
-        "POST",
-        ui.into(),
-        "",
-        400,
-    );
-    add(
-        "ui-invalid-ack",
-        "/bridge/v2/ui/ack",
-        "POST",
-        ui.into(),
-        "",
-        400,
-    );
-    add(
-        "ui-unknown",
-        "/bridge/v2/ui/unknown",
-        "POST",
-        ui.into(),
-        "",
-        404,
-    );
     add(
         "legacy-invalid-json",
         "/bridge/v2/admit",
@@ -289,14 +167,8 @@ async fn ordering_server(
 
 #[tokio::test(start_paused = true)]
 async fn refusals_read_upload_before_response() {
-    let f = crate::mc_ui::tests::fixture();
-    let bridge = Bridge::with_ui_workers_for_tests(
-        Arc::new(Health::default()),
-        f.routes.clone(),
-        Some(f.session.workers.clone()),
-    )
-    .unwrap();
-    let cases = refusals(&bridge, &f);
+    let bridge = Bridge::start(Arc::new(Health::default())).unwrap();
+    let cases = refusals(&bridge);
     let count = cases.len();
     let (polled, mut observations) = tokio::sync::mpsc::unbounded_channel();
     let (address, server) = ordering_server(bridge.state.clone(), polled).await;

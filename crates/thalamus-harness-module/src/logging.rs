@@ -72,13 +72,3 @@ pub(crate) fn transition(component: &'static str, was_ready: bool, ready: bool) 
         tracing::info!(target: "health", component, ready, reason = "health_transition", "harness component readiness changed");
     }
 }
-
-pub(crate) fn ui_failure(error: &thalamus_harness::mc_ui::UiError) {
-    use thalamus_harness::mc_ui::ErrorOrigin;
-    let code = match &error.origin {
-        ErrorOrigin::Relay { code } => serde_json::to_value(code).expect("relay code serializes"),
-        // Module messages, identifiers and free-form codes can contain upstream secrets.
-        ErrorOrigin::Module { .. } => serde_json::json!("module_error"),
-    };
-    tracing::warn!(target: "mc_ui", reason = "ui_relay_refused", code = code.as_str(), "UI relay request refused");
-}

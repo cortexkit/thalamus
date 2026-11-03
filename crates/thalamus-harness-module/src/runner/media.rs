@@ -28,10 +28,10 @@
 //!   messages written by older plugins, or moved in from a person's own OpenCode, can
 //!   carry a tool's structured result under `state.metadata` (the `aft` member, file
 //!   diffs), so each large string there is described separately. Member
-//!   names that identify or pair a value ([`thalamus_runner_core::media::STRUCTURAL`]) are never described.
+//!   names that identify or pair a value ([`crate::runner::descriptor::STRUCTURAL`]) are never described.
+use crate::runner::descriptor::Described;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use thalamus_runner_core::media::Described;
 
 /// One top-level part as a descriptors read needs it without the inline part: its key,
 /// its content digest and, when it counts for a tag number, its kind in the tag

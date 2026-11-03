@@ -5,16 +5,14 @@ use crate::compaction::{
     opencode::{AssistantFacts, MessageFacts},
     pi,
 };
+use crate::runner::descriptor::{self as media, Described, Payload};
 use crate::runner::{
     media::{json_path, MediaPart, StoredPart},
     usage::EntryFacts,
 };
+use cortexkit_role_llm_runner::content_digest::content_digest;
 use cortexkit_role_llm_runner::run::StepUsage;
 use serde_json::Value;
-use thalamus_runner_core::{
-    compaction::contract::digest::content_digest,
-    media::{self, Described, Payload},
-};
 
 pub(super) struct Pi;
 

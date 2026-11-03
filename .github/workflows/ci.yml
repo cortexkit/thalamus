@@ -98,13 +98,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --workspace --lib --bins --locked
 
-      # The runner tag core is shared by every runner, so its whole test surface runs
-      # here by name, doc tests included, rather than only the library slice the
-      # workspace step above covers.
-      - name: Runner core tests
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p thalamus-runner-core
-
       - name: Set up Node for bridge unit tests
         if: ${{ !cancelled() }}
         uses: actions/setup-node@v4
@@ -116,24 +109,11 @@ jobs:
         run: |
           node pi-extension/thalamus/check.mjs
           npm ci --ignore-scripts --no-audit --no-fund --prefix pi-extension/thalamus
-          node --test pi-extension/thalamus/test/*.test.mjs pi-extension/thalamus/shim/*.test.mjs pi-extension/mc-ui/grammar.test.mjs probes/pi-step-cost/*.test.mjs
-
-      - name: Claude reminder probe helper tests
-        if: ${{ !cancelled() }}
-        run: node --test probes/claude-code/reminder_live_probe.test.mjs
-
-      - name: OpenCode bridge syntax and unit tests
-        if: ${{ !cancelled() }}
-        run: |
-          node --version
-          node opencode-plugin/thalamus/check.mjs
-          node --test opencode-plugin/thalamus/test/*.test.mjs opencode-plugin/thalamus/shim/neutral/*.test.mjs opencode-plugin/thalamus/mc-ui/grammar.test.mjs
+          node --test pi-extension/thalamus/test/*.test.mjs pi-extension/thalamus/shim/*.test.mjs host-shim/neutral/*.test.mjs probes/pi-step-cost/*.test.mjs
 
       # nextest runs the whole integration slice INCLUDING the #[ignore]'d real-daemon
-      # e2es (--run-ignored=all), so the P0 supervision + byte-honest-forward gate and
-      # the value-leg transform e2es are all exercised. Hermetic — a loopback mock
-      # stands in for api.anthropic.com, no network/TLS/real Claude Code. Each e2e
-      # builds the sibling subc-core binary and binds loopback ports.
+      # e2es (--run-ignored=all). Each e2e builds the sibling subc-core binary and binds
+      # loopback ports.
       # Each real-daemon test shells out to `cargo build --locked --bin ck-subc` in the sibling
       # checkout. On a cold cache that compiles the entire dependency tree from inside
       # a test, and since several of those tests run concurrently the rest then queue
@@ -199,14 +179,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 probes/ignored_unit_tests.py
 
-      # Keep integration tests from launching production-named binaries beside the gateway.
+      # Keep integration tests from launching production-named binaries beside the live module.
       - name: Test binaries use development names
         if: ${{ !cancelled() }}
         run: python3 probes/ckdev_test_names.py
-
-      - name: Cache retention watcher tests
-        if: ${{ !cancelled() }}
-        run: python3 -m unittest discover -s probes -p 'test_cache*.py'
 
       # The deploy check that refuses a build the rollback binary could not follow. It
       # runs only at placement, against production, so without this step a regression in
@@ -214,16 +190,6 @@ jobs:
       - name: Rollback floor check tests
         if: ${{ !cancelled() }}
         run: python3 -m unittest probes/test_rollback_floor_check.py
-
-      # The placement check that refuses a gateway binary without hardened runtime. Like
-      # the rollback floor check it runs only at placement, so its parsing is tested here.
-      - name: Hardened signing check tests
-        if: ${{ !cancelled() }}
-        run: python3 -m unittest probes/test_hardened_signing_check.py
-
-      - name: Native compaction calibration unit tests
-        if: ${{ !cancelled() }}
-        run: python3 -m unittest -v e2e/test_native_compaction_calibration.py
 
       # A test or probe script may signal only a process it can prove it created. These
       # tests take the sites that used to select a target from the process table or from a
@@ -233,7 +199,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 -m unittest probes/test_process_signal_refusals.py
 
-      # The shared private-host ledger the OpenCode, Pi and agent-data probes use. These
+      # The shared private-host ledger the OpenCode and Pi probes use. These
       # tests start, stop and signal real child processes, which by the fleet rule happens
       # only on the Linux build machines, never on a person's own computer.
       - name: Private host process guard tests
@@ -248,16 +214,6 @@ jobs:
       - name: Scaling seed tests
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s probes/opencode-scaling -p 'test_seed.py'
-
-      - name: Agent-data probe helper tests
-        if: ${{ !cancelled() }}
-        run: python3 -m unittest discover -s probes/opencode-agent-data -p 'test_*.py'
-
-      # These tests cover the live step check's refusal and parsing paths. They are parsed
-      # by unittest's own default pattern (`test*.py`) rather than a bespoke pattern.
-      - name: Claude live step check tests
-        if: ${{ !cancelled() }}
-        run: python3 -m unittest discover -s probes/claude-code -p 'test*.py'
 
       # The repository scans (external path dependencies, ignored-test registry,
       # test names) run on planted inputs here, so a scan that stops refusing

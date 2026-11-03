@@ -545,7 +545,7 @@ impl Runner {
     /// raises its history version, so a reader's pages from before the restore reload.
     pub(crate) fn continue_after_restore(
         &self,
-        lost: &thalamus_runner_core::high_water::LostSession,
+        lost: &crate::high_water::runner_state::LostSession,
     ) -> Result<(), Error> {
         let Some(mut session) = self.session(&lost.session).map_err(|e| e.message)? else {
             return Ok(());

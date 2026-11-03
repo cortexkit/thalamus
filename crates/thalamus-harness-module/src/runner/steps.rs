@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::*;
 
+#[allow(dead_code)] // The step hook for OpenCode 1's bridge; see `crate::bridge`.
 pub struct Steps(pub std::sync::Weak<Runner>);
 
 #[async_trait::async_trait]

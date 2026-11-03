@@ -1,11 +1,13 @@
 //! Startup restore repair shared by the harness's adapters and runner surface.
 
 use cortexkit_store::SqliteStore;
+use runner_state::{self as runner, LostSession, RunnerStateLost};
 use rusqlite::{params, Transaction};
 use std::{path::Path, sync::Arc};
 use thalamus_harness::high_water::{exists, RECEIPT_OUTBOX, SESSION_EVENT};
 use thalamus_high_water::{HighWater, Scrub, LINEAGES};
-use thalamus_runner_core::high_water::{self as runner, LostSession, RunnerStateLost};
+
+pub(crate) mod runner_state;
 
 #[cfg(test)]
 type Registered = (std::sync::Weak<SqliteStore>, std::sync::Weak<HighWater>);

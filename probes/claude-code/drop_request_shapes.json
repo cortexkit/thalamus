@@ -1,5 +1,0 @@
-{
-  "description": "Recorded gateway role order only; tests supply synthetic text and tool declarations.",
-  "marker_turn_forwarded_roles": ["user", "user", "user", "system"],
-  "live_hook_request_tail_roles": ["user", "system"]
-}

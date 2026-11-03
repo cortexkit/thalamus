@@ -136,79 +136,8 @@ pub(crate) fn fake_config(root: &std::path::Path, bridge: bool) -> Config {
         plugin,
         providers: json!({}),
         native_tools: Default::default(),
-        mc_ui: Default::default(),
         hosts: Default::default(),
     }
-}
-
-#[tokio::test]
-async fn ui_uses_existing_leased_store_without_creating_another_database() {
-    let root = Scratch(scratch::scratch("ui-leased-store"));
-    let (store, ledger) = open(&root.0.join("ledger.db"));
-    let mut config = fake_config(&root.0, true);
-    config.mc_ui.enabled = true;
-    config.mc_ui.connection_file = Some(root.0.join("subc.json"));
-    let data_files = || {
-        fs::read_dir(&root.0)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect::<std::collections::BTreeSet<_>>()
-    };
-    let before = data_files();
-    let _manager = Managed(Some(
-        crate::wire::configure_opencode(
-            Ok(config),
-            root.0.clone(),
-            ledger,
-            store.clone(),
-            Arc::new(Health::default()),
-        )
-        .expect("UI did not initialize on the existing leased store"),
-    ));
-    let namespaces = store
-        .with_conn(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT namespace, MAX(version) FROM cortexkit_schema_version GROUP BY namespace ORDER BY namespace",
-            )?;
-            let rows = statement.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
-            })?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
-        })
-        .unwrap();
-    assert_eq!(
-        namespaces,
-        vec![
-            ("harness_delete".into(), 1),
-            ("harness_ledger".into(), 5),
-            ("harness_open".into(), 1),
-            ("harness_ui".into(), 1),
-            ("high_water".into(), 1)
-        ],
-        "UI migrations were not applied to the existing module store"
-    );
-    assert_eq!(
-        data_files(),
-        before,
-        "UI startup created another database or file"
-    );
-}
-
-#[test]
-fn ui_startup_without_existing_store_is_refused_by_name() {
-    let root = Scratch(scratch::scratch("ui-missing-store"));
-    let (_store, ledger) = open(&root.0.join("ledger.db"));
-    let mut config = fake_config(&root.0, true);
-    config.mc_ui.enabled = true;
-    config.mc_ui.connection_file = Some(root.0.join("subc.json"));
-    let bridge_error = Bridge::with_mc_ui(Arc::new(Health::default()), &config.mc_ui, None)
-        .err()
-        .expect("UI bridge initialized without the existing store");
-    assert_eq!(bridge_error.to_string(), "mc_ui_store_unavailable");
-    let manager_error = Manager::new(config, root.0.clone(), ledger, Arc::new(Health::default()))
-        .err()
-        .expect("UI manager initialized without the existing store");
-    assert_eq!(manager_error.to_string(), "mc_ui_store_unavailable");
 }
 
 #[test]
@@ -243,9 +172,7 @@ async fn configured_module_without_sessions_reports_healthy() {
     let health = Arc::new(Health::default());
     health.connected(true);
     health.storage(None);
-    let mut config = fake_config(&root.0, true);
-    config.plugin =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opencode-plugin/thalamus/index.mjs");
+    let config = fake_config(&root.0, true);
     let path = root.0.join("harness.json");
     fs::write(
         &path,
@@ -253,13 +180,14 @@ async fn configured_module_without_sessions_reports_healthy() {
     )
     .unwrap();
     let _manager = Managed(Some(
-        crate::wire::configure_opencode(
-            Config::from_path(path),
+        Manager::new_with_store(
+            Config::from_path(path).unwrap(),
             root.0.clone(),
             ledger,
-            store,
             health.clone(),
+            Some(store),
         )
+        .map(Arc::new)
         .expect("valid configuration did not initialize the adapter"),
     ));
     assert!(
@@ -276,43 +204,6 @@ async fn configured_module_without_sessions_reports_healthy() {
     for component in ["host_readiness", "bridge_handshake", "observation_quality"] {
         assert_eq!(metrics["components"][component]["ready"], true, "{metrics}");
     }
-}
-
-#[tokio::test]
-async fn missing_opencode_configuration_degrades_host_not_handshake() {
-    use subc_protocol::session::HealthStatus;
-    let root = Scratch(scratch::scratch("missing-opencode-config-health"));
-    let (store, ledger) = open(&root.0.join("ledger.db"));
-    let health = Arc::new(Health::default());
-    health.connected(true);
-    health.storage(None);
-    assert!(crate::wire::configure_opencode(
-        Config::from_path(root.0.join("absent-harness.json")),
-        root.0.clone(),
-        ledger,
-        store,
-        health.clone(),
-    )
-    .is_none());
-    let (status, reason, metrics) = health.report();
-    assert_eq!(status, HealthStatus::Degraded);
-    assert_eq!(
-        reason.as_deref(),
-        Some("OpenCode configuration missing or unreadable")
-    );
-    assert_eq!(metrics["components"]["host_readiness"]["ready"], false);
-    assert_eq!(
-        metrics["components"]["host_readiness"]["reason"],
-        "OpenCode configuration missing or unreadable"
-    );
-    assert_eq!(
-        metrics["components"]["bridge_handshake"]["ready"], true,
-        "no launch means no failed handshake"
-    );
-    assert_eq!(
-        metrics["components"]["bridge_handshake"]["reason"],
-        Value::Null
-    );
 }
 
 #[tokio::test]
@@ -683,7 +574,6 @@ fn real_config(executable: PathBuf, plugin: PathBuf, port: u16) -> Config {
         plugin,
         providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{"npm":"@ai-sdk/openai-compatible","name":"Loopback probe","options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fake"},"models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}}}}),
         native_tools: Default::default(),
-        mc_ui: Default::default(),
         hosts: Default::default(),
     }
 }

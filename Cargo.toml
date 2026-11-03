@@ -1,34 +1,25 @@
 [workspace]
 resolver = "2"
-members = ["crates/thalamus-core", "crates/thalamus-harness", "crates/thalamus-host-supervisor", "crates/thalamus-harness-module", "crates/thalamus-harness-claude", "crates/thalamus-harness-opencode", "crates/thalamus-harness-pi", "crates/thalamus-harness-omp", "crates/thalamus-harness-codex", "crates/thalamus-module", "crates/thalamus-runner-core", "crates/thalamus-test-procinfo", "crates/thalamus-high-water", "crates/thalamus-app-reader"]
+members = ["crates/thalamus-harness", "crates/thalamus-host-supervisor", "crates/thalamus-harness-module", "crates/thalamus-harness-claude", "crates/thalamus-harness-opencode", "crates/thalamus-harness-pi", "crates/thalamus-harness-omp", "crates/thalamus-harness-codex", "crates/thalamus-test-procinfo", "crates/thalamus-high-water"]
 
-# thalamus — A local gateway that applies Magic Context to conversations sent by
-# coding harnesses we do not own, beginning with Claude Code. It preserves prompt-cache
-# anchors and forwards each transformed request to its provider. The project charter is in
-# .cortexkit/internal-docs/designs/charter.md.
+# thalamus — the CortexKit harness module (`ck-thalamus-harness`): it hosts agent sessions in
+# harnesses we don't own (OpenCode 2, Pi) as an llm-runner, and applies Magic Context
+# through the compaction contract. The project charter is in
+# .cortexkit/internal-docs/designs/charter.md. The Claude Code gateway that this
+# workspace used to hold is kept under the git tag `claude-code-gateway-old-mode3`.
 #
-# Two-crate split per the canonical module template (ai-provider-quota):
-#   thalamus-core   = pure logic (gateway/capture/transform), unit-testable, no subc dep
-#   ck-thalamus     = the subc wire binary (HELLO handshake + frame loop + listener)
-#
-# Wire contract crates are the subc releases on crates.io, taken from the crate
-# that defines each symbol rather than from the daemon library that re-exports it: a
-# dependency on the daemon would claim this binary uses it, when it only speaks the
-# wire. Durable MID/lineage storage uses one
-# pinned commons revision for cortexkit-store (leased, migrated SQLite),
-# cortexkit-store-types (the StorageDescriptor wire shape), and cortexkit-lease.
+# Wire contract crates are the subc releases on crates.io, taken from the crate that
+# defines each symbol rather than from the daemon library that re-exports it.
 # Panic behaviour is stated rather than inherited, because containment depends on it.
 #
 # Every connection is served in its own task, so unwinding confines a panic to the
-# request that caused it: that task dies, the accept loop and every other in-flight
-# request continue. Aborting would turn each one into a total outage of the gateway,
-# and since this process sits on every request a harness makes, that is the difference
-# between one failed turn and every session failing at once.
+# request that caused it: that task dies, and every other in-flight request continues.
+# Aborting would turn each one into an outage of every hosted session at once.
 #
 # These are the same values cargo uses by default. They are written down because the
 # alternative is a plausible-looking build-tuning change -- aborting produces smaller,
 # marginally faster binaries -- that would silently convert a contained failure into a
-# fleet-wide one, with no test able to observe the difference.
+# module-wide one, with no test able to observe the difference.
 [profile.release]
 panic = "unwind"
 

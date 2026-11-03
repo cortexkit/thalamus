@@ -3,9 +3,9 @@
 //! byte-backed media payload of a stored message, so a `session.media_read` finds a
 //! digest without decoding or hashing stored message bodies.
 use super::{encode, entries::visit_media, params, OptionalExtension, Tx};
+use crate::runner::descriptor::{Described, Payload, Reference};
 use crate::runner::media::{MediaPart, StoredPart};
 use cortexkit_store::SqliteStore;
-use thalamus_runner_core::media::{Described, Payload, Reference};
 
 pub(crate) const INDEX_NAMESPACE: &str = "runner_media";
 pub(crate) const INDEX_VERSION: u32 = 1;
@@ -130,7 +130,7 @@ fn references(value: &serde_json::Value, at: String, out: &mut Vec<Payload>) {
                 }
             }
             for (key, inner) in map {
-                references(inner, thalamus_runner_core::media::pointer(&at, key), out);
+                references(inner, crate::runner::descriptor::pointer(&at, key), out);
             }
         }
         serde_json::Value::Array(items) => {

@@ -34,13 +34,11 @@ required-features = ["test-support"]
 cortexkit-role-compaction = { workspace = true }
 cortexkit-compaction-view = { workspace = true }
 thalamus-host-supervisor = { path = "../thalamus-host-supervisor" }
-thalamus-app-reader = { path = "../thalamus-app-reader" }
 thalamus-high-water = { path = "../thalamus-high-water" }
 thalamus-harness = { path = "../thalamus-harness" }
-thalamus-harness-opencode = { path = "../thalamus-harness-opencode" }
 thalamus-harness-pi = { path = "../thalamus-harness-pi" }
+thalamus-harness-opencode = { path = "../thalamus-harness-opencode" }
 thalamus-harness-claude = { path = "../thalamus-harness-claude" }
-thalamus-runner-core = { path = "../thalamus-runner-core" }
 uuid = { version = "1", features = ["v4", "serde"] }
 rand = { workspace = true }
 hyper = { workspace = true }

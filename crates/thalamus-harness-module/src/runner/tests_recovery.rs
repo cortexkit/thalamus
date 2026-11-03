@@ -319,21 +319,6 @@ async fn undispatched_call_is_dropped_from_reads_and_every_later_model_view() {
         f.host.session(|s| s.rows.contains(&raw)),
         "native bytes were changed"
     );
-    let output = std::process::Command::new("node")
-        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .args(["--input-type=module", "-e", r#"
-            import {compile, render} from './opencode-plugin/thalamus/shim/view.mjs';
-            const [raw, edits] = process.argv.slice(1).map(JSON.parse);
-            const view = compile(1, edits);
-            const requests = [render([structuredClone(raw)], view, new Map()), render([structuredClone(raw)], view, new Map())];
-            console.log(JSON.stringify(requests));
-        "#, &raw, &replay]).output().expect("Node 22 is required by the bridge tests");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "[[],[]]");
 }
 
 #[tokio::test]
@@ -476,7 +461,6 @@ async fn wire_health_answers_during_slow_recovery_with_at_most_four_hosts() {
         crate::wire::serve_with_runner(
             &mut module,
             &tx,
-            None,
             Arc::new(crate::health::Health::default()),
             None,
             Some(runner),
@@ -590,7 +574,6 @@ async fn a_session_recovery_store_error_does_not_abort_other_sessions_or_control
         crate::wire::serve_with_runner(
             &mut module,
             &tx,
-            None,
             Arc::new(crate::health::Health::default()),
             None,
             Some(runner),
@@ -669,7 +652,6 @@ fn recovery_wire(
         crate::wire::serve_with_runner(
             &mut module,
             &tx,
-            None,
             Arc::new(crate::health::Health::default()),
             None,
             Some(runner),

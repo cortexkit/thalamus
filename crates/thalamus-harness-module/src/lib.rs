@@ -16,39 +16,37 @@ pub fn supervisor_entry() -> Option<i32> {
 }
 
 pub mod logging;
-pub mod moved_session;
 
 #[cfg(test)]
 #[path = "../../../tests/support/tracing.rs"]
 mod test_tracing;
 
-pub mod agent_data;
-pub mod agent_data_files;
+// OpenCode 1's host, its loopback bridge (whose window routes Pi heads also use) and
+// the runner's step hook for that bridge are no longer started by the module; they stay
+// only as the host the shared runner's tests drive, until the OpenCode 2 host replaces
+// them.
+#[allow(dead_code)]
 pub mod bridge;
 pub mod cli;
 pub mod compaction;
 pub mod config;
 pub mod engram_catalog;
-pub mod engram_door;
 pub mod gateway_client;
-pub mod head_backup;
 pub mod health;
 pub mod high_water;
+pub(crate) mod host_db;
 mod lanes;
-pub mod ledger_ui;
 pub mod management;
-pub mod mc_ui;
 pub mod native_tools;
 pub mod neutral;
+#[allow(dead_code)]
 pub mod opencode;
-pub mod opencode_rows;
 pub mod pi_head;
 pub mod removals;
 pub mod restore_install;
 mod routing;
 pub mod runner;
 pub mod session_events;
-mod spool_digest;
 mod stream_digest;
 pub mod wire;
 
@@ -66,9 +64,6 @@ pub fn now() -> thalamus_harness::ledger::Timestamp {
     )
 }
 
-#[cfg(test)]
-mod agent_data_tests;
-pub mod app_reader;
 #[cfg(test)]
 pub(crate) mod step_cost;
 #[cfg(test)]

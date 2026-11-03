@@ -34,82 +34,27 @@ pub(crate) fn open(path: &Path) -> (Arc<SqliteStore>, SharedLedger) {
     (store, ledger)
 }
 
-/// Open a store recorded under `namespace`, as a copy of a real module store is.
-pub(crate) fn open_as(path: &Path, namespace: &str) -> (Arc<SqliteStore>, SharedLedger) {
-    let mut hello = ack(path);
-    let mut storage: StorageDescriptor =
-        serde_json::from_value(hello.storage.take().unwrap()).unwrap();
-    storage.storage_namespace = namespace.into();
-    hello.storage = Some(serde_json::to_value(storage).unwrap());
-    let (store, ledger, _) = wire::open_ledger(&hello).unwrap();
-    (store, ledger)
-}
-
 /// `--migration-chains` reports exactly the chains a start records. A fresh store
-/// is opened the way a start opens it with every feature configured (the ledger,
-/// head backup with OpenCode rows, the OpenCode manager with session events, the
-/// bridge and the UI, and the runner with its compaction service), and the store
-/// must then hold the same namespaces at the same versions, no more and no fewer.
-/// The deploy check compares only the reported chains, so a chain a start applies
-/// without reporting it, inline ones included, would move past a rollback binary
-/// unseen.
+/// is opened the way a start opens it (the ledger, then session events, the runner and
+/// its compaction), and the store must then hold the same namespaces at the same
+/// versions, no more and no fewer. The deploy check compares only the reported chains,
+/// so a chain a start applies without reporting it, inline ones included, would move
+/// past a rollback binary unseen.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_start_records_exactly_the_reported_chains() {
     let root = scratch::scratch("full-start-chains");
-    let opencode_db = root.join("opencode.db");
-    let conn = rusqlite::Connection::open(&opencode_db).unwrap();
-    conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
-    conn.execute_batch(include_str!("opencode_rows/tests/schema.sql"))
-        .unwrap();
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA user_version=1;")
-        .unwrap();
-    drop(conn);
-    let mut config = crate::opencode::tests::fake_config(&root, true);
-    config.session_events = true;
-    config.mc_ui.enabled = true;
-    config.mc_ui.connection_file = Some(root.join("subc.json"));
-    let rows = crate::opencode_rows::Config {
-        database: opencode_db,
-        server_url: "http://127.0.0.1:1".into(),
-        busy_timeout_ms: 100,
-    };
-    let backup = crate::head_backup::Config {
-        enabled: true,
-        pi_sessions: Some(root.join("pi")),
-    };
-
     let (store, ledger, data_root) = wire::open_ledger(&ack(&root.join("store.db"))).unwrap();
     let high_water = ledger.lock().unwrap().high_water().unwrap();
-    let mut opened = wire::open_runtime(
-        (Ok(config), Some(rows), Some(backup)),
+    let opened = wire::open_runner(
         &store,
         &ledger,
         &data_root,
-        &high_water,
+        high_water,
         &Arc::new(Health::default()),
         &root.join("subc.json"),
         None,
-        None,
     )
     .unwrap();
-    assert!(
-        opened.manager.is_some() && opened.participant.is_some() && opened.runner.is_some(),
-        "every feature must be running for the start to apply every chain"
-    );
-
-    // The scan cache's one-time move runs on its own thread after opening.
-    let participant = opened.participant.as_ref().unwrap();
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        opened.scan_move.wait_for(|done| *done),
-    )
-    .await
-    .expect("scan cache move did not finish")
-    .unwrap();
-    assert_eq!(
-        participant.scan_phase(),
-        Some(crate::opencode_rows::scan_file::Phase::Ready)
-    );
     let recorded: std::collections::BTreeMap<String, u32> = store
         .with_read(|conn| {
             conn.prepare(
@@ -122,110 +67,10 @@ async fn a_full_start_records_exactly_the_reported_chains() {
     let reported: std::collections::BTreeMap<String, u32> =
         serde_json::from_str(&crate::cli::migration_chains()).unwrap();
     assert_eq!(recorded, reported);
-    // The scan cache's one-time move ends with a VACUUM. SQLite's VACUUM copies
-    // each table in rowid order and gives fresh rowids to a table with neither an
-    // INTEGER PRIMARY KEY nor any index (sqlite3.c xferOptimization, OP_NewRowid).
-    // Those tables were reviewed for any stored rowid; a new one must be reviewed
-    // and listed too.
-    let renumbered: Vec<String> = store
-        .with_read(|conn| {
-            conn.prepare(
-                "SELECT m.name FROM sqlite_master m WHERE m.type='table' AND m.name NOT LIKE 'sqlite_%' \
-                 AND NOT EXISTS (SELECT 1 FROM pragma_table_list t WHERE t.schema='main' AND t.name=m.name AND t.wr=1) \
-                 AND NOT ((SELECT COUNT(*) FROM pragma_table_info(m.name) WHERE pk>0)=1 \
-                      AND (SELECT upper(type) FROM pragma_table_info(m.name) WHERE pk>0)='INTEGER') \
-                 AND NOT EXISTS (SELECT 1 FROM pragma_index_list(m.name)) \
-                 ORDER BY m.name",
-            )?
-            .query_map([], |row| row.get(0))?
-            .collect()
-        })
-        .unwrap();
-    assert_eq!(
-        renumbered,
-        crate::opencode_rows::scan_file::RENUMBERED_BY_VACUUM,
-        "a table whose rowids VACUUM may renumber is not on the reviewed list"
-    );
     drop(opened);
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[test]
-fn absent_opencode_rows_config_keeps_agent_data_byte_identical() {
-    use cortexkit_role_agent_data::Op;
-    use serde_json::json;
-    use subc_protocol::Principal;
-    use thalamus_harness::agent_data::UnwiredDoor;
-    let root = scratch::scratch("absent-opencode-rows");
-    let (store, ledger) = open(&root.join("ledger.db"));
-    let (_, rows, _) = wire::parse_runtime_config(br#"{"executable":"","plugin":""}"#).unwrap();
-    assert!(rows.is_none());
-    let participant = crate::agent_data::Participant::open(store.clone(), rows).unwrap();
-    assert!(participant.is_none());
-    let caller = Principal::Reserved {
-        module_id: "entorhinal".into(),
-    };
-    for op in [
-        Op::Describe,
-        Op::Busy,
-        Op::Status,
-        Op::Prepare,
-        Op::Export,
-        Op::Abort,
-    ] {
-        let params = if op == Op::Describe {
-            json!({})
-        } else if op == Op::Busy {
-            json!({"refs":[]})
-        } else {
-            json!({"refs":[],"cutId":"0123456789abcdef0123456789abcdef"})
-        };
-        let bytes = serde_json::to_vec(&json!({"method":op.method(),"params":params})).unwrap();
-        let before = crate::agent_data::dispatch_with_door(
-            Some(&ledger),
-            Some(&caller),
-            &bytes,
-            &UnwiredDoor,
-        );
-        let after = crate::agent_data::dispatch_with_participant(
-            Some(&ledger),
-            Some(&caller),
-            &bytes,
-            &UnwiredDoor,
-            participant.as_ref(),
-        );
-        assert_eq!(
-            serde_json::to_vec(&before).unwrap(),
-            serde_json::to_vec(&after).unwrap()
-        );
-    }
-    assert_eq!(
-        store
-            .with_conn(|c| c.query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name LIKE 'oc_%'",
-                [],
-                |r| r.get::<_, i64>(0)
-            ))
-            .unwrap(),
-        0
-    );
-}
-
-#[test]
-fn runtime_config_extracts_only_the_optional_rows_block() {
-    let (launch,rows,_)=wire::parse_runtime_config(br#"{"executable":"/bin/oc","plugin":"/plugin","opencode_rows":{"database":"/private/opencode.db","server_url":"http://127.0.0.1:12345"}}"#).unwrap();
-    assert_eq!(launch.unwrap().executable, Path::new("/bin/oc"));
-    let rows = rows.unwrap();
-    assert_eq!(rows.database, Path::new("/private/opencode.db"));
-    assert_eq!(rows.busy_timeout_ms, 1000);
-    assert!(
-        wire::parse_runtime_config(br#"{"executable":"","plugin":"","unknown":true}"#)
-            .unwrap()
-            .0
-            .is_err()
-    );
-    assert!(wire::parse_runtime_config(br#"{"opencode_rows":{"database":"/db","server_url":"http://127.0.0.1:12345","unknown":true}}"#).is_err());
-}
 #[test]
 fn daemon_descriptor_is_required_owned_and_leased() {
     let dir = scratch::scratch("descriptor");
@@ -355,7 +200,7 @@ async fn exits_successfully_on_daemon_eof() {
     drop(daemon);
     let result = tokio::time::timeout(
         Duration::from_secs(1),
-        wire::serve(&mut module, &tx, None, Arc::new(Health::default())),
+        wire::serve(&mut module, &tx, Arc::new(Health::default())),
     )
     .await
     .expect("daemon EOF did not stop control loop");
@@ -368,15 +213,14 @@ async fn exits_successfully_on_daemon_eof() {
 #[tokio::test]
 async fn control_answers_health_and_route_requests_with_their_own_correlation() {
     let path = scratch::scratch("responsive").join("store.db");
-    let (store, ledger) = open(&path);
+    let (store, _ledger) = open(&path);
     let health = Arc::new(Health::default());
     health.storage(None);
     health.connected(true);
     health.watch_lease(&store);
     let (mut module, mut daemon) = tokio::io::duplex(16_384);
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    let control =
-        tokio::spawn(async move { wire::serve(&mut module, &tx, Some(ledger), health).await });
+    let control = tokio::spawn(async move { wire::serve(&mut module, &tx, health).await });
     for (corr, body) in [
         (2, serde_json::json!({"op":"health.check"})),
         (3, serde_json::json!({"op":"unknown"})),
@@ -451,9 +295,10 @@ async fn control_answers_health_and_route_requests_with_their_own_correlation() 
 async fn runner_requests_are_routed_by_method_up_to_the_contract_frame_limit() {
     let (mut module, mut daemon) = tokio::io::duplex(1 << 20);
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    let control = tokio::spawn(async move {
-        wire::serve(&mut module, &tx, None, Arc::new(Health::default())).await
-    });
+    let control =
+        tokio::spawn(
+            async move { wire::serve(&mut module, &tx, Arc::new(Health::default())).await },
+        );
     let send = |prompt: usize| serde_json::json!({"method":"session.send","params":{"prompt":"x".repeat(prompt),"send_id":"s"}});
     // The prompt length that makes the whole frame, header included, exactly the limit.
     let base = serde_json::to_vec(&send(0)).unwrap().len();
@@ -502,134 +347,6 @@ async fn runner_requests_are_routed_by_method_up_to_the_contract_frame_limit() {
     assert!(control.await.unwrap().is_ok());
 }
 
-/// Entorhinal must discover the harness's agent-data service now that exports use Engram.
-#[test]
-fn manifest_announces_agent_data_with_all_harness_session_types() {
-    let manifest = serde_json::to_value(wire::manifest(None)).unwrap();
-    let text = manifest.to_string();
-    assert!(
-        text.contains(cortexkit_role_agent_data::PROVIDES),
-        "manifest omits {}: {manifest}",
-        cortexkit_role_agent_data::PROVIDES
-    );
-    assert!(
-        text.contains(cortexkit_role_agent_data::SERVICE_ID),
-        "manifest omits service {}: {manifest}",
-        cortexkit_role_agent_data::SERVICE_ID
-    );
-    let root = scratch::scratch("announced-agent-data-kinds");
-    let (_, ledger) = open(&root.join("ledger.db"));
-    let principal = subc_protocol::Principal::Reserved {
-        module_id: "entorhinal".into(),
-    };
-    let described = crate::agent_data::dispatch(
-        Some(&ledger),
-        Some(&principal),
-        br#"{"method":"agent_data.describe","params":{}}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        described["ref_kinds"],
-        serde_json::json!(["opencode-session", "pi-session", "claude-code-session"])
-    );
-    drop(ledger);
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-/// A start does not wait for the scan cache's one-time move out of `store.db`:
-/// it runs on its own thread while the module serves. Until it finishes, health
-/// names it, head backup passes do nothing, and agent-data operations other
-/// than status are refused as busy. Then all three return to normal.
-#[test]
-fn scan_cache_move_runs_after_opening_and_holds_backup_and_moves() {
-    use cortexkit_role_agent_data::Op;
-    use serde_json::json;
-    use subc_protocol::Principal;
-    use thalamus_harness::agent_data::UnwiredDoor;
-    let root = scratch::scratch("scan-cache-deferred");
-    let opencode_db = root.join("opencode.db");
-    let conn = rusqlite::Connection::open(&opencode_db).unwrap();
-    conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
-    conn.execute_batch(include_str!("opencode_rows/tests/schema.sql"))
-        .unwrap();
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA user_version=1;")
-        .unwrap();
-    drop(conn);
-    let (store, ledger) = open(&root.join("store.db"));
-    let rows = crate::opencode_rows::Config {
-        database: opencode_db,
-        server_url: "http://127.0.0.1:1".into(),
-        busy_timeout_ms: 100,
-    };
-    let backup = crate::head_backup::Config {
-        enabled: true,
-        pi_sessions: Some(root.join("pi")),
-    };
-    let participant = crate::agent_data::Participant::open_configured_with(
-        store.clone(),
-        Some(rows),
-        Some(backup),
-        true,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        participant.scan_phase(),
-        Some(crate::opencode_rows::scan_file::Phase::Moving)
-    );
-    let caller = Principal::Reserved {
-        module_id: "entorhinal".into(),
-    };
-    let call = |op: Op| {
-        let params = json!({"refs":[],"cutId":"0123456789abcdef0123456789abcdef"});
-        let bytes = serde_json::to_vec(&json!({"method":op.method(),"params":params})).unwrap();
-        crate::agent_data::dispatch_with_participant(
-            Some(&ledger),
-            Some(&caller),
-            &bytes,
-            &UnwiredDoor,
-            Some(&participant),
-        )
-    };
-    let refused = call(Op::Prepare).unwrap_err();
-    assert!(refused.message.contains("scan_cache_moving"), "{refused:?}");
-    if let Err(error) = call(Op::Status) {
-        assert!(!error.message.contains("scan_cache"), "{error:?}");
-    }
-    participant
-        .backup()
-        .unwrap()
-        .tick(&UnwiredDoor, 1_000)
-        .expect("a held pass is not an error");
-    let health = Arc::new(Health::default());
-    let reported = health.clone();
-    let history = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen = history.clone();
-    let mover = participant
-        .start_scan_move(move |reason| {
-            seen.lock().unwrap().push(reason.clone());
-            reported.scan_cache(reason);
-        })
-        .unwrap()
-        .expect("the move was deferred");
-    mover.join().unwrap();
-    assert_eq!(
-        *history.lock().unwrap(),
-        vec![Some("scan_cache_moving".to_string()), None],
-        "health must show the move while it runs, then ready"
-    );
-    let done = health.report().2["components"]["scan_cache"].clone();
-    assert_eq!(done, json!({"ready":true,"reason":null}));
-    assert_eq!(
-        participant.scan_phase(),
-        Some(crate::opencode_rows::scan_file::Phase::Ready)
-    );
-    if let Err(error) = call(Op::Prepare) {
-        assert!(!error.message.contains("scan_cache"), "{error:?}");
-    }
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 /// The routing slot parses under `cortexkit-role-routing`'s own declaration parser,
 /// declares the one wire-API and login-method pair our hosts can drive, using values from
 /// that crate's `spellings` tables (the names every routing participant must use), and
@@ -657,8 +374,12 @@ fn manifest_declares_this_runner_to_routing() {
         (pair.wire_api.as_str(), pair.auth_method.as_str()),
         ("anthropic.messages", "oauth")
     );
+    // The OpenCode module declares itself to routing only once it hosts a harness.
     let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
-    assert_eq!(manifest["role_declarations"]["routing/v1"], slot);
+    assert!(
+        manifest["role_declarations"]["routing/v1"].is_null(),
+        "{manifest}"
+    );
 }
 
 /// Pi heads declare routing for the `pi` harness under their own module, and never as a

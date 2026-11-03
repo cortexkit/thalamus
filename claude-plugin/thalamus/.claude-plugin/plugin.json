@@ -1,6 +1,0 @@
-{
-  "name": "thalamus",
-  "version": "0.2.0",
-  "description": "Installs exact Magic Context replacement views through the local Thalamus gateway; declines native summarization on failure.",
-  "author": { "name": "CortexKit" }
-}

@@ -14,8 +14,6 @@ pub enum Command {
     RunPiHeads(PathBuf),
     /// `restore-install` and the arguments after it, which its own parser reads.
     RestoreInstall(Vec<OsString>),
-    /// `export-moved-session` and the arguments after it, which its own parser reads.
-    ExportMovedSession(Vec<OsString>),
 }
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error> {
@@ -26,13 +24,6 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
     {
         args.next();
         return Ok(Command::RestoreInstall(args.collect()));
-    }
-    if args
-        .peek()
-        .is_some_and(|arg| arg == crate::moved_session::SUBCOMMAND)
-    {
-        args.next();
-        return Ok(Command::ExportMovedSession(args.collect()));
     }
     let mut command = None;
     let mut pi_heads = false;
@@ -107,11 +98,13 @@ pub fn migration_chains() -> String {
 /// way a start does and fails when the store records a chain missing here, or a
 /// different version, so an inline chain cannot be added or raised without this list.
 pub fn chain_versions() -> Vec<(&'static str, u32)> {
-    use thalamus_harness::ledger::{delete, llm_runner, open};
+    use thalamus_harness::ledger::llm_runner;
     vec![
         (HARNESS_LEDGER_NAMESPACE, MIGRATION_VERSION),
-        (delete::NAMESPACE, delete::VERSION),
-        (open::NAMESPACE, open::VERSION),
+        (
+            crate::bridge::shim::NAMESPACE,
+            crate::bridge::shim::MIGRATION_VERSION,
+        ),
         (llm_runner::NAMESPACE, llm_runner::VERSION),
         (llm_runner::WINDOW_NAMESPACE, llm_runner::WINDOW_VERSION),
         (
@@ -151,14 +144,6 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
             last(thalamus_high_water::MIGRATIONS),
         ),
         (
-            crate::ledger_ui::NAMESPACE,
-            crate::ledger_ui::MIGRATION_VERSION,
-        ),
-        (
-            crate::bridge::shim::NAMESPACE,
-            crate::bridge::shim::MIGRATION_VERSION,
-        ),
-        (
             crate::neutral::store::NAMESPACE,
             last(crate::neutral::store::MIGRATIONS),
         ),
@@ -170,41 +155,9 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
             crate::session_events::store::NAMESPACE,
             last(crate::session_events::store::MIGRATIONS),
         ),
-        (
-            crate::app_reader::send_store::NAMESPACE,
-            last(crate::app_reader::send_store::MIGRATIONS),
-        ),
-        (
-            crate::app_reader::send_store::RUN_NAMESPACE,
-            last(crate::app_reader::send_store::RUN_MIGRATIONS),
-        ),
-        (
-            crate::app_reader::send_queue::NAMESPACE,
-            last(crate::app_reader::send_queue::MIGRATIONS),
-        ),
-        (
-            crate::app_reader::uploads::store::NAMESPACE,
-            last(crate::app_reader::uploads::store::MIGRATIONS),
-        ),
         // Written inline where their stores open.
         ("runner_retention", 1),
         ("harness_runner_cleanup", 1),
-        ("harness_head_backup", 1),
-        ("harness_head_backup_scan", 1),
-        (
-            crate::opencode_rows::scan_file::NAMESPACE,
-            last(crate::opencode_rows::scan_file::MIGRATIONS),
-        ),
-        ("harness_head_backup_receive", 1),
-        ("harness_head_backup_spool", 1),
-        ("harness_head_backup_admission", 1),
-        ("harness_head_backup_policy", 1),
-        ("harness_head_backup_pause_detail", 1),
-        ("harness_head_backup_retention", 1),
-        ("harness_head_backup_checkpoint", 1),
-        ("harness_head_backup_recovery", 1),
-        ("harness_opencode_rows", 1),
-        ("harness_opencode_agent_data", 1),
     ]
 }
 
@@ -302,7 +255,7 @@ mod tests {
         }
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&migration_chains()).unwrap(),
-            serde_json::json!({"harness_app_send":1,"harness_app_send_queue":1,"harness_app_send_run":1,"harness_app_upload":1,"harness_delete":1,"harness_events":1,"harness_head_backup":1,"harness_head_backup_admission":1,"harness_head_backup_checkpoint":1,"harness_head_backup_pause_detail":1,"harness_head_backup_policy":1,"harness_head_backup_receive":1,"harness_head_backup_recovery":1,"harness_head_backup_retention":1,"harness_head_backup_scan":1,"harness_head_backup_scan_file":2,"harness_head_backup_spool":1,"harness_ledger":5,"harness_open":1,"harness_opencode_agent_data":1,"harness_opencode_rows":1,"harness_runner":8,"harness_runner_cleanup":1,"harness_shim":1,"harness_ui":1,"high_water":1,"runner_call_identity":1,"runner_compaction_session":1,"runner_contract":1,"runner_history_floor":1,"runner_media":1,"runner_model_digest":1,"runner_output_refs":1,"runner_retention":1,"runner_session_usage":1,"runner_uploads":1,"runner_user_commands":1,"runner_window":3})
+            serde_json::json!({"harness_events":1,"harness_ledger":5,"harness_runner":8,"harness_runner_cleanup":1,"harness_shim":1,"high_water":1,"runner_call_identity":1,"runner_compaction_session":1,"runner_contract":1,"runner_history_floor":1,"runner_media":1,"runner_model_digest":1,"runner_output_refs":1,"runner_retention":1,"runner_session_usage":1,"runner_uploads":1,"runner_user_commands":1,"runner_window":3})
         );
         assert_eq!(
             provenance(None).wire_crate_version.as_deref(),
