@@ -502,6 +502,7 @@ pub(crate) fn as_0_8(mut value: Value) -> Value {
 /// a 0.8 head to 0.8's snapshot rule, a 0.7 head to 0.7's lineage rule, then read in
 /// 0.8's shape ([`as_0_8`]). A 0.8 head carries an `incarnation` and never a
 /// `lineage_id`; a 0.7 head may carry either, and a never-written one neither.
+#[cfg(test)]
 pub(crate) fn head_meta(
     value: &Value,
 ) -> Result<cortexkit_role_llm_runner::read::HeadMeta, String> {

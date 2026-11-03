@@ -167,27 +167,6 @@ const ZERO: Totals = Totals {
 
 static GLOBAL: Recorder = Recorder::new();
 
-/// Bridge requests by path and plugin events by type, counted while recording: work the
-/// module does outside a step, which the per-step totals don't attribute.
-static TALLY: Mutex<std::collections::BTreeMap<String, u64>> =
-    Mutex::new(std::collections::BTreeMap::new());
-
-/// Count one occurrence of `key` while recording; nothing otherwise.
-pub(crate) fn tally(key: impl FnOnce() -> String) {
-    if GLOBAL.recording.load(Ordering::Relaxed) {
-        *TALLY
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(key())
-            .or_insert(0) += 1;
-    }
-}
-
-/// The counts since the last call, which clears them.
-pub(crate) fn take_tally() -> std::collections::BTreeMap<String, u64> {
-    std::mem::take(&mut *TALLY.lock().unwrap_or_else(|e| e.into_inner()))
-}
-
 /// Held by every test that records with the module's process-wide recorder, so two of them
 /// never start or finish each other's recording.
 pub(crate) static EXCLUSIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -212,12 +191,6 @@ impl Recorder {
     pub(crate) fn finish(&self) -> Vec<StepRecord> {
         self.recording.store(false, Ordering::SeqCst);
         self.take()
-    }
-
-    /// The steps recorded so far, leaving recording on: lets a long run save its evidence
-    /// as it goes, so a run stopped from outside still leaves what it measured.
-    pub(crate) fn snapshot(&self) -> Vec<StepRecord> {
-        self.steps.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn take(&self) -> Vec<StepRecord> {
@@ -297,12 +270,6 @@ pub(crate) fn start() {
 /// See [`Recorder::finish`].
 pub(crate) fn finish() -> Vec<StepRecord> {
     GLOBAL.finish()
-}
-
-/// See [`Recorder::snapshot`]. Only the Linux-only scaling benchmark reads it.
-#[cfg(target_os = "linux")]
-pub(crate) fn snapshot() -> Vec<StepRecord> {
-    GLOBAL.snapshot()
 }
 
 /// Add work to the module's totals; does nothing unless a test is recording.

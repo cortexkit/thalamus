@@ -490,7 +490,7 @@ async fn assert_parity(f: &Fixture, what: &str) {
         });
         modes.push(ReadMode::After {
             mid: &rows[at].id,
-            history_version: current(&f).history_version,
+            history_version: current(f).history_version,
         });
     }
     modes.push(ReadMode::Range {
@@ -498,7 +498,7 @@ async fn assert_parity(f: &Fixture, what: &str) {
     });
     modes.push(ReadMode::After {
         mid: "no-such-message",
-        history_version: current(&f).history_version,
+        history_version: current(f).history_version,
     });
     for mode in modes {
         for (limit, cap) in [

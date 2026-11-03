@@ -59,17 +59,6 @@ fn compaction_held(h: &Hosted) -> bool {
         .unwrap()
 }
 
-fn view_bodies(h: &Hosted) -> Vec<String> {
-    h.f.store
-        .with_read(|conn| {
-            let mut stmt =
-                conn.prepare("SELECT view FROM runner_compaction_view WHERE session=?1")?;
-            let rows = stmt.query_map([h.session_ref()], |r| r.get(0))?;
-            rows.collect()
-        })
-        .unwrap()
-}
-
 #[tokio::test]
 async fn expiry_retries_failed_compaction_transaction_after_host_deleted() {
     let mut h = hosted();
