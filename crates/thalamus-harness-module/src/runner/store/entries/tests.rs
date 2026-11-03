@@ -825,32 +825,6 @@ fn append_fact_rows(store: &Store) {
         .unwrap();
 }
 
-/// Every fact row's part shapes, found by message id.
-fn stored_shapes(store: &Store) -> Vec<(String, u64, crate::compaction::opencode::PartShapes)> {
-    let rows = fact_rows();
-    let mids: Vec<&str> = rows.iter().map(|(mid, _)| mid.as_str()).collect();
-    let mut found = store
-        .snapshot("session", |tx| tx.part_shapes_of("lineage", &mids, 4))
-        .unwrap();
-    found.sort_by_key(|(_, ordinal, _)| *ordinal);
-    found
-}
-
-fn expected_shapes() -> Vec<(String, u64, crate::compaction::opencode::PartShapes)> {
-    fact_rows()
-        .into_iter()
-        .enumerate()
-        .map(|(n, (mid, raw))| {
-            let message = serde_json::from_str(&raw).unwrap();
-            (
-                mid,
-                n as u64,
-                crate::compaction::opencode::part_shapes(&message),
-            )
-        })
-        .collect()
-}
-
 /// The stored descriptor record of `lineage`'s entry at `ordinal`, as JSON for comparison.
 fn record(store: &Store, lineage: &str, ordinal: u64) -> Option<serde_json::Value> {
     store

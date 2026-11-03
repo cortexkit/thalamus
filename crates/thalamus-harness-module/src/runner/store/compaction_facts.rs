@@ -7,9 +7,7 @@
 //! before the table existed) gets them from [`Tx::rebuild_compaction_facts`], an
 //! explicit pass over its entries; ordinary appends never take it.
 use super::{entries::*, params, OptionalExtension, Tx};
-use crate::compaction::opencode::{
-    message_facts, part_shapes, MessageFacts, Overflow, PartShapes, RunFold,
-};
+use crate::compaction::opencode::{message_facts, part_shapes, MessageFacts, PartShapes, RunFold};
 
 /// Facts folded entry by entry: what the store keeps beside each entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

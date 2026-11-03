@@ -465,24 +465,6 @@ impl Tx<'_> {
         .transpose()
     }
 
-    pub(crate) fn cut_numbering_anchor(&self, checkpoint: u64) -> rusqlite::Result<()> {
-        let checkpoint = i64::try_from(checkpoint).map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let prior: i64 = self
-            .tx
-            .query_row(
-                "SELECT checkpoint FROM runner_tag_anchor WHERE session_id=?1",
-                [self.session_ref],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-        if checkpoint < prior {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-        self.tx.execute("INSERT INTO runner_tag_anchor(session_id,checkpoint,cut_mid) VALUES (?1,?2,NULL) ON CONFLICT(session_id) DO UPDATE SET checkpoint=excluded.checkpoint,cut_mid=NULL",params![self.session_ref,checkpoint])?;
-        Ok(())
-    }
-
     pub(super) fn prune_window_facts(&self, lineage: &str) -> rusqlite::Result<()> {
         let first = self.window_first(lineage)?;
         self.tx.execute("DELETE FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3 AND ordinal NOT IN (SELECT ordinal FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 UNION SELECT model_user FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 AND model_user IS NOT NULL UNION SELECT marker_user FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 AND marker_user IS NOT NULL UNION SELECT path_entry FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 AND path_entry IS NOT NULL UNION SELECT reading FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 AND reading IS NOT NULL UNION SELECT overflow FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 AND overflow IS NOT NULL)", params![self.session_ref,lineage,first])?;

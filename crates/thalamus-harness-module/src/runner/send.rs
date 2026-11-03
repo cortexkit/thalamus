@@ -1086,7 +1086,6 @@ impl Runner {
         if head.is_some() {
             // Host start applies the plan and starts the host; it writes no message and
             // starts no run.
-            let session = session;
             let now = self.now();
             self.store.write(session_ref, |tx| {
                 tx.activate_setup_lifetime(&session.lineage)?;

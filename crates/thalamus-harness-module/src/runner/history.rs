@@ -1490,7 +1490,7 @@ mod tests {
                         let old = session.lineage.clone();
                         session.lineage = format!("history-rewrite-{}", session.history_version);
                         tx.create_lineage(&session.lineage)?;
-                        tx.copy_lineage_tail(&old, &session.lineage)?;
+                        tx.copy_lineage(&old, &session.lineage)?;
                         tx.put_session(&session, runner.now())
                     })
                     .unwrap();
@@ -1516,69 +1516,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_cut_and_transport_progress_refresh_projection_without_refetching() {
-        let h = setup(100, 90, 1).await;
-        let runner = h.runner.clone();
-        let reference = h.session.key.clone();
-        *h.host.on_read.lock().unwrap() = Some(Arc::new(move |kind| {
-            let _guard = runner
-                .try_lock(&reference)
-                .expect("native read held the mutation guard");
-            runner
-                .store
-                .write(&reference, |tx| {
-                    let (_, mut transport) = tx.transport()?;
-                    transport["progress"] = json!(kind);
-                    tx.put_transport(&transport)?;
-                    tx.record_renders(1)?;
-                    if kind == "page" {
-                        let mut current: SessionRecord = tx.session()?.unwrap();
-                        let old = current.lineage.clone();
-                        current.lineage = "history-cut-during-read".into();
-                        current.lineage_generation += 1;
-                        tx.create_lineage(&current.lineage)?;
-                        tx.copy_lineage_tail(&old, &current.lineage)?;
-                        let first = tx.message_assignment(&mid(95))?.unwrap().ordinal;
-                        tx.ingest_window(
-                            &current,
-                            &[],
-                            Some(&WindowCut {
-                                marker_written_at: None,
-                                fold_seed: None,
-                                head: None,
-                                first_ordinal: first,
-                                mid: "msg_marker".into(),
-                                summary_mid: "msg_summary".into(),
-                                first_mid: mid(95),
-                                digest: "digest".into(),
-                            }),
-                        )?;
-                        tx.put_cut_session(&current, runner.now())?;
-                    }
-                    Ok(())
-                })
-                .unwrap();
-        }));
-        let page: Value = serde_json::from_str(
-            &h.runner
-                .history(&owner(), &json!({"limit":10}))
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(page["lineage_id"], "history-cut-during-read");
-        assert_eq!(page["history_version"], h.session.history_version);
-        let messages = page["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 10);
-        assert_eq!(messages[0]["mid"], mid(90));
-        assert!(messages[..5].iter().all(|m| m.get("tags").is_none()));
-        assert_eq!(messages[9]["mid"], mid(99));
-        assert_eq!(h.host.pages.load(Ordering::SeqCst), 1);
-        assert_eq!(h.runner.recovery_status()["history_read_retries"], 0);
-        assert_eq!(h.runner.recovery_status()["history_changing_refusals"], 0);
-    }
-
-    #[tokio::test]
     async fn head_reads_model_input_without_the_mutation_guard_and_refreshes_its_snapshot() {
         let h = setup(100, 90, 1).await;
         let runner = h.runner.clone();
@@ -1596,15 +1533,16 @@ mod tests {
                 .write(&reference, |tx| {
                     let mut current: SessionRecord = tx.session()?.unwrap();
                     let old = current.lineage.clone();
-                    current.lineage = "head-cut-during-input".into();
+                    current.lineage = "head-rewrite-during-input".into();
+                    current.history_version += 1;
                     tx.create_lineage(&current.lineage)?;
-                    tx.copy_lineage_tail(&old, &current.lineage)?;
-                    tx.put_cut_session(&current, runner.now())
+                    tx.copy_lineage(&old, &current.lineage)?;
+                    tx.put_session(&current, runner.now())
                 })
                 .unwrap();
         }));
         let page = h.runner.head(&owner(), &json!({})).await.unwrap();
-        assert_eq!(page["lineage_id"], "head-cut-during-input");
+        assert_eq!(page["history_version"], h.session.history_version + 1);
         assert_eq!(page["input"]["attachments"], "yes");
         assert_eq!(reads.load(Ordering::SeqCst), 1);
     }

@@ -622,7 +622,7 @@ impl Runner {
                                     }
                                 }
                             }
-                            if let Some((_, through)) = preceding {
+                            if preceding.is_some() {
                                 tx.capture_output_ref_request(&session)?;
                             }
                         }
@@ -632,11 +632,10 @@ impl Runner {
                 }
                 // A user message whose start waited for it to be stored can start now.
                 super::subscribe::release_held_starts(tx)?;
-                if let Some(through) = batch
+                if batch
                     .steps
                     .iter()
-                    .rev()
-                    .find_map(|step| step.included_through_mid.as_deref())
+                    .any(|step| step.included_through_mid.is_some())
                 {
                     tx.capture_output_ref_request(&session)?;
                 }

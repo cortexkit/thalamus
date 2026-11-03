@@ -61,9 +61,6 @@ struct Connected {
 }
 pub struct LiveBus {
     factory: Arc<dyn Factory>,
-    /// The module identity this bus attests and publishes under: the one the daemon
-    /// admitted this process as.
-    module_id: &'static str,
     // This caches a consumer handle, not an availability verdict: failed initialization retries.
     credentials: Mutex<Option<Arc<dyn CredentialRpc>>>,
     // This handle renews before expiry and clears on every failed publish so the next use reconnects.
@@ -76,7 +73,6 @@ impl LiveBus {
                 connection_file,
                 module_id,
             }),
-            module_id,
             credentials: Mutex::new(None),
             connected: Mutex::new(None),
         }

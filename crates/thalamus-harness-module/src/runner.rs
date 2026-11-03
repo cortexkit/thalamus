@@ -869,6 +869,9 @@ impl RunRecord {
 
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+/// A model's context window and output limit, in tokens, each as its host reported it.
+type ModelLimits = (Option<u64>, Option<u64>);
+
 pub struct Runner {
     mode: crate::config::ModuleMode,
     self_ref: std::sync::Weak<Runner>,
@@ -897,7 +900,7 @@ pub struct Runner {
     model_inputs: Mutex<BTreeMap<String, cortexkit_role_llm_runner::read::HeadInput>>,
     /// The context window and output limit each session's host last reported for its
     /// model, from the host's system hook.
-    model_limits: Mutex<BTreeMap<String, (Option<u64>, Option<u64>)>>,
+    model_limits: Mutex<BTreeMap<String, ModelLimits>>,
     /// A model step the host refused before sending it, by session: the run it belonged
     /// to ends with that refusal once the host goes idle without an answer.
     step_refusals: Mutex<BTreeMap<String, StepRefusal>>,
@@ -1184,6 +1187,18 @@ impl Runner {
             .or_default()
             .clone();
         gate.lock_owned().await
+    }
+
+    #[cfg(test)]
+    #[track_caller]
+    fn try_lock(&self, session_ref: &str) -> Option<session_lock::SessionGuard> {
+        self.locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(session_ref.to_owned())
+            .or_insert_with(|| Arc::new(session_lock::SessionMutex::new(session_ref)))
+            .clone()
+            .try_lock(std::panic::Location::caller())
     }
 
     /// One session's mutations run one at a time.
