@@ -325,17 +325,15 @@ pub struct Batch {
 /// Committed session settings returned when a plugin opens the connection.
 #[derive(Debug, Serialize)]
 pub struct OpenState {
-    pub render_tags: bool,
     #[serde(flatten)]
     pub fields: serde_json::Map<String, Value>,
 }
 
-/// A committed update. The ingest owner advances seq and publishes a fresh
-/// render_tags value whenever the session's tag-display setting changes.
+/// A committed update. The ingest owner advances seq whenever the session's state
+/// changes.
 #[derive(Debug, Serialize)]
 pub struct WatchState {
     pub seq: u64,
-    pub render_tags: bool,
     #[serde(flatten)]
     pub fields: serde_json::Map<String, Value>,
 }
@@ -357,9 +355,7 @@ pub trait WindowIngest: Send + Sync {
         Err("hold_unsupported")
     }
     /// Return the current lineage and first ordinal, the cut (window-start
-    /// marker), acknowledged cursor, view (ordinal-keyed edits), run limits,
-    /// ceiling (context-size hold policy), cache_ttl and step_budget_ms. The
-    /// required render_tags value comes from the session's committed record.
+    /// marker), acknowledged cursor, view (the runner's own edits) and run limits.
     async fn open(&self, session: &str) -> Result<OpenState, &'static str>;
     /// The compaction key on the first message of the window OpenCode gave the plugin,
     /// or `None` when it has none, sent with each open. On a lineage that holds no
@@ -424,11 +420,20 @@ pub struct EventBatch {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct RewriteRide {
-    pub cause: crate::compaction::contract::ride::RideCause,
+    pub cause: HostRideCause,
     pub model: String,
     pub surface_digest: Option<String>,
     pub sent_ttl_ms: Option<u64>,
     pub deadline_ms: u64,
+}
+
+/// What a host saw before a step that rewrites the prompt cache anyway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostRideCause {
+    ModelChange,
+    SurfaceChange,
+    TtlExpired,
 }
 
 struct Upload {
@@ -768,11 +773,7 @@ impl Transport {
             RIDE => {
                 let request: RewriteRide =
                     serde_json::from_value(value).map_err(|_| "invalid_request")?;
-                use crate::compaction::contract::ride::RideCause;
-                if !matches!(
-                    request.cause,
-                    RideCause::ModelChange | RideCause::SurfaceChange | RideCause::TtlExpired
-                ) || request.model.is_empty()
+                if request.model.is_empty()
                     || request.model.len() > 1024
                     || request.deadline_ms == 0
                     || request.deadline_ms > 10_000

@@ -151,8 +151,8 @@ impl Runner {
             })?;
         if run.calls_lineage_changed {
             return Err(Refusal::new(
-                errors::LINEAGE_CHANGED,
-                "the stored tool-call positions cannot be mapped into the new lineage",
+                errors::HISTORY_CHANGED,
+                "the stored tool-call positions cannot be mapped into the rewritten history",
                 None,
             ));
         }

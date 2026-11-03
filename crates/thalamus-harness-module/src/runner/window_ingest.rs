@@ -47,10 +47,6 @@ impl Runner {
             let ack = self
                 .resync_window(session_ref, session, &batch, guard)
                 .await?;
-            #[cfg(feature = "runner-crash-hooks")]
-            if !ack.staged {
-                self.capture_window_steps(session_ref, &batch.steps);
-            }
             return Ok(ack);
         }
         // Live payloads use the same bounded chunk transport, but never acquire
@@ -805,11 +801,6 @@ impl Runner {
         if observe {
             Box::pin(self.observe_locked(session_ref, guard)).await;
         }
-        for _ in batch.steps.iter().filter(|step| step.cut_declined) {
-            self.note_cut_decline(session_ref, None, "render_report_unacknowledged");
-        }
-        #[cfg(feature = "runner-crash-hooks")]
-        self.capture_window_steps(session_ref, &batch.steps);
         let (acknowledged_proofs, acknowledged_withdrawals) = self
             .store
             .snapshot(session_ref, |tx| {

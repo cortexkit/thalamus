@@ -174,37 +174,6 @@ impl Runner {
         Err(STORE_BUSY)
     }
 
-    /// A hold or ride can apply a cut after the delivery-time render deferred it.
-    /// Wake the window watcher to prepare its lineage off the transform hook;
-    /// applying the view must not wait for the next lineage's provider Setup.
-    pub(super) fn queue_cut_preparation(&self, session_ref: &str) -> Result<(), &'static str> {
-        let Some(compaction) = self.compaction() else {
-            return Ok(());
-        };
-        if compaction
-            .marker_due(session_ref)
-            .map_err(unreadable!())?
-            .is_some()
-        {
-            let changed = self
-                .store
-                .write(session_ref, |tx| {
-                    let (_, mut state) = tx.transport()?;
-                    if state["cut_ready"] == true {
-                        return Ok(false);
-                    }
-                    state["view_dirty"] = json!(true);
-                    tx.put_transport(&state)?;
-                    Ok(true)
-                })
-                .map_err(unreadable!())?;
-            if changed {
-                self.store.window_changed(session_ref);
-            }
-        }
-        Ok(())
-    }
-
     /// Read the current watch answer separately from waiting for a change: no strong
     /// Runner reference may be retained across the idle wait by the bridge adapter.
     /// `force` answers even when no new state was committed: the session's lifetime
@@ -229,7 +198,6 @@ impl Runner {
         let (seq, state) = self.window_state(session, Some(Some(after_seq)))?;
         Ok((force || seq > after_seq).then_some(WatchState {
             seq,
-            render_tags: state.render_tags,
             fields: state.fields,
         }))
     }
@@ -242,206 +210,45 @@ impl Runner {
     }
 
     /// [`Runner::prepare_window`] under a session lock the caller already holds.
+    ///
+    /// The window's view holds only the edits the runner makes itself: sends delivered
+    /// with a tool result, and calls a crash recovery sealed. Compaction views reach the
+    /// host as a render plan instead.
     async fn prepare_window_guarded(
         &self,
         session_ref: &str,
         guard: super::session_lock::SessionGuard,
     ) -> Result<(), &'static str> {
-        let mut _guard = Some(guard);
-        let mut session = self
+        let session = self
             .session(session_ref)
             .map_err(unreadable!())?
             .ok_or("session_missing")?;
-        let setup = self
-            .ensure_setup_guarded(session_ref, &mut session, &mut _guard)
-            .await
-            .map_err(|_| "reopen")?;
-        session = self
-            .session(session_ref)
-            .map_err(unreadable!())?
-            .ok_or("session_missing")?;
-        if setup.is_err() {
-            self.store
-                .write(session_ref, |tx| tx.put_session(&session, self.now()))
-                .map_err(unreadable!())?;
-            return Err("compaction_setup_failed");
-        }
-        let mut rendered = crate::compaction::service::Rendered {
-            version: 0,
-            edits: Vec::new(),
-        };
-        // A head's Setup waits until its plugin names where its window starts, which
-        // an open from the chat hook (before the first transform) can't do. Until then
-        // there's no view to render: the open answers without one, and the plugin's
-        // next open, carrying the window's marker, runs Setup and renders it.
-        let setup_held = session.compaction.is_some()
-            && session.setup_lineage.as_ref() != Some(&session.lineage);
-        // A head holds no messages in the store until its plugin's first step batch
-        // reports the history OpenCode held, so a view's edits name messages the store
-        // can't find yet. The open answers without a view and says it is pending; the
-        // plugin sends that batch, opens again, and renders the view before the step.
-        let mut view_pending = session.compaction.is_some()
-            && !setup_held
-            && session.head
-            && !self.host_captured(session_ref, &session);
-        // A view Setup named as due must be applied before any render: without it the
-        // window would render only Setup's initial view in front of the whole history.
-        // The fetch runs without the session's lock, because the provider may read this
-        // session through `session.read` while it builds the view; the answer is applied
-        // under the lock against the session as it is then.
-        if let (Some(compaction), Some(record), false, false) = (
-            self.compaction(),
-            session.compaction.as_ref(),
-            setup_held,
-            view_pending,
-        ) {
-            let project_root = super::canonical_root(std::path::Path::new(&session.project_root))
-                .map_err(|_| "project_root_unresolved")?;
-            let pending = compaction
-                .pending_due_view(
-                    session_ref,
-                    record,
-                    crate::compaction::service::Project {
-                        root: &project_root,
-                        id: session.project_id(),
-                        scope: session.launch.scope.as_ref(),
-                    },
-                )
-                .map_err(unreadable!())?;
-            if let Some((due, client)) = pending {
-                let fetched = self
-                    .session_io_identity(
-                        session_ref,
-                        &mut _guard,
-                        crate::compaction::service::fetch_due_view(session_ref, &client, &due),
-                    )
-                    .await;
-                let applied = match fetched {
-                    Ok(Some(view)) => {
-                        session = self
-                            .session(session_ref)
-                            .map_err(unreadable!())?
-                            .ok_or("session_missing")?;
-                        let source = self
-                            .compaction_source(session_ref, &session)
-                            .map_err(unreadable!())?;
-                        compaction
-                            .intake_due_view(
-                                &super::compaction::lineage_of(
-                                    session_ref,
-                                    &session,
-                                    source.as_ref(),
-                                ),
-                                &view,
-                                &due,
-                            )
-                            .map_err(unreadable!())?
-                    }
-                    Ok(None) => false,
-                    // The session moved on while the view was fetched; the plugin's next
-                    // open fetches it again for the session as it is then.
-                    Err(error) if super::io_phase::stale(&error) => false,
-                    Err(error) => return Err((unreadable!())(error)),
-                };
-                if !applied {
-                    tracing::warn!(target: "thalamus-harness.compaction", session = session_ref,
-                        "the view Setup named as due is not applied; the window waits for it");
-                    view_pending = true;
-                }
-            }
-        }
-        if let (Some(compaction), Some(mut record), false, false) = (
-            self.compaction(),
-            session.compaction.clone(),
-            setup_held,
-            view_pending,
-        ) {
-            let source = self
-                .compaction_source(session_ref, &session)
-                .map_err(unreadable!())?;
-            rendered = compaction
-                .prepare_window_view(
-                    super::compaction::lineage_of(session_ref, &session, source.as_ref()),
-                    &mut record,
-                )
-                .map_err(|error| {
-                    tracing::warn!(target: "thalamus-harness.compaction", error = %error, "window view rendering failed");
-                    "window_render_failed"
-                })?;
-            session.compaction = Some(record);
-        }
-        #[cfg(feature = "runner-crash-hooks")]
-        let capture_source = crate::compaction::model_capture::source_token(
-            session_ref,
-            &session.lineage,
-            rendered.version,
-        );
-        if self
-            .compaction()
-            .is_some_and(|compaction| compaction.marker_due(session_ref).ok().flatten().is_some())
-        {
-            self.store
-                .write(session_ref, |tx| tx.put_session(&session, self.now()))
-                .map_err(unreadable!())?;
-            drop(_guard);
-            self.prepare_cut(session_ref, &session, &rendered).await?;
-            self.store.window_changed(session_ref);
-            return Ok(());
-        }
         self.store
             .write(session_ref, |tx| {
                 let sends: Vec<super::SendRecord> = tx.window_landings(&session.lineage)?;
-                rendered
-                    .edits
-                    .extend(super::tool_result::appends(&sends, &session.lineage, tx)?);
-                if !rendered.edits.is_empty() {
-                    rendered.version = super::tool_result::version(&rendered.edits);
-                }
-                super::recovery::hide_dropped(&tx.crash_edits()?, &mut rendered);
+                let mut edits = super::tool_result::appends(&sends, &session.lineage, tx)?;
+                super::recovery::hide_dropped(&tx.crash_edits()?, &mut edits);
+                let version = if edits.is_empty() {
+                    0
+                } else {
+                    super::tool_result::version(&edits)
+                };
                 let (_, mut state) = tx.transport()?;
                 if state["lineage"] != session.lineage {
                     state = json!({});
                 }
                 state["lineage"] = json!(session.lineage);
                 state["view_dirty"] = json!(false);
-                state["view_pending"] = json!(view_pending);
-                #[cfg(feature = "runner-crash-hooks")]
-                {
-                    state["capture_source"] = json!(capture_source);
-                }
-                tx.put_session(&session, self.now())?;
                 tx.put_transport(&state)?;
                 tx.put_view(
                     &session.lineage,
-                    &json!({"view_version":rendered.version,"edits":rendered.edits}),
+                    &json!({"view_version": version, "edits": edits}),
                 )
             })
             .map_err(unreadable!())?;
-        drop(_guard);
-        self.prepare_cut(session_ref, &session, &rendered).await?;
+        drop(guard);
         self.store.window_changed(session_ref);
         Ok(())
-    }
-
-    #[cfg(feature = "runner-crash-hooks")]
-    pub(super) fn capture_window_steps(
-        &self,
-        session_ref: &str,
-        steps: &[crate::bridge::shim_v4::Step],
-    ) {
-        let _ = self.store.snapshot(session_ref, |tx| {
-            crate::compaction::model_capture::record_window_inputs(
-                session_ref,
-                steps.iter().filter_map(|step| step.model_input.as_ref()),
-                |mid| {
-                    tx.message_assignment(mid)
-                        .ok()
-                        .flatten()
-                        .map(|entry| entry.ordinal)
-                },
-            );
-            Ok(())
-        });
     }
 
     pub(super) fn window_state(
@@ -458,12 +265,6 @@ impl Runner {
         view_after: Option<Option<u64>>,
         acked_override: Option<Value>,
     ) -> Result<(u64, OpenState), &'static str> {
-        let cache_ttl = self
-            .compaction()
-            .map(|c| c.cache_ttl_state(session_ref))
-            .transpose()
-            .map_err(unreadable!())?
-            .flatten();
         // The delivery ledger shares the store connection. Resolve ids before
         // opening the window transaction, rather than nesting a ledger read in it.
         let sends: Vec<super::SendRecord> = self
@@ -486,7 +287,6 @@ impl Runner {
             }
             mids
         };
-        let compaction = self.compaction();
         #[cfg(test)]
         if let Some((reached, resume)) = WINDOW_STATE_PAUSE.with(std::cell::Cell::take) {
             reached.send(()).ok();
@@ -494,13 +294,6 @@ impl Runner {
         }
         self.store.write(session_ref, |tx| {
             let session: SessionRecord = tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
-            // Read with the session's lineage in one transaction: a cut moves both in one
-            // commit, and a checkpoint read before it beside a lineage read after it gave
-            // the plugin the new lineage with the old line's numbering.
-            let checkpoint = match &compaction {
-                Some(compaction) => tx.tag_checkpoint(compaction.tags())?,
-                None => 0,
-            };
             let head = tx.window_head(&session.lineage)?;
             let (_, mut state) = tx.transport()?;
             // A refusal is attached to its lineage; a rewrite is the only way to
@@ -571,16 +364,12 @@ impl Runner {
                 state["view_version"]=updated["view_version"].clone();
             }
             state["withdrawal_masks"] = json!(masks);
-            let setup = session.compaction.as_ref().and_then(|c| c.setup.as_ref());
-            let wait = setup.and_then(|s| s.ceiling.as_ref()).map_or(0, |c| c.wait_ms);
             state["first_ordinal"] = json!(head.first_ordinal);
             state["cut_ready"] = json!(state["cut_ready"] == true);
             state["cut"] = json!(head.cut);
-            state["render_tags"] = json!(head.render_tags);
             // A session answering its structured output as final text records its replies
             // as never cleaned, so every exposure keeps that text as the model wrote it.
             state["raw_replies"] = json!(super::structured::raw_final_text(&session.frozen));
-            state["checkpoint"] = json!(checkpoint);
             state["acked"] = json!(acked);
             let newest = tx.newest_entry_run(&session.lineage)?.flatten();
             let mut run: Option<super::read::RunMeta> = match newest.as_deref() { Some(id) => tx.run_state(id)?, None => None };
@@ -602,21 +391,16 @@ impl Runner {
             state["pending_landings"] = json!(ordered_pending);
             state["withdrawals"] = json!(withdrawals);
             state["pending_steers"] = json!(steers);
-            state["ceiling"] = json!(setup.and_then(|s| s.ceiling.as_ref()));
-            state["cache_ttl"] = json!(cache_ttl.clone().unwrap_or_else(|| setup.and_then(|s| s.cache_ttl.clone())));
-            state["system_digest"] = json!(crate::compaction::service::system_digest(session.launch.bootstrap.system.as_deref()));
             state["surface_changed"] = json!(session.change.ride_due);
-            state["step_budget_ms"] = json!(crate::compaction::service::STEP_BASE_MS + crate::compaction::contract::ride::MAX_REWRITE_RIDE_DEADLINE_MS + wait);
             let seq = tx.put_transport(&state)?;
             let mut fields = state.as_object().cloned().ok_or(rusqlite::Error::InvalidQuery)?;
             #[cfg(feature = "runner-crash-hooks")]
             fields.insert("capture_steps".into(), json!(std::env::var_os(super::crash_hook::CRASH_DIR_ENV).is_some()));
-            fields.remove("render_tags");
             fields.remove("last_step");
             fields.remove("render_seq");
             if view_after==Some(None) {fields.insert("seq".into(),json!(seq));}
             if let Some(after)=view_after { if let Some(view)=tx.view_for_send(&session.lineage,after)? { fields.insert("view".into(),view); fields.insert("owned_ranges".into(),json!(tx.owned_ranges(&session.lineage)?)); } }
-            Ok((seq, OpenState { render_tags: head.render_tags, fields }))
+            Ok((seq, OpenState { fields }))
         }).map_err(unreadable!())
     }
 }
@@ -652,8 +436,8 @@ impl WindowIngest for Runner {
     ) -> Result<(), &'static str> {
         self.ingest_events(session, batch).await
     }
-    async fn cut(&self, session: &str) -> Result<Value, &'static str> {
-        self.activate_cut(session).await
+    async fn cut(&self, _session: &str) -> Result<Value, &'static str> {
+        Err("no_cut_pending")
     }
     async fn pre_user(
         &self,
@@ -684,7 +468,7 @@ impl WindowIngest for Runner {
         if session.change.ride_due
             && matches!(
                 request.cause,
-                crate::compaction::contract::ride::RideCause::SurfaceChange
+                crate::bridge::shim_v4::HostRideCause::SurfaceChange
             )
         {
             session.change.ride_due = false;
@@ -694,79 +478,8 @@ impl WindowIngest for Runner {
                 .map_err(unreadable!())?;
             self.store.window_changed(session_ref);
         }
-        let (Some(compaction), Some(mut record)) = (self.compaction(), session.compaction.clone())
-        else {
-            return Ok(json!({"nothing":true}));
-        };
-        compaction
-            .begin_rewrite(session_ref, &record, &request)
-            .map_err(|_| "ride_unavailable")?;
-        let fetched = match self
-            .session_io(
-                session_ref,
-                &mut guard,
-                compaction.fetch_rewrite(
-                    session_ref,
-                    &record,
-                    crate::compaction::service::Project {
-                        root: &session.project_root,
-                        id: session.project_id(),
-                        scope: session.launch.scope.as_ref(),
-                    },
-                    &request,
-                ),
-            )
-            .await
-        {
-            Ok(result) => result.map_err(|_| "ride_unavailable")?,
-            Err(_) => return Ok(json!({"nothing":true,"reason":"stale_ride"})),
-        };
-        session = self
-            .session(session_ref)
-            .map_err(unreadable!())?
-            .ok_or("session_missing")?;
-        record = session.compaction.clone().ok_or("compaction_missing")?;
-        let source = self
-            .compaction_source(session_ref, &session)
-            .map_err(unreadable!())?;
-        let mut answer = compaction
-            .finish_rewrite(
-                super::compaction::lineage_of(session_ref, &session, source.as_ref()),
-                &mut record,
-                fetched,
-            )
-            .map_err(|_| "ride_unavailable")?;
-        session.compaction = Some(record);
-        self.store
-            .write(session_ref, |tx| {
-                let (_, mut state) = tx.transport()?;
-                if let Some(view) = answer.get_mut("view") {
-                    let mut rendered = crate::compaction::service::Rendered {
-                        version: view["view_version"]
-                            .as_u64()
-                            .ok_or(rusqlite::Error::InvalidQuery)?,
-                        edits: serde_json::from_value(view["edits"].clone())
-                            .map_err(|_| rusqlite::Error::InvalidQuery)?,
-                    };
-                    super::recovery::hide_dropped(&tx.crash_edits()?, &mut rendered);
-                    *view = json!({"view_version":rendered.version,"edits":rendered.edits});
-                    tx.put_view(&session.lineage, view)?;
-                    state = tx.transport()?.1;
-                }
-                tx.put_session(&session, self.now())?;
-                tx.put_transport(&state)
-            })
-            .map_err(unreadable!())?;
-        self.queue_cut_preparation(session_ref)?;
-        self.store.window_changed(session_ref);
-        if self
-            .session_io(session_ref, &mut guard, compaction.republish(session_ref))
-            .await
-            .is_err()
-        {
-            return Ok(json!({"nothing":true,"reason":"stale_ride"}));
-        }
-        Ok(answer)
+        drop(guard.take());
+        Ok(json!({"nothing":true}))
     }
 
     async fn hold(&self, session: &str, _estimate: u64) -> Result<Value, &'static str> {
@@ -779,33 +492,25 @@ impl WindowIngest for Runner {
         {
             return Err("transcript_unreadable");
         }
-        match self.compaction_hold(session).await {
-            crate::compaction::service::StepOutcome::Send(mut rendered) => {
-                self.store
-                    .snapshot(session, |tx| {
-                        let record: SessionRecord =
-                            tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
-                        rendered.edits.extend(super::tool_result::appends(
-                            &tx.window_landings(&record.lineage)?,
-                            &record.lineage,
-                            tx,
-                        )?);
-                        super::recovery::hide_dropped(&tx.crash_edits()?, &mut rendered);
-                        Ok(())
-                    })
-                    .map_err(unreadable!())?;
-                if !rendered.edits.is_empty() {
-                    rendered.version = super::tool_result::version(&rendered.edits);
-                }
-                Ok(
-                    json!({"send":true,"view":{"view_version":rendered.version,"edits":rendered.edits}}),
-                )
-            }
-            crate::compaction::service::StepOutcome::Ceiling(detail) => {
-                Ok(json!({"ceiling":detail}))
-            }
-            crate::compaction::service::StepOutcome::Unavailable(reason) => Err(reason),
-        }
+        let view = self
+            .store
+            .snapshot(session, |tx| {
+                let record: SessionRecord = tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
+                let mut edits = super::tool_result::appends(
+                    &tx.window_landings(&record.lineage)?,
+                    &record.lineage,
+                    tx,
+                )?;
+                super::recovery::hide_dropped(&tx.crash_edits()?, &mut edits);
+                Ok(edits)
+            })
+            .map_err(unreadable!())?;
+        let version = if view.is_empty() {
+            0
+        } else {
+            super::tool_result::version(&view)
+        };
+        Ok(json!({"send":true,"view":{"view_version":version,"edits":view}}))
     }
     async fn window_marker(&self, session: &str, key: Option<Value>) -> Result<(), &'static str> {
         let _guard = self.bridge_lock(session).await?;

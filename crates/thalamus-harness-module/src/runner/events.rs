@@ -490,18 +490,6 @@ impl Runner {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(session_ref);
-                // Tags and notices follow every durable transcript write, and also catch
-                // up after a crash between the write and them.
-                let step = super::compaction::StepState::of_host(host_state);
-                if let Err(error) = self
-                    .compaction_observed_guarded(session_ref, step, guard)
-                    .await
-                {
-                    if super::io_phase::stale(&error) {
-                        return;
-                    }
-                    tracing::warn!(target: "runner", reason = "compaction_observe_failed", error = %error, "tags or notices were not brought up to date");
-                }
                 if let Err(error) = self.drain_native_prefix(session_ref, guard).await {
                     if super::io_phase::stale(&error) {
                         return;
@@ -848,12 +836,7 @@ impl Runner {
                 .write(session_ref, |tx| tx.clear_parked_recovery())?
                 .ok_or("session vanished during crash reconciliation")?;
         }
-        let host_state = self.observe_inner(session_ref, true, &mut _guard).await?;
-        self.compaction_observed(
-            session_ref,
-            super::compaction::StepState::of_host(host_state),
-        )
-        .await?;
+        self.observe_inner(session_ref, true, &mut _guard).await?;
         if session.restore_recovery {
             self.store
                 .write(session_ref, |tx| tx.clear_restore_recovery())?;

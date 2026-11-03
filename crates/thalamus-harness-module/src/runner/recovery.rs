@@ -114,14 +114,14 @@ fn visible_with(
 
 pub(super) fn hide_dropped(
     crash_edits: &[super::store::transcript::CrashEdit],
-    rendered: &mut crate::compaction::service::Rendered,
+    edits: &mut Vec<Edit>,
 ) {
     if crash_edits.is_empty() {
         return;
     }
-    // Engine edits address the filtered transcript; the shim still receives native
-    // part indexes, including the parts the crash seal removes from that request.
-    for edit in &mut rendered.edits {
+    // The runner's edits address the filtered transcript; the shim still receives
+    // native part indexes, including the parts the crash seal removes from that request.
+    for edit in edits.iter_mut() {
         let (mid, part) = match edit {
             Edit::Prepend { mid, part, .. }
             | Edit::Append { mid, part, .. }
@@ -143,7 +143,7 @@ pub(super) fn hide_dropped(
             }
         }
     }
-    rendered.edits.extend(crash_edits.iter().filter_map(|edit| {
+    edits.extend(crash_edits.iter().filter_map(|edit| {
         if edit.part_key == "*" {
             Some(Edit::RemoveMessage {
                 mid: edit.mid.clone(),
@@ -155,7 +155,6 @@ pub(super) fn hide_dropped(
             })
         }
     }));
-    rendered.version = super::tool_result::version(&rendered.edits);
 }
 
 fn remap_calls(
@@ -464,7 +463,7 @@ impl Runner {
         // CONTRACT.md 0.3.2 §14 lines 2003–2010: a never-dispatched call may be
         // dropped, including its assistant text, but rewriting history changes lineage.
         session.lineage_generation += 1;
-        session.lineage = super::compaction::lineage_id(session_ref, session.lineage_generation);
+        session.lineage = super::lineage::lineage_id(session_ref, session.lineage_generation);
         let kept = visible_with(
             &dropped,
             snapshot
@@ -509,17 +508,10 @@ impl Runner {
                 tx.forget_pending_native(&edit.mid)?;
             }
             tx.put_transcript(session, &snapshot, &kept_attribution, &runs, None)?;
-            let shared = tx.pending_transition_prefix(&session.lineage)?.map_or(0,|(_,kept)|kept);
-            session.descends_from = shared.checked_sub(1).and_then(|index|snapshot.entries.get(index as usize)).map(|entry|crate::compaction::contract::lineage::DescendsFrom::new(&old_lineage,entry.ordinal)).or_else(||snapshot.cut.as_ref().and_then(|cut|cut.head.as_ref()).map(|head|crate::compaction::contract::lineage::DescendsFrom::new(&head.lineage,head.through_ordinal)));
             for run in runs.iter().filter(|run|run.lineage == session.lineage) { tx.put_run(&run.run_id,run)?; }
             tx.put_session(session, now)?;
-            tx.event(json!({"event":"lineage_changed", "lineage_id":session.lineage}));
             Ok(())
         })?;
-        // The host is not asked here; the next observation releases a held renumbering
-        // once it finds the host idle.
-        self.compaction_observed(session_ref, super::compaction::StepState::MayBeRunning)
-            .await?;
         Ok(())
     }
 }

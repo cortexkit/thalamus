@@ -14,6 +14,15 @@ pub(super) struct ResyncWindow {
     touched: std::time::Instant,
 }
 
+/// A session's history line id for its `generation`th line. A line is the runner's own
+/// key for the stored entries of one history version; ids never repeat for a session.
+pub(super) fn lineage_id(session_ref: &str, generation: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{session_ref}:lineage:{generation}"));
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("lin_g{generation}_{hex}")
+}
+
 impl Runner {
     pub(super) async fn resync_window(
         &self,
@@ -294,43 +303,11 @@ impl Runner {
                 ..Default::default()
             });
         }
-        let same_cut =
-            cut.as_ref().map(|cut| &cut.mid) == previous_cut.as_ref().map(|cut| &cut.mid);
-        let previous_checkpoint = self
-            .compaction()
-            .and_then(|compaction| compaction.tags().anchor(session_ref).ok())
-            .map_or(0, |anchor| match anchor {
-                thalamus_runner_core::computed::AnchorSource::Stored { checkpoint, .. } => {
-                    checkpoint
-                }
-            });
-        session.descends_from = if same_cut && prefix > 0 {
-            Some(crate::compaction::contract::lineage::DescendsFrom::new(
-                &old_lineage,
-                entries[prefix - 1].ordinal,
-            ))
-        } else {
-            cut.as_ref().and_then(|cut| cut.head.as_ref()).map(|head| {
-                crate::compaction::contract::lineage::DescendsFrom::new(
-                    &head.lineage,
-                    head.through_ordinal,
-                )
-            })
-        };
-        let abandoned = self
-            .store
-            .snapshot(session_ref, |tx| tx.prepared_cut::<PreparedCut>())
-            .map_err(unreadable!())?;
         session.lineage_generation = session
             .lineage_generation
             .max(self.store.lineage_floor())
-            .max(
-                abandoned
-                    .as_ref()
-                    .map_or(0, |pending| pending.session.lineage_generation),
-            )
             .saturating_add(1);
-        session.lineage = super::compaction::lineage_id(session_ref, session.lineage_generation);
+        session.lineage = lineage_id(session_ref, session.lineage_generation);
         let mut owners: std::collections::BTreeMap<_, _> = entries
             .iter()
             .filter_map(|entry| {
@@ -435,10 +412,6 @@ impl Runner {
                     tx.put_model_digest(mid, digest)?;
                 }
                 tx.put_session(&session, now)?;
-                if let Some(pending) = &abandoned {
-                    tx.discard_prepared_lineage(&pending.session.lineage)?;
-                }
-                tx.clear_prepared_cut()?;
                 let mut transport = json!({"lineage":session.lineage,"view_dirty":true});
                 let refusal = &previous_transport["refusal"];
                 let keep_refusal = match refusal["mid"].as_str() {
@@ -453,7 +426,6 @@ impl Runner {
                     transport["refusal"] = refusal.clone();
                 }
                 tx.put_transport(&transport)?;
-                tx.event(json!({"event":"lineage_changed","lineage_id":session.lineage}));
                 for (fresh, value) in &fresh {
                     if *fresh {
                         super::subscribe::record_message(tx, value, true)?;
@@ -493,52 +465,9 @@ impl Runner {
         for mid in retired {
             self.finish_display(session_ref, &mid, &Value::Null);
         }
-        if let Some(compaction) = self.compaction() {
-            let checkpoint = if same_cut {
-                previous_checkpoint
-            } else {
-                cut.as_ref()
-                    .and_then(|cut| cut.head.as_ref())
-                    .map_or(0, |head| head.checkpoint)
-            };
-            compaction
-                .tags()
-                .lineage_checkpoint(session_ref, checkpoint)
-                .map_err(unreadable!())?;
-        }
-        self.remember_window_input(session_ref, &session, &snapshot.history)?;
-        if let Err(failure) = self
-            .ensure_setup_guarded(session_ref, &mut session, guard)
-            .await
-            .map_err(|_| "reopen")?
-        {
-            self.store
-                .write(session_ref, |tx| {
-                    tx.put_session(&session, now)?;
-                    if failure.code == "unknown_cut" || failure.reason == "checkpoint_on_descent" {
-                        tx.complete_transition(&session.lineage)?;
-                    }
-                    let (_, mut state) = tx.transport()?;
-                    state["refusal"] = json!({"reason":failure.reason});
-                    tx.put_transport(&state)
-                })
-                .map_err(unreadable!())?;
-            return Err("compaction_setup_failed");
-        }
         self.store
             .write(session_ref, |tx| tx.put_session(&session, now))
             .map_err(unreadable!())?;
-        if let Some(compaction) = self.compaction() {
-            let source = self
-                .compaction_source(session_ref, &session)
-                .map_err(unreadable!())?;
-            compaction
-                .numbering(
-                    &super::compaction::lineage_of(session_ref, &session, source.as_ref()),
-                    false,
-                )
-                .map_err(unreadable!())?;
-        }
         self.observe_locked(session_ref, guard).await;
         self.store.window_changed(session_ref);
         Ok(BatchAck {
@@ -599,57 +528,5 @@ impl Runner {
             }
         }
         Ok((retired, live))
-    }
-
-    fn remember_window_input(
-        &self,
-        session_ref: &str,
-        session: &SessionRecord,
-        raws: &[String],
-    ) -> Result<(), &'static str> {
-        let mut messages: std::collections::BTreeMap<String, Value> = raws
-            .iter()
-            .map(|raw| {
-                let value: Value = serde_json::from_str(raw).map_err(unreadable!())?;
-                Ok((
-                    value["info"]["id"]
-                        .as_str()
-                        .ok_or_else(|| unreadable!(missing))?
-                        .to_owned(),
-                    value,
-                ))
-            })
-            .collect::<Result<_, &'static str>>()?;
-        let (head, writers) = self
-            .store
-            .snapshot(session_ref, |tx| {
-                Ok((
-                    tx.entry_catalog(&session.lineage)?,
-                    tx.window_writers(&session.lineage)?,
-                ))
-            })
-            .map_err(unreadable!())?;
-        let entries = writers
-            .into_iter()
-            .map(|(ordinal, mid, writer)| {
-                Ok((
-                    ordinal,
-                    (
-                        messages.remove(&mid).ok_or_else(|| unreadable!(missing))?,
-                        writer,
-                    ),
-                ))
-            })
-            .collect::<Result<_, &'static str>>()?;
-        self.window_inputs.lock().map_err(unreadable!())?.insert(
-            session_ref.into(),
-            Arc::new(super::compaction_source::WindowInput {
-                lineage: session.lineage.clone(),
-                first: head.first_ordinal,
-                end: head.entry_count,
-                entries,
-            }),
-        );
-        Ok(())
     }
 }

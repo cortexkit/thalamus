@@ -44,6 +44,7 @@ mod session_change;
 mod session_lock;
 mod step_events;
 mod step_transform;
+pub(crate) mod steps;
 pub(crate) mod store;
 mod structured;
 mod subscribe;
@@ -900,6 +901,9 @@ pub struct Runner {
     /// What each running model can take as input, keyed by session, host session and
     /// model (see [`Runner::attachment_input`]).
     model_inputs: Mutex<BTreeMap<String, cortexkit_role_llm_runner::read::HeadInput>>,
+    /// The context window and output limit each session's host last reported for its
+    /// model, from the host's system hook.
+    model_limits: Mutex<BTreeMap<String, (Option<u64>, Option<u64>)>>,
     live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
     lifecycle: lifecycle::Lifecycle,
     late_landing_proofs: std::sync::atomic::AtomicU64,
@@ -1074,6 +1078,7 @@ impl Runner {
             setup_gates: Mutex::new(BTreeMap::new()),
             observation_errors: Mutex::new(BTreeMap::new()),
             model_inputs: Mutex::new(BTreeMap::new()),
+            model_limits: Mutex::new(BTreeMap::new()),
             resync_windows: Mutex::new(BTreeMap::new()),
             wake,
             clock,

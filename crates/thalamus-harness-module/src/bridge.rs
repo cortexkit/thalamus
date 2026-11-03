@@ -254,7 +254,7 @@ impl Bridge {
     pub(crate) fn set_runner(&self, runner: &Arc<crate::runner::Runner>) {
         *self.state.runner.write().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(runner);
         self.set_window_ingest(Arc::new(Arc::downgrade(runner)));
-        self.set_step_hook(Arc::new(crate::runner::compaction::Steps(Arc::downgrade(
+        self.set_step_hook(Arc::new(crate::runner::steps::Steps(Arc::downgrade(
             runner,
         ))));
     }

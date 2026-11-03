@@ -696,16 +696,7 @@ impl Runner {
             tracing::warn!(target: "runner", reason = "tool_result_unrecorded", error = %error, "model step refused");
             "tool_result_unrecorded"
         })?;
-        if landed {
-            // The new entry gets its tags and notice like any other. This runs inside a
-            // model step, whose own boundary applies any renumbering.
-            if let Err(error) = self
-                .compaction_observed(session_ref, super::compaction::StepState::MayBeRunning)
-                .await
-            {
-                tracing::warn!(target: "runner", reason = "compaction_observe_failed", error = %error, "tags or notices were not brought up to date");
-            }
-        }
+        let _ = landed;
         let session = match self.session(session_ref) {
             Ok(Some(session)) => session,
             _ => return Err("session_unreadable"),
