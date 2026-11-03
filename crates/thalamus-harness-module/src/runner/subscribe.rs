@@ -721,6 +721,66 @@ fn message_control(tx: &mut store::Tx<'_>, event: Value) {
     tx.event(json!({"event":event}));
 }
 
+/// The control events of a message OpenCode 2 stored, all at once. OpenCode 2's messages
+/// reach the runner only once finished (`opencode2::driver`), so the message starts, each
+/// of its tool calls starts and finishes with the times OpenCode 2 recorded on the call
+/// (`ran` and `completed`), and the message finishes, carrying its unit (runner contract
+/// `live_events`). A call OpenCode 2 left neither completed nor failed was cut off, so it
+/// finishes `interrupted`.
+pub(super) fn record_stored_opencode2(
+    tx: &mut store::Tx<'_>,
+    message: &Value,
+) -> rusqlite::Result<()> {
+    let Some(mid) = message["id"].as_str() else {
+        return Ok(());
+    };
+    if tx.source_retired(mid)? {
+        return Ok(());
+    }
+    message_control(tx, json!({"type":"message_started","mid":mid}));
+    for item in message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "tool")
+    {
+        let Some(call) = item["id"].as_str() else {
+            continue;
+        };
+        let mut started = json!({"type":"tool_started","mid":mid,"tool_call_id":call});
+        if let Some(at) = item["time"]["ran"].as_u64() {
+            started["started_at"] = json!(at);
+        }
+        message_control(tx, started);
+        let outcome = match item["state"]["status"].as_str() {
+            Some("completed") => "ok",
+            Some("error") => "error",
+            _ => "interrupted",
+        };
+        // The result's length uncut, as its display row's `tool_result` holds it.
+        let output_bytes: u64 = item["state"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block["text"].as_str())
+            .map(|text| text.len() as u64)
+            .sum();
+        let mut finished = json!({"type":"tool_finished","mid":mid,"tool_call_id":call,
+            "outcome":outcome,"output_bytes":output_bytes});
+        if let Some(at) = item["time"]["completed"].as_u64() {
+            finished["finished_at"] = json!(at);
+        }
+        message_control(tx, finished);
+    }
+    let assigned = tx.message_assignment(mid)?;
+    tx.event(
+        json!({"event":{"type":"message_finished","mid":mid},"runner_event":"message",
+        "mid":mid,"ordinal":assigned.map(|a| a.ordinal),
+        "role":crate::runner::store::entry_codec::opencode2::model_role(message)}),
+    );
+    Ok(())
+}
+
 fn hydrate_tool(
     tx: &store::Tx<'_>,
     lineage: &str,

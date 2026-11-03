@@ -629,11 +629,11 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         panic!("OpenCode 2 describe is invalid: {problems:?}");
     }
     let capabilities: Vec<String> = serde_json::from_value(value["capabilities"].clone()).unwrap();
+    assert!(capabilities.iter().any(|c| c == "live_events"));
     for absent in [
         "output_refs",
         "call_identity",
         "held_calls",
-        "live_events",
         "step_events",
         "run_tool_calls",
         "attachments",
@@ -715,6 +715,103 @@ async fn real_opencode2_plan_change_applies_at_the_next_run() {
     let baseline = rig.call(&binding, "session.baseline", json!({})).await;
     assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
     rig.running.shutdown().await;
+}
+
+/// What a subscriber such as core follows a session's turns by (runner contract
+/// `live_events`): typed run events, and for every stored message its start and finish,
+/// with its tool calls' start and finish between them. A subscription from the start
+/// replays the first turn's events; the second turn's arrive live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_subscription_carries_typed_run_message_and_tool_events() {
+    let rig = Rig::start("real-opencode2-live-events").await;
+    let binding = rig.binding("ses_liveevents00001");
+    let send = json!({"prompt": "TOOL_TURN, then answer.", "send_id": "events-1",
+        "model": model(), "plan": plan(&["aft", "prefrontal-core"])});
+    let run_id = loop {
+        let reply = rig.call(&binding, "session.send", send.clone()).await;
+        if !reply["run_id"].is_null() {
+            break reply["run_id"].clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    let first = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(first["state"], "completed", "{first}");
+
+    let mut live = rig
+        .runner
+        .subscribe(&binding, &json!({"from": "start"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    let mut events: Vec<Value> = Vec::new();
+    typed_events(&rig.runner, &mut live, &mut events);
+    let second = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Say hello.", "send_id": "events-2"}),
+        )
+        .await;
+    assert_eq!(second["state"], "completed", "{second}");
+    for _ in 0..40 {
+        typed_events(&rig.runner, &mut live, &mut events);
+        if events
+            .iter()
+            .filter(|e| e["type"] == "run_finished")
+            .count()
+            >= 2
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let kinds: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
+    let count = |kind: &str| kinds.iter().filter(|k| **k == kind).count();
+    assert_eq!(count("run_started"), 2, "{kinds:?}");
+    assert_eq!(count("run_finished"), 2, "{kinds:?}");
+    assert!(count("message_started") >= 4, "{kinds:?}");
+    assert_eq!(
+        count("message_started"),
+        count("message_finished"),
+        "{kinds:?}"
+    );
+    let started = events
+        .iter()
+        .find(|e| e["type"] == "tool_started")
+        .expect("a tool start");
+    let finished = events
+        .iter()
+        .find(|e| e["type"] == "tool_finished")
+        .expect("a tool finish");
+    assert_eq!(started["tool_call_id"], finished["tool_call_id"]);
+    assert_eq!(finished["outcome"], "ok", "{finished}");
+    assert!(
+        started["started_at"].is_u64() && finished["finished_at"].is_u64(),
+        "{events:?}"
+    );
+    // Every message starts before its tools, and its tools finish before it does.
+    let at = |kind: &str, mid: &Value| {
+        events
+            .iter()
+            .position(|e| e["type"] == kind && e["mid"] == *mid)
+            .unwrap_or_else(|| panic!("no {kind} for {mid}: {kinds:?}"))
+    };
+    let holder = &started["mid"];
+    assert!(at("message_started", holder) < at("tool_started", holder));
+    assert!(at("tool_finished", holder) < at("message_finished", holder));
+    rig.running.shutdown().await;
+}
+
+/// The typed events among the frames the subscription has ready, appended to `events`.
+fn typed_events(
+    runner: &Runner,
+    live: &mut super::subscribe::Subscription,
+    events: &mut Vec<Value>,
+) {
+    for frame in runner.poll(live).unwrap() {
+        if frame["event"]["type"].is_string() {
+            events.push(frame["event"].clone());
+        }
+    }
 }
 
 /// The replies apps read from an OpenCode 2 session, recorded from a real 2.2.3 server:

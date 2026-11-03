@@ -626,7 +626,11 @@ impl Runner {
                             }
                         }
                         super::output_refs::record(tx, &session, &message.message)?;
-                        super::subscribe::record_message(tx, &message.message, true)?;
+                        if session.harness == crate::opencode2::HARNESS {
+                            super::subscribe::record_stored_opencode2(tx, &message.message)?;
+                        } else {
+                            super::subscribe::record_message(tx, &message.message, true)?;
+                        }
                     }
                 }
                 // A user message whose start waited for it to be stored can start now.

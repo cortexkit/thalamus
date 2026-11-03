@@ -333,10 +333,9 @@ pub const OPS_PI: &[&str] = &[
 
 /// OpenCode 2's groups: what its host, its plugin and the shared runner serve end to end
 /// for a session on the shared OpenCode 2 server. A group joins this list only once its
-/// OpenCode 2 path is built: output references, held calls, live message events, step
-/// events, tool-call lists, attachments and structured output read OpenCode 1's message
-/// shape or need plugin behaviour OpenCode 2's plugin doesn't have yet, so they aren't
-/// declared.
+/// OpenCode 2 path is built: output references, held calls, step events, tool-call
+/// lists, attachments and structured output read OpenCode 1's message shape or need
+/// plugin behaviour OpenCode 2's plugin doesn't have yet, so they aren't declared.
 pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::PLANS,
     groups::ADOPT,
@@ -365,9 +364,11 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::HISTORY_DISPLAY,
     groups::READ_DISPLAY_FACTS,
     groups::CLIENT_MESSAGE_ID,
-    // `session.subscribe` carries run lifecycle; live message and text events aren't
-    // built for OpenCode 2 yet.
+    // `session.subscribe` carries typed run, message and tool control events, each
+    // message's once it is stored. No text streams before then: display deltas are
+    // best-effort under the contract, and none are sent yet.
     groups::STREAMING,
+    groups::LIVE_EVENTS,
     groups::TURN_DIRECTIVES,
     groups::USER_COMMANDS,
     groups::RICH_UI_STAMP,
