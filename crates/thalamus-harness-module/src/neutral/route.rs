@@ -115,6 +115,48 @@ impl Routes {
     }
 }
 
+/// The routes a runner opens to a session's providers. Tests script providers behind
+/// this.
+pub trait SessionRoutes: Send + Sync {
+    /// The route to the session's compaction provider.
+    fn compaction(
+        &self,
+        provider: &str,
+        harness: &str,
+        session: &str,
+        scope: crate::management::SessionScope,
+    ) -> Box<dyn Route>;
+    /// The route to a step-transform provider, for the session's hooks.
+    fn hooks(
+        &self,
+        provider: &str,
+        harness: &str,
+        session: &str,
+        scope: crate::management::SessionScope,
+    ) -> Box<dyn Route>;
+}
+
+impl SessionRoutes for Arc<Routes> {
+    fn compaction(
+        &self,
+        provider: &str,
+        harness: &str,
+        session: &str,
+        scope: crate::management::SessionScope,
+    ) -> Box<dyn Route> {
+        Box::new(Routes::session(self, provider, harness, session, scope))
+    }
+    fn hooks(
+        &self,
+        provider: &str,
+        harness: &str,
+        session: &str,
+        scope: crate::management::SessionScope,
+    ) -> Box<dyn Route> {
+        Box::new(Routes::hooks(self, provider, harness, session, scope))
+    }
+}
+
 /// A session's route to one of its providers.
 pub struct ProviderRoute {
     routes: Arc<Routes>,

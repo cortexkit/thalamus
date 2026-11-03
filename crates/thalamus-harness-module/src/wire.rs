@@ -189,8 +189,14 @@ fn open_compaction(
         sessions: crate::neutral::session::Compaction::new(
             crate::neutral::store::CompactionStore::open(store.clone())?,
         ),
-        routes: crate::neutral::route::Routes::new(connection_file.clone(), module_id),
-        modules: crate::compaction::client::SubcRoutes::new(connection_file, module_id),
+        routes: Arc::new(crate::neutral::route::Routes::new(
+            connection_file.clone(),
+            module_id,
+        )),
+        modules: Arc::new(crate::compaction::client::SubcRoutes::new(
+            connection_file,
+            module_id,
+        )),
     };
     restore_runner_sessions(runner, store, &high_water, Arc::new(compaction))
 }

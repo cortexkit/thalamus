@@ -167,6 +167,19 @@ impl SubcRoutes {
         })
     }
 }
+/// Module-level routes to provider modules, for calls that name no session: a
+/// step-transform provider's declaration at plan admission. Tests script providers
+/// behind this.
+pub(crate) trait ModuleRoutes: Send + Sync {
+    fn client(&self, provider: &str, scope: Option<&crate::management::SessionScope>) -> Client;
+}
+
+impl ModuleRoutes for Arc<SubcRoutes> {
+    fn client(&self, provider: &str, scope: Option<&crate::management::SessionScope>) -> Client {
+        SubcRoutes::client(self, provider, scope)
+    }
+}
+
 /// Connects on first use, so building a client never blocks.
 struct LazyTransport {
     routes: Arc<SubcRoutes>,

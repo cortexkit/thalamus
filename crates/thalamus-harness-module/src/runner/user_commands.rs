@@ -190,12 +190,10 @@ impl From<&SessionRecord> for CommandRoute {
     }
 }
 
-fn request_session(binding: &Binding, params: &Value) -> Result<String, Refusal> {
-    let session_ref = binding.session_ref()?;
-    if params.get("session_ref").and_then(Value::as_str) != Some(session_ref.as_str()) {
-        return Err(Refusal::invalid("session_ref"));
-    }
-    Ok(session_ref)
+/// The session a user command acts on: the route's. A 0.7 caller still names it as
+/// `session_ref`, which llm-runner 0.8.1 accepts and ignores.
+fn request_session(binding: &Binding, _params: &Value) -> Result<String, Refusal> {
+    binding.session_ref()
 }
 
 pub(super) fn missing_policy() -> Refusal {

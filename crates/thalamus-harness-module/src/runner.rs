@@ -932,8 +932,8 @@ pub(crate) struct StepRefusal {
 /// modules (step-transform hooks).
 pub(crate) struct Compacting {
     pub(crate) sessions: crate::neutral::session::Compaction,
-    pub(crate) routes: Arc<crate::neutral::route::Routes>,
-    pub(crate) modules: Arc<crate::compaction::client::SubcRoutes>,
+    pub(crate) routes: Arc<dyn crate::neutral::route::SessionRoutes>,
+    pub(crate) modules: Arc<dyn crate::compaction::client::ModuleRoutes>,
 }
 
 impl SessionRecord {
