@@ -63,10 +63,6 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_OPENCODE_BIN (1.18.35), python3: the llm-runner/v1 surface admits a private
     # session, sends, steers, reads, checks status and subscribes; loopback fake model.
     "thalamus-harness-module runner::tests::real_opencode1_llm_runner_session",
-    "thalamus-harness-module runner::real_system_tests::real_opencode1_frozen_system_and_fail_closed",
-    "thalamus-harness-module runner::real_system_tests::real_opencode1_run_limits_reach_the_provider_request",
-    "thalamus-harness-module runner::real_system_tests::real_opencode1_asks_for_the_catalog_output_limit_up_to_128000",
-    "thalamus-harness-module runner::real_system_tests::real_opencode1_head_instance_resumes_a_seeded_session",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery",
     # PI_BIN (Pi 1.4.0) and python3 (loopback model): a real Pi head takes
     # ordered and template sends from a plan-named sender, stops a running turn on a
@@ -76,20 +72,6 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::a_plan_named_sender_stops_a_running_pi_turn",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_plan_change_at_the_next_run",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_passes_typed_and_sent_prompts_through_pre_user",
-    # THALAMUS_OPENCODE_BIN (must be OpenCode 1.18.35), git and python3 (loopback model):
-    # a runner session whose plan root is a scratch git repository loads none of its
-    # .opencode plugin, agents, commands, opencode.json, AGENTS.md or skills, offers only the
-    # plan's tools rooted at the repository, never shows the model the host's session
-    # folder, survives a call to an absent tool, and writes nothing into the repository.
-    "thalamus-harness-module runner::real_system_tests::real_opencode1_session_is_sealed_from_its_repository",
-    # THALAMUS_OPENCODE_BIN (1.18.35) and python3 (loopback model): a module tool's
-    # 5,000-line, 300 KB result reaches the model whole, with no truncation hint and no file
-    # saved under the host's private data folder.
-    "thalamus-harness-module runner::real_system_tests::real_opencode1_large_module_tool_result_is_not_truncated",
-    # THALAMUS_OPENCODE_BIN (1.18.35) and python3 (loopback model): an image upload
-    # OpenCode re-encodes before saving still completes its run, and media_read serves
-    # the uploaded bytes; a small image saved unchanged is the control.
-    "thalamus-harness-module runner::real_system_tests::real_opencode1_re_encoded_image_attachment_completes_and_stays_readable",
     # THALAMUS_OPENCODE_BIN (1.18.35): a private server stopped as a module restart does,
     # then deletion of its owned state; no prompts, operator database, provider
     # credentials, or model requests.

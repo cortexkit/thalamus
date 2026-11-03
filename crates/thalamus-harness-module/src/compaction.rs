@@ -1,5 +1,6 @@
 //! Routes to provider modules, and what the runner reads from each host's stored
-//! messages: OpenCode 1 messages (`opencode`) and Pi journal rows (`pi`).
+//! messages: OpenCode 1 messages (`opencode`), OpenCode 2 rows (`opencode2`) and Pi
+//! journal rows (`pi`).
 pub mod client;
 pub mod opencode;
 pub(crate) mod pi;
@@ -17,6 +18,9 @@ pub const SERIALIZER_PROFILE: &str = "opencode-aisdk";
 /// A Pi session's entries are Pi's own session-file entries, the profile the contracts
 /// name `pi`.
 pub const PI_SERIALIZER_PROFILE: &str = "pi";
+/// An OpenCode 2 session's entries are its messages as OpenCode 2's HTTP API serves them,
+/// the profile the contracts name `opencode-v2`.
+pub const OPENCODE2_SERIALIZER_PROFILE: &str = "opencode-v2";
 
 /// The serializer profile a session's Setup declares, chosen by the native harness
 /// stored with the session. None for a harness this runner doesn't serve entries for.
@@ -24,6 +28,7 @@ pub fn serializer_profile(harness: &str) -> Option<&'static str> {
     match harness {
         "opencode" => Some(SERIALIZER_PROFILE),
         "pi" => Some(PI_SERIALIZER_PROFILE),
+        "opencode2" => Some(OPENCODE2_SERIALIZER_PROFILE),
         _ => None,
     }
 }

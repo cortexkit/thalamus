@@ -1,6 +1,7 @@
 //! Harness-specific extraction at the ingest boundary. Stored rows, not codecs, serve
 //! ordinary reads; the decoded facts travel with each new entry through its writers.
 mod opencode;
+pub(crate) mod opencode2;
 mod pi;
 
 use crate::compaction::opencode::{MessageFacts, PartShapes};
@@ -71,6 +72,7 @@ pub(crate) fn for_profile(profile: &str) -> rusqlite::Result<&'static dyn EntryC
     match profile {
         crate::compaction::SERIALIZER_PROFILE => Ok(&opencode::OpenCode),
         crate::compaction::PI_SERIALIZER_PROFILE => Ok(&pi::Pi),
+        crate::compaction::OPENCODE2_SERIALIZER_PROFILE => Ok(&opencode2::OpenCode2),
         _ => Err(rusqlite::Error::InvalidParameterName(
             "unsupported_serializer_profile".into(),
         )),
