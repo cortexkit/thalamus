@@ -44,13 +44,58 @@ pub struct Views {
     pub generated_under: BTreeMap<String, AppliedView>,
 }
 
-/// One model request as rendered: when, by the host's clock, and under which view (none
-/// before the first view applies).
+/// One model request as rendered: when, by the host's clock, under which view (none
+/// before the first view applies), and which part numbers it showed the model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rendered {
     pub at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<AppliedView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<Shown>,
+}
+
+/// The part numbers one model request showed the model: those of the numbered parts its
+/// plan kept, and every number above `beyond`, which the host gives the messages newer
+/// than the plan covers. A reply's output references resolve only to numbers its own
+/// request showed (llm-runner `output_refs`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    /// Inclusive ranges of kept numbers, ascending and apart.
+    pub ranges: Vec<(u64, u64)>,
+    pub beyond: u64,
+}
+
+impl Shown {
+    /// The shown set of the numbers `kept` (any order) and every number above `beyond`.
+    pub fn new(mut kept: Vec<u64>, beyond: u64) -> Self {
+        kept.sort_unstable();
+        kept.dedup();
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for number in kept {
+            match ranges.last_mut() {
+                Some((_, end)) if *end + 1 == number => *end = number,
+                _ => ranges.push((number, number)),
+            }
+        }
+        Self { ranges, beyond }
+    }
+
+    pub fn contains(&self, number: u64) -> bool {
+        number > self.beyond
+            || self
+                .ranges
+                .binary_search_by(|(start, end)| {
+                    if *end < number {
+                        std::cmp::Ordering::Less
+                    } else if *start > number {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .is_ok()
+    }
 }
 
 /// A compaction marker the runner asked its host to write at a view's cut. The

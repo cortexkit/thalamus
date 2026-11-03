@@ -321,13 +321,18 @@ impl Compaction {
     }
 
     /// A model request of the session was rendered at `at_ms` (the host's clock) under
-    /// the view applied now.
-    pub async fn rendered(&self, session_ref: &str, at_ms: u64) -> Result<(), String> {
+    /// the view applied now, showing the model the part numbers `shown`.
+    pub async fn rendered(
+        &self,
+        session_ref: &str,
+        at_ms: u64,
+        shown: Option<super::views::Shown>,
+    ) -> Result<(), String> {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut stored = self.load(session_ref)?;
         let view = stored.views.applied_name();
         let requests = &mut stored.views.requests;
-        requests.push(Rendered { at_ms, view });
+        requests.push(Rendered { at_ms, view, shown });
         if requests.len() > RENDERED_KEPT {
             requests.drain(..requests.len() - RENDERED_KEPT);
         }
@@ -367,6 +372,64 @@ impl Compaction {
             self.save(session_ref, &stored)?;
         }
         Ok(stored.views.generated_under.into_iter().collect())
+    }
+
+    /// The part numbers the request that wrote a reply stamped at `created` (the host's
+    /// clock) showed the model: the latest request rendered before it. `None` when that
+    /// request is no longer kept, or showed no numbers.
+    pub async fn writing_request(
+        &self,
+        session_ref: &str,
+        created: u64,
+    ) -> Result<Option<super::views::Shown>, String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let stored = self.load(session_ref)?;
+        Ok(stored
+            .views
+            .requests
+            .iter()
+            .rev()
+            .find(|request| request.at_ms <= created)
+            .and_then(|request| request.shown.clone()))
+    }
+
+    /// Record the numbers of `entries`' parts that no earlier step recorded: from the
+    /// newest entry back to the first one already recorded. A number is never given to
+    /// another part; one the transcript now gives a different part (after a revert) is
+    /// marked unusable.
+    pub fn record_numbers(&self, session_ref: &str, entries: &[Entry]) -> Result<(), String> {
+        let mut new = Vec::new();
+        for entry in entries.iter().rev() {
+            if self
+                .store
+                .numbers_recorded(session_ref, &entry.mid)
+                .map_err(|error| error.to_string())?
+            {
+                break;
+            }
+            for part in &entry.parts {
+                if let Some(tag) = part.tag {
+                    new.push((tag, entry.mid.clone(), part.id.clone()));
+                }
+            }
+        }
+        if new.is_empty() {
+            return Ok(());
+        }
+        self.store
+            .record_numbers(session_ref, &new)
+            .map_err(|error| error.to_string())
+    }
+
+    /// The message and part number `number` was given, unless it was given to two.
+    pub fn numbered(
+        &self,
+        session_ref: &str,
+        number: u64,
+    ) -> Result<Option<(String, String)>, String> {
+        self.store
+            .numbered(session_ref, number)
+            .map_err(|error| error.to_string())
     }
 
     /// The marker the host was asked for and hasn't written yet: what its compaction

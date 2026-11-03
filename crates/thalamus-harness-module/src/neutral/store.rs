@@ -4,6 +4,11 @@
 //! Views and the outbox live in their own table, not in the session record: a view can
 //! be several megabytes, and the session record is rewritten on every update.
 //!
+//! The numbers a session's parts were given are kept too, one row per number, so a
+//! reply's output references resolve to the part the model was shown under that number
+//! even after the transcript changed: a number, once given, is never given to another
+//! part.
+//!
 //! The history-version floor is in a separate table that erasing a session's
 //! compaction state never touches: a session id must never serve a history version it
 //! served before, even after its data is discarded and the session is moved to this
@@ -29,6 +34,20 @@ CREATE TABLE runner_compaction_session (
     outbox TEXT NOT NULL,
     setup TEXT NOT NULL
 );",
+}];
+pub(crate) const NUMBERS_NAMESPACE: &str = "runner_part_numbers";
+pub(crate) const NUMBERS_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: "
+CREATE TABLE runner_part_number (
+    session_ref TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    mid TEXT NOT NULL,
+    part TEXT NOT NULL,
+    conflicted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(session_ref, number)
+) WITHOUT ROWID;
+CREATE INDEX runner_part_number_mid ON runner_part_number(session_ref, mid);",
 }];
 pub(crate) const FLOOR_NAMESPACE: &str = "runner_history_floor";
 pub(crate) const FLOOR_MIGRATIONS: &[Migration] = &[Migration {
@@ -74,6 +93,12 @@ impl CompactionStore {
         {
             return Err("runner_history_floor_schema_ahead".into());
         }
+        if store
+            .migrate(NUMBERS_NAMESPACE, NUMBERS_MIGRATIONS)?
+            .store_ahead()
+        {
+            return Err("runner_part_numbers_schema_ahead".into());
+        }
         Ok(Self(store))
     }
 
@@ -118,16 +143,76 @@ impl CompactionStore {
         Ok(())
     }
 
-    /// Discard the session's compaction state. Its history-version floor stays.
+    /// Discard the session's compaction state and its part numbers. Its history-version
+    /// floor stays.
     pub fn erase(&self, session_ref: &str) -> Result<(), crate::Error> {
         self.0.with_conn(|conn| {
             conn.execute(
                 "DELETE FROM runner_compaction_session WHERE session_ref=?1",
                 params![session_ref],
+            )?;
+            conn.execute(
+                "DELETE FROM runner_part_number WHERE session_ref=?1",
+                params![session_ref],
             )
             .map(drop)
         })?;
         Ok(())
+    }
+
+    /// Whether message `mid`'s part numbers are recorded.
+    pub fn numbers_recorded(&self, session_ref: &str, mid: &str) -> Result<bool, crate::Error> {
+        Ok(self
+            .0
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT 1 FROM runner_part_number WHERE session_ref=?1 AND mid=?2 LIMIT 1",
+                    params![session_ref, mid],
+                    |_| Ok(()),
+                )
+                .optional()
+            })?
+            .is_some())
+    }
+
+    /// Record each `(number, mid, part)`. A number already given to another part is
+    /// marked conflicted, so it resolves to neither.
+    pub fn record_numbers(
+        &self,
+        session_ref: &str,
+        numbers: &[(u64, String, String)],
+    ) -> Result<(), crate::Error> {
+        self.0.with_conn(|conn| {
+            for (number, mid, part) in numbers {
+                let number = i64::try_from(*number).unwrap_or(i64::MAX);
+                conn.execute(
+                    "INSERT INTO runner_part_number(session_ref,number,mid,part) VALUES(?1,?2,?3,?4) \
+                     ON CONFLICT(session_ref,number) DO UPDATE SET conflicted=1 \
+                     WHERE mid<>excluded.mid OR part<>excluded.part",
+                    params![session_ref, number, mid, part],
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The message and part `number` was given, unless it was given to two.
+    pub fn numbered(
+        &self,
+        session_ref: &str,
+        number: u64,
+    ) -> Result<Option<(String, String)>, crate::Error> {
+        let number = i64::try_from(number).unwrap_or(i64::MAX);
+        Ok(self.0.with_read(|conn| {
+            conn.query_row(
+                "SELECT mid,part FROM runner_part_number \
+                 WHERE session_ref=?1 AND number=?2 AND conflicted=0",
+                params![session_ref, number],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+        })?)
     }
 
     /// The highest history version the session ever served, 0 when none.

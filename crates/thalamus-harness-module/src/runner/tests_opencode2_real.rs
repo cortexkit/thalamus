@@ -689,6 +689,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "message_senders",
         "call_identity",
         "attachments",
+        "output_refs",
     ] {
         assert!(
             capabilities.iter().any(|c| c == declared),
@@ -696,7 +697,6 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         );
     }
     for absent in [
-        "output_refs",
         "held_calls",
         "step_events",
         "run_tool_calls",
@@ -773,6 +773,111 @@ async fn real_opencode2_plan_change_applies_at_the_next_run() {
     );
     let baseline = rig.call(&binding, "session.baseline", json!({})).await;
     assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    rig.running.shutdown().await;
+}
+
+/// A reply's output reference resolves to the tool output its own request showed the
+/// model under that number (llm-runner `output_refs`). The session's compaction provider
+/// manages it, so its requests show part numbers; the provider reads the tool result's
+/// number from `session.entries`, the next reply names it, and the recorded set holds
+/// the call's key and the output's bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_reply_references_resolve_to_shown_outputs() {
+    use base64::Engine;
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-output-refs", Some(mc.clone())).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "REFERENCED_OUTPUT"}]}),
+    );
+    let binding = rig.binding("ses_outputrefs00001");
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "TOOL_TURN, then answer.", "send_id": "refs-1",
+                "model": model(), "plan": managed}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+
+    let mut provider = binding.clone();
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let page = rig
+        .call(
+            &provider,
+            "session.entries",
+            json!({"select": {"by": "after"}, "detail": "full"}),
+        )
+        .await;
+    let output = page["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|entry| entry["parts"].as_array().cloned().unwrap_or_default())
+        .find(|part| part.to_string().contains("REFERENCED_OUTPUT"))
+        .unwrap_or_else(|| panic!("no tool output part: {page}"));
+    let number = output["tag"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("the tool output has no number: {output}"));
+
+    let second = rig
+        .turn(
+            &binding,
+            json!({"prompt": format!("REF_REPLY:{number}"), "send_id": "refs-2"}),
+        )
+        .await;
+    assert_eq!(second["state"], "completed", "{second}");
+    let display = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"limit": 50, "form": "display"}),
+        )
+        .await;
+    let reply = display["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| entry["row"].to_string().contains("$$tc("))
+        .unwrap_or_else(|| panic!("no referencing reply: {display}"))
+        .clone();
+    let set = reply["row"]["output_refs"]["set_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the reply has no reference set: {reply}"))
+        .to_owned();
+    let records = rig
+        .call(&binding, "session.output_refs", json!({"set_id": set}))
+        .await;
+    let record = records["records"][0].clone();
+    assert_eq!(record["state"], "resolved", "{records}");
+    let key = record["call_key"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no call key: {records}"));
+    assert!(key.ends_with("/call_probe"), "{records}");
+    let read = rig
+        .call(
+            &binding,
+            "session.output_ref_read",
+            json!({"ref_id": record["ref_id"], "offset": 0, "length": 1000}),
+        )
+        .await;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(read["data"].as_str().unwrap_or_default())
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&bytes),
+        "REFERENCED_OUTPUT",
+        "{read}"
+    );
     rig.running.shutdown().await;
 }
 

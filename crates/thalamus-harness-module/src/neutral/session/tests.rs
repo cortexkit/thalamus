@@ -303,14 +303,14 @@ async fn each_reply_is_attributed_the_view_its_request_was_rendered_under() {
             vec![json!({"answer": "view", "view": drop_first_question(2)})],
         );
     let model = opus();
-    compaction.rendered("s1", 1_000).await.unwrap();
+    compaction.rendered("s1", 1_000, None).await.unwrap();
     let mut before = warm(&model);
     before.request_tokens = 170_000;
     compaction
         .before_step("s1", &facts(), &provider, &before, &entries(), 0)
         .await
         .unwrap();
-    compaction.rendered("s1", 2_000).await.unwrap();
+    compaction.rendered("s1", 2_000, None).await.unwrap();
     let replies = vec![
         ("before".to_owned(), 500),
         ("unviewed".to_owned(), 1_500),
@@ -321,7 +321,7 @@ async fn each_reply_is_attributed_the_view_its_request_was_rendered_under() {
     assert_eq!(attributed["viewed"].version, 2);
 
     for at in 0..super::RENDERED_KEPT as u64 {
-        compaction.rendered("s1", 3_000 + at).await.unwrap();
+        compaction.rendered("s1", 3_000 + at, None).await.unwrap();
     }
     let attributed = compaction.generated_under("s1", &replies).await.unwrap();
     assert_eq!(attributed["viewed"].version, 2, "an attribution is kept");

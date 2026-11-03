@@ -409,9 +409,16 @@ impl Runner {
             .await
             .map_err(|error| refuse(self, unavailable(error)))?;
         if let Some(at_ms) = rendered_at_ms.filter(|_| step.managed) {
+            // What the model is shown under each number, kept for the output references
+            // its reply makes: every newly numbered part, and which numbers this request
+            // shows.
             compaction
                 .sessions
-                .rendered(session_ref, at_ms)
+                .record_numbers(session_ref, &entries)
+                .map_err(unavailable)?;
+            compaction
+                .sessions
+                .rendered(session_ref, at_ms, Some(step.plan.shown(&entries)))
                 .await
                 .map_err(unavailable)?;
         }

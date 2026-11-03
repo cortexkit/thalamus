@@ -7,6 +7,7 @@ The finally block stops both servers and removes their scratch directory.
 import argparse
 import base64
 import json
+import re
 import os
 from pathlib import Path
 import secrets
@@ -97,7 +98,11 @@ class Mock(BaseHTTPRequestHandler):
         text = json.dumps(body.get("messages", []))
         messages = body.get("messages", [])
         last = messages[-1] if messages else {}
-        if last.get("role") == "user" and "ABSENT_TOOL_PROBE" in json.dumps(last.get("content")):
+        ref = re.search(r"REF_REPLY:(\d+)", json.dumps(last.get("content"))) if last.get("role") == "user" else None
+        if ref:
+            # A reply naming an earlier output by its number, as a rich UI reference.
+            answer["choices"][0]["message"]["content"] = "See $$tc(" + ref.group(1) + ")."
+        elif last.get("role") == "user" and "ABSENT_TOOL_PROBE" in json.dumps(last.get("content")):
             # A call to a tool the session does not offer; OpenCode must answer it with an
             # error result instead of failing the run.
             answer["choices"][0]["message"] = {"role": "assistant", "content": None,

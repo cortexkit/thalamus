@@ -195,6 +195,227 @@ pub(super) fn unknown() -> Refusal {
     Refusal::new("unknown_ref", "unknown output reference", None)
 }
 
+/// What part `part` of an OpenCode 2 message offers a reference: a finished tool call's
+/// result (its text, or its first image when it has no text), with the call's key, tool
+/// and the module that ran it; any other part resolves with no content, as on OpenCode 1.
+/// A part id is a content item's position in an assistant message.
+fn opencode2_target(
+    tx: &store::Tx<'_>,
+    session: &SessionRecord,
+    message: &Value,
+    part: &str,
+) -> rusqlite::Result<Option<wire::Target>> {
+    let item = part
+        .parse::<usize>()
+        .ok()
+        .and_then(|index| message["content"].get(index))
+        .filter(|item| item["type"] == "tool");
+    let Some(item) = item else {
+        return Ok(Some(wire::Target::text(part.to_owned(), Vec::new())));
+    };
+    let state = &item["state"];
+    if !matches!(state["status"].as_str(), Some("completed" | "error")) {
+        return Ok(None);
+    }
+    let Some(call_key) = super::call_identity::opencode2_key(message, item) else {
+        return Ok(None);
+    };
+    let name = item["name"].as_str().unwrap_or_default();
+    let blocks = state["content"].as_array().cloned().unwrap_or_default();
+    let text: String = blocks
+        .iter()
+        .filter_map(|block| block["text"].as_str())
+        .collect();
+    let text = if text.is_empty() {
+        state["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        text
+    };
+    let mut result = wire::Target::text(part.to_owned(), text.into_bytes());
+    result.call_key = Some(call_key.clone());
+    result.tool = Some(name.to_owned());
+    result.provider = tx
+        .call_dispatch(&call_key)?
+        .map(|(provider, _)| provider)
+        .or_else(|| {
+            session
+                .registrations
+                .iter()
+                .find(|registration| registration.names.iter().any(|n| n == name))
+                .map(|r| r.module_id.clone())
+        });
+    if result.content.is_empty() {
+        if let Some((mime, bytes)) = blocks.iter().find_map(|block| {
+            let mime = block["mime"]
+                .as_str()
+                .or_else(|| block["mediaType"].as_str())?;
+            let bytes = block["data"]
+                .as_str()
+                .and_then(crate::runner::descriptor::base64_bytes)?;
+            mime.starts_with("image/").then(|| (mime.to_owned(), bytes))
+        }) {
+            result.content = bytes;
+            result = result.with_image(mime);
+        }
+    }
+    Ok(Some(result))
+}
+
+/// The reference sets of a finished OpenCode 2 assistant message: one per tool call
+/// whose tool declares reference slots, scanning those arguments, and one for its reply
+/// text. `targets` holds what each number the message references resolves to.
+fn opencode2_scan(
+    message: &Value,
+    catalog: &Catalog,
+    targets: &BTreeMap<u64, wire::Target>,
+) -> Vec<(Option<String>, wire::Resolution)> {
+    let mut reply = wire::Resolution::new();
+    let mut sets = Vec::new();
+    for item in message["content"].as_array().into_iter().flatten() {
+        match item["type"].as_str() {
+            Some("text") => {
+                if let Some(text) = item["text"].as_str() {
+                    reply.reply(text, targets, &mut mint);
+                }
+            }
+            Some("tool") => {
+                let Some(key) = super::call_identity::opencode2_key(message, item) else {
+                    continue;
+                };
+                let Some(slots) = item["name"].as_str().and_then(|name| catalog.get(name)) else {
+                    continue;
+                };
+                let mut call = wire::Resolution::new();
+                call.call(&item["state"]["input"], slots, true, targets, &mut mint);
+                sets.push((Some(key), call));
+            }
+            _ => {}
+        }
+    }
+    sets.push((None, reply));
+    sets
+}
+
+impl Runner {
+    /// Resolve and record the output references in `rows`, finished OpenCode 2 assistant
+    /// messages the runner just took in. A reference resolves only to a number the
+    /// request that wrote the reply showed the model, and to the part that number was
+    /// given when it was first shown (llm-runner `output_refs`); a session without a
+    /// compaction provider shows no numbers, so its references stay unresolved. A message
+    /// whose sets are recorded is left as it is: sets never change.
+    pub(crate) async fn record_opencode2_output_refs(&self, session_ref: &str, rows: &[Value]) {
+        if let Err(refusal) = self.opencode2_output_refs(session_ref, rows).await {
+            tracing::warn!(target: "thalamus-harness.runner", session = %session_ref,
+                code = %refusal.code, message = %refusal.message,
+                "a new message's output references were not recorded");
+        }
+    }
+
+    async fn opencode2_output_refs(
+        &self,
+        session_ref: &str,
+        rows: &[Value],
+    ) -> Result<(), Refusal> {
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(());
+        };
+        let plan = session.plan_identity.clone().unwrap_or_default();
+        let catalog: Catalog = self
+            .store
+            .snapshot(session_ref, |tx| tx.output_ref_catalog(&plan))?;
+        let compaction = self.compaction();
+        for row in rows.iter().filter(|row| row["type"] == "assistant") {
+            let Some(mid) = row["id"].as_str() else {
+                continue;
+            };
+            if !self
+                .store
+                .snapshot(session_ref, |tx| tx.output_ref_descriptors(mid))?
+                .is_empty()
+            {
+                continue;
+            }
+            let shown = match (&compaction, row["time"]["created"].as_u64()) {
+                (Some(compaction), Some(created)) => compaction
+                    .sessions
+                    .writing_request(session_ref, created)
+                    .await
+                    .map_err(|error| Refusal::transient(&error))?,
+                _ => None,
+            };
+            let mut targets = BTreeMap::new();
+            if let (Some(shown), Some(compaction)) = (&shown, &compaction) {
+                let wanted: std::collections::BTreeSet<u64> =
+                    opencode2_scan(row, &catalog, &BTreeMap::new())
+                        .iter()
+                        .flat_map(|(_, resolution)| {
+                            resolution.records.iter().take(wire::MAX_REFERENCES)
+                        })
+                        .filter_map(|record| record.tag.as_deref()?.parse().ok())
+                        .filter(|number| shown.contains(*number))
+                        .collect();
+                for number in wanted {
+                    let Some((source_mid, part)) = compaction
+                        .sessions
+                        .numbered(session_ref, number)
+                        .map_err(|error| Refusal::transient(&error))?
+                    else {
+                        continue;
+                    };
+                    let source = if source_mid == mid {
+                        Some(row.clone())
+                    } else {
+                        self.host_message(&session, &source_mid).await?
+                    };
+                    let Some(source) = source else {
+                        continue;
+                    };
+                    if let Some(target) = self.store.snapshot(session_ref, |tx| {
+                        opencode2_target(tx, &session, &source, &part)
+                    })? {
+                        targets.insert(number, target);
+                    }
+                }
+            }
+            let sets = opencode2_scan(row, &catalog, &targets);
+            self.store.write(session_ref, |tx| {
+                for (call_key, resolution) in &sets {
+                    let mut descriptor =
+                        wire::Descriptor::new(mint(), mid, "rich-ui/1", &resolution.records);
+                    descriptor.call_key = call_key.clone();
+                    tx.put_output_ref_set(&descriptor, resolution)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Message `mid` of `session` as its host holds it, or `None` when the host no longer
+    /// has it.
+    async fn host_message(
+        &self,
+        session: &SessionRecord,
+        mid: &str,
+    ) -> Result<Option<Value>, Refusal> {
+        let handle = session
+            .host
+            .as_ref()
+            .ok_or_else(|| Refusal::transient("the session's host isn't running"))?;
+        let raw = self
+            .host_for(session)?
+            .message(&session.key, &handle.id, mid)
+            .await
+            .map_err(|_| Refusal::transient("the host's message is unreadable"))?;
+        raw.map(|raw| serde_json::from_str(raw.get()))
+            .transpose()
+            .map_err(|_| Refusal::transient("the host's message is unreadable"))
+    }
+}
+
 impl Runner {
     pub(super) fn output_refs(
         &self,

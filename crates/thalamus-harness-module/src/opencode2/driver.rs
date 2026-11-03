@@ -141,12 +141,16 @@ impl Driver {
             }
         }
         let mut messages = Vec::new();
+        let mut replies = Vec::new();
         for row in fresh {
             if model_role(&row).is_none() {
                 continue;
             }
             if row["type"] == "assistant" && !row["time"]["completed"].is_number() {
                 break;
+            }
+            if row["type"] == "assistant" {
+                replies.push(row.clone());
             }
             messages.push(message(row)?);
         }
@@ -163,6 +167,12 @@ impl Driver {
             };
             runner.as_ref().batch(&reference, batch).await?;
             messages = rest;
+        }
+        // Each reply's output references, against the numbers its request showed.
+        if !replies.is_empty() {
+            runner
+                .record_opencode2_output_refs(&reference, &replies)
+                .await;
         }
         runner.host_reported(&reference).await;
         // A start held until its delivery was bound to its message can go out now.

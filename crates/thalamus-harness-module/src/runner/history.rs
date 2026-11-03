@@ -290,17 +290,12 @@ impl Runner {
                             .and_then(|run| run.rich_ui);
                     }
                 }
-                // Call keys and schema pins, for OpenCode 1 and 2 rows; output references
-                // are read from OpenCode 1's tool parts.
+                // Call keys, schema pins and output references, for OpenCode 1 and 2 rows.
                 if profile == crate::compaction::SERIALIZER_PROFILE
                     || profile == crate::compaction::OPENCODE2_SERIALIZER_PROFILE
                 {
                     self.store.snapshot(reference, |tx| {
-                        super::call_identity::display(tx, &entry.message, &mut row)
-                    })?;
-                }
-                if profile == crate::compaction::SERIALIZER_PROFILE {
-                    self.store.snapshot(reference, |tx| {
+                        super::call_identity::display(tx, &entry.message, &mut row)?;
                         super::output_refs::display(tx, &entry.mid, &mut row)
                     })?;
                 }

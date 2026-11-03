@@ -32,6 +32,38 @@ pub struct HostPlan {
     pub last_tag: u64,
 }
 
+impl HostPlan {
+    /// The part numbers a request rendered from this plan shows the model: those of the
+    /// parts its entries keep, by their numbers on `entries`, and every number above
+    /// `last_tag`, which the host gives messages newer than the plan covers.
+    pub fn shown(&self, entries: &[Entry]) -> super::views::Shown {
+        let by_mid: BTreeMap<&str, &Entry> = entries
+            .iter()
+            .map(|entry| (entry.mid.as_str(), entry))
+            .collect();
+        let mut kept = Vec::new();
+        for item in &self.items {
+            let PlanItem::Entry { mid, parts, .. } = item else {
+                continue;
+            };
+            let Some(entry) = by_mid.get(mid.as_str()) else {
+                continue;
+            };
+            for part in parts {
+                if let Some(tag) = entry
+                    .parts
+                    .iter()
+                    .find(|numbered| numbered.id == part.id)
+                    .and_then(|numbered| numbered.tag)
+                {
+                    kept.push(tag);
+                }
+            }
+        }
+        super::views::Shown::new(kept, self.last_tag)
+    }
+}
+
 /// The plan for `entries`, the session's entries after its latest marker's cut, in
 /// order and numbered from `checkpoint` ([`super::number`]), with `view` applied, or as
 /// they are when the session has no view yet.
