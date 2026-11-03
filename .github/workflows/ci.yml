@@ -111,6 +111,11 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund --prefix pi-extension/thalamus
           node --test pi-extension/thalamus/test/*.test.mjs pi-extension/thalamus/shim/*.test.mjs host-shim/neutral/*.test.mjs probes/pi-step-cost/*.test.mjs
 
+      - name: OpenCode 2 plugin unit tests
+        if: ${{ !cancelled() }}
+        run: |
+          node --test opencode2-plugin/thalamus/test/*.test.mjs
+
       # nextest runs the whole integration slice INCLUDING the #[ignore]'d real-daemon
       # e2es (--run-ignored=all). Each e2e builds the sibling checkout's `ck-subc` binary
       # and binds loopback ports.
