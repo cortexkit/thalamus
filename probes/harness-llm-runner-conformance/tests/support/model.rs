@@ -211,10 +211,11 @@ pub fn chunks(turn: &ScriptedTurn, cut: bool) -> Vec<Value> {
 /// when any turn reports usage or a finish reason, or holds two text parts.
 /// OpenAI-compatible usage has no cache-write count (`@ai-sdk/openai-compatible` leaves
 /// `cacheWrite` undefined), so only the Anthropic protocol carries every scripted count
-/// to OpenCode, and the subject declares that protocol as its finish-reason source. And
-/// an OpenAI-compatible stream carries a turn's text as one `content` field with no
-/// block boundaries, so OpenCode stores two scripted text parts as one; the Anthropic
-/// protocol sends each as its own content block, which OpenCode keeps as its own part.
+/// to OpenCode, and this adapter tells the kit that finish reasons come from that
+/// protocol. And an OpenAI-compatible stream carries a turn's text as one `content`
+/// field with no block boundaries, so OpenCode stores two scripted text parts as one;
+/// the Anthropic protocol sends each as its own content block, which OpenCode keeps as
+/// its own part.
 pub fn uses_anthropic_protocol(script: &Script) -> bool {
     script.turns.iter().any(|turn| {
         turn.usage.is_some()
