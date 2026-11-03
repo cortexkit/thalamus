@@ -382,6 +382,9 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // when the model's listed input kinds lack their type; stored media is read back from
     // the message OpenCode 2 holds.
     groups::ATTACHMENTS,
+    // A send may carry uploads and no prompt; OpenCode 2 stores the message with its
+    // files and no text.
+    groups::MEDIA_ONLY_SEND,
     // A reply's output references resolve once it is stored, against the part numbers
     // its own request showed the model, recorded when each part was first numbered.
     groups::OUTPUT_REFS,

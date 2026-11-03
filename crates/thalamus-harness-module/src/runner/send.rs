@@ -529,7 +529,9 @@ impl Runner {
         let mut _guard = Some(self.lock(&session_ref).await);
         let object = params.as_object().cloned().unwrap_or_default();
         super::attachments::upload_ids(&object)?;
-        let request = delivery::request(&object)?;
+        let media_only_send = super::groups_for_harness(self.mode, binding.harness())
+            .contains(&groups::MEDIA_ONLY_SEND);
+        let request = delivery::request(&object, media_only_send)?;
         let wire_send_id = object
             .get("send_id")
             .and_then(Value::as_str)

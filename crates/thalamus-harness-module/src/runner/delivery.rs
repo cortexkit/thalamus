@@ -76,7 +76,12 @@ pub(super) fn sender(binding: &Binding) -> Result<String, Refusal> {
     }
 }
 
-pub(super) fn request(object: &Map<String, Value>) -> Result<SendRequest, Refusal> {
+/// The send in `object`. `media_only_send` is whether the session's runner declares
+/// `media_only_send`, which lets a send carry uploads and no prompt.
+pub(super) fn request(
+    object: &Map<String, Value>,
+    media_only_send: bool,
+) -> Result<SendRequest, Refusal> {
     // Decode delivery separately so even a malformed list gets its own field name.
     let mut base = object.clone();
     base.remove("delivery");
@@ -101,7 +106,9 @@ pub(super) fn request(object: &Map<String, Value>) -> Result<SendRequest, Refusa
                 .map_err(|_| Refusal::invalid("delivery"))?;
         }
     }
-    request.check_prompt().map_err(Refusal::invalid)?;
+    request
+        .check_prompt_for(media_only_send)
+        .map_err(Refusal::invalid)?;
     Ok(request)
 }
 

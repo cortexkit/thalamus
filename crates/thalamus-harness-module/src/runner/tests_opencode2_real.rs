@@ -689,6 +689,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "message_senders",
         "call_identity",
         "attachments",
+        "media_only_send",
         "output_refs",
     ] {
         assert!(
@@ -912,8 +913,9 @@ async fn upload(rig: &Rig, binding: &super::Binding, bytes: &[u8]) -> String {
 }
 
 /// A send's uploaded image reaches the model in its prompt, and its bytes read back from
-/// the session (runner contract `attachments`). A session whose model takes no images
-/// refuses the same send as `media_unsupported`, and the session head says why.
+/// the session (runner contract `attachments`); a photo sent with no prompt is stored as
+/// the file alone (`media_only_send`). A session whose model takes no images refuses the
+/// same send as `media_unsupported`, and the session head says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back() {
@@ -972,6 +974,45 @@ async fn real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back() {
         json!({"size": png.len(), "mime": "image/png", "data": PNG}),
         "{read}"
     );
+
+    // A photo with no prompt (llm-runner `media_only_send`): its message holds the
+    // file and no text part, and the image still reaches the model.
+    let requests_before = rig.captures().len();
+    let id = upload(&rig, &binding, &png).await;
+    let photo = rig
+        .turn(
+            &binding,
+            json!({"send_id": "uploads-3", "content": [{"type": "upload", "upload_id": id}]}),
+        )
+        .await;
+    assert_eq!(photo["state"], "completed", "{photo}");
+    let photo_requests = rig.captures().split_off(requests_before);
+    assert!(
+        photo_requests
+            .iter()
+            .any(|request| request.to_string().contains(PNG)),
+        "the photo never reached the model: {photo_requests:?}"
+    );
+    let display = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"limit": 20, "form": "display"}),
+        )
+        .await;
+    let sent = display["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rfind(|entry| entry["row"]["role"] == "user")
+        .unwrap_or_else(|| panic!("no user row: {display}"));
+    let kinds: Vec<&Value> = sent["row"]["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|part| &part["type"])
+        .collect();
+    assert_eq!(kinds, [&json!("file")], "{sent}");
 
     let blind = rig.binding("ses_uploadsblind001");
     let first = rig
