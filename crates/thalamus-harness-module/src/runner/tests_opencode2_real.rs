@@ -51,6 +51,11 @@ fn stand_in_model(repo: &std::path::Path) -> (Kill, u16) {
 
 impl Rig {
     async fn start(label: &str) -> Self {
+        Self::start_with(label, None).await
+    }
+
+    /// A rig whose sessions' compaction provider is the scripted `mc`.
+    async fn start_with(label: &str, mc: Option<Arc<super::test_providers::Mc>>) -> Self {
         let executable = std::path::PathBuf::from(
             std::env::var_os("THALAMUS_OPENCODE2_BIN")
                 .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.2.3"),
@@ -96,6 +101,9 @@ impl Rig {
             Some(Arc::new(ProviderHandle(provider.clone()))),
         )
         .unwrap();
+        if let Some(mc) = &mc {
+            super::test_providers::attach_to_runner(&runner, &store, mc);
+        }
         // As a module start does: the watcher ends runs whose host went quiet.
         let watcher = runner.spawn_watcher();
         let running = crate::opencode2::start(&runner, host.clone())
@@ -348,5 +356,143 @@ async fn real_opencode2_sessions_each_get_their_own_plan_tools() {
         last.contains("PROBE_TOOL"),
         "the module's tool result never reached the model: {last}"
     );
+    rig.running.shutdown().await;
+}
+
+/// A session whose plan names a compaction provider. Its first model request waits for
+/// Setup and goes out with no view (a session's first request rides only when it
+/// wouldn't fit). The provider then reads the session and hands a view over on its own
+/// `compaction-runner/v1` route, which only it may call; the next request renders from
+/// that view (a summary inserted at the start), and each turn's writes reach the
+/// provider in notices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_session_renders_its_compaction_view() {
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-compaction", Some(mc.clone())).await;
+    let binding = rig.binding("ses_compacted");
+    let mut managed = plan(&["prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "compacted-1",
+                "model": model(), "plan": managed}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(
+        mc.calls_to("compaction.setup").len(),
+        1,
+        "{:?}",
+        mc.calls.lock().unwrap()
+    );
+
+    // The provider's own route: another module is refused; the provider reads the
+    // session and hands its view over.
+    let mut provider = binding.clone();
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let mut stranger = provider.clone();
+    stranger.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "someone-else".into(),
+    });
+    let call = |binding: super::Binding, method: &'static str, params: Value| {
+        let runner = rig.runner.clone();
+        async move {
+            let body = json!({"method": method, "params": params}).to_string();
+            runner
+                .dispatch(&binding, body.as_bytes())
+                .await
+                .map(|text| serde_json::from_str::<Value>(&text).unwrap())
+        }
+    };
+    let refused = call(
+        stranger,
+        "session.entries",
+        json!({"select": {"by": "after"}, "detail": "full"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "compaction_not_permitted", "{refused:?}");
+    let page = call(
+        provider.clone(),
+        "session.entries",
+        json!({"select": {"by": "after"}, "detail": "full"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.entries refused: {refusal:?}"));
+    let entries = page["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"));
+    assert_eq!(entries[0]["ordinal"], 1, "{page}");
+    assert!(entries[0].to_string().contains("First turn."), "{page}");
+    let view = View::seal(
+        1,
+        vec![Edit::new(
+            1,
+            EditOp::Insert {
+                at: InsertAt::Start,
+                message: InsertedMessage::new(
+                    "head",
+                    Role::User,
+                    vec!["SUMMARY_MARKER of what came before.".into()],
+                ),
+            },
+        )],
+    );
+    let accepted = call(provider, "session.apply_view", json!({"view": view}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.apply_view refused: {refusal:?}"));
+    assert_eq!(accepted["answer"], "accepted", "{accepted}");
+
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Say hello after the summary.", "send_id": "compacted-2"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let request = rig
+        .captures()
+        .into_iter()
+        .find(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("Say hello after the summary.")
+        })
+        .expect("the model got the second turn");
+    let messages = request["body"]["messages"].as_array().unwrap();
+    let first_turn = messages
+        .iter()
+        .position(|message| message["role"] != "system")
+        .unwrap();
+    assert!(
+        messages[first_turn].to_string().contains("SUMMARY_MARKER"),
+        "the view's summary isn't the first message: {messages:?}"
+    );
+    assert!(
+        request["body"]["messages"]
+            .to_string()
+            .contains("First turn."),
+        "the view dropped nothing, yet the first turn is gone: {messages:?}"
+    );
+    // What the turns wrote reaches the provider.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while mc.calls_to("compaction.notice").is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no notice: {:?}",
+            mc.calls.lock().unwrap()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
     rig.running.shutdown().await;
 }

@@ -1,0 +1,360 @@
+//! A session's compaction (`cortexkit-role-compaction`) as the runner runs it on a host
+//! that renders each step from a view's render plan (`Host::renders_compaction`).
+//!
+//! The session's contract entries are mapped from the host's own messages each time they
+//! are needed, never stored. [`crate::neutral::session`] keeps the provider state and
+//! runs Setup, the notice after each durable write and the ride before each step; this
+//! module supplies it the session's facts and entries, and serves the provider's own
+//! calls on the session's `compaction-runner/v1` route.
+//!
+//! Rule ids such as W1.3a or W2.5 name rules of that crate's CONTRACT.md.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use cortexkit_role_compaction::read::Entry;
+use cortexkit_role_compaction::setup::ModelRef;
+
+use super::*;
+use crate::neutral::session::{Facts, StepPlan};
+
+/// The role a compaction provider declares on the route it opens to the runner.
+pub(crate) const COMPACTION_RUNNER_ROLE: &str = "compaction-runner";
+pub(crate) const COMPACTION_RUNNER_VERSION: &str = "v1";
+/// The ops served on that route.
+pub(crate) const COMPACTION_RUNNER_OPS: [&str; 3] = [
+    "session.entries",
+    "session.apply_view",
+    "session.applied_view",
+];
+
+/// The cache lifetime the runner assumes, since it sets none: the provider default the
+/// hosts' Anthropic accounts use.
+const CACHE_TTL_MS: u64 = 5 * 60_000;
+
+/// What the runner remembers of a session's previous model request, for ride detection.
+/// Memory only: after a restart the first step counts the cache as cold (RD3).
+#[derive(Clone)]
+struct LastRequest {
+    at_ms: u64,
+    model: ModelRef,
+    surface: String,
+}
+
+/// The previous model request of each session.
+#[derive(Default)]
+pub(crate) struct LastRequests(Mutex<HashMap<String, LastRequest>>);
+
+/// A refusal on the `compaction-runner/v1` route, in the contract's own codes.
+fn not_permitted(reason: &str) -> Refusal {
+    Refusal::new(
+        "compaction_not_permitted",
+        "the caller is not this session's compaction provider",
+        Some(json!({"reason": reason})),
+    )
+}
+
+fn unavailable(message: impl Into<String>) -> Refusal {
+    Refusal::new(super::steps::COMPACTION_UNAVAILABLE, &message.into(), None)
+}
+
+impl Runner {
+    /// The session's provider, preset, model and the model's limits, or `None` when its
+    /// plan names no compaction provider.
+    async fn compaction_facts(&self, session: &SessionRecord) -> Result<Option<Facts>, Refusal> {
+        let Some(item) = &session.compaction else {
+            return Ok(None);
+        };
+        let model = session
+            .host_model
+            .clone()
+            .or_else(|| session.launch.model.clone())
+            .ok_or_else(|| unavailable("the session has no model"))?;
+        let handle = session
+            .host
+            .as_ref()
+            .ok_or_else(|| unavailable("the session's host isn't running"))?;
+        let limits = self
+            .host_for(session)?
+            .model_limits(&session.key, &handle.id, &model)
+            .await
+            .map_err(|error| {
+                unavailable(format!("the host's model limits are unreadable: {error}"))
+            })?;
+        let Some((context_window, Some(output_reserve))) = limits else {
+            return Err(unavailable("the host doesn't report the model's limits"));
+        };
+        Ok(Some(Facts {
+            provider: item.provider.clone(),
+            preset: item.preset.clone(),
+            model: ModelRef::new(model.provider, model.id),
+            context_window,
+            output_reserve,
+        }))
+    }
+
+    /// The session's contract entries, numbered: every finished message on its active
+    /// path, mapped from the host's own store under the harness's rules (W4.2).
+    async fn compaction_entries(&self, session: &SessionRecord) -> Result<Vec<Entry>, Refusal> {
+        let host = self.host_for(session)?;
+        let handle = session
+            .host
+            .as_ref()
+            .ok_or_else(|| unavailable("the session's host isn't running"))?;
+        let rows = host
+            .transcript(&session.key, &handle.id)
+            .await
+            .map_err(|error| {
+                unavailable(format!("the host's transcript is unreadable: {error:?}"))
+            })?;
+        let known = crate::neutral::Known::default();
+        let mapped = match session.harness.as_str() {
+            crate::opencode2::HARNESS => crate::neutral::opencode2::entries(&rows, 1, &known),
+            "pi" => crate::neutral::pi::entries(&rows, 1, &known),
+            other => {
+                return Err(unavailable(format!(
+                    "no compaction entry mapping for harness {other}"
+                )))
+            }
+        };
+        let mut entries = mapped.map_err(|unreadable| {
+            Refusal::new(
+                "transcript_unreadable",
+                &format!(
+                    "message {} can't be read as an entry: {}",
+                    unreadable.message, unreadable.reason
+                ),
+                Some(json!({"mid": unreadable.message})),
+            )
+        })?;
+        crate::neutral::number(0, &mut entries);
+        Ok(entries)
+    }
+
+    /// The session's route to its compaction provider, bound to it under its scope.
+    fn compaction_route(
+        &self,
+        session: &SessionRecord,
+        facts: &Facts,
+    ) -> Result<Box<dyn crate::neutral::provider::Route>, Refusal> {
+        let compaction = self
+            .compaction()
+            .ok_or_else(|| unavailable("this module holds no compaction state"))?;
+        let scope = session
+            .launch
+            .scope
+            .clone()
+            .ok_or_else(|| unavailable("the session has no scope to bind its route under"))?;
+        Ok(compaction
+            .routes
+            .compaction(&facts.provider, &session.harness, &session.session, scope))
+    }
+
+    /// The session's transcript changed durably: tell its provider (the notice, W5.2).
+    /// Runs in the background, since a notice waits for the provider, which reads the
+    /// session while answering.
+    pub(crate) fn compaction_wrote(self: &Arc<Self>, session_ref: &str) {
+        let runner = self.clone();
+        let session_ref = session_ref.to_owned();
+        tokio::spawn(async move {
+            if let Err(refusal) = runner.compaction_notify(&session_ref).await {
+                tracing::warn!(target: "runner", session = %session_ref, code = %refusal.code,
+                    message = %refusal.message, "compaction notice not sent");
+            }
+        });
+    }
+
+    async fn compaction_notify(&self, session_ref: &str) -> Result<(), Refusal> {
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(());
+        };
+        if !self.implements_compaction_for(&session.harness) {
+            return Ok(());
+        }
+        let Some(facts) = self.compaction_facts(&session).await? else {
+            return Ok(());
+        };
+        let route = self.compaction_route(&session, &facts)?;
+        let entries = self.compaction_entries(&session).await?;
+        let compaction = self
+            .compaction()
+            .expect("checked by implements_compaction_for");
+        compaction
+            .sessions
+            .wrote(
+                session_ref,
+                &facts,
+                route.as_ref(),
+                &entries,
+                None,
+                self.now(),
+            )
+            .await
+            .map_err(unavailable)
+    }
+
+    /// Before a model request of the session: Setup when its provider doesn't manage
+    /// it yet, a ride when the request rewrites the cache anyway or wouldn't fit, then
+    /// the plan the request renders. `surface` digests the request's system text and
+    /// tools. `None` for a session whose plan names no compaction provider.
+    ///
+    /// When the provider manages no view of the session, after a refused or unanswered
+    /// Setup with none applied, the step must not reach the model (W1.3a): this records
+    /// the refusal against the session's active run, which then ends `error` with
+    /// `compaction_unavailable`, and answers it.
+    pub(crate) async fn compaction_step(
+        &self,
+        session_ref: &str,
+        surface: &str,
+    ) -> Result<Option<StepPlan>, Refusal> {
+        let session = self
+            .session(session_ref)?
+            .ok_or_else(|| Refusal::invalid("session_id"))?;
+        let Some(facts) = self.compaction_facts(&session).await? else {
+            return Ok(None);
+        };
+        let refuse = |runner: &Runner, refusal: Refusal| {
+            runner.refuse_step(session_ref, super::steps::COMPACTION_UNAVAILABLE);
+            refusal
+        };
+        if !self.implements_compaction_for(&session.harness) {
+            return Err(refuse(self, unavailable("this host can't render a view")));
+        }
+        let route = self.compaction_route(&session, &facts)?;
+        let entries = match self.compaction_entries(&session).await {
+            Ok(entries) => entries,
+            Err(refusal) => return Err(refuse(self, refusal)),
+        };
+        let compaction = self
+            .compaction()
+            .expect("checked by implements_compaction_for");
+        let now = self.now();
+        let last = compaction
+            .last_requests
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_ref)
+            .cloned();
+        let request_tokens = estimate_tokens(&entries);
+        let before = crate::neutral::rides::Before {
+            now_ms: now,
+            last_sent_ms: last.as_ref().map(|last| last.at_ms),
+            cache_ttl_ms: CACHE_TTL_MS,
+            model: &facts.model,
+            previous_model: last.as_ref().map(|last| &last.model),
+            surface,
+            previous_surface: last.as_ref().map(|last| last.surface.as_str()),
+            account_changed: false,
+            request_tokens,
+            usable_tokens: facts.context_window.saturating_sub(facts.output_reserve),
+        };
+        let step = compaction
+            .sessions
+            .before_step(session_ref, &facts, route.as_ref(), &before, &entries, 0)
+            .await
+            .map_err(|error| refuse(self, unavailable(error)))?;
+        if !step.managed {
+            return Err(refuse(
+                self,
+                unavailable(format!("{} manages no view of the session", facts.provider)),
+            ));
+        }
+        compaction
+            .last_requests
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                session_ref.to_owned(),
+                LastRequest {
+                    at_ms: now,
+                    model: facts.model.clone(),
+                    surface: surface.to_owned(),
+                },
+            );
+        Ok(Some(step))
+    }
+
+    /// Record that the active run's step was refused for `reason`, so the run ends with
+    /// it once the host reports the step stopped.
+    fn refuse_step(&self, session_ref: &str, reason: &str) {
+        let run = self.store.read(session_ref, |tx| {
+            Ok(tx
+                .live_runs::<RunRecord>()?
+                .into_iter()
+                .rev()
+                .find(|run| run.state == "active")
+                .map(|run| run.run_id))
+        });
+        if let Ok(Some(run_id)) = run {
+            self.set_step_refusal(
+                session_ref,
+                Some(StepRefusal {
+                    run_id,
+                    reason: reason.to_owned(),
+                }),
+            );
+        }
+    }
+
+    /// One call of the session's compaction provider on its `compaction-runner/v1` route.
+    /// Only the provider the session's applied plan names may call it (W2.5).
+    pub(crate) async fn compaction_serve(
+        &self,
+        binding: &Binding,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Refusal> {
+        let caller = match binding.attested() {
+            Some(Principal::Reserved { module_id }) => module_id.clone(),
+            _ => return Err(not_permitted("provider_mismatch")),
+        };
+        let session_ref = binding.session_ref()?;
+        let session = self
+            .session(&session_ref)?
+            .ok_or_else(|| not_permitted("session_not_held"))?;
+        match &session.compaction {
+            None => return Err(not_permitted("no_compaction_item")),
+            Some(item) if item.provider != caller => {
+                return Err(not_permitted("provider_mismatch"))
+            }
+            Some(_) => {}
+        }
+        if !self.implements_compaction_for(&session.harness) {
+            return Err(not_permitted("session_not_held"));
+        }
+        let facts = self
+            .compaction_facts(&session)
+            .await?
+            .ok_or_else(|| not_permitted("no_compaction_item"))?;
+        let entries = self.compaction_entries(&session).await;
+        let compaction = self
+            .compaction()
+            .expect("checked by implements_compaction_for");
+        compaction
+            .sessions
+            .serve(&session_ref, &facts, method, params, move || {
+                entries.map_err(|refusal| {
+                    cortexkit_role_compaction::wire::Refusal::new(
+                        &refusal.code,
+                        refusal.message,
+                        refusal.detail,
+                    )
+                })
+            })
+            .await
+            .map_err(|refusal| Refusal::new(&refusal.code, &refusal.message, refusal.detail))
+    }
+}
+
+/// A rough token count of a request carrying `entries`: their full detail at four bytes
+/// a token. Only the over-limit ride uses it, which the provider checks against its
+/// own counts.
+fn estimate_tokens(entries: &[Entry]) -> u64 {
+    let bytes: usize = entries
+        .iter()
+        .map(|entry| serde_json::to_vec(&entry.parts).map_or(0, |bytes| bytes.len()))
+        .sum();
+    u64::try_from(bytes / 4).unwrap_or(u64::MAX)
+}

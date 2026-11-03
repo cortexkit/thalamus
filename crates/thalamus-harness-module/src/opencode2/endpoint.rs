@@ -114,6 +114,26 @@ impl Endpoint {
                     .await
                     .map_err(|_| "shim_unavailable")?;
                 surface["managed"] = json!(true);
+                // Before a model request (`step: true`), the session's compaction runs
+                // first: the request renders from the plan it answers, or is refused.
+                if value["step"] == true {
+                    let digest = crate::runner::store::transcript::digest(
+                        &json!({"system": surface["system_text"], "tools": surface["tools"]}),
+                    );
+                    match self.runner.compaction_step(reference, &digest).await {
+                        Ok(Some(step)) => {
+                            surface["plan"] =
+                                serde_json::to_value(&step.plan).map_err(|_| "shim_unavailable")?;
+                            surface["view_version"] = json!(step.view_version);
+                        }
+                        Ok(None) => {}
+                        Err(refusal) => {
+                            tracing::warn!(target: "opencode2", %session, code = %refusal.code,
+                                message = %refusal.message, "a model step was refused");
+                            return Ok(json!({"managed": true, "refused": refusal.code}));
+                        }
+                    }
+                }
                 Ok(surface)
             }
             SURFACE_CONFIRM => {

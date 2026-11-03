@@ -12,6 +12,7 @@
 //! refused with the contract's own code, and a refusal writes nothing.
 mod attachments;
 mod billing;
+pub(crate) mod compaction;
 // Test-only crash points for the conformance kit; see the module's doc.
 mod admission;
 mod call_identity;
@@ -392,7 +393,10 @@ const UNSERVED_OPS: &[&str] = &[];
 
 /// Whether `method` belongs to this surface.
 pub fn serves(method: &str, _params: Option<&Value>) -> bool {
-    OPS.contains(&method) || UNSERVED_OPS.contains(&method) || method == HOST_START_EXTENSION
+    OPS.contains(&method)
+        || UNSERVED_OPS.contains(&method)
+        || method == HOST_START_EXTENSION
+        || compaction::COMPACTION_RUNNER_OPS.contains(&method)
 }
 
 /// The step-transform hooks this runner calls (`role.describe.step_hooks`).
@@ -541,6 +545,17 @@ pub struct Binding {
     pub role_versions: Option<BTreeMap<String, String>>,
 }
 impl Binding {
+    /// Whether the caller opened this route as a compaction provider calling the runner
+    /// (`compaction-runner/v1`), whose replies are the bare answer object.
+    pub fn serves_compaction_provider(&self) -> bool {
+        self.role_versions.as_ref().is_some_and(|roles| {
+            roles
+                .get(compaction::COMPACTION_RUNNER_ROLE)
+                .map(String::as_str)
+                == Some(compaction::COMPACTION_RUNNER_VERSION)
+        })
+    }
+
     /// Give new sessions on this route `folder`, as a scope owner does through the
     /// scope's folder. A binding without a scope gets a worker scope owned by core.
     #[cfg(test)]
@@ -936,6 +951,8 @@ pub(crate) struct Compacting {
     pub(crate) sessions: crate::neutral::session::Compaction,
     pub(crate) routes: Arc<dyn crate::neutral::route::SessionRoutes>,
     pub(crate) modules: Arc<dyn crate::compaction::client::ModuleRoutes>,
+    /// Each session's previous model request, for ride detection.
+    pub(crate) last_requests: compaction::LastRequests,
 }
 
 impl SessionRecord {
@@ -1143,12 +1160,18 @@ impl Runner {
         };
     }
     /// Whether this runner implements the compaction contract (`compaction-runner/v1`
-    /// toward the plan's provider). It doesn't yet: a plan naming a compaction provider
-    /// is refused at admission as `invalid_params {field: "plan.compaction_item"}`,
-    /// before anything is written (llm-runner §11.1), and a session whose plan was
-    /// frozen with one before never reaches the model ([`steps::compaction_unavailable`]).
-    pub(crate) fn implements_compaction(&self) -> bool {
-        false
+    /// toward the plan's provider) for sessions on `harness`: it holds provider state and
+    /// the harness's host renders each step from a view's render plan. Elsewhere a plan
+    /// naming a compaction provider is refused at admission as
+    /// `invalid_params {field: "plan.compaction_item"}`, before anything is written
+    /// (llm-runner §11.1), and a session whose plan was frozen with one never reaches
+    /// the model ([`steps::compaction_unavailable`]).
+    pub(crate) fn implements_compaction_for(&self, harness: &str) -> bool {
+        self.compaction().is_some()
+            && self
+                .hosts
+                .get(harness)
+                .is_some_and(|host| host.renders_compaction())
     }
 
     pub(crate) fn compaction(&self) -> Option<Arc<Compacting>> {
@@ -1261,6 +1284,18 @@ impl Runner {
             return Err(Refusal::invalid("params"));
         }
         let text = |value: Value| Ok(value.to_string());
+        // A compaction provider's own route carries only its three ops, admitted to the
+        // session's provider alone (compaction contract W2.5).
+        if binding.serves_compaction_provider() {
+            if !compaction::COMPACTION_RUNNER_OPS.contains(&method) {
+                return Err(Refusal::new(
+                    "unknown_method",
+                    "the compaction-runner route serves session.entries, session.apply_view and session.applied_view",
+                    Some(json!({"method": method})),
+                ));
+            }
+            return text(self.compaction_serve(binding, method, params).await?);
+        }
         if !self.serves_method(method) {
             return Err(Refusal::invalid("method"));
         }

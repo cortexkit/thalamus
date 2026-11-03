@@ -8,6 +8,8 @@
 // tool would pass on. Every route names the OpenCode session it acts for; the module
 // answers only for sessions it hosts.
 import { closeSync, readSync } from "node:fs";
+import { renderWithPlan } from "./render.mjs";
+import { load } from "./vendor/compaction-view/index.mjs";
 
 // A call without a declared reply limit gets this long before the plugin gives up on
 // the module's answer. The module enforces each tool's own limit first.
@@ -109,7 +111,23 @@ function inputSchema(tool) {
   return tool.input_schema ?? { type: "object", properties: {} };
 }
 
-export function createThalamus({ call, onError = (error) => process.stderr.write(`thalamus: ${error?.message ?? error}\n`) }) {
+// The view library, loaded once, for cleaning a reply of the model's own tag notation.
+let library;
+async function libraryClean() {
+  library ??= load();
+  const loaded = await library;
+  return (text) => {
+    const answer = loaded.call("clean_reply", { text });
+    if (!answer?.ok) throw failure("thalamus_clean_failed");
+    return answer.ok.text;
+  };
+}
+
+export function createThalamus({
+  call,
+  clean = libraryClean,
+  onError = (error) => process.stderr.write(`thalamus: ${error?.message ?? error}\n`),
+}) {
   // Each registered tool's definition, so a changed one is registered again. OpenCode
   // keeps one definition per name for the whole server.
   const registered = new Map();
@@ -171,9 +189,12 @@ export function createThalamus({ call, onError = (error) => process.stderr.write
 
   // The session's surface: its plan's system text and tools. A session the module
   // doesn't host is refused: this server serves none.
-  async function surfaceOf(sessionID) {
-    const surface = await call("/oc2/surface", { session_id: sessionID });
+  // With `step`, the surface of a model request: the module runs the session's
+  // compaction first and answers the view's render plan, or refuses the request.
+  async function surfaceOf(sessionID, step = false) {
+    const surface = await call("/oc2/surface", step ? { session_id: sessionID, step: true } : { session_id: sessionID });
     if (surface?.managed !== true) throw failure("thalamus_session_not_hosted");
+    if (typeof surface.refused === "string") throw failure(surface.refused);
     const tools = Array.isArray(surface.tools) ? surface.tools.filter((tool) => typeof tool?.name === "string") : [];
     return { ...surface, tools };
   }
@@ -188,7 +209,7 @@ export function createThalamus({ call, onError = (error) => process.stderr.write
   // tools, with this session's own definitions: OpenCode keeps one definition per name for
   // every session in the folder, and the request takes the definitions the hook leaves.
   async function context(ctx, event) {
-    const surface = await surfaceOf(event.sessionID);
+    const surface = await surfaceOf(event.sessionID, true);
     const names = new Set(surface.tools.map((tool) => tool.name));
     allowed.set(event.sessionID, names);
     const offered = event.tools ?? {};
@@ -199,6 +220,11 @@ export function createThalamus({ call, onError = (error) => process.stderr.write
       throw failure("thalamus_plan_tools_unregistered");
     }
     if (typeof surface.system_text === "string") event.system = [{ type: "text", text: surface.system_text }];
+    // A session whose plan names a compaction provider renders from its view's plan.
+    if (surface.plan) {
+      const rows = await ctx.session.context({ sessionID: event.sessionID });
+      event.messages = renderWithPlan(event.messages, rows, surface.plan, await clean());
+    }
     event.tools = Object.fromEntries(surface.tools.map((tool) => [tool.name, {
       description: typeof tool.description === "string" ? tool.description : "",
       input: structuredClone(inputSchema(tool)),

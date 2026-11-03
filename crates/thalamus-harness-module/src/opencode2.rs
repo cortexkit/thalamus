@@ -132,6 +132,8 @@ struct Attached {
     session: SessionId,
     /// The runner's reference for the session, which every endpoint route acts on.
     reference: String,
+    /// The session's project folder, which decides the models the server offers it.
+    directory: String,
 }
 
 /// The live server's endpoint, for content reads that run outside any async task.
@@ -158,6 +160,26 @@ pub struct Opencode2Host {
     link: OnceLock<PluginLink>,
     server: tokio::sync::Mutex<Option<Server>>,
     attached: Mutex<BTreeMap<String, Attached>>,
+    /// Each session's finished messages, oldest first, read once from the server and then
+    /// extended with the ones it adds. Compaction maps every step's entries from them, so
+    /// a step reads only what is new. Memory only; the server keeps the messages.
+    transcripts: tokio::sync::Mutex<BTreeMap<String, Vec<Value>>>,
+    /// The context window and output limit of each model the server offers, by
+    /// (provider, model).
+    limits: Mutex<BTreeMap<(String, String), (u64, u64)>>,
+}
+
+/// Messages per page when reading a session's transcript from the server.
+const TRANSCRIPT_PAGE: u32 = 200;
+
+/// The finished prefix of `rows`, the session's messages oldest first: everything before
+/// the first assistant message still being written, as the runner stores them.
+fn finished(rows: Vec<Value>) -> Vec<Value> {
+    let end = rows
+        .iter()
+        .position(|row| row["type"] == "assistant" && !row["time"]["completed"].is_number())
+        .unwrap_or(rows.len());
+    rows.into_iter().take(end).collect()
 }
 
 fn refusal(code: &str, message: impl std::fmt::Display) -> Value {
@@ -174,7 +196,90 @@ impl Opencode2Host {
             link: OnceLock::new(),
             server: tokio::sync::Mutex::new(None),
             attached: Mutex::new(BTreeMap::new()),
+            transcripts: tokio::sync::Mutex::new(BTreeMap::new()),
+            limits: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// The context window and output limit the server gives `model` in `directory`.
+    async fn limits_in(&self, model: &OpenModel, directory: &str) -> Option<(u64, u64)> {
+        let wanted = (model.provider.clone(), model.id.clone());
+        if let Some(limits) = self.limits.lock().unwrap().get(&wanted) {
+            return Some(*limits);
+        }
+        let models = self.client().await.ok()?.models(directory).await.ok()?;
+        let mut limits = self.limits.lock().unwrap();
+        for info in models {
+            let (Some(provider), Some(context), Some(output)) = (
+                info["providerID"].as_str(),
+                info["limit"]["context"].as_u64(),
+                info["limit"]["output"].as_u64(),
+            ) else {
+                continue;
+            };
+            for id in [info["id"].as_str(), info["modelID"].as_str()]
+                .into_iter()
+                .flatten()
+            {
+                limits.insert((provider.to_owned(), id.to_owned()), (context, output));
+            }
+        }
+        limits.get(&wanted).copied()
+    }
+
+    /// `native`'s finished messages, oldest first. The first call reads the whole session;
+    /// later ones read newest first back to the last message already held. A held message
+    /// the server no longer has (a revert) makes the next call read the session again.
+    async fn finished_messages(&self, native: &str) -> Result<Vec<Value>, ReadError> {
+        let client = self
+            .client()
+            .await
+            .map_err(|_| ReadError::TransportUnavailable)?;
+        let mut transcripts = self.transcripts.lock().await;
+        let held = transcripts.get(native);
+        let last = held
+            .and_then(|rows| rows.last())
+            .and_then(|row| row["id"].as_str());
+        let mut fresh = Vec::new();
+        let mut found = last.is_none();
+        let mut cursor: Option<String> = None;
+        loop {
+            let order = if last.is_some() { "desc" } else { "asc" };
+            let (rows, cursors) = client
+                .messages(native, order, cursor.as_deref(), TRANSCRIPT_PAGE)
+                .await
+                .map_err(|_| ReadError::TransportUnavailable)?;
+            let mut done = false;
+            for row in rows {
+                if last.is_some() && row["id"].as_str() == last {
+                    found = true;
+                    done = true;
+                    break;
+                }
+                fresh.push(row);
+            }
+            match cursors["next"].as_str() {
+                Some(next) if !done => cursor = Some(next.to_owned()),
+                _ => break,
+            }
+        }
+        let rows = match held {
+            Some(held) if found => {
+                fresh.reverse();
+                let mut rows = held.clone();
+                rows.extend(finished(fresh));
+                rows
+            }
+            Some(_) => {
+                // The message held last is gone: read the whole session again.
+                transcripts.remove(native);
+                drop(transcripts);
+                return Box::pin(self.finished_messages(native)).await;
+            }
+            None => finished(fresh),
+        };
+        transcripts.insert(native.to_owned(), rows.clone());
+        Ok(rows)
     }
 
     pub fn ledger(&self) -> SharedLedger {
@@ -436,6 +541,41 @@ impl Host for Opencode2Host {
         true
     }
 
+    /// The plugin renders each model request from the view's render plan.
+    fn renders_compaction(&self) -> bool {
+        true
+    }
+
+    async fn transcript(&self, key: &str, session: &SessionId) -> Result<Vec<Value>, ReadError> {
+        self.session(key)
+            .filter(|attached| attached == session)
+            .ok_or(ReadError::SessionGone)?;
+        self.finished_messages(&session.0).await
+    }
+
+    /// The window and output limit the server gives the model in the session's folder.
+    async fn model_limits(
+        &self,
+        key: &str,
+        session: &SessionId,
+        model: &OpenModel,
+    ) -> Result<Option<(u64, Option<u64>)>, crate::Error> {
+        let Some(directory) = self
+            .attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .filter(|attached| attached.session == *session)
+            .map(|attached| attached.directory.clone())
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .limits_in(model, &directory)
+            .await
+            .map(|(context, output)| (context, Some(output))))
+    }
+
     async fn launch(
         &self,
         key: &str,
@@ -472,6 +612,7 @@ impl Host for Opencode2Host {
             Attached {
                 session: SessionId(native.0.clone()),
                 reference: launch.session_ref.clone(),
+                directory: launch.project_root.clone(),
             },
         );
         Ok(Launched {

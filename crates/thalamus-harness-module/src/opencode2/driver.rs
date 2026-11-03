@@ -133,6 +133,7 @@ impl Driver {
             }
             messages.push(message(row)?);
         }
+        let wrote = !messages.is_empty();
         while !messages.is_empty() {
             let rest = messages.split_off(messages.len().min(BATCH));
             let batch = Batch {
@@ -149,6 +150,10 @@ impl Driver {
         runner.host_reported(&reference).await;
         // A start held until its delivery was bound to its message can go out now.
         runner.settle_held_starts(&reference);
+        // The session's compaction provider hears of what was written.
+        if wrote {
+            runner.compaction_wrote(&reference);
+        }
         Ok(client.active(native).await.unwrap_or(false))
     }
 }

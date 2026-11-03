@@ -872,7 +872,7 @@ impl Runner {
                 }
                 let spec = plan::PlanSpec::decode(
                     plan,
-                    self.implements_compaction(),
+                    self.implements_compaction_for(&binding.identity.harness),
                     super::groups_for(self.mode),
                 )?;
                 compaction_item = spec.compaction.clone();
@@ -1494,9 +1494,11 @@ impl Runner {
         let interrupting = delivery == "interrupt" && active.is_some();
         // No prompt reaches the host, and the run ends `error`, when a required plan
         // change's host restart failed, or when the plan names a compaction provider and
-        // the session has no view.
+        // the session's host can't render its views. On a host that renders them, each
+        // step asks for its view first and is refused there when none is managed.
         let mut send = send;
-        let unmanaged = super::steps::compaction_unavailable(&session);
+        let unmanaged = super::steps::compaction_unavailable(&session)
+            .filter(|_| !self.implements_compaction_for(&session.harness));
         let blocked = relaunch_failed.is_some() || unmanaged.is_some();
         if blocked {
             send.prompt = None;

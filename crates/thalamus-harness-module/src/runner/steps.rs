@@ -63,12 +63,11 @@ impl crate::bridge::shim::StepHook for Steps {
 pub(crate) const COMPACTION_UNAVAILABLE: &str = "compaction_unavailable";
 
 /// The run error a session's turn ends with instead of reaching the model, if its plan
-/// names a compaction provider and it has no view in place. Sending the host's whole
-/// history unmanaged could cost a moved session millions of tokens, so such a turn
-/// never runs: it ends `compaction_unavailable`, and the next send tries again.
-///
-/// This build calls no compaction provider yet, so a session whose plan names one
-/// never has a view.
+/// names a compaction provider and the provider manages no view of it: its Setup was
+/// refused or unanswered and no view is applied (compaction contract W1.3a), or the
+/// session's host can't render a view at all. Sending the host's whole history
+/// unmanaged could cost a moved session millions of tokens, so such a turn never runs:
+/// it ends `compaction_unavailable`, and the next send tries again.
 pub(crate) fn compaction_unavailable(
     session: &SessionRecord,
 ) -> Option<cortexkit_role_llm_runner::run::RunError> {

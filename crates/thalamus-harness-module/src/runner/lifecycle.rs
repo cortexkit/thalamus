@@ -78,7 +78,7 @@ impl Runner {
                     let selected = source.plan(request).await?;
                     let spec = plan::PlanSpec::decode(
                         &selected.plan,
-                        self.implements_compaction(),
+                        self.implements_compaction_for("pi"),
                         super::groups_for(self.mode),
                     )?;
                     let provider = self.plans.clone().ok_or_else(|| {

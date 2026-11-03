@@ -124,6 +124,17 @@ pub trait Host: Send + Sync {
     fn reinstalls_in_place(&self) -> bool {
         false
     }
+    /// Whether this host renders each step from a compaction view's render plan, so a
+    /// session whose plan names a compaction provider can run on it
+    /// (`cortexkit-role-compaction`).
+    fn renders_compaction(&self) -> bool {
+        false
+    }
+    /// The session's finished messages on its active path, oldest first, as the host
+    /// stores them: what the session's compaction entries are mapped from.
+    async fn transcript(&self, _key: &str, _session: &SessionId) -> Result<Vec<Value>, ReadError> {
+        Err(ReadError::Unsupported)
+    }
     async fn model_input(
         &self,
         _key: &str,

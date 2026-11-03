@@ -1137,15 +1137,20 @@ impl Runner {
             self.set_step_refusal(session_ref, None);
         }
         let refusal_error = refusal.filter(|_| refusal_live).map(|refusal| {
-            (
-                refusal.run_id,
-                cortexkit_role_llm_runner::run::RunError::new(
-                    "runner",
-                    format!("the model step was refused: {}", refusal.reason),
-                    "step_refused",
-                )
-                .with_reason(refusal.reason.clone()),
-            )
+            // A step refused because the provider manages no view of the session ends
+            // its run as the compaction contract names it (W1.3a).
+            let error = (refusal.reason == super::steps::COMPACTION_UNAVAILABLE)
+                .then(|| super::steps::compaction_unavailable(&session))
+                .flatten()
+                .unwrap_or_else(|| {
+                    cortexkit_role_llm_runner::run::RunError::new(
+                        "runner",
+                        format!("the model step was refused: {}", refusal.reason),
+                        "step_refused",
+                    )
+                    .with_reason(refusal.reason.clone())
+                });
+            (refusal.run_id, error)
         });
         let mut refusal_reported = false;
         // Receipt reconciliation reads only the message named by an uncertain handoff.
@@ -2009,6 +2014,23 @@ impl Runner {
                 }
             } else {
                 None
+            };
+            // A run whose step was refused for want of a compaction view ends with that
+            // refusal, whatever the host made of the refused step.
+            let ended = match ended {
+                Some(_)
+                    if refusal_error.as_ref().is_some_and(|(run_id, error)| {
+                        *run_id == run.run_id
+                            && error.provider_code == super::steps::COMPACTION_UNAVAILABLE
+                    }) =>
+                {
+                    refusal_reported = true;
+                    Some((
+                        "error".to_owned(),
+                        refusal_error.as_ref().map(|(_, error)| error.clone()),
+                    ))
+                }
+                ended => ended,
             };
             // A run stopped at its start because a required change couldn't be installed
             // ends `error` with `host_relaunch_failed`, whatever the host reported.

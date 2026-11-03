@@ -157,6 +157,7 @@ fn open_compaction(
             connection_file,
             module_id,
         )),
+        last_requests: Default::default(),
     };
     restore_runner_sessions(runner, store, &high_water, Arc::new(compaction))
 }
@@ -902,8 +903,12 @@ pub async fn serve_with_runner<R: AsyncRead + Unpin>(
                             subscriptions.insert(key, handle);
                         } else {
                             runner_jobs.spawn(async move {
+                                // A compaction provider's route answers the op's answer
+                                // object itself, not llm-runner's `{"result": ...}`.
+                                let bare = runner_binding.serves_compaction_provider();
                                 let response =
                                     match runner.dispatch(&runner_binding, &frame.body).await {
+                                        Ok(text) if bare => bare_reply(&frame, &text),
                                         Ok(text) => runner_reply(&frame, &text),
                                         Err(refusal) => refusal_frame(&frame, &refusal),
                                     };
@@ -975,6 +980,20 @@ pub(crate) fn runner_operation(
         .map(serde_json::Value::take)
         .unwrap_or(serde_json::json!({}));
     Some(Ok((method, params)))
+}
+
+/// The RESPONSE frame of a `compaction-runner/v1` reply: the body is the op's answer
+/// object as the runner encoded it (compaction contract W1.1).
+pub(crate) fn bare_reply(request: &Frame, text: &str) -> Result<Frame, Error> {
+    Ok(Frame::build_with_version(
+        request.header.ver,
+        FrameType::Response,
+        flags(),
+        request.header.channel,
+        request.header.epoch,
+        request.header.corr,
+        text.as_bytes().to_vec(),
+    )?)
 }
 
 /// The RESPONSE frame of every llm-runner role reply, and of the `harness.host_start`

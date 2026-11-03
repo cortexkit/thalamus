@@ -18,6 +18,8 @@ pub(crate) struct Mc {
     pub hook_answer: Mutex<Option<Value>>,
     /// While set, every call fails.
     pub down: AtomicBool,
+    /// The view every `compaction.ride` answers; `nothing` when unset.
+    pub ride_view: Mutex<Option<Value>>,
 }
 
 impl Mc {
@@ -36,7 +38,10 @@ impl Mc {
             Some("transform.hook") => self.hook_answer.lock().unwrap().clone(),
             Some("compaction.setup") => Some(json!({"answer": "ready"})),
             Some("compaction.notice") => Some(json!({"answer": "received"})),
-            Some("compaction.ride") => Some(json!({"answer": "nothing"})),
+            Some("compaction.ride") => Some(match self.ride_view.lock().unwrap().clone() {
+                Some(view) => json!({"answer": "view", "view": view}),
+                None => json!({"answer": "nothing"}),
+            }),
             _ => None,
         };
         answer
@@ -124,5 +129,6 @@ pub(crate) fn attach_to_runner(
         ),
         routes: routes.clone(),
         modules: routes,
+        last_requests: Default::default(),
     }));
 }

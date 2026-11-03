@@ -163,6 +163,21 @@ impl Client {
         Ok((rows, reply["cursor"].clone()))
     }
 
+    /// The chat models the server offers sessions in `directory`, as it describes them
+    /// (`Model.Info`: `providerID`, `id`, `modelID`, `limit` and the rest).
+    pub async fn models(&self, directory: &str) -> Result<Vec<Value>, RunnerError> {
+        let path = format!("/api/model?location[directory]={}", segment(directory));
+        let reply = self
+            .http
+            .json("GET", &path, None, BUDGET)
+            .await?
+            .ok_or(RunnerError::Gone)?;
+        reply["data"]
+            .as_array()
+            .cloned()
+            .ok_or(RunnerError::InvalidResponse)
+    }
+
     /// The server's event stream: one `data:` line per event, each a JSON object with
     /// its `type`. It ends when the server stops.
     pub async fn events(&self) -> Result<hyper::body::Incoming, RunnerError> {

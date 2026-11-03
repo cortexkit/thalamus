@@ -97,6 +97,9 @@ pub struct StepPlan {
     pub plan: HostPlan,
     /// The version of the view the plan applies; `None` before the provider's first.
     pub view_version: Option<u64>,
+    /// Whether the provider manages the session: its Setup answered `ready`, or a view
+    /// is applied. A step on an unmanaged session must not reach the model (W1.3a).
+    pub managed: bool,
 }
 
 pub struct Compaction {
@@ -380,8 +383,13 @@ impl Compaction {
             }
         };
         let view_version = stored.views.applied.as_ref().map(|view| view.version);
+        let managed = stored.setup.ready || view_version.is_some();
         self.save(session_ref, &stored)?;
-        Ok(StepPlan { plan, view_version })
+        Ok(StepPlan {
+            plan,
+            view_version,
+            managed,
+        })
     }
 
     /// Serve the provider's call on the session's `compaction-runner/v1` route.
