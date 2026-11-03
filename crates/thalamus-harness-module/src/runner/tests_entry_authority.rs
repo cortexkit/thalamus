@@ -188,11 +188,11 @@ async fn image_above_frame_stores_whole_and_paging_continues_after_it() {
     f.host.push_raw(&image.to_string());
     f.host.answer(&f.host.only(), "small after image", None);
     let later = f
-        .call(&owner(), "session.read", json!({"from_ordinal":2}))
+        .call(&owner(), "session.read", json!({"from_ordinal":3}))
         .await
         .unwrap();
     assert_eq!(later["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(later["messages"][0]["ordinal"], 2);
+    assert_eq!(later["messages"][0]["ordinal"], 3);
     let key = owner().session_ref().unwrap();
     let session = f.runner.session(&key).unwrap().unwrap();
     assert_eq!(
@@ -201,7 +201,7 @@ async fn image_above_frame_stores_whole_and_paging_continues_after_it() {
             .read(&key, |tx| tx.entry_catalog(&session.lineage))
             .unwrap()
             .end,
-        3
+        4
     );
     let stored = f
         .runner
@@ -288,83 +288,6 @@ async fn entry_above_storage_cap_fences_the_session_by_name() {
             .read(&key, |tx| tx.entry_catalog(&session.lineage))
             .unwrap()
             .end,
-        1
-    );
-}
-
-#[tokio::test]
-async fn lineage_transition_reopens_with_prefix_tags_and_reclaims_old_bodies() {
-    // The new lineage's numbers cannot be exposed, so the transition stays pending.
-    let mut h = super::compaction_tests::hosted();
-    h.admit().await;
-    let before = h.read().await;
-    let old_lineage = before["lineage_id"].as_str().unwrap().to_owned();
-    {
-        let mut hosts = h.f.host.sessions.lock().unwrap();
-        let host = hosts.values_mut().next().unwrap();
-        let mut row: Value = serde_json::from_str(&host.rows[1]).unwrap();
-        row["parts"][0]["text"] = json!("replacement assistant text");
-        // One more counted part, so the new lineage exposes a higher number.
-        row["parts"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"id":"prt_extra","type":"text","text":"added"}));
-        host.rows[1] = row.to_string();
-    }
-    h.f.store.with_conn(|conn|conn.execute_batch("CREATE TRIGGER fail_transition_tags BEFORE UPDATE ON runner_tag_session BEGIN SELECT RAISE(ABORT,'tag catchup cut'); END;")).unwrap();
-    assert_eq!(
-        h.f.call(&owner(), "session.read", json!({}))
-            .await
-            .unwrap_err()
-            .code,
-        "transient"
-    );
-    let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
-    assert_ne!(session.lineage, old_lineage);
-    let pending =
-        h.f.runner
-            .store
-            .read(&h.session_ref(), |tx| {
-                tx.pending_transition(&session.lineage)
-            })
-            .unwrap();
-    assert_eq!(pending.as_deref(), Some(old_lineage.as_str()));
-    assert_eq!(
-        h.f.runner
-            .store
-            .snapshot(&h.session_ref(), |tx| tx.full_entry_snapshot(&old_lineage))
-            .unwrap()
-            .entries
-            .len(),
         2
     );
-    h.f.store
-        .with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_transition_tags"))
-        .unwrap();
-    h.restart();
-    let page = h.read().await;
-    assert_eq!(page["messages"][0]["tags"], before["messages"][0]["tags"]);
-    assert_eq!(
-        page["messages"][1]["message"]["parts"][0]["text"],
-        "replacement assistant text"
-    );
-    assert!(h
-        .f
-        .runner
-        .store
-        .read(&h.session_ref(), |tx| tx
-            .pending_transition(&session.lineage))
-        .unwrap()
-        .is_none());
-    let rows: u64 =
-        h.f.store
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2",
-                    rusqlite::params![h.session_ref(), old_lineage],
-                    |r| r.get(0),
-                )
-            })
-            .unwrap();
-    assert_eq!(rows, 0, "completed transition retained old bodies");
 }

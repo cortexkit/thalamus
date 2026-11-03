@@ -144,6 +144,13 @@ impl Compaction {
             .map_err(|e| e.to_string())
     }
 
+    /// Store a session's empty provider state, as a session whose provider has been
+    /// called holds, for tests of what erasing the session removes.
+    #[cfg(test)]
+    pub fn hold_for_test(&self, session_ref: &str) {
+        self.save(session_ref, &Stored::default()).unwrap();
+    }
+
     /// Erase the session's provider state, raising its history-version floor past
     /// `served`, the newest version its record served.
     pub fn erase(&self, session_ref: &str, served: u64) -> Result<(), String> {

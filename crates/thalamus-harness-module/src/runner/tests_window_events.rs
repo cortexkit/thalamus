@@ -251,7 +251,7 @@ async fn tool_result_landing_confirmed_by_next_batch() {
         .store
         .snapshot(&key(), |tx| tx.entry_catalog(&lineage))
         .unwrap();
-    assert_eq!(entries.end, 3, "a replay appended another reminder");
+    assert_eq!(entries.end, 4, "a replay appended another reminder");
     let media = call(
         &f,
         "session.media_read",
@@ -339,7 +339,7 @@ async fn mismatched_landing_digest_is_outcome_unknown_with_a_named_reason() {
             .snapshot(&key(), |tx| tx.entry_catalog(&lineage))
             .unwrap()
             .end,
-        2
+        3
     );
 }
 
@@ -1155,7 +1155,7 @@ async fn a_partial_user_point_read_never_freezes_the_input_before_its_parts_arri
             .snapshot(&key(), |tx| tx.entry_catalog(&session.lineage))
             .unwrap()
             .end,
-        0
+        1
     );
     f.host.finish_user_rows();
     f.runner.observe(&key()).await;
@@ -1281,7 +1281,7 @@ async fn a_chunkable_two_mib_live_call_is_private_and_replaced_by_its_finished_m
     let complete = call(&f, "run.tool_calls", json!({"run_id":started["run_id"]})).await;
     assert_eq!(complete["calls"][0]["args"], args);
     assert_eq!(complete["calls"][0]["outcome"], "succeeded");
-    assert_eq!(complete["calls"][0]["result_ordinal"], 1);
+    assert_eq!(complete["calls"][0]["result_ordinal"], 2);
     live["info"]["id"] = json!("next-live");
     chunked_message(&f, &bridge, &launch, live, true).await;
     assert_eq!(live_count(), 1);

@@ -124,7 +124,7 @@ fn runner_on(
     clock: &Arc<AtomicU64>,
 ) -> Arc<Runner> {
     let tick = clock.clone();
-    Runner::with_clock(
+    let runner = Runner::with_clock(
         store.clone().clone(),
         crate::high_water::test_handle(&store.clone()),
         ledger.clone(),
@@ -132,7 +132,15 @@ fn runner_on(
         Some(Arc::new(ProviderHandle(provider.clone()))),
         Arc::new(move || tick.load(Ordering::SeqCst)),
     )
-    .unwrap()
+    .unwrap();
+    // Production always attaches compaction state (`wire::start_compaction`): it keeps
+    // each session's history-version floor and is erased with the session.
+    super::test_providers::attach_to_runner(
+        &runner,
+        store,
+        &Arc::new(super::test_providers::Mc::default()),
+    );
+    runner
 }
 
 /// The limits the plugin applies to the next model step, as the window state tells it:
@@ -1282,12 +1290,12 @@ async fn reads_page_host_rows_verbatim_with_their_envelope_and_run_attribution()
         .unwrap();
     f.host.answer(&f.host.only(), "done", Some("call_1"));
     let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
-    let lineage = page["lineage_id"].as_str().unwrap().to_owned();
     let messages = page["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 2);
     let rows = f.host.session(|s| s.rows.clone());
     for (index, message) in messages.iter().enumerate() {
-        assert_eq!(message["ordinal"], index);
+        // Numbering starts at 1.
+        assert_eq!(message["ordinal"], index + 1);
         assert_eq!(
             message["message"].to_string(),
             rows[index],
@@ -1362,8 +1370,9 @@ async fn reads_page_host_rows_verbatim_with_their_envelope_and_run_attribution()
     };
     assert_eq!(error.detail, Some(json!({"field": "view"})));
     let head = f.call(&owner(), "session.head", json!({})).await.unwrap();
-    assert_eq!(head["lineage_id"], lineage);
-    assert_eq!(head["last_ordinal"], 1);
+    assert_eq!(head["history_version"], page["history_version"]);
+    assert_eq!(head["incarnation"], page["incarnation"]);
+    assert_eq!(head["last_ordinal"], 2);
     assert_eq!(
         head["last_run_state"],
         json!({"run_id": first["run_id"], "state": "completed"})
@@ -2042,7 +2051,8 @@ async fn real_opencode1_llm_runner_session() {
     assert_eq!(result["state"], "completed");
     assert!(result["final_message"]["text"].is_string(), "{result}");
     let head = call("session.head", json!({})).await.unwrap();
-    assert_eq!(head["lineage_id"], page["lineage_id"]);
+    assert_eq!(head["history_version"], page["history_version"]);
+    assert_eq!(head["incarnation"], page["incarnation"]);
     let mut stream = runner
         .subscribe(&binding, &json!({"from": "start"}))
         .await

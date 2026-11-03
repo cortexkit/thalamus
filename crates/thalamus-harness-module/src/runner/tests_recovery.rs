@@ -275,7 +275,7 @@ async fn undispatched_call_is_dropped_from_reads_and_every_later_model_view() {
     f.runner.set_compaction(compaction.clone());
     f.runner.recover().await.unwrap();
     let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
-    assert_ne!(page["lineage_id"], before["lineage_id"]);
+    assert_ne!(page["history_version"], before["history_version"]);
     let after_head = f.call(&owner(), "session.head", json!({})).await.unwrap();
     assert!(
         after_head["history_version"].as_u64().unwrap()
@@ -418,7 +418,8 @@ async fn dropping_one_pending_call_preserves_executed_siblings_and_native_part_i
     f.runner.recover().await.unwrap();
     let after = f.call(&owner(), "session.read", json!({})).await.unwrap();
     assert_eq!(after["messages"], page["messages"]);
-    assert_eq!(after["lineage_id"], page["lineage_id"]);
+    assert_eq!(after["history_version"], page["history_version"]);
+    assert_eq!(after["incarnation"], page["incarnation"]);
 }
 
 async fn many_retained_sessions(f: &Fixture) -> Vec<Binding> {
@@ -950,10 +951,10 @@ async fn completed_tool_calls_and_page_cursors_survive_a_crash_seal() {
         )
         .await
         .unwrap();
-    assert_eq!(original_calls["calls"][0]["ordinal"], 2);
-    assert_eq!(original_calls["calls"][1]["ordinal"], 3);
+    assert_eq!(original_calls["calls"][0]["ordinal"], 3);
+    assert_eq!(original_calls["calls"][1]["ordinal"], 4);
     f.store.with_conn(|conn| {
-        conn.execute("UPDATE harness_runner_entry SET written_at=424242 WHERE session_ref=?1 AND lineage=?2 AND ordinal=2", rusqlite::params![key,record.lineage])?;
+        conn.execute("UPDATE harness_runner_entry SET written_at=424242 WHERE session_ref=?1 AND lineage=?2 AND ordinal=3", rusqlite::params![key,record.lineage])?;
         Ok(())
     }).unwrap();
     let mut guard = Some(f.runner.lock(&key).await);
@@ -1006,13 +1007,13 @@ async fn completed_tool_calls_and_page_cursors_survive_a_crash_seal() {
     assert_eq!(after["calls"].as_array().unwrap().len(), 1);
     assert_eq!(after["calls"][0]["tool_call_id"], "completed-b");
     let transcript = f.call(&owner(), "session.read", json!({})).await.unwrap();
-    assert_ne!(transcript["lineage_id"], before["lineage_id"]);
+    assert_ne!(transcript["history_version"], before["history_version"]);
     assert_eq!(transcript["messages"][1]["written_at"], 424242);
     assert!(transcript["messages"]
         .as_array()
         .unwrap()
         .iter()
-        .all(|entry| entry["ordinal"] != 1));
+        .all(|entry| entry["ordinal"] != 2));
     let page = f
         .call(
             &owner(),
@@ -1021,7 +1022,7 @@ async fn completed_tool_calls_and_page_cursors_survive_a_crash_seal() {
         )
         .await
         .unwrap();
-    assert_eq!(page["next_from_ordinal"], 1);
+    assert_eq!(page["next_from_ordinal"], 2);
     let resumed = f
         .call(
             &owner(),
@@ -1030,7 +1031,7 @@ async fn completed_tool_calls_and_page_cursors_survive_a_crash_seal() {
         )
         .await
         .unwrap();
-    assert_eq!(resumed["messages"][0]["ordinal"], 2);
+    assert_eq!(resumed["messages"][0]["ordinal"], 3);
     let (count,distinct): (u64,u64) = f.store.with_conn(|conn|conn.query_row("SELECT COUNT(*),COUNT(DISTINCT native_mid || ':' || position) FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2",rusqlite::params![key,first["run_id"].as_str().unwrap()],|row|Ok((row.get(0)?,row.get(1)?)))).unwrap();
     assert_eq!((count, distinct), (2, 2));
     assert_eq!(
@@ -1084,7 +1085,7 @@ async fn unmappable_tool_call_positions_refuse_lineage_changed_instead_of_an_emp
         )
         .await
         .unwrap_err();
-    assert_eq!(refusal.code, "lineage_changed");
+    assert_eq!(refusal.code, "history_changed");
     let run: RunRecord = f
         .runner
         .store

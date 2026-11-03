@@ -38,13 +38,13 @@ async fn export_reads_from_a_store_copy() {
         async move { runner.dispatch(&binding, body.as_bytes()).await }
     };
     let head = call("session.head", json!({})).await.expect("session.head");
-    let lineage = serde_json::from_str::<Value>(&head).unwrap()["lineage_id"].clone();
-    assert_eq!(
-        lineage,
-        json!(expected),
-        "the copy is on another lineage: {head}"
-    );
     let reference = binding.session_ref().unwrap();
+    let lineage = runner
+        .session(&reference)
+        .unwrap()
+        .expect("the copy holds the session")
+        .lineage;
+    assert_eq!(lineage, expected, "the copy is on another lineage: {head}");
     let catalog = runner
         .store
         .snapshot(&reference, |tx| tx.entry_catalog(&expected))

@@ -492,7 +492,7 @@ async fn tool_calls_preserve_host_args_outcomes_sizes_and_opaque_paging() {
     assert_eq!(page["calls"][0]["name"], "read");
     assert_eq!(page["calls"][0]["outcome"], "succeeded");
     assert_eq!(page["calls"][0]["result_bytes"], 4);
-    assert_eq!(page["calls"][0]["ordinal"], 1);
+    assert_eq!(page["calls"][0]["ordinal"], 2);
     f.restart();
     let next = f
         .call(
@@ -591,11 +591,11 @@ async fn reads_freeze_finished_entries_and_change_lineage_on_host_edits() {
         .call(
             &owner(),
             "session.read",
-            json!({"lineage_id":finished["lineage_id"]}),
+            json!({"from_ordinal": 0, "history_version": finished["history_version"]}),
         )
         .await
         .unwrap_err();
-    assert_eq!(error.code, "lineage_changed");
+    assert_eq!(error.code, "history_changed");
 }
 
 #[tokio::test]
@@ -932,8 +932,8 @@ async fn a_read_page_that_fits_only_unwrapped_drops_its_last_entry() {
     let framed =
         |answer: &str| crate::wire::runner_reply_body(answer).unwrap().len() as u64 + FRAME_HEADER;
     let max = 3 * 1024 * 1024;
-    let a = read_text(&f, json!({"from_ordinal": 1, "limit": 1, "max_bytes": max})).await;
-    let b = read_text(&f, json!({"from_ordinal": 2, "limit": 1, "max_bytes": max})).await;
+    let a = read_text(&f, json!({"from_ordinal": 2, "limit": 1, "max_bytes": max})).await;
+    let b = read_text(&f, json!({"from_ordinal": 3, "limit": 1, "max_bytes": max})).await;
     let mid =
         |text: &str| serde_json::from_str::<Value>(text).unwrap()["messages"][0]["mid"].clone();
     assert_eq!((mid(&a), mid(&b)), (json!("big_a"), json!("big_b")));
@@ -941,7 +941,7 @@ async fn a_read_page_that_fits_only_unwrapped_drops_its_last_entry() {
     // measured before wrapping would serve them on one page; wrapped, they do not fit.
     assert!((a.len() + b.len()) as u64 + FRAME_HEADER < FRAME_LIMIT);
     assert!(framed(&a) + framed(&b) > FRAME_LIMIT + 1024);
-    let both = read_text(&f, json!({"from_ordinal": 1, "limit": 2, "max_bytes": max})).await;
+    let both = read_text(&f, json!({"from_ordinal": 2, "limit": 2, "max_bytes": max})).await;
     assert!(framed(&both) <= FRAME_LIMIT);
     let page: Value = serde_json::from_str(&both).unwrap();
     assert_eq!(
@@ -950,7 +950,7 @@ async fn a_read_page_that_fits_only_unwrapped_drops_its_last_entry() {
         "the page did not shrink"
     );
     assert_eq!(page["messages"][0]["mid"], "big_a");
-    assert_eq!(page["next_from_ordinal"], 2);
+    assert_eq!(page["next_from_ordinal"], 3);
     // The dropped entry is served on the next page, alone, within the frame.
     assert!(framed(&b) <= FRAME_LIMIT);
 }

@@ -43,15 +43,13 @@ fn mirror(h: &Hosted) -> (crate::bridge::shim::Journal, String) {
     (journal, native)
 }
 
-/// Whether the store still holds the session's compaction records: its engine state
-/// (notices and views hang off it) or its tag anchor. Tag numbers are computed, so no
-/// part's text is kept beside them; erasure removes these records with the content.
+/// Whether the store still holds the session's compaction records: its provider state,
+/// which holds views and pending notices. Erasure removes them with the content.
 fn compaction_held(h: &Hosted) -> bool {
     h.f.store
         .with_read(|conn| {
             conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM runner_compaction_state WHERE session=?1) \
-                 OR EXISTS(SELECT 1 FROM runner_tag_anchor WHERE session_id=?1)",
+                "SELECT EXISTS(SELECT 1 FROM runner_compaction_session WHERE session_ref=?1)",
                 [h.session_ref()],
                 |r| r.get(0),
             )
@@ -59,13 +57,23 @@ fn compaction_held(h: &Hosted) -> bool {
         .unwrap()
 }
 
+/// Give the session the provider state a session whose provider has been called holds.
+fn hold_compaction(h: &Hosted) {
+    h.f.runner
+        .compaction()
+        .expect("the test runner has compaction")
+        .sessions
+        .hold_for_test(&h.session_ref());
+}
+
 #[tokio::test]
 async fn expiry_retries_failed_compaction_transaction_after_host_deleted() {
     let mut h = hosted();
     h.admit().await;
     h.read().await;
+    hold_compaction(&h);
     assert!(compaction_held(&h));
-    sql(&h, "CREATE TRIGGER fail_cleanup BEFORE DELETE ON runner_compaction_state BEGIN SELECT RAISE(ABORT,'busy compaction store'); END;");
+    sql(&h, "CREATE TRIGGER fail_cleanup BEFORE DELETE ON runner_compaction_session BEGIN SELECT RAISE(ABORT,'busy compaction store'); END;");
     let session = h.f.runner.session(&h.session_ref()).unwrap().unwrap();
     h.f.runner.expire(&h.session_ref(), session).await.unwrap();
     assert!(h.f.host.session(|s| s.deleted && s.rows.is_empty()));
@@ -108,6 +116,7 @@ async fn expiry_retries_native_deletion_from_tombstone() {
     let mut h = hosted();
     h.admit().await;
     h.read().await;
+    hold_compaction(&h);
     assert!(compaction_held(&h));
     let (journal, native) = mirror(&h);
     *h.f.host.fail_next_delete.lock().unwrap() = true;
@@ -130,6 +139,7 @@ async fn cleanup_replays_each_component_after_receipt_commit_failure() {
         let mut h = hosted();
         h.admit().await;
         h.read().await;
+        hold_compaction(&h);
         assert!(compaction_held(&h));
         let (journal, native) = mirror(&h);
         sql(&h, &format!("CREATE TRIGGER fail_receipt BEFORE UPDATE ON harness_runner_cleanup WHEN NEW.{component}=0 BEGIN SELECT RAISE(ABORT,'lost cleanup receipt'); END;"));
@@ -227,6 +237,7 @@ async fn erasing_a_session_removes_module_and_native_conversation_copies() {
     let h = hosted();
     h.admit().await;
     h.read().await;
+    hold_compaction(&h);
     assert!(compaction_held(&h));
     let (journal, native) = mirror(&h);
     let descriptor_records = || {
@@ -343,18 +354,14 @@ async fn assert_landing_and_setup_erased(explicit: bool) {
         .baseline
         .session_capabilities
         .insert("text".into(), json!("PRIVATE_CONFIG"));
-    session
-        .compaction
-        .as_mut()
-        .unwrap()
-        .params
-        .insert("text".into(), json!("PRIVATE_CONFIG"));
-    session
-        .compaction
-        .as_mut()
-        .unwrap()
-        .composition
-        .insert("text".into(), json!("PRIVATE_CONFIG"));
+    // A frozen compaction item carries the plan's provider parameters and composition.
+    session.compaction = Some(
+        serde_json::from_value(json!({
+            "provider": "magic-context", "preset": "long-session",
+            "params": {"text": "PRIVATE_CONFIG"}, "composition": {"text": "PRIVATE_CONFIG"}
+        }))
+        .unwrap(),
+    );
     h.f.runner
         .store
         .write(&key, |tx| {
