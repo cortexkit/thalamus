@@ -1,7 +1,7 @@
 //! Turn events for session-events v1 (`turn_started`, `turn_ended`), from the runner's
 //! own run records: a run starting is a turn starting, and its end is the turn's end with
 //! the run's outcome. The runner's record is definite, so every event is published as a
-//! strong fact. A session on a harness v1 has no name for publishes nothing.
+//! strong fact. A session whose harness has no v1 wire value publishes no turn events.
 use super::SessionRecord;
 use crate::session_events::Notice;
 use serde_json::Value;
@@ -74,8 +74,8 @@ pub(super) fn notices(
 /// queues a handful of events, far fewer than this.
 const EVENTS_PER_WRITE: u64 = 4096;
 
-/// The session's scope as v1 names it: owner, reference and epoch. A scope v1 can't
-/// name leaves the event unscoped.
+/// The session's scope as v1 names it: owner, reference and epoch. When v1 can't
+/// represent the session's scope (its owner isn't a module), the event is unscoped.
 fn scope(session: &SessionRecord) -> Option<contract::Scope> {
     let scope = session.launch.scope.as_ref()?;
     let subc_protocol::Principal::Reserved { module_id } = &scope.owner else {

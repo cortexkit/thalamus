@@ -144,8 +144,8 @@ impl Harness {
             HarnessIdentity::Pi => Some(Self::Pi),
             HarnessIdentity::ClaudeCode => Some(Self::ClaudeCode),
             HarnessIdentity::Codex => Some(Self::Codex),
-            // OMP has no v1 wire value. Its events wait until its readers agree to one,
-            // as Cerebellum and Basal did for `opencode2`.
+            // OMP has no v1 wire value. Its events wait until the readers of v1 events
+            // agree to accept one.
             HarnessIdentity::Omp => None,
         }
     }
