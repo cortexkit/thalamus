@@ -31,9 +31,10 @@ pub struct State {
 pub type Shared = Arc<(Mutex<State>, Condvar)>;
 
 impl State {
-    /// Whether the script installed for scripted model `model` reports usage.
-    pub fn reports_usage(&self, model: &str) -> bool {
-        self.scripts.get(model).is_some_and(reports_usage)
+    /// Whether the script installed for scripted model `model` runs on the Anthropic
+    /// protocol ([`uses_anthropic_protocol`]).
+    pub fn uses_anthropic_protocol(&self, model: &str) -> bool {
+        self.scripts.get(model).is_some_and(uses_anthropic_protocol)
     }
 }
 
@@ -206,16 +207,25 @@ pub fn chunks(turn: &ScriptedTurn, cut: bool) -> Vec<Value> {
     chunks
 }
 
-/// Whether the script reports usage or a finish reason on any turn. Such a session runs
-/// on the Anthropic-protocol provider ([`anthropic_events`]): OpenAI-compatible usage
-/// has no cache-write count (`@ai-sdk/openai-compatible` leaves `cacheWrite`
-/// undefined), so only the Anthropic protocol carries every scripted count to
-/// OpenCode, and the subject declares that protocol as its finish-reason source.
-pub fn reports_usage(script: &Script) -> bool {
-    script
-        .turns
-        .iter()
-        .any(|turn| turn.usage.is_some() || turn.finish_reason.is_some())
+/// Whether the script runs on the Anthropic-protocol provider ([`anthropic_events`]):
+/// when any turn reports usage or a finish reason, or holds two text parts.
+/// OpenAI-compatible usage has no cache-write count (`@ai-sdk/openai-compatible` leaves
+/// `cacheWrite` undefined), so only the Anthropic protocol carries every scripted count
+/// to OpenCode, and the subject declares that protocol as its finish-reason source. And
+/// an OpenAI-compatible stream carries a turn's text as one `content` field with no
+/// block boundaries, so OpenCode stores two scripted text parts as one; the Anthropic
+/// protocol sends each as its own content block, which OpenCode keeps as its own part.
+pub fn uses_anthropic_protocol(script: &Script) -> bool {
+    script.turns.iter().any(|turn| {
+        turn.usage.is_some()
+            || turn.finish_reason.is_some()
+            || turn
+                .parts
+                .iter()
+                .filter(|part| matches!(part, ScriptedPart::Text(_)))
+                .count()
+                > 1
+    })
 }
 
 /// The turn's Anthropic `stop_reason`: the length limit when the answer was cut at its
@@ -584,9 +594,18 @@ fn anthropic_codec_reports_every_scripted_count_and_keeps_part_order() {
     assert_eq!(events[5].1["delta"]["partial_json"], "{\"x\":\"é\"}");
     assert_eq!(events[7].1["usage"]["output_tokens"], 13);
     assert_eq!(events[7].1["delta"]["stop_reason"], "tool_use");
-    assert!(reports_usage(&Script { turns: vec![turn] }));
-    assert!(!reports_usage(&Script {
+    assert!(uses_anthropic_protocol(&Script { turns: vec![turn] }));
+    assert!(!uses_anthropic_protocol(&Script {
         turns: vec![ScriptedTurn::new(vec![])]
+    }));
+    assert!(!uses_anthropic_protocol(&Script {
+        turns: vec![ScriptedTurn::new(vec![ScriptedPart::Text("one".into())])]
+    }));
+    assert!(uses_anthropic_protocol(&Script {
+        turns: vec![ScriptedTurn::new(vec![
+            ScriptedPart::Text("one".into()),
+            ScriptedPart::Text("two".into()),
+        ])]
     }));
 }
 

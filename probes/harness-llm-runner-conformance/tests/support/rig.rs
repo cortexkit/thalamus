@@ -198,7 +198,7 @@ pub struct Subject {
 }
 
 /// The OpenCode provider that reaches the loopback model over the Anthropic Messages
-/// protocol, for sessions whose script reports usage (`model::reports_usage`).
+/// protocol, for sessions whose script needs it (`model::uses_anthropic_protocol`).
 const ANTHROPIC_PROVIDER: &str = "conformance-anthropic";
 
 /// The plan that admits a user-command session.
@@ -927,10 +927,18 @@ impl LlmRunnerSubject for Subject {
     fn send_fields(&self, session: &str, first: bool) -> Map<String, Value> {
         if first {
             let plan = self.plan();
-            // A session whose script reports usage runs on the Anthropic-protocol
-            // provider, the one protocol that carries every scripted count.
+            // A session whose script reports usage, or writes two text parts in one
+            // turn, runs on the Anthropic-protocol provider; see
+            // `model::uses_anthropic_protocol`.
             let model = self.model(session);
-            let provider = if self.model.shared.0.lock().unwrap().reports_usage(&model) {
+            let provider = if self
+                .model
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .uses_anthropic_protocol(&model)
+            {
                 ANTHROPIC_PROVIDER
             } else {
                 "conformance"
