@@ -1,0 +1,335 @@
+//! OpenCode 2's stored messages as contract entries.
+//!
+//! Rule ids such as W4.2 name rules of the compaction contract; the `neutral` module's doc
+//! says where they are defined.
+//!
+//! A row is the message as OpenCode 2 decodes it from its `session_message` table: `id`,
+//! `type`, `time.created`, the type's own fields, and for an assistant row its `content`
+//! with the `session_part` rows joined in ordinal order (`SessionHistory.withParts`).
+//! Rows come in `seq` order.
+//!
+//! Which rows are entries, and which of their parts the model sees, follow OpenCode
+//! 2.2.3's model-message conversion (`packages/core/src/session/runner/to-llm-message.ts`)
+//! and the contract's OpenCode 2 row of W4.2:
+//!
+//! - Entries: `user`, `synthetic`, `skill`, `system` and `assistant` rows;
+//!   `location-switched` and a foreground `shell` row, each one text part; and a
+//!   `model-switched` row with no parts, since whether OpenCode renders it depends on the
+//!   request's model.
+//! - Not entries: `compaction` rows (the host's markers), and `idle`, `agent-switched`
+//!   and background `shell` rows, which OpenCode never renders.
+//! - A user row's skills, text and files are its parts in that order. A `text/plain` or
+//!   directory file is sent as text, an image or PDF as media, any other file not at all.
+//! - An assistant row's text, reasoning and tool items are its parts. A text item stored
+//!   empty is not a part (it carries nothing). A dead step, with no content, is an entry
+//!   with no parts.
+//!
+//! Part ids: a user row's parts are `skill:<i>`, `text` and `file:<i>`; an assistant
+//! row's are the item's position in its content. Content order never changes once the
+//! row is written, so the ids are stable.
+
+use cortexkit_role_compaction::part::{
+    Attachment, AttachmentItem, FileMedia, OutputFormat, Part, PartBody, Seal, ToolPart,
+    ToolStatus, Transport,
+};
+use cortexkit_role_compaction::read::{Entry, Role, StepUsage};
+use serde_json::Value;
+
+use super::{Known, Unreadable};
+
+/// The text OpenCode sends for a `location-switched` row, after the new directory.
+const LOCATION_PREFIX: &str = "The working directory has been changed to ";
+
+/// Map `rows`, a session's rows in `seq` order, to entries. The first entry takes ordinal
+/// `first_ordinal`. Parts carry no numbers yet: numbering needs the latest marker's cut
+/// ([`super::number`]).
+pub fn entries(rows: &[Value], first_ordinal: u64, known: &Known) -> Result<Vec<Entry>, Unreadable> {
+    let mut out = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        let id = row["id"].as_str().ok_or_else(|| Unreadable {
+            message: format!("#{index}"),
+            reason: "message has no id",
+        })?;
+        let unreadable = |reason| Unreadable {
+            message: id.to_owned(),
+            reason,
+        };
+        let Some(kind) = row["type"].as_str() else {
+            return Err(unreadable("message has no type"));
+        };
+        let (role, parts) = match kind {
+            "compaction" | "idle" | "agent-switched" => continue,
+            "shell" if row["metadata"]["background"] == true => continue,
+            "user" => (Role::User, user_parts(row)),
+            "synthetic" | "skill" => (Role::User, text_part("text", row["text"].as_str())),
+            "system" => (Role::System, text_part("text", row["text"].as_str())),
+            "location-switched" => {
+                let directory = row["location"]["directory"]
+                    .as_str()
+                    .ok_or_else(|| unreadable("location switch has no directory"))?;
+                (
+                    Role::User,
+                    text_part("text", Some(&format!("{LOCATION_PREFIX}{directory}."))),
+                )
+            }
+            "shell" => (Role::User, text_part("text", Some(&shell_text(row)))),
+            "model-switched" => (Role::User, Vec::new()),
+            "assistant" => (Role::Assistant, assistant_parts(row, known)),
+            _ => return Err(unreadable("message type this runner doesn't know")),
+        };
+        let written_at = row["time"]["created"]
+            .as_u64()
+            .ok_or_else(|| unreadable("message has no creation time"))?;
+        let mut entry = Entry::new(first_ordinal + out.len() as u64, id, role, written_at, parts);
+        match kind {
+            "user" | "synthetic" => {
+                if let Some(notice) = known.notices.get(id) {
+                    entry = entry.with_notice(notice.clone());
+                }
+            }
+            "assistant" => {
+                if let Some(usage) = usage(&row["tokens"]) {
+                    entry = entry.with_usage(usage);
+                }
+                if let Some(view) = known.generated_under.get(id) {
+                    entry = entry.with_generated_under(view.clone());
+                }
+            }
+            _ => {}
+        }
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+/// One text part with id `id`, or none when the text is absent or empty.
+fn text_part(id: &str, text: Option<&str>) -> Vec<Part> {
+    match text {
+        Some(text) if !text.is_empty() => vec![Part::new(id, PartBody::Text { text: text.to_owned() })],
+        _ => Vec::new(),
+    }
+}
+
+/// The user text OpenCode sends for a foreground shell row.
+fn shell_text(row: &Value) -> String {
+    format!(
+        "The following shell command was executed by the user:\n\nCommand:\n{}\n\nOutput:\n{}",
+        row["command"].as_str().unwrap_or_default(),
+        row["output"]["output"].as_str().unwrap_or_default()
+    )
+}
+
+fn user_parts(row: &Value) -> Vec<Part> {
+    let mut out = Vec::new();
+    for (index, skill) in array(&row["skills"]).iter().enumerate() {
+        if let Some(text) = skill["text"].as_str() {
+            out.push(Part::new(format!("skill:{index}"), PartBody::Text { text: text.to_owned() }));
+        }
+    }
+    out.extend(text_part("text", row["text"].as_str()));
+    for (index, file) in array(&row["files"]).iter().enumerate() {
+        let mime = file["mime"].as_str().unwrap_or_default();
+        let body = match mime {
+            "text/plain" | "application/x-directory" => PartBody::Text {
+                text: attachment_text(file),
+            },
+            _ if mime.starts_with("image/") || mime == "application/pdf" => {
+                PartBody::File(media(file))
+            }
+            _ => continue,
+        };
+        out.push(Part::new(format!("file:{index}"), body));
+    }
+    out
+}
+
+/// The text OpenCode sends for a text or directory attachment (`textAttachment` and
+/// `directoryAttachment` in `to-llm-message.ts`).
+fn attachment_text(file: &Value) -> String {
+    let directory = file["mime"] == "application/x-directory";
+    let uri = file["source"]["uri"].as_str();
+    let name = file["name"].as_str();
+    let data = file["data"].as_str().unwrap_or_default();
+    let mut lines = vec![if directory {
+        format!(
+            "Attached directory: {}",
+            name.or(uri).unwrap_or("directory")
+        )
+    } else {
+        format!(
+            "Attached file: {}",
+            name.or(uri).unwrap_or("inline attachment")
+        )
+    }];
+    if let Some(description) = file["description"].as_str() {
+        lines.push(format!("Description: {description}"));
+    }
+    if !(directory && data.is_empty()) {
+        lines.push(String::new());
+        lines.push(decode_base64_text(data));
+    }
+    format!("\n\n{}", lines.join("\n"))
+}
+
+fn decode_base64_text(data: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
+}
+
+fn media(file: &Value) -> FileMedia {
+    let data = file["data"].as_str().unwrap_or_default();
+    let inline = file["source"]["type"] == "inline" || !data.is_empty();
+    let size = inline.then(|| (data.len() as u64 / 4) * 3 - padding(data));
+    let mut media = FileMedia::inline(file["mime"].as_str().unwrap_or_default(), size);
+    media.name = file["name"].as_str().map(str::to_owned);
+    if !inline {
+        media.transport = Transport::Reference;
+    }
+    media
+}
+
+fn padding(base64: &str) -> u64 {
+    base64.bytes().rev().take_while(|&b| b == b'=').count() as u64
+}
+
+fn assistant_parts(row: &Value, known: &Known) -> Vec<Part> {
+    let mut out = Vec::new();
+    for (index, item) in array(&row["content"]).iter().enumerate() {
+        let body = match item["type"].as_str() {
+            // A reply is mapped cleaned of tag notation (contract W4.6). A text item
+            // stored empty carries nothing and takes no number.
+            Some("text") => {
+                let text = item["text"].as_str().unwrap_or_default();
+                if text.is_empty() {
+                    continue;
+                }
+                PartBody::Text {
+                    text: cortexkit_compaction_view::clean::clean_reply(text).text,
+                }
+            }
+            Some("reasoning") => {
+                let text = item["text"].as_str().unwrap_or_default();
+                PartBody::Reasoning {
+                    text: (!text.is_empty()).then(|| text.to_owned()),
+                    text_bytes: Some(text.len() as u64),
+                }
+            }
+            Some("tool") => PartBody::Tool(tool(item, known)),
+            _ => continue,
+        };
+        out.push(Part::new(index.to_string(), body).with_seal(seal(&item["native"])));
+    }
+    out
+}
+
+/// What the model provider checks when the part is sent back (contract W4.3). OpenCode 2
+/// keeps the provider's replay data in `native`: Anthropic's thinking `signature` or
+/// `redactedData` and Gemini's `thoughtSignature` bind the part to the history before it;
+/// OpenAI's `reasoningEncryptedContent` does not.
+fn seal(native: &Value) -> Seal {
+    if !native["signature"].is_null()
+        || !native["redactedData"].is_null()
+        || !native["thoughtSignature"].is_null()
+    {
+        Seal::Signed
+    } else if !native["reasoningEncryptedContent"].is_null() {
+        Seal::Encrypted
+    } else {
+        Seal::None
+    }
+}
+
+fn tool(item: &Value, known: &Known) -> ToolPart {
+    let state = &item["state"];
+    let call_id = item["id"].as_str().unwrap_or_default().to_owned();
+    let content = array(&state["content"]);
+    let (status, output) = match state["status"].as_str() {
+        Some("completed") => (ToolStatus::Completed, Some(content_text(content))),
+        Some("error") => (ToolStatus::Error, Some(error_text(&state["error"]))),
+        // Streaming or running: the call has no result yet.
+        _ => (ToolStatus::Running, None),
+    };
+    // A streaming call's input is still JSON text; OpenCode sends it parsed when it parses.
+    let input = match &state["input"] {
+        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| state["input"].clone()),
+        input => input.clone(),
+    };
+    let mut part = ToolPart::new(call_id.clone(), item["name"].as_str().unwrap_or_default(), input, status)
+        .with_provider_executed(item["executed"] == true)
+        .with_attachments(attachments(content))
+        .with_delivered(known.delivered.get(&call_id).cloned().unwrap_or_default());
+    if let Some(output) = output {
+        part = part
+            .with_output_bytes(output.len() as u64)
+            .with_output(output)
+            .with_output_format(OutputFormat::Text);
+    }
+    part
+}
+
+/// A result's text: its text blocks, joined in order.
+fn content_text(content: &[Value]) -> String {
+    content
+        .iter()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A failed call's error text: its message, or the error as stored.
+fn error_text(error: &Value) -> String {
+    error["message"]
+        .as_str()
+        .or_else(|| error.as_str())
+        .map_or_else(|| error.to_string(), str::to_owned)
+}
+
+/// A result's media blocks, which the model is sent beside its text.
+fn attachments(content: &[Value]) -> Vec<Attachment> {
+    content
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| block["type"] != "text")
+        .map(|(index, block)| {
+            let mime = block["mime"]
+                .as_str()
+                .or_else(|| block["mediaType"].as_str())
+                .unwrap_or_default();
+            Attachment::new(
+                index.to_string(),
+                AttachmentItem::File(FileMedia::inline(mime, None)),
+            )
+        })
+        .collect()
+}
+
+/// The counts OpenCode stored for an assistant step. It stores 0 for a count the provider
+/// didn't report, so a 0 is left out as unknown (contract W3.7).
+fn usage(tokens: &Value) -> Option<StepUsage> {
+    let read = |value: &Value| value.as_u64().unwrap_or(0);
+    let known = |n: u64| Some(n).filter(|&n| n > 0);
+    let (input, cache_read, cache_write) = (
+        read(&tokens["input"]),
+        read(&tokens["cache"]["read"]),
+        read(&tokens["cache"]["write"]),
+    );
+    let (output, reasoning) = (read(&tokens["output"]), read(&tokens["reasoning"]));
+    let mut usage = StepUsage::new();
+    usage.prompt_tokens = known(input + cache_read + cache_write);
+    usage.cache_read_tokens = known(cache_read);
+    usage.cache_write_tokens = known(cache_write);
+    usage.output_tokens = known(output + reasoning);
+    usage.reasoning_tokens = known(reasoning);
+    (usage != StepUsage::default()).then_some(usage)
+}
+
+fn array(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}
+
+#[cfg(test)]
+mod tests;
