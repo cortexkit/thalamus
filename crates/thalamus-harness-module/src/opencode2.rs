@@ -613,6 +613,9 @@ impl Host for Opencode2Host {
         _stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value> {
         let client = self.client().await?;
+        // A session started for a head (`harness.host_start`) keeps the id its owner
+        // chose; any other gets one derived from its launch, so a retried launch finds it.
+        // Either way a session the server doesn't hold yet is created under that id.
         let native = launch
             .native_id
             .clone()
@@ -622,12 +625,6 @@ impl Host for Opencode2Host {
             .await
             .map_err(|error| refusal("host_unavailable", error))?;
         if existing.is_none() {
-            if launch.native_id.is_some() {
-                return Err(refusal(
-                    "session_gone",
-                    "the OpenCode 2 server holds no session by this id",
-                ));
-            }
             client
                 .create_session(
                     &native.0,

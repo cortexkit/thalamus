@@ -513,3 +513,72 @@ async fn real_opencode2_session_renders_its_compaction_view() {
     }
     rig.running.shutdown().await;
 }
+
+/// How core starts a fresh head: `harness.host_start` applies the plan under the session
+/// id core chose, creating that session on the shared server with no message and no run;
+/// `session.adopt` confirms the plan; the first turn is a later plain send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_head_starts_without_a_turn_and_takes_its_first_send() {
+    let rig = Rig::start("real-opencode2-host-start").await;
+    let binding = rig.binding("ses_corechosenhead0001");
+    let head_plan = plan(&["prefrontal-core"]);
+    let started = rig
+        .call(
+            &binding,
+            "harness.host_start",
+            json!({"send_id": "start-1", "plan": head_plan, "model": model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    let head = rig.call(&binding, "session.head", json!({})).await;
+    assert_eq!(head["active_run"], Value::Null, "{head}");
+    let read = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 20}),
+        )
+        .await;
+    assert_eq!(
+        read["messages"],
+        json!([]),
+        "a started head holds no message: {read}"
+    );
+    let adopted = rig
+        .call(
+            &binding,
+            "session.adopt",
+            json!({"send_id": "adopt-1", "plan": head_plan}),
+        )
+        .await;
+    assert_eq!(
+        adopted["applied_plan_digest"], started["applied_plan_digest"],
+        "{adopted}"
+    );
+    assert!(
+        rig.captures().is_empty(),
+        "the model was called before the first send"
+    );
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First words from the person.", "send_id": "first"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let read = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 20}),
+        )
+        .await;
+    assert!(
+        read["messages"][0]["message"]
+            .to_string()
+            .contains("First words from the person."),
+        "{read}"
+    );
+    rig.running.shutdown().await;
+}
