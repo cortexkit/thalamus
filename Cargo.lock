@@ -2368,6 +2368,7 @@ dependencies = [
  "cortexkit-project-identity",
  "cortexkit-role-agent-data",
  "cortexkit-role-compaction",
+ "cortexkit-role-llm-runner 0.7.48",
  "cortexkit-role-llm-runner 0.8.0",
  "cortexkit-role-routing",
  "cortexkit-role-step-transform-provider",
