@@ -201,16 +201,6 @@ pub const GROUPS: &[&str] = &[
     groups::RUN_USAGE,
     groups::TURN_DIRECTIVES,
     groups::INTERRUPT_REASON,
-    groups::TAGS,
-    groups::COMPACTION,
-    // A Setup checkpoint anchors numbering at its cut message (`apply_setup`), so a
-    // session moved in from standalone Magic Context keeps its tag numbers.
-    groups::TAG_CHECKPOINT,
-    // A moved session's lineage starts at its certified message count, from the move's
-    // marker key or its Setup checkpoint; native marker keys carry `message_count` and
-    // `head_cut` beside the tag checkpoint, and
-    // uncounted rows (llm-runner §4.8) are never served.
-    groups::MESSAGE_CHECKPOINT,
     groups::USER_COMMANDS,
     groups::ATTACHMENTS,
     groups::ADOPT,
@@ -252,6 +242,7 @@ pub const OPS: &[&str] = &[
     ops::ROLE_DESCRIBE,
     ops::SESSION_BASELINE,
     ops::SESSION_SEND,
+    ops::SESSION_SEND_STATUS,
     ops::SEND_STATUS,
     ops::SESSION_READ,
     ops::SESSION_HISTORY,
@@ -262,7 +253,6 @@ pub const OPS: &[&str] = &[
     ops::SESSION_RETRACT,
     ops::SESSION_SUBSCRIBE,
     ops::RUN_TOOL_CALLS,
-    ops::SESSION_RESOLVE,
     ops::SESSION_USER_COMMAND,
     ops::SESSION_USER_COMMAND_STATUS,
     ops::SESSION_UPLOAD_BEGIN,
@@ -308,14 +298,6 @@ pub const GROUPS_PI: &[&str] = &[
     // A steer joins the running turn: Pi takes it as a delivery its extension claims
     // and hands to Pi's model loop as a steer.
     groups::STEER,
-    // Each part's tag, as the extension renders it to the model and session.read serves it.
-    groups::TAGS,
-    // The provider's view is rendered at each step, and its cut becomes a native Pi
-    // compaction entry Pi itself appends at a turn's end; the entry's checkpoint records
-    // the messages and tags it covered.
-    groups::COMPACTION,
-    groups::TAG_CHECKPOINT,
-    groups::MESSAGE_CHECKPOINT,
     // A run is cancelled by pushing an interrupt the extension applies by aborting Pi's
     // turn, by its owner or by a sender the plan names with `interrupt` (an app's Stop).
     groups::RUN_CANCEL,
@@ -343,6 +325,7 @@ pub const OPS_PI: &[&str] = &[
     ops::SESSION_BASELINE,
     ops::SESSION_ADOPT,
     ops::SESSION_SEND,
+    ops::SESSION_SEND_STATUS,
     ops::SEND_STATUS,
     ops::RUN_STATUS,
     ops::RUN_RESULT,
@@ -350,7 +333,6 @@ pub const OPS_PI: &[&str] = &[
     ops::SESSION_HEAD,
     ops::SESSION_HISTORY,
     ops::SESSION_SUBSCRIBE,
-    ops::SESSION_RESOLVE,
     ops::RUN_CANCEL,
     ops::SESSION_REFRESH,
     ops::SESSION_REFRESH_POLICY,
@@ -1315,7 +1297,10 @@ impl Runner {
             ops::SESSION_OUTPUT_REFS | ops::SESSION_OUTPUT_REF_READ => {
                 text(self.output_refs(binding, method, &params)?)
             }
-            ops::SEND_STATUS => text(self.send_status(binding, &params).await?),
+            // `send.status` is the older name, served until the contract's next break.
+            ops::SESSION_SEND_STATUS | ops::SEND_STATUS => {
+                text(self.send_status(binding, &params).await?)
+            }
             ops::SESSION_ADOPT if GROUPS.contains(&groups::ADOPT) => {
                 text(self.adopt(binding, &params).await?)
             }
@@ -1327,7 +1312,6 @@ impl Runner {
             ops::SESSION_HEAD => text(self.head(binding, &params).await?),
             ops::SESSION_READ => self.read(binding, &params).await,
             ops::SESSION_HISTORY => self.history(binding, &params).await,
-            ops::SESSION_RESOLVE => text(self.resolve(binding, &params).await?),
             HOST_START_EXTENSION => text(self.host_start(binding, &params).await?),
             ops::SESSION_REFRESH => text(self.refresh(binding, &params).await.inspect_err(
                 |refusal| {

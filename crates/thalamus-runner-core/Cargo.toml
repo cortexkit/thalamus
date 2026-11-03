@@ -15,7 +15,9 @@ serde = { workspace = true }
 sha2 = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 cortexkit-role-compaction-provider = { workspace = true }
-cortexkit-role-llm-runner = { workspace = true }
+# Stays on the 0.7 runner contract until this crate moves to the new compaction
+# contract on its own; the harness module is on 0.8.
+cortexkit-role-llm-runner = "=0.7.48"
 # Media payloads arrive base64-encoded; descriptor references hash the decoded bytes.
 base64 = "0.22"
 # Tag numbers and notice sequence numbers are counted on the store's high-water clock
@@ -25,7 +27,7 @@ thalamus-high-water = { path = "../thalamus-high-water" }
 
 [dev-dependencies]
 # The published descriptor vectors, checked by the shared intake/read split.
-cortexkit-role-llm-runner = { workspace = true, features = ["test-vectors"] }
+cortexkit-role-llm-runner = { version = "=0.7.48", features = ["test-vectors"] }
 thalamus-high-water = { path = "../thalamus-high-water", features = ["test-support"] }
 # raw_value lets the shared admission-tag vector test find each target string's
 # exact byte offsets in the source message, as the gateway's splice does.
