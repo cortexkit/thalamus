@@ -792,7 +792,7 @@ async fn real_opencode2_session_survives_a_module_restart() {
         .captures()
         .iter()
         .filter(|request| request.to_string().contains("TOOL_TURN after the restart."))
-        .flat_map(|request| offered(request))
+        .flat_map(offered)
         .collect::<Vec<_>>();
     assert!(offered.iter().any(|name| name == "bash"), "{offered:?}");
     rig.running.shutdown().await;
