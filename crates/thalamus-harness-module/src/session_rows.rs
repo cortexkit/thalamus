@@ -107,8 +107,8 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
 }
 
 /// The list's line for each of a Pi branch's `rows`, root to leaf: message, custom
-/// message and branch summary entries are numbered from 1 in order, by the rule the
-/// runner stores a Pi head's entries with.
+/// message and branch summary entries are numbered from 1 in order, the rule the runner
+/// numbers a hosted Pi session's entries by.
 fn pi_lines(rows: &[Value]) -> Vec<Value> {
     let mut number = 0u64;
     rows.iter()
@@ -130,8 +130,9 @@ fn pi_lines(rows: &[Value]) -> Vec<Value> {
 }
 
 /// The `--head` line for a Pi branch's `rows`, root to leaf: the cursor of its newest
-/// entry, mapped and numbered as the runner maps a session no module has sent to yet,
-/// and the model of its newest model change with that model's provider rules.
+/// entry, mapped and numbered as the runner maps a session it has just taken over (no
+/// tool-result deliveries or attributed replies of its own yet), and the model of its
+/// newest model change with that model's provider rules.
 fn pi_head(rows: &[Value]) -> Result<Value, String> {
     let mut entries = crate::neutral::pi::entries(rows, 1, &crate::neutral::Known::default())
         .map_err(|unreadable| {
@@ -197,7 +198,7 @@ fn lines(rows: &[Value]) -> Vec<Value> {
 /// the server offers in the session's folder and the session's `rows`, oldest first: its
 /// model, that model's context window, the reserve the runner keeps for the reply (as
 /// Setup reports it), the provider rules, and the cursor of its newest entry. The entries
-/// are mapped and numbered as the runner maps a session no module has sent to yet, so
+/// are mapped and numbered as the runner maps a session it has just taken over, so
 /// the checksum is the one the runner checks when it installs a compaction provider's
 /// first view of the moved session (the view names the newest entry it covers).
 fn head(info: &Value, models: &[Value], rows: &[Value]) -> Result<Value, String> {

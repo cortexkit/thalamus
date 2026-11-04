@@ -317,7 +317,8 @@ struct PiJournal {
     journal: Mutex<thalamus_harness_pi::content::Journal>,
 }
 
-/// A reader of Pi session `session`'s journal `file`, as the runner reads a Pi head's.
+/// A reader of Pi session `session`'s journal `file`: the same reader the runner opens
+/// for a Pi session it hosts, so a copy read offline gives the same entries.
 pub(crate) fn pi_journal(file: &std::path::Path, session: &str) -> Arc<dyn HarnessContent> {
     Arc::new(PiJournal {
         journal: Mutex::new(thalamus_harness_pi::content::Journal::new(file, session)),

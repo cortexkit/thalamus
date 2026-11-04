@@ -193,8 +193,9 @@ impl Runner {
             .read(session_ref, |tx| tx.delivered_messages())
             .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
         known.notices = notice_origins(owner, delivered);
-        // Sends delivered with a tool result: each tool part presents them in its
-        // `delivered` list, in delivery order (compaction contract SR2, W4.4).
+        // Sends delivered with a tool result (llm-runner's `tool_result` delivery): the
+        // carrying tool part lists them in its `delivered` list, in delivery order, as
+        // the compaction contract requires, so the provider sees what the model saw.
         let sends: Vec<SendRecord> = self
             .store
             .read(session_ref, |tx| tx.sends())
