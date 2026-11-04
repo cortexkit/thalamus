@@ -343,8 +343,8 @@ impl HostHandle {
     /// `None` when the handle owns no process.
     #[cfg(all(feature = "test-support", unix))]
     pub fn pause(&self) -> Option<Paused> {
-        // The server itself, by its verified identity: its supervisor relays no SIGCONT,
-        // so the pair can't go through it.
+        // SIGSTOP and SIGCONT go to the server itself, by its verified identity: its
+        // supervisor relays SIGSTOP but not SIGCONT, so it couldn't resume the server.
         let server = self.process.as_ref()?.record.process.clone();
         identity::signal_process(&server, libc::SIGSTOP)
             .ok()?
