@@ -353,7 +353,8 @@ impl Endpoint {
         if limits.as_object().is_none_or(|limits| limits.is_empty()) {
             return Ok(None);
         }
-        if limits["max_steps"].is_u64() {
+        // The step count and the output cut are both read from the run's stored answers.
+        if limits["max_steps"].is_u64() || limits["max_output_tokens"].is_u64() {
             self.host
                 .bring_in(session)
                 .await
@@ -366,6 +367,11 @@ impl Endpoint {
         let mut finals = self.final_steps.lock().unwrap_or_else(|p| p.into_inner());
         if limits["reached"] == true {
             return Ok(Some(MAX_STEPS_REACHED));
+        }
+        // OpenCode continuing an answer the output cap cut, before the runner has ended
+        // the run: the cap forbids the rest of that answer.
+        if limits["cut"] == true {
+            return Ok(Some(OUTPUT_LIMIT_REACHED));
         }
         // A request after the remembered run has ended, with no new run since: OpenCode
         // is continuing that turn past its limit. A run ends `max_steps` as soon as its

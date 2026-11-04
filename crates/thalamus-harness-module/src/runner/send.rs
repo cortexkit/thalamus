@@ -1703,6 +1703,12 @@ impl Runner {
             }
             _ => false,
         };
+        // Most hosts take the prompt first and then stop the running turn; a host that
+        // drops a prompt posted before its interrupt takes it after.
+        let interrupt_first = interrupting && self.host_for(&session)?.interrupts_before_delivery();
+        if interrupt_first {
+            self.interrupt_host(session_ref, guard, &session).await?;
+        }
         if let Some(request) = (starts_now && !decision_refused)
             .then(|| Self::delivery_request(&session, &send, &prompt))
             .flatten()
@@ -1717,16 +1723,8 @@ impl Runner {
                 )
                 .await;
         }
-        if interrupting {
-            if let Some(host) = &session.host {
-                let _ = self
-                    .session_io(
-                        session_ref,
-                        guard,
-                        self.host_for(&session)?.interrupt(&session.key, &host.id),
-                    )
-                    .await;
-            }
+        if interrupting && !interrupt_first {
+            self.interrupt_host(session_ref, guard, &session).await?;
         }
         self.observe_locked(session_ref, guard).await;
         let (session, send, run) = self.store.read(session_ref, |tx| {
@@ -1739,6 +1737,27 @@ impl Runner {
             ))
         })?;
         Ok(self.reply_for(&session, &send, run.as_ref()))
+    }
+
+    /// Stop the session's running turn on its host, for an interrupting send. A failed
+    /// interrupt is not a send refusal: the send is durable, and the run it stops ends
+    /// from what the host reports.
+    async fn interrupt_host(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        session: &SessionRecord,
+    ) -> Result<(), Refusal> {
+        if let Some(host) = &session.host {
+            let _ = self
+                .session_io(
+                    session_ref,
+                    guard,
+                    self.host_for(session)?.interrupt(&session.key, &host.id),
+                )
+                .await;
+        }
+        Ok(())
     }
 
     /// `harness.host_start {send_id, plan, model}`: start the head instance for

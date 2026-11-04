@@ -1696,7 +1696,7 @@ impl Runner {
 /// source. Absent when no model step ran, the step recorded no reason, or the harness
 /// has no contract source. Tool calls aren't passed as emitted: the AI SDK's reason
 /// already says `tool-calls` for a step that ended with them.
-fn normalized_finish(
+pub(super) fn normalized_finish(
     session: &SessionRecord,
     facts: &store::projections::RunFacts,
 ) -> Option<cortexkit_role_llm_runner::finish::Finish> {

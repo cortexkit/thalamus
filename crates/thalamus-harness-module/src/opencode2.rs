@@ -699,6 +699,13 @@ impl Host for Opencode2Host {
     }
 
     /// The plugin renders each model request from the view's render plan.
+    /// OpenCode 2 wakes a session when a prompt is posted, and its interrupt takes every
+    /// wake recorded before it as part of the turn it stops (`run-coordinator.ts`): a
+    /// prompt posted first would wait in the session's inbox with nothing to start it.
+    fn interrupts_before_delivery(&self) -> bool {
+        true
+    }
+
     fn renders_compaction(&self) -> bool {
         true
     }

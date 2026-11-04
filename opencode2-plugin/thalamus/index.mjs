@@ -255,7 +255,10 @@ export function createThalamus({
       }
       throw failure("thalamus_plan_tools_unregistered");
     }
-    if (typeof surface.system_text === "string") event.system = [{ type: "text", text: surface.system_text }];
+    // The plan's system text replaces OpenCode's own prompt, and a plan without any sends
+    // none: OpenCode's agent prompt describes its own harness, which a sealed session
+    // never runs.
+    event.system = typeof surface.system_text === "string" ? [{ type: "text", text: surface.system_text }] : [];
     // A session whose plan names a compaction provider renders from its view's plan.
     let rows;
     if (surface.plan) {

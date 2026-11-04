@@ -130,8 +130,10 @@ impl Runner {
     /// that renders each request itself (OpenCode 2): the frozen output cap, and the
     /// step limit with the steps the session's current run has completed. `final_step`
     /// marks the run's last allowed step, whose tool calls must not run; `reached` marks
-    /// a request past it, which is not sent. `run_id` is absent when no run is active or
-    /// pending. Empty when the session froze no limit.
+    /// a request past it, which is not sent. `cut` marks a request after the run's answer
+    /// was cut at the output cap: the host asks again to continue that answer, which
+    /// the cap forbids, so it isn't sent either. `run_id` is absent when no run is active
+    /// or pending. Empty when the session froze no limit.
     /// Steps are counted from the run's stored answers, so the host must hand over the
     /// run's finished messages before asking.
     pub(crate) fn step_limits(&self, session_ref: &str) -> Result<Value, Refusal> {
@@ -144,16 +146,22 @@ impl Runner {
         }
         // The run a request belongs to: the active one, or else the newest still pending,
         // whose prompt the host may have started on before the runner saw it land.
-        let (run_id, steps) = self.store.read(session_ref, |tx| {
+        let (run_id, steps, cut) = self.store.read(session_ref, |tx| {
             let runs = tx.live_runs::<RunRecord>()?;
             let newest = |state: &str| runs.iter().rev().find(|run| run.state == state).cloned();
             let Some(run) = newest("active").or_else(|| newest("pending")) else {
-                return Ok((None, 0));
+                return Ok((None, 0, false));
             };
             let facts = tx.run_facts(&session.lineage, &run.run_id)?;
+            let cut = limits.max_output_tokens.is_some()
+                && facts
+                    .as_ref()
+                    .and_then(|facts| super::read::normalized_finish(&session, facts))
+                    == Some(cortexkit_role_llm_runner::finish::Finish::Length);
             Ok((
                 Some(run.run_id),
                 facts.map_or(0, |facts| facts.completed_steps),
+                cut,
             ))
         })?;
         let max = limits.max_steps;
@@ -164,6 +172,7 @@ impl Runner {
             "completed_steps": steps,
             "final_step": max.is_some_and(|max| steps + 1 >= max),
             "reached": max.is_some_and(|max| steps >= max),
+            "cut": cut,
         }))
     }
 }

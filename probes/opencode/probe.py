@@ -102,6 +102,11 @@ class Mock(BaseHTTPRequestHandler):
         if ref:
             # A reply naming an earlier output by its number, as a rich UI reference.
             answer["choices"][0]["message"]["content"] = "See $$tc(" + ref.group(1) + ")."
+        elif "CUT_TURN" in text:
+            # An answer cut at its output cap, as a provider ends it ("length"). OpenCode
+            # then asks again to continue it.
+            answer["choices"][0]["message"]["content"] = "one two three"
+            answer["choices"][0]["finish_reason"] = "length"
         elif last.get("role") == "user" and "TAG_ECHO" in json.dumps(last.get("content")):
             # A reply that echoes the tag notation its request showed, as models do.
             answer["choices"][0]["message"]["content"] = "\u00a735\u00a7 ok"

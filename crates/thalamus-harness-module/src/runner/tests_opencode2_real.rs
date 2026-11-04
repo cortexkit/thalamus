@@ -1439,6 +1439,28 @@ async fn real_opencode2_honours_run_limits() {
         .unwrap_or_else(|| panic!("the request carried no output cap: {body}"));
     assert!(cap <= 300, "output cap {cap} is above the send's 300");
 
+    // An answer the cap cuts ends its run: OpenCode asks again to continue it, and that
+    // request must not reach the model.
+    let capped = rig.binding("ses_cutatthecap0001");
+    let status = rig
+        .turn(
+            &capped,
+            json!({"prompt": "CUT_TURN at the cap.", "send_id": "limits-cut",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"]),
+                "generation": {"max_output_tokens": 3}}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let cut = rig
+        .captures()
+        .into_iter()
+        .filter(|request| request.to_string().contains("CUT_TURN at the cap."))
+        .count();
+    assert_eq!(
+        cut, 1,
+        "OpenCode's continuation of the cut answer reached the model"
+    );
+
     let limited = rig.binding("ses_onesteplimit001");
     let status = rig
         .turn(

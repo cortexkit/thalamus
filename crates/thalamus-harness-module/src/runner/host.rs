@@ -124,6 +124,13 @@ pub trait Host: Send + Sync {
     fn reinstalls_in_place(&self) -> bool {
         false
     }
+    /// Whether an interrupting send's prompt must reach this host after the interrupt,
+    /// not before. A host that wakes its session when a prompt is posted, and whose
+    /// interrupt takes every wake recorded before it as part of the turn it stops
+    /// (OpenCode 2), would otherwise park that prompt with nothing left to start it.
+    fn interrupts_before_delivery(&self) -> bool {
+        false
+    }
     /// Whether this host renders each step from a compaction view's render plan, so a
     /// session whose plan names a compaction provider can run on it
     /// (`cortexkit-role-compaction`).

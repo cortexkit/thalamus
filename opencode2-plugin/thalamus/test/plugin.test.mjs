@@ -77,6 +77,18 @@ test("each request carries exactly the plan's system text and its own tool defin
   assert.deepEqual(event.tools, { board: { description: "The board.", input: schema } });
 });
 
+test("a plan without system text sends none, never OpenCode's own prompt", async () => {
+  const bare = { ...plan, system_text: null };
+  const thalamus = createThalamus({ call: module({ "/oc2/surface": bare }).call });
+  const event = {
+    sessionID: "ses_1",
+    system: [{ type: "text", text: "OpenCode's own prompt" }, { type: "text", text: "# Your Model" }],
+    tools: { board: {} },
+  };
+  await thalamus.context(context(), event);
+  assert.deepEqual(event.system, []);
+});
+
 test("a request missing a plan tool is refused, and the tool is registered for the next", async () => {
   const ctx = context();
   const thalamus = createThalamus({ call: module({ "/oc2/surface": plan }).call });
