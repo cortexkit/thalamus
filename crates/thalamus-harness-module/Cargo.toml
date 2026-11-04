@@ -99,3 +99,7 @@ cortexkit-test-support = "0.1.6"
 tempfile = { workspace = true }
 libc = "0.2"
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+# Process CPU time (`ClockId::ProcessCPUTime`) for the step-cost measurements.
+rustix = { version = "1", features = ["fs", "time"] }

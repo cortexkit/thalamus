@@ -2382,3 +2382,184 @@ async fn real_pi_head_sends_a_reminder_with_the_next_tool_result() {
         "the reminder went out more than once: {after}"
     );
 }
+
+/// Process CPU time used so far, every thread, user and system, in microseconds.
+fn process_cpu_us() -> u64 {
+    let at = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+    at.tv_sec as u64 * 1_000_000 + at.tv_nsec as u64 / 1_000
+}
+
+/// Appends `count` journal entries to `lines` in Pi 1.4.0's shape, in turns of four: a
+/// prompt, a reply calling a tool, its result and a final reply. Answers the newest id.
+fn pi_turns(
+    lines: &mut Vec<String>,
+    mut parent: Option<String>,
+    from: usize,
+    count: usize,
+) -> Option<String> {
+    let at = "2026-11-04T10:00:00.000Z";
+    let text = "x".repeat(200);
+    for n in from..from + count {
+        let id = format!("e{n}");
+        let message = match n % 4 {
+            0 => json!({"role": "user", "content": format!("prompt {n} {text}"), "timestamp": 1}),
+            1 => {
+                json!({"role": "assistant", "content": [{"type": "toolCall", "id": format!("call{n}"),
+                "name": "read", "arguments": {"path": format!("f{n}")}}], "stopReason": "toolUse",
+                "provider": "test", "model": "pi-model", "timestamp": 2,
+                "usage": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 15}})
+            }
+            2 => {
+                json!({"role": "toolResult", "toolCallId": format!("call{}", n - 1), "toolName": "read",
+                "content": [{"type": "text", "text": format!("result {n} {text}")}], "isError": false, "timestamp": 3})
+            }
+            _ => {
+                json!({"role": "assistant", "content": [{"type": "text", "text": format!("reply {n} {text}")}],
+                "stopReason": "stop", "provider": "test", "model": "pi-model", "timestamp": 4,
+                "usage": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 15}})
+            }
+        };
+        lines.push(json!({"type": "message", "id": id, "parentId": parent, "timestamp": at, "message": message}).to_string());
+        parent = Some(id);
+    }
+    parent
+}
+
+/// The module's process CPU per model step of a Pi head under a compaction provider, at
+/// 1,000 and 150,000 journal entries. Pi appends one turn before each step; the module
+/// then sends the provider its notice (what the turn's stored batch starts) and serves
+/// the step. The provider's view cuts all but the newest 1,000 entries at both sizes, as
+/// a real session's would, so only the history before the cut differs. Prints each
+/// step's CPU and wall time, with the step that runs Setup and the first step after the
+/// view applies reported apart. Run in release mode with `--nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement: run in release mode with --nocapture"]
+async fn pi_step_cost_at_1k_and_150k_entries() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    for size in [1_000usize, 150_000] {
+        let f = fixture();
+        f.source.compaction.store(true, Ordering::SeqCst);
+        let mc = Arc::new(Mc::default());
+        attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+        let session = format!("bench-{size}");
+        let reference = reference(&session);
+        let file = f._dir.path().join(format!("{session}.jsonl"));
+        let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
+            "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+        .to_string()];
+        let mut leaf = pi_turns(&mut lines, None, 0, size);
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+        let mut open_payload = payload(&session);
+        open_payload["session_file"] = json!(file);
+        open_payload["model"]["context_window"] = json!(1_000_000);
+        open_payload["model"]["max_output_tokens"] = json!(32_000);
+        let (_, opened) = f
+            .endpoint
+            .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, open_payload)
+            .await;
+        assert_ne!(opened["accepted"], false, "{opened}");
+        let token = opened["session_token"].as_str().unwrap().to_owned();
+        let runner = f.endpoint.runner.clone();
+        let step = |at: u64| {
+            let endpoint = f.endpoint.clone();
+            let runner = runner.clone();
+            let token = token.clone();
+            let session = session.clone();
+            let reference = reference.clone();
+            async move {
+                let started = Instant::now();
+                let cpu = process_cpu_us();
+                runner.compaction_notify(&reference).await.unwrap();
+                let (_, answer) = endpoint
+                    .exchange(
+                        &token,
+                        shim_v4::PI_STEP,
+                        json!({"protocol_version": 4,
+                        "request_id": uuid::Uuid::new_v4(), "session_id": session, "at_ms": at}),
+                    )
+                    .await;
+                (
+                    process_cpu_us() - cpu,
+                    started.elapsed().as_micros() as u64,
+                    answer,
+                )
+            }
+        };
+        let (setup_cpu, setup_wall, answer) = step(1).await;
+        assert!(answer.get("refused").is_none(), "{answer}");
+        // The provider's view cuts all but the newest 1,000 entries.
+        let mut provider = head_binding(&session, "magic-context");
+        provider.role_versions = Some(std::collections::BTreeMap::from([(
+            "compaction-runner".to_owned(),
+            "v1".to_owned(),
+        )]));
+        if size > 1_000 {
+            let through = format!("e{}", size - 1_000 - 1);
+            let view = View::seal(
+                1,
+                vec![
+                    Edit::new(
+                        1,
+                        EditOp::Insert {
+                            at: InsertAt::Start,
+                            message: InsertedMessage::new(
+                                "head",
+                                Role::User,
+                                vec!["summary".into()],
+                            ),
+                        },
+                    ),
+                    Edit::new(1, EditOp::Cut { through }),
+                ],
+            );
+            let accepted = call_as(
+                &runner,
+                &provider,
+                "session.apply_view",
+                json!({"view": view}),
+            )
+            .await
+            .unwrap_or_else(|refusal| panic!("apply_view refused: {refusal:?}"));
+            assert_eq!(accepted["answer"], "accepted", "{accepted}");
+        }
+        let mut rows = Vec::new();
+        let mut next = size;
+        for n in 0..13u64 {
+            let mut appended = Vec::new();
+            leaf = pi_turns(&mut appended, leaf, next, 4);
+            next += 4;
+            let mut journal = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap();
+            writeln!(journal, "{}", appended.join("\n")).unwrap();
+            let (cpu, wall, answer) = step(2 + n).await;
+            assert!(answer.get("refused").is_none(), "{answer}");
+            rows.push((cpu, wall));
+        }
+        // The first step after the view applies reads the whole transcript once, to find
+        // where its window starts; every later step reads only the window.
+        let (applied_cpu, applied_wall) = rows.remove(0);
+        let mut cpus: Vec<u64> = rows.iter().map(|r| r.0).collect();
+        cpus.sort_unstable();
+        eprintln!(
+            "pi step cost: entries={size} setup_step cpu_us={setup_cpu} wall_us={setup_wall}"
+        );
+        eprintln!(
+            "pi step cost: entries={size} view_applies cpu_us={applied_cpu} wall_us={applied_wall}"
+        );
+        eprintln!(
+            "pi step cost: entries={size} steps cpu_us={:?} wall_us={:?}",
+            rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            rows.iter().map(|r| r.1).collect::<Vec<_>>()
+        );
+        eprintln!(
+            "pi step cost: entries={size} cpu_us median={} min={} max={}",
+            cpus[cpus.len() / 2],
+            cpus[0],
+            cpus[cpus.len() - 1]
+        );
+    }
+}
