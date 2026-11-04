@@ -126,14 +126,21 @@ impl Facts {
     /// entries. `last_prompt_tokens` is the prompt size of the newest request whose
     /// provider reported one: the reported prompt of the newest assistant entry that
     /// carries it. It is how the provider measures how full the window is.
-    fn conditions(&self, entries: &[Entry]) -> Conditions {
+    ///
+    /// A session moved here (`moved`) counts only replies after its move: a reply from
+    /// before it measured a request another host sent, over history the provider's
+    /// first view has since cut, so until one arrives it sends no measurement.
+    fn conditions(&self, entries: &[Entry], moved: Option<&Moved>) -> Conditions {
         let conditions = Conditions::new(
             self.model.clone(),
             self.context_window,
             self.output_reserve,
             self.rules(),
         );
-        match entries
+        let own = moved
+            .and_then(|moved| entries.iter().position(|entry| entry.mid == moved.through))
+            .map_or(entries, |at| &entries[at + 1..]);
+        match own
             .iter()
             .rev()
             .find_map(|entry| entry.usage.as_ref()?.prompt_tokens)
@@ -146,8 +153,8 @@ impl Facts {
     /// A notice's conditions: [`Self::conditions`] and, when known, the newest request's
     /// system-text and tool-definition counts, marked inexact because the host renders
     /// them. Rides never carry these.
-    fn notice_conditions(&self, entries: &[Entry]) -> Conditions {
-        let conditions = self.conditions(entries);
+    fn notice_conditions(&self, entries: &[Entry], moved: Option<&Moved>) -> Conditions {
+        let conditions = self.conditions(entries, moved);
         match self.surface {
             Some(counts) => conditions
                 .with_system_tokens(SurfaceTokens::new(counts.system, false))
@@ -556,11 +563,11 @@ impl Compaction {
                     return Ok(());
                 }
                 let applied = stored.views.applied_name();
-                let Some(notice) =
-                    stored
-                        .outbox
-                        .next(entries, applied, facts.notice_conditions(entries))
-                else {
+                let Some(notice) = stored.outbox.next(
+                    entries,
+                    applied,
+                    facts.notice_conditions(entries, stored.views.moved.as_ref()),
+                ) else {
                     return Ok(());
                 };
                 self.save(session_ref, &stored)?;
@@ -611,13 +618,15 @@ impl Compaction {
         entries: &[Entry],
         checkpoint: u64,
     ) -> Result<StepPlan, String> {
-        let (ready, failed_at, applied) = {
+        let (ready, failed_at, applied, applied_view, moved) = {
             let _guard = self.lock(session_ref).lock_owned().await;
             let stored = self.load(session_ref)?;
             (
                 stored.setup.ready,
                 stored.setup.failed_at_ms,
                 stored.views.applied_name(),
+                stored.views.applied.clone(),
+                stored.views.moved.clone(),
             )
         };
         // A failed Setup is called again at the next step, never twice in one.
@@ -631,13 +640,27 @@ impl Compaction {
             )
             .await?;
         }
-        let ride = super::rides::ride(before);
+        // The request sends the history the applied view renders, not the whole
+        // transcript: a long session whose view keeps a fraction of it isn't over its
+        // window. `before.request_tokens` holds the rest of the request.
+        let mut before = before.clone();
+        before.request_tokens = before
+            .request_tokens
+            .saturating_add(super::plan::rendered_tokens(
+                entries,
+                applied_view.as_ref(),
+                checkpoint,
+            ));
+        let ride = super::rides::ride(&before);
         let ridden = match &ride {
             Some(ride) => {
+                tracing::info!(target: "compaction", session = session_ref, causes = ?ride.causes,
+                    request_tokens = before.request_tokens, usable_tokens = before.usable_tokens,
+                    "asked the compaction provider for a view before a step");
                 let mut request = RideRequest::new(
                     ride.causes.clone(),
                     ride.deadline_ms,
-                    facts.conditions(entries),
+                    facts.conditions(entries, moved.as_ref()),
                 );
                 if let Some(applied) = applied {
                     request = request.with_applied_view(applied);

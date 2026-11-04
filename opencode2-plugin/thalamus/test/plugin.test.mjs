@@ -91,7 +91,7 @@ test("a request the plugin refuses is reported to the module with its reason", a
   await assert.rejects(thalamus.context(context(), { sessionID: "ses_1", tools: { execute: {} } }),
     { code: "thalamus_plan_tools_unregistered" });
   assert.deepEqual(endpoint.calls.filter((c) => c.path === "/oc2/step/refused").map((c) => c.body),
-    [{ session_id: "ses_1", reason: "thalamus_plan_tools_unregistered" }]);
+    [{ session_id: "ses_1", reason: "thalamus_plan_tools_unregistered", detail: "thalamus_plan_tools_unregistered" }]);
 });
 
 test("a refusal the module made itself isn't reported back", async () => {

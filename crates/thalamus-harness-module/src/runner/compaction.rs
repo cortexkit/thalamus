@@ -33,17 +33,12 @@ pub(crate) const COMPACTION_RUNNER_OPS: [&str; 3] = [
     "session.applied_view",
 ];
 
-/// The cache lifetime the runner assumes, since it sets none: the provider default the
-/// hosts' Anthropic accounts use.
-const CACHE_TTL_MS: u64 = 5 * 60_000;
-
 /// What the runner remembers of a session's previous model request. Before each request
-/// it decides whether to ask the provider for a fresh view first (a ride): when the cache
-/// expired, the model or the tools and system text changed, or the request wouldn't fit.
-/// Memory only: after a restart the first request counts the cache as cold.
+/// it decides whether to ask the provider for a fresh view first (a ride): when the model
+/// or the tools and system text changed, or the request wouldn't fit. Memory only: after
+/// a restart the first request compares with nothing, so it rides only if it won't fit.
 #[derive(Clone)]
 struct LastRequest {
-    at_ms: u64,
     model: ModelRef,
     surface: String,
     /// The token counts of the system text and tool definitions it was handed.
@@ -447,11 +442,12 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .get(session_ref)
             .cloned();
-        let request_tokens = estimate_tokens(&entries);
+        // The system text and tools; `before_step` adds the history the view renders.
+        let request_tokens = surface_text.map_or(0, |(system, tools)| {
+            u64::try_from((system.len() + tools.len()) / 4).unwrap_or(u64::MAX)
+        });
         let before = crate::neutral::rides::Before {
             now_ms: now,
-            last_sent_ms: last.as_ref().map(|last| last.at_ms),
-            cache_ttl_ms: CACHE_TTL_MS,
             model: &facts.model,
             previous_model: last.as_ref().map(|last| &last.model),
             surface,
@@ -493,7 +489,6 @@ impl Runner {
             .insert(
                 session_ref.to_owned(),
                 LastRequest {
-                    at_ms: now,
                     model: facts.model.clone(),
                     surface: surface.to_owned(),
                     counts: surface_text.and_then(|(system, tools)| {
@@ -675,14 +670,6 @@ pub(crate) fn output_reserve(context_window: u64, output_limit: u64) -> u64 {
 /// A rough token count of a request carrying `entries`: their full detail at four bytes
 /// a token. Only the over-limit ride uses it, which the provider checks against its
 /// own counts.
-fn estimate_tokens(entries: &[Entry]) -> u64 {
-    let bytes: usize = entries
-        .iter()
-        .map(|entry| serde_json::to_vec(&entry.parts).map_or(0, |bytes| bytes.len()))
-        .sum();
-    u64::try_from(bytes / 4).unwrap_or(u64::MAX)
-}
-
 #[cfg(test)]
 mod reserve_tests {
     /// A model's output limit is its reserve, unless it would take more than half the

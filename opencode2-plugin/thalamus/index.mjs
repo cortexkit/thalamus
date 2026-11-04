@@ -230,7 +230,10 @@ export function createThalamus({
     } catch (error) {
       const code = typeof error?.code === "string" ? error.code : "thalamus_step_failed";
       if (!MODULE_REFUSALS.has(code)) {
-        await call("/oc2/step/refused", { session_id: event.sessionID, reason: code }).catch(() => {});
+        // `detail` names what failed, such as which message a trace couldn't account for,
+        // so the module's log can say it; message ids only, never message text.
+        const detail = typeof error?.message === "string" ? error.message.slice(0, 300) : undefined;
+        await call("/oc2/step/refused", { session_id: event.sessionID, reason: code, detail }).catch(() => {});
       }
       throw error;
     }

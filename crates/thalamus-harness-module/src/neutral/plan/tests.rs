@@ -437,3 +437,48 @@ fn pi_render_case() -> Value {
     json!({"name": "every_kind_with_a_cut_drops_and_replaces", "rows": rows,
            "plan": plan, "expected": expected_texts(&entries, &view)})
 }
+
+/// A request's estimate counts the history its view renders: what a cut leaves out
+/// isn't sent, so it isn't counted, while the view's inserted head is.
+#[test]
+fn an_estimate_counts_only_what_the_view_renders() {
+    let mut messages = vec![
+        json!({"info": {"id": "u0", "role": "user", "time": {"created": 1}},
+        "parts": [{"id": "t0", "type": "text", "text": "x".repeat(40_000)}]}),
+    ];
+    messages.push(
+        json!({"info": {"id": "a0", "role": "assistant", "time": {"created": 2}, "finish": "stop"},
+        "parts": [{"id": "x0", "type": "text", "text": "y".repeat(40_000)}]}),
+    );
+    messages.push(
+        json!({"info": {"id": "u1", "role": "user", "time": {"created": 3}},
+        "parts": [{"id": "t1", "type": "text", "text": "new question"}]}),
+    );
+    let mut entries = opencode1::entries(&messages, 1, &Known::default()).unwrap();
+    number(0, &mut entries);
+    let whole = super::rendered_tokens(&entries, None, 0);
+    assert!(whole > 20_000, "{whole}");
+    let view = View::seal(
+        1,
+        vec![
+            Edit::new(
+                1,
+                EditOp::Cut {
+                    through: "a0".into(),
+                },
+            ),
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new("head", Role::User, vec!["z".repeat(400)]),
+                },
+            ),
+        ],
+    );
+    let cut = super::rendered_tokens(&entries, Some(&view), 0);
+    assert!(
+        (100..200).contains(&cut),
+        "the cut history was counted: {cut}"
+    );
+}

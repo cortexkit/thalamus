@@ -90,8 +90,6 @@ fn facts() -> Facts {
 fn warm(model: &ModelRef) -> Before<'_> {
     Before {
         now_ms: 600_000,
-        last_sent_ms: Some(599_000),
-        cache_ttl_ms: 300_000,
         model,
         previous_model: Some(model),
         surface: "s",
@@ -311,7 +309,7 @@ async fn a_notice_in_flight_when_the_process_stopped_goes_again_with_its_events(
         let _ = stored.outbox.next(
             &entries(),
             None,
-            super::Facts::conditions(&facts(), &entries()),
+            super::Facts::conditions(&facts(), &entries(), None),
         );
         assert!(stored.outbox.in_flight);
         store.save("s1", &stored).unwrap();
@@ -458,4 +456,37 @@ async fn notices_carry_the_surface_counts_and_rides_do_not() {
         ride.get("system_tokens").is_none() && ride.get("tools_tokens").is_none(),
         "{ride}"
     );
+}
+
+/// A moved session's replies from before the move measured requests another host sent,
+/// over history the provider's first view has cut: its conditions carry no prompt size
+/// until a reply after the move reports one.
+#[test]
+fn a_moved_session_reports_no_prompt_size_from_before_its_move() {
+    let reply = |id: &str, input: u64| {
+        json!({"info": {"id": id, "role": "assistant", "time": {"created": 2}, "finish": "stop",
+                        "tokens": {"input": input, "output": 5, "cache": {"read": 0, "write": 0}}},
+               "parts": [{"id": format!("r-{id}"), "type": "text", "text": "hi"}]})
+    };
+    let question = |id: &str| {
+        json!({"info": {"id": id, "role": "user", "time": {"created": 1}},
+               "parts": [{"id": format!("q-{id}"), "type": "text", "text": "hello"}]})
+    };
+    let moved = crate::neutral::views::Moved {
+        through: "old".into(),
+        checkpoint: 0,
+    };
+    let mut before_move = vec![question("u0"), reply("old", 635_507)];
+    let mut entries = opencode1::entries(&before_move, 1, &Known::default()).unwrap();
+    number(0, &mut entries);
+    let conditions = serde_json::to_value(facts().conditions(&entries, Some(&moved))).unwrap();
+    assert!(
+        conditions.get("last_prompt_tokens").is_none(),
+        "{conditions}"
+    );
+    before_move.extend([question("u1"), reply("new", 1_000)]);
+    let mut entries = opencode1::entries(&before_move, 1, &Known::default()).unwrap();
+    number(0, &mut entries);
+    let conditions = serde_json::to_value(facts().conditions(&entries, Some(&moved))).unwrap();
+    assert_eq!(conditions["last_prompt_tokens"], 1_000, "{conditions}");
 }

@@ -1,7 +1,7 @@
 use cortexkit_role_compaction::ride::RideCause;
 use cortexkit_role_compaction::setup::ModelRef;
 
-use super::{ride, Before, Ride, COLD_DEADLINE_MS, DEADLINE_MS};
+use super::{ride, Before, Ride, DEADLINE_MS};
 
 const MINUTE: u64 = 60_000;
 
@@ -9,12 +9,10 @@ fn model(name: &str) -> ModelRef {
     ModelRef::new("anthropic", name)
 }
 
-/// A warm session's next request: sent a minute ago, same model and surface, fits.
+/// A session's next request: same model and surface, and it fits.
 fn warm<'a>(now: &'a ModelRef, previous: &'a ModelRef) -> Before<'a> {
     Before {
         now_ms: 10 * MINUTE,
-        last_sent_ms: Some(9 * MINUTE),
-        cache_ttl_ms: 5 * MINUTE,
         model: now,
         previous_model: Some(previous),
         surface: "s1",
@@ -30,7 +28,6 @@ fn a_warm_request_that_fits_rides_for_nothing() {
     let opus = model("claude-opus-5-5");
     assert_eq!(ride(&warm(&opus, &opus)), None);
     let first = Before {
-        last_sent_ms: None,
         previous_model: None,
         previous_surface: None,
         ..warm(&opus, &opus)
@@ -57,7 +54,6 @@ fn every_cause_that_applies_is_named_once() {
         ride(&before),
         Some(Ride {
             causes: vec![
-                RideCause::CacheExpired,
                 RideCause::ModelChange,
                 RideCause::AccountChange,
                 RideCause::SurfaceChange,
@@ -69,21 +65,24 @@ fn every_cause_that_applies_is_named_once() {
     );
 }
 
+/// The runner never claims the cache expired: the auth plugin decides how long it lives
+/// and may keep it warm, so neither a long idle gap nor a restart is evidence. A step
+/// after hours idle, or the first after a restart, rides only for a cause it can see.
 #[test]
-fn an_unknown_last_request_counts_as_a_cold_cache_with_a_long_deadline() {
+fn idle_time_and_restarts_are_never_a_ride_cause() {
     let opus = model("claude-opus-5-5");
-    let restarted = Before {
-        last_sent_ms: None,
+    let hours_later = Before {
+        now_ms: 300 * MINUTE,
         ..warm(&opus, &opus)
     };
-    assert_eq!(
-        ride(&restarted),
-        Some(Ride {
-            causes: vec![RideCause::CacheExpired],
-            deadline_ms: COLD_DEADLINE_MS,
-            request_tokens: None,
-        })
-    );
+    assert_eq!(ride(&hours_later), None);
+    let restarted = Before {
+        previous_model: None,
+        previous_surface: None,
+        ..warm(&opus, &opus)
+    };
+    assert_eq!(ride(&restarted), None);
+    assert!(!super::DETECTS.contains(&RideCause::CacheExpired));
 }
 
 #[test]

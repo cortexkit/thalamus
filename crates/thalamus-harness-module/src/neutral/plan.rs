@@ -64,6 +64,64 @@ impl HostPlan {
     }
 }
 
+/// An estimate, in tokens, of the history a request rendered from `view` sends: the
+/// texts the view inserts, the parts each entry it keeps keeps, and every entry newer
+/// than the plan covers, at four bytes a token. A view that no longer fits is left out,
+/// as the step leaves it out.
+pub fn rendered_tokens(entries: &[Entry], view: Option<&View>, checkpoint: u64) -> u64 {
+    let Ok(plan) =
+        host_plan(entries, view, checkpoint).or_else(|_| host_plan(entries, None, checkpoint))
+    else {
+        return 0;
+    };
+    let by_mid: BTreeMap<&str, &Entry> = entries
+        .iter()
+        .map(|entry| (entry.mid.as_str(), entry))
+        .collect();
+    let mut bytes = 0usize;
+    for item in &plan.items {
+        match item {
+            PlanItem::Insert { texts, images, .. } => {
+                bytes += texts.iter().map(String::len).sum::<usize>();
+                bytes += images.iter().map(encoded).sum::<usize>();
+            }
+            PlanItem::Entry { mid, parts, .. } => {
+                let Some(entry) = by_mid.get(mid.as_str()) else {
+                    continue;
+                };
+                bytes += entry
+                    .parts
+                    .iter()
+                    .filter(|part| parts.iter().any(|kept| kept.id == part.id))
+                    .map(encoded)
+                    .sum::<usize>();
+            }
+        }
+    }
+    let covered = plan
+        .through
+        .as_deref()
+        .and_then(|through| by_mid.get(through))
+        .map(|entry| entry.ordinal);
+    bytes += entries
+        .iter()
+        .filter(|entry| covered.is_none_or(|through| entry.ordinal > through))
+        .filter(|entry| {
+            !plan
+                .items
+                .iter()
+                .any(|item| matches!(item, PlanItem::Entry { mid, .. } if *mid == entry.mid))
+        })
+        .map(|entry| encoded(&entry.parts))
+        .sum::<usize>();
+    u64::try_from(bytes / 4).unwrap_or(u64::MAX)
+}
+
+/// A value's size, JSON-encoded, in bytes.
+fn encoded<T: Serialize + ?Sized>(value: &T) -> usize {
+    serde_json::to_vec(value).map_or(0, |bytes| bytes.len())
+}
+
 /// The plan for `entries`, the session's entries after its latest marker's cut, in
 /// order and numbered from `checkpoint` ([`super::number`]), with `view` applied, or as
 /// they are when the session has no view yet.

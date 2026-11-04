@@ -308,7 +308,15 @@ impl Endpoint {
                 {
                     return Err("invalid_request");
                 }
-                tracing::warn!(target: "opencode2", session = %reference, %reason,
+                // What failed, as the plugin reports it, only to the log: the run ends with
+                // the code alone.
+                let detail: String = value["detail"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(300)
+                    .collect();
+                tracing::warn!(target: "opencode2", session = %reference, %reason, %detail,
                     "the plugin refused a model request; its run ends with the reason");
                 self.runner.refuse_step(reference, reason);
                 Ok(json!({}))

@@ -11,19 +11,20 @@
 use cortexkit_role_compaction::ride::RideCause;
 use cortexkit_role_compaction::setup::ModelRef;
 
-/// How long a step waits for a ride's answer when the cache's state is known.
+/// How long a step waits for a ride's answer.
 pub const DEADLINE_MS: u64 = 15_000;
-/// How long it waits when the runner can't know whether the cache is warm (RD3): the
-/// provider may first have to read the transcript.
-pub const COLD_DEADLINE_MS: u64 = 60_000;
 
-/// The causes our runners can detect, which the session's compaction Setup lists (RD5). They see every request
-/// they send, its model, its system text and tools and its size, and the routing relay
-/// sees the account an auth plugin asked for. They can't see an auth plugin restart an
-/// OpenAI request chain, and they don't set a service tier, so `chain_reset` and
-/// `tier_change` are unknown to the provider, never "didn't happen".
-pub const DETECTS: [RideCause; 5] = [
-    RideCause::CacheExpired,
+/// The causes our runners can detect, which the session's compaction Setup lists (RD5).
+/// They see every request they send, its model, its system text and tools and its size,
+/// and the routing relay sees the account an auth plugin asked for. Anything not listed
+/// is unknown to the provider, never "didn't happen":
+/// - `cache_expired`: the auth plugin, not the runner, decides how long a prompt cache
+///   lives. anthropic-auth asks for a 1-hour cache and can keep an idle session's cache
+///   warm past that, so no timer the runner keeps says when it's gone. A guess costs the
+///   provider a full rewrite of the history it would otherwise keep cached.
+/// - `chain_reset`: the runner can't see an auth plugin restart an OpenAI request chain.
+/// - `tier_change`: the runner doesn't set a service tier.
+pub const DETECTS: [RideCause; 4] = [
     RideCause::ModelChange,
     RideCause::AccountChange,
     RideCause::SurfaceChange,
@@ -34,12 +35,6 @@ pub const DETECTS: [RideCause; 5] = [
 #[derive(Clone, Debug)]
 pub struct Before<'a> {
     pub now_ms: u64,
-    /// When the session's previous request was sent (keep-warm requests count), from
-    /// the runner's own durable record; `None` when it has no record, such as after a
-    /// restart that lost it.
-    pub last_sent_ms: Option<u64>,
-    /// The cache lifetime the runner requested.
-    pub cache_ttl_ms: u64,
     pub model: &'a ModelRef,
     /// The model of the previous request, `None` before the first. A one-step fallback
     /// to another model is not recorded here (RD6).
@@ -68,16 +63,6 @@ pub struct Ride {
 
 pub fn ride(before: &Before<'_>) -> Option<Ride> {
     let mut causes = Vec::new();
-    // A session's first request has no cache to keep, so it rides only when it would
-    // not fit; after that, an unknown last request means the cache may be cold.
-    let first = before.previous_model.is_none() && before.last_sent_ms.is_none();
-    let cold_unknown = !first && before.last_sent_ms.is_none();
-    let expired = before
-        .last_sent_ms
-        .is_some_and(|sent| before.now_ms.saturating_sub(sent) > before.cache_ttl_ms);
-    if expired || cold_unknown {
-        causes.push(RideCause::CacheExpired);
-    }
     if before
         .previous_model
         .is_some_and(|previous| !same_model(previous, before.model))
@@ -102,11 +87,7 @@ pub fn ride(before: &Before<'_>) -> Option<Ride> {
     }
     Some(Ride {
         causes,
-        deadline_ms: if cold_unknown {
-            COLD_DEADLINE_MS
-        } else {
-            DEADLINE_MS
-        },
+        deadline_ms: DEADLINE_MS,
         request_tokens: over.then_some(before.request_tokens),
     })
 }
