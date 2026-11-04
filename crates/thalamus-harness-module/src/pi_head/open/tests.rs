@@ -2430,9 +2430,10 @@ fn pi_turns(
 /// then sends the provider the notice for that turn's new entries, as storing them does,
 /// and serves the step. At both sizes the provider's view keeps the newest 500 entries,
 /// and every 50 steps it hands over a new view that cuts back to the newest 500, as a
-/// provider folding a growing session does: so both sizes render the same window, and
-/// only the history before the cut differs. 200 measured steps per size, after 3
-/// warm-up steps; the step that runs Setup, the first step after the first view
+/// provider folding a growing session does: so every size renders the same window, and
+/// only the history before the cut differs. 200 measured steps at 1,000 and 150,000
+/// entries and 50 at 500,000, which shows whether what 150,000 adds over 1,000 is
+/// constant or grows with the history; each after 3 warm-up steps; the step that runs Setup, the first step after the first view
 /// applies (which reads the whole transcript once to find where its window starts) and
 /// each handover of a view are reported apart. Prints the median, the 95th percentile
 /// and every step's CPU. Run in release mode with `--nocapture`.
@@ -2444,9 +2445,8 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
     const KEPT: usize = 500;
     const WARM_UP: usize = 3;
-    const STEPS: usize = 200;
     const EVERY: usize = 50;
-    for size in [1_000usize, 150_000] {
+    for (size, steps) in [(1_000usize, 200usize), (150_000, 200), (500_000, 50)] {
         let f = fixture();
         f.source.compaction.store(true, Ordering::SeqCst);
         let mc = Arc::new(Mc::default());
@@ -2526,10 +2526,10 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
             leaf = turn(leaf, &mut next);
             step(3 + n as u64).await;
         }
-        let mut cpus = Vec::with_capacity(STEPS);
-        let mut walls = Vec::with_capacity(STEPS);
+        let mut cpus = Vec::with_capacity(steps);
+        let mut walls = Vec::with_capacity(steps);
         let mut handovers = Vec::new();
-        for n in 0..STEPS {
+        for n in 0..steps {
             if n > 0 && n % EVERY == 0 {
                 version += 1;
                 handovers.push(hand_over(next, version).await);
@@ -2544,8 +2544,12 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
         let at = |q: f64| sorted[((sorted.len() as f64 - 1.0) * q).round() as usize];
         eprintln!("pi step cost: entries={size} setup_step_cpu_us={setup_cpu} first_view_handover_cpu_us={first_handover} first_step_under_a_view_cpu_us={applies_cpu}");
         eprintln!("pi step cost: entries={size} later_view_handovers_cpu_us={handovers:?}");
-        eprintln!("pi step cost: entries={size} steps={STEPS} cpu_us median={} p95={} min={} max={}",
+        eprintln!("pi step cost: entries={size} steps={steps} cpu_us median={} p95={} min={} max={}",
             at(0.5), at(0.95), sorted[0], sorted[sorted.len() - 1]);
+        let mut first: Vec<u64> = cpus[..EVERY.min(cpus.len())].to_vec();
+        first.sort_unstable();
+        eprintln!("pi step cost: entries={size} first_{EVERY}_steps cpu_us median={} p95={}",
+            first[first.len() / 2], first[((first.len() as f64 - 1.0) * 0.95).round() as usize]);
         eprintln!("pi step cost: entries={size} raw_cpu_us={cpus:?}");
         eprintln!("pi step cost: entries={size} raw_wall_us={walls:?}");
     }

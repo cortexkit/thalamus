@@ -8,12 +8,19 @@ fn open() -> (tempfile::TempDir, CompactionStore) {
     (dir, CompactionStore::open(store).unwrap())
 }
 
+/// A session's views, outbox and window base are stored, so a module restart neither
+/// loses a view nor reads the whole transcript again to find where its window starts.
 #[test]
 fn a_sessions_views_and_outbox_survive_a_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.db");
     let mut stored = Stored::default();
     stored.views.applied = Some(View::seal(3, Vec::new()));
+    stored.views.base = Some(crate::neutral::views::WindowBase {
+        through: "m40".into(),
+        ordinal: 40,
+        checkpoint: 77,
+    });
     stored.outbox.wrote();
     {
         let (store, _ledger) = crate::tests::open(&path);
