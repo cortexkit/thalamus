@@ -6,9 +6,11 @@
 //! a session's earlier rows when the session moves onto the runner, since OpenCode keeps
 //! each message's id when it imports a session.
 //!
-//! With `--head`, it prints one line instead: the session's model and the facts the
-//! runner sends its compaction provider at Setup (the model's context window, the output
-//! reserve and the provider rules), read from the same server the runner reads them from.
+//! With `--head`, it prints one line instead: the session's model, the facts the runner
+//! sends its compaction provider at Setup (the model's context window, the output
+//! reserve and the provider rules), and the cursor of its newest entry (`newest`:
+//! number, message id and the entry checksum the runner computes), read from the same
+//! server the runner reads them from.
 //!
 //! `ck-thalamus-harness session-rows --attach <file> --session <id> [--head]` reads the
 //! server's address and password from its owner-only attach file
@@ -85,9 +87,12 @@ fn lines(rows: &[Value]) -> Vec<Value> {
 }
 
 /// The `--head` line for session `info` (the server's session record), given the models
-/// the server offers in the session's folder: its model, that model's context window and
-/// output limit (the reserve the runner keeps for the reply), and the provider rules.
-fn head(info: &Value, models: &[Value]) -> Result<Value, String> {
+/// the server offers in the session's folder and the session's `rows`, oldest first: its
+/// model, that model's context window, the reserve the runner keeps for the reply (as
+/// Setup reports it), the provider rules, and the cursor of its newest entry. The entries
+/// are mapped and numbered as the runner maps a session no module has sent to yet, so
+/// the checksum is the one the runner checks a view against.
+fn head(info: &Value, models: &[Value], rows: &[Value]) -> Result<Value, String> {
     let provider = info["model"]["providerID"]
         .as_str()
         .ok_or("the session names no model")?;
@@ -102,18 +107,37 @@ fn head(info: &Value, models: &[Value]) -> Result<Value, String> {
         .ok_or_else(|| {
             format!("the server offers no model {provider}/{id} in the session's folder")
         })?;
-    let (Some(context_window), Some(output_reserve)) = (
+    let (Some(context_window), Some(output_limit)) = (
         listed["limit"]["context"].as_u64(),
         listed["limit"]["output"].as_u64(),
     ) else {
         return Err(format!("the server lists no limits for {provider}/{id}"));
     };
+    let output_reserve = crate::runner::compaction::output_reserve(context_window, output_limit);
     let model = cortexkit_role_compaction::setup::ModelRef::new(provider, id);
+    let mut entries =
+        crate::neutral::opencode2::entries(rows, 1, &crate::neutral::Known::default()).map_err(
+            |unreadable| {
+                format!(
+                    "message {} can't be read as an entry: {}",
+                    unreadable.message, unreadable.reason
+                )
+            },
+        )?;
+    crate::neutral::number_session(&mut entries, None);
+    let newest = entries.last().map(|entry| {
+        cortexkit_role_compaction::read::Cursor::new(
+            entry.ordinal,
+            entry.mid.clone(),
+            entry.digest.clone(),
+        )
+    });
     Ok(json!({
         "model": model,
         "context_window": context_window,
         "output_reserve": output_reserve,
         "rules": crate::neutral::setup::rules(&model),
+        "newest": newest,
     }))
 }
 
@@ -138,6 +162,7 @@ fn client(args: &Args) -> Result<Client, String> {
 
 async fn read(args: &Args) -> Result<Vec<Value>, String> {
     let client = client(args)?;
+    let rows = rows(&client, &args.session).await?;
     if args.head {
         let info = client
             .session(&args.session)
@@ -151,19 +176,24 @@ async fn read(args: &Args) -> Result<Vec<Value>, String> {
             .models(directory)
             .await
             .map_err(|error| error.to_string())?;
-        return Ok(vec![head(&info, &models)?]);
+        return Ok(vec![head(&info, &models, &rows)?]);
     }
+    Ok(lines(&rows))
+}
+
+/// Every row of `session`, oldest first.
+async fn rows(client: &Client, session: &str) -> Result<Vec<Value>, String> {
     let mut all = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
         let (rows, cursors) = client
-            .messages(&args.session, "asc", cursor.as_deref(), PAGE)
+            .messages(session, "asc", cursor.as_deref(), PAGE)
             .await
             .map_err(|error| error.to_string())?;
         all.extend(rows);
         match cursors["next"].as_str() {
             Some(next) => cursor = Some(next.to_owned()),
-            None => return Ok(lines(&all)),
+            None => return Ok(all),
         }
     }
 }
@@ -234,14 +264,27 @@ mod tests {
             json!({"providerID": "anthropic", "id": "claude-opus-5-5",
                 "limit": {"context": 1_000_000, "output": 128_000}}),
         ];
-        let line = head(&info, &models).unwrap();
+        let rows = [
+            json!({"id": "u1", "type": "user", "time": {"created": 1}, "text": "first"}),
+            json!({"id": "a1", "type": "assistant", "time": {"created": 2, "completed": 3},
+                "finish": "stop", "content": [{"type": "text", "text": "one"}]}),
+        ];
+        let line = head(&info, &models, &rows).unwrap();
+        // The newest entry's cursor is the one the runner computes for the same rows.
+        let mut entries =
+            crate::neutral::opencode2::entries(&rows, 1, &crate::neutral::Known::default())
+                .unwrap();
+        crate::neutral::number_session(&mut entries, None);
+        assert_eq!(line["newest"]["ordinal"], 2);
+        assert_eq!(line["newest"]["mid"], "a1");
+        assert_eq!(line["newest"]["digest"], entries[1].digest.as_str());
         assert_eq!(line["model"]["provider"], "anthropic");
         assert_eq!(line["model"]["model"], "claude-opus-5-5");
         assert_eq!(line["context_window"], 1_000_000);
         assert_eq!(line["output_reserve"], 128_000);
         assert!(line["rules"].is_object(), "{line}");
         let unlisted = json!({"model": {"providerID": "anthropic", "id": "claude-haiku-5-5"}});
-        assert!(head(&unlisted, &models).is_err());
+        assert!(head(&unlisted, &models, &rows).is_err());
     }
 
     #[test]

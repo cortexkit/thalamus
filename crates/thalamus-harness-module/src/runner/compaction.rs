@@ -88,9 +88,10 @@ impl Runner {
             .map_err(|error| {
                 unavailable(format!("the host's model limits are unreadable: {error}"))
             })?;
-        let Some((context_window, Some(output_reserve))) = limits else {
+        let Some((context_window, Some(output_limit))) = limits else {
             return Err(unavailable("the host doesn't report the model's limits"));
         };
+        let output_reserve = output_reserve(context_window, output_limit);
         Ok(Some(Facts {
             provider: item.provider.clone(),
             preset: item.preset.clone(),
@@ -615,6 +616,15 @@ fn notice_origins(
     notices
 }
 
+/// The tokens the runner keeps free for a reply (W3.4): the model's output limit, but
+/// never more than half its window. Some catalogs give a model an output limit as large
+/// as its window (for example a 262,144-token window and output limit); reserving all
+/// of it would leave no room for history. The host fits each request's output limit
+/// to the room the prompt leaves, so a reply can still use more when there is room.
+pub(crate) fn output_reserve(context_window: u64, output_limit: u64) -> u64 {
+    output_limit.min(context_window / 2)
+}
+
 /// A rough token count of a request carrying `entries`: their full detail at four bytes
 /// a token. Only the over-limit ride uses it, which the provider checks against its
 /// own counts.
@@ -624,6 +634,18 @@ fn estimate_tokens(entries: &[Entry]) -> u64 {
         .map(|entry| serde_json::to_vec(&entry.parts).map_or(0, |bytes| bytes.len()))
         .sum();
     u64::try_from(bytes / 4).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    /// A model's output limit is its reserve, unless it would take more than half the
+    /// window.
+    #[test]
+    fn the_reserve_never_takes_more_than_half_the_window() {
+        assert_eq!(super::output_reserve(1_000_000, 128_000), 128_000);
+        assert_eq!(super::output_reserve(200_000, 64_000), 64_000);
+        assert_eq!(super::output_reserve(262_144, 262_144), 131_072);
+    }
 }
 
 #[cfg(test)]
