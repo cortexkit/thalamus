@@ -1,4 +1,11 @@
-//! OpenCode billing declarations and the read-watermark fence on folder erasure.
+//! OpenCode billing declarations and the read-watermark fence on erasure.
+//!
+//! The roots file follows Astrocyte's contract for Thalamus's OpenCode sessions
+//! (`docs/thalamus-opencode-sessions-contract.md` in astrocyte, version 1): one entry per
+//! private server's data folder, and one `kind: "shared"` entry for the shared
+//! OpenCode 2 server's store, listing that store's sessions. A finished session is
+//! marked `done`, and its folder or its rows in the shared store are erased only once
+//! Astrocyte's read watermark is past its `done_at_ms` plus the grace period.
 use super::*;
 use crate::compaction::client::Transport;
 use std::{
@@ -24,11 +31,71 @@ pub(crate) struct Root {
     done_at_ms: Option<u64>,
 }
 
+/// The shared OpenCode 2 store's entry: the store is always active, and each of its
+/// sessions carries its own state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Shared {
+    path: PathBuf,
+    kind: String,
+    sessions: Vec<SharedSession>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct SharedSession {
+    /// OpenCode's own session id, as the store holds it.
+    session: String,
+    session_ref: String,
+    owner_principal: String,
+    state: String,
+    done_at_ms: Option<u64>,
+}
+
+/// A roots file entry. A shared entry is told apart by its `kind` and `sessions`, which
+/// a folder entry never has.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Entry {
+    Shared(Shared),
+    Folder(Root),
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Document {
     version: u32,
-    roots: Vec<Root>,
+    roots: Vec<Entry>,
 }
+
+impl Document {
+    fn folders(&self) -> impl Iterator<Item = &Root> {
+        self.roots.iter().filter_map(|entry| match entry {
+            Entry::Folder(root) => Some(root),
+            Entry::Shared(_) => None,
+        })
+    }
+
+    fn shared_sessions(&self) -> impl Iterator<Item = &SharedSession> {
+        self.roots.iter().flat_map(|entry| match entry {
+            Entry::Shared(shared) => shared.sessions.as_slice(),
+            Entry::Folder(_) => &[],
+        })
+    }
+
+    /// When the session `reference` was first published done, folder or shared.
+    fn done_at(&self, reference: &str) -> Option<u64> {
+        self.folders()
+            .find(|root| root.session_ref == reference)
+            .map(|root| root.done_at_ms)
+            .or_else(|| {
+                self.shared_sessions()
+                    .find(|item| item.session_ref == reference)
+                    .map(|item| item.done_at_ms)
+            })
+            .flatten()
+    }
+}
+
+/// Where the shared OpenCode 2 server keeps its store, under the module root.
+const SHARED_STORE: &str = "opencode2-server/data/opencode";
 
 pub(crate) struct Billing {
     module_root: PathBuf,
@@ -73,13 +140,55 @@ impl Billing {
         let mut document = self.document.lock().unwrap_or_else(|p| p.into_inner());
         let mut roots = BTreeMap::new();
         let mut done_at = None;
+        let mut shared: Vec<SharedSession> = Vec::new();
         for (reference, session) in sessions {
+            if session.harness == crate::opencode2::HARNESS {
+                // OpenCode's own id: the live handle's, else the one published before
+                // (a host being relaunched has no handle until it is back).
+                let Some(native) = session
+                    .host
+                    .as_ref()
+                    .map(|host| host.native_id.0.clone())
+                    .or_else(|| {
+                        document
+                            .shared_sessions()
+                            .find(|item| item.session_ref == reference)
+                            .map(|item| item.session.clone())
+                    })
+                else {
+                    continue;
+                };
+                let previous = document
+                    .shared_sessions()
+                    .find(|item| item.session_ref == reference);
+                // A head's session is the head's; it is never finished here.
+                let timestamp = previous
+                    .filter(|_| !session.head)
+                    .and_then(|item| item.done_at_ms);
+                if done == Some(reference.as_str()) && !session.head {
+                    done_at = timestamp;
+                }
+                shared.push(SharedSession {
+                    session: native,
+                    session_ref: reference.clone(),
+                    owner_principal: owner_principal(&session)?,
+                    state: if timestamp.is_some()
+                        || (!session.head && done == Some(reference.as_str()))
+                    {
+                        "done"
+                    } else {
+                        "active"
+                    }
+                    .into(),
+                    done_at_ms: timestamp,
+                });
+                continue;
+            }
             let Some(host) = &session.host else {
                 // Restarting a host to apply a changed plan clears its handle until
                 // relaunch succeeds. Keep its last store-derived declaration meanwhile.
                 for previous in document
-                    .roots
-                    .iter()
+                    .folders()
                     .filter(|root| root.session_ref == reference)
                 {
                     if previous.path.exists() {
@@ -136,8 +245,7 @@ impl Billing {
                 return Err("OpenCode billing folder contains a symlink".into());
             }
             let previous = document
-                .roots
-                .iter()
+                .folders()
                 .find(|root| root.path == path && root.session_ref == reference);
             let timestamp = if head {
                 None
@@ -147,17 +255,10 @@ impl Billing {
             if done == Some(reference.as_str()) {
                 done_at = timestamp;
             }
-            let owner = match &session.owner.principal {
-                Principal::Reserved { module_id } => module_id.clone(),
-                Principal::Direct => crate::MODULE_ID.to_owned(),
-                Principal::Unverified => {
-                    return Err("OpenCode billing owner is not attested".into())
-                }
-            };
             let root = Root {
                 path: path.clone(),
                 session_ref: reference.clone(),
-                owner_principal: owner,
+                owner_principal: owner_principal(&session)?,
                 state: if timestamp.is_some() || (!head && done == Some(reference.as_str())) {
                     "done"
                 } else {
@@ -170,16 +271,50 @@ impl Billing {
                 return Err("duplicate OpenCode billing folder".into());
             }
         }
+        let mut entries: Vec<Entry> = roots.into_values().map(Entry::Folder).collect();
+        // The shared store is declared while it holds a session of ours and exists.
+        // It is resolved like a folder, so a symlink can't point the entry elsewhere.
+        if !shared.is_empty() {
+            let expected = self.module_root.join(SHARED_STORE);
+            if let Ok(path) = expected.canonicalize() {
+                if path != expected {
+                    return Err("the shared OpenCode 2 store's path contains a symlink".into());
+                }
+                shared.sort_by(|a, b| a.session_ref.cmp(&b.session_ref));
+                entries.push(Entry::Shared(Shared {
+                    path,
+                    kind: "shared".into(),
+                    sessions: shared,
+                }));
+            }
+        }
         let mut next = Document {
             version: 1,
-            roots: roots.into_values().collect(),
+            roots: entries,
         };
         // Take the timestamp only after collecting the snapshot and resolving paths,
-        // immediately before the write that first publishes the finished folder.
-        for root in &mut next.roots {
-            if root.state == "done" && root.done_at_ms.is_none() {
-                root.done_at_ms = Some(clock());
-                done_at = root.done_at_ms;
+        // immediately before the write that first publishes the finished session.
+        let now = clock();
+        for entry in &mut next.roots {
+            match entry {
+                Entry::Folder(root) => {
+                    if root.state == "done" && root.done_at_ms.is_none() {
+                        root.done_at_ms = Some(now);
+                        if done == Some(root.session_ref.as_str()) {
+                            done_at = root.done_at_ms;
+                        }
+                    }
+                }
+                Entry::Shared(shared) => {
+                    for item in &mut shared.sessions {
+                        if item.state == "done" && item.done_at_ms.is_none() {
+                            item.done_at_ms = Some(now);
+                            if done == Some(item.session_ref.as_str()) {
+                                done_at = item.done_at_ms;
+                            }
+                        }
+                    }
+                }
             }
         }
         if *document != next || !self.directory.join("roots.json").exists() {
@@ -253,19 +388,24 @@ impl Billing {
     }
 
     fn health_reason(&self, now: u64) -> Option<String> {
-        self.document
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .roots
-            .iter()
-            .any(|root| {
-                root.done_at_ms.is_some_and(|done| {
-                    now >= done.saturating_add(GRACE_MS).saturating_add(OVERDUE_MS)
-                })
-            })
-            .then(|| {
-                "OpenCode billing folder erasure has waited over 24 hours for Astrocyte".into()
-            })
+        let document = self.document.lock().unwrap_or_else(|p| p.into_inner());
+        let overdue = |done: Option<u64>| {
+            done.is_some_and(|done| now >= done.saturating_add(GRACE_MS).saturating_add(OVERDUE_MS))
+        };
+        (document.folders().any(|root| overdue(root.done_at_ms))
+            || document
+                .shared_sessions()
+                .any(|item| overdue(item.done_at_ms)))
+        .then(|| "OpenCode billing erasure has waited over 24 hours for Astrocyte".into())
+    }
+}
+
+/// The module that started `session`, as the bare module id the roots file records.
+fn owner_principal(session: &SessionRecord) -> Result<String, Error> {
+    match &session.owner.principal {
+        Principal::Reserved { module_id } => Ok(module_id.clone()),
+        Principal::Direct => Ok(crate::MODULE_ID.to_owned()),
+        Principal::Unverified => Err("OpenCode billing owner is not attested".into()),
     }
 }
 
@@ -295,6 +435,20 @@ impl Runner {
         }
     }
 
+    /// Drop the cached watermark answer, so the next erasure check asks Astrocyte again
+    /// instead of waiting out [`WATERMARK_REUSE_MS`].
+    #[cfg(test)]
+    pub(crate) async fn billing_watermark_forget(&self) {
+        let billing = self
+            .billing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(billing) = billing {
+            *billing.watermark.lock().await = (None, None);
+        }
+    }
+
     pub(crate) fn billing_health_reason(&self) -> Option<String> {
         self.billing
             .read()
@@ -318,14 +472,14 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .clone()?;
         let document = billing.document.lock().unwrap_or_else(|p| p.into_inner());
-        document
-            .roots
-            .iter()
-            .find(|root| root.session_ref == reference)?
-            .done_at_ms
+        document.done_at(reference)
     }
 
-    pub(super) async fn billing_permits_delete(&self, reference: &str) -> Result<bool, Error> {
+    pub(super) async fn billing_permits_delete(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+    ) -> Result<bool, Error> {
         let done_at = self.publish_billing(Some(reference))?;
         let billing = self
             .billing
@@ -334,6 +488,10 @@ impl Runner {
             .clone();
         match (billing, done_at) {
             (Some(billing), Some(done_at)) => Ok(billing.permits(done_at, self.now()).await),
+            // A shared OpenCode 2 session that was never declared done (billing isn't
+            // configured, or the store isn't there) keeps its rows: they may hold calls
+            // Astrocyte has never read.
+            _ if session.harness == crate::opencode2::HARNESS => Ok(false),
             // Legacy workers (and folders already gone) have no billing entry.
             _ => Ok(true),
         }

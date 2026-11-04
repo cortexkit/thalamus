@@ -67,8 +67,14 @@ impl Store {
         // Serialize the file writer with the same fenced writer used by sessions.
         // A superseded module cannot replace a newer module's declaration.
         Ok(self.db.with_conn_fenced(|tx| {
+            // A session whose host copy was deleted holds nothing left to read, so it
+            // is not declared.
             let mut query = tx.prepare(
-                "SELECT session_ref, record FROM harness_runner_session ORDER BY session_ref",
+                "SELECT s.session_ref, s.record FROM harness_runner_session s \
+                 WHERE NOT EXISTS (SELECT 1 FROM harness_runner_tombstone t \
+                     WHERE t.session_ref=s.session_ref AND t.deleted<>0 \
+                       AND t.lineage=json_extract(s.record,'$.lineage')) \
+                 ORDER BY s.session_ref",
             )?;
             let sessions = query
                 .query_map([], |row| {

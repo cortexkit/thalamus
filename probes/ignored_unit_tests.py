@@ -92,7 +92,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_display_rows_name_each_messages_sender",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reply_references_resolve_to_shown_outputs",
-    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_expired_worker_session_stays_in_the_shared_store",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_worker_rows_wait_for_astrocyte_then_go",
     # THALAMUS_OPENCODE_BIN (1.18.35): a private server stopped as a module restart does,
     # then deletion of its owned state; no prompts, operator database, provider
     # credentials, or model requests.

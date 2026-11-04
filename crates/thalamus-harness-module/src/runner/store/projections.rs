@@ -71,10 +71,11 @@ fn parse(raw: &str) -> rusqlite::Result<serde_json::Value> {
 
 impl Tx<'_> {
     /// The run's newest real host user message, not a synthetic tool-result receipt.
-    /// A later run's input must not veto this run's final answer. Native creation order
-    /// matters: an older input can be learned after its steer. The run index reads only
-    /// this run's entries; the role index would read every user message in the
-    /// history line, which an observation pass does for each active run.
+    /// A later run's input must not veto this run's final answer. "Newest" is by when the
+    /// host wrote the message (`written_at`), not by arrival: a message the host wrote
+    /// earlier can reach the runner after a later one that was steered into the run.
+    /// The run index reads only this run's entries; the role index would read every user
+    /// message in the history line, which an observation pass does for each active run.
     pub(crate) fn latest_native_user_mid(
         &self,
         lineage: &str,

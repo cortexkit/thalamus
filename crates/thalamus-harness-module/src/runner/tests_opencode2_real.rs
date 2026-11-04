@@ -2583,13 +2583,47 @@ async fn opencode2_turn_cost_at_1k_and_150k_messages() {
     }
 }
 
-/// An OpenCode 2 worker session that expires stays in the shared server's store while
-/// that store isn't declared to Astrocyte: deleting it would remove model calls
-/// Astrocyte never read.
+/// A stand-in Astrocyte answering `watermark.get` with whatever `response` holds, wrapped
+/// in `result` as Astrocyte's management surface sends it.
+struct Astrocyte {
+    response: std::sync::Mutex<Result<Value, crate::compaction::client::Error>>,
+}
+
+#[async_trait::async_trait]
+impl crate::compaction::client::Transport for Astrocyte {
+    async fn request(
+        &self,
+        _body: Vec<u8>,
+        _budget: std::time::Duration,
+    ) -> Result<Vec<u8>, crate::compaction::client::Error> {
+        self.response
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|value| serde_json::to_vec(&json!({"result": value})).unwrap())
+    }
+}
+
+/// An OpenCode 2 worker session is declared to Astrocyte before its first send, as an
+/// item of the shared store's entry. Once it expires its item is marked done, and its
+/// rows stay in the shared store until Astrocyte's read watermark is past that time
+/// plus the grace period; then the session is deleted and its item removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
-async fn real_opencode2_expired_worker_session_stays_in_the_shared_store() {
+async fn real_opencode2_worker_rows_wait_for_astrocyte_then_go() {
     let rig = Rig::start("real-opencode2-retention").await;
+    let astrocyte = Arc::new(Astrocyte {
+        response: std::sync::Mutex::new(Ok(json!({"watermark_ms": null}))),
+    });
+    rig.runner
+        .enable_billing(&rig.root, Some(astrocyte.clone()))
+        .unwrap();
+    let roots = || -> Value {
+        serde_json::from_slice(
+            &std::fs::read(rig.root.join("opencode-sessions/roots.json")).unwrap(),
+        )
+        .unwrap()
+    };
     let binding = rig.binding("ses_retention_worker");
     let status = rig
         .turn(
@@ -2602,13 +2636,53 @@ async fn real_opencode2_expired_worker_session_stays_in_the_shared_store() {
     let reference = binding.session_ref().unwrap();
     let session = rig.runner.session(&reference).unwrap().unwrap();
     let native = session.host.as_ref().unwrap().native_id.0.clone();
+    let store = rig
+        .root
+        .join("opencode2-server/data/opencode")
+        .canonicalize()
+        .unwrap();
+    assert_eq!(
+        roots(),
+        json!({"version": 1, "roots": [{"path": store, "kind": "shared", "sessions": [
+            {"session": native, "session_ref": reference, "owner_principal": "prefrontal-core",
+             "state": "active", "done_at_ms": null}]}]}),
+        "the session is declared before Astrocyte could miss its calls"
+    );
     rig.runner.expire(&reference, session).await.unwrap();
+    rig.runner.sweep().await;
+    let item = &roots()["roots"][0]["sessions"][0];
+    assert_eq!(item["state"], "done", "{item}");
+    let done = item["done_at_ms"].as_u64().expect("done_at_ms");
+    let held = server_api(&rig, "GET", &format!("/api/session/{native}"), None);
+    assert_eq!(
+        held["data"]["id"],
+        json!(native),
+        "deleted before Astrocyte read it: {held}"
+    );
+
+    // A watermark short of the grace period still keeps the rows.
+    *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms": done + 59_999}));
+    rig.runner.billing_watermark_forget().await;
     rig.runner.sweep().await;
     let held = server_api(&rig, "GET", &format!("/api/session/{native}"), None);
     assert_eq!(
         held["data"]["id"],
         json!(native),
-        "the worker session was deleted: {held}"
+        "deleted inside the grace period: {held}"
+    );
+
+    *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms": done + 60_000}));
+    rig.runner.billing_watermark_forget().await;
+    rig.runner.sweep().await;
+    let gone = server_api(&rig, "GET", &format!("/api/session/{native}"), None);
+    assert!(
+        gone["data"].is_null(),
+        "the session's rows outlived Astrocyte's read: {gone}"
+    );
+    assert_eq!(
+        roots()["roots"],
+        json!([]),
+        "the finished session's item stays listed"
     );
     rig.running.shutdown().await;
 }
