@@ -383,7 +383,28 @@ fn manifest_declares_this_runner_to_routing() {
         [
             ("anthropic.messages", "oauth"),
             ("openai.chatgpt_responses", "chatgpt"),
+            ("openai.chat_completions", "apikey"),
         ]
+    );
+    // Routing may use only the providers the server signs in, so the API-key pair never
+    // picks a vault key for a provider the server doesn't enable.
+    assert_eq!(
+        runner
+            .standing_limits
+            .as_ref()
+            .and_then(|limits| limits.explicit_providers.clone()),
+        Some(
+            [
+                "anthropic",
+                "openai",
+                "deepseek",
+                "cerebras",
+                "openrouter",
+                "opencode-go"
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        )
     );
 }
 
@@ -391,7 +412,8 @@ fn manifest_declares_this_runner_to_routing() {
 /// runner routing may ask to start a session: a Pi head is the person's own process.
 #[test]
 fn pi_heads_declare_their_harness_to_routing() {
-    let declarations = crate::wire::routing_declarations("pi", &[("anthropic.messages", "oauth")]);
+    let declarations =
+        crate::wire::routing_declarations("pi", &[("anthropic.messages", "oauth")], None);
     let slot = serde_json::Value::Object(
         declarations[cortexkit_role_routing::ROLE_DECLARATIONS_KEY].clone(),
     );

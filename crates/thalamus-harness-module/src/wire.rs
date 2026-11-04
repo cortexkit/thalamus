@@ -73,7 +73,11 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
                 optional: vec![],
             },
         }))
-        .role_declarations(routing_declarations(crate::opencode2::HARNESS, OPENCODE2_PAIRS))
+        .role_declarations(routing_declarations(
+            crate::opencode2::HARNESS,
+            OPENCODE2_PAIRS,
+            Some(OPENCODE2_PROVIDERS),
+        ))
         .events(Some(
             crate::session_events::EVENT_NAMES
                 .iter()
@@ -88,15 +92,28 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
 /// The `(wire_api, auth_method)` pairs the shared OpenCode 2 server can drive: one per
 /// auth plugin it loads whose requests have been seen to work there. anthropic-auth
 /// drives Anthropic's Messages API with a Claude subscription, openai-auth the ChatGPT
-/// backend with a ChatGPT subscription. A pair is added once its plugin loads in the
-/// server's configuration and a request through it works. No provider limit is
-/// declared: today each pair's wire format and login method together belong to one
-/// provider. An API-key pair would need one (`standing_limits.explicit_providers`),
-/// since routing could otherwise pick any provider's key in the vault, including one
-/// the server doesn't enable.
+/// backend with a ChatGPT subscription, and claustrum-auth OpenAI-compatible Chat
+/// Completions with an API key. A pair is added once its plugin loads in the server's
+/// configuration and a request through it works.
 const OPENCODE2_PAIRS: &[(&str, &str)] = &[
     ("anthropic.messages", "oauth"),
     ("openai.chatgpt_responses", "chatgpt"),
+    ("openai.chat_completions", "apikey"),
+];
+
+/// The providers the shared OpenCode 2 server signs in, by the model catalog's provider
+/// id (routing matches `standing_limits.explicit_providers` against it). The API-key
+/// pair alone would let routing pick any provider's key in the vault, including one the
+/// server doesn't enable. The limit applies to every pair, so the subscription
+/// providers are listed too. Keep it equal to the server's enabled providers that have
+/// a pair above.
+const OPENCODE2_PROVIDERS: &[&str] = &[
+    "anthropic",
+    "openai",
+    "deepseek",
+    "cerebras",
+    "openrouter",
+    "opencode-go",
 ];
 
 /// The pairs Pi heads can drive: the Pi extension relays account choices for
@@ -131,7 +148,7 @@ pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>)
             vault_grants: vec![],
             identity: IdentityBinding { requires: vec![], optional: vec![] },
         }))
-        .role_declarations(routing_declarations("pi", PI_PAIRS))
+        .role_declarations(routing_declarations("pi", PI_PAIRS, None))
         .events(Some(
             crate::session_events::EVENT_NAMES
                 .iter()
@@ -154,10 +171,12 @@ pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>)
 /// only once its policy lists it. `harness` is the one harness the module hosts:
 /// `opencode2` for this module, `pi` for Pi heads, whose relay lives in the Pi
 /// extension. Pi heads are the person's own Pi processes, so routing can't ask that
-/// module to start a session.
+/// module to start a session. `providers`, when given, limits the runner to credentials
+/// of those providers (`standing_limits.explicit_providers`).
 pub(crate) fn routing_declarations(
     harness: &str,
     pairs: &[(&str, &str)],
+    providers: Option<&[&str]>,
 ) -> std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>> {
     let pairs: Vec<serde_json::Value> = pairs
         .iter()
@@ -170,9 +189,12 @@ pub(crate) fn routing_declarations(
         "harnesses": [harness],
         "default_harness": harness,
     }});
-    let serde_json::Value::Object(slot) = slot else {
+    let serde_json::Value::Object(mut slot) = slot else {
         unreachable!("a JSON object literal")
     };
+    if let Some(providers) = providers {
+        slot["runner"]["standing_limits"] = serde_json::json!({"explicit_providers": providers});
+    }
     std::collections::BTreeMap::from([("routing/v1".to_owned(), slot)])
 }
 
