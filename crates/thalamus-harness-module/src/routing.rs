@@ -109,24 +109,34 @@ impl Relay {
         let worker_counters = counters.clone();
         tokio::spawn(async move {
             while let Some((module, params)) = rx.recv().await {
-                if matches!(
-                    tokio::time::timeout(
-                        TIMEOUT,
-                        transport.call(&module, "route.account_observe", params)
-                    )
-                    .await,
-                    Ok(Ok(_))
-                ) {
-                    worker_counters
-                        .observations
-                        .sent
-                        .fetch_add(1, Ordering::Relaxed);
-                } else {
-                    worker_counters
-                        .observations
-                        .failed
-                        .fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(target: "routing", "account observation failed; not retried");
+                let kind = params["kind"].as_str().unwrap_or("unknown").to_owned();
+                let failure = match tokio::time::timeout(
+                    TIMEOUT,
+                    transport.call(&module, "route.account_observe", params),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => None,
+                    // Routing's refusal code, or `unavailable` when the call never reached it.
+                    Ok(Err(refusal)) => {
+                        Some(refusal["code"].as_str().unwrap_or("unavailable").to_owned())
+                    }
+                    Err(_) => Some("timeout".to_owned()),
+                };
+                match failure {
+                    None => {
+                        worker_counters
+                            .observations
+                            .sent
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(reason) => {
+                        worker_counters
+                            .observations
+                            .failed
+                            .fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(target: "routing", %module, %kind, %reason, "account observation failed; not retried");
+                    }
                 }
             }
         });
