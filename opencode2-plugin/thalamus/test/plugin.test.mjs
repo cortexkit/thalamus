@@ -29,6 +29,9 @@ function context() {
       async hook(name, callback) { hooks.set(name, callback); return { dispose: async () => {} }; },
       async context() { return ctx.rows; },
     },
+    permission: {
+      async hook(name, callback) { hooks.set(`permission.${name}`, callback); return { dispose: async () => {} }; },
+    },
     tool: {
       async hook(name, callback) { hooks.set(`tool.${name}`, callback); return { dispose: async () => {} }; },
       async transform(callback) {
@@ -184,6 +187,29 @@ test("a folder whose plugin can't reach the module refuses every request", async
   assert.throws(() => ctx.hooks.get("context")({ sessionID: "ses_1", tools: {} }), { code: "invalid_launch_settings" });
   assert.throws(() => ctx.hooks.get("tool.execute.before")({ sessionID: "ses_1", tool: "board" }),
     { code: "invalid_launch_settings" });
+});
+
+test("a permission prompt is answered no, with a reason, never left waiting", async () => {
+  for (const broken of [false, true]) {
+    const ctx = context();
+    const connect = broken
+      ? () => { throw Object.assign(new Error("x"), { code: "thalamus_unavailable" }); }
+      : () => module({}).call;
+    await Promise.all(setupWith(ctx, connect));
+    const evaluate = ctx.hooks.get("permission.evaluate");
+    assert.ok(evaluate, "no permission rule registered");
+    const asked = { sessionID: "ses_1", action: "doom_loop", resources: ["bash_watch"], effect: "ask" };
+    evaluate(asked);
+    assert.equal(asked.effect, "deny", `a prompt would wait unseen (module ${broken ? "unreachable" : "reachable"})`);
+    assert.match(asked.message, /doom_loop needs approval/);
+    // A decision OpenCode already made stands.
+    for (const effect of ["allow", "deny"]) {
+      const decided = { sessionID: "ses_1", action: "edit", resources: ["a"], effect };
+      evaluate(decided);
+      assert.equal(decided.effect, effect);
+      assert.equal(decided.message, undefined);
+    }
+  }
 });
 
 test("tool results take OpenCode 2's content shape", () => {

@@ -370,6 +370,18 @@ export function createThalamus({
   return { context, gate, prompt, ensure, compaction };
 }
 
+// What a permission prompt is answered with on a hosted session. Nobody watches the
+// shared server's own prompt, so a request left waiting there would hold the run with no
+// sign of why; the plan already chose the session's tools, so a check that would need a
+// person's answer is answered no, and the tool fails with this message, which the model
+// and the transcript both show.
+export function answerPermission(event) {
+  if (event.effect !== "ask") return;
+  event.effect = "deny";
+  event.message = `Thalamus answers permission prompts by rule on hosted sessions: `
+    + `${event.action} needs approval, which this session's plan doesn't give`;
+}
+
 // The plugin for one project folder. Its hooks are registered before anything that can
 // fail: if setup threw first, OpenCode would skip the plugin for the folder and send its
 // requests unmanaged. When the module can't be reached, every hook refuses instead.
@@ -393,6 +405,8 @@ export function setupWith(ctx, makeCall) {
     ctx.session.hook("prompt", (event) => ready().prompt(ctx, event)),
     ctx.session.hook("compaction", (event) => ready().compaction(event)),
     ctx.tool.hook("execute.before", (event) => ready().gate(event)),
+    // Answered by rule even when the module can't be reached: a prompt would wait unseen.
+    ctx.permission.hook("evaluate", (event) => answerPermission(event)),
     // Auxiliary model requests have no plan: a title or summary run would send the
     // session's history under OpenCode's own system text and tools.
     ...["title", "generate"].map((kind) =>
