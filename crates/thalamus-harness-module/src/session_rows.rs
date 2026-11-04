@@ -18,9 +18,11 @@
 //!
 //! `ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]`
 //! reads a Pi session's journal read-only instead, best a stopped copy, and lists its
-//! active branch from the root to the leaf as `{"id", "kind", "number", "compaction"}`:
-//! `kind` is the journal entry's `type`, and only message, custom message and branch
-//! summary entries are numbered. With `--head` it prints the newest entry's cursor and
+//! active branch from the root to the leaf as `{"id", "kind", "number", "compaction",
+//! "role", "has_tool_call_id"}`: `kind` is the journal entry's `type`, and only message,
+//! custom message and branch summary entries are numbered. A message entry also names
+//! its `message.role`, and a tool result whether it names the call it answers, which a
+//! provider moving the session needs to number it as Pi's own plugin did. With `--head` it prints the newest entry's cursor and
 //! the model of the branch's newest model change, with that model's provider rules; a
 //! journal holds no context window, which the head reports when it attaches.
 
@@ -114,6 +116,15 @@ fn pi_lines(rows: &[Value]) -> Vec<Value> {
     rows.iter()
         .map(|row| {
             let mut line = json!({"id": row["id"], "kind": row["type"]});
+            if row["type"] == "message" {
+                let message = &row["message"];
+                line["role"] = message["role"].clone();
+                if message["role"] == "toolResult" {
+                    line["has_tool_call_id"] = json!(message["toolCallId"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty()));
+                }
+            }
             if matches!(
                 row["type"].as_str(),
                 Some("message" | "custom_message" | "branch_summary")
@@ -453,9 +464,15 @@ mod tests {
             json!({"type": "message", "id": "x1", "parentId": "u1", "timestamp": at,
                 "message": {"role": "user", "content": "abandoned", "timestamp": 1}}),
             json!({"type": "message", "id": "a1", "parentId": "u1", "timestamp": at,
-                "message": {"role": "assistant", "content": [{"type": "text", "text": "two"}],
-                    "stopReason": "stop", "timestamp": 2}}),
-            json!({"type": "compaction", "id": "c1", "parentId": "a1", "timestamp": at,
+                "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "call1",
+                    "name": "read", "arguments": {}}], "stopReason": "toolUse", "timestamp": 2}}),
+            json!({"type": "message", "id": "r1", "parentId": "a1", "timestamp": at,
+                "message": {"role": "toolResult", "toolCallId": "call1", "toolName": "read",
+                    "content": [{"type": "text", "text": "done"}], "isError": false, "timestamp": 3}}),
+            json!({"type": "message", "id": "r2", "parentId": "r1", "timestamp": at,
+                "message": {"role": "toolResult", "toolCallId": "", "toolName": "read",
+                    "content": [{"type": "text", "text": "orphan"}], "isError": false, "timestamp": 3}}),
+            json!({"type": "compaction", "id": "c1", "parentId": "r2", "timestamp": at,
                 "summary": "s", "firstKeptEntryId": "a1", "tokensBefore": 0}),
             json!({"type": "custom_message", "id": "n1", "parentId": "c1", "timestamp": at,
                 "customType": "cortexkit:note", "content": "note", "display": true}),
@@ -467,15 +484,17 @@ mod tests {
             pi_lines(&rows),
             [
                 json!({"id": "m1", "kind": "model_change"}),
-                json!({"id": "s1", "kind": "message", "number": 1}),
-                json!({"id": "u1", "kind": "message", "number": 2}),
-                json!({"id": "a1", "kind": "message", "number": 3}),
+                json!({"id": "s1", "kind": "message", "role": "system", "number": 1}),
+                json!({"id": "u1", "kind": "message", "role": "user", "number": 2}),
+                json!({"id": "a1", "kind": "message", "role": "assistant", "number": 3}),
+                json!({"id": "r1", "kind": "message", "role": "toolResult", "has_tool_call_id": true, "number": 4}),
+                json!({"id": "r2", "kind": "message", "role": "toolResult", "has_tool_call_id": false, "number": 5}),
                 json!({"id": "c1", "kind": "compaction", "compaction": true}),
-                json!({"id": "n1", "kind": "custom_message", "number": 4}),
+                json!({"id": "n1", "kind": "custom_message", "number": 6}),
             ]
         );
         let head = pi_head(&rows).unwrap();
-        assert_eq!(head["newest"]["ordinal"], 4, "{head}");
+        assert_eq!(head["newest"]["ordinal"], 6, "{head}");
         assert_eq!(head["newest"]["mid"], "n1", "{head}");
         assert_eq!(head["model"]["provider"], "anthropic", "{head}");
         assert!(head["rules"].is_object(), "{head}");
