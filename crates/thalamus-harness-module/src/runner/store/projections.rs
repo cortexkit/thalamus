@@ -455,10 +455,21 @@ mod tests {
     fn per_turn_entry_reads_use_their_indexes() {
         let dir = tempfile::tempdir().unwrap();
         let (store, _) = crate::tests::open(&dir.path().join("store.db"));
-        use thalamus_harness::ledger::llm_runner as ledger;
+        use thalamus_harness::ledger;
         for (namespace, migrations) in [
-            (ledger::NAMESPACE, ledger::MIGRATIONS),
-            (ledger::WINDOW_NAMESPACE, ledger::WINDOW_MIGRATIONS),
+            (ledger::HARNESS_LEDGER_NAMESPACE, ledger::MIGRATIONS),
+            (
+                ledger::DELIVERY_MESSAGE_NAMESPACE,
+                ledger::DELIVERY_MESSAGE_MIGRATIONS,
+            ),
+            (
+                ledger::llm_runner::NAMESPACE,
+                ledger::llm_runner::MIGRATIONS,
+            ),
+            (
+                ledger::llm_runner::WINDOW_NAMESPACE,
+                ledger::llm_runner::WINDOW_MIGRATIONS,
+            ),
         ] {
             store.migrate(namespace, migrations).unwrap();
         }
@@ -467,6 +478,14 @@ mod tests {
                 "a run's newest assistant entry",
                 super::super::window::last_assistant_of_run_sql(),
                 vec!["USING INDEX harness_runner_entry_run (session_ref=? AND lineage=? AND run_id=?)"],
+            ),
+            (
+                "the deliveries that wrote a message",
+                super::super::records::DELIVERED_MESSAGE.to_owned(),
+                vec![
+                    "SEARCH d USING INDEX harness_delivery_message (<expr>=?)",
+                    "SEARCH s USING INDEX harness_runner_send_delivery (session_ref=? AND <expr>=?)",
+                ],
             ),
             (
                 "a receipt's unattributed entries",
@@ -480,8 +499,12 @@ mod tests {
             let plan: Vec<String> = store
                 .with_read(|conn| {
                     let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-                    let rows = statement
-                        .query_map(rusqlite::params!["s", "l", "r"], |row| row.get::<_, String>(3))?;
+                    let values = ["s", "l", "r"];
+                    let count = statement.parameter_count();
+                    let rows = statement.query_map(
+                        rusqlite::params_from_iter(&values[..count]),
+                        |row| row.get::<_, String>(3),
+                    )?;
                     rows.collect()
                 })
                 .unwrap();

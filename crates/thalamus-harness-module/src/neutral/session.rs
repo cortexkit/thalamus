@@ -398,6 +398,8 @@ impl Compaction {
     /// attributed belongs to the latest request rendered before it, and is recorded so.
     /// Replies from before any recorded request (history from before the runner, a
     /// moved session) have none.
+    /// Only `replies` are read and recorded, so a session's attributions growing with
+    /// every turn doesn't grow what each step loads; the answer holds only those replies.
     pub async fn generated_under(
         &self,
         session_ref: &str,
@@ -405,9 +407,26 @@ impl Compaction {
     ) -> Result<HashMap<String, AppliedView>, String> {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut stored = self.load(session_ref)?;
-        let mut changed = false;
+        // Attributions recorded by builds that kept them in the session's state move to
+        // their own table once.
+        if !stored.views.generated_under.is_empty() {
+            let legacy: Vec<(String, AppliedView)> =
+                std::mem::take(&mut stored.views.generated_under)
+                    .into_iter()
+                    .collect();
+            self.store
+                .put_reply_views(session_ref, &legacy)
+                .map_err(|error| error.to_string())?;
+            self.save(session_ref, &stored)?;
+        }
+        let mids: Vec<&str> = replies.iter().map(|(mid, _)| mid.as_str()).collect();
+        let mut known = self
+            .store
+            .reply_views(session_ref, &mids)
+            .map_err(|error| error.to_string())?;
+        let mut new = Vec::new();
         for (mid, created) in replies {
-            if stored.views.generated_under.contains_key(mid) {
+            if known.contains_key(mid) {
                 continue;
             }
             let view = stored
@@ -418,14 +437,14 @@ impl Compaction {
                 .find(|request| request.at_ms <= *created)
                 .and_then(|request| request.view.clone());
             if let Some(view) = view {
-                stored.views.generated_under.insert(mid.clone(), view);
-                changed = true;
+                known.insert(mid.clone(), view.clone());
+                new.push((mid.clone(), view));
             }
         }
-        if changed {
-            self.save(session_ref, &stored)?;
-        }
-        Ok(stored.views.generated_under.into_iter().collect())
+        self.store
+            .put_reply_views(session_ref, &new)
+            .map_err(|error| error.to_string())?;
+        Ok(known)
     }
 
     /// The request that wrote a reply stamped at `created` (the host's clock): when it

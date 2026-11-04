@@ -17,6 +17,7 @@
 
 use std::sync::Arc;
 
+use cortexkit_role_compaction::view::AppliedView;
 use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension};
 
@@ -48,6 +49,20 @@ CREATE TABLE runner_part_number (
     PRIMARY KEY(session_ref, number, since_ms)
 ) WITHOUT ROWID;
 CREATE INDEX runner_part_number_mid ON runner_part_number(session_ref, mid);",
+}];
+/// The view each reply was produced under (`Views::generated_under`), one row per
+/// reply. A step reads and writes only the replies it maps, so a session's attributions
+/// growing with every turn doesn't grow what each turn loads and saves.
+pub(crate) const REPLY_VIEW_NAMESPACE: &str = "runner_reply_view";
+pub(crate) const REPLY_VIEW_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: "
+CREATE TABLE runner_reply_view (
+    session_ref TEXT NOT NULL,
+    mid TEXT NOT NULL,
+    view TEXT NOT NULL,
+    PRIMARY KEY(session_ref, mid)
+) WITHOUT ROWID;",
 }];
 pub(crate) const FLOOR_NAMESPACE: &str = "runner_history_floor";
 pub(crate) const FLOOR_MIGRATIONS: &[Migration] = &[Migration {
@@ -99,6 +114,12 @@ impl CompactionStore {
         {
             return Err("runner_part_numbers_schema_ahead".into());
         }
+        if store
+            .migrate(REPLY_VIEW_NAMESPACE, REPLY_VIEW_MIGRATIONS)?
+            .store_ahead()
+        {
+            return Err("runner_reply_view_schema_ahead".into());
+        }
         Ok(Self(store))
     }
 
@@ -143,19 +164,79 @@ impl CompactionStore {
         Ok(())
     }
 
-    /// Discard the session's compaction state and its part numbers. Its history-version
-    /// floor stays.
+    /// Discard the session's compaction state, its part numbers and its replies' views.
+    /// Its history-version floor stays.
     pub fn erase(&self, session_ref: &str) -> Result<(), crate::Error> {
         self.0.with_conn(|conn| {
-            conn.execute(
-                "DELETE FROM runner_compaction_session WHERE session_ref=?1",
-                params![session_ref],
+            for table in [
+                "runner_compaction_session",
+                "runner_part_number",
+                "runner_reply_view",
+            ] {
+                conn.execute(
+                    &format!("DELETE FROM {table} WHERE session_ref=?1"),
+                    params![session_ref],
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The recorded view of each of `mids` that has one.
+    pub fn reply_views(
+        &self,
+        session_ref: &str,
+        mids: &[&str],
+    ) -> Result<std::collections::HashMap<String, AppliedView>, crate::Error> {
+        let found: Vec<(String, String)> = self.0.with_read(|conn| {
+            let mut statement = conn.prepare_cached(
+                "SELECT mid,view FROM runner_reply_view WHERE session_ref=?1 AND mid=?2",
             )?;
-            conn.execute(
-                "DELETE FROM runner_part_number WHERE session_ref=?1",
-                params![session_ref],
-            )
-            .map(drop)
+            let mut found = Vec::new();
+            for mid in mids {
+                if let Some(row) = statement
+                    .query_row(params![session_ref, mid], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .optional()?
+                {
+                    found.push(row);
+                }
+            }
+            Ok(found)
+        })?;
+        found
+            .into_iter()
+            .map(|(mid, view)| Ok((mid, serde_json::from_str(&view)?)))
+            .collect()
+    }
+
+    /// Record the view each of `views`' replies was produced under, in one transaction.
+    /// A reply already recorded keeps its view.
+    pub fn put_reply_views(
+        &self,
+        session_ref: &str,
+        views: &[(String, AppliedView)],
+    ) -> Result<(), crate::Error> {
+        if views.is_empty() {
+            return Ok(());
+        }
+        let encoded: Vec<(&str, String)> = views
+            .iter()
+            .map(|(mid, view)| Ok((mid.as_str(), serde_json::to_string(view)?)))
+            .collect::<Result<_, serde_json::Error>>()?;
+        self.0.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut insert = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO runner_reply_view(session_ref,mid,view) VALUES(?1,?2,?3)",
+                )?;
+                for (mid, view) in &encoded {
+                    insert.execute(params![session_ref, mid, view])?;
+                }
+            }
+            tx.commit()
         })?;
         Ok(())
     }

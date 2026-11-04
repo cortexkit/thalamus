@@ -99,6 +99,19 @@ pub(super) fn view_encoded(bytes: usize) {
     let _ = bytes;
 }
 
+/// [`Tx::delivered_messages`]'s query for one message. `CROSS JOIN` keeps the delivery as
+/// the outer loop: the other order walks every send of the session. `+d.id` drops the
+/// column's text affinity, without which SQLite can't match the send index's expression
+/// and reads every send of the session for each delivery.
+pub(crate) const DELIVERED_MESSAGE: &str =
+    "SELECT json_extract(d.receipt,'$.host_metadata.message_id'), \
+     COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')), \
+     json_extract(s.record,'$.ordered.template') \
+     FROM harness_delivery d INDEXED BY harness_delivery_message \
+     CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery \
+     WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
+     AND s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=+d.id";
+
 impl Tx<'_> {
     pub(super) fn all_runs<T: DeserializeOwned>(&self, calls: bool) -> rusqlite::Result<Vec<T>> {
         let ids = self
@@ -679,19 +692,24 @@ impl Tx<'_> {
     /// Every message a send delivered, with that send's sender and template: `(message
     /// id, sender, template)`. A send's delivery is bound to the message it wrote once
     /// the host reports it landed.
-    pub(crate) fn delivered_messages(&self) -> rusqlite::Result<Vec<super::DeliveredMessage>> {
-        let mut statement = self.tx.prepare(
-            "SELECT json_extract(d.receipt,'$.host_metadata.message_id'),
-                    COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')),
-                    json_extract(s.record,'$.ordered.template')
-             FROM harness_delivery d JOIN harness_runner_send s
-             ON s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=d.id
-             WHERE json_extract(d.receipt,'$.host_metadata.message_id') IS NOT NULL",
-        )?;
-        let rows = statement.query_map(params![self.session_ref], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?;
-        rows.collect()
+    /// The deliveries that wrote any of `mids`, each with its send's sender and template.
+    /// It reads only those messages' deliveries, through the index of deliveries by the
+    /// message they wrote, so its cost follows `mids`, not every send the session had.
+    pub(crate) fn delivered_messages(
+        &self,
+        mids: &[&str],
+    ) -> rusqlite::Result<Vec<super::DeliveredMessage>> {
+        let mut out = Vec::new();
+        let mut statement = self.tx.prepare_cached(DELIVERED_MESSAGE)?;
+        for mid in mids {
+            let rows = statement.query_map(params![self.session_ref, mid], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
     }
     /// Whether a send's delivery was handed to the host and isn't yet bound to the
     /// message it wrote. Until it is, a user message the host just stored may be that

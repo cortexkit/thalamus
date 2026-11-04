@@ -476,9 +476,11 @@ impl Runner {
             Principal::Reserved { module_id } => Some(module_id.as_str()),
             _ => None,
         };
+        // Only the messages being mapped can be notices here.
+        let mids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
         let delivered = self
             .store
-            .read(session_ref, |tx| tx.delivered_messages())
+            .read(session_ref, |tx| tx.delivered_messages(&mids))
             .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
         known.notices = notice_origins(owner, delivered);
         // Sends delivered with a tool result (llm-runner's `tool_result` delivery): the

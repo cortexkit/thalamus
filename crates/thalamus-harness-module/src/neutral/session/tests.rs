@@ -380,6 +380,49 @@ async fn each_reply_is_attributed_the_view_its_request_was_rendered_under() {
     assert!(!attributed.contains_key("unviewed"));
 }
 
+/// A step reads the attributions of only the replies it maps, and the session's state
+/// it loads on every step doesn't hold them, so it doesn't grow with each turn taken.
+/// One recorded by a build that kept them in that state moves out on first read.
+#[tokio::test]
+async fn attributions_stay_out_of_the_state_each_step_loads() {
+    let (_dir, compaction) = compaction();
+    let view = cortexkit_role_compaction::view::AppliedView::new(7, "c");
+    let mut stored = compaction.load("s1").unwrap();
+    stored
+        .views
+        .generated_under
+        .insert("legacy".into(), view.clone());
+    compaction.save("s1", &stored).unwrap();
+    compaction.rendered("s1", 1_000, None, None).await.unwrap();
+
+    let attributed = compaction
+        .generated_under("s1", &[("legacy".to_owned(), 900)])
+        .await
+        .unwrap();
+    assert_eq!(
+        attributed.get("legacy"),
+        Some(&view),
+        "a recorded attribution was lost"
+    );
+    assert!(
+        compaction
+            .load("s1")
+            .unwrap()
+            .views
+            .generated_under
+            .is_empty(),
+        "attributions stay in the state every step loads"
+    );
+    let other = compaction
+        .generated_under("s1", &[("another".to_owned(), 900)])
+        .await
+        .unwrap();
+    assert!(
+        !other.contains_key("legacy"),
+        "a step got attributions for replies it doesn't map: {other:?}"
+    );
+}
+
 /// A notice and a ride carry the prompt size the newest request reported: the newest
 /// assistant entry that carries one. Without it the provider can't tell how full the
 /// window is.

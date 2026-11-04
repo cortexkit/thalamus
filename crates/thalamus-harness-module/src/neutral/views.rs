@@ -42,11 +42,13 @@ pub struct Views {
     /// rendered, so a reply belongs to the latest request rendered before it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<Rendered>,
-    /// The view each assistant message was produced under, by message id. Some
-    /// providers sign a reply's reasoning, and the signature holds only while the
-    /// history before it is sent exactly as it was for that request. So the view
-    /// library (`cortexkit-compaction-view`) checks a new view's edits against the
-    /// history as rendered under this view.
+    /// The view each assistant message was produced under, by message id, as builds
+    /// before the `runner_reply_view` table kept it here; read once and moved there
+    /// (`Compaction::generated_under`), so new state leaves it empty. Some providers sign
+    /// a reply's reasoning, and the signature holds only while the history before it is
+    /// sent exactly as it was for that request. So the view library
+    /// (`cortexkit-compaction-view`) checks a new view's edits against the history as
+    /// rendered under this view.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub generated_under: BTreeMap<String, AppliedView>,
     /// Set when the session moved here from another host with its provider's first

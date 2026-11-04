@@ -17,6 +17,15 @@ pub mod llm_runner;
 pub mod open;
 
 pub const HARNESS_LEDGER_NAMESPACE: &str = "harness_ledger";
+/// The index of deliveries by the message each wrote (`harness_delivery_message`), so a
+/// runner finds which of a window's messages a send wrote without reading every send of
+/// the session. Its own namespace, so a build without it still opens the store.
+pub const DELIVERY_MESSAGE_NAMESPACE: &str = "harness_delivery_message";
+pub const DELIVERY_MESSAGE_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: "CREATE INDEX harness_delivery_message \
+        ON harness_delivery(json_extract(receipt,'$.host_metadata.message_id'));",
+}];
 pub const MIGRATION_VERSION: u32 = 5;
 pub const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
@@ -297,13 +306,18 @@ impl Ledger {
     /// Attach to the caller's store and record migration versions in `cortexkit_schema_version`,
     /// where deployment checks can detect schemas an older rollback build cannot open.
     pub fn open(store: Arc<SqliteStore>, default_hold_limit: HoldLimit) -> Result<Self> {
-        let outcome = store.migrate(HARNESS_LEDGER_NAMESPACE, MIGRATIONS)?;
-        if outcome.store_ahead() {
-            return Err(LedgerRefusal::SchemaAhead {
-                recorded: outcome.recorded,
-                supported: outcome.chain_max,
+        for (namespace, migrations) in [
+            (HARNESS_LEDGER_NAMESPACE, MIGRATIONS),
+            (DELIVERY_MESSAGE_NAMESPACE, DELIVERY_MESSAGE_MIGRATIONS),
+        ] {
+            let outcome = store.migrate(namespace, migrations)?;
+            if outcome.store_ahead() {
+                return Err(LedgerRefusal::SchemaAhead {
+                    recorded: outcome.recorded,
+                    supported: outcome.chain_max,
+                }
+                .into());
             }
-            .into());
         }
         Ok(Self {
             store,

@@ -2267,7 +2267,11 @@ async fn opencode2_turn_cost_at_1k_and_150k_messages() {
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
     const KEPT: usize = 500;
     const WARM_UP: usize = 3;
-    const TURNS: usize = 200;
+    // `THALAMUS_COST_TURNS` measures more turns, to see whether a cost levels off.
+    let turns: usize = std::env::var("THALAMUS_COST_TURNS")
+        .ok()
+        .and_then(|turns| turns.parse().ok())
+        .unwrap_or(200);
     const EVERY: usize = 50;
     // `THALAMUS_COST_SIZES` (comma-separated) measures only those sizes.
     let sizes: Vec<usize> = std::env::var("THALAMUS_COST_SIZES")
@@ -2570,10 +2574,10 @@ async fn opencode2_turn_cost_at_1k_and_150k_messages() {
             turn(1 + n).await;
             total += 2;
         }
-        let mut cpus = Vec::with_capacity(TURNS);
-        let mut walls = Vec::with_capacity(TURNS);
+        let mut cpus = Vec::with_capacity(turns);
+        let mut walls = Vec::with_capacity(turns);
         let mut handovers = Vec::new();
-        for n in 0..TURNS {
+        for n in 0..turns {
             if n > 0 && n % EVERY == 0 {
                 version += 1;
                 handovers.push(hand_over(total, version).await);
@@ -2602,7 +2606,7 @@ async fn opencode2_turn_cost_at_1k_and_150k_messages() {
             })
             .unwrap_or_default();
         eprintln!("opencode2 turn cost: messages={size} peak_memory {peak}");
-        eprintln!("opencode2 turn cost: messages={size} turns={TURNS} cpu_us median={} p95={} min={} max={}",
+        eprintln!("opencode2 turn cost: messages={size} turns={turns} cpu_us median={} p95={} min={} max={}",
             at(0.5), at(0.95), sorted[0], sorted[sorted.len() - 1]);
         eprintln!("opencode2 turn cost: messages={size} raw_cpu_us={cpus:?}");
         eprintln!("opencode2 turn cost: messages={size} raw_wall_us={walls:?}");
