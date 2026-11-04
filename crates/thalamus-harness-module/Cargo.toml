@@ -32,6 +32,7 @@ required-features = ["test-support"]
 
 [dependencies]
 cortexkit-role-compaction = { workspace = true }
+cortexkit-tokens = { workspace = true }
 cortexkit-compaction-view = { workspace = true }
 thalamus-host-supervisor = { path = "../thalamus-host-supervisor" }
 thalamus-high-water = { path = "../thalamus-high-water" }

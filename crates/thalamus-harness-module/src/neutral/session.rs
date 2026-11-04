@@ -20,6 +20,7 @@ use cortexkit_role_compaction::read::{Cursor, Entry};
 use cortexkit_role_compaction::ride::RideRequest;
 use cortexkit_role_compaction::rules::ProviderRules;
 use cortexkit_role_compaction::setup::ModelRef;
+use cortexkit_role_compaction::tokens::SurfaceTokens;
 use cortexkit_role_compaction::wire::Refusal;
 use serde_json::Value;
 
@@ -91,6 +92,29 @@ pub struct Facts {
     pub model: ModelRef,
     pub context_window: u64,
     pub output_reserve: u64,
+    /// The token counts of the system text and tool definitions the runner handed the
+    /// host for the session's newest request, sent on notices only. The host renders
+    /// them into the provider's request, so they are estimates.
+    pub surface: Option<SurfaceCounts>,
+}
+
+/// The token counts of a request's system text and tool definitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceCounts {
+    pub system: u64,
+    pub tools: u64,
+}
+
+impl SurfaceCounts {
+    /// Count `system` and `tools`, the tool definitions' JSON, with the tokenizer
+    /// family of `model`. `None` when that family isn't built into this binary.
+    pub fn count(model: &ModelRef, system: &str, tools: &str) -> Option<Self> {
+        let family = cortexkit_tokens::family_for_model(&model.model).family;
+        Some(Self {
+            system: cortexkit_tokens::count(family, system)?,
+            tools: cortexkit_tokens::count(family, tools)?,
+        })
+    }
 }
 
 impl Facts {
@@ -115,6 +139,19 @@ impl Facts {
             .find_map(|entry| entry.usage.as_ref()?.prompt_tokens)
         {
             Some(tokens) => conditions.with_last_prompt_tokens(tokens),
+            None => conditions,
+        }
+    }
+
+    /// A notice's conditions: [`Self::conditions`] and, when known, the newest request's
+    /// system-text and tool-definition counts, marked inexact because the host renders
+    /// them. Rides never carry these.
+    fn notice_conditions(&self, entries: &[Entry]) -> Conditions {
+        let conditions = self.conditions(entries);
+        match self.surface {
+            Some(counts) => conditions
+                .with_system_tokens(SurfaceTokens::new(counts.system, false))
+                .with_tools_tokens(SurfaceTokens::new(counts.tools, false)),
             None => conditions,
         }
     }
@@ -519,9 +556,10 @@ impl Compaction {
                     return Ok(());
                 }
                 let applied = stored.views.applied_name();
-                let Some(notice) = stored
-                    .outbox
-                    .next(entries, applied, facts.conditions(entries))
+                let Some(notice) =
+                    stored
+                        .outbox
+                        .next(entries, applied, facts.notice_conditions(entries))
                 else {
                     return Ok(());
                 };

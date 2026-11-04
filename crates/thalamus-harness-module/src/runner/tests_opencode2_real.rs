@@ -573,6 +573,22 @@ async fn real_opencode2_session_renders_its_compaction_view() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
+    // A notice tells the provider how full the window is (the newest reported prompt)
+    // and what the request was handed besides its messages, counted by the runner and
+    // marked inexact, because OpenCode renders them into the provider's request.
+    let notices = mc.calls_to("compaction.notice");
+    let conditions = &notices.last().unwrap()["params"]["conditions"];
+    assert!(
+        conditions["last_prompt_tokens"].as_u64().unwrap_or(0) > 0,
+        "{conditions}"
+    );
+    for counted in ["system_tokens", "tools_tokens"] {
+        assert!(
+            conditions[counted]["count"].as_u64().unwrap_or(0) > 0
+                && conditions[counted]["exact"] == false,
+            "{conditions}"
+        );
+    }
     // Each reply names the view it was produced under, which the view library
     // (`cortexkit-compaction-view`) needs to keep a provider's signed reasoning valid:
     // the second turn's reply was produced under view 1, the first turn's under none.
@@ -1729,7 +1745,12 @@ async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_message
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let marker = loop {
         let rows = host.transcript(&session.key, &handle.id).await.unwrap();
-        if let Some(row) = rows.iter().find(|row| row["type"] == "compaction") {
+        // OpenCode stores the marker as `running` first, and completes it once the
+        // runner's compaction hook has supplied its text.
+        if let Some(row) = rows
+            .iter()
+            .find(|row| row["type"] == "compaction" && row["status"] == "completed")
+        {
             break row.clone();
         }
         assert!(

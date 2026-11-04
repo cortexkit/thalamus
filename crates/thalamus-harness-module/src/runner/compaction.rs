@@ -16,7 +16,7 @@ use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::setup::ModelRef;
 
 use super::*;
-use crate::neutral::session::{Facts, StepPlan};
+use crate::neutral::session::{Facts, StepPlan, SurfaceCounts};
 
 /// The text of a compaction marker the runner asks its host for. The model never reads
 /// it: requests render from the view, which leaves the marker out.
@@ -46,6 +46,8 @@ struct LastRequest {
     at_ms: u64,
     model: ModelRef,
     surface: String,
+    /// The token counts of the system text and tool definitions it was handed.
+    counts: Option<SurfaceCounts>,
 }
 
 /// The previous model request of each session.
@@ -98,6 +100,7 @@ impl Runner {
             model: ModelRef::new(model.provider, model.id),
             context_window,
             output_reserve,
+            surface: None,
         }))
     }
 
@@ -243,19 +246,32 @@ impl Runner {
         if !self.implements_compaction_for(&session.harness) {
             return Ok(());
         }
-        let Some(facts) = self.compaction_facts(&session).await? else {
+        let Some(mut facts) = self.compaction_facts(&session).await? else {
             return Ok(());
         };
         let route = self.compaction_route(&session, &facts)?;
         let (rows, entries) = self.compaction_transcript(session_ref, &session).await?;
+        // The notice reports what the session's newest request was handed besides its
+        // messages.
+        facts.surface = self.compaction().and_then(|compaction| {
+            compaction
+                .last_requests
+                .0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(session_ref)
+                .and_then(|last| last.counts)
+        });
         let compaction = self
             .compaction()
             .expect("checked by implements_compaction_for");
-        // The host's own compaction marker for the applied view's cut: recorded once
-        // it's in the transcript, so this notice reports it, and asked for when due.
+        // The host's own compaction marker for the applied view's cut: recorded once it's
+        // in the transcript and finished, so this notice reports it, and asked for when
+        // due. OpenCode stores a marker first as `running` and fills in its text and
+        // checkpoint when it completes; one that failed is asked for again later.
         let markers: Vec<String> = rows
             .iter()
-            .filter(|row| row["type"] == "compaction")
+            .filter(|row| row["type"] == "compaction" && row["status"] == "completed")
             .filter_map(|row| row["id"].as_str().map(str::to_owned))
             .collect();
         let due = compaction
@@ -379,7 +395,9 @@ impl Runner {
     /// Before a model request of the session: Setup when its provider doesn't manage
     /// it yet, a ride when the request rewrites the cache anyway or wouldn't fit, then
     /// the plan the request renders. `surface` digests the request's system text and
-    /// tools. `None` for a session whose plan names no compaction provider.
+    /// tools, and `surface_text` holds them (the system text, and the tool definitions'
+    /// JSON) so their token counts go on the session's next notice. `None` for a session
+    /// whose plan names no compaction provider.
     ///
     /// When the provider manages no view of the session, after a refused or unanswered
     /// Setup with none applied, the step must not reach the model (W1.3a): this records
@@ -392,6 +410,7 @@ impl Runner {
         &self,
         session_ref: &str,
         surface: &str,
+        surface_text: Option<(&str, &str)>,
         rendered_at_ms: Option<u64>,
     ) -> Result<Option<StepPlan>, Refusal> {
         let session = self
@@ -477,6 +496,9 @@ impl Runner {
                     at_ms: now,
                     model: facts.model.clone(),
                     surface: surface.to_owned(),
+                    counts: surface_text.and_then(|(system, tools)| {
+                        SurfaceCounts::count(&facts.model, system, tools)
+                    }),
                 },
             );
         Ok(Some(step))

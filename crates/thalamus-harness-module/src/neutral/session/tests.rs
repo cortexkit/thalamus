@@ -82,6 +82,7 @@ fn facts() -> Facts {
         model: opus(),
         context_window: 200_000,
         output_reserve: 32_000,
+        surface: None,
     }
 }
 
@@ -410,4 +411,51 @@ async fn notices_and_rides_carry_the_newest_reported_prompt_size() {
     assert_eq!(ride["conditions"]["last_prompt_tokens"], 1050, "{ride}");
     let notice = &provider.calls("compaction.notice")[0];
     assert_eq!(notice["conditions"]["last_prompt_tokens"], 1050, "{notice}");
+}
+
+/// A notice carries the newest request's system-text and tool-definition counts, marked
+/// inexact because the host renders them; a ride never does.
+#[tokio::test]
+async fn notices_carry_the_surface_counts_and_rides_do_not() {
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.notice", vec![json!({"answer": "received"})])
+        .answer("compaction.ride", vec![json!({"answer": "nothing"})]);
+    let mut facts = facts();
+    facts.surface = super::SurfaceCounts::count(
+        &facts.model,
+        "You are the plan's agent.",
+        r#"[{"name":"board","description":"The board.","input_schema":{"type":"object"}}]"#,
+    );
+    let counts = facts.surface.expect("the Anthropic family is built in");
+    assert!(
+        counts.system > 0 && counts.tools > counts.system,
+        "{counts:?}"
+    );
+    let model = opus();
+    let mut before = warm(&model);
+    before.request_tokens = 170_000;
+    compaction
+        .before_step("s1", &facts, &provider, &before, &entries(), 0)
+        .await
+        .unwrap();
+    compaction
+        .wrote("s1", &facts, &provider, &entries(), None, 600_100)
+        .await
+        .unwrap();
+    let notice = &provider.calls("compaction.notice")[0]["conditions"];
+    assert_eq!(
+        notice["system_tokens"],
+        json!({"count": counts.system, "exact": false})
+    );
+    assert_eq!(
+        notice["tools_tokens"],
+        json!({"count": counts.tools, "exact": false})
+    );
+    let ride = &provider.calls("compaction.ride")[0]["conditions"];
+    assert!(
+        ride.get("system_tokens").is_none() && ride.get("tools_tokens").is_none(),
+        "{ride}"
+    );
 }

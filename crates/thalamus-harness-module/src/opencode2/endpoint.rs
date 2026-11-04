@@ -184,9 +184,19 @@ impl Endpoint {
                     let digest = crate::runner::store::transcript::digest(
                         &json!({"system": surface["system_text"], "tools": surface["tools"]}),
                     );
+                    let system = surface["system_text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let tools = surface["tools"].to_string();
                     match self
                         .runner
-                        .compaction_step(reference, &digest, value["at_ms"].as_u64())
+                        .compaction_step(
+                            reference,
+                            &digest,
+                            Some((&system, &tools)),
+                            value["at_ms"].as_u64(),
+                        )
                         .await
                     {
                         Ok(Some(step)) => {
