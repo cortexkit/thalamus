@@ -103,7 +103,7 @@ impl Runner {
     /// The session's contract entries, numbered, and how they were read: the window
     /// after its applied view's cut ([`crate::neutral::views::WindowBase`]) when it has
     /// one, else every finished message on its active path, mapped from the host's own
-    /// store under the harness's rules (W4.2).
+    /// store by that harness's mapping (`crate::neutral::opencode2`, `crate::neutral::pi`).
     async fn compaction_entries(
         &self,
         session_ref: &str,

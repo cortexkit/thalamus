@@ -170,7 +170,12 @@ LOCAL_HOST_BINARY = {
 
 # Tests that print release-mode timing and write-volume samples, not pass/fail
 # correctness claims. Running them in CI's debug build would measure a different workload.
-LOCAL_BENCHMARKS: set[str] = set()
+LOCAL_BENCHMARKS = {
+    # The module's process CPU per Pi model step at 1,000 and 150,000 journal entries,
+    # in release mode with --nocapture: the per-step cost a compaction runner must keep
+    # flat as a session grows.
+    "thalamus-harness-module pi_head::open::tests::pi_step_cost_at_1k_and_150k_entries",
+}
 
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic
 # rows exceed SQLite's single-value limit (prints time, peak RSS and database/WAL size).

@@ -2427,8 +2427,8 @@ fn pi_turns(
 
 /// The module's process CPU per model step of a Pi head under a compaction provider, at
 /// 1,000 and 150,000 journal entries. Pi appends one turn before each step; the module
-/// then sends the provider its notice (what the turn's stored batch starts) and serves
-/// the step. The provider's view cuts all but the newest 1,000 entries at both sizes, as
+/// then sends the provider the notice for that turn's new entries, as storing them does,
+/// and serves the step. The provider's view cuts all but the newest 1,000 entries at both sizes, as
 /// a real session's would, so only the history before the cut differs. Prints each
 /// step's CPU and wall time, with the step that runs Setup and the first step after the
 /// view applies reported apart. Run in release mode with `--nocapture`.

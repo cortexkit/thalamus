@@ -21,10 +21,13 @@
 //! active branch from the root to the leaf as `{"id", "kind", "number", "compaction",
 //! "role", "has_tool_call_id"}`: `kind` is the journal entry's `type`, and only message,
 //! custom message and branch summary entries are numbered. A message entry also names
-//! its `message.role`, and a tool result whether it names the call it answers, which a
-//! provider moving the session needs to number it as Pi's own plugin did. With `--head` it prints the newest entry's cursor and
-//! the model of the branch's newest model change, with that model's provider rules; a
-//! journal holds no context window, which the head reports when it attaches.
+//! its `message.role`, and a tool result whether it names the call it answers
+//! (`has_tool_call_id`). A provider moving the session in needs both to rebuild the part
+//! numbers Pi's own compaction plugin gave it: that plugin folds a tool result that names
+//! its call into the message after it, and skips one that names none. With `--head` it
+//! prints the newest entry's cursor and the model of the branch's newest model change,
+//! with that model's provider rules; a journal holds no context window, which the head
+//! reports when it attaches.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
