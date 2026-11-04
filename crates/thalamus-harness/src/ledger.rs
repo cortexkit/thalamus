@@ -26,6 +26,15 @@ pub const DELIVERY_MESSAGE_MIGRATIONS: &[Migration] = &[Migration {
     statements: "CREATE INDEX harness_delivery_message \
         ON harness_delivery(json_extract(receipt,'$.host_metadata.message_id'));",
 }];
+/// The index of deliveries handed to their host and not yet settled
+/// (`harness_delivery_handed`), so a runner checks for one without reading every send of
+/// the session. Its own namespace, like the message index.
+pub const DELIVERY_HANDED_NAMESPACE: &str = "harness_delivery_handed";
+pub const DELIVERY_HANDED_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: "CREATE INDEX harness_delivery_handed \
+        ON harness_delivery(state) WHERE state = 'handed_to_host';",
+}];
 pub const MIGRATION_VERSION: u32 = 5;
 pub const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
@@ -309,6 +318,7 @@ impl Ledger {
         for (namespace, migrations) in [
             (HARNESS_LEDGER_NAMESPACE, MIGRATIONS),
             (DELIVERY_MESSAGE_NAMESPACE, DELIVERY_MESSAGE_MIGRATIONS),
+            (DELIVERY_HANDED_NAMESPACE, DELIVERY_HANDED_MIGRATIONS),
         ] {
             let outcome = store.migrate(namespace, migrations)?;
             if outcome.store_ahead() {

@@ -99,6 +99,25 @@ pub(super) fn view_encoded(bytes: usize) {
     let _ = bytes;
 }
 
+/// [`Tx::message_send_facts`]'s query: the send behind the delivery that wrote `?2`,
+/// found from that delivery, as [`DELIVERED_MESSAGE`] is. Driven from the sends instead,
+/// it reads every send of the session for each message.
+pub(crate) const MESSAGE_SEND_FACTS: &str = "SELECT COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')), \
+     json_extract(s.record,'$.client_message_id') \
+     FROM harness_delivery d INDEXED BY harness_delivery_message \
+     CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery \
+     WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
+     AND s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=+d.id LIMIT 1";
+
+/// [`Tx::delivery_awaiting_binding`]'s query: from the deliveries handed to a host and
+/// not yet settled, which are few at any time, to their sends in this session.
+pub(crate) const DELIVERY_AWAITING_BINDING: &str = "SELECT EXISTS(SELECT 1 \
+     FROM harness_delivery d INDEXED BY harness_delivery_handed \
+     CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery \
+     WHERE d.state='handed_to_host' \
+     AND json_extract(d.receipt,'$.host_metadata.message_id') IS NULL \
+     AND s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=+d.id)";
+
 /// [`Tx::delivered_messages`]'s query for one message. `CROSS JOIN` keeps the delivery as
 /// the outer loop: the other order walks every send of the session. `+d.id` drops the
 /// column's text affinity, without which SQLite can't match the send index's expression
@@ -680,18 +699,13 @@ impl Tx<'_> {
     ) -> rusqlite::Result<(Option<String>, Option<String>)> {
         // A steer may join another principal's run. Join the exact native receipt,
         // not the run owner, and keep this metadata outside the stored message.
-        self.tx.query_row(
-            "SELECT COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')),
-                    json_extract(s.record,'$.client_message_id')
-             FROM harness_delivery d JOIN harness_runner_send s
-             ON s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=d.id
-             WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 LIMIT 1",
-            params![self.session_ref, mid], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional().map(Option::unwrap_or_default)
+        self.tx
+            .query_row(MESSAGE_SEND_FACTS, params![self.session_ref, mid], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+            .map(Option::unwrap_or_default)
     }
-    /// Every message a send delivered, with that send's sender and template: `(message
-    /// id, sender, template)`. A send's delivery is bound to the message it wrote once
-    /// the host reports it landed.
     /// The deliveries that wrote any of `mids`, each with its send's sender and template.
     /// It reads only those messages' deliveries, through the index of deliveries by the
     /// message they wrote, so its cost follows `mids`, not every send the session had.
@@ -716,10 +730,7 @@ impl Tx<'_> {
     /// delivery's, so its sender isn't known yet (runner contract `message_senders`).
     pub(crate) fn delivery_awaiting_binding(&self) -> rusqlite::Result<bool> {
         self.tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM harness_delivery d JOIN harness_runner_send s
-               ON s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=d.id
-             WHERE d.state='handed_to_host'
-               AND json_extract(d.receipt,'$.host_metadata.message_id') IS NULL)",
+            DELIVERY_AWAITING_BINDING,
             params![self.session_ref],
             |row| row.get(0),
         )

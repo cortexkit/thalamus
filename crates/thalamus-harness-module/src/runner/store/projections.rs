@@ -463,6 +463,10 @@ mod tests {
                 ledger::DELIVERY_MESSAGE_MIGRATIONS,
             ),
             (
+                ledger::DELIVERY_HANDED_NAMESPACE,
+                ledger::DELIVERY_HANDED_MIGRATIONS,
+            ),
+            (
                 ledger::llm_runner::NAMESPACE,
                 ledger::llm_runner::MIGRATIONS,
             ),
@@ -485,6 +489,22 @@ mod tests {
                 vec![
                     "SEARCH d USING INDEX harness_delivery_message (<expr>=?)",
                     "SEARCH s USING INDEX harness_runner_send_delivery (session_ref=? AND <expr>=?)",
+                ],
+            ),
+            (
+                "the send behind a message",
+                super::super::records::MESSAGE_SEND_FACTS.to_owned(),
+                vec![
+                    "SEARCH d USING INDEX harness_delivery_message (<expr>=?)",
+                    "SEARCH s USING INDEX harness_runner_send_delivery (session_ref=? AND <expr>=?)",
+                ],
+            ),
+            (
+                "whether a handed delivery awaits its message",
+                super::super::records::DELIVERY_AWAITING_BINDING.to_owned(),
+                vec![
+                    "harness_delivery_handed",
+                    "harness_runner_send_delivery (session_ref=? AND <expr>=?)",
                 ],
             ),
             (

@@ -182,6 +182,8 @@ LOCAL_BENCHMARKS = {
     # The same per-turn cost for an OpenCode 2 head, with OpenCode 2.2.3 in
     # THALAMUS_OPENCODE2_BIN and the history imported through the server's import route.
     "thalamus-harness-module runner::tests_opencode2_real::opencode2_turn_cost_at_1k_and_150k_messages",
+    # Whether an OpenCode 2 turn costs more after many turns: an aged and a fresh head, interleaved.
+    "thalamus-harness-module runner::tests_opencode2_real::opencode2_turn_cost_by_turns_taken",
 }
 
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic
