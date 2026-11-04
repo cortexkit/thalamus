@@ -245,7 +245,8 @@ impl Tx<'_> {
         let old = self.session::<Value>()?.unwrap_or(Value::Null);
         // A session first recorded by a build that stores replies on the digest of their
         // served form has nothing to reseal ([`Tx::reseal_replies`]); without this mark the
-        // pass would read every reply of a newly adopted head back from its host.
+        // pass would read every one of its replies back from its host, which for a session
+        // that arrives with a long history means thousands of reads.
         if old.is_null() {
             self.mark_replies_resealed()?;
         }
