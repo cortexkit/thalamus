@@ -98,6 +98,19 @@ class Mock(BaseHTTPRequestHandler):
         text = json.dumps(body.get("messages", []))
         messages = body.get("messages", [])
         last = messages[-1] if messages else {}
+        asked = json.dumps(last.get("content")) if last.get("role") == "user" else ""
+        if "FAIL_TURN" in asked:
+            # A provider that refuses the request outright, as a bad request does: the
+            # run ends in error with the provider's message.
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"message":"PROBE_PROVIDER_REFUSED","type":"invalid_request_error"}}')
+            return
+        if "STALL_TURN" in asked:
+            # An answer that takes a long time, so a run can be stopped, or the module
+            # restarted, while its step is in flight.
+            time.sleep(30)
         ref = re.search(r"REF_REPLY:(\d+)", json.dumps(last.get("content"))) if last.get("role") == "user" else None
         if ref:
             # A reply naming an earlier output by its number, as a rich UI reference.

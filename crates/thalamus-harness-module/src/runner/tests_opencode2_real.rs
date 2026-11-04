@@ -1925,6 +1925,274 @@ async fn real_opencode2_records_the_pages_apps_read() {
     rig.running.shutdown().await;
 }
 
+/// How each kind of run ending reads to apps, recorded from a real 2.2.3 server: one
+/// session per ending this runner produces on OpenCode 2, each read once its run has
+/// ended. `session.head` carries the ending (`last_run_state`, and `last_run_error` when
+/// it ended in error), `run.status` the run itself, `session.read` the transcript. Endings
+/// that need a provider's own failure, or states this runner doesn't enter on OpenCode 2,
+/// are built from a recorded head instead with only the ending changed, and written with
+/// `.synthetic` in their name. With
+/// `THALAMUS_RECORD_DIR` set (a folder relative to the repository root), each reply is
+/// written there, with the test's scratch folder replaced by `/scratch`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_records_run_endings() {
+    use cortexkit_role_llm_runner::read::HeadMeta;
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let mut rig = Rig::start_with("real-opencode2-endings", Some(mc.clone())).await;
+    let mut recorded: Vec<(String, Value)> = Vec::new();
+    // Read a session's head, transcript and run once its run `run_id` has ended.
+    async fn record(
+        rig: &Rig,
+        binding: &super::Binding,
+        run_id: &Value,
+        name: &str,
+        recorded: &mut Vec<(String, Value)>,
+    ) -> Value {
+        let status = settle(&rig.runner, binding, run_id, 120).await;
+        let head = rig.call(binding, "session.head", json!({})).await;
+        let read = rig
+            .call(
+                binding,
+                "session.read",
+                json!({"from_ordinal": 1, "limit": 50}),
+            )
+            .await;
+        serde_json::from_value::<HeadMeta>(head.clone())
+            .unwrap_or_else(|error| panic!("{name}: the head doesn't decode: {error}: {head}"));
+        assert_eq!(head["last_run_state"]["run_id"], *run_id, "{name}: {head}");
+        recorded.push((format!("{name}-session-head.json"), head.clone()));
+        recorded.push((format!("{name}-run-status.json"), status.clone()));
+        recorded.push((format!("{name}-session-read.json"), read));
+        eprintln!(
+            "run endings: {name}: head {} / {}; run {} {}",
+            head["last_run_state"], head["last_run_error"], status["state"], status["error"]
+        );
+        head
+    }
+    // Send `prompt` to a new session and return its binding and run.
+    async fn start(rig: &Rig, id: &str, send: Value) -> (super::Binding, Value) {
+        let binding = rig.binding(id);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let reply = rig.call(&binding, "session.send", send.clone()).await;
+            if !reply["run_id"].is_null() {
+                return (binding, reply["run_id"].clone());
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no run started: {reply}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    // Wait until run `run_id` is active, its step in flight.
+    async fn active(rig: &Rig, binding: &super::Binding, run_id: &Value) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let status = rig
+                .call(binding, "run.status", json!({"run_id": run_id}))
+                .await;
+            if status["state"] == "active"
+                && !rig.captures().is_empty()
+                && rig
+                    .captures()
+                    .iter()
+                    .any(|request| request["body"].to_string().contains("STALL_TURN"))
+            {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the run never became active: {status}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    let plain = |prompt: &str, send_id: &str| {
+        json!({"prompt": prompt, "send_id": send_id, "model": model(),
+            "plan": plan(&["prefrontal-core"])})
+    };
+
+    // 01: a turn the model answers.
+    let (binding, run) = start(&rig, "ses_endcompleted", plain("Say hello.", "end-1")).await;
+    let completed = record(&rig, &binding, &run, "01-completed", &mut recorded).await;
+    assert_eq!(
+        completed["last_run_state"]["state"], "completed",
+        "{completed}"
+    );
+
+    // 02: a run that reaches its step limit with a tool call still to run.
+    let mut limited = plain("TOOL_TURN at the step limit.", "end-2");
+    limited["stop_when"] = json!({"max_steps": 1});
+    let (binding, run) = start(&rig, "ses_endmaxsteps", limited).await;
+    let head = record(&rig, &binding, &run, "02-max-steps", &mut recorded).await;
+    assert_eq!(head["last_run_state"]["state"], "max_steps", "{head}");
+
+    // 03: the provider refuses the request.
+    let (binding, run) = start(&rig, "ses_endprovider", plain("FAIL_TURN now.", "end-3")).await;
+    let failed = record(&rig, &binding, &run, "03-error-provider", &mut recorded).await;
+    assert_eq!(failed["last_run_state"]["state"], "error", "{failed}");
+    // A request the provider refused as invalid fails the same way again.
+    assert_eq!(failed["last_run_error"]["class"], "permanent", "{failed}");
+
+    // 04: no compaction view can be had, so the turn never reaches the model.
+    mc.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut managed = plain("Unmanaged turn.", "end-4");
+    managed["plan"]["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let (binding, run) = start(&rig, "ses_endcompaction", managed).await;
+    let head = record(
+        &rig,
+        &binding,
+        &run,
+        "04-error-compaction-unavailable",
+        &mut recorded,
+    )
+    .await;
+    mc.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(head["last_run_state"]["state"], "error", "{head}");
+    let status = rig
+        .call(&binding, "run.status", json!({"run_id": run}))
+        .await;
+    assert_eq!(
+        status["error"]["provider_code"], "compaction_unavailable",
+        "{status}"
+    );
+
+    // 05: a tool the plan doesn't offer is called; it fails, and the run goes on.
+    let (binding, run) = start(
+        &rig,
+        "ses_endabsenttool",
+        plain("ABSENT_TOOL_PROBE please.", "end-5"),
+    )
+    .await;
+    record(
+        &rig,
+        &binding,
+        &run,
+        "05-completed-tool-not-offered",
+        &mut recorded,
+    )
+    .await;
+
+    // 06: the owner stops the run while its step is in flight.
+    let (binding, run) = start(
+        &rig,
+        "ses_endcancelled",
+        plain("STALL_TURN then stop.", "end-6"),
+    )
+    .await;
+    active(&rig, &binding, &run).await;
+    let cancelled = rig
+        .call(&binding, "run.cancel", json!({"run_id": run}))
+        .await;
+    assert!(cancelled.get("error").is_none(), "{cancelled}");
+    let head = record(&rig, &binding, &run, "06-cancelled", &mut recorded).await;
+    assert_eq!(head["last_run_state"]["state"], "cancelled", "{head}");
+
+    // 07: the module restarts while the step is in flight.
+    let (binding, run) = start(
+        &rig,
+        "ses_endinterrupted",
+        plain("STALL_TURN then restart.", "end-7"),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    rig.restart().await;
+    super::test_providers::attach_to_runner(&rig.runner, &rig.store, &mc);
+    let head = record(&rig, &binding, &run, "07-interrupted", &mut recorded).await;
+    assert_eq!(head["last_run_state"]["state"], "interrupted", "{head}");
+
+    // Endings this runner can't reach on OpenCode 2, or that need a provider's own
+    // failure, built from the recorded heads above with only the ending changed.
+    let mut synthetic = |name: &str, from: &Value, state: Value, error: Option<Value>| {
+        let mut head = from.clone();
+        for (key, value) in state.as_object().unwrap() {
+            head["last_run_state"][key] = value.clone();
+        }
+        match error {
+            Some(error) => head["last_run_error"] = error,
+            None => {
+                head.as_object_mut().unwrap().remove("last_run_error");
+            }
+        }
+        serde_json::from_value::<HeadMeta>(head.clone())
+            .unwrap_or_else(|e| panic!("{name}: the synthetic head doesn't decode: {e}: {head}"));
+        recorded.push((format!("{name}-session-head.synthetic.json"), head));
+    };
+    // A run held for a view, or at the context ceiling, stays `active` with a reason; a
+    // `paused` run waits for a caller, for a sign-in or after a restart (llm-runner §9.10).
+    synthetic(
+        "S1-active-compaction-wait",
+        &completed,
+        json!({"state": "active", "reason": "compaction_wait"}),
+        None,
+    );
+    synthetic(
+        "S2-active-context-ceiling-wait",
+        &completed,
+        json!({"state": "active", "reason": "context_ceiling_wait"}),
+        None,
+    );
+    synthetic(
+        "S3-paused-auth-required",
+        &completed,
+        json!({"state": "paused", "reason": "auth_required"}),
+        None,
+    );
+    synthetic(
+        "S4-paused-restart",
+        &completed,
+        json!({"state": "paused", "reason": "restart"}),
+        None,
+    );
+    synthetic(
+        "S5-context-ceiling",
+        &completed,
+        json!({"state": "context_ceiling"}),
+        None,
+    );
+    // The provider failures this runner's OpenCode 2 classes cover, besides the refused
+    // request recorded above: each class with the timing a provider gives it.
+    for (index, (class, extra)) in [
+        ("transient", json!({"retry_after_secs": 2.5})),
+        ("auth_required", json!({})),
+        (
+            "provider_unavailable",
+            json!({"resets_at_ms": 1_793_750_400_000u64}),
+        ),
+        ("context_overflow", json!({})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut error = json!({"class": class});
+        for (key, value) in extra.as_object().unwrap() {
+            error[key] = value.clone();
+        }
+        synthetic(
+            &format!("S{}-error-{}", index + 6, class.replace('_', "-")),
+            &failed,
+            json!({"state": "error"}),
+            Some(error),
+        );
+    }
+
+    if let Some(dir) = std::env::var_os("THALAMUS_RECORD_DIR") {
+        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = repo.join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = rig.root.to_string_lossy().into_owned();
+        for (name, reply) in &recorded {
+            let text = serde_json::to_string_pretty(reply)
+                .unwrap()
+                .replace(&scratch, "/scratch");
+            std::fs::write(dir.join(name), text + "\n").unwrap();
+        }
+    }
+    rig.running.shutdown().await;
+}
+
 /// A view with a cut: the runner asks OpenCode for its own compaction marker at the cut
 /// (M1), OpenCode writes it with no model call, carrying the numbering checkpoint (T2,
 /// T3), and the next notice reports it. From then on OpenCode builds requests only from
