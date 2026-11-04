@@ -109,9 +109,10 @@ impl Runner {
             Scope::Host => after.session != before.session,
         };
         if changed {
-            // Info, not a warning: an observation pass that loses this race simply
-            // runs again, so most of these are routine. One that answers a caller
-            // transient is the one worth finding.
+            // Info, not a warning: most of these come from the runner's own background
+            // reads of the host (`observe_locked`), which drop their result and read
+            // again on the next pass. The ones worth finding are where a caller's
+            // request, such as a send, gets this as a `transient` refusal.
             tracing::info!(target: "runner", session = %reference,
                 record = %(after.session != before.session),
                 transport = %(after.transport != before.transport),
