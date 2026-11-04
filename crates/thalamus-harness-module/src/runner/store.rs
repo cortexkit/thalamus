@@ -243,6 +243,12 @@ impl Tx<'_> {
             crate::runner::store::retention_fence::activate(self.tx, self.session_ref)?;
         }
         let old = self.session::<Value>()?.unwrap_or(Value::Null);
+        // A session first recorded by a build that stores replies on the digest of their
+        // served form has nothing to reseal ([`Tx::reseal_replies`]); without this mark the
+        // pass would read every reply of a newly adopted head back from its host.
+        if old.is_null() {
+            self.mark_replies_resealed()?;
+        }
         // The render fence belongs to the session, not a lineage or its window.
         // Typed session rewrites, cuts and expiry must preserve its high-water mark.
         next["render_seq"] = serde_json::json!(self

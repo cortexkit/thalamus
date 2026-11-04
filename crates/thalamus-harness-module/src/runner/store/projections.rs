@@ -59,6 +59,21 @@ impl RunFacts {
     }
 }
 
+/// The unattributed entry `?3` and the unattributed entries answering it, oldest first.
+/// Each half reads through its own index (the message id, and the partial index of
+/// unattributed entries by parent); written as one `OR`, SQLite walks the whole
+/// history line in ordinal order instead.
+pub(super) fn unowned_answer_sql() -> String {
+    format!(
+        "SELECT {COLUMNS} FROM harness_runner_entry \
+         WHERE session_ref=?1 AND lineage=?2 AND mid=?3 AND run_id IS NULL \
+         UNION ALL \
+         SELECT {COLUMNS} FROM harness_runner_entry INDEXED BY harness_runner_unowned_parent \
+         WHERE session_ref=?1 AND lineage=?2 AND parent_mid=?3 AND run_id IS NULL AND mid<>?3 \
+         ORDER BY ordinal"
+    )
+}
+
 /// [`Tx::latest_native_user_mid`]'s query.
 const LATEST_NATIVE_USER: &str =
     "SELECT mid FROM harness_runner_entry INDEXED BY harness_runner_entry_run \
@@ -100,7 +115,7 @@ impl Tx<'_> {
         delivered: Option<&str>,
     ) -> rusqlite::Result<()> {
         self.bind_mid_owner(mid, run, delivered)?;
-        let mut query = self.tx.prepare(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND (mid=?3 OR parent_mid=?3) AND run_id IS NULL ORDER BY ordinal"))?;
+        let mut query = self.tx.prepare(&unowned_answer_sql())?;
         let entries = query
             .query_map(params![self.session_ref, lineage, mid], extract)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -429,5 +444,52 @@ mod tests {
             plan.contains("harness_runner_entry_run (session_ref=? AND lineage=? AND run_id=?)"),
             "{plan}"
         );
+    }
+
+    /// The per-turn reads of a run's entries and of a receipt's unattributed entries go
+    /// through indexes that hold only those entries. Without statistics, SQLite prefers
+    /// walking the history line in ordinal order, which reads every entry of a long
+    /// session: a plan that searches the primary key by session and line alone does
+    /// exactly that.
+    #[test]
+    fn per_turn_entry_reads_use_their_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = crate::tests::open(&dir.path().join("store.db"));
+        use thalamus_harness::ledger::llm_runner as ledger;
+        for (namespace, migrations) in [
+            (ledger::NAMESPACE, ledger::MIGRATIONS),
+            (ledger::WINDOW_NAMESPACE, ledger::WINDOW_MIGRATIONS),
+        ] {
+            store.migrate(namespace, migrations).unwrap();
+        }
+        for (name, sql, expected) in [
+            (
+                "a run's newest assistant entry",
+                super::super::window::last_assistant_of_run_sql(),
+                vec!["USING INDEX harness_runner_entry_run (session_ref=? AND lineage=? AND run_id=?)"],
+            ),
+            (
+                "a receipt's unattributed entries",
+                super::unowned_answer_sql(),
+                vec![
+                    "USING INDEX harness_runner_entry_mid (session_ref=? AND lineage=? AND mid=?)",
+                    "USING INDEX harness_runner_unowned_parent (session_ref=? AND lineage=? AND parent_mid=?)",
+                ],
+            ),
+        ] {
+            let plan: Vec<String> = store
+                .with_read(|conn| {
+                    let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                    let rows = statement
+                        .query_map(rusqlite::params!["s", "l", "r"], |row| row.get::<_, String>(3))?;
+                    rows.collect()
+                })
+                .unwrap();
+            let plan = plan.join(" | ");
+            for index in expected {
+                assert!(plan.contains(index), "{name}: {plan}");
+            }
+            assert!(!plan.contains("PRIMARY KEY"), "{name} walks the history line: {plan}");
+        }
     }
 }

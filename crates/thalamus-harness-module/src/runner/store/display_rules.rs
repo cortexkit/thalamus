@@ -160,6 +160,27 @@ mod reseal_tests {
     use crate::runner::Reseal;
     use std::time::{Duration, Instant};
 
+    /// A session first recorded by this build stores its replies on the digest of their
+    /// served form, so it needs no reseal: its record is written already marked, and the
+    /// pass never reads its replies back from the host.
+    #[test]
+    fn a_new_session_needs_no_reseal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let store = super::Store::open(db).unwrap();
+        let resealed = |reference: &str| store.read(reference, |tx| tx.replies_resealed()).unwrap();
+        assert!(!resealed("new"), "no record, no mark");
+        store
+            .write("new", |tx| {
+                tx.put_session(&serde_json::json!({"lineage": "lin_new"}), 1)
+            })
+            .unwrap();
+        assert!(
+            resealed("new"),
+            "a new session's replies would all be read back"
+        );
+    }
+
     /// A failed batch makes the pass wait before it reads from the harness again, and
     /// it then resumes after the last batch that committed, never from the first reply.
     #[test]

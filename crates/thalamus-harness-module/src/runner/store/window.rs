@@ -58,13 +58,32 @@ pub(crate) struct WindowHead {
     pub render_tags: bool,
 }
 
+pub(super) fn last_assistant_of_run_sql() -> String {
+    format!(
+        "SELECT {} FROM harness_runner_entry INDEXED BY harness_runner_entry_run \
+         WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 AND role='assistant' \
+         ORDER BY ordinal DESC LIMIT 1",
+        super::entries::COLUMNS
+    )
+}
+
 impl Tx<'_> {
+    /// The newest assistant entry of `run`. The run index reads only that run's
+    /// entries; left to itself SQLite walks the history line back from its newest entry,
+    /// which reads the whole line for a run that has no assistant entry yet.
     pub(crate) fn last_assistant_of_run(
         &self,
         lineage: &str,
         run: &str,
     ) -> rusqlite::Result<Option<super::entries::Entry>> {
-        self.tx.query_row(&format!("SELECT {} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 AND role='assistant' ORDER BY ordinal DESC LIMIT 1", super::entries::COLUMNS), params![self.session_ref,lineage,run], super::entries::extract).optional().and_then(|e| self.hydrate_one(e))
+        self.tx
+            .query_row(
+                &last_assistant_of_run_sql(),
+                params![self.session_ref, lineage, run],
+                super::entries::extract,
+            )
+            .optional()
+            .and_then(|e| self.hydrate_one(e))
     }
     pub(crate) fn window_is_open(&self) -> rusqlite::Result<bool> {
         self.tx.query_row(
