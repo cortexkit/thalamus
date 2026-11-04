@@ -189,6 +189,7 @@ impl Runner {
                     tool_result_step: None,
                     incarnation: super::new_incarnation(),
                     head: true,
+                    hosted_since: Some(self.now()),
                     change: Box::new(super::session_change::ChangeState {
                         tools_digest: Some(tools_digest),
                         ..Default::default()

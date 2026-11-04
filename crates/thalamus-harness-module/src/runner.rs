@@ -947,6 +947,12 @@ pub(crate) struct SessionRecord {
     /// attach`, so its host is never parked for being idle.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub head: bool,
+    /// When this runner began hosting the head (runner clock, ms). A user message its
+    /// host created before then is history the head arrived with: it is stored and
+    /// numbered, but it is no person's turn on this runner, so it starts no run. `None`
+    /// on records from before this was kept, whose user messages all count as turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_since: Option<u64>,
     /// The owner's pending mid-session change and recent change requests
     /// (`session_change`), absent on a session that never received one. Boxed: session
     /// records are held by value across many nested async calls, and the pending plan
@@ -1114,6 +1120,10 @@ pub struct Runner {
     late_landing_proofs: std::sync::atomic::AtomicU64,
     history_read_retries: std::sync::atomic::AtomicU64,
     history_changing_refusals: std::sync::atomic::AtomicU64,
+    /// How many times compaction read a session's transcript from its host, for tests
+    /// that check a path doesn't read it.
+    #[cfg(test)]
+    pub(crate) transcript_reads: std::sync::atomic::AtomicU64,
 }
 
 /// A model step the host refused before sending it.
@@ -1133,6 +1143,8 @@ pub(crate) struct Compacting {
     /// Each session's previous model request: what decides whether the next one asks the
     /// provider for a fresh view first (a ride, `compaction.ride`).
     pub(crate) last_requests: compaction::LastRequests,
+    /// The sessions with a notice under way ([`compaction::NoticeRuns`]).
+    pub(crate) notices: compaction::NoticeRuns,
     /// Where a moved session's first view waits to be installed before its first step
     /// (`install-moved-view`), or `None` when this module takes no moved sessions.
     pub(crate) moved_views: Option<std::path::PathBuf>,
@@ -1365,6 +1377,8 @@ impl Runner {
             late_landing_proofs: std::sync::atomic::AtomicU64::new(0),
             history_read_retries: std::sync::atomic::AtomicU64::new(0),
             history_changing_refusals: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            transcript_reads: std::sync::atomic::AtomicU64::new(0),
         }))
     }
     /// Host a compaction provider for sessions whose plan names one.

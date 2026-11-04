@@ -160,6 +160,29 @@ impl CompactionStore {
         Ok(())
     }
 
+    /// The lowest and highest numbers recorded for message `mid`'s parts.
+    pub fn number_range(
+        &self,
+        session_ref: &str,
+        mid: &str,
+    ) -> Result<Option<(u64, u64)>, crate::Error> {
+        let range: (Option<i64>, Option<i64>) = self.0.with_read(|conn| {
+            conn.query_row(
+                "SELECT min(number), max(number) FROM runner_part_number \
+                 WHERE session_ref=?1 AND mid=?2",
+                params![session_ref, mid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })?;
+        Ok(match range {
+            (Some(low), Some(high)) => Some((
+                u64::try_from(low).unwrap_or(0),
+                u64::try_from(high).unwrap_or(0),
+            )),
+            _ => None,
+        })
+    }
+
     /// Whether message `mid`'s part numbers are recorded.
     pub fn numbers_recorded(&self, session_ref: &str, mid: &str) -> Result<bool, crate::Error> {
         Ok(self

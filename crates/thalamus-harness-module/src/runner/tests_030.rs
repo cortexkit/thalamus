@@ -772,14 +772,15 @@ async fn a_turn_typed_on_a_head_is_a_run_without_a_send() {
     )
     .await
     .unwrap();
+    // Typed after the head started: the fixture's clock reads 1,000,000 ms.
     f.host.push_raw(
-        &json!({"info":{"id":"msg_typed","role":"user","time":{"created":10}},
+        &json!({"info":{"id":"msg_typed","role":"user","time":{"created":1_000_010}},
         "parts":[{"id":"prt_typed","type":"text","text":"typed by the person"}]})
         .to_string(),
     );
     f.host.push_raw(
         &json!({"info":{"id":"msg_reply","role":"assistant","parentID":"msg_typed",
-        "finish":"stop","time":{"created":11,"completed":12}},
+        "finish":"stop","time":{"created":1_000_011,"completed":1_000_012}},
         "parts":[{"id":"prt_reply","type":"text","text":"answer"}]})
         .to_string(),
     );
@@ -828,8 +829,11 @@ async fn typed_turns_in_one_batch_split_where_the_loop_ended() {
         )
         .await
         .unwrap();
+        // Times count from the head's start: the fixture's clock reads 1,000,000 ms, and
+        // a message the host made before then is history, no person's turn.
+        let started = 1_000_000;
         let user = |id: &str, at: i64| {
-            json!({"info":{"id":id,"role":"user","time":{"created":at}},
+            json!({"info":{"id":id,"role":"user","time":{"created":started + at}},
                 "parts":[{"id":format!("prt_{id}"),"type":"text","text":id}]})
             .to_string()
         };
@@ -837,7 +841,7 @@ async fn typed_turns_in_one_batch_split_where_the_loop_ended() {
         // typed while it ran, one typed at 20 after it completed.
         let answer = |id: &str, parent: &str, at: i64| {
             json!({"info":{"id":id,"role":"assistant","parentID":parent,"finish":"stop",
-                "time":{"created":at,"completed":at + 5}},
+                "time":{"created":started + at,"completed":started + at + 5}},
                 "parts":[{"id":format!("prt_{id}"),"type":"text","text":"answer"}]})
             .to_string()
         };

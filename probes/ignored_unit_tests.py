@@ -92,6 +92,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_display_rows_name_each_messages_sender",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reply_references_resolve_to_shown_outputs",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_expired_worker_session_stays_in_the_shared_store",
     # THALAMUS_OPENCODE_BIN (1.18.35): a private server stopped as a module restart does,
     # then deletion of its owned state; no prompts, operator database, provider
     # credentials, or model requests.
@@ -175,6 +176,11 @@ LOCAL_BENCHMARKS = {
     # in release mode with --nocapture: the per-step cost a compaction runner must keep
     # flat as a session grows.
     "thalamus-harness-module pi_head::open::tests::pi_step_cost_at_1k_and_150k_entries",
+    # How the module's memory and time grow as a long Pi history is handed over in batches.
+    "thalamus-harness-module pi_head::open::tests::pi_history_handover_memory",
+    # The same per-turn cost for an OpenCode 2 head, with OpenCode 2.2.3 in
+    # THALAMUS_OPENCODE2_BIN and the history imported through the server's import route.
+    "thalamus-harness-module runner::tests_opencode2_real::opencode2_turn_cost_at_1k_and_150k_messages",
 }
 
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic

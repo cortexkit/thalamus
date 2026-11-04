@@ -59,25 +59,34 @@ impl RunFacts {
     }
 }
 
+/// [`Tx::latest_native_user_mid`]'s query.
+const LATEST_NATIVE_USER: &str =
+    "SELECT mid FROM harness_runner_entry INDEXED BY harness_runner_entry_run \
+     WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 AND role='user' AND origin='host' \
+     ORDER BY written_at DESC, mid DESC LIMIT 1";
+
 fn parse(raw: &str) -> rusqlite::Result<serde_json::Value> {
     serde_json::from_str(raw).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
 }
 
 impl Tx<'_> {
-    /// The run's newest real OpenCode user, not a synthetic tool-result receipt.
-    /// A later run's input must not veto this run's final answer. The role index
-    /// skips assistant history and returns only the user identity, without bodies.
-    /// Native creation order matters: an older input can be learned after its steer.
+    /// The run's newest real host user message, not a synthetic tool-result receipt.
+    /// A later run's input must not veto this run's final answer. Native creation order
+    /// matters: an older input can be learned after its steer. The run index reads only
+    /// this run's entries; the role index would read every user message in the
+    /// history line, which an observation pass does for each active run.
     pub(crate) fn latest_native_user_mid(
         &self,
         lineage: &str,
         run_id: &str,
     ) -> rusqlite::Result<Option<String>> {
-        self.tx.query_row(
-            "SELECT mid FROM harness_runner_entry INDEXED BY harness_runner_entry_role WHERE session_ref=?1 AND lineage=?2 AND role='user' AND origin='host' AND run_id=?3 ORDER BY written_at DESC, mid DESC LIMIT 1",
-            params![self.session_ref, lineage, run_id],
-            |row| row.get(0),
-        ).optional()
+        self.tx
+            .query_row(
+                LATEST_NATIVE_USER,
+                params![self.session_ref, lineage, run_id],
+                |row| row.get(0),
+            )
+            .optional()
     }
 
     /// Record a receipt's owner even before its input can acquire an ordinal.
@@ -386,5 +395,38 @@ impl Tx<'_> {
                 |r| r.get(0),
             )
             .optional()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Finding a run's newest user message reads only that run's entries, through the run
+    /// index: an observation pass asks it for every active run, so a read of every user
+    /// message in the history line makes each pass grow with the session's length.
+    #[test]
+    fn the_newest_user_of_a_run_is_found_through_the_run_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = crate::tests::open(&dir.path().join("store.db"));
+        store
+            .migrate(
+                thalamus_harness::ledger::llm_runner::NAMESPACE,
+                thalamus_harness::ledger::llm_runner::MIGRATIONS,
+            )
+            .unwrap();
+        let plan: Vec<String> = store
+            .with_read(|conn| {
+                let mut statement =
+                    conn.prepare(&format!("EXPLAIN QUERY PLAN {}", super::LATEST_NATIVE_USER))?;
+                let rows = statement.query_map(rusqlite::params!["s", "l", "r"], |row| {
+                    row.get::<_, String>(3)
+                })?;
+                rows.collect()
+            })
+            .unwrap();
+        let plan = plan.join(" | ");
+        assert!(
+            plan.contains("harness_runner_entry_run (session_ref=? AND lineage=? AND run_id=?)"),
+            "{plan}"
+        );
     }
 }

@@ -1161,6 +1161,7 @@ impl Runner {
             tool_result_step: None,
             incarnation: super::new_incarnation(),
             head: head.is_some(),
+            hosted_since: head.is_some().then(|| self.now()),
             awaiting_adopt: head.is_some(),
             change: Box::new(super::session_change::ChangeState {
                 tools_digest,

@@ -130,6 +130,7 @@ pub(crate) fn attach_to_runner(
         routes: routes.clone(),
         modules: routes,
         last_requests: Default::default(),
+        notices: Default::default(),
         moved_views: None,
     }));
 }

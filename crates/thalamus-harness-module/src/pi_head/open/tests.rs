@@ -2389,15 +2389,75 @@ fn process_cpu_us() -> u64 {
     at.tv_sec as u64 * 1_000_000 + at.tv_nsec as u64 / 1_000
 }
 
+/// Wait until no notice is being prepared or sent for `session_ref`.
+async fn wait_for_notices(runner: &Arc<crate::runner::Runner>, session_ref: &str) {
+    let compaction = runner.compaction().unwrap();
+    for _ in 0..4_000 {
+        if !compaction
+            .notices
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(session_ref)
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    panic!("the notice for {session_ref} didn't finish");
+}
+
+/// Hand the module journal rows the way Pi's extension does once Pi has written them:
+/// in batches on the batch route, each with its id and a checksum the module doesn't
+/// check. This is what fills the runner's index of the session's entries.
+async fn hand_over_entries(
+    endpoint: &Arc<Endpoint>,
+    token: &str,
+    session: &str,
+    lineage: &str,
+    rows: &[Value],
+) {
+    use sha2::{Digest, Sha256};
+    for chunk in rows.chunks(500) {
+        let messages: Vec<Value> = chunk
+            .iter()
+            .map(|row| {
+                json!({"mid": row["id"], "tags": [], "tag_rendered": false, "message": row,
+                    "digest": format!("{:x}", Sha256::digest(row.to_string().as_bytes()))})
+            })
+            .collect();
+        let (_, reply) = endpoint
+            .exchange(
+                token,
+                shim_v4::BATCH,
+                json!({"protocol_version": 4,
+                "request_id": uuid::Uuid::new_v4(), "session_id": session, "lineage": lineage,
+                "base": null, "steps": [], "messages": messages}),
+            )
+            .await;
+        assert_eq!(reply["accepted"], true, "{reply}");
+    }
+}
+
 /// Appends `count` journal entries to `lines` in Pi 1.4.0's shape, in turns of four: a
 /// prompt, a reply calling a tool, its result and a final reply. Answers the newest id.
 fn pi_turns(
     lines: &mut Vec<String>,
-    mut parent: Option<String>,
+    parent: Option<String>,
     from: usize,
     count: usize,
 ) -> Option<String> {
-    let at = "2026-11-04T10:00:00.000Z";
+    pi_turns_at(lines, parent, from, count, "2026-11-04T10:00:00.000Z")
+}
+
+/// [`pi_turns`], with the journal entries stamped `at` (RFC 3339).
+fn pi_turns_at(
+    lines: &mut Vec<String>,
+    mut parent: Option<String>,
+    from: usize,
+    count: usize,
+    at: &str,
+) -> Option<String> {
     let text = "x".repeat(200);
     for n in from..from + count {
         let id = format!("e{n}");
@@ -2446,7 +2506,35 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
     const KEPT: usize = 500;
     const WARM_UP: usize = 3;
     const EVERY: usize = 50;
-    for (size, steps) in [(1_000usize, 200usize), (150_000, 200), (500_000, 50)] {
+    // `THALAMUS_COST_SIZES` (comma-separated) measures only those sizes.
+    let chosen: Option<Vec<usize>> = std::env::var("THALAMUS_COST_SIZES").ok().map(|sizes| {
+        sizes
+            .split(',')
+            .map(|size| size.trim().parse().unwrap())
+            .collect()
+    });
+    let sizes: Vec<(usize, usize)> = match &chosen {
+        Some(chosen) => chosen.iter().map(|size| (*size, 50)).collect(),
+        None => vec![(1_000, 200), (150_000, 200), (500_000, 50)],
+    };
+    let resident = || {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find(|line| line.starts_with("VmRSS"))
+                    .map(|line| {
+                        line.split_whitespace()
+                            .nth(1)
+                            .unwrap_or("0")
+                            .parse::<u64>()
+                            .unwrap_or(0)
+                    })
+            })
+            .unwrap_or(0)
+    };
+    for (size, steps) in sizes {
         let f = fixture();
         f.source.compaction.store(true, Ordering::SeqCst);
         let mc = Arc::new(Mc::default());
@@ -2455,38 +2543,81 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
         let reference = reference(&session);
         let file = f._dir.path().join(format!("{session}.jsonl"));
         let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
-            "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"}).to_string()];
+            "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+        .to_string()];
         let mut leaf = pi_turns(&mut lines, None, 0, size);
         std::fs::write(&file, lines.join("\n") + "\n").unwrap();
         let mut open_payload = payload(&session);
         open_payload["session_file"] = json!(file);
         open_payload["model"]["context_window"] = json!(1_000_000);
         open_payload["model"]["max_output_tokens"] = json!(32_000);
-        let (_, opened) = f.endpoint.exchange(&f.endpoint.boot, shim_v4::PI_OPEN, open_payload).await;
+        let (_, opened) = f
+            .endpoint
+            .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, open_payload)
+            .await;
         assert_ne!(opened["accepted"], false, "{opened}");
         let token = opened["session_token"].as_str().unwrap().to_owned();
         let runner = f.endpoint.runner.clone();
-        let step = |at: u64| {
+        let lineage = runner.session(&reference).unwrap().unwrap().lineage;
+        let history: Vec<Value> = lines[1..]
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        hand_over_entries(&f.endpoint, &token, &session, &lineage, &history).await;
+        drop(history);
+        // Each step: Pi's extension hands over the turn's new entries, the module sends
+        // the provider their notice, and serves the step.
+        let step = |at: u64, appended: Vec<Value>| {
             let endpoint = f.endpoint.clone();
             let runner = runner.clone();
             let token = token.clone();
             let session = session.clone();
             let reference = reference.clone();
+            let lineage = lineage.clone();
             async move {
                 let started = Instant::now();
                 let cpu = process_cpu_us();
-                runner.compaction_notify(&reference).await.unwrap();
+                // Pi reports its loop busy when a turn starts and idle when it settles, as
+                // its extension does; the idle report is what ends the person's run.
+                let state = |state: &'static str| {
+                    let endpoint = endpoint.clone();
+                    let token = token.clone();
+                    let session = session.clone();
+                    async move {
+                        let (_, reply) = endpoint
+                            .exchange(&token, shim_v4::PI_STATE, json!({"protocol_version": 4,
+                                "request_id": uuid::Uuid::new_v4(), "session_id": session, "state": state}))
+                            .await;
+                        assert!(reply.get("refused").is_none(), "{reply}");
+                    }
+                };
+                if !appended.is_empty() {
+                    state("busy").await;
+                }
+                hand_over_entries(&endpoint, &token, &session, &lineage, &appended).await;
+                // The batch starts the provider's notice in the background, as it does in
+                // production; the step waits until it's sent, so its cost lands here.
+                wait_for_notices(&runner, &reference).await;
                 let (_, answer) = endpoint
-                    .exchange(&token, shim_v4::PI_STEP, json!({"protocol_version": 4,
-                        "request_id": uuid::Uuid::new_v4(), "session_id": session, "at_ms": at}))
+                    .exchange(
+                        &token,
+                        shim_v4::PI_STEP,
+                        json!({"protocol_version": 4,
+                        "request_id": uuid::Uuid::new_v4(), "session_id": session, "at_ms": at}),
+                    )
                     .await;
                 assert!(answer.get("refused").is_none(), "{answer}");
+                if !appended.is_empty() {
+                    state("idle").await;
+                }
                 (process_cpu_us() - cpu, started.elapsed().as_micros() as u64)
             }
         };
         let mut provider = head_binding(&session, "magic-context");
         provider.role_versions = Some(std::collections::BTreeMap::from([(
-            "compaction-runner".to_owned(), "v1".to_owned())]));
+            "compaction-runner".to_owned(),
+            "v1".to_owned(),
+        )]));
         // The provider's view: a summary at the start, and a cut that keeps the newest
         // `KEPT` entries of `total`. Each turn is four entries, so the cut falls on a
         // turn's final reply and never splits a tool call from its result.
@@ -2495,36 +2626,109 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
             let runner = runner.clone();
             let provider = provider.clone();
             async move {
-                let view = View::seal(version, vec![
-                    Edit::new(1, EditOp::Insert { at: InsertAt::Start,
-                        message: InsertedMessage::new("head", Role::User, vec!["summary".into()]) }),
-                    Edit::new(version, EditOp::Cut { through: format!("e{}", total - KEPT - 1) }),
-                ]);
+                let view = View::seal(
+                    version,
+                    vec![
+                        Edit::new(
+                            1,
+                            EditOp::Insert {
+                                at: InsertAt::Start,
+                                message: InsertedMessage::new(
+                                    "head",
+                                    Role::User,
+                                    vec!["summary".into()],
+                                ),
+                            },
+                        ),
+                        Edit::new(
+                            version,
+                            EditOp::Cut {
+                                through: format!("e{}", total - KEPT - 1),
+                            },
+                        ),
+                    ],
+                );
                 let cpu = process_cpu_us();
-                let accepted = call_as(&runner, &provider, "session.apply_view", json!({"view": view}))
-                    .await
-                    .unwrap_or_else(|refusal| panic!("apply_view refused: {refusal:?}"));
+                let accepted = call_as(
+                    &runner,
+                    &provider,
+                    "session.apply_view",
+                    json!({"view": view}),
+                )
+                .await
+                .unwrap_or_else(|refusal| panic!("apply_view refused: {refusal:?}"));
                 assert_eq!(accepted["answer"], "accepted", "{accepted}");
                 process_cpu_us() - cpu
             }
         };
-        let (setup_cpu, _) = step(1).await;
+        eprintln!(
+            "pi step cost: entries={size} after handover rss_kib={}",
+            resident()
+        );
+        let (setup_cpu, _) = step(1, Vec::new()).await;
+        eprintln!(
+            "pi step cost: entries={size} after setup step rss_kib={}",
+            resident()
+        );
         version += 1;
         let first_handover = hand_over(size, version).await;
         let mut next = size;
+        // A turn typed on the head after it attached: stamped now, so the runner counts
+        // it a person's turn (history from before the attach starts no run).
         let turn = |leaf: Option<String>, next: &mut usize| {
             let mut appended = Vec::new();
-            let leaf = pi_turns(&mut appended, leaf, *next, 4);
+            let at = {
+                let ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64;
+                let (days, rest) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
+                // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+                let z = days + 719_468;
+                let era = z.div_euclid(146_097);
+                let doe = z - era * 146_097;
+                let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+                let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+                let mp = (5 * doy + 2) / 153;
+                let day = doy - (153 * mp + 2) / 5 + 1;
+                let month = if mp < 10 { mp + 3 } else { mp - 9 };
+                let year = yoe + era * 400 + i64::from(month <= 2);
+                format!(
+                    "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+                    rest / 3_600_000,
+                    rest / 60_000 % 60,
+                    rest / 1_000 % 60,
+                    rest % 1_000
+                )
+            };
+            let leaf = pi_turns_at(&mut appended, leaf, *next, 4, &at);
             *next += 4;
-            let mut journal = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            let mut journal = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap();
             writeln!(journal, "{}", appended.join("\n")).unwrap();
-            leaf
+            let rows: Vec<Value> = appended
+                .iter()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            (leaf, rows)
         };
-        leaf = turn(leaf, &mut next);
-        let (applies_cpu, _) = step(2).await;
+        let appended;
+        (leaf, appended) = turn(leaf, &mut next);
+        eprintln!(
+            "pi step cost: entries={size} after first view rss_kib={}",
+            resident()
+        );
+        let (applies_cpu, _) = step(2, appended).await;
+        eprintln!(
+            "pi step cost: entries={size} after first step under it rss_kib={}",
+            resident()
+        );
         for n in 0..WARM_UP {
-            leaf = turn(leaf, &mut next);
-            step(3 + n as u64).await;
+            let appended;
+            (leaf, appended) = turn(leaf, &mut next);
+            step(3 + n as u64, appended).await;
         }
         let mut cpus = Vec::with_capacity(steps);
         let mut walls = Vec::with_capacity(steps);
@@ -2534,8 +2738,15 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
                 version += 1;
                 handovers.push(hand_over(next, version).await);
             }
-            leaf = turn(leaf, &mut next);
-            let (cpu, wall) = step(10 + n as u64).await;
+            let appended;
+            (leaf, appended) = turn(leaf, &mut next);
+            let (cpu, wall) = step(10 + n as u64, appended).await;
+            if n % 10 == 0 {
+                eprintln!(
+                    "pi step cost: entries={size} step {n} rss_kib={}",
+                    resident()
+                );
+            }
             cpus.push(cpu);
             walls.push(wall);
         }
@@ -2544,13 +2755,403 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
         let at = |q: f64| sorted[((sorted.len() as f64 - 1.0) * q).round() as usize];
         eprintln!("pi step cost: entries={size} setup_step_cpu_us={setup_cpu} first_view_handover_cpu_us={first_handover} first_step_under_a_view_cpu_us={applies_cpu}");
         eprintln!("pi step cost: entries={size} later_view_handovers_cpu_us={handovers:?}");
-        eprintln!("pi step cost: entries={size} steps={steps} cpu_us median={} p95={} min={} max={}",
-            at(0.5), at(0.95), sorted[0], sorted[sorted.len() - 1]);
+        // The process's peak resident memory so far, where the system reports it.
+        let peak = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find(|line| line.starts_with("VmHWM"))
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        eprintln!("pi step cost: entries={size} peak_memory {peak}");
+        eprintln!(
+            "pi step cost: entries={size} steps={steps} cpu_us median={} p95={} min={} max={}",
+            at(0.5),
+            at(0.95),
+            sorted[0],
+            sorted[sorted.len() - 1]
+        );
         let mut first: Vec<u64> = cpus[..EVERY.min(cpus.len())].to_vec();
         first.sort_unstable();
-        eprintln!("pi step cost: entries={size} first_{EVERY}_steps cpu_us median={} p95={}",
-            first[first.len() / 2], first[((first.len() as f64 - 1.0) * 0.95).round() as usize]);
+        eprintln!(
+            "pi step cost: entries={size} first_{EVERY}_steps cpu_us median={} p95={}",
+            first[first.len() / 2],
+            first[((first.len() as f64 - 1.0) * 0.95).round() as usize]
+        );
         eprintln!("pi step cost: entries={size} raw_cpu_us={cpus:?}");
         eprintln!("pi step cost: entries={size} raw_wall_us={walls:?}");
     }
+}
+
+/// A long session's first view starts its window without reading the whole transcript:
+/// the cut's ordinal comes from the runner's index and its checkpoint from the part
+/// numbers the earlier request showed. The window it stores is the one the whole
+/// transcript gives, and the step after it renders the provider's summary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_view_starts_its_window_where_the_whole_transcript_would() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let f = fixture();
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    let session = "derived-window".to_owned();
+    let reference = reference(&session);
+    let file = f._dir.path().join(format!("{session}.jsonl"));
+    let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
+        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+    .to_string()];
+    let leaf = pi_turns(&mut lines, None, 0, 2_000);
+    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let mut open_payload = payload(&session);
+    open_payload["session_file"] = json!(file);
+    open_payload["model"]["context_window"] = json!(1_000_000);
+    open_payload["model"]["max_output_tokens"] = json!(32_000);
+    let (_, opened) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, open_payload)
+        .await;
+    assert_ne!(opened["accepted"], false, "{opened}");
+    let token = opened["session_token"].as_str().unwrap().to_owned();
+    let runner = f.endpoint.runner.clone();
+    let lineage = runner.session(&reference).unwrap().unwrap().lineage;
+    let history: Vec<Value> = lines[1..]
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    hand_over_entries(&f.endpoint, &token, &session, &lineage, &history).await;
+    let step = |at: u64| {
+        let endpoint = f.endpoint.clone();
+        let runner = runner.clone();
+        let token = token.clone();
+        let session = session.clone();
+        let reference = reference.clone();
+        async move {
+            runner.compaction_notify(&reference).await.unwrap();
+            let (_, answer) = endpoint
+                .exchange(
+                    &token,
+                    shim_v4::PI_STEP,
+                    json!({"protocol_version": 4,
+                    "request_id": uuid::Uuid::new_v4(), "session_id": session, "at_ms": at}),
+                )
+                .await;
+            assert!(answer.get("refused").is_none(), "{answer}");
+            answer
+        }
+    };
+    // The first step runs Setup and shows every part, as a session's first request does.
+    step(1).await;
+    let through = "e1499".to_owned();
+    let view = View::seal(
+        1,
+        vec![
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec!["SUMMARY_OF_EARLIER".into()],
+                    ),
+                },
+            ),
+            Edit::new(
+                1,
+                EditOp::Cut {
+                    through: through.clone(),
+                },
+            ),
+        ],
+    );
+    let mut provider = head_binding(&session, "magic-context");
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    let accepted = call_as(
+        &runner,
+        &provider,
+        "session.apply_view",
+        json!({"view": view}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("apply_view refused: {refusal:?}"));
+    assert_eq!(accepted["answer"], "accepted", "{accepted}");
+    let mut appended = Vec::new();
+    pi_turns(&mut appended, leaf, 2_000, 4);
+    let mut journal = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap();
+    writeln!(journal, "{}", appended.join("\n")).unwrap();
+    let rows: Vec<Value> = appended
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    hand_over_entries(&f.endpoint, &token, &session, &lineage, &rows).await;
+    let answer = step(2).await;
+    assert!(
+        answer.to_string().contains("SUMMARY_OF_EARLIER"),
+        "{answer}"
+    );
+
+    let stored = runner
+        .compaction()
+        .unwrap()
+        .sessions
+        .window_base(&reference)
+        .unwrap()
+        .expect("the view's cut starts the window");
+    let rows: Vec<Value> = thalamus_harness_pi::content::Journal::new(&file, &session)
+        .path()
+        .unwrap()
+        .into_iter()
+        .map(|found| found.entry)
+        .filter(|row| {
+            matches!(
+                row["type"].as_str(),
+                Some("message" | "custom_message" | "branch_summary")
+            )
+        })
+        .collect();
+    let mut whole =
+        crate::neutral::pi::entries(&rows, 1, &crate::neutral::Known::default()).unwrap();
+    crate::neutral::number_session(&mut whole, None);
+    let ordinal = whole
+        .iter()
+        .find(|entry| entry.mid == through)
+        .unwrap()
+        .ordinal;
+    let checkpoint =
+        crate::neutral::views::checkpoint_through(&whole, &through, None, None).unwrap();
+    assert_eq!(
+        stored,
+        crate::neutral::views::WindowBase {
+            through,
+            ordinal,
+            checkpoint
+        },
+        "the window the whole transcript gives"
+    );
+}
+
+/// How the module's memory and time grow as Pi's extension hands over a long history in
+/// batches, as it does when a head attaches: prints resident memory and the time per
+/// 5,000 entries. A diagnostic: run in release mode with `--nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement: run in release mode with --nocapture"]
+async fn pi_history_handover_memory() {
+    let resident = || {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find(|line| line.starts_with("VmRSS"))
+                    .map(|line| {
+                        line.split_whitespace()
+                            .nth(1)
+                            .unwrap_or("0")
+                            .parse::<u64>()
+                            .unwrap_or(0)
+                    })
+            })
+            .unwrap_or(0)
+    };
+    let size: usize = std::env::var("THALAMUS_HANDOVER_SIZE")
+        .ok()
+        .and_then(|size| size.parse().ok())
+        .unwrap_or(30_000);
+    let f = fixture();
+    let session = "handover".to_owned();
+    let reference = reference(&session);
+    let file = f._dir.path().join(format!("{session}.jsonl"));
+    let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
+        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+    .to_string()];
+    pi_turns(&mut lines, None, 0, size);
+    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let mut open_payload = payload(&session);
+    open_payload["session_file"] = json!(file);
+    let (_, opened) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, open_payload)
+        .await;
+    assert_ne!(opened["accepted"], false, "{opened}");
+    let token = opened["session_token"].as_str().unwrap().to_owned();
+    let lineage = f
+        .endpoint
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .lineage;
+    let rows: Vec<Value> = lines[1..]
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    drop(lines);
+    eprintln!("handover: start rss_kib={}", resident());
+    let started = Instant::now();
+    let mut lap = Instant::now();
+    for (index, chunk) in rows.chunks(5_000).enumerate() {
+        hand_over_entries(&f.endpoint, &token, &session, &lineage, chunk).await;
+        eprintln!(
+            "handover: entries={} rss_kib={} last_5000_ms={}",
+            (index + 1) * 5_000,
+            resident(),
+            lap.elapsed().as_millis()
+        );
+        lap = Instant::now();
+    }
+    eprintln!(
+        "handover: done in {:?} rss_kib={}",
+        started.elapsed(),
+        resident()
+    );
+}
+
+/// History a Pi head arrives with is stored and numbered, but it is no person's turn on
+/// this runner, so it starts no run. A turn typed after the head attached does, and Pi
+/// settling ends it. Before, every user message handed over at attach started a run,
+/// and the head's history folded into a few runs of thousands of entries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_a_head_arrives_with_starts_no_run() {
+    let f = fixture();
+    let session = "history-runs".to_owned();
+    let reference = reference(&session);
+    let file = f._dir.path().join(format!("{session}.jsonl"));
+    let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
+        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+    .to_string()];
+    let leaf = pi_turns(&mut lines, None, 0, 40);
+    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let mut open_payload = payload(&session);
+    open_payload["session_file"] = json!(file);
+    let (_, opened) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, open_payload)
+        .await;
+    assert_ne!(opened["accepted"], false, "{opened}");
+    let token = opened["session_token"].as_str().unwrap().to_owned();
+    let runner = f.endpoint.runner.clone();
+    let lineage = runner.session(&reference).unwrap().unwrap().lineage;
+    let history: Vec<Value> = lines[1..]
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    hand_over_entries(&f.endpoint, &token, &session, &lineage, &history).await;
+    let runs = |store: &cortexkit_store::SqliteStore| -> Vec<(String, i64)> {
+        store
+            .with_read(|conn| {
+                conn.prepare("SELECT run_id, count(*) FROM harness_runner_entry WHERE session_ref=?1 AND run_id IS NOT NULL GROUP BY run_id")?
+                    .query_map([&reference], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            })
+            .unwrap()
+    };
+    assert_eq!(runs(&f.store), vec![], "history started a run");
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Stamped well after the attach, whatever the clock's sub-second part.
+    let at = format!("2099-01-01T00:00:{:02}.000Z", now % 60);
+    let mut typed = Vec::new();
+    pi_turns_at(&mut typed, leaf, 40, 4, &at);
+    let typed: Vec<Value> = typed
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    hand_over_entries(&f.endpoint, &token, &session, &lineage, &typed).await;
+    let (_, reply) = f
+        .endpoint
+        .exchange(
+            &token,
+            shim_v4::PI_STATE,
+            json!({"protocol_version": 4,
+            "request_id": uuid::Uuid::new_v4(), "session_id": session, "state": "idle"}),
+        )
+        .await;
+    assert!(reply.get("refused").is_none(), "{reply}");
+    let typed_runs = runs(&f.store);
+    assert_eq!(typed_runs.len(), 1, "{typed_runs:?}");
+    assert_eq!(
+        typed_runs[0].1, 4,
+        "the typed turn's entries, and only those: {typed_runs:?}"
+    );
+}
+
+/// A provider that doesn't manage a session yet gets no notice, so the batches a Pi head
+/// hands over before its first step don't read the transcript to build one. Before, each
+/// batch read the whole transcript for a notice that was then dropped unsent, so handing
+/// over a long history cost the square of its length.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_before_setup_send_no_notice() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    let f = fixture();
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    let session = "no-notice-before-setup".to_owned();
+    let reference = reference(&session);
+    let file = f._dir.path().join(format!("{session}.jsonl"));
+    let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
+        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+    .to_string()];
+    pi_turns(&mut lines, None, 0, 40);
+    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let mut open_payload = payload(&session);
+    open_payload["session_file"] = json!(file);
+    open_payload["model"]["context_window"] = json!(1_000_000);
+    open_payload["model"]["max_output_tokens"] = json!(32_000);
+    let (_, opened) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, open_payload)
+        .await;
+    assert_ne!(opened["accepted"], false, "{opened}");
+    let token = opened["session_token"].as_str().unwrap().to_owned();
+    let runner = f.endpoint.runner.clone();
+    let lineage = runner.session(&reference).unwrap().unwrap().lineage;
+    let history: Vec<Value> = lines[1..]
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let reads = || runner.transcript_reads.load(Ordering::Relaxed);
+    let before = reads();
+    for chunk in history.chunks(4) {
+        hand_over_entries(&f.endpoint, &token, &session, &lineage, chunk).await;
+        wait_for_notices(&runner, &reference).await;
+    }
+    assert!(
+        mc.calls_to("compaction.setup").is_empty(),
+        "no step has run yet"
+    );
+    assert_eq!(
+        mc.calls_to("compaction.notice").len(),
+        0,
+        "a notice went before Setup"
+    );
+    assert_eq!(
+        reads() - before,
+        0,
+        "a batch before Setup read the transcript"
+    );
+    let (_, answer) = f
+        .endpoint
+        .exchange(
+            &token,
+            shim_v4::PI_STEP,
+            json!({"protocol_version": 4,
+            "request_id": uuid::Uuid::new_v4(), "session_id": session, "at_ms": 1}),
+        )
+        .await;
+    assert!(answer.get("refused").is_none(), "{answer}");
+    assert_eq!(mc.calls_to("compaction.setup").len(), 1);
 }

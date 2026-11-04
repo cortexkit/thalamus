@@ -517,6 +517,21 @@ impl Compaction {
     /// The transcript changed durably: entries were written, or from `changed_from` on
     /// they differ from what the provider was told (a revert, a branch switch). Sends
     /// notices until none is owed, one at a time.
+    /// Record that the session's transcript changed, when its provider doesn't manage it
+    /// yet (no Setup answered, no view): no notice goes before Setup, so the transcript
+    /// isn't needed. `false` when the provider manages the session, and the caller sends
+    /// the notice ([`Self::wrote`]).
+    pub async fn wrote_unmanaged(&self, session_ref: &str) -> Result<bool, String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        if stored.setup.ready || stored.views.applied.is_some() || stored.views.pending.is_some() {
+            return Ok(false);
+        }
+        stored.outbox.wrote();
+        self.save(session_ref, &stored)?;
+        Ok(true)
+    }
+
     pub async fn wrote(
         &self,
         session_ref: &str,
@@ -552,8 +567,9 @@ impl Compaction {
                 let _guard = self.lock(session_ref).lock_owned().await;
                 let mut stored = self.load(session_ref)?;
                 if !stored.setup.ready {
-                    // A session the provider doesn't manage gets Setup first; the step
-                    // path calls it, and Setup's success sends what is owed.
+                    // A session the provider doesn't manage gets Setup first, which the
+                    // step path calls. Setup names the newest entry, and a success marks a
+                    // notice owed, which the session's next write sends.
                     return Ok(());
                 }
                 let applied = stored.views.applied_name();
@@ -698,6 +714,13 @@ impl Compaction {
             stored.outbox.event(Event::ViewRefused { version, refusal });
         }
         stored.views.rebase(entries, window);
+        // A window holds only what follows the applied view's cut. Without an applied
+        // view whose cut it holds (a pending first view that didn't apply, a cut before
+        // the window), it isn't the history the step renders.
+        if window.is_some() && stored.views.base.is_none() {
+            self.save(session_ref, &stored)?;
+            return Err(STALE_WINDOW.into());
+        }
         let plan = match super::plan::host_plan(entries, stored.views.applied.as_ref(), window) {
             Ok(plan) => plan,
             Err(refusal) => {
@@ -708,6 +731,11 @@ impl Compaction {
                         version: applied.version,
                         refusal,
                     });
+                }
+                // Without the view, the whole transcript renders, not just the window.
+                if window.is_some() {
+                    self.save(session_ref, &stored)?;
+                    return Err(STALE_WINDOW.into());
                 }
                 super::plan::host_plan(entries, None, window)
                     .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?
@@ -787,6 +815,30 @@ impl Compaction {
         Ok(self.load(session_ref)?.views.base)
     }
 
+    /// The cut a window could start at when the session has no window yet: the applied
+    /// view's cut, else the pending view's. The pending view's holds only if it applies
+    /// at the next step boundary ([`STALE_WINDOW`]).
+    pub fn view_cut(&self, session_ref: &str) -> Result<Option<String>, String> {
+        let views = self.load(session_ref)?.views;
+        Ok(views
+            .applied
+            .as_ref()
+            .and_then(super::views::cut_through)
+            .or_else(|| views.pending.as_ref().and_then(super::views::cut_through))
+            .cloned())
+    }
+
+    /// The lowest and highest part numbers earlier requests showed for message `mid`.
+    pub fn shown_numbers(
+        &self,
+        session_ref: &str,
+        mid: &str,
+    ) -> Result<Option<(u64, u64)>, String> {
+        self.store
+            .number_range(session_ref, mid)
+            .map_err(|error| error.to_string())
+    }
+
     /// Whether the session's applied or pending view names a message before the window
     /// `entries` were read as, so the step reads the whole transcript instead.
     pub fn reaches_outside(
@@ -804,7 +856,8 @@ impl Compaction {
 
     /// Install the first view of a session moved here from another host, with the
     /// numbering `checkpoint` its provider gave ([`super::views::Views::install_moved`]).
-    /// `entries` are the session's entries as the runner numbers them before the install.
+    /// `entries` are the session's entries as the runner numbers them before the install,
+    /// read as `window` says.
     pub async fn install_moved(
         &self,
         session_ref: &str,
@@ -812,12 +865,13 @@ impl Compaction {
         view: cortexkit_role_compaction::view::View,
         checkpoint: u64,
         entries: &[Entry],
+        window: Option<&WindowBase>,
     ) -> Result<(), InstallRefusal> {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut stored = self.load(session_ref).map_err(InstallRefusal::Store)?;
         stored
             .views
-            .install_moved(view, checkpoint, entries, &facts.rules())?;
+            .install_moved(view, checkpoint, entries, window, &facts.rules())?;
         self.save(session_ref, &stored)
             .map_err(InstallRefusal::Store)
     }
@@ -860,6 +914,11 @@ impl Compaction {
         Ok(Some(served.answer))
     }
 }
+
+/// What [`Compaction::before_step`] answers when the window its `entries` were read as
+/// no longer starts at the applied view's cut: a pending first view didn't apply, or the
+/// applied view stopped fitting. The caller reads the whole transcript and calls again.
+pub const STALE_WINDOW: &str = "the window no longer starts at the applied view's cut";
 
 /// The size of the request a step is about to send, in tokens, anchored on what the
 /// provider measured. `estimate` is the runner's own estimate of it (bytes over four,

@@ -2160,3 +2160,455 @@ async fn real_opencode2_refused_step_ends_its_run_without_a_model_call() {
     );
     rig.running.shutdown().await;
 }
+
+/// The test process's CPU time, in microseconds: the module's work, since OpenCode and
+/// the stand-in model run in their own processes.
+fn process_cpu_us() -> u64 {
+    let at = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+    at.tv_sec as u64 * 1_000_000 + at.tv_nsec as u64 / 1_000
+}
+
+/// One call to the rig's OpenCode 2 server API, with the password from the module's
+/// attach file. A large body goes through a file.
+fn server_api(rig: &Rig, method: &str, path: &str, body: Option<&Value>) -> Value {
+    let attach: Value =
+        serde_json::from_slice(&std::fs::read(rig.root.join("opencode2-attach.json")).unwrap())
+            .unwrap();
+    let url = format!(
+        "{}{path}",
+        attach["url"].as_str().unwrap().trim_end_matches('/')
+    );
+    let user = format!("opencode:{}", attach["password"].as_str().unwrap());
+    let mut command = std::process::Command::new("curl");
+    command.args([
+        "-sS",
+        "-X",
+        method,
+        "-u",
+        &user,
+        "-H",
+        "content-type: application/json",
+    ]);
+    let mut sent = 0;
+    if let Some(body) = body {
+        let file = rig.root.join("api-body.json");
+        let bytes = serde_json::to_vec(body).unwrap();
+        sent = bytes.len();
+        std::fs::write(&file, bytes).unwrap();
+        command
+            .arg("--data-binary")
+            .arg(format!("@{}", file.display()));
+    }
+    let output = command
+        .args(["-w", "\n%{http_code}"])
+        .arg(&url)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let (body, status) = text.rsplit_once('\n').unwrap_or((text.as_str(), ""));
+    serde_json::from_str(body).unwrap_or_else(|_| {
+        // The server's own log says why it failed.
+        let logs = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "find {} -name '*.log' -newer {} -exec tail -n 40 {{}} + 2>/dev/null | grep -iE 'error|fail|exception|limit' | tail -n 20",
+                rig.root.display(),
+                rig.root.join("opencode2-attach.json").display()
+            ))
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default();
+        panic!(
+            "{method} {path} with {sent} bytes: status {status}, {} {}\nserver log:\n{logs}",
+            &body[..body.len().min(500)],
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+/// Replace every string equal to `from` inside `value` with `to`.
+fn replace_strings(value: &mut Value, from: &str, to: &str) {
+    match value {
+        Value::String(text) if text == from => *text = to.to_owned(),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| replace_strings(item, from, to)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|field| replace_strings(field, from, to)),
+        _ => {}
+    }
+}
+
+/// The module's process CPU per turn of an OpenCode 2 head under a compaction provider,
+/// at 1,000 and 150,000 messages. The history is imported into the shared server through
+/// its import route, as copies of one real turn's prompt and reply; the head is started
+/// on it and adopted with a compaction plan. At both sizes the provider's view keeps the
+/// newest 500 messages, and every 50 turns it hands over a new view that cuts back to the
+/// newest 500, so only the history before the cut differs. Each measured row is one whole
+/// turn as the runner serves it: the send, the plugin's step (compaction included), the
+/// intake of the stored prompt and reply, the provider's notice and the run's end. 200
+/// turns per size after 3 warm-up turns; the first turn and each view handover are
+/// reported apart. Prints the median, the 95th percentile and every turn's CPU.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement: OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN, release mode, --nocapture"]
+async fn opencode2_turn_cost_at_1k_and_150k_messages() {
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    const KEPT: usize = 500;
+    const WARM_UP: usize = 3;
+    const TURNS: usize = 200;
+    const EVERY: usize = 50;
+    // `THALAMUS_COST_SIZES` (comma-separated) measures only those sizes.
+    let sizes: Vec<usize> = std::env::var("THALAMUS_COST_SIZES")
+        .map(|sizes| {
+            sizes
+                .split(',')
+                .map(|size| size.trim().parse().unwrap())
+                .collect()
+        })
+        .unwrap_or_else(|_| vec![1_000, 150_000]);
+    for size in sizes {
+        let mc = Arc::new(super::test_providers::Mc::default());
+        let rig = Rig::start_with(&format!("opencode2-cost-{size}"), Some(mc.clone())).await;
+        // One real turn gives the prompt and reply shapes the history is copied from. The
+        // seed is started as a head, which keeps the session id its owner chose, so the
+        // server's API finds it under that id.
+        let seed = rig.binding("ses_costseed");
+        let seed_plan = plan(&["prefrontal-core"]);
+        let started = rig
+            .call(
+                &seed,
+                "harness.host_start",
+                json!({"send_id": "seed-start", "plan": seed_plan, "model": model()}),
+            )
+            .await;
+        assert_eq!(started["started"], true, "{started}");
+        rig.call(
+            &seed,
+            "session.adopt",
+            json!({"send_id": "seed-adopt", "plan": seed_plan}),
+        )
+        .await;
+        let status = rig
+            .turn(
+                &seed,
+                json!({"prompt": "SEED_PROMPT_TEXT", "send_id": "seed"}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let stored = server_api(
+            &rig,
+            "GET",
+            "/api/session/ses_costseed/message?order=asc",
+            None,
+        );
+        let stored = stored["data"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{stored}"));
+        let prompt = stored.iter().find(|m| m["type"] == "user").unwrap().clone();
+        let reply = stored
+            .iter()
+            .find(|m| m["type"] == "assistant")
+            .unwrap()
+            .clone();
+        eprintln!("opencode2 turn cost: copied prompt {prompt}");
+        eprintln!("opencode2 turn cost: copied reply {reply}");
+
+        let id = format!("ses_costhead{size}");
+        let binding = rig.binding(&id);
+        let folder = rig.root.join(format!("project-{id}"));
+        // The history: a short imported head, then the rest as synthetic messages, which
+        // OpenCode stores in order without a model call. OpenCode's import route alone
+        // can't take a long history: decoding 150,000 messages in one body overflows its
+        // stack.
+        let mut info = server_api(
+            &rig,
+            "POST",
+            "/api/session",
+            Some(&json!({"location": {"directory": folder}})),
+        )["data"]
+            .clone();
+        info["id"] = json!(id);
+        let start_ms = 1_780_000_000_000u64;
+        let head = 2usize.min(size);
+        let mut messages = Vec::with_capacity(head);
+        for n in 0..head {
+            let mut message = if n % 2 == 0 {
+                prompt.clone()
+            } else {
+                reply.clone()
+            };
+            // The seed prompt's delivery belongs to the seed session, not to the copies.
+            if let Some(fields) = message.as_object_mut() {
+                fields.remove("metadata");
+            }
+            replace_strings(&mut message, "ses_costseed", &id);
+            message["id"] = json!(format!(
+                "msg_{:012x}BENCHMARKxxxxx",
+                (start_ms + n as u64) * 0x1000
+            ));
+            message["time"]["created"] = json!(start_ms + n as u64);
+            if n % 2 == 0 {
+                replace_strings(&mut message, "SEED_PROMPT_TEXT", &format!("prompt {n}"));
+            } else {
+                message["time"]["completed"] = json!(start_ms + n as u64);
+            }
+            messages.push(message);
+        }
+        let imported = server_api(
+            &rig,
+            "POST",
+            "/api/experimental/session/import",
+            Some(&json!({"info": info, "messages": messages})),
+        );
+        assert_eq!(imported["data"]["id"], json!(id), "{imported}");
+        // The rest of the history is copied in OpenCode's own store, as further prompt and
+        // reply pairs after the imported pair: neither OpenCode's import route (decoding
+        // 150,000 messages in one body overflows its stack) nor posted messages (they
+        // wait in the session's inbox for a turn) can lay down a long history. Then the
+        // server restarts, so it reads the copied history from its store. This writes
+        // only this test's private server, before the runner holds the session.
+        let seeding = std::time::Instant::now();
+        let database = rig.root.join("opencode2-server/data/opencode/opencode.db");
+        assert!(
+            database.exists(),
+            "no OpenCode 2 store at {}",
+            database.display()
+        );
+        {
+            let mut db = rusqlite::Connection::open(&database).unwrap();
+            db.busy_timeout(std::time::Duration::from_secs(30)).unwrap();
+            let tx = db.transaction().unwrap();
+            let rows: Vec<(String, String, i64, i64, String)> = tx
+                .prepare("SELECT id, type, seq, time_created, data FROM session_message WHERE session_id=?1 ORDER BY seq")
+                .unwrap()
+                .query_map([&id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(rows.len(), head, "the imported pair: {rows:?}");
+            let parts: Vec<(i64, String, Option<String>, String)> = tx
+                .prepare("SELECT ordinal, type, call_id, data FROM session_part WHERE session_id=?1 AND message_id=?2 ORDER BY ordinal")
+                .unwrap()
+                .query_map([&id, &rows[1].0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let mut seq = rows.iter().map(|row| row.2).max().unwrap();
+            let mut at = rows.iter().map(|row| row.3).max().unwrap();
+            for n in head..size {
+                let (_, kind, _, _, data) = &rows[n % 2];
+                seq += 1;
+                at += 1;
+                let mid = format!("msg_{:012x}SEEDED{:08}", (at as u64) * 0x1000, n);
+                tx.execute(
+                    "INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data) VALUES(?1,?2,?3,?4,?5,?5,?6)",
+                    rusqlite::params![mid, id, kind, seq, at, data],
+                )
+                .unwrap();
+                if n % 2 == 1 {
+                    for (ordinal, kind, call, data) in &parts {
+                        tx.execute(
+                            "INSERT INTO session_part(message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES(?1,?2,?3,?4,?5,?6,?6,?7)",
+                            rusqlite::params![mid, id, ordinal, kind, call, at, data],
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            tx.execute(
+                "INSERT INTO event_sequence(aggregate_id, seq) VALUES(?1, ?2) ON CONFLICT(aggregate_id) DO UPDATE SET seq=max(seq, excluded.seq)",
+                rusqlite::params![id, seq],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let mut rig = rig;
+        rig.restart().await;
+        // A restart opens a new runner, which takes the scripted provider again.
+        super::test_providers::attach_to_runner(&rig.runner, &rig.store, &mc);
+        eprintln!(
+            "opencode2 turn cost: messages={size} seeded in {:?}",
+            seeding.elapsed()
+        );
+
+        let mut managed = plan(&["prefrontal-core"]);
+        managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+        let started = rig
+            .call(
+                &binding,
+                "harness.host_start",
+                json!({"send_id": "start", "plan": managed, "model": model()}),
+            )
+            .await;
+        assert_eq!(started["started"], true, "{started}");
+        rig.call(
+            &binding,
+            "session.adopt",
+            json!({"send_id": "adopt", "plan": managed}),
+        )
+        .await;
+
+        let mut provider = binding.clone();
+        provider.role_versions = Some(std::collections::BTreeMap::from([(
+            "compaction-runner".to_owned(),
+            "v1".to_owned(),
+        )]));
+        provider.principal = Some(subc_protocol::Principal::Reserved {
+            module_id: "magic-context".into(),
+        });
+        // The provider's view: a summary at the start, and a cut that keeps the newest
+        // `KEPT` of `total` messages. Every turn adds a prompt and a reply, so the cut
+        // always falls on a reply.
+        let hand_over = |total: usize, version: u64| {
+            let rig = &rig;
+            let provider = provider.clone();
+            let binding = binding.clone();
+            async move {
+                let read = rig
+                    .call(
+                        &binding,
+                        "session.read",
+                        json!({"from_ordinal": total - KEPT, "limit": 1}),
+                    )
+                    .await;
+                let through = read["messages"][0]["mid"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{read}"))
+                    .to_owned();
+                let view = View::seal(
+                    version,
+                    vec![
+                        Edit::new(
+                            1,
+                            EditOp::Insert {
+                                at: InsertAt::Start,
+                                message: InsertedMessage::new(
+                                    "head",
+                                    Role::User,
+                                    vec!["summary".into()],
+                                ),
+                            },
+                        ),
+                        Edit::new(version, EditOp::Cut { through }),
+                    ],
+                );
+                let body =
+                    json!({"method": "session.apply_view", "params": {"view": view}}).to_string();
+                let cpu = process_cpu_us();
+                let answer: Value = serde_json::from_str(
+                    &rig.runner
+                        .dispatch(&provider, body.as_bytes())
+                        .await
+                        .unwrap_or_else(|refusal| panic!("apply_view refused: {refusal:?}")),
+                )
+                .unwrap();
+                assert_eq!(answer["answer"], "accepted", "{answer}");
+                process_cpu_us() - cpu
+            }
+        };
+        let turn = |n: usize| {
+            let rig = &rig;
+            let binding = binding.clone();
+            async move {
+                let cpu = process_cpu_us();
+                let started = std::time::Instant::now();
+                let status = rig
+                    .turn(
+                        &binding,
+                        json!({"prompt": format!("turn {n}"), "send_id": format!("t{n}")}),
+                    )
+                    .await;
+                assert_eq!(status["state"], "completed", "{status}");
+                (process_cpu_us() - cpu, started.elapsed().as_micros() as u64)
+            }
+        };
+        // The runner takes the history in as the server reports it: wait until it holds
+        // the newest message, timing the whole intake.
+        let read_cpu = process_cpu_us();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
+        loop {
+            let read = rig
+                .call(
+                    &binding,
+                    "session.read",
+                    json!({"from_ordinal": size, "limit": 1}),
+                )
+                .await;
+            if read["messages"][0]["ordinal"] == json!(size) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "history not taken in: {read}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        let first_read_cpu = process_cpu_us() - read_cpu;
+        let mut version = 1;
+        let mut total = size;
+        let first_handover = hand_over(total, version).await;
+        let (first_turn, _) = turn(0).await;
+        total += 2;
+        for n in 0..WARM_UP {
+            turn(1 + n).await;
+            total += 2;
+        }
+        let mut cpus = Vec::with_capacity(TURNS);
+        let mut walls = Vec::with_capacity(TURNS);
+        let mut handovers = Vec::new();
+        for n in 0..TURNS {
+            if n > 0 && n % EVERY == 0 {
+                version += 1;
+                handovers.push(hand_over(total, version).await);
+            }
+            let (cpu, wall) = turn(10 + n).await;
+            total += 2;
+            cpus.push(cpu);
+            walls.push(wall);
+        }
+        let request = rig.captures().last().cloned().unwrap();
+        let sent = request["body"]["messages"].as_array().map_or(0, Vec::len);
+        let mut sorted = cpus.clone();
+        sorted.sort_unstable();
+        let at = |q: f64| sorted[((sorted.len() as f64 - 1.0) * q).round() as usize];
+        eprintln!("opencode2 turn cost: messages={size} first_read_cpu_us={first_read_cpu} first_view_handover_cpu_us={first_handover} first_turn_cpu_us={first_turn} last_request_messages={sent}");
+        eprintln!("opencode2 turn cost: messages={size} later_view_handovers_cpu_us={handovers:?}");
+        eprintln!("opencode2 turn cost: messages={size} turns={TURNS} cpu_us median={} p95={} min={} max={}",
+            at(0.5), at(0.95), sorted[0], sorted[sorted.len() - 1]);
+        eprintln!("opencode2 turn cost: messages={size} raw_cpu_us={cpus:?}");
+        eprintln!("opencode2 turn cost: messages={size} raw_wall_us={walls:?}");
+        rig.running.shutdown().await;
+    }
+}
+
+/// An OpenCode 2 worker session that expires stays in the shared server's store while
+/// that store isn't declared to Astrocyte: deleting it would remove model calls
+/// Astrocyte never read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_expired_worker_session_stays_in_the_shared_store() {
+    let rig = Rig::start("real-opencode2-retention").await;
+    let binding = rig.binding("ses_retention_worker");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "A worker's turn.", "send_id": "worker-1",
+                "model": model(), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let native = session.host.as_ref().unwrap().native_id.0.clone();
+    rig.runner.expire(&reference, session).await.unwrap();
+    rig.runner.sweep().await;
+    let held = server_api(&rig, "GET", &format!("/api/session/{native}"), None);
+    assert_eq!(
+        held["data"]["id"],
+        json!(native),
+        "the worker session was deleted: {held}"
+    );
+    rig.running.shutdown().await;
+}

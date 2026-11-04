@@ -53,6 +53,12 @@ impl Runner {
                 self.publish_billing(None)?;
                 return Ok(());
             }
+            // An OpenCode 2 session lives in the shared server's store, which isn't
+            // declared to Astrocyte yet: deleting it would remove model calls Astrocyte
+            // never read. It stays until that store is declared and read.
+            if session.harness == crate::opencode2::HARNESS {
+                return Ok(());
+            }
             // The server has exited. Publish its final state before asking whether
             // Astrocyte committed a read covering that publication.
             if !self.billing_permits_delete(session_ref).await? {

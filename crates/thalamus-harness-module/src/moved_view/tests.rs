@@ -59,7 +59,7 @@ fn a_moved_view_installs_once_and_new_parts_are_numbered_above_its_checkpoint() 
     let before = entries(None);
     let mut views = Views::default();
     views
-        .install_moved(first_view(), 40, &before, &rules())
+        .install_moved(first_view(), 40, &before, None, &rules())
         .unwrap();
     assert_eq!(views.applied, Some(first_view()), "applied at once");
     let moved = views.moved.clone().expect("numbering recorded");
@@ -80,7 +80,7 @@ fn a_moved_view_installs_once_and_new_parts_are_numbered_above_its_checkpoint() 
     assert_eq!(tags(&after[4]), [Some(41)]);
     // A second install, or one on a session that has a view, is refused.
     assert_eq!(
-        views.install_moved(first_view(), 40, &after, &rules()),
+        views.install_moved(first_view(), 40, &after, None, &rules()),
         Err(InstallRefusal::HasView)
     );
 }
@@ -100,7 +100,7 @@ fn a_moved_view_without_a_cut_or_that_doesnt_fit_is_refused_and_changes_nothing(
     );
     let mut views = Views::default();
     assert_eq!(
-        views.install_moved(uncut, 40, &entries, &rules()),
+        views.install_moved(uncut, 40, &entries, None, &rules()),
         Err(InstallRefusal::NoCut)
     );
     let elsewhere = View::seal(
@@ -113,7 +113,7 @@ fn a_moved_view_without_a_cut_or_that_doesnt_fit_is_refused_and_changes_nothing(
         )],
     );
     assert!(matches!(
-        views.install_moved(elsewhere, 40, &entries, &rules()),
+        views.install_moved(elsewhere, 40, &entries, None, &rules()),
         Err(InstallRefusal::Refused(_))
     ));
     assert_eq!(views, Views::default());

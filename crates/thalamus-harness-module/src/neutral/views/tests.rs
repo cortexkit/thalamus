@@ -197,9 +197,11 @@ fn a_window_checks_views_over_what_it_holds_and_moves_with_the_cut() {
     assert_eq!(views.at_step_boundary(window, Some(&base), &rules), None);
     views.rebase(window, Some(&base));
     assert_eq!(
-        views.base, None,
-        "the base's cut isn't in the window: read the whole transcript"
+        views.base.as_ref(),
+        Some(&base),
+        "a window read after the applied cut is that cut's window"
     );
+    views.base = None;
     views.rebase(&entries, None);
     assert_eq!(
         views.base.as_ref().map(|base| base.through.as_str()),

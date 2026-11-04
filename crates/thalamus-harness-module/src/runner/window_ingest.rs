@@ -358,6 +358,9 @@ impl Runner {
                     && session.head
                     && native.is_none()
                     && fresh_users.contains(&m.mid)
+                    && session
+                        .hosted_since
+                        .is_none_or(|since| entry.created >= since)
                 {
                     let run_id = active_run.clone().unwrap_or_else(|| {
                         let run_id = format!(

@@ -110,6 +110,9 @@ pub enum InstallRefusal {
     /// The view doesn't apply to the session's transcript, as `session.apply_view`
     /// would refuse it.
     Refused(ViewRefusal),
+    /// The view names message `0`, before the window it was checked over: it is
+    /// checked again over the whole transcript.
+    Outside(String),
     /// The session's compaction state couldn't be read or written.
     Store(String),
 }
@@ -267,6 +270,11 @@ impl Views {
         {
             return;
         }
+        // A window read after the applied view's own cut is that cut's window.
+        if let Some(window) = window.filter(|window| window.through == through) {
+            self.base = Some(window.clone());
+            return;
+        }
         let Some(entry) = entries.iter().find(|entry| entry.mid == through) else {
             self.base = None;
             return;
@@ -284,28 +292,36 @@ impl Views {
     /// Install `view`, the first view of a session moved here from another host, before
     /// its first step: checked as `session.apply_view` checks a view (against no earlier
     /// view, since it is the session's first), then applied at once, with the numbering
-    /// `checkpoint` its provider gave.
+    /// `checkpoint` its provider gave. `entries` are read as `window` says: the window
+    /// after the view's own cut, or the whole transcript when `window` is `None`.
     pub fn install_moved(
         &mut self,
         view: View,
         checkpoint: u64,
         entries: &[Entry],
+        window: Option<&WindowBase>,
         rules: &ProviderRules,
     ) -> Result<(), InstallRefusal> {
         if self.applied.is_some() || self.pending.is_some() || self.moved.is_some() {
             return Err(InstallRefusal::HasView);
         }
         let through = cut_through(&view).ok_or(InstallRefusal::NoCut)?.clone();
-        let ordinal = entries
-            .iter()
-            .find(|entry| entry.mid == through)
-            .map(|entry| entry.ordinal);
-        self.accept(view, entries, None, rules)
+        let ordinal = match window {
+            Some(window) if window.through == through => Some(window.ordinal),
+            _ => entries
+                .iter()
+                .find(|entry| entry.mid == through)
+                .map(|entry| entry.ordinal),
+        };
+        let checked = self.clone();
+        self.accept(view, entries, window, rules)
             .map_err(|fit| match fit {
                 Fit::Refused(refusal) => InstallRefusal::Refused(refusal),
+                Fit::Outside(mid) if window.is_some() => InstallRefusal::Outside(mid),
                 Fit::Outside(mid) => InstallRefusal::Refused(ViewRefusal::UnknownMessage { mid }),
             })?;
-        if let Some((_, refusal)) = self.at_step_boundary(entries, None, rules) {
+        if let Some((_, refusal)) = self.at_step_boundary(entries, window, rules) {
+            *self = checked;
             return Err(InstallRefusal::Refused(refusal));
         }
         self.moved = Some(Moved {

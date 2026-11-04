@@ -231,6 +231,7 @@ fn open_compaction(
             module_id,
         )),
         last_requests: Default::default(),
+        notices: Default::default(),
         moved_views: Some(crate::moved_view::folder(root)),
     };
     restore_runner_sessions(runner, store, &high_water, Arc::new(compaction))
