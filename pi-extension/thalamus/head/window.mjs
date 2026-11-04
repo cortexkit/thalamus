@@ -194,7 +194,7 @@ export function createWindow({ client, initial, persist = () => {}, queueOptions
     context: (_event, manager) => handoff(manager, true),
     // The request's messages from the module's answer, or undefined when it goes out as
     // Pi built it; see head/step.mjs.
-    render: (manager) => renderer?.render(manager),
+    render: (event, manager) => renderer?.render(event, manager),
     turnEnd: (_event, manager) => handoff(manager, false),
     branchChanged() { branchChanged = true; },
     parentMid,
@@ -237,7 +237,7 @@ export function registerWindow(pi, { head, create, onError = () => {} }) {
     let rendered;
     try {
       window.context(event, ctx.sessionManager);
-      rendered = window.render(ctx.sessionManager);
+      rendered = window.render(event, ctx.sessionManager);
     } catch (error) {
       return refuse(error);
     }

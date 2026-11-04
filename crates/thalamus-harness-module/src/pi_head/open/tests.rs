@@ -1615,10 +1615,11 @@ async fn a_plan_named_sender_delivers_ordered_and_template_sends() {
     .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
     let send = |params: Value| call_as(&runner, &notifier, "session.send", params);
 
-    // Pi takes neither tool_result nor turn_system.
-    let refusal = send(json!({"send_id": "tool-only", "prompt": "x", "delivery": ["tool_result"]}))
-        .await
-        .unwrap_err();
+    // Pi doesn't take turn-scoped system text.
+    let refusal =
+        send(json!({"send_id": "system-only", "prompt": "x", "delivery": ["turn_system"]}))
+            .await
+            .unwrap_err();
     assert_eq!(refusal.code, "delivery_unsupported", "{refusal:?}");
 
     // A template send that may start a run starts one.
@@ -2213,5 +2214,171 @@ async fn core_turn(
     assert!(
         errors.is_empty(),
         "extension errors in {prompt}: {errors:?}"
+    );
+}
+
+/// Real Pi with a plan-named sender, under a compaction provider (a stand-in Magic
+/// Context). A send whose delivery list is `tool_result` waits while Pi is idle, then
+/// goes out with the first request that sends a tool result: its text follows that
+/// result. Every later request carries it the same way, so the request bytes before it
+/// never change. The send reads as delivered with that call, and the provider reads it
+/// in that tool part's `delivered` list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_sends_a_reminder_with_the_next_tool_result() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    let f = fixture();
+    f.source.senders.store(true, Ordering::SeqCst);
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    let mut pi = start_real_pi(&f).await;
+    let port = pi.port;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let notifier = head_binding(&session, "notifier");
+    let plan = head_plan(true, false, true);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+
+    // While Pi is idle the reminder waits: it never starts a run.
+    let ride = json!({"send_id": "ride-1", "prompt": "RIDE_REMINDER", "delivery": ["tool_result"]});
+    let waiting = call_as(&runner, &notifier, "session.send", ride.clone())
+        .await
+        .unwrap_or_else(|refusal| panic!("the reminder was refused: {refusal:?}"));
+    assert_eq!(waiting["state"], "pending", "{waiting}");
+
+    core_turn(&runner, &core, &mut pi, "tool", "TOOL_TURN go").await;
+    let with_result: Vec<Value> = captures(port)
+        .into_iter()
+        .filter(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("PROBE_TOOL")
+        })
+        .collect();
+    assert!(
+        !with_result.is_empty(),
+        "no request carried the tool result"
+    );
+    let tool_message = |request: &Value| -> String {
+        request["body"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .unwrap_or_else(|| panic!("no tool message: {request}"))["content"]
+            .to_string()
+    };
+    let first = tool_message(&with_result[0]);
+    assert!(
+        first.contains("PROBE_TOOL") && first.contains("RIDE_REMINDER"),
+        "the reminder didn't follow the tool result: {first}"
+    );
+    assert!(
+        first.find("PROBE_TOOL") < first.find("RIDE_REMINDER"),
+        "the reminder came before the result: {first}"
+    );
+    // The send reads back delivered with the call it rode, and the session holds it as
+    // an entry of its own, delivered with that call.
+    let again = call_as(&runner, &notifier, "session.send", ride)
+        .await
+        .unwrap_or_else(|refusal| panic!("the reminder's status was refused: {refusal:?}"));
+    assert_eq!(again["delivered"]["as"], "step", "{again}");
+    let call_key = again["delivered"]["ref"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(!call_key.is_empty(), "{again}");
+    let page = call_as(
+        &runner,
+        &core,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 50}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.read refused: {refusal:?}"));
+    let entry = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["message"].to_string().contains("RIDE_REMINDER"))
+        .unwrap_or_else(|| panic!("the reminder has no entry: {page}"))
+        .clone();
+    assert_eq!(entry["delivered_as"]["mode"], "tool_result", "{entry}");
+    assert_eq!(
+        entry["delivered_as"]["call_key"],
+        call_key.as_str(),
+        "{entry}"
+    );
+    // The provider reads it in the carrying tool part's `delivered` list.
+    let mut provider = core.clone();
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    let entries = call_as(
+        &runner,
+        &provider,
+        "session.entries",
+        json!({"select": {"by": "after"}, "detail": "full"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.entries refused: {refusal:?}"));
+    let carrying: Vec<Vec<Value>> = entries["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| entry["parts"].as_array().cloned().unwrap_or_default())
+        .filter_map(|part| part.get("delivered").and_then(Value::as_array).cloned())
+        .filter(|delivered| !delivered.is_empty())
+        .collect();
+    assert_eq!(
+        carrying.len(),
+        1,
+        "one tool part carries the reminder: {entries}"
+    );
+    let delivered = &carrying[0];
+    assert_eq!(delivered.len(), 1, "{entries}");
+    assert_eq!(delivered[0]["sender"], "notifier", "{entries}");
+    assert_eq!(delivered[0]["text"], "RIDE_REMINDER", "{entries}");
+
+    // A later request carries it in the same place, the same way.
+    core_turn(&runner, &core, &mut pi, "after", "AFTER_TURN").await;
+    let after = captures(port)
+        .into_iter()
+        .rfind(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("AFTER_TURN")
+        })
+        .expect("the later turn's request");
+    assert_eq!(
+        tool_message(&after),
+        first,
+        "the later request changed the reminder"
+    );
+    let reminders = after["body"]["messages"]
+        .to_string()
+        .matches("RIDE_REMINDER")
+        .count();
+    assert_eq!(
+        reminders, 1,
+        "the reminder went out more than once: {after}"
     );
 }

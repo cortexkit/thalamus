@@ -1,6 +1,5 @@
 //! The `tool_result` delivery mode (llm-runner `delivery_order`) on a host whose plugin
-//! renders each model request itself and asks the module for the request's surface
-//! first (OpenCode 2).
+//! renders each model request itself and asks the module first (OpenCode 2, Pi).
 //!
 //! A send whose list puts `tool_result` first waits, queued, for a model request that
 //! sends a tool result for the first time. When the plugin asks for a request's surface,
@@ -24,28 +23,59 @@ use cortexkit_role_llm_runner::{
 pub(crate) const RUNNER_ENTRY_KEY: &str = "cortexkit_runner_entry";
 
 /// The tool call a request's fresh tool results can carry a send on: in `message`, a
-/// stored assistant row that asked for tool results, its last completed tool call. Its
-/// id, its position in the row's content and its call key (`<message id>/<call id>`).
-fn carrier(message: &Value) -> Option<(String, u32, String)> {
-    if message["type"] != "assistant" || message["finish"] != "tool-calls" {
-        return None;
-    }
+/// stored assistant row that asked for tool results, its last tool call that has its
+/// result. Its message id, its position in the row's content and its call key: on
+/// OpenCode 2 `<message id>/<call id>`, its last completed tool item; on Pi the call's
+/// own id, its last `toolCall` block (Pi sends a request only once every call of the
+/// step has its result entry).
+fn carrier(harness: &str, message: &Value) -> Option<(String, u32, String)> {
     let mid = message["id"].as_str()?.to_owned();
-    let (index, item) = message["content"]
-        .as_array()?
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, item)| item["type"] == "tool" && item["state"]["status"] == "completed")?;
-    let call = item["id"].as_str()?;
-    let call_key = format!("{mid}/{call}");
+    let (index, call_key) = if harness == "pi" {
+        let reply = &message["message"];
+        if message["type"] != "message"
+            || reply["role"] != "assistant"
+            || reply["stopReason"] != "toolUse"
+        {
+            return None;
+        }
+        let (index, block) = reply["content"]
+            .as_array()?
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, block)| block["type"] == "toolCall")?;
+        (index, block["id"].as_str()?.to_owned())
+    } else {
+        if message["type"] != "assistant" || message["finish"] != "tool-calls" {
+            return None;
+        }
+        let (index, item) = message["content"]
+            .as_array()?
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, item)| item["type"] == "tool" && item["state"]["status"] == "completed")?;
+        (index, format!("{mid}/{}", item["id"].as_str()?))
+    };
     Some((mid, u32::try_from(index).ok()?, call_key))
 }
 
 /// The send's own transcript entry, in the host's row shape: a user message holding its
-/// text, marked as the runner's and as delivered with the tool result `call_key`.
-fn entry(mid: &str, call_key: &str, text: &str, at: u64) -> Value {
+/// text, marked as the runner's and as delivered with the tool result `call_key`. On Pi,
+/// which has no metadata member, the marks sit on the entry itself.
+fn entry(harness: &str, mid: &str, call_key: &str, text: &str, at: u64) -> Value {
     let delivered = EntryDelivery::new(Mode::ToolResult).with_call_key(call_key);
+    if harness == "pi" {
+        return json!({
+            "type": "message",
+            "id": mid,
+            "parentId": null,
+            "timestamp": crate::runner::store::entry_codec::pi::timestamp(at),
+            "message": {"role": "user", "content": [{"type": "text", "text": text}], "timestamp": at},
+            crate::runner::store::entry_codec::opencode2::DELIVERY_KEY: delivered,
+            RUNNER_ENTRY_KEY: true,
+        });
+    }
     json!({
         "id": mid,
         "type": "user",
@@ -61,10 +91,20 @@ fn entry(mid: &str, call_key: &str, text: &str, at: u64) -> Value {
 impl Runner {
     /// Land the `tool_result` sends waiting for this model request, then answer every
     /// send the session's current history carries on a tool result: `[{call_key, text}]`,
-    /// `text` being exactly what the plugin appends to that call's result.
-    pub(crate) async fn request_rides(&self, session_ref: &str) -> Result<Vec<Value>, Error> {
-        let _guard = self.lock(session_ref).await;
-        self.land_request_tool_results(session_ref)?;
+    /// `text` being exactly what the plugin appends to that call's result. A landing
+    /// changes the carrying entry (its tool part's `delivered` list), so the session's
+    /// compaction provider hears of it in a notice.
+    pub(crate) async fn request_rides(
+        self: &Arc<Self>,
+        session_ref: &str,
+    ) -> Result<Vec<Value>, Error> {
+        let landed = {
+            let _guard = self.lock(session_ref).await;
+            self.land_request_tool_results(session_ref)?
+        };
+        if landed {
+            self.compaction_wrote(session_ref);
+        }
         let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(Vec::new());
         };
@@ -75,28 +115,28 @@ impl Runner {
             .collect())
     }
 
-    /// Lands the waiting `tool_result` sends the request's fresh tool results can carry.
-    /// Callers hold the session's lock.
-    fn land_request_tool_results(&self, session_ref: &str) -> Result<(), Error> {
+    /// Lands the waiting `tool_result` sends the request's fresh tool results can carry,
+    /// and says whether any landed. Callers hold the session's lock.
+    fn land_request_tool_results(&self, session_ref: &str) -> Result<bool, Error> {
         let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
-            return Ok(());
+            return Ok(false);
         };
         if session.expired_at.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let newest = self
             .store
             .snapshot(session_ref, |tx| tx.newest_assistant(&session.lineage))?;
         let Some((mid, part, call_key)) = newest
             .and_then(|entry| serde_json::from_str::<Value>(&entry.raw).ok())
-            .and_then(|message| carrier(&message))
+            .and_then(|message| carrier(&session.harness, &message))
         else {
-            return Ok(());
+            return Ok(false);
         };
         // An earlier request already carried these results: a later one sends them
         // again, not for the first time.
         if session.tool_result_step.as_deref() == Some(mid.as_str()) {
-            return Ok(());
+            return Ok(false);
         }
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
         let runs: Vec<super::read::RunMeta> =
@@ -143,7 +183,7 @@ impl Runner {
                 part,
                 call_key: call_key.clone(),
                 rendered: format!("{SEPARATOR}{text}"),
-                entry: entry(&entry_mid, &call_key, &text, now).to_string(),
+                entry: entry(&session.harness, &entry_mid, &call_key, &text, now).to_string(),
                 entry_mid,
                 at: now,
             };
@@ -221,7 +261,7 @@ impl Runner {
             }
             Ok(())
         })?;
-        Ok(())
+        Ok(!changed.is_empty())
     }
 }
 
@@ -239,19 +279,84 @@ mod tests {
             {"type": "tool", "id": "call_3", "state": {"status": "error"}},
         ]});
         assert_eq!(
-            carrier(&reply),
+            carrier("opencode2", &reply),
             Some(("msg_a".into(), 2, "msg_a/call_2".into()))
         );
         let mut done = reply.clone();
         done["finish"] = json!("stop");
-        assert_eq!(carrier(&done), None, "a reply that asked for no results");
+        assert_eq!(
+            carrier("opencode2", &done),
+            None,
+            "a reply that asked for no results"
+        );
         let user = json!({"id": "msg_u", "type": "user", "text": "hi"});
-        assert_eq!(carrier(&user), None);
+        assert_eq!(carrier("opencode2", &user), None);
+    }
+
+    #[test]
+    fn a_pi_carrier_is_the_last_call_of_a_reply_that_stopped_for_tools() {
+        let reply = json!({"type": "message", "id": "e1", "message": {"role": "assistant",
+        "stopReason": "toolUse", "content": [
+            {"type": "text", "text": "reading"},
+            {"type": "toolCall", "id": "toolu_1", "name": "read", "arguments": {}},
+            {"type": "toolCall", "id": "toolu_2", "name": "read", "arguments": {}},
+        ]}});
+        assert_eq!(
+            carrier("pi", &reply),
+            Some(("e1".into(), 2, "toolu_2".into()))
+        );
+        let mut done = reply.clone();
+        done["message"]["stopReason"] = json!("stop");
+        assert_eq!(
+            carrier("pi", &done),
+            None,
+            "a reply that asked for no results"
+        );
+    }
+
+    #[test]
+    fn a_pi_timestamp_reads_back_as_the_same_time() {
+        let at = 1_793_788_541_765;
+        let stamp = crate::runner::store::entry_codec::pi::timestamp(at);
+        assert_eq!(stamp, "2026-11-04T10:35:41.765Z");
+        let parsed = async_nats::datetime::parse_rfc3339(&stamp).unwrap();
+        assert_eq!(parsed.unix_timestamp_nanos() / 1_000_000, i128::from(at));
+        assert_eq!(
+            crate::runner::store::entry_codec::pi::timestamp(951_782_400_000),
+            "2000-02-29T00:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn a_landed_pi_send_is_a_runner_entry_delivered_with_its_call() {
+        let entry = entry(
+            "pi",
+            "thalamus-send-1",
+            "toolu_2",
+            "reminder",
+            1_790_000_000_000,
+        );
+        let decoded = crate::runner::store::entry_codec::for_profile("pi")
+            .unwrap()
+            .decode(&entry);
+        assert_eq!(decoded.origin, "runner");
+        assert_eq!(decoded.role, Some("user"));
+        assert_eq!(decoded.mid, Some("thalamus-send-1"));
+        assert_eq!(
+            decoded.delivered_as.as_deref(),
+            Some(r#"{"mode":"tool_result","call_key":"toolu_2"}"#)
+        );
     }
 
     #[test]
     fn a_landed_send_is_a_runner_entry_delivered_with_its_call() {
-        let entry = entry("thalamus-send-1", "msg_a/call_2", "reminder", 7);
+        let entry = entry(
+            "opencode2",
+            "thalamus-send-1",
+            "msg_a/call_2",
+            "reminder",
+            7,
+        );
         assert_eq!(entry["type"], "user");
         assert_eq!(entry["text"], "reminder");
         assert_eq!(entry["metadata"][RUNNER_ENTRY_KEY], true);

@@ -237,7 +237,9 @@ fn assistant_parts(row: &Value, known: &Known) -> Vec<Part> {
                     text_bytes: Some(text.len() as u64),
                 }
             }
-            Some("tool") => PartBody::Tool(tool(item, known)),
+            Some("tool") => {
+                PartBody::Tool(tool(row["id"].as_str().unwrap_or_default(), item, known))
+            }
             _ => continue,
         };
         out.push(Part::new(index.to_string(), body).with_seal(seal(&item["native"])));
@@ -262,9 +264,10 @@ fn seal(native: &Value) -> Seal {
     }
 }
 
-fn tool(item: &Value, known: &Known) -> ToolPart {
+fn tool(mid: &str, item: &Value, known: &Known) -> ToolPart {
     let state = &item["state"];
     let call_id = item["id"].as_str().unwrap_or_default().to_owned();
+    let call_key = format!("{mid}/{call_id}");
     let content = array(&state["content"]);
     let (status, output) = match state["status"].as_str() {
         Some("completed") => (ToolStatus::Completed, Some(content_text(content))),
@@ -287,7 +290,7 @@ fn tool(item: &Value, known: &Known) -> ToolPart {
     )
     .with_provider_executed(item["executed"] == true)
     .with_attachments(attachments(content))
-    .with_delivered(known.delivered.get(&call_id).cloned().unwrap_or_default());
+    .with_delivered(known.delivered.get(&call_key).cloned().unwrap_or_default());
     if let Some(output) = output {
         part = part
             .with_output_bytes(output.len() as u64)

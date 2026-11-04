@@ -193,6 +193,30 @@ impl Runner {
             .read(session_ref, |tx| tx.delivered_messages())
             .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
         known.notices = notice_origins(owner, delivered);
+        // Sends delivered with a tool result: each tool part presents them in its
+        // `delivered` list, in delivery order (compaction contract SR2, W4.4).
+        let sends: Vec<SendRecord> = self
+            .store
+            .read(session_ref, |tx| tx.sends())
+            .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
+        for (send, landing) in super::tool_result::landings(&sends, &session.lineage) {
+            let Some(ordered) = send.ordered.as_ref() else {
+                continue;
+            };
+            let text = landing
+                .rendered
+                .strip_prefix(super::tool_result::SEPARATOR)
+                .unwrap_or(&landing.rendered);
+            let mut item = cortexkit_role_compaction::part::Delivered::new(&ordered.sender, text);
+            if let Some(template) = &ordered.template {
+                item = item.with_template(template);
+            }
+            known
+                .delivered
+                .entry(landing.call_key.clone())
+                .or_default()
+                .push(item);
+        }
         // Each host stamps a reply when its model starts writing it, after its request
         // was rendered: OpenCode 2 as the row's creation, Pi as the message's own time.
         let replies: Vec<(String, u64)> = match session.harness.as_str() {

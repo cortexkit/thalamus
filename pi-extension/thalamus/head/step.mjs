@@ -13,8 +13,14 @@ import { renderWithPlan } from "./plan.mjs";
 // context hook's history unmodified when the hook fails, so nothing unreduced may go
 // out in its place.
 //
-// A session whose plan names no compaction provider learns so from its first answer,
-// and its later requests go out as Pi built them, without waiting on the module.
+// The same answer lists the sends the module delivered with a tool result (llm-runner
+// `tool_result` delivery): each one's text follows that call's result, on this request
+// and every later one, so a request's bytes never change. Pi's stored result is never
+// changed.
+//
+// A session the module says needn't ask (`per_request: false`: no compaction provider,
+// no such sends and no senders who could make one) learns so from its first answer, and
+// its later requests go out as Pi built them, without waiting on the module.
 
 // How long a request waits for its entries to reach the module and for the module's
 // answer. Setup may run first, which the module bounds well inside this.
@@ -94,15 +100,35 @@ export function activeRows(manager) {
   return path.reverse().filter(counted).map((entry) => ({ id: entry.id, entry: servedEntry(entry, edits.get(entry.id)) }));
 }
 
+// `messages` with each delivered send's text after the result of the call it rode
+// (`rides`: `[{call_key, text}]`, Pi's call id as the key, in delivery order). Messages
+// that change are copies: Pi's own message objects are never changed.
+export function withRides(messages, rides) {
+  if (!Array.isArray(rides) || rides.length === 0) return messages;
+  const byCall = new Map();
+  for (const ride of rides) byCall.set(ride.call_key, (byCall.get(ride.call_key) ?? "") + ride.text);
+  return messages.map((message) => {
+    const text = message?.role === "toolResult" ? byCall.get(message.toolCallId) : undefined;
+    if (text === undefined) return message;
+    const content = Array.isArray(message.content)
+      ? message.content.map((block) => ({ ...block }))
+      : [{ type: "text", text: String(message.content ?? "") }];
+    const last = content.findLastIndex((block) => block.type === "text");
+    if (last >= 0) content[last].text += text;
+    else content.push({ type: "text", text });
+    return { ...message, content };
+  });
+}
+
 // `queue` is the window's shared queue; `connection` the session's module connection.
-// `render(manager)` answers undefined at once for a session known not to compact, and
-// otherwise a promise of the request's messages, or of undefined when the module
-// answered no plan. A rejected promise refuses the request; a refusal the module didn't
-// make itself is reported to it, so the run ends with its reason.
+// `render(event, manager)` answers undefined at once for a session that needn't ask, and
+// otherwise a promise of the request's messages, or of undefined when the request goes
+// out as Pi built it. A rejected promise refuses the request; a refusal the module
+// didn't make itself is reported to it, so the run ends with its reason.
 export function createStep({ queue, connection, helpers, clean = libraryClean, now = Date.now,
   deadlineMs = STEP_DEADLINE_MS }) {
-  let compacting = true;
-  async function step(manager) {
+  let asking = true;
+  async function step(event, manager) {
     const deadline = now() + deadlineMs;
     try {
       // The module maps the session from Pi's journal; the entries it records as the
@@ -112,12 +138,14 @@ export function createStep({ queue, connection, helpers, clean = libraryClean, n
       if (typeof answer?.refused === "string") {
         throw Object.assign(failure(answer.refused), { fromModule: true });
       }
+      if (answer?.per_request !== true) asking = false;
+      const rides = answer?.rides ?? [];
       if (!answer?.plan) {
-        compacting = false;
-        return undefined;
+        return rides.length > 0 ? withRides(event?.messages ?? [], rides) : undefined;
       }
       const cleaner = await clean();
-      return renderWithPlan(activeRows(manager), answer.plan, { clean: cleaner, toMessages: helpers.toMessages }).messages;
+      const rendered = renderWithPlan(activeRows(manager), answer.plan, { clean: cleaner, toMessages: helpers.toMessages }).messages;
+      return withRides(rendered, rides);
     } catch (error) {
       if (!error?.fromModule) {
         const reason = typeof error?.code === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(error.code) ? error.code : "thalamus_step_failed";
@@ -129,8 +157,8 @@ export function createStep({ queue, connection, helpers, clean = libraryClean, n
     }
   }
   return {
-    render(manager) {
-      return compacting ? step(manager) : undefined;
+    render(event, manager) {
+      return asking ? step(event, manager) : undefined;
     },
   };
 }

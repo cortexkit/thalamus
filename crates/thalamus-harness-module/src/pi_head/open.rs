@@ -289,8 +289,46 @@ impl Endpoint {
     /// request renders from the plan it answers. The extension has
     /// handed the session's finished entries over first. `at_ms` is when Pi renders the
     /// request, by Pi's clock: its reply is attributed to the view it answers. A session
-    /// whose plan names no compaction provider answers nothing to render.
+    /// whose plan names no compaction provider answers no plan.
+    ///
+    /// Sends waiting to go out with the tool results this request sends for the first
+    /// time land now (`tool_result` delivery), and the answer's `rides` lists every send
+    /// the history carries on a tool result, which the extension appends to that call's
+    /// result on this and every later request. `per_request` says whether the extension
+    /// must ask before each request: while the session compacts, carries rides, or names
+    /// senders that may send with a tool result.
     async fn step(&self, reference: &str, value: &Value) -> Result<Value, &'static str> {
+        let mut answer = match self.compaction_step(reference, value).await? {
+            Ok(answer) => answer,
+            Err(refused) => return Ok(refused),
+        };
+        // A landing that can't be recorded refuses the request, which never goes out
+        // without it.
+        let rides = match self.runner.request_rides(reference).await {
+            Ok(rides) => rides,
+            Err(error) => {
+                tracing::warn!(target: "pi_head", session = %reference, %error,
+                    "a model step was refused: its tool-result sends could not be recorded");
+                return Ok(json!({"refused": "tool_result_unrecorded"}));
+            }
+        };
+        let senders = self
+            .runner
+            .session(reference)
+            .map_err(|_| "shim_unavailable")?
+            .is_some_and(|session| !session.senders.is_empty());
+        answer["per_request"] = json!(answer.get("plan").is_some() || !rides.is_empty() || senders);
+        answer["rides"] = json!(rides);
+        Ok(answer)
+    }
+
+    /// The session's compaction for one model request: `Ok(answer)` holding the request's
+    /// render plan, or nothing to render; `Err(refusal answer)` when the step is refused.
+    async fn compaction_step(
+        &self,
+        reference: &str,
+        value: &Value,
+    ) -> Result<Result<Value, Value>, &'static str> {
         let surface = self
             .runner
             .surface_in_effect(reference)
@@ -314,15 +352,15 @@ impl Endpoint {
             )
             .await
         {
-            Ok(Some(step)) => Ok(json!({
+            Ok(Some(step)) => Ok(Ok(json!({
                 "plan": serde_json::to_value(&step.plan).map_err(|_| "shim_unavailable")?,
                 "view_version": step.view_version,
-            })),
-            Ok(None) => Ok(json!({})),
+            }))),
+            Ok(None) => Ok(Ok(json!({}))),
             Err(refusal) => {
                 tracing::warn!(target: "pi_head", session = %reference, code = %refusal.code,
                     message = %refusal.message, "a model step was refused");
-                Ok(json!({"refused": refusal.code}))
+                Ok(Err(json!({"refused": refusal.code})))
             }
         }
     }

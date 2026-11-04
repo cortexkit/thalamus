@@ -61,7 +61,7 @@ test("a request renders from the module's plan, after the queue drains", async (
   let drained = false;
   const module = connection({ answer: { plan, view_version: 1 } });
   const step = createStep({ queue: { idle: async () => { drained = true; } }, connection: module, helpers: { toMessages }, clean, now: () => 1234 });
-  const messages = await step.render(manager(entries));
+  const messages = await step.render({}, manager(entries));
   assert.ok(drained, "the module holds the session's entries before it answers");
   assert.deepEqual(module.calls, [{ at_ms: 1234 }]);
   assert.ok(Array.isArray(messages) && messages.length === 3);
@@ -69,18 +69,36 @@ test("a request renders from the module's plan, after the queue drains", async (
   assert.equal(JSON.stringify(messages).indexOf("first"), -1, "the summarised message is left out");
 });
 
-test("a session whose plan names no compaction provider stops asking after the first answer", async () => {
-  const module = connection({ answer: {} });
+test("a session the module says needn't ask stops asking after the first answer", async () => {
+  const module = connection({ answer: { per_request: false, rides: [] } });
   const step = createStep({ queue, connection: module, helpers: { toMessages }, clean });
-  assert.equal(await step.render(manager([message("a", null, "user", "hi")])), undefined);
-  assert.equal(step.render(manager([])), undefined, "later requests don't wait on the module");
+  assert.equal(await step.render({}, manager([message("a", null, "user", "hi")])), undefined);
+  assert.equal(step.render({}, manager([])), undefined, "later requests don't wait on the module");
   assert.equal(module.calls.length, 1);
+});
+
+test("a send delivered with a tool result follows that result, on Pi's own messages too", async () => {
+  const pi = [
+    { role: "user", content: "go" },
+    { role: "assistant", content: [{ type: "toolCall", id: "toolu_1", name: "read", arguments: {} }] },
+    { role: "toolResult", toolCallId: "toolu_1", content: [{ type: "text", text: "file text" }] },
+  ];
+  const before = structuredClone(pi);
+  const rides = [{ call_key: "toolu_1", text: "\n\nreminder one" }, { call_key: "toolu_1", text: "\n\nreminder two" }];
+  const module = connection({ answer: { per_request: true, rides } });
+  const step = createStep({ queue, connection: module, helpers: { toMessages }, clean });
+  const messages = await step.render({ messages: pi }, manager([message("a", null, "user", "go")]));
+  assert.deepEqual(messages[2].content, [{ type: "text", text: "file text\n\nreminder one\n\nreminder two" }]);
+  assert.deepEqual(messages.slice(0, 2), pi.slice(0, 2));
+  assert.deepEqual(pi, before, "Pi's own messages are not changed");
+  await step.render({ messages: pi }, manager([]));
+  assert.equal(module.calls.length, 2, "a session carrying rides keeps asking");
 });
 
 test("a module refusal refuses the request, and isn't reported back", async () => {
   const module = connection({ answer: { refused: "compaction_unavailable" } });
   const step = createStep({ queue, connection: module, helpers: { toMessages }, clean });
-  await assert.rejects(step.render(manager([message("a", null, "user", "hi")])), { code: "compaction_unavailable" });
+  await assert.rejects(step.render({}, manager([message("a", null, "user", "hi")])), { code: "compaction_unavailable" });
   assert.deepEqual(module.refusals, []);
 });
 
@@ -88,7 +106,7 @@ test("a plan the extension can't render refuses the request and ends its run wit
   const plan = { items: [{ item: "keep", mid: "missing", parts: [] }], through: null };
   const module = connection({ answer: { plan } });
   const step = createStep({ queue, connection: module, helpers: { toMessages }, clean });
-  await assert.rejects(step.render(manager([message("a", null, "user", "hi")])));
+  await assert.rejects(step.render({}, manager([message("a", null, "user", "hi")])));
   assert.equal(module.refusals.length, 1);
   assert.match(module.refusals[0].reason, /^[a-z][a-z0-9_]*$/);
 });
@@ -96,7 +114,7 @@ test("a plan the extension can't render refuses the request and ends its run wit
 test("a module that doesn't answer in time refuses the request", async () => {
   const module = connection({ answer: () => new Promise(() => {}) });
   const step = createStep({ queue, connection: module, helpers: { toMessages }, clean, deadlineMs: 20 });
-  await assert.rejects(step.render(manager([message("a", null, "user", "hi")])), { code: "deadline" });
+  await assert.rejects(step.render({}, manager([message("a", null, "user", "hi")])), { code: "deadline" });
   assert.deepEqual(module.refusals.map((refusal) => refusal.reason), ["deadline"]);
 });
 

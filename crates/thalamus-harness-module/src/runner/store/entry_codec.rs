@@ -2,7 +2,7 @@
 //! ordinary reads; the decoded facts travel with each new entry through its writers.
 mod opencode;
 pub(crate) mod opencode2;
-mod pi;
+pub(crate) mod pi;
 
 use crate::compaction::opencode::{MessageFacts, PartShapes};
 use crate::runner::descriptor::Described;

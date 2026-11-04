@@ -296,8 +296,10 @@ pub const GROUPS_PI: &[&str] = &[
     groups::RUN_CANCEL,
     groups::RUN_CANCEL_BY_INTERRUPT,
     // Plan-named senders, plan templates and ordered delivery lists, narrowed to
-    // `steer` and `idle_start` (`PI_DELIVERY_MODES`): Pi's extension can neither carry
-    // a send with a tool result nor send turn-scoped system text.
+    // `tool_result`, `steer` and `idle_start` (`PI_DELIVERY_MODES`): a `tool_result` send
+    // lands when the extension asks before the request that first sends a tool result,
+    // which then carries it after that result (`Runner::request_rides`). Pi's extension
+    // can't send turn-scoped system text.
     groups::DELIVERY_ORDER,
     // Mid-session plan changes. Pi is the person's own process and can't be restarted,
     // but its extension can register tools, choose the offered set and replace the
@@ -312,7 +314,7 @@ pub const GROUPS_PI: &[&str] = &[
     groups::REFRESH_RELAUNCH,
 ];
 /// The delivery list modes Pi heads take (runner contract `delivery_order_modes`).
-const PI_DELIVERY_MODES: &[&str] = &["steer", "idle_start"];
+const PI_DELIVERY_MODES: &[&str] = &["tool_result", "steer", "idle_start"];
 pub const OPS_PI: &[&str] = &[
     ops::ROLE_DESCRIBE,
     ops::SESSION_BASELINE,

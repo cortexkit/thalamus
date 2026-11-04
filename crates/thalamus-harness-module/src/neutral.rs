@@ -43,7 +43,10 @@ pub struct Known {
     /// For an assistant message, by message id: the view applied to the request that
     /// produced it.
     pub generated_under: HashMap<String, AppliedView>,
-    /// Sends delivered with a tool result, by the call's id, in delivery order.
+    /// Sends delivered with a tool result, by the carrying call's key, in delivery order:
+    /// `<message id>/<call id>` on OpenCode 2, which keeps no id of its own for a call
+    /// and lets a model reuse a call id in a later step; the call's id on Pi, whose
+    /// provider ids are unique.
     pub delivered: HashMap<String, Vec<Delivered>>,
 }
 

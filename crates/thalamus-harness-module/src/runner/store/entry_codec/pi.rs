@@ -16,6 +16,29 @@ use serde_json::Value;
 
 pub(super) struct Pi;
 
+/// `at` (milliseconds since the Unix epoch) as the UTC time Pi writes on its journal
+/// entries (`2026-11-04T10:15:41.765Z`), for an entry the runner builds in Pi's shape.
+pub(crate) fn timestamp(at: u64) -> String {
+    let (days, ms) = (at / 86_400_000, at % 86_400_000);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's days_from_civil, inverted).
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1_000 % 60,
+        ms % 1_000
+    )
+}
+
 impl EntryCodec for Pi {
     fn profile(&self) -> &'static str {
         crate::compaction::PI_SERIALIZER_PROFILE
@@ -56,9 +79,19 @@ impl EntryCodec for Pi {
             // unset. Protocol-4 batch items, not journal tree links, supply the
             // previous message on the active path.
             parent_mid: None,
-            // Pi stores no OpenCode delivery marker; these are native host rows.
-            origin: "host",
-            delivered_as: None,
+            // Every entry Pi stored is the host's. `runner` marks an entry the runner holds
+            // and Pi doesn't, built in Pi's shape: a send delivered with a tool result
+            // (`runner::request_rides`), which also says how it was delivered.
+            origin: if value[crate::runner::request_rides::RUNNER_ENTRY_KEY] == true {
+                "runner"
+            } else {
+                "host"
+            },
+            delivered_as: serde_json::from_value::<
+                cortexkit_role_llm_runner::delivery_order::EntryDelivery,
+            >(value[super::opencode2::DELIVERY_KEY].clone())
+            .ok()
+            .and_then(|delivered| serde_json::to_string(&delivered).ok()),
             native: true,
             semantic_digest: content_digest(value),
             content_digest: content_digest(value),
