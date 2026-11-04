@@ -140,10 +140,11 @@ fn pi_row(raw: Box<RawValue>, value: &Value) -> Row {
 
 /// An OpenCode 2 row as served by its API: id, type and time at the top level, an
 /// assistant row's `finish` and `error` beside them, and its text and tool calls as
-/// `content` items. Its error is put in the shape [`host_error`] reads: OpenCode 2 marks
-/// an interrupted step `{type: "aborted"}`, which reads as an abort, as OpenCode 1's
-/// `MessageAbortedError` does. Like a Pi entry, an OpenCode 2 assistant row names no user
-/// row it answers; the caller that knows the run's newest user row sets `parent`.
+/// `content` items. Its error is put in the shape [`host_error`] reads, keeping the HTTP
+/// status and the wait the provider asked for: OpenCode 2 marks an interrupted step
+/// `{type: "aborted"}`, which reads as an abort, as OpenCode 1's `MessageAbortedError`
+/// does. Like a Pi entry, an OpenCode 2 assistant row names no user row it answers; the
+/// caller that knows the run's newest user row sets `parent`.
 fn opencode2_row(raw: Box<RawValue>, value: &Value) -> Row {
     let content = value["content"].as_array().cloned().unwrap_or_default();
     let error = value
@@ -155,10 +156,15 @@ fn opencode2_row(raw: Box<RawValue>, value: &Value) -> Row {
                 Some(other) => other,
                 None => "error",
             };
-            json!({
-                "name": name,
-                "data": {"message": error["message"].as_str().unwrap_or("the provider failed")},
-            })
+            let mut data =
+                json!({"message": error["message"].as_str().unwrap_or("the provider failed")});
+            if let Some(status) = error["status"].as_u64() {
+                data["status"] = json!(status);
+            }
+            if let Some(wait) = error["retryAfterMs"].as_u64() {
+                data["retry_after_ms"] = json!(wait);
+            }
+            json!({"name": name, "data": data})
         });
     let mut text: Vec<String> = content
         .iter()
@@ -263,11 +269,60 @@ pub(super) fn outcome(
     loop_finished(last, latest_user).then(|| ("completed".into(), None))
 }
 
-/// A run's error from an error OpenCode reported: its name and, when given, its message.
+/// A run's error from an error the host reported: its name and, when given, its message.
+/// An OpenCode 2 error type gets the class readers decide a retry on and, where the
+/// runner contract names one, the provider code callers branch on, with OpenCode's own
+/// type kept as the finer diagnostic; any other host error keeps class `provider` and
+/// its name as the code.
 pub(super) fn host_error(error: &Value) -> RunError {
     let name = error["name"].as_str().unwrap_or("error");
     let message = error["data"]["message"].as_str().unwrap_or(name).to_owned();
-    RunError::new("provider", message, name)
+    let Some((class, code)) = opencode2_error_kind(name) else {
+        return RunError::new("provider", message, name);
+    };
+    let mut run = RunError::new(class, message, code.unwrap_or(name));
+    if code.is_some() {
+        run.provider_detail_code = Some(name.to_owned());
+    }
+    run.status = error["data"]["status"]
+        .as_u64()
+        .and_then(|status| u16::try_from(status).ok());
+    run.retry_after_secs = error["data"]["retry_after_ms"]
+        .as_u64()
+        .map(|wait| wait as f64 / 1000.0);
+    run
+}
+
+/// The class and, where the runner contract names one, the provider code of an OpenCode
+/// 2 error type (its `toSessionError` in `core/src/session/to-session-error.ts`, 2.2.3).
+/// Classes are open strings: `transient` may clear by itself, `auth_required` needs a
+/// sign-in, `provider_unavailable` is a usage or spend limit that lifts at its reset,
+/// and `permanent` fails the same way again until something changes. `None` for a name
+/// that isn't an OpenCode 2 type.
+fn opencode2_error_kind(kind: &str) -> Option<(&'static str, Option<&'static str>)> {
+    use cortexkit_role_llm_runner::errors::provider_codes as codes;
+    Some(match kind {
+        "provider.rate-limit" | "provider.transport" | "provider.internal" => ("transient", None),
+        "provider.timeout" => ("transient", Some(codes::RESPONSE_DEADLINE)),
+        "provider.auth" => ("auth_required", None),
+        "provider.free-limit" | "provider.go-limit" | "provider.chatgpt-limit" => {
+            ("provider_unavailable", Some(codes::ACCOUNT_LIMIT_EXHAUSTED))
+        }
+        "provider.budget-limit" | "provider.model-budget-limit" => {
+            ("provider_unavailable", Some(codes::BILLING_EXHAUSTED))
+        }
+        "provider.quota" => ("permanent", Some(codes::BILLING_EXHAUSTED)),
+        "provider.content-filter" => ("permanent", Some(codes::CONTENT_FILTER)),
+        "provider.invalid-request"
+        | "provider.invalid-output"
+        | "provider.unsupported-operation"
+        | "provider.no-route"
+        | "provider.unknown"
+        | "permission.rejected"
+        | "tool.execution"
+        | "unknown" => ("permanent", None),
+        _ => return None,
+    })
 }
 
 /// Match OpenCode 1.18.35's packages/opencode/src/session/prompt.ts runLoop:
@@ -1801,6 +1856,49 @@ mod loop_tests {
         let (state, error) = outcome(&rows.iter().collect::<Vec<_>>(), false, None).unwrap();
         assert_eq!(state, "error");
         assert!(error.is_some());
+    }
+
+    /// An OpenCode 2 error reaches a run's error with the class readers decide a retry on,
+    /// the contract's provider code where it names one, the provider's message, HTTP
+    /// status and requested wait, and OpenCode's own type as the finer diagnostic.
+    #[test]
+    fn opencode2_errors_get_their_retry_class_and_contract_code() {
+        let failed = |error: Value| {
+            let row = json!({"id":"msg_answer","type":"assistant",
+                "time":{"created":1,"completed":2},"error":error,"content":[]});
+            let rows = parse_rows(vec![RawValue::from_string(row.to_string()).unwrap()]);
+            let (state, error) = outcome(&rows.iter().collect::<Vec<_>>(), false, None).unwrap();
+            assert_eq!(state, "error");
+            error.unwrap()
+        };
+        let limited = failed(json!({"type":"provider.rate-limit","message":"slow down",
+            "status":429,"retryAfterMs":2500}));
+        assert_eq!(limited.class, "transient");
+        assert_eq!(limited.provider_code, "provider.rate-limit");
+        assert_eq!(limited.message, "slow down");
+        assert_eq!(limited.status, Some(429));
+        assert_eq!(limited.retry_after_secs, Some(2.5));
+        let auth = failed(json!({"type":"provider.auth","message":"sign in"}));
+        assert_eq!(auth.class, "auth_required");
+        let limit = failed(json!({"type":"provider.go-limit","message":"Go limit"}));
+        assert_eq!(limit.class, "provider_unavailable");
+        assert_eq!(limit.provider_code, "account_limit_exhausted");
+        assert_eq!(
+            limit.provider_detail_code.as_deref(),
+            Some("provider.go-limit")
+        );
+        let filtered = failed(json!({"type":"provider.content-filter","message":"blocked"}));
+        assert_eq!(filtered.class, "permanent");
+        assert_eq!(filtered.provider_code, "content_filter");
+        let refused =
+            failed(json!({"type":"provider.invalid-request","message":"bad","status":400}));
+        assert_eq!(refused.class, "permanent");
+        assert_eq!(refused.provider_code, "provider.invalid-request");
+        assert_eq!(refused.provider_detail_code, None);
+        // A type this build doesn't know keeps the host's class and its own name.
+        let newer = failed(json!({"type":"provider.something-new","message":"new"}));
+        assert_eq!(newer.class, "provider");
+        assert_eq!(newer.provider_code, "provider.something-new");
     }
 
     #[test]
