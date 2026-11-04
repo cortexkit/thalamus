@@ -109,6 +109,15 @@ impl Runner {
             Scope::Host => after.session != before.session,
         };
         if changed {
+            // Info, not a warning: an observation pass that loses this race simply
+            // runs again, so most of these are routine. One that answers a caller
+            // transient is the one worth finding.
+            tracing::info!(target: "runner", session = %reference,
+                record = %(after.session != before.session),
+                transport = %(after.transport != before.transport),
+                entries = %(after.entries != before.entries),
+                cursor = %(after.cursor != before.cursor),
+                "the session changed while the runner waited on its host; this operation's answer is discarded");
             return Err(Box::new(Stale));
         }
         Ok(value)
