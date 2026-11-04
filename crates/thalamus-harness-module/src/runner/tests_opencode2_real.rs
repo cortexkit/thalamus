@@ -2486,6 +2486,10 @@ fn server_api(rig: &Rig, method: &str, path: &str, body: Option<&Value>) -> Valu
         .unwrap();
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     let (body, status) = text.rsplit_once('\n').unwrap_or((text.as_str(), ""));
+    // A route that answers with no content (`204`) answers `null`.
+    if body.trim().is_empty() && status.starts_with('2') {
+        return Value::Null;
+    }
     serde_json::from_str(body).unwrap_or_else(|_| {
         // The server's own log says why it failed.
         let logs = std::process::Command::new("sh")
@@ -3019,6 +3023,104 @@ async fn opencode2_turn_cost_by_turns_taken() {
     );
     eprintln!("opencode2 turns taken: aged raw_cpu_us={aged_cpus:?}");
     eprintln!("opencode2 turns taken: fresh raw_cpu_us={fresh_cpus:?}");
+    rig.running.shutdown().await;
+}
+
+/// A person switching the model in an attached terminal is no turn. OpenCode writes the
+/// switch as its own `model-switched` row, which the model sees in the user role; it
+/// starts no run on this runner, and the next turn runs under the model switched to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_model_switch_starts_no_run() {
+    let rig = Rig::start("real-opencode2-model-switch").await;
+    // Started as a head, which keeps the session id its owner chose, so OpenCode's API
+    // finds it under that id: only a head's rows can start a person's run.
+    let id = "ses_model_switch";
+    let binding = rig.binding(id);
+    let head_plan = plan(&["prefrontal-core"]);
+    let started = rig
+        .call(
+            &binding,
+            "harness.host_start",
+            json!({"send_id": "start", "plan": head_plan, "model": model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    rig.call(
+        &binding,
+        "session.adopt",
+        json!({"send_id": "adopt", "plan": head_plan}),
+    )
+    .await;
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "first"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    let runs = || -> i64 {
+        rig.store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM harness_runner_run WHERE session_ref=?1",
+                    [&reference],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap()
+    };
+    let entries = |binding: &super::Binding| {
+        let rig = &rig;
+        let binding = binding.clone();
+        async move {
+            let read = rig
+                .call(
+                    &binding,
+                    "session.read",
+                    json!({"from_ordinal": 1, "limit": 50}),
+                )
+                .await;
+            read["messages"].as_array().map_or(0, Vec::len)
+        }
+    };
+    let before = entries(&binding).await;
+    assert_eq!(runs(), 1);
+
+    // As a terminal does: OpenCode's own route, which records a `model-switched` row.
+    let switched = server_api(
+        &rig,
+        "POST",
+        &format!("/api/session/{id}/model"),
+        Some(&json!({"model": {"providerID": "probe", "id": "blind"}})),
+    );
+    assert!(switched.is_null(), "{switched}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while entries(&binding).await == before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the switch row never reached the runner"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    // Long enough for an observation pass to have started a run from it.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(runs(), 1, "the model switch started a run");
+
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Second turn.", "send_id": "second"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(runs(), 2, "the next turn's run, and no other");
+    let request = rig.captures().last().cloned().unwrap();
+    assert_eq!(
+        request["body"]["model"], "blind",
+        "the next turn runs under the model switched to"
+    );
     rig.running.shutdown().await;
 }
 

@@ -113,3 +113,31 @@ fn rows_the_model_never_sees_have_no_role_and_a_row_without_a_time_no_id() {
     let no_time = json!({"id": "msg_x", "type": "user", "text": "x"});
     assert_eq!(OpenCode2.decode(&no_time).mid, None);
 }
+
+/// OpenCode writes a model or folder switch as its own row, which the model sees in the
+/// user role. Nobody took a turn with it, so it is no turn; a prompt is.
+#[test]
+fn switch_rows_are_no_turn_and_prompts_are() {
+    let row = |kind: &str, id: &str| {
+        let mut row = json!({"id": id, "type": kind, "time": {"created": 1}});
+        if kind == "user" {
+            row["text"] = json!("hello");
+        } else {
+            row["model"] = json!({"providerID": "probe", "id": "blind"});
+        }
+        row
+    };
+    let user = row("user", "msg_user");
+    let model = row("model-switched", "msg_model");
+    let place = row("location-switched", "msg_place");
+    assert!(OpenCode2.decode(&user).turn, "a prompt is a turn");
+    for (name, raw) in [("model-switched", &model), ("location-switched", &place)] {
+        let decoded = OpenCode2.decode(raw);
+        assert_eq!(
+            decoded.role,
+            Some("user"),
+            "{name}: the model sees it as a user row"
+        );
+        assert!(!decoded.turn, "{name}: a switch is no turn");
+    }
+}

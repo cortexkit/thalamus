@@ -329,7 +329,7 @@ impl Runner {
         let mut loop_ended_at: Option<i64> = None;
         for (m, entry) in batch.messages.iter().zip(&decoded) {
             let info = &m.message["info"];
-            if entry.role == Some("user") {
+            if entry.role == Some("user") && entry.turn {
                 let created = info["time"]["created"].as_i64();
                 if session.head
                     && loop_ended_at.is_some_and(|ended| created.is_some_and(|at| at >= ended))
@@ -348,7 +348,9 @@ impl Runner {
                     loop_ended_at = info["time"]["completed"].as_i64();
                 }
             }
-            let owner = if entry.role == Some("user") {
+            // A user row nobody took a turn with (a host's own switch note) belongs to the
+            // run it happened in, as other rows do.
+            let owner = if entry.role == Some("user") && entry.turn {
                 let native = thalamus_harness_opencode::runner::native_run_start(&m.mid);
                 let mut owner = messages
                     .get(&m.mid)

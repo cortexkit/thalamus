@@ -133,6 +133,12 @@ impl EntryCodec for OpenCode2 {
             created: created.unwrap_or(0),
             native: delivery["mode"] != "tool_result",
             settled,
+            // OpenCode writes a model or folder switch as its own row the model sees as a
+            // user turn; nobody took a turn with it.
+            turn: !matches!(
+                value["type"].as_str(),
+                Some("model-switched" | "location-switched")
+            ),
         }
     }
 

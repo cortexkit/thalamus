@@ -63,6 +63,7 @@ impl EntryCodec for OpenCode {
             native: value["info"]["thalamus_delivery"]["mode"] != "tool_result",
             settled: value["info"]["role"] != "assistant"
                 || value["info"]["time"]["completed"].is_number(),
+            turn: true,
         }
     }
 

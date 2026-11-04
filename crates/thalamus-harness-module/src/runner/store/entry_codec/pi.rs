@@ -140,6 +140,7 @@ impl EntryCodec for Pi {
             },
             created: created.unwrap_or(0),
             settled,
+            turn: true,
         }
     }
 

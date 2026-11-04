@@ -66,6 +66,10 @@ pub(crate) struct DecodedEntry<'a> {
     pub created: u64,
     pub native: bool,
     pub settled: bool,
+    /// Whether a `user`-role row is a turn someone took: a prompt, not a note the host
+    /// writes for itself, such as OpenCode 2's record of a model or folder switch. Only a
+    /// turn starts a person's run or answers as the run's newest prompt.
+    pub turn: bool,
 }
 
 pub(crate) fn for_profile(profile: &str) -> rusqlite::Result<&'static dyn EntryCodec> {
