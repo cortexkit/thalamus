@@ -180,12 +180,14 @@ impl Invocation {
 struct CommandRoute {
     session: String,
     scope: Option<crate::management::SessionScope>,
+    compaction: Option<crate::native_tools::CompactionBind>,
 }
 impl From<&SessionRecord> for CommandRoute {
     fn from(session: &SessionRecord) -> Self {
         Self {
             session: session.session.clone(),
             scope: session.launch.scope.clone(),
+            compaction: session.compaction_bind(),
         }
     }
 }
@@ -678,7 +680,15 @@ impl Runner {
             .ok_or_else(|| Refusal::transient("command provider unavailable"))?;
         let opened = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            provider.open(module, Some(&session.session), session.scope.as_ref()),
+            provider.open(
+                module,
+                Some(&crate::native_tools::tool_bind(
+                    module,
+                    &session.session,
+                    session.compaction.as_ref(),
+                )),
+                session.scope.as_ref(),
+            ),
         )
         .await
         .map_err(|_| Refusal::transient("command route timed out"))?

@@ -765,9 +765,13 @@ async fn native_call_reaches_owner_with_host_call_id() {
     assert_eq!(
         *owner.opens.lock().unwrap(),
         vec![
-            (None, crate::native_tools::tests::scope()),
+            ("aft".to_owned(), None, crate::native_tools::tests::scope()),
             (
-                Some(session.native_id.0.clone()),
+                "aft".to_owned(),
+                Some(subc_protocol::BindIdentity::new(
+                    crate::native_tools::TOOL_HARNESS,
+                    &session.native_id.0
+                )),
                 crate::native_tools::tests::scope()
             )
         ]
@@ -1031,7 +1035,7 @@ async fn native_catalog_outage_refuses_open_retryably_before_host_launch() {
         "catalog outage launched a partial-tool host"
     );
     assert_eq!(
-        owner.opens.lock().unwrap()[0].1,
+        owner.opens.lock().unwrap()[0].2,
         crate::native_tools::tests::scope()
     );
 }

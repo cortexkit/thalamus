@@ -1183,6 +1183,18 @@ pub(crate) fn cleans_replies(
 }
 
 impl SessionRecord {
+    /// The session's compaction provider and the identity its compaction route binds
+    /// with, which that module's tool and command routes for the session bind with too
+    /// ([`crate::native_tools::tool_bind`]). `None` for a session with no compaction item.
+    pub(crate) fn compaction_bind(&self) -> Option<crate::native_tools::CompactionBind> {
+        self.compaction
+            .as_ref()
+            .map(|item| crate::native_tools::CompactionBind {
+                provider: item.provider.clone(),
+                identity: subc_protocol::BindIdentity::new(&self.harness, &self.session),
+            })
+    }
+
     /// Whether this session's model replies are served cleaned of the tag notation the
     /// model echoes: the session's requests render tag numbers (its plan names a
     /// compaction provider, or renders tags), and its runs don't keep their final text

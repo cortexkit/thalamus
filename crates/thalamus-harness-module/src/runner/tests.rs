@@ -2476,3 +2476,36 @@ mod projection_cost;
 mod media_reads;
 #[path = "tests_output_refs.rs"]
 mod output_references;
+
+/// A session's compaction bind names its compaction provider and the exact harness and
+/// session its compaction route binds with; a session with no compaction item has none.
+#[tokio::test]
+async fn a_sessions_compaction_bind_is_its_compaction_routes_identity() {
+    let f = fixture();
+    f.call(
+        &owner(),
+        "session.send",
+        json!({"prompt": "hi", "send_id": "s1"}),
+    )
+    .await
+    .unwrap();
+    let mut session = f
+        .runner
+        .session(&owner().session_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(session.compaction_bind().is_none());
+    session.compaction = Some(
+        serde_json::from_value(json!({"provider": "magic-context", "preset": "head"})).unwrap(),
+    );
+    let bind = session.compaction_bind().unwrap();
+    assert_eq!(bind.provider, "magic-context");
+    assert_eq!(
+        (
+            bind.identity.harness.as_str(),
+            bind.identity.session.as_str()
+        ),
+        (session.harness.as_str(), session.session.as_str()),
+        "the identity compaction_route binds"
+    );
+}

@@ -46,6 +46,7 @@ async fn applying_each_late_kind_drops_the_held_call() {
             ledger,
             tests::scope(),
             &tests::selections(),
+            None,
         )
         .await
         .unwrap();

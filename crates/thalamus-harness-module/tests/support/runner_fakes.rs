@@ -317,16 +317,16 @@ impl Provider for ProviderHandle {
     async fn open(
         &self,
         module_id: &str,
-        session: Option<&str>,
+        bind: Option<&subc_protocol::BindIdentity>,
         scope: Option<&SessionScope>,
     ) -> Result<OpenedRoute, Outcome> {
         let scope = scope.ok_or(Outcome::SessionScopeMissing)?;
         self.0.opened.lock().unwrap().push((
             module_id.into(),
-            session.map(str::to_owned),
+            bind.map(|bind| bind.session.clone()),
             scope.clone(),
         ));
-        if session.is_some() {
+        if bind.is_some() {
             let gate = self.0.command_open_gate.lock().unwrap().clone();
             if let Some(gate) = gate {
                 let _permit = gate.acquire().await.unwrap();

@@ -251,6 +251,7 @@ async fn a_missing_sink_is_reported_before_the_lifetime_fence() {
         ledger,
         crate::native_tools::tests::scope(),
         &crate::native_tools::tests::selections(),
+        None,
     )
     .await
     .unwrap();

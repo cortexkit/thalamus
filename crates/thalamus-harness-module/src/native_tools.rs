@@ -165,12 +165,43 @@ pub trait Provider: Send + Sync {
     async fn system_text_default_modules(&self) -> Result<Vec<String>, Outcome> {
         Ok(Vec::new())
     }
+    /// Open a route to tool module `module_id` under `scope`, bound for one session as
+    /// `bind` says ([`tool_bind`]), or for no session (a catalog read) when it's `None`.
     async fn open(
         &self,
         module_id: &str,
-        session: Option<&str>,
+        bind: Option<&subc_protocol::BindIdentity>,
         scope: Option<&crate::management::SessionScope>,
     ) -> Result<OpenedRoute, Outcome>;
+}
+
+/// The harness name a session's tool routes bind with, to every module but the session's
+/// own compaction provider. Tool modules namespace per-session state by it (AFT keeps
+/// tasks and undo history under it), so it stays what they have always seen.
+pub(crate) const TOOL_HARNESS: &str = "opencode";
+
+/// A session's compaction provider and the identity its compaction route binds with.
+#[derive(Clone, Debug)]
+pub struct CompactionBind {
+    pub provider: String,
+    pub identity: subc_protocol::BindIdentity,
+}
+
+/// The identity a tool route to `module_id` binds with for a session whose host knows it
+/// as `host_session`. A route to the session's own compaction provider binds exactly the
+/// identity the session's compaction route does: a module serving both roles keys one
+/// session's state by that identity, so another one would show it a second, empty session
+/// (its `ctx_note` and `ctx_expand` would find nothing). Every other module gets
+/// [`TOOL_HARNESS`] and the host's session id, as before.
+pub(crate) fn tool_bind(
+    module_id: &str,
+    host_session: &str,
+    compaction: Option<&CompactionBind>,
+) -> subc_protocol::BindIdentity {
+    match compaction {
+        Some(compaction) if compaction.provider == module_id => compaction.identity.clone(),
+        _ => subc_protocol::BindIdentity::new(TOOL_HARNESS, host_session),
+    }
 }
 
 /// Reaches tool modules through the daemon. A route names no project: each session's
@@ -209,7 +240,8 @@ pub fn route_open_body(
     scope: Option<&crate::management::SessionScope>,
     identity: ConsumerIdentity,
 ) -> Result<Value, Outcome> {
-    subc_route::open_body(module_id, native_session_id, scope, identity)
+    let bind = native_session_id.map(|id| subc_protocol::BindIdentity::new(TOOL_HARNESS, id));
+    subc_route::open_body(module_id, bind.as_ref(), scope, identity)
 }
 /// The reason a provider's reply holds the call, when the reply is a held reply
 /// this harness should wait on. Only a tool that answers in `tool-result/v1` can
@@ -280,7 +312,7 @@ impl Provider for SubcProvider {
     async fn open(
         &self,
         module_id: &str,
-        session: Option<&str>,
+        bind: Option<&subc_protocol::BindIdentity>,
         scope: Option<&crate::management::SessionScope>,
     ) -> Result<OpenedRoute, Outcome> {
         if scope.is_none() {
@@ -289,7 +321,7 @@ impl Provider for SubcProvider {
         subc_route::open(
             &self.connection_file,
             module_id,
-            session,
+            bind,
             scope,
             module_identity().map_err(|_| Outcome::unavailable_for(module_id))?,
         )
@@ -505,6 +537,7 @@ struct OwnerContext {
     provider: Arc<dyn Provider>,
     ledger: SharedLedger,
     scope: crate::management::SessionScope,
+    compaction: Option<CompactionBind>,
     calls: Arc<Mutex<std::collections::HashMap<String, oneshot::Sender<()>>>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -540,6 +573,9 @@ struct OwnerLane {
     calls: Arc<Mutex<std::collections::HashMap<String, oneshot::Sender<()>>>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
     scope: crate::management::SessionScope,
+    /// The session's compaction provider and its compaction route's identity, which
+    /// decide the identity this module's routes bind with ([`tool_bind`]).
+    compaction: Option<CompactionBind>,
 }
 impl Lane {
     /// Keep the frozen catalog, but retire every old-epoch route and notice subscription.
@@ -564,17 +600,22 @@ impl Lane {
                         calls: calls.clone(),
                         closed: closed.clone(),
                         scope: scope.clone(),
+                        compaction: entry.compaction.clone(),
                     })
                 })
                 .collect(),
             registrations: self.registrations.clone(),
         })
     }
+    /// Freeze a session's tools from `selections`. `compaction` names the session's
+    /// compaction provider and its compaction route's identity, which that module's tool
+    /// routes then bind with too ([`tool_bind`]).
     pub async fn freeze(
         provider: Arc<dyn Provider>,
         ledger: SharedLedger,
         scope: crate::management::SessionScope,
         selections: &[Selection],
+        compaction: Option<CompactionBind>,
     ) -> Result<Arc<Self>, OpenSessionError> {
         let mut entries = Vec::new();
         let mut registrations = Vec::new();
@@ -586,6 +627,7 @@ impl Lane {
             provider: provider.clone(),
             ledger: ledger.clone(),
             scope: scope.clone(),
+            compaction,
             calls: calls.clone(),
             closed: closed.clone(),
         };
@@ -746,14 +788,7 @@ impl OwnerLane {
         // Provider restarts close their old routes. The late-result log belongs
         // to this module's authenticated identity and the same session scope,
         // not to a connection, so reopening never dispatches the tool again.
-        let opened = self
-            .provider
-            .open(
-                &self.module_id,
-                Some(&session.native_id.0),
-                Some(&self.scope),
-            )
-            .await?;
+        let opened = self.open_for(session).await?;
         let result = opened.route.request(body, budget).await;
         opened.route.close().await;
         result
@@ -921,7 +956,20 @@ impl OwnerLane {
             calls: context.calls,
             closed: context.closed,
             scope: context.scope,
+            compaction: context.compaction,
         }))
+    }
+
+    /// Open a route to this module for `session`, bound as [`tool_bind`] says.
+    async fn open_for(&self, session: &SessionHandle) -> Result<OpenedRoute, Outcome> {
+        let bind = tool_bind(
+            &self.module_id,
+            &session.native_id.0,
+            self.compaction.as_ref(),
+        );
+        self.provider
+            .open(&self.module_id, Some(&bind), Some(&self.scope))
+            .await
     }
     fn deadline(tool: &CatalogTool, args: &Value) -> u64 {
         // reply_deadline_ms takes the greater of its result and the fallback.
@@ -950,14 +998,7 @@ impl OwnerLane {
                 return Ok(route.clone());
             }
         }
-        let opened = self
-            .provider
-            .open(
-                &self.module_id,
-                Some(&session.native_id.0),
-                Some(&self.scope),
-            )
-            .await?;
+        let opened = self.open_for(&session).await?;
         let route = opened.route.clone();
         let mut pushes = opened.pushes;
         let scope = self.scope.ledger_id();

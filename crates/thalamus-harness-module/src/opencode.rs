@@ -754,11 +754,14 @@ impl Manager {
         let native_tools = match (&provider, scope) {
             _ if native_policy.is_empty() => None,
             (Some(provider), Some(scope)) => Some(
+                // An OpenCode 1 host renders no compaction on this runner, so its sessions
+                // have no compaction provider to bind a tool route like.
                 crate::native_tools::Lane::freeze(
                     provider.clone(),
                     self.ledger.clone(),
                     scope.clone(),
                     native_policy,
+                    None,
                 )
                 .await
                 .map_err(Refusal::NativeTools)?,

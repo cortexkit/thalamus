@@ -78,10 +78,10 @@ impl Provider for Providers {
     async fn open(
         &self,
         module_id: &str,
-        session: Option<&str>,
+        bind: Option<&subc_protocol::BindIdentity>,
         scope: Option<&SessionScope>,
     ) -> Result<OpenedRoute, Outcome> {
-        assert!(session.is_none());
+        assert!(bind.is_none());
         assert!(scope.is_some());
         if let Some(error) = self.open_errors.get(module_id) {
             return Err(error.clone());

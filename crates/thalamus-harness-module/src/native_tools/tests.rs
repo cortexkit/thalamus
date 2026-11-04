@@ -21,7 +21,14 @@ pub(crate) struct FakeAft {
     pub mode: Arc<AtomicU8>,
     pub requests: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
     pub budget_ms: u64,
-    pub opens: std::sync::Mutex<Vec<(Option<String>, crate::management::SessionScope)>>,
+    /// Each route opened: the module, the identity it was bound with, and the scope.
+    pub opens: std::sync::Mutex<
+        Vec<(
+            String,
+            Option<subc_protocol::BindIdentity>,
+            crate::management::SessionScope,
+        )>,
+    >,
     pub modules: std::sync::Mutex<Vec<String>>,
     pub catalogs: std::sync::Mutex<std::collections::HashMap<String, Value>>,
     pub preset_catalogs: std::sync::Mutex<std::collections::HashMap<(String, String), Value>>,
@@ -63,7 +70,7 @@ impl Provider for FakeAft {
     async fn open(
         &self,
         module_id: &str,
-        session: Option<&str>,
+        bind: Option<&subc_protocol::BindIdentity>,
         scope: Option<&crate::management::SessionScope>,
     ) -> Result<OpenedRoute, Outcome> {
         let scope = scope.ok_or(Outcome::SessionScopeMissing)?;
@@ -71,7 +78,7 @@ impl Provider for FakeAft {
         self.opens
             .lock()
             .unwrap()
-            .push((session.map(str::to_owned), scope.clone()));
+            .push((module_id.into(), bind.cloned(), scope.clone()));
         if let Some(Some(error)) = self
             .open_errors
             .lock()
@@ -91,7 +98,7 @@ impl Provider for FakeAft {
         let (mut owner, _) = listener.accept().await.unwrap();
         let requests = self.requests.clone();
         let mode = self.mode.clone();
-        let session = session.unwrap_or("").to_owned();
+        let session = bind.map(|bind| bind.session.clone()).unwrap_or_default();
         let budget = self.budget_ms;
         let catalogs = self.catalogs.lock().unwrap().clone();
         let preset_catalogs = self.preset_catalogs.lock().unwrap().clone();
@@ -213,7 +220,8 @@ fn missing_scope_never_falls_back_to_bare_carrier() {
         module_id: crate::MODULE_ID.into(),
         launch_nonce: "test".into(),
     };
-    let result = subc_route::open_body("aft", Some("ses_host"), None, identity);
+    let bind = subc_protocol::BindIdentity::new(TOOL_HARNESS, "ses_host");
+    let result = subc_route::open_body("aft", Some(&bind), None, identity);
     assert_eq!(
         result,
         Err(Outcome::SessionScopeMissing),
@@ -229,7 +237,7 @@ fn scoped_route_open_preserves_core_selector_and_host_identity() {
     };
     let body = subc_route::open_body(
         "different-provider",
-        Some("ses_host"),
+        Some(&subc_protocol::BindIdentity::new(TOOL_HARNESS, "ses_host")),
         Some(&scope()),
         identity,
     )
@@ -263,7 +271,7 @@ fn project_attribution_does_not_change_scope_authority() {
     assert_eq!(original.ledger_id(), attributed.ledger_id());
     let body = subc_route::open_body(
         "tools",
-        Some("ses_host"),
+        Some(&subc_protocol::BindIdentity::new(TOOL_HARNESS, "ses_host")),
         Some(&attributed),
         ConsumerIdentity {
             module_id: crate::MODULE_ID.into(),
@@ -479,7 +487,7 @@ async fn native_execution_uses_the_exact_owner_deadline() {
         async fn open(
             &self,
             _: &str,
-            _: Option<&str>,
+            _: Option<&subc_protocol::BindIdentity>,
             _: Option<&crate::management::SessionScope>,
         ) -> Result<OpenedRoute, Outcome> {
             Ok(OpenedRoute {
@@ -550,6 +558,7 @@ async fn native_execution_uses_the_exact_owner_deadline() {
         ledger.clone(),
         scope(),
         &selections(),
+        None,
     )
     .await
     .unwrap();
@@ -617,7 +626,7 @@ async fn native_allow_filter_drops_unknown_names() {
     let policy =
         serde_json::from_value(json!({"module_id":"aft","allow":["read","bash","missing"]}))
             .unwrap();
-    let lane = Lane::freeze(provider, ledger, scope(), &[policy])
+    let lane = Lane::freeze(provider, ledger, scope(), &[policy], None)
         .await
         .unwrap();
     assert_eq!(
@@ -645,7 +654,7 @@ async fn native_catalog_preserves_params_and_preset_and_omits_default_preset() {
         {"module_id":"aft","preset":"worker","params":{"confine":"root","remote_exec":false},"allow":["read"]},
         {"module_id":"aft","allow":["edit"]}
     ])).unwrap();
-    Lane::freeze(provider.clone(), ledger, scope(), &policies)
+    Lane::freeze(provider.clone(), ledger, scope(), &policies, None)
         .await
         .unwrap();
     let requests = provider.requests.lock().unwrap();
@@ -667,7 +676,7 @@ async fn native_zero_tools_is_not_an_error() {
     let (_root, ledger) = freeze_ledger();
     let provider = FakeAft::new(1000);
     let policy = serde_json::from_value(json!({"module_id":"aft","allow":["missing"]})).unwrap();
-    let lane = Lane::freeze(provider, ledger, scope(), &[policy])
+    let lane = Lane::freeze(provider, ledger, scope(), &[policy], None)
         .await
         .unwrap();
     assert!(lane.is_empty());
@@ -683,7 +692,7 @@ async fn native_catalog_accepts_result_envelopes_from_other_tool_providers() {
         json!({"result":{"generation":"empty","catalog_digest":"empty","tools":[]}}),
     );
     let policy = serde_json::from_value(json!({"module_id":"events-provider"})).unwrap();
-    let lane = Lane::freeze(provider.clone(), ledger, scope(), &[policy])
+    let lane = Lane::freeze(provider.clone(), ledger, scope(), &[policy], None)
         .await
         .unwrap();
     assert!(lane.registrations()[0].names.is_empty());
@@ -706,7 +715,7 @@ async fn native_tool_name_collision_across_entries_refuses() {
     )
     .unwrap();
     assert_eq!(
-        Lane::freeze(provider, ledger, scope(), &entries)
+        Lane::freeze(provider, ledger, scope(), &entries, None)
             .await
             .err()
             .unwrap(),
@@ -744,7 +753,7 @@ async fn native_route_and_catalog_failures_name_the_module() {
             .insert("aft".into(), [Some(outcome)].into());
         let policy = serde_json::from_value(json!({"module_id":"aft"})).unwrap();
         assert_eq!(
-            Lane::freeze(provider, ledger, scope(), &[policy])
+            Lane::freeze(provider, ledger, scope(), &[policy], None)
                 .await
                 .err()
                 .unwrap(),
@@ -762,7 +771,7 @@ async fn native_route_and_catalog_failures_name_the_module() {
         );
         let policy = serde_json::from_value(json!({"module_id":"aft"})).unwrap();
         assert_eq!(
-            Lane::freeze(provider, ledger, scope(), &[policy])
+            Lane::freeze(provider, ledger, scope(), &[policy], None)
                 .await
                 .err()
                 .unwrap(),
@@ -780,7 +789,7 @@ async fn native_route_and_catalog_failures_name_the_module() {
         .insert("aft".into(), json!({"tools":"malformed"}));
     let policy = serde_json::from_value(json!({"module_id":"aft"})).unwrap();
     assert_eq!(
-        Lane::freeze(provider, ledger, scope(), &[policy])
+        Lane::freeze(provider, ledger, scope(), &[policy], None)
             .await
             .err()
             .unwrap(),
@@ -806,7 +815,7 @@ async fn native_named_module_selection_registers_that_module() {
         json!({"module_id":"repository","preset":"worker","params":{"scope":"read"}}),
     )
     .unwrap();
-    let lane = Lane::freeze(provider.clone(), ledger.clone(), scope(), &[named])
+    let lane = Lane::freeze(provider.clone(), ledger.clone(), scope(), &[named], None)
         .await
         .expect("a named module was not fetched directly");
     assert_eq!(
@@ -818,12 +827,81 @@ async fn native_named_module_selection_registers_that_module() {
     provider.mode.store(1, Ordering::SeqCst);
     let named: Selection = serde_json::from_value(json!({"module_id":"aft"})).unwrap();
     assert_eq!(
-        Lane::freeze(provider, ledger, scope(), &[named])
+        Lane::freeze(provider, ledger, scope(), &[named], None)
             .await
             .err()
             .unwrap(),
         OpenSessionError::NativeCatalogUnavailable {
             module_id: "aft".into()
         }
+    );
+}
+
+/// A session's tool route to its own compaction provider binds exactly the identity its
+/// compaction route does, the session's harness and session; a route to any other module
+/// keeps the tool harness and the host's session id. A module serving both roles keys one
+/// session's state by that identity, so a different one would show it an empty session.
+#[tokio::test]
+async fn the_compaction_providers_tool_route_binds_the_compaction_routes_identity() {
+    let (_root, ledger) = freeze_ledger();
+    let provider = FakeAft::new(1000);
+    let mut memory = catalog(1000);
+    memory["tools"] = json!([memory["tools"][0].clone()]);
+    memory["tools"][0]["name"] = json!("ctx_note");
+    provider
+        .catalogs
+        .lock()
+        .unwrap()
+        .insert("magic-context".into(), memory);
+    let selections: Vec<Selection> = serde_json::from_value(json!([
+        {"module_id": "aft", "allow": ["read"]},
+        {"module_id": "magic-context"}
+    ]))
+    .unwrap();
+    let compaction = CompactionBind {
+        provider: "magic-context".into(),
+        identity: subc_protocol::BindIdentity::new("opencode2", "ses_head"),
+    };
+    let lane = Lane::freeze(
+        provider.clone(),
+        ledger,
+        scope(),
+        &selections,
+        Some(compaction),
+    )
+    .await
+    .unwrap();
+    provider.opens.lock().unwrap().clear();
+    let session = SessionHandle {
+        id: SessionId("ses_head".into()),
+        native_id: NativeSessionId("ses_head".into()),
+        host: HostHandle {
+            id: HostId("opencode2".into()),
+            harness: HarnessIdentity::Opencode2,
+        },
+    };
+    for entry in &lane.entries {
+        entry.open_for(&session).await.unwrap().route.close().await;
+    }
+    let bound: Vec<(String, String, String)> = provider
+        .opens
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(module, bind, _)| {
+            let bind = bind.as_ref().expect("a session's route names its session");
+            (module.clone(), bind.harness.clone(), bind.session.clone())
+        })
+        .collect();
+    assert_eq!(
+        bound,
+        vec![
+            ("aft".into(), TOOL_HARNESS.into(), "ses_head".into()),
+            (
+                "magic-context".into(),
+                "opencode2".into(),
+                "ses_head".into()
+            ),
+        ]
     );
 }
