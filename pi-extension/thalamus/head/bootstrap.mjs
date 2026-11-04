@@ -1,7 +1,6 @@
 import { readFile, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { createHeadConnector } from "./connect.mjs";
-import { movedCheckpoint, newestCompaction } from "./cut.mjs";
 
 const SUPPORTED_VERSIONS = new Set(["1.3.0", "1.4.0"]);
 const MC_TOOLS = new Set(["ctx_reduce", "ctx_expand", "ctx_search", "ctx_memory", "ctx_note"]);
@@ -108,8 +107,6 @@ export function registerHead(pi, { readVersion = readPiVersion, connect = create
         connection = connect();
         const initial = await connection.open({
           session_id: id, session_file: file, cwd: ctx.cwd, pi_version: version,
-          newest_compaction: newestCompaction(ctx.sessionManager),
-          moved_checkpoint: movedCheckpoint(ctx.sessionManager),
           model: reportedModel(ctx.model),
           // Pi's loop state now: the module learns it otherwise only when the loop
           // next starts or settles.

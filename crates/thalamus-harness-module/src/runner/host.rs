@@ -85,13 +85,6 @@ pub enum HostState {
     Unknown,
 }
 
-/// A native write either finished here or must be appended by the host extension.
-#[derive(Debug)]
-pub enum MarkerWrite {
-    Written,
-    Deferred(Value),
-}
-
 /// How a host takes a steer for its running turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SteerHandoff {
@@ -154,6 +147,17 @@ pub trait Host: Send + Sync {
         _id: &str,
     ) -> Result<(), String> {
         Err("this host writes no compaction markers".into())
+    }
+    /// The ids of the compaction markers this host wrote at the runner's request, among
+    /// `rows`, the session's transcript as [`Self::transcript`] (or the harness's store)
+    /// gives it: a marker counts once it is there and finished.
+    fn written_markers(&self, _rows: &[Value]) -> Vec<String> {
+        Vec::new()
+    }
+    /// A new id for a compaction marker the runner asks this host for, in the form the
+    /// host recognises its marker by.
+    fn marker_id(&self) -> String {
+        uuid::Uuid::new_v4().to_string()
     }
     /// The session's finished messages on its active path, oldest first, as the host
     /// stores them: what the session's compaction entries are mapped from.
@@ -259,18 +263,6 @@ pub trait Host: Send + Sync {
         _messages: &[Value],
     ) -> Result<(), crate::Error> {
         Err("native marker unsupported".into())
-    }
-    /// Existing hosts keep their synchronous native-write contract. A host whose
-    /// extension owns the journal returns the supplied draft without writing it.
-    async fn write_marker_or_draft(
-        &self,
-        key: &str,
-        session: &SessionId,
-        messages: &[Value],
-        _draft: Option<&Value>,
-    ) -> Result<MarkerWrite, crate::Error> {
-        self.write_marker(key, session, messages).await?;
-        Ok(MarkerWrite::Written)
     }
     /// The context window and output limit the host resolved for `model`. `None` when
     /// the host knows no window for it.

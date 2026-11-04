@@ -120,12 +120,28 @@ impl Runner {
             .host
             .as_ref()
             .ok_or_else(|| unavailable("the session's host isn't running"))?;
-        let rows = host
-            .transcript(&session.key, &handle.id)
-            .await
-            .map_err(|error| {
-                unavailable(format!("the host's transcript is unreadable: {error:?}"))
-            })?;
+        let rows = match host.transcript(&session.key, &handle.id).await {
+            Ok(rows) => rows,
+            // A host that doesn't list its own transcript (Pi, whose extension hands
+            // entries over as they finish) is read from the harness's store.
+            Err(thalamus_harness::read_surface::ReadError::Unsupported) => {
+                let reader = self
+                    .store
+                    .read(session_ref, |tx| tx.content_reader())
+                    .map_err(|error| {
+                        unavailable(format!("the harness store is unreadable: {error}"))
+                    })?;
+                tokio::task::spawn_blocking(move || reader.transcript())
+                    .await
+                    .map_err(|error| unavailable(format!("the transcript read failed: {error}")))?
+                    .map_err(unavailable)?
+            }
+            Err(error) => {
+                return Err(unavailable(format!(
+                    "the host's transcript is unreadable: {error:?}"
+                )))
+            }
+        };
         let known = self.compaction_known(session_ref, session, &rows).await?;
         let mapped = match session.harness.as_str() {
             crate::opencode2::HARNESS => crate::neutral::opencode2::entries(&rows, 1, &known),
@@ -177,7 +193,8 @@ impl Runner {
             .read(session_ref, |tx| tx.delivered_messages())
             .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
         known.notices = notice_origins(owner, delivered);
-        // OpenCode 2 stamps a reply's creation once its request was rendered.
+        // Each host stamps a reply when its model starts writing it, after its request
+        // was rendered: OpenCode 2 as the row's creation, Pi as the message's own time.
         let replies: Vec<(String, u64)> = match session.harness.as_str() {
             crate::opencode2::HARNESS => rows
                 .iter()
@@ -186,6 +203,16 @@ impl Runner {
                     Some((
                         row["id"].as_str()?.to_owned(),
                         row["time"]["created"].as_u64()?,
+                    ))
+                })
+                .collect(),
+            "pi" => rows
+                .iter()
+                .filter(|row| row["type"] == "message" && row["message"]["role"] == "assistant")
+                .filter_map(|row| {
+                    Some((
+                        row["id"].as_str()?.to_owned(),
+                        row["message"]["timestamp"].as_u64()?,
                     ))
                 })
                 .collect(),
@@ -262,26 +289,18 @@ impl Runner {
             .expect("checked by implements_compaction_for");
         // The host's own compaction marker for the applied view's cut: recorded once it's
         // in the transcript and finished, so this notice reports it, and asked for when
-        // due. OpenCode stores a marker first as `running` and fills in its text and
-        // checkpoint when it completes; one that failed is asked for again later.
-        let markers: Vec<String> = rows
-            .iter()
-            .filter(|row| row["type"] == "compaction" && row["status"] == "completed")
-            .filter_map(|row| row["id"].as_str().map(str::to_owned))
-            .collect();
+        // due.
+        let host = self.host_for(&session)?;
+        let markers = host.written_markers(&rows);
         let due = compaction
             .sessions
             .marker_due(session_ref, &markers, &entries, self.now(), || {
-                crate::opencode2::message_id()
+                host.marker_id()
             })
             .await
             .map_err(unavailable)?;
         if let (Some(marker), Some(handle)) = (due, session.host.as_ref()) {
-            match self
-                .host_for(&session)?
-                .place_marker(&session.key, &handle.id, &marker.id)
-                .await
-            {
+            match host.place_marker(&session.key, &handle.id, &marker.id).await {
                 Ok(()) => tracing::info!(target: "runner", session = %session_ref,
                     marker = %marker.id, version = marker.version, "asked the host for a compaction marker"),
                 Err(error) => tracing::warn!(target: "runner", session = %session_ref,
@@ -320,6 +339,7 @@ impl Runner {
             return Ok(None);
         };
         Ok(Some(json!({
+            "id": marker.id,
             "summary": MARKER_TEXT,
             "checkpoint": {
                 "checkpoint": marker.checkpoint,

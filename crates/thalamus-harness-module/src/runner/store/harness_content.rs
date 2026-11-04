@@ -56,6 +56,12 @@ pub(crate) trait HarnessContent: Send + Sync {
     fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String>;
     /// The serializer profile whose strip list gives a message's served form.
     fn profile(&self) -> &'static str;
+    /// Every entry on the session's active path, oldest first, messages in their served
+    /// form and the harness's own control entries (a compaction it wrote) as stored: what
+    /// a host that doesn't list its own transcript is read from.
+    fn transcript(&self) -> Result<Vec<Value>, String> {
+        Err("this harness's store doesn't list a session's transcript".into())
+    }
 }
 
 /// A message's served form: the stored message under `profile`'s strip list (the
@@ -385,6 +391,35 @@ impl HarnessContent for Opencode2 {
 impl HarnessContent for PiJournal {
     fn profile(&self) -> &'static str {
         crate::compaction::PI_SERIALIZER_PROFILE
+    }
+
+    fn transcript(&self) -> Result<Vec<Value>, String> {
+        use cortexkit_role_llm_runner::serializer_profile::{pi_served_body, PiEdit};
+        let path = self
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .path()
+            .map_err(|error| format!("harness store unreadable: {error}"))?;
+        path.into_iter()
+            .map(|found| {
+                let message = matches!(
+                    found.entry["type"].as_str(),
+                    Some("message" | "custom_message" | "branch_summary")
+                );
+                if !message {
+                    return Ok(found.entry);
+                }
+                let edit = match &found.last_edit {
+                    None => PiEdit::None,
+                    Some(edit) if edit["replacement"].is_null() => PiEdit::Removed,
+                    Some(edit) => PiEdit::Replaced(&edit["replacement"]),
+                };
+                pi_served_body(&found.entry, edit).map_err(|error| {
+                    format!("Pi entry {} unreadable: {error}", found.entry["id"])
+                })
+            })
+            .collect()
     }
 
     fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {

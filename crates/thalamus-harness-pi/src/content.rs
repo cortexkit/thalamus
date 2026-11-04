@@ -101,6 +101,10 @@ pub struct Journal {
     cache: Vec<u8>,
     /// Bytes read from the file, for the cost test.
     bytes_read: u64,
+    /// Entries already parsed, by their line's offset. A line never changes while the
+    /// file keeps its identity, so a whole-path read parses only lines new since the
+    /// last one.
+    parsed: HashMap<u64, Value>,
 }
 
 impl Journal {
@@ -112,6 +116,7 @@ impl Journal {
             cache_start: 0,
             cache: Vec::new(),
             bytes_read: 0,
+            parsed: HashMap::new(),
         }
     }
 
@@ -131,6 +136,107 @@ impl Journal {
             }
             Ok(result) => result,
         }
+    }
+
+    /// Every entry on the active path, oldest first, each with the active path's last
+    /// edit of it: the session as Pi builds it, control entries (compactions, model
+    /// changes, edits) included. Lines parsed by an earlier call aren't read again, so a
+    /// call after Pi appended reads only the new lines. A session whose file Pi hasn't
+    /// written yet has none.
+    pub fn path(&mut self) -> Result<Vec<Found>, Error> {
+        match self.whole_path() {
+            Err(Rewritten) => {
+                self.index = Index::default();
+                self.parsed.clear();
+                self.whole_path()
+                    .map_err(|_| Error::Invalid("journal changed while it was being read".into()))?
+            }
+            Ok(result) => result,
+        }
+    }
+
+    fn whole_path(&mut self) -> Result<Result<Vec<Found>, Error>, Rewritten> {
+        let mut file = match File::open(&self.path) {
+            Ok(file) => file,
+            // Pi writes a session's file only once its first reply ends; until then the
+            // session's entries are held in memory by Pi, and none are on disk.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Ok(Vec::new())),
+            Err(error) => return Ok(Err(error.into())),
+        };
+        self.cache.clear();
+        if let Err(error) = self.refresh(&mut file) {
+            return Ok(Err(error));
+        }
+        if let Err(error) = self.walk_to_root(&mut file) {
+            return Ok(Err(error));
+        }
+        let mut path: Vec<(u64, &String)> = self
+            .index
+            .on_path
+            .iter()
+            .map(|(id, offset)| (*offset, id))
+            .collect();
+        path.sort_unstable();
+        let path: Vec<(u64, String)> = path.into_iter().map(|(at, id)| (at, id.clone())).collect();
+        let mut out = Vec::with_capacity(path.len());
+        for (offset, id) in path {
+            let entry = match self.parsed_entry(&mut file, offset) {
+                Ok(entry) => entry,
+                Err(error) => return Ok(Err(error)),
+            };
+            if entry["id"].as_str() != Some(id.as_str()) {
+                return Err(Rewritten);
+            }
+            let last_edit = match self.index.edits.get(&id).copied() {
+                Some(at) => match self.parsed_entry(&mut file, at) {
+                    Ok(edit) => Some(edit),
+                    Err(error) => return Ok(Err(error)),
+                },
+                None => None,
+            };
+            out.push(Found { entry, last_edit });
+        }
+        Ok(Ok(out))
+    }
+
+    fn parsed_entry(&mut self, file: &mut File, offset: u64) -> Result<Value, Error> {
+        if let Some(entry) = self.parsed.get(&offset) {
+            return Ok(entry.clone());
+        }
+        let entry = self.read_entry(file, offset)?;
+        self.parsed.insert(offset, entry.clone());
+        Ok(entry)
+    }
+
+    /// Walk the active path backward to its first entry, indexing every entry on it.
+    fn walk_to_root(&mut self, file: &mut File) -> Result<(), Error> {
+        while let Some((mut end, want)) = self.index.frontier.clone() {
+            let mut found = false;
+            while let Some((offset, line)) = self.line_before(file, end)? {
+                end = offset;
+                let Some(fields) = parse(&line)? else {
+                    continue;
+                };
+                if fields.id.as_deref() != Some(want.as_str()) {
+                    continue;
+                }
+                self.index.on_path.insert(want.clone(), offset);
+                if fields.kind == "context_edit" {
+                    if let Some(target) = fields.target_id {
+                        self.index.edits.entry(target).or_insert(offset);
+                    }
+                }
+                self.index.frontier = fields.parent_id.map(|parent| (offset, parent));
+                found = true;
+                break;
+            }
+            if !found {
+                return Err(Error::Invalid(format!(
+                    "entry {want} named as a parent is not in the journal"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn lookup(&mut self, ids: &[&str]) -> Result<Result<HashMap<String, Found>, Error>, Rewritten> {
@@ -198,6 +304,8 @@ impl Journal {
             created: metadata.created().ok(),
         };
         if self.index.identity.as_ref() != Some(&identity) || length < self.index.end {
+            // A new or shortened file: what was parsed at an offset may not be there now.
+            self.parsed.clear();
             self.index = Index {
                 identity: Some(identity),
                 ..Index::default()

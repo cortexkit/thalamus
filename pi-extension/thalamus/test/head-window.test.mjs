@@ -234,7 +234,7 @@ test("cut_with_no_retained_messages_keeps_the_previous_message_parent", async (t
   assert.deepEqual(r.batches.flatMap((batch) => batch.messages.map((item) => [item.mid, item.parent_mid])), [["new", "m999"]]);
 });
 
-test("ordinals_are_ranges_and_persist_only_on_view_cut_or_lineage", async (t) => {
+test("ordinals_are_ranges_and_persist_only_on_a_new_lineage", async (t) => {
   const r = rig(t);
   await r.start();
   r.manager.append(message("next", "m2"));
@@ -243,15 +243,11 @@ test("ordinals_are_ranges_and_persist_only_on_view_cut_or_lineage", async (t) =>
   assert.deepEqual(r.saved, []);
   r.window.install({ bounds: { queue_messages: 8 } });
   assert.deepEqual(r.saved, []);
-  r.window.install({ view: { revision: 1 } });
-  await r.window.queue.idle();
-  assert.deepEqual(r.saved[0].acked, { mid: "next", ordinal: 3 });
-  assert.deepEqual(r.saved[0].ordinals, [{ from: 0, mids: ["m0", "m1", "m2", "next"] }]);
-  r.window.install({ cut: { first_mid: "m2" } });
   r.window.install({ lineage: "successor", first_ordinal: 8, ordinals: [{ from: 8, mids: ["m2", "next"] }] });
-  assert.equal(r.saved.length, 3);
-  assert.deepEqual(r.saved[2].ordinals, [{ from: 8, mids: ["m2", "next"] }]);
-  assert.deepEqual(r.saved[0].ordinals, [{ from: 0, mids: ["m0", "m1", "m2", "next"] }], "saved snapshots must not alias mutable ranges");
+  assert.equal(r.saved.length, 1);
+  assert.deepEqual(r.saved[0].ordinals, [{ from: 8, mids: ["m2", "next"] }]);
+  r.window.install({ lineage: "third", first_ordinal: 9, ordinals: [{ from: 9, mids: ["next"] }] });
+  assert.deepEqual(r.saved[0].ordinals, [{ from: 8, mids: ["m2", "next"] }], "saved snapshots must not alias mutable ranges");
 });
 
 test("hook_registrar_leaves_unattached_sessions_alone_and_closes_on_shutdown", async (t) => {

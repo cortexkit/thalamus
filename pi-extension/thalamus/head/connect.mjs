@@ -187,9 +187,6 @@ export function createHeadConnector({
     ride: (payload) => route("ride", payload),
     hold: (payload) => route("hold", payload),
     events: (payload) => route("events", payload),
-    // The module's current window state for this session: its lineage, view and
-    // whether a promised view is still pending. Opening runs a due Setup first.
-    window: (payload) => route("open", payload),
     // A message the person typed, through the session's pre-user hooks.
     preUser: (payload, deadline) => route("pre_user", payload, deadline),
     // Answers whether this claim or a withdrawal won a pushed delivery or interrupt.
@@ -213,10 +210,13 @@ export function createHeadConnector({
     // An auth plugin's account request or outcome report, relayed to routing under the
     // head's session scope. The caller passes its own deadline.
     routing: (payload, deadline) => routePath("/pi/routing", payload, deadline),
-    // Pi's native cut: activate a prepared cut at a turn boundary, then confirm the
-    // compaction entry Pi appended for it.
-    cutActivate: (payload) => routePath("/pi/cut/activate", payload),
-    cutConfirm: (payload) => routePath("/pi/cut/confirm", payload),
+    // Before a model request: the session's compaction runs and the module answers the
+    // request's render plan, or a refusal, or nothing for a session that doesn't compact.
+    step: (payload) => routePath("/pi/step", payload),
+    // A model request the extension refused; the run ends with the reason.
+    stepRefused: (payload) => routePath("/pi/step/refused", payload),
+    // The text, checkpoint and cut of the compaction marker the module asked Pi to write.
+    marker: (payload) => routePath("/pi/marker", payload),
     // A fresh open of the same session. The module keeps the session credential,
     // and the reply is its current state, as a probe after an outage needs.
     async reopen() {

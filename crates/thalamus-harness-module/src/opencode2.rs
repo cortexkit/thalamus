@@ -720,6 +720,20 @@ impl Host for Opencode2Host {
         self.bring_in(&session.0).await
     }
 
+    /// OpenCode stores a marker first as `running` and fills in its text and checkpoint
+    /// when it completes; one that failed is asked for again later.
+    fn written_markers(&self, rows: &[Value]) -> Vec<String> {
+        rows.iter()
+            .filter(|row| row["type"] == "compaction" && row["status"] == "completed")
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// The marker is OpenCode's own compaction message, written under this id.
+    fn marker_id(&self) -> String {
+        message_id()
+    }
+
     async fn place_marker(&self, key: &str, session: &SessionId, id: &str) -> Result<(), String> {
         self.session(key)
             .filter(|attached| attached == session)

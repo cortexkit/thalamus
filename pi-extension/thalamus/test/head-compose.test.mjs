@@ -29,6 +29,10 @@ function connector({ claim = "handed", opened = {}, toolReply, eventsDelayMs = 0
         return { accepted: true, assigned: request.messages.map((envelope, index) => ({ mid: envelope.message.id, ordinal: calls.batch.flatMap((batch) => batch.messages).length - request.messages.length + index })) };
       },
       chunk: async () => ({ accepted: true }),
+      // A session whose plan names no compaction provider: no plan to render.
+      step: async () => ({}),
+      stepRefused: async () => ({}),
+      marker: async () => ({}),
       reopen: async () => ({ lineage: "line", first_ordinal: 0, seq: 0 }),
       watch: () => replies.length ? Promise.resolve(replies.shift()) : new Promise((resolve) => waiters.push(resolve)),
       claim: async (payload) => { calls.claim.push(payload.id); return { claim }; },
@@ -47,7 +51,7 @@ function connector({ claim = "handed", opened = {}, toolReply, eventsDelayMs = 0
   };
 }
 
-const renderer = () => ({ install() {}, reset() {}, append() {}, context: () => undefined });
+const helpers = () => ({ toMessages: (entry) => (entry.type === "message" ? [entry.message] : []) });
 
 async function until(check, what) {
   for (let i = 0; i < 400; i++) {
@@ -57,7 +61,7 @@ async function until(check, what) {
   assert.fail(`timed out waiting for ${what}`);
 }
 
-async function managedPi(t, { module = connector(), loadRenderer = async () => renderer() } = {}) {
+async function managedPi(t, { module = connector(), loadHelpers = async () => helpers() } = {}) {
   const host = await agentPi({ responses: async () => ({}) });
   const notices = [];
   const registered = [];
@@ -70,7 +74,7 @@ async function managedPi(t, { module = connector(), loadRenderer = async () => r
   host.manager.getSessionFile = () => "/project/session.jsonl";
   host.manager.sessionID = SESSION;
   const errors = [];
-  registerManagedHead(host.pi, { loadRenderer, onError: (error) => errors.push(error), retryMs: 5,
+  registerManagedHead(host.pi, { loadHelpers, onError: (error) => errors.push(error), retryMs: 5,
     headOptions: { readVersion: async () => "1.4.0", connect: () => module.connection } });
   await host.pi.emit("session_start", {}, host.ctx);
   t.after(() => host.pi.emit("session_shutdown", {}, host.ctx));
@@ -165,7 +169,7 @@ test("the plan's tools run in the module and its system text replaces Pi's promp
 });
 
 test("a session whose Pi helpers can't load stays unmanaged", async (t) => {
-  const pi = await managedPi(t, { loadRenderer: async () => { throw new Error("pi_host_package_unresolved"); } });
+  const pi = await managedPi(t, { loadHelpers: async () => { throw new Error("pi_host_package_unresolved"); } });
   assert.equal(pi.notices.length, 1);
   assert.match(pi.notices[0].message, /running unmanaged/);
   pi.start("hello");

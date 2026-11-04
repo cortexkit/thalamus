@@ -128,11 +128,19 @@ pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>)
     // Pi heads claim no OpenCode reserved services or app surface. They declare routing
     // for the `pi` harness: the Pi extension relays an auth plugin's account choice.
     // They read no project from a route's binding: a Pi head's folder comes from Pi.
-    // They publish the same session events as the harness module, under their own id,
-    // and serve their bodies through `events_get`.
+    // They serve a compaction provider's calls on their sessions (`compaction-runner/v1`),
+    // as the harness module does. They publish the same session events as the harness
+    // module, under their own id, and serve their bodies through `events_get`.
     ModuleManifest::builder(mode.module_id(), env!("CARGO_PKG_VERSION"))
         .trust_tier(Some(TrustTier::FirstParty))
-        .capabilities(Some(CapabilityDeclarations { provides: vec![subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into()], requires: vec![], must_never_reach: vec![] }))
+        .capabilities(Some(CapabilityDeclarations {
+            provides: vec![
+                subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),
+                cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES.into(),
+            ],
+            requires: vec![],
+            must_never_reach: vec![],
+        }))
         .provides(vec![ProviderRole::ManagementSurface {
             operations: vec![ManagementOperation {
                 name: "events_get".into(),

@@ -97,10 +97,14 @@ Only numeric IPv4/IPv6 loopback origins are accepted; redirects, oversized repli
 five seconds are refused. `POST /pi/open` uses bearer authentication, a protocol-4 envelope
 (`protocol_version`, `request_id`, `session_id`) plus `session_file`, `cwd`, `pi_version` and
 `model` (Pi's `{provider, id, api}`, or null). No persona is sent. Its correlated response carries
-the harness runner's initial state (lineage, first ordinal, cut, acknowledged cursor, view, bounds,
-ceiling, cache TTL, frozen system text and tool definitions). Bootstrap retains that response for
-subsequent head features. This extension does not yet implement the module-side endpoint or the
-full managed-turn path.
+the harness runner's initial state (lineage, first ordinal, acknowledged cursor, bounds, frozen
+system text and tool definitions). Bootstrap retains that response for subsequent head features.
+
+For a session whose plan names a compaction provider, each model request first asks the module
+(`POST /pi/step`), which runs the session's compaction and answers the request's render plan; the
+request is rendered from Pi's journal under that plan, or refused. When the module asks for a
+compaction marker, Pi writes it as its own compaction entry at the next turn boundary. Pi's own
+compactions of such a session are refused.
 
 # Magic Context UI surfaces (default off)
 

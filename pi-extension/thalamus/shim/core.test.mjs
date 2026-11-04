@@ -8,8 +8,6 @@ import { failure, within } from "./deadline.mjs";
 import { createQueue, stampRender } from "./queue.mjs";
 import { createEvents } from "./events.mjs";
 import { createPersistence, ordinalMap, ordinalRanges } from "./persist.mjs";
-import { createRides, surfaceDigest } from "./rides.mjs";
-import { cleanModelText, exposeModelText, numberParts } from "./tags.mjs";
 import { connect, shimEnvelope, shimExchange, postEvents } from "./transport.mjs";
 
 const hash = (text) => createHash("sha256").update(text).digest("hex");
@@ -225,53 +223,6 @@ test("neutral persistence round-trips private files and delegates landing-edit m
     await persistence.remove();
     assert.equal(await persistence.load(), null);
   } finally { await rm(directory, { recursive: true, force: true }); }
-});
-
-test("neutral rides accept a host TTL source and detect expiry, model and surface changes", async () => {
-  let now = 0;
-  const causes = [];
-  const rides = createRides({ now: () => now, ttlSource: (host) => ({ model: host.model, ms: host.lifetime }),
-    ride: async (_settings, _id, fields) => { causes.push(fields); return {}; } });
-  const before = (model = "provider/model") => rides.before({ sessionID: "session", model, push: () => {} });
-  rides.params("session", { model: "provider/model", lifetime: 10 });
-  rides.observe("session", { surface: { tools: ["a"], system_digest: "one" } });
-  await before();
-  now = 10;
-  await before();
-  assert.equal(causes.at(-1).cause, "ttl_expired");
-  assert.equal(causes.at(-1).sent_ttl_ms, 10);
-  rides.observe("session", { surface: { tools: ["b"], system_digest: "one" } });
-  await before();
-  assert.equal(causes.at(-1).cause, "surface_change");
-  await before("provider/other");
-  assert.equal(causes.at(-1).cause, "model_change");
-  assert.equal(causes.at(-1).sent_ttl_ms, null);
-  assert.equal(surfaceDigest({ tools: ["a"], system_digest: "one" }), hash('{"system_digest":"one","tools":["a"]}'));
-  rides.forget("session");
-  await before();
-  assert.equal(causes.length, 3);
-});
-
-test("neutral rides contain an unavailable module without refusing the model request", async () => {
-  const rides = createRides({ ride: async () => { throw new Error("offline"); } });
-  await rides.before({ sessionID: "session", model: "first", push: () => {} });
-  await rides.before({ sessionID: "session", model: "second", push: () => assert.fail("no reply") });
-});
-
-test("neutral numbering counts a host-selected part shape without consuming skipped entries", () => {
-  const parts = [{ mid: "old", visible: true }, { mid: "cut", visible: false }, { mid: "cut", visible: true }, { mid: "tail", visible: true }];
-  assert.deepEqual(numberParts(7, "cut", parts, (part) => part.visible), [null, null, 8, 9]);
-  assert.throws(() => numberParts(-1, null, parts, () => true), /invalid_checkpoint/);
-  assert.throws(() => numberParts(0, "missing", parts, () => true), /cut_missing/);
-  assert.throws(() => numberParts(Number.MAX_SAFE_INTEGER, null, parts, () => true), /numbering_overflow/);
-});
-
-test("neutral cleaning preserves section references and uses the producing run's flag", () => {
-  const original = "§12§ hello §7! §3😀 see §12.3";
-  assert.equal(cleanModelText(original), "hello   see 12.3");
-  assert.equal(cleanModelText(cleanModelText(original)), cleanModelText(original));
-  assert.equal(exposeModelText(original, false), original);
-  assert.equal(exposeModelText(original, true), "hello   see 12.3");
 });
 
 test("neutral deadline failures retain their codes", async () => {

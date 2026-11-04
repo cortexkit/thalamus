@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 
 export const shimFiles = Object.freeze([
   "deadline.mjs", "digest.mjs", "events.mjs", "persist.mjs", "queue.mjs",
-  "rides.mjs", "tags.mjs", "transport.mjs", "core.test.mjs",
+  "transport.mjs", "core.test.mjs",
 ]);
 export const sourceDirectory = new URL("../host-shim/neutral/", import.meta.url);
 export const copyDirectory = new URL("../pi-extension/thalamus/shim/", import.meta.url);

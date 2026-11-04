@@ -220,14 +220,45 @@ impl Endpoint {
                     )
                     .await;
             }
-            // No cut is prepared while compaction is off for Pi heads.
-            shim_v4::PI_CUT_ACTIVATE | shim_v4::PI_CUT_CONFIRM => {
-                return Ok(json!({"accepted": false, "reason": "no_cut_pending"}));
+            shim_v4::PI_STEP => return self.step(reference, &value).await,
+            // The extension refused a model request: the run ends with its reason.
+            shim_v4::PI_STEP_REFUSED => {
+                let reason = value["reason"].as_str().ok_or("invalid_request")?;
+                if reason.is_empty()
+                    || reason.len() > 64
+                    || !reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                {
+                    return Err("invalid_request");
+                }
+                // What failed, as the extension reports it, only to the log: the run ends
+                // with the code alone.
+                let detail: String = value["detail"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(300)
+                    .collect();
+                tracing::warn!(target: "pi_head", %session, %reason, %detail,
+                    "the extension refused a model request; its run ends with the reason");
+                self.runner.refuse_step(reference, reason);
+                return Ok(json!({}));
+            }
+            // Pi is writing a compaction marker: its text and checkpoint, when the runner
+            // asked for one; otherwise an empty answer, and the extension writes none.
+            shim_v4::PI_MARKER => {
+                return Ok(self
+                    .runner
+                    .compaction_marker(reference)
+                    .map_err(|_| "shim_unavailable")?
+                    .unwrap_or_else(|| json!({})))
             }
             shim_v4::WATCH => {}
             shim_v4::BATCH => {
                 let stored = self.transport.request(reference, path, value).await?;
                 self.runner.host_reported(reference).await;
+                // The session's compaction provider hears of the stored entries, and a
+                // marker due at its view's cut is asked for.
+                self.runner.compaction_wrote(reference);
                 return Ok(stored);
             }
             _ => return self.transport.request(reference, path, value).await,
@@ -248,6 +279,49 @@ impl Endpoint {
             tokio::select! {
                 result = self.transport.request(reference, path, value.clone()) => return result,
                 changed = changes.changed() => { changed.map_err(|_| "not_admitted")?; }
+            }
+        }
+    }
+
+    /// Before a model request: the session's compaction runs (Setup when its provider
+    /// doesn't manage it yet, a ride when the request rewrites the cache anyway or
+    /// wouldn't fit) and the request renders from the plan it answers. The extension has
+    /// handed the session's finished entries over first. `at_ms` is when Pi renders the
+    /// request, by Pi's clock: its reply is attributed to the view it answers. A session
+    /// whose plan names no compaction provider answers nothing to render.
+    async fn step(&self, reference: &str, value: &Value) -> Result<Value, &'static str> {
+        let surface = self
+            .runner
+            .surface_in_effect(reference)
+            .await
+            .map_err(|_| "shim_unavailable")?;
+        let digest = crate::runner::store::transcript::digest(
+            &json!({"system": surface["system_text"], "tools": surface["tools"]}),
+        );
+        let system = surface["system_text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let tools = surface["tools"].to_string();
+        match self
+            .runner
+            .compaction_step(
+                reference,
+                &digest,
+                Some((&system, &tools)),
+                value["at_ms"].as_u64(),
+            )
+            .await
+        {
+            Ok(Some(step)) => Ok(json!({
+                "plan": serde_json::to_value(&step.plan).map_err(|_| "shim_unavailable")?,
+                "view_version": step.view_version,
+            })),
+            Ok(None) => Ok(json!({})),
+            Err(refusal) => {
+                tracing::warn!(target: "pi_head", session = %reference, code = %refusal.code,
+                    message = %refusal.message, "a model step was refused");
+                Ok(json!({"refused": refusal.code}))
             }
         }
     }

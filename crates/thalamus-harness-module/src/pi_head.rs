@@ -28,6 +28,9 @@ use thalamus_harness::{
 /// The encoding recorded with a Pi landing: the receipt's message id is the id of
 /// the Pi session entry that stored the delivery, and there is no part id.
 pub const PI_ENTRY_ENCODING: &str = "pi-entry-v1";
+/// The member of a Pi compaction entry's `details` that names the marker the runner
+/// asked for, so the runner recognises the entry as that marker.
+pub const MARKER_DETAIL: &str = "thalamus_marker";
 
 /// Who won a push: the extension's claim, or a withdrawal that removed it first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,10 +66,6 @@ pub struct OpenRequest {
     pub cwd: String,
     pub pi_version: String,
     pub model: Model,
-    /// The newest compaction the extension found on Pi's current leaf path when it
-    /// attached. Accepted and not used until compaction runs on Pi heads again.
-    #[serde(default)]
-    pub newest_compaction: Option<serde_json::Value>,
     /// Whether Pi's loop is idle or running when the extension attaches. Pi has no
     /// status API the module can read, and the extension otherwise reports only when
     /// its loop starts or settles, so without this the state stays unknown until the
@@ -492,17 +491,41 @@ impl PiHeadHost {
 
 #[async_trait]
 impl Host for PiHeadHost {
-    async fn write_marker_or_draft(
-        &self,
-        key: &str,
-        session: &SessionId,
-        _messages: &[Value],
-        draft: Option<&Value>,
-    ) -> Result<crate::runner::host::MarkerWrite, crate::Error> {
-        self.watch_snapshot(key, session)?;
-        Ok(crate::runner::host::MarkerWrite::Deferred(
-            draft.ok_or("pi_cut_draft_missing")?.clone(),
-        ))
+    /// The extension renders each model request from the view's render plan.
+    fn renders_compaction(&self) -> bool {
+        true
+    }
+
+    /// The extension has Pi write the marker as its own compaction entry, which names
+    /// the marker in `details.thalamus_marker`.
+    fn written_markers(&self, rows: &[Value]) -> Vec<String> {
+        rows.iter()
+            .filter(|row| row["type"] == "compaction")
+            .filter_map(|row| row["details"][MARKER_DETAIL].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// Pi writes only at a turn boundary, so the request waits in the watch state the
+    /// extension reads; the extension asks for the marker's text when it writes it.
+    async fn place_marker(&self, key: &str, session: &SessionId, id: &str) -> Result<(), String> {
+        let reference = {
+            let attached = self.attached.lock().unwrap();
+            attached
+                .get(key)
+                .filter(|current| &current.session == session && current.state != HostState::Ended)
+                .map(|current| current.reference.clone())
+                .ok_or("the session isn't attached")?
+        };
+        self.store
+            .write(&reference, |tx| {
+                let (_, mut state) = tx.transport()?;
+                state["marker"] = json!(id);
+                tx.put_transport(&state)?;
+                Ok(())
+            })
+            .map_err(|error| error.to_string())?;
+        self.offer(&reference);
+        Ok(())
     }
 
     async fn launch(

@@ -185,3 +185,52 @@ fn reads_near_the_leaf_never_read_older_history() {
         journal.bytes_read() - before
     );
 }
+
+/// The whole active path comes back oldest first, control entries included and an
+/// abandoned branch left out. A later call after Pi appended doesn't read the file again:
+/// it reads the new line and at most a block around the header, never the whole journal.
+#[test]
+fn the_whole_path_reads_in_order_and_later_reads_only_new_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let long = "x".repeat(2_000);
+    let mut lines = vec![header(), message("a", None, "one"), message("x", Some("a"), "abandoned")];
+    let mut parent = "a".to_owned();
+    for n in 0..300 {
+        let id = format!("m{n}");
+        lines.push(message(&id, Some(&parent), &long));
+        parent = id;
+    }
+    lines.push(json!({"type": "compaction", "id": "c", "parentId": parent,
+        "summary": "s", "firstKeptEntryId": "m299", "tokensBefore": 1}));
+    lines.push(message("d", Some("c"), "three"));
+    write(&path, &lines);
+    let total = std::fs::metadata(&path).unwrap().len();
+    let mut journal = Journal::new(&path, SESSION);
+    let ids = |found: &[Found]| -> Vec<String> {
+        found.iter().map(|f| f.entry["id"].as_str().unwrap().to_owned()).collect()
+    };
+    let first = ids(&journal.path().unwrap());
+    assert_eq!(first.len(), 303);
+    assert_eq!(&first[..2], ["a", "m0"], "the abandoned branch is left out");
+    assert_eq!(&first[first.len() - 2..], ["c", "d"], "control entries stay in place");
+    let read = journal.bytes_read();
+    append(&path, &[message("e", Some("d"), "four")]);
+    let second = ids(&journal.path().unwrap());
+    assert_eq!(second.last().map(String::as_str), Some("e"));
+    assert_eq!(second.len(), 304);
+    let again = journal.bytes_read() - read;
+    assert!(
+        again < total / 2,
+        "a read after one append read {again} of the journal's {total} bytes"
+    );
+}
+
+/// Pi writes a session's file only once its first reply ends: before then the path is
+/// empty, not an error.
+#[test]
+fn a_session_pi_has_not_written_yet_has_an_empty_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal::new(&dir.path().join("session.jsonl"), SESSION);
+    assert!(journal.path().unwrap().is_empty());
+}

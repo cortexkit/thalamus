@@ -1,18 +1,19 @@
 import { registerHead } from "./bootstrap.mjs";
-import { createCut } from "./cut.mjs";
 import { createDeliveryWindow, registerDeliveries } from "./deliver.mjs";
 import { createEvents, registerEvents } from "./events.mjs";
 import { registerPreUser } from "./input.mjs";
-import { loadPiRenderer } from "./render.mjs";
+import { createMarker, refuseOwnCompaction } from "./marker.mjs";
 import { installRouting } from "./routing.mjs";
+import { createStep, loadPiHelpers } from "./step.mjs";
 import { registerPlanTools } from "./tools.mjs";
 
 // Composes the head-mode adapters for a person-started Pi: attach, the window with
-// its renderer and deliveries, the module's watch, and Pi's loop state. Each adapter
-// acts only on sessions the bootstrap attached; every other session is untouched.
+// its step renderer and deliveries, the module's watch, compaction markers, and Pi's
+// loop state. Each adapter acts only on sessions the bootstrap attached; every other
+// session is untouched.
 //
-// A session counts as attached here only once its renderer has loaded too, so no
-// hook can hand a model request to a window that cannot render the module's view.
+// A session counts as attached here only once Pi's own entry conversion has loaded too,
+// so no hook can hand a model request to a window that cannot render the module's plan.
 // How many of the newest entries a live message's own entry is searched among. Pi
 // stores a message as it finishes, so its entry is at or near the leaf by then.
 const IDENTIFY_DEPTH = 8;
@@ -29,17 +30,17 @@ function identifyStored(message, ctx) {
 }
 
 export function registerManagedHead(pi, {
-  headOptions, loadRenderer = loadPiRenderer, onError = () => {}, retryMs = 100,
+  headOptions, loadHelpers = loadPiHelpers, clean, onError = () => {}, retryMs = 100,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 } = {}) {
   const head = registerHead(pi, headOptions);
-  const renderers = new Map();
+  const helpers = new Map();
   const windows = new Map();
-  const cuts = new Map();
+  const markers = new Map();
   const states = new Map();
   const managed = {
     session(id) {
-      return renderers.has(id) ? head.session(id) : undefined;
+      return helpers.has(id) ? head.session(id) : undefined;
     },
   };
 
@@ -48,9 +49,9 @@ export function registerManagedHead(pi, {
   pi.on("session_start", async (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
     await head.opened(id);
-    if (!head.session(id) || renderers.has(id)) return;
+    if (!head.session(id) || helpers.has(id)) return;
     try {
-      renderers.set(id, await loadRenderer());
+      helpers.set(id, await loadHelpers());
     } catch (error) {
       onError(error);
       ctx.ui.notify("Thalamus did not attach; Pi is running unmanaged. Pi's own helpers could not be loaded.", "warning");
@@ -58,13 +59,15 @@ export function registerManagedHead(pi, {
   });
 
   function create({ pi: host, sessionID, connection, initial }) {
-    // The cut waits on the window's queue and installs the successor line in it.
+    // The marker waits on the window's queue, so the cut it records is among the
+    // entries the module holds.
     let window;
-    const cut = createCut({ connection, onError,
-      window: { queue: { idle: () => window.queue.idle() }, install: (state) => window.install(state) } });
-    cut.install(initial ?? {});
+    const marker = createMarker({ connection, onError, queue: { idle: () => window.queue.idle() } });
+    marker.install(initial ?? {});
     window = createDeliveryWindow({
-      pi: host, initial, renderer: renderers.get(sessionID), onError,
+      pi: host, initial, onError,
+      step: (queue) => createStep({ queue, connection, helpers: helpers.get(sessionID),
+        ...(clean ? { clean } : {}) }),
       client: {
         // The shared queue sends each message as its encoded text; the connector
         // takes the request as one value.
@@ -78,13 +81,12 @@ export function registerManagedHead(pi, {
         chunk: (request) => connection.chunk(request),
         probe: () => connection.reopen(),
       },
-      open: () => connection.window({}),
       handoff: async ({ id }) => (await connection.claim({ id })).claim,
       confirmPush: ({ id, entry_id }) => connection.landed({ id, entry_id }),
       confirmInterrupt: ({ id }) => connection.claim({ id }),
     });
     windows.set(sessionID, window);
-    cuts.set(sessionID, cut);
+    markers.set(sessionID, marker);
     return window;
   }
 
@@ -104,7 +106,7 @@ export function registerManagedHead(pi, {
           if (!Number.isSafeInteger(reply.seq) || reply.seq <= seq) continue;
           seq = reply.seq;
           windows.get(sessionID)?.install(reply);
-          cuts.get(sessionID)?.install(reply);
+          markers.get(sessionID)?.install(reply);
           await receive(reply);
         } catch (error) {
           if (closed) break;
@@ -117,13 +119,6 @@ export function registerManagedHead(pi, {
     return () => { closed = true; };
   }
 
-  // An appended cut is confirmed before the window hands anything newer over, so this
-  // context handler is registered ahead of the window's own.
-  async function settleCut(ctx) {
-    const cut = cuts.get(ctx.sessionManager.getSessionId());
-    if (cut) await cut.settle(ctx.sessionManager).catch(onError);
-  }
-  pi.on("context", (_event, ctx) => settleCut(ctx));
   // Live lifecycle and text for the module's subscribers. A message is named by the
   // entry Pi stored it under: Pi keeps the very message object in that entry, so the
   // newest few entries are searched for it by identity, never by its text. Registered
@@ -134,12 +129,13 @@ export function registerManagedHead(pi, {
   }) });
   registerDeliveries(pi, { head: managed, create, subscribe, onError });
   // Registered after the window's turn_end handler, so the turn's entries are handed
-  // over before a cut is activated. A run's end confirms an appended cut too.
-  const boundary = (event, ctx) => cuts.get(ctx.sessionManager.getSessionId())?.boundary(event);
+  // over before a marker records its cut.
+  const boundary = (event, ctx) => markers.get(ctx.sessionManager.getSessionId())?.boundary(event, ctx.sessionManager);
   pi.on("turn_end", boundary);
   pi.on("agent_before_settle", boundary);
-  pi.on("agent_settled", (_event, ctx) => settleCut(ctx));
-  // Registered after the renderer's session_start handler above, so the plan's tools
+  // A managed session compacts only through its provider's view.
+  pi.on("session_before_compact", (_event, ctx) => (managed.session(ctx.sessionManager.getSessionId()) ? refuseOwnCompaction() : undefined));
+  // Registered after the helpers' session_start handler above, so the plan's tools
   // install only for a session that is fully attached.
   registerPlanTools(pi, { session: (id) => managed.session(id), onError });
   registerPreUser(pi, { session: (id) => managed.session(id), onError });
@@ -161,9 +157,9 @@ export function registerManagedHead(pi, {
 
   pi.on("session_shutdown", (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
-    renderers.delete(id);
+    helpers.delete(id);
     windows.delete(id);
-    cuts.delete(id);
+    markers.delete(id);
     states.delete(id);
   });
   return managed;
