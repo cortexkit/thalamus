@@ -1395,8 +1395,9 @@ impl Runner {
         // A host that installs changes itself retries a failed one at the run's own start,
         // so the send is delivered and that handshake decides.
         //
-        // So does a send to a session whose host could not be relaunched at all: the wake
-        // above tried again, and the session stays for a later send to retry.
+        // A send to a session whose host could not be relaunched at all also ends its run
+        // `error` with `host_relaunch_failed`: the wake above tried the relaunch again,
+        // and the session stays for a later send to retry.
         let relaunch_failed = if let Some(reason) = &session.relaunch_failure {
             Some(reason.clone())
         } else if self.host_for(&session)?.reinstalls_in_place() {
