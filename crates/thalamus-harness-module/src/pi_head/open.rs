@@ -8,6 +8,12 @@ use hyper::{body::Incoming, Request, Response, StatusCode};
 use rand::RngCore;
 use std::path::{Path, PathBuf};
 
+/// The Pi versions a head may attach from: those whose session journal and extension
+/// surface this runner has been proven against on real Pi. The extension refuses others
+/// before it attaches (`SUPPORTED_VERSIONS` in pi-extension/thalamus/head/bootstrap.mjs),
+/// and a test keeps the two lists equal.
+pub(crate) const SUPPORTED_PI_VERSIONS: &[&str] = &["1.3.0", "1.4.0", "1.5.0"];
+
 pub trait Liveness: Send + Sync {
     fn attached(&self, session: &str);
     fn detached(&self, session: &str);
@@ -448,7 +454,7 @@ impl Endpoint {
     async fn open(&self, value: Value) -> Result<Value, &'static str> {
         known_limits(&value["model"])?;
         let request: OpenRequest = serde_json::from_value(value).map_err(|_| "invalid_request")?;
-        if !matches!(request.pi_version.as_str(), "1.3.0" | "1.4.0")
+        if !SUPPORTED_PI_VERSIONS.contains(&request.pi_version.as_str())
             || request.cwd.is_empty()
             || !Path::new(&request.cwd).is_absolute()
             || request.model.context_window == 0

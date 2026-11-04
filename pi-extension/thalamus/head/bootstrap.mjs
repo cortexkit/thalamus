@@ -2,7 +2,10 @@ import { readFile, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { createHeadConnector } from "./connect.mjs";
 
-const SUPPORTED_VERSIONS = new Set(["1.3.0", "1.4.0"]);
+// The Pi versions a head attaches from: those whose session journal, extension events
+// and exported helpers this extension has been proven against on real Pi. The module
+// keeps the same list (`SUPPORTED_PI_VERSIONS`), and a module test keeps the two equal.
+export const SUPPORTED_VERSIONS = new Set(["1.3.0", "1.4.0", "1.5.0"]);
 const MC_TOOLS = new Set(["ctx_reduce", "ctx_expand", "ctx_search", "ctx_memory", "ctx_note"]);
 const MC_PATH = /(?:^|[/\\@])(?:magic-context(?:-pi)?|pi-magic-context)(?:[/\\@.]|$)/i;
 
@@ -86,7 +89,7 @@ export function registerHead(pi, { readVersion = readPiVersion, connect = create
       try {
         const version = await readVersion();
         if (!SUPPORTED_VERSIONS.has(version)) {
-          warn(ctx, `Unsupported Pi version ${typeof version === "string" ? version : "unknown"}; use Pi 1.3.0 or 1.4.0.`);
+          warn(ctx, `Unsupported Pi version ${typeof version === "string" ? version : "unknown"}; use Pi 1.3.0, 1.4.0 or 1.5.0.`);
           return;
         }
         const settings = pi.getSettings();

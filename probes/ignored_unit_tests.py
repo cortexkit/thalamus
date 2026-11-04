@@ -64,7 +64,7 @@ LOCAL_HOST_BINARY = {
     # session, sends, steers, reads, checks status and subscribes; loopback fake model.
     "thalamus-harness-module runner::tests::real_opencode1_llm_runner_session",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery",
-    # PI_BIN (Pi 1.4.0) and python3 (loopback model): a real Pi head takes
+    # PI_BIN (Pi 1.3.0, 1.4.0 or 1.5.0) and python3 (loopback model): a real Pi head takes
     # ordered and template sends from a plan-named sender, stops a running turn on a
     # plan sender's interrupt, applies a plan change at its next run, and passes typed
     # and sent prompts through the pre_user hook.

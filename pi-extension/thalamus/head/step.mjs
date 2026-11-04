@@ -1,7 +1,7 @@
 import { pathToFileURL } from "node:url";
 import { failure, within } from "../shim/deadline.mjs";
 import { load } from "../vendor/compaction-view/index.mjs";
-import { readPiPackage } from "./bootstrap.mjs";
+import { readPiPackage, SUPPORTED_VERSIONS } from "./bootstrap.mjs";
 import { renderWithPlan } from "./plan.mjs";
 
 // A model request of a session whose plan names a compaction provider, rendered from
@@ -35,7 +35,7 @@ export async function loadPiHelpers({ entry } = {}) {
   try {
     const host = await readPiPackage({ entry });
     const pi = await import(pathToFileURL(host.entry).href);
-    if (pi.VERSION !== host.version || !["1.3.0", "1.4.0"].includes(host.version)) throw new Error("pi_version_mismatch");
+    if (pi.VERSION !== host.version || !SUPPORTED_VERSIONS.has(host.version)) throw new Error("pi_version_mismatch");
     if (typeof pi.sessionEntryToContextMessages !== "function") throw new Error("pi_helper_missing");
     return { toMessages: pi.sessionEntryToContextMessages };
   } catch {

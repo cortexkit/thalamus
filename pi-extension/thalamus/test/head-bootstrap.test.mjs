@@ -79,7 +79,7 @@ async function refused(f, reason) {
 }
 
 test("supported_versions_attach_with_project_metadata_without_persona", async () => {
-  for (const version of ["1.3.0", "1.4.0"]) {
+  for (const version of ["1.3.0", "1.4.0", "1.5.0"]) {
     const f = fixture({ version });
     await Promise.all([f.start(), f.start()]);
     assert.deepEqual(f.opens, [{ session_id: "person-session", session_file: "/project/person-session.jsonl", cwd: "/project",
@@ -109,7 +109,7 @@ test("a_model_picked_in_pi_is_reported_to_the_module", async () => {
 });
 
 test("unsupported_versions_do_not_attach", async () => {
-  for (const version of ["1.2.0", "1.3.1", "1.4.0-dev", "2.0.0", "", undefined]) {
+  for (const version of ["1.2.0", "1.3.1", "1.4.0-dev", "1.5.1", "2.0.0", "", undefined]) {
     const f = fixture();
     // Supplying undefined explicitly must not fall back to the fixture's default.
     const head = registerHead(f.pi, { readVersion: async () => version, connect: () => assert.fail("unsupported version connected") });

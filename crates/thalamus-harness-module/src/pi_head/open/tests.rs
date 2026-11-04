@@ -469,7 +469,7 @@ use std::time::{Duration, Instant};
 
 /// A real Pi in head mode, with this repository's extension, attached to a fixture's
 /// endpoint and talking to a loopback stand-in for the model service
-/// (probes/pi/mock_provider.py). `PI_BIN` names the `pi` binary (1.3.0 or 1.4.0).
+/// (probes/pi/mock_provider.py). `PI_BIN` names the `pi` binary (1.3.0, 1.4.0 or 1.5.0).
 struct RealPi {
     child: std::process::Child,
     mock: std::process::Child,
@@ -671,7 +671,7 @@ async fn start_real_pi(f: &Fixture) -> RealPi {
 /// endpoint and a loopback stand-in for the model service (probes/pi/mock_provider.py).
 /// A person-started Pi attaches, gets the plan's system text and tools in place of its
 /// own, runs a plan tool through the module, and takes a message the module delivers.
-/// Set `PI_BIN` to the `pi` binary (1.3.0 or 1.4.0).
+/// Set `PI_BIN` to the `pi` binary (1.3.0, 1.4.0 or 1.5.0).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
@@ -3155,4 +3155,23 @@ async fn batches_before_setup_send_no_notice() {
         .await;
     assert!(answer.get("refused").is_none(), "{answer}");
     assert_eq!(mc.calls_to("compaction.setup").len(), 1);
+}
+
+/// The module accepts exactly the Pi versions the extension does. The extension checks
+/// first, so a version only it accepts would attach to a module that refuses it with a
+/// bare `invalid_request`, which is how Pi 1.5.0 first failed.
+#[test]
+fn the_module_and_the_extension_accept_the_same_pi_versions() {
+    let source = include_str!("../../../../../pi-extension/thalamus/head/bootstrap.mjs");
+    let line = source
+        .lines()
+        .find(|line| line.contains("const SUPPORTED_VERSIONS = new Set(["))
+        .expect("the extension's version list");
+    let listed: Vec<&str> = line
+        .split('"')
+        .enumerate()
+        .filter(|(index, _)| index % 2 == 1)
+        .map(|(_, version)| version)
+        .collect();
+    assert_eq!(listed, super::SUPPORTED_PI_VERSIONS);
 }

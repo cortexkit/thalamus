@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeRows, createStep, servedEntry } from "../head/step.mjs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SUPPORTED_VERSIONS } from "../head/bootstrap.mjs";
+import { activeRows, createStep, loadPiHelpers, servedEntry } from "../head/step.mjs";
 import { createMarker, MARKER_DETAIL } from "../head/marker.mjs";
 
 // A session manager over a list of entries, each naming its parent.
@@ -145,4 +149,28 @@ test("no marker is added when the module no longer waits for one, or none was as
   written.install({ marker: "mk1" });
   const withMarker = [...entries, { type: "compaction", id: "k", parentId: "a", details: { [MARKER_DETAIL]: "mk1" } }];
   assert.equal(await written.boundary({}, manager(withMarker)), undefined);
+});
+
+// A fake Pi package at `version`, as `readPiPackage` finds one: `dist/cli.js` beside
+// `dist/index.js`, which exports what `loadPiHelpers` takes from Pi.
+async function fakePiPackage(t, version) {
+  const root = await mkdtemp(join(tmpdir(), "thalamus-fake-pi-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "dist"));
+  await writeFile(join(root, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version }));
+  await writeFile(join(root, "dist", "cli.js"), "");
+  await writeFile(join(root, "dist", "index.js"),
+    `export const VERSION = ${JSON.stringify(version)};\nexport function sessionEntryToContextMessages() { return []; }\n`);
+  return join(root, "dist", "cli.js");
+}
+
+// Attaching and loading Pi's helpers check the same versions: a version the bootstrap
+// attaches from but the helpers refuse leaves every session unmanaged, with Pi's own
+// prompt and tools.
+test("pi_helpers_load_on_every_version_a_head_attaches_from", async (t) => {
+  for (const version of SUPPORTED_VERSIONS) {
+    const helpers = await loadPiHelpers({ entry: await fakePiPackage(t, version) });
+    assert.equal(typeof helpers.toMessages, "function", version);
+  }
+  await assert.rejects(loadPiHelpers({ entry: await fakePiPackage(t, "1.5.1") }));
 });
