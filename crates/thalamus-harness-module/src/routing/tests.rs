@@ -292,28 +292,42 @@ async fn auth_failed_sends_nothing_and_unknown_origins_keep_attempts() {
     assert!(o[1].get("upstream_origin").is_none());
 }
 
-#[tokio::test(start_paused = true)]
-async fn relay_counters_cover_every_outcome_and_keep_denominators() {
-    #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Log {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
+/// The relay's "no choice" log lines, each as its level and fields. Captured through
+/// the shared test dispatcher: a thread-local subscriber misses the line when another
+/// test, on another thread, used the same callsite first and cached it as uninterested.
+/// One captured log line: its level and its fields by name.
+type Line = (tracing::Level, std::collections::BTreeMap<String, String>);
+
+#[derive(Clone, Default)]
+struct NoChoice(Arc<Mutex<Vec<Line>>>);
+
+impl crate::test_tracing::Capture for NoChoice {
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Visit<'a>(&'a mut std::collections::BTreeMap<String, String>);
+        impl tracing::field::Visit for Visit<'_> {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().into(), value.into());
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().into(), format!("{value:?}"));
+            }
         }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+        let mut fields = std::collections::BTreeMap::new();
+        event.record(&mut Visit(&mut fields));
+        if fields.get("message").map(String::as_str) == Some("account selection returned no choice")
+        {
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), fields));
         }
     }
-    let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_counters_cover_every_outcome_and_keep_denominators() {
+    let log = NoChoice::default();
+    let _capture = crate::test_tracing::enter(log.clone());
     let fake = Fake::new();
     let relay = Relay::new(fake.clone());
     assert_eq!(
@@ -398,24 +412,17 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
             "total":11,"chosen":1,"hold":3,"no_router":3,"refused":1,"timeout":1,"malformed":2,
         })
     );
-    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-    let no_choice: Vec<_> = text
-        .lines()
-        .filter(|line| line.contains("account selection returned no choice"))
-        .collect();
-    assert_eq!(no_choice.len(), 3, "{text}");
-    for (line, session, run, outcome) in [
-        (no_choice[0], "other", "r", "hold"),
-        (no_choice[1], "s", "r", "hold"),
-        (no_choice[2], "s", "r2", "no_router"),
-    ] {
-        assert!(line.contains("INFO"), "{line}");
-        assert!(
-            line.contains(&format!("session_ref=\"{session}\"")),
-            "{line}"
-        );
-        assert!(line.contains(&format!("run_id=\"{run}\"")), "{line}");
-        assert!(line.contains(&format!("outcome=\"{outcome}\"")), "{line}");
+    let no_choice = log.0.lock().unwrap().clone();
+    assert_eq!(no_choice.len(), 3, "{no_choice:?}");
+    for ((level, fields), (session, run, outcome)) in no_choice.iter().zip([
+        ("other", "r", "hold"),
+        ("s", "r", "hold"),
+        ("s", "r2", "no_router"),
+    ]) {
+        assert_eq!(*level, tracing::Level::INFO, "{fields:?}");
+        assert_eq!(fields["session_ref"], session, "{fields:?}");
+        assert_eq!(fields["run_id"], run, "{fields:?}");
+        assert_eq!(fields["outcome"], outcome, "{fields:?}");
     }
 
     let exhausted = json!({"account_id":"a","outcome":"exhausted","window":"5h"});
