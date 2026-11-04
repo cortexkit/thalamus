@@ -5,6 +5,11 @@ edition = "2021"
 publish = false
 description = "OpenCode adapter for the harness module: host process lifecycle and the v1 runner"
 
+[features]
+# Test-only: lets a test pause the server a handle owns, so it stops answering.
+# Shipped builds never enable it.
+test-support = []
+
 [dependencies]
 thalamus-harness = { path = "../thalamus-harness" }
 async-trait = { workspace = true }

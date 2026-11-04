@@ -60,9 +60,14 @@ impl Rig {
     /// A rig whose sessions' compaction provider is the scripted `mc`.
     async fn start_with(label: &str, mc: Option<Arc<super::test_providers::Mc>>) -> Self {
         // The module's warnings, such as a failed read of the session, print with the
-        // test output.
+        // test output; `THALAMUS_TEST_LOG_LEVEL` (for example `info`) prints more.
+        let level = std::env::var("THALAMUS_TEST_LOG_LEVEL")
+            .ok()
+            .and_then(|level| level.parse().ok())
+            .unwrap_or(tracing::Level::WARN);
         let _ = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
+            .with_max_level(level)
+            .with_ansi(false)
             .with_test_writer()
             .try_init();
         let executable = std::path::PathBuf::from(
@@ -204,7 +209,12 @@ impl Rig {
     /// Send, replaying the send until it names its run (it answers `pending` until the
     /// run starts), then wait for that run to end and return its status.
     async fn turn(&self, binding: &super::Binding, send: Value) -> Value {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        self.turn_within(binding, send, 120).await
+    }
+
+    /// [`Self::turn`], waiting up to `seconds` for the run to start and to end.
+    async fn turn_within(&self, binding: &super::Binding, send: Value, seconds: u64) -> Value {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
         let run_id = loop {
             let reply = self.call(binding, "session.send", send.clone()).await;
             if !reply["run_id"].is_null() {
@@ -217,7 +227,7 @@ impl Rig {
             );
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         };
-        settle(&self.runner, binding, &run_id, 120).await
+        settle(&self.runner, binding, &run_id, seconds).await
     }
 
     /// Every request the stand-in model received.
@@ -2508,6 +2518,9 @@ async fn opencode2_turn_cost_at_1k_and_150k_messages() {
                 process_cpu_us() - cpu
             }
         };
+        // The first turn on a long session with no OpenCode compaction marker yet has
+        // OpenCode load and hand the plugin the whole history, so it may take minutes;
+        // once the view's cut gets its marker, later turns load from there.
         let turn = |n: usize| {
             let rig = &rig;
             let binding = binding.clone();
@@ -2515,9 +2528,10 @@ async fn opencode2_turn_cost_at_1k_and_150k_messages() {
                 let cpu = process_cpu_us();
                 let started = std::time::Instant::now();
                 let status = rig
-                    .turn(
+                    .turn_within(
                         &binding,
                         json!({"prompt": format!("turn {n}"), "send_id": format!("t{n}")}),
+                        if n == 0 { 900 } else { 120 },
                     )
                     .await;
                 assert_eq!(status["state"], "completed", "{status}");
@@ -2549,7 +2563,8 @@ async fn opencode2_turn_cost_at_1k_and_150k_messages() {
         let mut version = 1;
         let mut total = size;
         let first_handover = hand_over(total, version).await;
-        let (first_turn, _) = turn(0).await;
+        let (first_turn, first_turn_wall) = turn(0).await;
+        eprintln!("opencode2 turn cost: messages={size} first_turn_wall_us={first_turn_wall}");
         total += 2;
         for n in 0..WARM_UP {
             turn(1 + n).await;
@@ -2575,12 +2590,68 @@ async fn opencode2_turn_cost_at_1k_and_150k_messages() {
         let at = |q: f64| sorted[((sorted.len() as f64 - 1.0) * q).round() as usize];
         eprintln!("opencode2 turn cost: messages={size} first_read_cpu_us={first_read_cpu} first_view_handover_cpu_us={first_handover} first_turn_cpu_us={first_turn} last_request_messages={sent}");
         eprintln!("opencode2 turn cost: messages={size} later_view_handovers_cpu_us={handovers:?}");
+        // The module's (this process's) peak resident memory so far, where the system
+        // reports it; OpenCode runs in its own process.
+        let peak = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find(|line| line.starts_with("VmHWM"))
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        eprintln!("opencode2 turn cost: messages={size} peak_memory {peak}");
         eprintln!("opencode2 turn cost: messages={size} turns={TURNS} cpu_us median={} p95={} min={} max={}",
             at(0.5), at(0.95), sorted[0], sorted[sorted.len() - 1]);
         eprintln!("opencode2 turn cost: messages={size} raw_cpu_us={cpus:?}");
         eprintln!("opencode2 turn cost: messages={size} raw_wall_us={walls:?}");
         rig.running.shutdown().await;
     }
+}
+
+/// A shared server too busy to answer for a while is kept, not replaced: it holds every
+/// head's turn in flight. Here the server is paused while the module asks for it, as every
+/// host operation does first; once it runs again, the same process answers a turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_slow_server_is_kept() {
+    let rig = Rig::start("real-opencode2-slow-server").await;
+    let binding = rig.binding("ses_slow_server");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "first",
+                "model": model(), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let (paused, pid) = rig.running.pause_server().await.expect("a running server");
+    // Asked for while it can't answer, for longer than any quick probe would wait.
+    let asked = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        rig.running.reach_server(),
+    )
+    .await;
+    assert!(
+        matches!(asked, Ok(true)),
+        "the module didn't hand back the paused server: {asked:?}"
+    );
+    drop(paused);
+    assert_eq!(
+        rig.running.server_pid().await,
+        Some(pid),
+        "the paused server was replaced"
+    );
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Second turn.", "send_id": "second"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(rig.running.server_pid().await, Some(pid));
+    rig.running.shutdown().await;
 }
 
 /// A stand-in Astrocyte answering `watermark.get` with whatever `response` holds, wrapped

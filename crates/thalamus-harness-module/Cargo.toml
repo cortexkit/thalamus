@@ -95,6 +95,7 @@ thalamus-high-water = { path = "../thalamus-high-water", features = ["test-suppo
 rusqlite = { workspace = true, features = ["backup"] }
 tracing-subscriber = "0.3"
 thalamus-harness = { path = "../thalamus-harness", features = ["test-support"] }
+thalamus-harness-opencode = { path = "../thalamus-harness-opencode", features = ["test-support"] }
 cortexkit-test-support = "0.1.6"
 tempfile = { workspace = true }
 libc = "0.2"

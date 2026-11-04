@@ -23,7 +23,10 @@ import { renderWithPlan } from "./plan.mjs";
 // its later requests go out as Pi built them, without waiting on the module.
 
 // How long a request waits for its entries to reach the module and for the module's
-// answer. Setup may run first, which the module bounds well inside this.
+// answer. The module may first wait on its compaction provider's Setup answer (10 s) and
+// then on a ride's answer (15 s), each bounded by the module, and maps the session's
+// transcript; the step call gets whatever is left of this. A module test keeps this
+// above the module's own bounds.
 export const STEP_DEADLINE_MS = 30_000;
 
 // Pi's own conversion of a journal entry to the messages it sends, from the executing
@@ -134,7 +137,8 @@ export function createStep({ queue, connection, helpers, clean = libraryClean, n
       // The module maps the session from Pi's journal; the entries it records as the
       // session's must be there first.
       await within(queue.idle(), deadline, now);
-      const answer = await within(connection.step({ at_ms: now() }), deadline, now);
+      const answer = await within(
+        connection.step({ at_ms: now() }, Math.max(1, deadline - now())), deadline, now);
       if (typeof answer?.refused === "string") {
         throw Object.assign(failure(answer.refused), { fromModule: true });
       }

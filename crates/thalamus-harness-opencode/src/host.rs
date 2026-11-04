@@ -62,6 +62,8 @@ const MODULE: &str = "thalamus-harness-opencode";
 const RECORD_PREFIX: &str = "opencode-host-";
 const RECORD_SCHEMA: u32 = 2;
 const STARTUP_LOG_FILE: &str = "server.log";
+/// The previous server's log, kept across one relaunch.
+const PREVIOUS_LOG_FILE: &str = "server.log.previous";
 
 #[derive(Clone)]
 pub struct ServerEndpoint {
@@ -278,6 +280,20 @@ pub struct HostHandle {
     head_folder: Option<PathBuf>,
 }
 
+/// A server paused by [`HostHandle::pause`]; it runs again when this drops.
+#[cfg(all(feature = "test-support", unix))]
+pub struct Paused(identity::ProcessIdentity);
+
+#[cfg(all(feature = "test-support", unix))]
+impl Drop for Paused {
+    fn drop(&mut self) {
+        assert!(
+            matches!(identity::signal_process(&self.0, libc::SIGCONT), Ok(true)),
+            "the paused server could not be resumed"
+        );
+    }
+}
+
 struct OwnedProcess {
     child: identity::OwnedChild,
     record: HostRecord,
@@ -320,6 +336,27 @@ impl HostHandle {
                 .clone()
                 .unwrap_or_else(|| session_directory(&process.record.state_dir)),
         )
+    }
+
+    /// Pause the server process this handle owns until the returned guard drops, so it
+    /// stops answering while staying alive, as a server busy with a large request does.
+    /// `None` when the handle owns no process.
+    #[cfg(all(feature = "test-support", unix))]
+    pub fn pause(&self) -> Option<Paused> {
+        // The server itself, by its verified identity: its supervisor relays no SIGCONT,
+        // so the pair can't go through it.
+        let server = self.process.as_ref()?.record.process.clone();
+        identity::signal_process(&server, libc::SIGSTOP)
+            .ok()?
+            .then_some(Paused(server))
+    }
+
+    /// Whether the server process this handle owns has exited, without reaping it. A
+    /// handle that owns no process (an external server) never reports an exit.
+    pub fn has_exited(&self) -> bool {
+        self.process
+            .as_ref()
+            .is_some_and(|process| !matches!(process.child.peek_exit(), Ok(None)))
     }
 
     /// Waits for termination and removes the inventory only after the owned process is gone.
@@ -1188,12 +1225,18 @@ fn prepare_spawn_mode(
                 }
             }
             private_dir(&config.state_dir)?;
-            for name in [
-                "opencode.json",
-                "bootstrap-system.md",
-                "tui.json",
-                STARTUP_LOG_FILE,
-            ] {
+            // The previous server's log is kept as `server.log.previous`, replacing an older
+            // one: when a server exits on its own, its last output is what says why, and
+            // the relaunch would otherwise erase it.
+            match fs::rename(
+                config.state_dir.join(STARTUP_LOG_FILE),
+                config.state_dir.join(PREVIOUS_LOG_FILE),
+            ) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            for name in ["opencode.json", "bootstrap-system.md", "tui.json"] {
                 match fs::remove_file(config.state_dir.join(name)) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}

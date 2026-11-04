@@ -458,15 +458,19 @@ impl Compaction {
         at_ms: u64,
         entries: &[Entry],
     ) -> Result<(), String> {
+        // The newest messages whose numbers no earlier request recorded: every message
+        // on a session's first request, a few on each one after.
+        let mids: Vec<&str> = entries
+            .iter()
+            .rev()
+            .map(|entry| entry.mid.as_str())
+            .collect();
+        let unrecorded = self
+            .store
+            .unrecorded_run(session_ref, &mids)
+            .map_err(|error| error.to_string())?;
         let mut new = Vec::new();
-        for entry in entries.iter().rev() {
-            if self
-                .store
-                .numbers_recorded(session_ref, &entry.mid)
-                .map_err(|error| error.to_string())?
-            {
-                break;
-            }
+        for entry in entries.iter().rev().take(unrecorded) {
             for part in &entry.parts {
                 if let Some(tag) = part.tag {
                     new.push((tag, entry.mid.clone(), part.id.clone()));

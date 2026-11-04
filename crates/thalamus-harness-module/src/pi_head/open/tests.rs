@@ -2486,17 +2486,18 @@ fn pi_turns_at(
 }
 
 /// The module's process CPU per model step of a Pi head under a compaction provider, at
-/// 1,000 and 150,000 journal entries. Pi appends one turn before each step; the module
-/// then sends the provider the notice for that turn's new entries, as storing them does,
-/// and serves the step. At both sizes the provider's view keeps the newest 500 entries,
-/// and every 50 steps it hands over a new view that cuts back to the newest 500, as a
-/// provider folding a growing session does: so every size renders the same window, and
-/// only the history before the cut differs. 200 measured steps at 1,000 and 150,000
-/// entries and 50 at 500,000, which shows whether what 150,000 adds over 1,000 is
-/// constant or grows with the history; each after 3 warm-up steps; the step that runs Setup, the first step after the first view
-/// applies (which reads the whole transcript once to find where its window starts) and
-/// each handover of a view are reported apart. Prints the median, the 95th percentile
-/// and every step's CPU. Run in release mode with `--nocapture`.
+/// 1,000, 150,000 and 500,000 journal entries. Pi appends one turn before each step and
+/// reports its loop busy, as its extension does; the extension hands the module the
+/// turn's new entries on the batch route, the module sends the provider the notice that
+/// batch starts and serves the step, and Pi reports idle. At every size the provider's
+/// view keeps the newest 500 entries, and every 50 steps it hands over a new view that
+/// cuts back to the newest 500, as a provider folding a growing session does: so every
+/// size renders the same window, and only the history before the cut differs. 200
+/// measured steps per size after 3 warm-up steps, which shows whether what a longer
+/// history adds is constant or grows with it. The step that runs Setup, the first view's
+/// handover, the first step under it and each later handover are reported apart. Prints
+/// the median, the 95th percentile, peak memory and every step's CPU. Run in release mode
+/// with `--nocapture`; `THALAMUS_COST_SIZES` (comma-separated) measures only those sizes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement: run in release mode with --nocapture"]
 async fn pi_step_cost_at_1k_and_150k_entries() {
@@ -2514,8 +2515,8 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
             .collect()
     });
     let sizes: Vec<(usize, usize)> = match &chosen {
-        Some(chosen) => chosen.iter().map(|size| (*size, 50)).collect(),
-        None => vec![(1_000, 200), (150_000, 200), (500_000, 50)],
+        Some(chosen) => chosen.iter().map(|size| (*size, 200)).collect(),
+        None => [1_000, 150_000, 500_000].map(|size| (size, 200)).to_vec(),
     };
     let resident = || {
         std::fs::read_to_string("/proc/self/status")

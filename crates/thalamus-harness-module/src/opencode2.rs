@@ -94,6 +94,31 @@ impl Running {
     pub async fn shutdown(&self) {
         self.host.shutdown().await;
     }
+
+    /// Pause the shared server until the guard drops, and its process identity.
+    #[cfg(test)]
+    pub(crate) async fn pause_server(
+        &self,
+    ) -> Option<(thalamus_harness_opencode::host::Paused, u32)> {
+        let server = self.host.server.lock().await;
+        let server = server.as_ref()?;
+        let pid = server.handle.record()?.process.pid;
+        Some((server.handle.pause()?, pid))
+    }
+
+    /// Ask for the shared server as every host operation does first, starting or
+    /// replacing it as that does.
+    #[cfg(test)]
+    pub(crate) async fn reach_server(&self) -> bool {
+        self.host.client().await.is_ok()
+    }
+
+    /// The shared server's process id, when one runs.
+    #[cfg(test)]
+    pub(crate) async fn server_pid(&self) -> Option<u32> {
+        let server = self.host.server.lock().await;
+        Some(server.as_ref()?.handle.record()?.process.pid)
+    }
 }
 
 /// Start the plugin endpoint and the driver for `host`. The server itself starts when its
@@ -539,14 +564,17 @@ impl Opencode2Host {
     }
 
     /// The running server's client, starting the server first if none runs or the last
-    /// one exited.
+    /// one exited. A server is replaced only once its process has exited: a running one
+    /// may be slow to answer while it builds a large request, and it holds every head's
+    /// turn in flight, so stopping it for being slow would end them all.
     async fn client(&self) -> Result<Arc<Client>, Value> {
         let mut server = self.server.lock().await;
         if let Some(current) = server.as_ref() {
-            if current.client.healthy().await {
+            if !current.handle.has_exited() {
                 return Ok(current.client.clone());
             }
             if let Some(mut gone) = server.take() {
+                tracing::warn!(target: "opencode2", "the OpenCode 2 server exited; starting a new one");
                 let _ = gone.handle.shutdown().await;
             }
             publish_endpoint(&self.server_key(), None);

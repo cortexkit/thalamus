@@ -19,6 +19,12 @@ import { load } from "./vendor/compaction-view/index.mjs";
 const UNDECLARED_CALL_MS = 10 * 60_000;
 const REPLY_MARGIN_MS = 30_000;
 const ROUTE_MS = 10_000;
+// How long a model request waits for the module's step answer. The module may first
+// wait on its compaction provider's Setup answer (10 s) and then on a ride's answer
+// (15 s), each bounded by the module, and maps the session's transcript; giving up
+// sooner would refuse a step the module was still allowed to finish. A module test
+// keeps this above the module's own bounds.
+export const STEP_MS = 30_000;
 export const PRE_USER_DEADLINE_MS = 3_000;
 // Step refusals the module decided and recorded itself.
 const MODULE_REFUSALS = new Set(["compaction_unavailable", "host_relaunch_failed", "max_steps_reached", "output_limit_reached"]);
@@ -204,7 +210,8 @@ export function createThalamus({
     // A request's `at_ms` is when it is rendered, by OpenCode's clock: its reply is
     // stamped later, which is how the module knows the view it was produced under.
     const surface = await call("/oc2/surface",
-      step ? { session_id: sessionID, step: true, at_ms: Date.now() } : { session_id: sessionID });
+      step ? { session_id: sessionID, step: true, at_ms: Date.now() } : { session_id: sessionID },
+      step ? STEP_MS : ROUTE_MS);
     if (surface?.managed !== true) throw failure("thalamus_session_not_hosted");
     if (typeof surface.refused === "string") throw failure(surface.refused);
     const tools = Array.isArray(surface.tools) ? surface.tools.filter((tool) => typeof tool?.name === "string") : [];

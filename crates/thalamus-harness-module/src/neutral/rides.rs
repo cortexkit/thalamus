@@ -101,3 +101,51 @@ fn same_model(a: &ModelRef, b: &ModelRef) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod step_deadline_tests {
+    /// The deadline each host's extension gives the module's step answer, read from its
+    /// source: the extensions ship as JavaScript, so this is where the two sides meet.
+    fn host_deadline_ms(source: &str, name: &str) -> u64 {
+        let line = source
+            .lines()
+            .find(|line| line.contains(&format!("const {name} =")))
+            .unwrap_or_else(|| panic!("{name} not found"));
+        line.split('=')
+            .nth(1)
+            .unwrap()
+            .trim()
+            .trim_end_matches(';')
+            .replace('_', "")
+            .parse()
+            .unwrap()
+    }
+
+    /// A step may wait on the provider's Setup answer and then on a ride's answer, each
+    /// within the module's own bound, and maps the transcript besides. A host that gave up
+    /// sooner would refuse a step the module was still allowed to finish, so each host's
+    /// deadline must exceed both waits with room for the module's own work.
+    #[test]
+    fn hosts_wait_longer_than_a_step_may_take() {
+        let waits = super::super::provider::ANSWER_DEADLINE.as_millis() as u64 + super::DEADLINE_MS;
+        let room = 5_000;
+        for (host, source, name) in [
+            (
+                "OpenCode 2",
+                include_str!("../../../../opencode2-plugin/thalamus/index.mjs"),
+                "STEP_MS",
+            ),
+            (
+                "Pi",
+                include_str!("../../../../pi-extension/thalamus/head/step.mjs"),
+                "STEP_DEADLINE_MS",
+            ),
+        ] {
+            let deadline = host_deadline_ms(source, name);
+            assert!(
+                deadline >= waits + room,
+                "{host}'s step deadline {deadline} ms leaves no room past the module's {waits} ms of provider waits"
+            );
+        }
+    }
+}

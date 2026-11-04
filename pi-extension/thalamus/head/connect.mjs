@@ -212,7 +212,8 @@ export function createHeadConnector({
     routing: (payload, deadline) => routePath("/pi/routing", payload, deadline),
     // Before a model request: the session's compaction runs and the module answers the
     // request's render plan, or a refusal, or nothing for a session that doesn't compact.
-    step: (payload) => routePath("/pi/step", payload),
+    // The module may wait on its provider first, so the caller passes the deadline.
+    step: (payload, deadline) => routePath("/pi/step", payload, deadline),
     // A model request the extension refused; the run ends with the reason.
     stepRefused: (payload) => routePath("/pi/step/refused", payload),
     // The text, checkpoint and cut of the compaction marker the module asked Pi to write.

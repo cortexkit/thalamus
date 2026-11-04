@@ -183,24 +183,27 @@ impl CompactionStore {
         })
     }
 
-    /// Whether message `mid`'s part numbers are recorded.
-    pub fn numbers_recorded(&self, session_ref: &str, mid: &str) -> Result<bool, crate::Error> {
-        Ok(self
-            .0
-            .with_read(|conn| {
-                conn.query_row(
-                    "SELECT 1 FROM runner_part_number WHERE session_ref=?1 AND mid=?2 LIMIT 1",
-                    params![session_ref, mid],
-                    |_| Ok(()),
-                )
-                .optional()
-            })?
-            .is_some())
+    /// How many of `mids`, taken in order, have no part number recorded, up to the first
+    /// that has: one read transaction for the whole walk, however long it is.
+    pub fn unrecorded_run(&self, session_ref: &str, mids: &[&str]) -> Result<usize, crate::Error> {
+        Ok(self.0.with_read(|conn| {
+            let mut recorded = conn.prepare_cached(
+                "SELECT 1 FROM runner_part_number WHERE session_ref=?1 AND mid=?2 LIMIT 1",
+            )?;
+            let mut count = 0;
+            for mid in mids {
+                if recorded.exists(params![session_ref, mid])? {
+                    break;
+                }
+                count += 1;
+            }
+            Ok(count)
+        })?)
     }
 
-    /// Record that each `(number, mid, part)` was shown at `at_ms`. A number whose
-    /// latest part is the same keeps its record; one now given to another part gets a
-    /// new record from `at_ms`.
+    /// Record that each `(number, mid, part)` was shown at `at_ms`, in one transaction. A
+    /// number whose latest part is the same keeps its record; one now given to another
+    /// part gets a new record from `at_ms`.
     pub fn record_numbers(
         &self,
         session_ref: &str,
@@ -209,26 +212,30 @@ impl CompactionStore {
     ) -> Result<(), crate::Error> {
         let at_ms = i64::try_from(at_ms).unwrap_or(i64::MAX);
         self.0.with_conn(|conn| {
-            for (number, mid, part) in numbers {
-                let number = i64::try_from(*number).unwrap_or(i64::MAX);
-                let latest: Option<(String, String)> = conn
-                    .query_row(
-                        "SELECT mid,part FROM runner_part_number \
-                         WHERE session_ref=?1 AND number=?2 ORDER BY since_ms DESC LIMIT 1",
-                        params![session_ref, number],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?;
-                if latest.as_ref() == Some(&(mid.clone(), part.clone())) {
-                    continue;
-                }
-                conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut latest = tx.prepare_cached(
+                    "SELECT mid,part FROM runner_part_number \
+                     WHERE session_ref=?1 AND number=?2 ORDER BY since_ms DESC LIMIT 1",
+                )?;
+                let mut insert = tx.prepare_cached(
                     "INSERT OR IGNORE INTO runner_part_number(session_ref,number,since_ms,mid,part) \
                      VALUES(?1,?2,?3,?4,?5)",
-                    params![session_ref, number, at_ms, mid, part],
                 )?;
+                for (number, mid, part) in numbers {
+                    let number = i64::try_from(*number).unwrap_or(i64::MAX);
+                    let current: Option<(String, String)> = latest
+                        .query_row(params![session_ref, number], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })
+                        .optional()?;
+                    if current.as_ref() == Some(&(mid.clone(), part.clone())) {
+                        continue;
+                    }
+                    insert.execute(params![session_ref, number, at_ms, mid, part])?;
+                }
             }
-            Ok(())
+            tx.commit()
         })?;
         Ok(())
     }
