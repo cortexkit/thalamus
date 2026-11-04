@@ -1275,6 +1275,13 @@ impl Runner {
         // Incomplete transfers do not survive a runner lifetime. Keep their ids
         // as gone so a sender cannot mistake discarded bytes for a resumable upload.
         store.lose_open_uploads()?;
+        // Before anything is served: pages apps cached under older display rules must
+        // not match any more.
+        let raised = store.raise_history_for_display_rules(clock())?;
+        if raised > 0 {
+            tracing::info!(target: "runner", raised, rules = store::display_rules::DISPLAY_RULES,
+                "display rules changed; raised each live session's history version");
+        }
         ledger
             .lock()
             .map_err(|_| "ledger mutex poisoned")?
@@ -1564,14 +1571,31 @@ impl Runner {
             ops::SESSION_READ => self.read(binding, &params).await,
             ops::SESSION_HISTORY => self.history(binding, &params).await,
             HOST_START_EXTENSION => text(self.host_start(binding, &params).await?),
-            ops::SESSION_REFRESH => text(self.refresh(binding, &params).await.inspect_err(
-                |refusal| {
-                    // A refused plan change otherwise leaves no trace here: the owner sees
-                    // only the reply.
-                    tracing::warn!(target: "runner", code = %refusal.code, detail = ?refusal.detail,
-                    generation = ?params.get("generation"), "a plan change was refused");
-                },
-            )?),
+            ops::SESSION_REFRESH => text(
+                self.refresh(binding, &params)
+                    .await
+                    .inspect(|_| {
+                        // Readers and senders take effect when a change is accepted, not
+                        // when it applies, so this is where a reader gains or loses access.
+                        let modules = |list: Option<&Value>| -> Vec<String> {
+                            list.and_then(Value::as_array).into_iter().flatten()
+                                .filter_map(|e| e.as_str().or_else(|| e["module"].as_str()))
+                                .map(str::to_owned).collect()
+                        };
+                        let plan = params.get("plan");
+                        tracing::info!(target: "runner", session = ?binding.session_ref().ok(),
+                        generation = ?params.get("generation"),
+                        readers = ?modules(plan.and_then(|p| p.get("readers"))),
+                        senders = ?modules(plan.and_then(|p| p.get("senders"))),
+                        "a plan change was accepted");
+                    })
+                    .inspect_err(|refusal| {
+                        // A refused plan change otherwise leaves no trace here: the owner
+                        // sees only the reply.
+                        tracing::warn!(target: "runner", code = %refusal.code, detail = ?refusal.detail,
+                        generation = ?params.get("generation"), "a plan change was refused");
+                    })?,
+            ),
             ops::SESSION_REFRESH_POLICY => text(self.refresh_policy(binding, &params).await?),
             ops::SESSION_FLUSH_PREFIX => text(self.flush_prefix(binding, &params).await?),
             // Subscriptions stream; the wire serves them through `subscribe`.
