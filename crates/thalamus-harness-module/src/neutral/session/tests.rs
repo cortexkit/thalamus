@@ -131,6 +131,45 @@ fn mids(plan: &super::StepPlan) -> Vec<String> {
         .collect()
 }
 
+/// A send's `part_tag` slot renders the number the next request shows for the part: a
+/// view handed over and not yet applied counts, so a part it drops shows no number, and
+/// nothing stored changes.
+#[tokio::test]
+async fn the_next_request_shows_the_numbers_of_the_parts_its_view_keeps() {
+    let (_dir, compaction) = compaction();
+    let all = compaction
+        .next_shown("s1", &facts(), &entries())
+        .await
+        .unwrap();
+    assert_eq!(all.get(&("u1".into(), "q1".into())), Some(&1));
+    assert_eq!(all.get(&("u2".into(), "q2".into())), Some(&3));
+    compaction
+        .serve(
+            "s1",
+            &facts(),
+            "session.apply_view",
+            json!({"view": drop_first_question(3)}),
+            || Ok(entries()),
+        )
+        .await
+        .unwrap();
+    let kept = compaction
+        .next_shown("s1", &facts(), &entries())
+        .await
+        .unwrap();
+    assert_eq!(
+        kept.get(&("u1".into(), "q1".into())),
+        None,
+        "the view drops it"
+    );
+    assert_eq!(kept.get(&("a1".into(), "r1".into())), Some(&2));
+    assert_eq!(kept.get(&("u2".into(), "q2".into())), Some(&3));
+    assert!(
+        compaction.load("s1").unwrap().views.pending.is_some(),
+        "working out the numbers applies nothing"
+    );
+}
+
 #[tokio::test]
 async fn setup_comes_before_the_first_step_and_a_write_then_sends_its_notice() {
     let (_dir, compaction) = compaction();
@@ -158,6 +197,11 @@ async fn setup_comes_before_the_first_step_and_a_write_then_sends_its_notice() {
     let notices = provider.calls("compaction.notice");
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0]["seq"], 1);
+    assert!(
+        notices[0]["conditions"].get("last_prompt_tokens").is_none(),
+        "no request has reported a prompt yet: {}",
+        notices[0]
+    );
     assert_eq!(notices[0]["newest"]["mid"], "u2");
     assert_eq!(notices[0]["entries"].as_array().unwrap().len(), 3);
 }
@@ -263,9 +307,11 @@ async fn a_notice_in_flight_when_the_process_stopped_goes_again_with_its_events(
         let mut stored = store.load("s1").unwrap();
         stored.setup.ready = true;
         stored.outbox.changed_from(2);
-        let _ = stored
-            .outbox
-            .next(&entries(), None, super::Facts::conditions(&facts()));
+        let _ = stored.outbox.next(
+            &entries(),
+            None,
+            super::Facts::conditions(&facts(), &entries()),
+        );
         assert!(stored.outbox.in_flight);
         store.save("s1", &stored).unwrap();
     }
@@ -326,4 +372,42 @@ async fn each_reply_is_attributed_the_view_its_request_was_rendered_under() {
     let attributed = compaction.generated_under("s1", &replies).await.unwrap();
     assert_eq!(attributed["viewed"].version, 2, "an attribution is kept");
     assert!(!attributed.contains_key("unviewed"));
+}
+
+/// A notice and a ride carry the prompt size the newest request reported: the newest
+/// assistant entry that carries one. Without it the provider can't tell how full the
+/// window is.
+#[tokio::test]
+async fn notices_and_rides_carry_the_newest_reported_prompt_size() {
+    let (_dir, compaction) = compaction();
+    let messages = vec![
+        json!({"info": {"id": "u1", "role": "user", "time": {"created": 1}},
+               "parts": [{"id": "q1", "type": "text", "text": "hello"}]}),
+        json!({"info": {"id": "a1", "role": "assistant", "time": {"created": 2}, "finish": "stop",
+                        "tokens": {"input": 100, "output": 5, "cache": {"read": 900, "write": 50}}},
+               "parts": [{"id": "r1", "type": "text", "text": "hi"}]}),
+        json!({"info": {"id": "u2", "role": "user", "time": {"created": 3}},
+               "parts": [{"id": "q2", "type": "text", "text": "again"}]}),
+    ];
+    let mut entries = opencode1::entries(&messages, 1, &Known::default()).unwrap();
+    number(0, &mut entries);
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.notice", vec![json!({"answer": "received"})])
+        .answer("compaction.ride", vec![json!({"answer": "nothing"})]);
+    let model = opus();
+    let mut before = warm(&model);
+    before.request_tokens = 170_000;
+    compaction
+        .before_step("s1", &facts(), &provider, &before, &entries, 0)
+        .await
+        .unwrap();
+    compaction
+        .wrote("s1", &facts(), &provider, &entries, None, 600_100)
+        .await
+        .unwrap();
+    let ride = &provider.calls("compaction.ride")[0];
+    assert_eq!(ride["conditions"]["last_prompt_tokens"], 1050, "{ride}");
+    let notice = &provider.calls("compaction.notice")[0];
+    assert_eq!(notice["conditions"]["last_prompt_tokens"], 1050, "{notice}");
 }

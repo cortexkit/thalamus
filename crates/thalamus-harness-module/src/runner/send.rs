@@ -525,6 +525,13 @@ impl Runner {
 
     pub(super) async fn send(&self, binding: &Binding, params: Value) -> Result<Value, Refusal> {
         let session_ref = binding.session_ref()?;
+        // A template's `part_tag` slots render the numbers the session's next request
+        // shows. Working them out reads the host's transcript, so it happens before the
+        // session's lock is taken, and only for a send that names a template.
+        let numbering = match params.get("template").filter(|value| !value.is_null()) {
+            Some(_) => self.next_shown_numbers(&session_ref).await,
+            None => Ok(None),
+        };
         let send_gate = self.send_gate(&session_ref).await;
         let mut _guard = Some(self.lock(&session_ref).await);
         let object = params.as_object().cloned().unwrap_or_default();
@@ -558,7 +565,7 @@ impl Runner {
         }
         let mut prepared =
             delivery::prepare(binding, record.as_ref(), &request, self.mode, || {
-                self.shown_numbering(&session_ref, record.as_ref())
+                numbering.clone()
             })?;
         if record
             .as_ref()
@@ -566,7 +573,7 @@ impl Runner {
         {
             record = self.awaken_guarded(&session_ref, &mut _guard).await?;
             prepared = delivery::prepare(binding, record.as_ref(), &request, self.mode, || {
-                self.shown_numbering(&session_ref, record.as_ref())
+                numbering.clone()
             })?;
         }
         let (prompt, delivery, ordered) = prepared;
@@ -1151,6 +1158,7 @@ impl Runner {
             render_tags: false,
             ended_reason: None,
             relaunch_failure: None,
+            tool_result_step: None,
             incarnation: super::new_incarnation(),
             head: head.is_some(),
             awaiting_adopt: head.is_some(),

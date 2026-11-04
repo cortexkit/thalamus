@@ -12,7 +12,7 @@
 //! So each operation loads the state, decides, releases the lock, calls, and takes the
 //! lock again to record the answer.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use cortexkit_role_compaction::notice::{Conditions, Event};
@@ -98,13 +98,25 @@ impl Facts {
         super::setup::rules(&self.model)
     }
 
-    fn conditions(&self) -> Conditions {
-        Conditions::new(
+    /// The session's conditions for a notice or ride over `entries`, its numbered
+    /// entries. `last_prompt_tokens` is the prompt size of the newest request whose
+    /// provider reported one: the reported prompt of the newest assistant entry that
+    /// carries it. It is how the provider measures how full the window is.
+    fn conditions(&self, entries: &[Entry]) -> Conditions {
+        let conditions = Conditions::new(
             self.model.clone(),
             self.context_window,
             self.output_reserve,
             self.rules(),
-        )
+        );
+        match entries
+            .iter()
+            .rev()
+            .find_map(|entry| entry.usage.as_ref()?.prompt_tokens)
+        {
+            Some(tokens) => conditions.with_last_prompt_tokens(tokens),
+            None => conditions,
+        }
     }
 
     fn setup_session(&self) -> Session<'_> {
@@ -227,6 +239,9 @@ impl Compaction {
                 // Everything the provider was told before it lost the session is told
                 // again by the next notice.
                 stored.outbox.sent_newest = None;
+                // A notice still in flight then tells only part of it, so its answer
+                // doesn't count as telling the provider anything.
+                stored.outbox.sending_newest = None;
                 stored.outbox.wrote();
             }
             SetupOutcome::Refused(refusal) => {
@@ -504,7 +519,10 @@ impl Compaction {
                     return Ok(());
                 }
                 let applied = stored.views.applied_name();
-                let Some(notice) = stored.outbox.next(entries, applied, facts.conditions()) else {
+                let Some(notice) = stored
+                    .outbox
+                    .next(entries, applied, facts.conditions(entries))
+                else {
                     return Ok(());
                 };
                 self.save(session_ref, &stored)?;
@@ -578,8 +596,11 @@ impl Compaction {
         let ride = super::rides::ride(before);
         let ridden = match &ride {
             Some(ride) => {
-                let mut request =
-                    RideRequest::new(ride.causes.clone(), ride.deadline_ms, facts.conditions());
+                let mut request = RideRequest::new(
+                    ride.causes.clone(),
+                    ride.deadline_ms,
+                    facts.conditions(entries),
+                );
                 if let Some(applied) = applied {
                     request = request.with_applied_view(applied);
                 }
@@ -637,6 +658,37 @@ impl Compaction {
             view_version,
             managed,
         })
+    }
+
+    /// The part numbers the session's next model request shows, by message id and part
+    /// id: the plan of the view that request renders from (a pending view that still
+    /// fits, else the applied one) over `entries`, the session's numbered entries on its
+    /// active path. Nothing stored changes.
+    pub async fn next_shown(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        entries: &[Entry],
+    ) -> Result<BTreeMap<(String, String), u64>, String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut views = self.load(session_ref)?.views;
+        views.at_step_boundary(entries, &facts.rules());
+        let mut plan = super::plan::host_plan(entries, views.applied.as_ref(), 0)
+            .or_else(|_| super::plan::host_plan(entries, None, 0))
+            .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?;
+        if let Some(moved) = &views.moved {
+            plan.last_tag = last_number_after(entries, moved);
+        }
+        let shown = plan.shown(entries);
+        Ok(entries
+            .iter()
+            .flat_map(|entry| {
+                entry.parts.iter().filter_map(|part| {
+                    let tag = part.tag.filter(|tag| shown.contains(*tag))?;
+                    Some(((entry.mid.clone(), part.id.clone()), tag))
+                })
+            })
+            .collect())
     }
 
     /// How the session's parts are numbered when it moved here from another host.

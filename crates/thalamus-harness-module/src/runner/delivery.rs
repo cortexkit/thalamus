@@ -218,18 +218,6 @@ pub(super) fn prepare(
     Ok((text, legacy.into(), ordered))
 }
 
-impl Runner {
-    /// The numbers the session's next model request shows its parts under. `None`
-    /// while the session has no compaction provider rendering numbers.
-    pub(super) fn shown_numbering(
-        &self,
-        _session_ref: &str,
-        _session: Option<&SessionRecord>,
-    ) -> Result<Option<Arc<dyn PartNumbers>>, Refusal> {
-        Ok(None)
-    }
-}
-
 /// The first mode of the send's list possible at this boundary. `tool_due` says a tool
 /// result is about to be sent for the first time; `tool_result` lands at the model
 /// step that sends it, never here.

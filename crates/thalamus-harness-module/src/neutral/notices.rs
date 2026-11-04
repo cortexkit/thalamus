@@ -28,9 +28,17 @@ pub struct Outbox {
     /// Something changed that no notice has carried yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dirty: bool,
-    /// The newest entry the provider was last told about.
+    /// The newest entry the provider was last told about: set when it answers a notice
+    /// `received`, never when the notice is only sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_newest: Option<Cursor>,
+    /// The newest entry the notice in flight carries, which becomes `sent_newest` once
+    /// the provider answers it `received`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sending_newest: Option<Cursor>,
+    /// The `changed_from` the notice in flight reports, restored if it isn't received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sending_changed_from: Option<u64>,
     /// The lowest ordinal a revert, branch switch or host edit changed since the last
     /// notice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,18 +119,21 @@ impl Outbox {
             carried.clear();
         }
         let mut events = Vec::new();
-        if let Some(from) = self.changed_from.take() {
+        self.sending_changed_from = self.changed_from.take();
+        if let Some(from) = self.sending_changed_from {
             events.push(Event::TranscriptChanged { from_ordinal: from });
         }
-        events.append(&mut self.events);
+        // `sending` keeps only the queued events: a lost notice's reported change comes
+        // back through `changed_from`, so it isn't reported twice.
+        self.sending = std::mem::take(&mut self.events);
+        events.extend(self.sending.iter().cloned());
         self.seq += 1;
         self.in_flight = true;
         self.dirty = false;
         let newest = entries
             .last()
             .map(|entry| Cursor::new(entry.ordinal, entry.mid.clone(), entry.digest.clone()));
-        self.sent_newest = newest.clone();
-        self.sending = events.clone();
+        self.sending_newest = newest.clone();
         let mut notice = NoticeRequest::new(self.seq, conditions)
             .with_events(events)
             .with_entries(carried);
@@ -139,17 +150,20 @@ impl Outbox {
     pub fn answered(&mut self, answer: Option<NoticeAnswer>) -> After {
         self.in_flight = false;
         let sending = std::mem::take(&mut self.sending);
+        let sending_newest = self.sending_newest.take();
+        let sending_changed_from = self.sending_changed_from.take();
         match answer {
-            Some(NoticeAnswer::Received) => {}
+            Some(NoticeAnswer::Received) => self.sent_newest = sending_newest,
             // A provider that lost the session, a call that failed, or an answer this
-            // runner doesn't know: the provider may not have seen these events, so they
-            // go with the next notice.
+            // runner doesn't know: the provider may not have seen this notice, so its
+            // events, its entries and its reported change all go with the next one.
             _ => {
                 let later = std::mem::replace(&mut self.events, sending);
                 self.events.extend(later);
-                if !self.events.is_empty() {
-                    self.dirty = true;
+                if let Some(from) = sending_changed_from {
+                    self.changed_from = Some(self.changed_from.map_or(from, |at| at.min(from)));
                 }
+                self.dirty = true;
             }
         }
         match answer {

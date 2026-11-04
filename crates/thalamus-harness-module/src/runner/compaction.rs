@@ -351,6 +351,31 @@ impl Runner {
         Ok(rows[start..end].to_vec())
     }
 
+    /// The part numbers the session's next model request shows, for a send's `part_tag`
+    /// template slots; `None` for a session whose plan names no compaction provider,
+    /// whose requests show no numbers.
+    pub(super) async fn next_shown_numbers(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<Arc<dyn super::delivery::PartNumbers>>, Refusal> {
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(None);
+        };
+        let Some(facts) = self.compaction_facts(&session).await? else {
+            return Ok(None);
+        };
+        let Some(compaction) = self.compaction() else {
+            return Ok(None);
+        };
+        let entries = self.compaction_entries(session_ref, &session).await?;
+        let shown = compaction
+            .sessions
+            .next_shown(session_ref, &facts, &entries)
+            .await
+            .map_err(unavailable)?;
+        Ok(Some(Arc::new(ShownParts(shown))))
+    }
+
     /// Before a model request of the session: Setup when its provider doesn't manage
     /// it yet, a ride when the request rewrites the cache anyway or wouldn't fit, then
     /// the plan the request renders. `surface` digests the request's system text and
@@ -673,5 +698,14 @@ mod notice_tests {
         assert_eq!(notices["owner_template"].template.as_deref(), Some("wake"));
         assert_eq!(notices["reminder"].sender, "magic-context");
         assert_eq!(notices["reminder"].template, None);
+    }
+}
+
+/// The part numbers a request shows, by message id and part id.
+struct ShownParts(BTreeMap<(String, String), u64>);
+
+impl super::delivery::PartNumbers for ShownParts {
+    fn number_of(&self, mid: &str, part: &str) -> Option<u64> {
+        self.0.get(&(mid.to_owned(), part.to_owned())).copied()
     }
 }

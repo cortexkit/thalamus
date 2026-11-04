@@ -142,3 +142,56 @@ fn events_a_failed_or_lost_notice_carried_go_with_the_next_one_without_a_retry_l
     );
     assert_eq!(outbox.events.len(), 2, "kept for the notice after Setup");
 }
+
+#[test]
+fn entries_a_failed_or_unknown_notice_carried_go_with_the_next_one() {
+    for setup_required in [false, true] {
+        let answer = || setup_required.then_some(NoticeAnswer::SetupRequired);
+        let mut outbox = Outbox::default();
+        outbox.wrote();
+        let first = outbox.next(&entries(5, "x"), None, conditions()).unwrap();
+        assert_eq!(ordinals(&first), vec![1, 2, 3, 4, 5]);
+        assert_eq!(outbox.answered(Some(NoticeAnswer::Received)), After::Idle);
+        // Entries 6 to 8 go out, and the notice fails or isn't taken.
+        outbox.wrote();
+        let lost = outbox.next(&entries(8, "x"), None, conditions()).unwrap();
+        assert_eq!(ordinals(&lost), vec![6, 7, 8]);
+        outbox.answered(answer());
+        assert!(
+            outbox.dirty,
+            "a notice that wasn't received leaves the outbox owing it"
+        );
+        // The next notice carries them again, with what was written since.
+        let next = outbox.next(&entries(9, "x"), None, conditions()).unwrap();
+        assert_eq!(
+            ordinals(&next),
+            vec![6, 7, 8, 9],
+            "setup_required: {setup_required}"
+        );
+        assert_eq!(outbox.answered(Some(NoticeAnswer::Received)), After::Idle);
+        outbox.wrote();
+        let after = outbox.next(&entries(10, "x"), None, conditions()).unwrap();
+        assert_eq!(ordinals(&after), vec![10]);
+    }
+}
+
+#[test]
+fn a_revert_reported_by_a_lost_notice_is_reported_again() {
+    let mut outbox = Outbox::default();
+    outbox.wrote();
+    outbox.next(&entries(5, "x"), None, conditions()).unwrap();
+    outbox.answered(Some(NoticeAnswer::Received));
+    outbox.changed_from(3);
+    let lost = outbox.next(&entries(4, "x"), None, conditions()).unwrap();
+    assert_eq!(
+        lost.events,
+        vec![Event::TranscriptChanged { from_ordinal: 3 }]
+    );
+    outbox.answered(None);
+    let again = outbox.next(&entries(4, "x"), None, conditions()).unwrap();
+    assert_eq!(
+        again.events,
+        vec![Event::TranscriptChanged { from_ordinal: 3 }]
+    );
+    assert_eq!(ordinals(&again), vec![3, 4]);
+}

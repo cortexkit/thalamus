@@ -67,14 +67,22 @@ pub async fn setup(route: &dyn Route, request: &SetupRequest) -> SetupOutcome {
 pub async fn notice(route: &dyn Route, request: &NoticeRequest) -> Option<NoticeAnswer> {
     match answer::<NoticeAnswer>(route, ops::COMPACTION_NOTICE, request, ANSWER_DEADLINE).await {
         Ok(answer @ (NoticeAnswer::Received | NoticeAnswer::SetupRequired)) => Some(answer),
-        // An answer this runner doesn't know counts as none, so the notice's events go
-        // again with the next one.
-        Ok(_) => None,
+        // An answer this runner doesn't know counts as none, so the notice goes again
+        // with the next one.
+        Ok(other) => {
+            tracing::warn!(target: "runner", seq = request.seq, answer = ?other,
+                "a compaction notice got an answer this runner doesn't know; it goes again with the next one");
+            None
+        }
         // A provider that holds no Setup for the session says so as a refusal too.
         Err(CallError::Refused(refusal)) if refusal.code == codes::UNKNOWN_SESSION => {
             Some(NoticeAnswer::SetupRequired)
         }
-        Err(_) => None,
+        Err(error) => {
+            tracing::warn!(target: "runner", seq = request.seq, error = ?error,
+                "a compaction notice failed; it goes again with the next one");
+            None
+        }
     }
 }
 
