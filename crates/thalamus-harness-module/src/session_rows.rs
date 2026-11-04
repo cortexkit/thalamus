@@ -15,6 +15,14 @@
 //! `ck-thalamus-harness session-rows --attach <file> --session <id> [--head]` reads the
 //! server's address and password from its owner-only attach file
 //! (`opencode2-attach.json` in the module's data folder), so the module must be running.
+//!
+//! `ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]`
+//! reads a Pi session's journal read-only instead, best a stopped copy, and lists its
+//! active branch from the root to the leaf as `{"id", "kind", "number", "compaction"}`:
+//! `kind` is the journal entry's `type`, and only message, custom message and branch
+//! summary entries are numbered. With `--head` it prints the newest entry's cursor and
+//! the model of the branch's newest model change, with that model's provider rules; a
+//! journal holds no context window, which the head reports when it attaches.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -28,14 +36,24 @@ pub const SUBCOMMAND: &str = "session-rows";
 const PAGE: u32 = 200;
 
 #[derive(Debug, PartialEq, Eq)]
+enum Source {
+    /// The module's OpenCode 2 server, through its attach file.
+    Server(PathBuf),
+    /// A Pi session's journal file.
+    PiJournal(PathBuf),
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct Args {
-    attach: PathBuf,
+    source: Source,
     session: String,
     head: bool,
 }
 
 fn parse(args: Vec<OsString>) -> Result<Args, String> {
     let mut attach = None;
+    let mut file = None;
+    let mut harness: Option<String> = None;
     let mut session = None;
     let mut head = false;
     let mut args = args.into_iter();
@@ -49,6 +67,16 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
             Some("--attach") if attach.is_none() => {
                 attach = Some(PathBuf::from(value("--attach", &mut args)?))
             }
+            Some("--file") if file.is_none() => {
+                file = Some(PathBuf::from(value("--file", &mut args)?))
+            }
+            Some("--harness") if harness.is_none() => {
+                harness = Some(
+                    value("--harness", &mut args)?
+                        .into_string()
+                        .map_err(|_| "--harness must be text")?,
+                )
+            }
             Some("--session") if session.is_none() => {
                 session = Some(
                     value("--session", &mut args)?
@@ -60,11 +88,90 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
             _ => return Err(format!("unknown argument: {}", arg.to_string_lossy())),
         }
     }
+    let source = match (harness.as_deref(), attach, file) {
+        (None | Some(crate::opencode2::HARNESS), Some(attach), None) => Source::Server(attach),
+        (Some("pi"), None, Some(file)) => Source::PiJournal(file),
+        (Some("pi"), _, _) => {
+            return Err("--harness pi reads --file <journal>, not --attach".into())
+        }
+        (None | Some(crate::opencode2::HARNESS), _, _) => {
+            return Err("--attach <file> is required, without --file".into())
+        }
+        (Some(other), _, _) => return Err(format!("unknown harness: {other}")),
+    };
     Ok(Args {
-        attach: attach.ok_or("--attach <file> is required")?,
+        source,
         session: session.ok_or("--session <id> is required")?,
         head,
     })
+}
+
+/// The list's line for each of a Pi branch's `rows`, root to leaf: message, custom
+/// message and branch summary entries are numbered from 1 in order, by the rule the
+/// runner stores a Pi head's entries with.
+fn pi_lines(rows: &[Value]) -> Vec<Value> {
+    let mut number = 0u64;
+    rows.iter()
+        .map(|row| {
+            let mut line = json!({"id": row["id"], "kind": row["type"]});
+            if matches!(
+                row["type"].as_str(),
+                Some("message" | "custom_message" | "branch_summary")
+            ) {
+                number += 1;
+                line["number"] = json!(number);
+            }
+            if row["type"] == "compaction" {
+                line["compaction"] = json!(true);
+            }
+            line
+        })
+        .collect()
+}
+
+/// The `--head` line for a Pi branch's `rows`, root to leaf: the cursor of its newest
+/// entry, mapped and numbered as the runner maps a session no module has sent to yet,
+/// and the model of its newest model change with that model's provider rules.
+fn pi_head(rows: &[Value]) -> Result<Value, String> {
+    let mut entries = crate::neutral::pi::entries(rows, 1, &crate::neutral::Known::default())
+        .map_err(|unreadable| {
+            format!(
+                "entry {} can't be read as an entry: {}",
+                unreadable.message, unreadable.reason
+            )
+        })?;
+    crate::neutral::number_session(&mut entries, None);
+    let newest = entries.last().map(|entry| {
+        cortexkit_role_compaction::read::Cursor::new(
+            entry.ordinal,
+            entry.mid.clone(),
+            entry.digest.clone(),
+        )
+    });
+    let model = rows
+        .iter()
+        .rev()
+        .find(|row| row["type"] == "model_change")
+        .and_then(|row| {
+            Some(cortexkit_role_compaction::setup::ModelRef::new(
+                row["provider"].as_str()?,
+                row["modelId"].as_str()?,
+            ))
+        });
+    Ok(json!({
+        "rules": model.as_ref().map(crate::neutral::setup::rules),
+        "model": model,
+        "newest": newest,
+    }))
+}
+
+/// A Pi session's active branch, root to leaf, read from its journal `file`.
+fn pi_rows(file: &std::path::Path, session: &str) -> Result<Vec<Value>, String> {
+    let rows = crate::runner::store::harness_content::pi_journal(file, session).transcript()?;
+    if rows.is_empty() {
+        return Err(format!("{} holds no entries", file.display()));
+    }
+    Ok(rows)
 }
 
 /// The list's line for each of `rows`, oldest first: entries are numbered from 1 in
@@ -142,10 +249,9 @@ fn head(info: &Value, models: &[Value], rows: &[Value]) -> Result<Value, String>
     }))
 }
 
-fn client(args: &Args) -> Result<Client, String> {
+fn client(attach: &std::path::Path) -> Result<Client, String> {
     let attach: Value = serde_json::from_slice(
-        &std::fs::read(&args.attach)
-            .map_err(|error| format!("reading the attach file: {error}"))?,
+        &std::fs::read(attach).map_err(|error| format!("reading the attach file: {error}"))?,
     )
     .map_err(|error| format!("the attach file is not JSON: {error}"))?;
     let endpoint = ServerEndpoint {
@@ -162,7 +268,18 @@ fn client(args: &Args) -> Result<Client, String> {
 }
 
 async fn read(args: &Args) -> Result<Vec<Value>, String> {
-    let client = client(args)?;
+    let attach = match &args.source {
+        Source::Server(attach) => attach,
+        Source::PiJournal(file) => {
+            let rows = pi_rows(file, &args.session)?;
+            return if args.head {
+                Ok(vec![pi_head(&rows)?])
+            } else {
+                Ok(pi_lines(&rows))
+            };
+        }
+    };
+    let client = client(attach)?;
     let rows = rows(&client, &args.session).await?;
     if args.head {
         let info = client
@@ -294,14 +411,72 @@ mod tests {
         assert_eq!(
             parse(&["--attach", "a.json", "--session", "ses_1", "--head"]).unwrap(),
             Args {
-                attach: "a.json".into(),
+                source: Source::Server("a.json".into()),
                 session: "ses_1".into(),
                 head: true,
+            }
+        );
+        assert_eq!(
+            parse(&["--harness", "pi", "--file", "s.jsonl", "--session", "p1"]).unwrap(),
+            Args {
+                source: Source::PiJournal("s.jsonl".into()),
+                session: "p1".into(),
+                head: false,
             }
         );
         assert!(parse(&["--attach", "a.json"]).is_err());
         assert!(parse(&["--attach", "a.json", "--session", "s", "--bad"]).is_err());
         assert!(parse(&["--attach", "a", "--attach", "b", "--session", "s"]).is_err());
         assert!(parse(&["--session"]).is_err());
+        assert!(parse(&["--harness", "pi", "--attach", "a", "--session", "s"]).is_err());
+        assert!(parse(&["--file", "s.jsonl", "--session", "s"]).is_err());
+        assert!(parse(&["--harness", "codex", "--file", "f", "--session", "s"]).is_err());
+    }
+
+    /// A Pi journal's active branch is listed root to leaf: every entry with its kind,
+    /// messages, custom messages and branch summaries numbered, an abandoned branch left
+    /// out, and the head names the newest entry and the newest model change's model.
+    #[test]
+    fn a_pi_journal_lists_its_active_branch_with_kinds_and_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("session.jsonl");
+        let at = "2026-11-04T10:00:00.000Z";
+        let rows = [
+            json!({"type": "session", "version": 3, "id": "p1", "timestamp": at, "cwd": "/w"}),
+            json!({"type": "model_change", "id": "m1", "parentId": null, "timestamp": at,
+                "provider": "anthropic", "modelId": "claude-opus-5-5"}),
+            json!({"type": "message", "id": "s1", "parentId": "m1", "timestamp": at,
+                "message": {"role": "system", "content": "system"}}),
+            json!({"type": "message", "id": "u1", "parentId": "s1", "timestamp": at,
+                "message": {"role": "user", "content": "one", "timestamp": 1}}),
+            json!({"type": "message", "id": "x1", "parentId": "u1", "timestamp": at,
+                "message": {"role": "user", "content": "abandoned", "timestamp": 1}}),
+            json!({"type": "message", "id": "a1", "parentId": "u1", "timestamp": at,
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "two"}],
+                    "stopReason": "stop", "timestamp": 2}}),
+            json!({"type": "compaction", "id": "c1", "parentId": "a1", "timestamp": at,
+                "summary": "s", "firstKeptEntryId": "a1", "tokensBefore": 0}),
+            json!({"type": "custom_message", "id": "n1", "parentId": "c1", "timestamp": at,
+                "customType": "cortexkit:note", "content": "note", "display": true}),
+        ];
+        let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        std::fs::write(&file, text).unwrap();
+        let rows = pi_rows(&file, "p1").unwrap();
+        assert_eq!(
+            pi_lines(&rows),
+            [
+                json!({"id": "m1", "kind": "model_change"}),
+                json!({"id": "s1", "kind": "message", "number": 1}),
+                json!({"id": "u1", "kind": "message", "number": 2}),
+                json!({"id": "a1", "kind": "message", "number": 3}),
+                json!({"id": "c1", "kind": "compaction", "compaction": true}),
+                json!({"id": "n1", "kind": "custom_message", "number": 4}),
+            ]
+        );
+        let head = pi_head(&rows).unwrap();
+        assert_eq!(head["newest"]["ordinal"], 4, "{head}");
+        assert_eq!(head["newest"]["mid"], "n1", "{head}");
+        assert_eq!(head["model"]["provider"], "anthropic", "{head}");
+        assert!(head["rules"].is_object(), "{head}");
     }
 }

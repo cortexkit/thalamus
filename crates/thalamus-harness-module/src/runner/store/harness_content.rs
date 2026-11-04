@@ -317,6 +317,13 @@ struct PiJournal {
     journal: Mutex<thalamus_harness_pi::content::Journal>,
 }
 
+/// A reader of Pi session `session`'s journal `file`, as the runner reads a Pi head's.
+pub(crate) fn pi_journal(file: &std::path::Path, session: &str) -> Arc<dyn HarnessContent> {
+    Arc::new(PiJournal {
+        journal: Mutex::new(thalamus_harness_pi::content::Journal::new(file, session)),
+    })
+}
+
 /// OpenCode 2: messages as the module's shared server serves them over HTTP, which decodes
 /// its tables (rows, parts and stored media) the way its own readers do. Reads run on a
 /// short-lived thread with its own runtime, because a store read can run on any thread.
