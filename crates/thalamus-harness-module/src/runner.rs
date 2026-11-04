@@ -922,11 +922,17 @@ pub(crate) struct SessionRecord {
     /// moves in again, so a reader's cached pages from before never bind to it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub incarnation: String,
-    /// Why the session ended for good. Set only when re-admitting its OpenCode host
-    /// fails in a way a retry can't fix, or its history can no longer be read; a
-    /// transient failure such as a startup timeout leaves it unset, and recovery retries.
+    /// Why the session ended for good: its host no longer holds it, or its history can
+    /// no longer be read. A failed relaunch never sets it (see `relaunch_failure`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_reason: Option<String>,
+    /// Why the last relaunch of this session's host failed in a way retrying the same
+    /// launch can't fix. llm-runner never lets a runner end a session for a failed
+    /// relaunch: the host stays parked, each later send tries the relaunch again, and a
+    /// send whose relaunch still fails ends its run `error` with `host_relaunch_failed`
+    /// before any model request. A relaunch that succeeds clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relaunch_failure: Option<String>,
     /// A head started by `harness.host_start`: a person drives it through `opencode
     /// attach`, so its host is never parked for being idle.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

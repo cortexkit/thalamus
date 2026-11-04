@@ -1824,7 +1824,10 @@ async fn stale_recovery_plan_stops_the_host_and_removes_its_inventory() {
             Ok(serde_json::from_str(&raw).unwrap())
         })
         .unwrap();
-    assert_eq!(record["ended_reason"], "plan_stale");
+    // A runner never ends a session for a failed relaunch: it stays, parked, and its
+    // next run ends `host_relaunch_failed` unless a relaunch then succeeds.
+    assert_eq!(record["ended_reason"], Value::Null);
+    assert_eq!(record["relaunch_failure"], "plan_stale");
     assert!(manager.slot(&key).await.lock().await.is_none());
     assert_eq!(fs::read_dir(root.0.join("hosts")).unwrap().count(), 0);
     assert!(

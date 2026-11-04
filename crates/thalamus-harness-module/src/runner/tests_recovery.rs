@@ -90,20 +90,38 @@ async fn admitted_and_send_recorded_sends_are_recovered() {
         if point == "PlanStale" {
             assert_eq!(recovered[0].state, "interrupted");
             assert_eq!(recovered[0].reason.as_deref(), Some("runner_crash"));
-            assert_eq!(
-                f.runner
-                    .session(&key)
-                    .unwrap()
-                    .unwrap()
-                    .ended_reason
-                    .as_deref(),
-                Some("plan_stale")
-            );
+            // A runner never ends a session for a failed relaunch (llm-runner): the
+            // session stays, parked, with the reason recorded.
+            let session = f.runner.session(&key).unwrap().unwrap();
+            assert_eq!(session.ended_reason, None);
+            assert_eq!(session.relaunch_failure.as_deref(), Some("plan_stale"));
+            assert!(session.parked);
             assert_eq!(
                 f.host.session(|s| s.rows.len()),
                 0,
                 "a refused re-admission sent the prompt"
             );
+            // The next send tries the relaunch again; it still fails, so that send's
+            // run ends `error` with `host_relaunch_failed`, and nothing reaches the host.
+            let reply = f
+                .call(&owner(), "session.send", send("again", "again"))
+                .await
+                .unwrap();
+            let run_id = reply["run_id"].as_str().unwrap().to_owned();
+            let run: RunRecord = f
+                .runner
+                .store
+                .read(&key, |tx| tx.run(&run_id))
+                .unwrap()
+                .unwrap();
+            assert_eq!(run.state, "error");
+            assert_eq!(
+                run.error.as_ref().unwrap()["class"],
+                cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED
+            );
+            assert_eq!(f.host.session(|s| s.rows.len()), 0);
+            let session = f.runner.session(&key).unwrap().unwrap();
+            assert_eq!(session.ended_reason, None, "the session stays");
             continue;
         }
         assert_eq!(recovered[0].state, "active", "{point}");

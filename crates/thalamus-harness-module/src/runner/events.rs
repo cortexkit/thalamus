@@ -860,10 +860,15 @@ impl Runner {
             if !failure.permanent {
                 return Err(failure.into());
             }
-            tracing::warn!(target: "runner", reason = %failure.reason, session_ref,
-                "a relaunch failed for good; the session is ended");
-            session.ended_reason = Some(failure.reason);
+            self.relaunch_failed(
+                session_ref,
+                &mut session,
+                &failure.reason,
+                Some(RUNNER_CRASH),
+            )?;
+            return Ok(());
         } else {
+            session.relaunch_failure = None;
             session.parked = false;
         }
         self.store
@@ -1027,9 +1032,13 @@ impl Runner {
                         }
                         return Err(error);
                     }
-                    tracing::warn!(target: "runner", reason = %failure.reason, session_ref,
-                        "a relaunch failed for good; the session is ended");
-                    session.ended_reason = Some(failure.reason);
+                    self.relaunch_failed(
+                        session_ref,
+                        &mut session,
+                        &failure.reason,
+                        Some(HOST_EXITED),
+                    )?;
+                    return Ok(host::HostState::Unknown);
                 }
             }
         }

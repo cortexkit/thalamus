@@ -185,6 +185,7 @@ impl Runner {
                     render_tags: false,
                     awaiting_adopt: true,
                     ended_reason: None,
+                    relaunch_failure: None,
                     incarnation: super::new_incarnation(),
                     head: true,
                     change: Box::new(super::session_change::ChangeState {
@@ -453,15 +454,12 @@ impl Runner {
             }
             if let Err(failure) = resumed {
                 if failure.permanent {
-                    tracing::warn!(target: "runner", reason = %failure.reason, session_ref = reference,
-                        "a relaunch failed for good; the session is ended");
-                    current.ended_reason = Some(failure.reason.clone());
-                    self.store
-                        .write(reference, |tx| tx.put_session(&current, self.now()))?;
-                    return Err(Refusal::new("session_ended", &failure.reason, None));
+                    self.relaunch_failed(reference, &mut current, &failure.reason, None)?;
+                    return Ok(Some(current));
                 }
                 return Err(Refusal::transient("parked host could not be resumed"));
             }
+            current.relaunch_failure = None;
             current.host = session.host;
             current.host_model = session.host_model;
             current.launches = session.launches;
@@ -496,15 +494,12 @@ impl Runner {
                 .await?
             {
                 if failure.permanent {
-                    tracing::warn!(target: "runner", reason = %failure.reason, session_ref = reference,
-                        "a relaunch failed for good; the session is ended");
-                    session.ended_reason = Some(failure.reason.clone());
-                    self.store
-                        .write(reference, |tx| tx.put_session(&session, self.now()))?;
-                    return Err(Refusal::new("session_ended", &failure.reason, None));
+                    self.relaunch_failed(reference, &mut session, &failure.reason, None)?;
+                    return Ok(Some(session));
                 }
                 return Err(Refusal::transient("parked host could not be resumed"));
             }
+            session.relaunch_failure = None;
             session.parked = false;
             session.last_activity = self.now();
             self.store
@@ -514,6 +509,50 @@ impl Runner {
             .await?;
         self.host_activity(reference);
         Ok(Some(session))
+    }
+
+    /// Record that `session`'s host could not be relaunched for `reason`, in a way
+    /// retrying the same launch can't fix. The session stays, parked: llm-runner never
+    /// lets a runner end a session for a failed relaunch. A later send tries the relaunch
+    /// again, and its run ends `error` with `host_relaunch_failed` if that fails too.
+    /// When the relaunch followed a runner restart or the host's own exit, a run that cut
+    /// off can't go on without a host: it ends `interrupted` with `cut_off` as its
+    /// reason (`runner_crash` or `host_exited`), and its prompt is never handed over
+    /// later. A parked session woken for a send or a read has no run open.
+    pub(super) fn relaunch_failed(
+        &self,
+        reference: &str,
+        session: &mut SessionRecord,
+        reason: &str,
+        cut_off: Option<&str>,
+    ) -> Result<(), Error> {
+        tracing::warn!(target: "runner", reason, session_ref = reference,
+            "a session's host could not be relaunched; the session stays, and its next run ends host_relaunch_failed unless a relaunch then succeeds");
+        session.relaunch_failure = Some(reason.to_owned());
+        session.parked = true;
+        let now = self.now();
+        self.store.write(reference, |tx| {
+            tx.put_session(session, now)?;
+            if let Some(cut_off) = cut_off {
+                let runs: Vec<RunRecord> = tx.runs()?;
+                for mut run in runs.into_iter().filter(|run| !run.terminal()) {
+                    run.state = "interrupted".into();
+                    run.reason = Some(cut_off.into());
+                    run.ended_at = Some(now);
+                    tx.event(json!({"event":"run_ended", "run_id":run.run_id, "state":run.state, "reason":run.reason}));
+                    tx.put_run(&run.run_id.clone(), &run)?;
+                }
+                let sends: Vec<SendRecord> = tx.sends()?;
+                for mut send in sends {
+                    if send.prompt.take().is_some() {
+                        send.delivered.get_or_insert_with(|| Delivered::new("not_sent"));
+                        tx.put_send(&send.send_id.clone(), &send)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     pub(super) async fn finish_parked_recovery(

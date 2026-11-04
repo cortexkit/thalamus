@@ -1150,6 +1150,7 @@ impl Runner {
             host_model: launched.model,
             render_tags: false,
             ended_reason: None,
+            relaunch_failure: None,
             incarnation: super::new_incarnation(),
             head: head.is_some(),
             awaiting_adopt: head.is_some(),
@@ -1393,7 +1394,12 @@ impl Runner {
         // `host_relaunch_failed`, and the change stays pending for the next boundary.
         // A host that installs changes itself retries a failed one at the run's own start,
         // so the send is delivered and that handshake decides.
-        let relaunch_failed = if self.host_for(&session)?.reinstalls_in_place() {
+        //
+        // So does a send to a session whose host could not be relaunched at all: the wake
+        // above tried again, and the session stays for a later send to retry.
+        let relaunch_failed = if let Some(reason) = &session.relaunch_failure {
+            Some(reason.clone())
+        } else if self.host_for(&session)?.reinstalls_in_place() {
             None
         } else {
             super::session_change::required_relaunch_failure(&session)
@@ -1402,7 +1408,7 @@ impl Runner {
             let current = self
                 .session(session_ref)?
                 .ok_or_else(|| Refusal::transient("session record missing"))?;
-            if current.parked
+            if (current.parked && current.relaunch_failure.is_none())
                 || current.parked_recovery
                 || current.ended_reason.is_some()
                 || current.expired_at.is_some()
