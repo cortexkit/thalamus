@@ -373,11 +373,18 @@ fn manifest_declares_this_runner_to_routing() {
             cortexkit_role_routing::spellings::AUTH_METHODS.contains(&pair.auth_method.as_str())
         );
     }
-    assert!(runner
+    let pairs: Vec<(&str, &str)> = runner
         .pairs
         .iter()
-        .any(|pair| (pair.wire_api.as_str(), pair.auth_method.as_str())
-            == ("anthropic.messages", "oauth")));
+        .map(|pair| (pair.wire_api.as_str(), pair.auth_method.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("anthropic.messages", "oauth"),
+            ("openai.chatgpt_responses", "chatgpt"),
+        ]
+    );
 }
 
 /// Pi heads declare routing for the `pi` harness under their own module, and never as a

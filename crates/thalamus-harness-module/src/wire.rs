@@ -87,9 +87,17 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
 
 /// The `(wire_api, auth_method)` pairs the shared OpenCode 2 server can drive: one per
 /// auth plugin it loads whose requests have been seen to work there. anthropic-auth
-/// drives Anthropic's Messages API with a Claude subscription. A pair is added once its
-/// plugin loads in the server's configuration and a request through it works.
-const OPENCODE2_PAIRS: &[(&str, &str)] = &[("anthropic.messages", "oauth")];
+/// drives Anthropic's Messages API with a Claude subscription, openai-auth the ChatGPT
+/// backend with a ChatGPT subscription. A pair is added once its plugin loads in the
+/// server's configuration and a request through it works. No provider limit is
+/// declared: today each pair's wire format and login method together belong to one
+/// provider. An API-key pair would need one (`standing_limits.explicit_providers`),
+/// since routing could otherwise pick any provider's key in the vault, including one
+/// the server doesn't enable.
+const OPENCODE2_PAIRS: &[(&str, &str)] = &[
+    ("anthropic.messages", "oauth"),
+    ("openai.chatgpt_responses", "chatgpt"),
+];
 
 /// The pairs Pi heads can drive: the Pi extension relays account choices for
 /// anthropic-auth, the auth plugin Pi heads load.
