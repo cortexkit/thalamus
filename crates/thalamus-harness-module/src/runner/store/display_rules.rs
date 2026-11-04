@@ -79,7 +79,9 @@ impl Tx<'_> {
     }
 
     /// Raise this session's history version by one without starting a new history
-    /// line, counted against the restore check like every other history change.
+    /// line. Like every history change, it is counted in the store's high-water record,
+    /// so a backup restored from before the raise is recognised and its sessions move to
+    /// a fresh history line instead of reusing this version.
     /// `false` for a session with no record, or one already expired.
     pub(crate) fn raise_history_version(&self, now: u64) -> rusqlite::Result<bool> {
         let Some(mut record) = self.session::<Value>()? else {
