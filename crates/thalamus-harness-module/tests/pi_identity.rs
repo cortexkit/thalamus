@@ -37,19 +37,21 @@ fn pi_manifest_claims_no_opencode_reserved_capability() {
     assert_eq!(pi.module_id, "thalamus-pi");
     let pi = serde_json::to_value(pi).unwrap();
     let opencode = serde_json::to_value(opencode).unwrap();
-    // Pi claims none of OpenCode's reserved services; it only says it reads no project
-    // from a route's binding.
+    // Pi claims none of OpenCode's reserved services: it says it reads no project from a
+    // route's binding, and that it serves its sessions' compaction provider.
     assert_eq!(
         pi["capabilities"]["provides"],
-        serde_json::json!([subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY])
+        serde_json::json!([
+            subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY,
+            cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES
+        ])
     );
     assert!(!opencode["capabilities"]["provides"]
         .as_array()
         .unwrap()
         .is_empty());
-    // The harness module serves its OpenCode 2 sessions' compaction provider, which a
-    // plan composer needs declared before it gives a session a compaction item. Pi heads
-    // don't serve it yet, so they don't declare it.
+    // The harness module serves its OpenCode 2 sessions' compaction provider too, which a
+    // plan composer needs declared before it gives a session a compaction item.
     assert!(opencode["capabilities"]["provides"]
         .as_array()
         .unwrap()

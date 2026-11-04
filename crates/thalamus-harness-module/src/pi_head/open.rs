@@ -284,8 +284,9 @@ impl Endpoint {
     }
 
     /// Before a model request: the session's compaction runs (Setup when its provider
-    /// doesn't manage it yet, a ride when the request rewrites the cache anyway or
-    /// wouldn't fit) and the request renders from the plan it answers. The extension has
+    /// doesn't manage it yet; asking the provider for a fresh view first, a "ride", when
+    /// the request would rewrite the prompt cache anyway or wouldn't fit) and the
+    /// request renders from the plan it answers. The extension has
     /// handed the session's finished entries over first. `at_ms` is when Pi renders the
     /// request, by Pi's clock: its reply is attributed to the view it answers. A session
     /// whose plan names no compaction provider answers nothing to render.
