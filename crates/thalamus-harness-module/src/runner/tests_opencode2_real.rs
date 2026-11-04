@@ -1616,6 +1616,26 @@ async fn real_opencode2_subscription_carries_typed_run_message_and_tool_events()
         .find(|entry| entry["role"] == "user")
         .unwrap_or_else(|| panic!("no user entry: {read}"));
     assert!(prompt.get("completed_at").is_none(), "{prompt}");
+    // Every message carries when OpenCode recorded its creation (llm-runner 0.8.5
+    // `created_at`), with display facts only.
+    for entry in read["messages"].as_array().unwrap() {
+        assert_eq!(
+            entry["created_at"], entry["message"]["time"]["created"],
+            "{entry}"
+        );
+        assert!(entry["created_at"].is_u64(), "{entry}");
+    }
+    let plain = rig
+        .call(&binding, "session.read", json!({"from_ordinal": 1}))
+        .await;
+    assert!(
+        plain["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry.get("created_at").is_none()),
+        "{plain}"
+    );
     rig.running.shutdown().await;
 }
 

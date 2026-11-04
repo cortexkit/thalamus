@@ -154,6 +154,7 @@ fn full_page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Resul
             client_message_id: None,
             tool_times: Vec::new(),
             completed_at: None,
+            created_at: None,
             message: &row.raw,
             digest: Some(&digest),
             part_digests: Some(part_digests),

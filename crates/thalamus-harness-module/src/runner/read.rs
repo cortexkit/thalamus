@@ -104,10 +104,7 @@ fn pi_row(raw: Box<RawValue>, value: &Value) -> Row {
         })),
         _ => None,
     };
-    let created = value["timestamp"]
-        .as_str()
-        .and_then(|stamp| async_nats::datetime::parse_rfc3339(stamp).ok())
-        .and_then(|stamp| u64::try_from(stamp.unix_timestamp_nanos().div_euclid(1_000_000)).ok());
+    let created = pi_entry_time(value);
     let content = message["content"].as_array().cloned().unwrap_or_default();
     Row {
         id: value["id"].as_str().unwrap_or_default().to_owned(),
@@ -318,6 +315,28 @@ fn completed_at(harness: &str, message: &Value, role: &str, time: &Value) -> Opt
     time["completed"].as_u64()
 }
 
+/// When the host recorded a message's creation, in Unix milliseconds (llm-runner 0.8.5
+/// `created_at`), exactly as the host stored it and never the runner's own write time:
+/// OpenCode's `time.created`, or the `timestamp` Pi gives a message when it is made,
+/// else the time Pi wrote the entry. `time` is the row's time as the read serves it.
+fn created_at(harness: &str, message: &Value, time: &Value) -> Option<u64> {
+    if harness == "pi" {
+        if let Some(made) = message["message"]["timestamp"].as_u64() {
+            return Some(made);
+        }
+    }
+    time["created"].as_u64()
+}
+
+/// The time Pi wrote a journal entry, from its RFC 3339 `timestamp`, in Unix
+/// milliseconds.
+fn pi_entry_time(entry: &Value) -> Option<u64> {
+    entry["timestamp"]
+        .as_str()
+        .and_then(|stamp| async_nats::datetime::parse_rfc3339(stamp).ok())
+        .and_then(|stamp| u64::try_from(stamp.unix_timestamp_nanos().div_euclid(1_000_000)).ok())
+}
+
 fn tool_times(
     harness: &str,
     message: &Value,
@@ -415,6 +434,10 @@ pub(super) struct Entry<'a> {
     /// asks for display facts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<u64>,
+    /// When the host recorded the message's creation, served only when the read asks
+    /// for display facts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
     pub message: &'a RawValue,
     /// Content digests of the inline message and its parts: sent on descriptors reads,
     /// absent on inline ones, which therefore stay exactly as before.
@@ -852,6 +875,10 @@ impl Runner {
                 .display_facts
                 .then(|| completed_at(&session.harness, &message, &row.role, &row.time))
                 .flatten();
+            let created_at = options
+                .display_facts
+                .then(|| created_at(&session.harness, &message, &row.time))
+                .flatten();
             let delivered_as = stored
                 .delivered_as
                 .as_deref()
@@ -884,6 +911,7 @@ impl Runner {
                 client_message_id,
                 tool_times,
                 completed_at,
+                created_at,
                 message: exposed.as_deref().unwrap_or(&row.raw),
                 digest: found.as_ref().map(|found| found.digest.as_str()),
                 part_digests: found.as_ref().map(|found| {
@@ -1173,8 +1201,10 @@ impl Runner {
             Vec::new()
         };
         // OpenCode 1 keeps a message's time under `info`, OpenCode 2 at the top level; a
-        // Pi entry's is the time it was written.
-        let pi_time = (session.harness == "pi").then(|| json!({"created": found.written_at}));
+        // Pi entry's is the time Pi wrote it, from its own `timestamp`.
+        let pi_time = (session.harness == "pi").then(|| {
+            pi_entry_time(base).map_or(Value::Null, |created| json!({"created": created}))
+        });
         let time = match session.harness.as_str() {
             "pi" => pi_time.as_ref().unwrap_or(&Value::Null),
             crate::opencode2::HARNESS => &base["time"],
@@ -1182,6 +1212,9 @@ impl Runner {
         };
         let completed_at = display_facts
             .then(|| completed_at(&session.harness, base, role, time))
+            .flatten();
+        let created_at = display_facts
+            .then(|| created_at(&session.harness, base, time))
             .flatten();
         let mut entry = Entry {
             ordinal: found.ordinal,
@@ -1198,6 +1231,7 @@ impl Runner {
             client_message_id,
             tool_times,
             completed_at,
+            created_at,
             message: &placeholder,
             digest: Some(&found.digest),
             part_digests: Some(
@@ -1681,6 +1715,22 @@ mod loop_tests {
     /// An OpenCode 2 tool's display facts come from its stored item: `ran` and
     /// `completed` as its times. No call key or schema pin: OpenCode 2 sessions don't
     /// declare `call_identity`.
+    #[test]
+    fn created_at_is_the_hosts_own_creation_time() {
+        let time = json!({"created": 1_000, "completed": 2_000});
+        assert_eq!(created_at("opencode2", &json!({}), &time), Some(1_000));
+        assert_eq!(created_at("opencode2", &json!({}), &json!({})), None);
+        // Pi stamps a message when it's made; its entry is written when it ends.
+        let made = json!({"message": {"role": "assistant", "timestamp": 900}});
+        assert_eq!(created_at("pi", &made, &time), Some(900));
+        assert_eq!(
+            created_at("pi", &json!({"message": {}}), &time),
+            Some(1_000)
+        );
+        let entry = json!({"timestamp": "2026-11-04T04:00:00.250Z"});
+        assert_eq!(pi_entry_time(&entry), Some(1_793_764_800_250));
+    }
+
     #[test]
     fn completed_at_is_the_hosts_finish_on_finished_assistant_messages() {
         let finished = json!({"completed": 7, "created": 3});

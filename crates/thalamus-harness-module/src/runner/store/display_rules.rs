@@ -17,7 +17,8 @@ CREATE TABLE harness_runner_resealed_replies (session_ref TEXT PRIMARY KEY) WITH
 /// How this build shows stored messages. Raise it with every change to how an
 /// already-stored message is shown:
 /// 1. Model replies are shown without the tag the model echoed.
-pub(crate) const DISPLAY_RULES: u64 = 1;
+/// 2. Read display facts carry each message's creation time (`created_at`).
+pub(crate) const DISPLAY_RULES: u64 = 2;
 
 pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
     if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
