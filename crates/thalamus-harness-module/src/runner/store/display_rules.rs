@@ -154,3 +154,31 @@ mod tests {
         assert_eq!(version("live"), before + 1);
     }
 }
+
+#[cfg(test)]
+mod reseal_tests {
+    use crate::runner::Reseal;
+    use std::time::{Duration, Instant};
+
+    /// A failed batch makes the pass wait before it reads from the harness again, and
+    /// it then resumes after the last batch that committed, never from the first reply.
+    #[test]
+    fn a_failed_reseal_waits_and_then_resumes_where_it_stopped() {
+        let now = Instant::now();
+        assert_eq!(Reseal::start(None, now), Some(None));
+        let failed = Reseal {
+            after: Some(("lin".into(), 128)),
+            retry_at: Some(now + Duration::from_secs(60)),
+        };
+        assert_eq!(
+            Reseal::start(Some(&failed), now),
+            None,
+            "it tried again at once"
+        );
+        assert_eq!(
+            Reseal::start(Some(&failed), now + Duration::from_secs(61)),
+            Some(Some(("lin".into(), 128))),
+            "it didn't resume where it stopped"
+        );
+    }
+}

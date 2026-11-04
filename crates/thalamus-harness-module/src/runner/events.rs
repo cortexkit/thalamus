@@ -2342,7 +2342,9 @@ impl Runner {
     /// tags: move every reply stored before replies were served cleaned to the digest
     /// and descriptor record of its cleaned form ([`store::Tx::reseal_replies`]). Reads
     /// already serve those replies cleaned; this keeps their descriptor records true to
-    /// the bytes served. A failed pass retries on the next sweep.
+    /// the bytes served. Each batch reads its replies back from the harness, so the pass
+    /// moves one batch per sweep, resuming after the last batch that committed, and a
+    /// failed batch waits [`RESEAL_RETRY`] before the pass tries again.
     pub(crate) fn reseal_replies(&self, session_ref: &str, session: &SessionRecord) {
         if session.content.is_none() || !session.cleans_replies() {
             return;
@@ -2357,25 +2359,54 @@ impl Runner {
         let Ok(codec) = store::entry_codec::for_session(session) else {
             return;
         };
-        let (mut resealed, mut kept, mut after) = (0, 0, None);
-        loop {
-            match self.store.write(session_ref, |tx| {
-                tx.reseal_replies(codec, after.take(), 256)
-            }) {
-                Ok(batch) => {
-                    resealed += batch.released;
-                    kept += batch.kept;
-                    match batch.next {
-                        Some(next) => after = Some(next),
-                        None => break,
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(target: "runner", session = session_ref, %error, "moving replies to their cleaned digest will retry");
-                    return;
-                }
+        let start = {
+            let resealing = self.resealing.lock().unwrap_or_else(|p| p.into_inner());
+            crate::runner::Reseal::start(resealing.get(session_ref), std::time::Instant::now())
+        };
+        let Some(after) = start else {
+            return;
+        };
+        // One batch per sweep: each batch reads its replies back from the harness, so a
+        // session with thousands of replies is moved a batch at a time, not in one burst.
+        let batch = match self.store.write(session_ref, |tx| {
+            tx.reseal_replies(codec, after.clone(), RESEAL_BATCH)
+        }) {
+            Ok(batch) => batch,
+            Err(error) => {
+                tracing::warn!(target: "runner", session = session_ref, %error, "moving replies to their cleaned digest will retry in a minute");
+                self.resealing
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(
+                        session_ref.to_owned(),
+                        crate::runner::Reseal {
+                            after,
+                            retry_at: Some(std::time::Instant::now() + RESEAL_RETRY),
+                        },
+                    );
+                return;
             }
+        };
+        if batch.kept > 0 {
+            tracing::info!(target: "runner", session = session_ref, kept = batch.kept, "replies the harness changed or no longer holds keep their digest");
         }
+        if let Some(next) = batch.next {
+            self.resealing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(
+                    session_ref.to_owned(),
+                    crate::runner::Reseal {
+                        after: Some(next),
+                        retry_at: None,
+                    },
+                );
+            return;
+        }
+        self.resealing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_ref);
         if let Err(error) = self
             .store
             .write(session_ref, |tx| tx.mark_replies_resealed())
@@ -2383,7 +2414,7 @@ impl Runner {
             tracing::warn!(target: "runner", session = session_ref, %error, "recording the cleaned replies will retry");
             return;
         }
-        tracing::info!(target: "runner", session = session_ref, resealed, kept, "stored replies moved to the digest of their cleaned form");
+        tracing::info!(target: "runner", session = session_ref, "every stored reply is on the digest of its cleaned form");
     }
 
     /// Once per session and process, once the session's harness store is known: drop
@@ -2680,6 +2711,11 @@ fn relaunch_open_id(
     bytes.copy_from_slice(&digest[..16]);
     uuid::Builder::from_random_bytes(bytes).into_uuid()
 }
+
+/// Replies the reseal pass reads back from the harness in one batch.
+const RESEAL_BATCH: usize = 64;
+/// How long the reseal pass waits after a failed batch before it tries again.
+const RESEAL_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[cfg(test)]
 mod relaunch_open_id_tests {

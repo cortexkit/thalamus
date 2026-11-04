@@ -319,6 +319,37 @@ struct Opencode2 {
     server: String,
 }
 
+/// How many messages one read asks the OpenCode 2 server for at once.
+const READS_AT_ONCE: usize = 4;
+
+/// `mids` from the OpenCode 2 server, a few reads at a time over the client's pooled
+/// connections. Asking for them all at once opens one connection per message, and each
+/// one the client closes stays reserved for a while afterwards (TIME_WAIT), so a large
+/// read can use up the machine's local ports and refuse every new connection on it.
+async fn read_messages(
+    client: &thalamus_harness_opencode::v2::Client,
+    session: &str,
+    mids: &[String],
+) -> Result<HashMap<String, Value>, String> {
+    use futures_util::StreamExt;
+    let found: Vec<_> =
+        futures_util::stream::iter(mids.iter().map(|mid| client.message(session, mid)))
+            .buffered(READS_AT_ONCE)
+            .collect()
+            .await;
+    let mut out = HashMap::with_capacity(mids.len());
+    for (mid, found) in mids.iter().zip(found) {
+        match found {
+            Ok(Some(message)) => {
+                out.insert(mid.clone(), message);
+            }
+            Ok(None) => {}
+            Err(error) => return Err(format!("harness store unreadable: {error}")),
+        }
+    }
+    Ok(out)
+}
+
 impl HarnessContent for Opencode2 {
     fn profile(&self) -> &'static str {
         crate::compaction::OPENCODE2_SERIALIZER_PROFILE
@@ -342,21 +373,7 @@ impl HarnessContent for Opencode2 {
                     runtime.block_on(async move {
                         let client = thalamus_harness_opencode::v2::Client::new(endpoint)
                             .map_err(|error| error.to_string())?;
-                        let reads = mids.iter().map(|mid| client.message(&session, mid));
-                        let found = futures_util::future::join_all(reads).await;
-                        let mut out = HashMap::with_capacity(mids.len());
-                        for (mid, found) in mids.iter().zip(found) {
-                            match found {
-                                Ok(Some(message)) => {
-                                    out.insert(mid.clone(), message);
-                                }
-                                Ok(None) => {}
-                                Err(error) => {
-                                    return Err(format!("harness store unreadable: {error}"))
-                                }
-                            }
-                        }
-                        Ok(out)
+                        read_messages(&client, &session, &mids).await
                     })
                 })
                 .join()
@@ -443,6 +460,58 @@ pub(crate) fn test_database(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A read of many messages from the OpenCode 2 server reuses a few connections
+    /// instead of opening one per message.
+    #[tokio::test]
+    async fn an_opencode2_read_reuses_a_few_connections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut pending = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Ok(read) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        pending.extend_from_slice(&chunk[..read]);
+                        while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                            pending.drain(..end + 4);
+                            let body = br#"{"data":{"id":"m","type":"user"}}"#;
+                            let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", body.len());
+                            if socket.write_all(head.as_bytes()).await.is_err()
+                                || socket.write_all(body).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let client = thalamus_harness_opencode::v2::Client::new(
+            thalamus_harness_opencode::runner::ServerEndpoint {
+                base_url: format!("http://127.0.0.1:{port}/"),
+                password: "secret".into(),
+            },
+        )
+        .unwrap();
+        let mids: Vec<String> = (0..64).map(|n| format!("msg_{n}")).collect();
+        let found = read_messages(&client, "ses", &mids).await.unwrap();
+        assert_eq!(found.len(), 64);
+        let opened = accepted.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(opened <= READS_AT_ONCE, "{opened} connections for 64 reads");
+    }
 
     #[test]
     fn the_opencode_strip_list_leaves_out_only_a_user_messages_summary() {

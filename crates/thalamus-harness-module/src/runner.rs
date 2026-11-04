@@ -1090,6 +1090,10 @@ pub struct Runner {
     /// Sessions whose held message bodies were already checked against the harness's
     /// store in this process; see [`Runner::release_held`].
     released: Mutex<std::collections::HashSet<String>>,
+    /// Per session, where the reseal pass ([`Self::reseal_replies`]) got to and when it
+    /// may try again after a failed batch, so a failure never restarts it from the first
+    /// reply on the next sweep.
+    resealing: Mutex<std::collections::HashMap<String, Reseal>>,
     recovery_priority: tokio::sync::Notify,
     relaunch_slots: tokio::sync::Semaphore,
     command_tasks: user_commands::Tasks,
@@ -1130,6 +1134,28 @@ pub(crate) struct Compacting {
     /// Where a moved session's first view waits to be installed before its first step
     /// (`install-moved-view`), or `None` when this module takes no moved sessions.
     pub(crate) moved_views: Option<std::path::PathBuf>,
+}
+
+/// How far a session's reseal pass got, and when it may run again after a failure.
+#[derive(Default)]
+pub(crate) struct Reseal {
+    pub(crate) after: Option<(String, u64)>,
+    pub(crate) retry_at: Option<std::time::Instant>,
+}
+
+impl Reseal {
+    /// Where the pass starts at `now`: `None` while a failed batch's wait runs, else the
+    /// key after the last batch that committed (`Some(None)` from the first reply).
+    pub(crate) fn start(
+        state: Option<&Self>,
+        now: std::time::Instant,
+    ) -> Option<Option<(String, u64)>> {
+        match state {
+            Some(state) if state.retry_at.is_some_and(|at| at > now) => None,
+            Some(state) => Some(state.after.clone()),
+            None => Some(None),
+        }
+    }
 }
 
 /// [`SessionRecord::cleans_replies`] from the record's members, for a reader that
@@ -1328,6 +1354,7 @@ impl Runner {
             recovery: Mutex::new(events::Recovery::default()),
             recovery_changed: tokio::sync::Notify::new(),
             released: Default::default(),
+            resealing: Default::default(),
             recovery_priority: tokio::sync::Notify::new(),
             relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
