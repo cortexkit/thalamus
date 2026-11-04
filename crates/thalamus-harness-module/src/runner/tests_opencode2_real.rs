@@ -1928,7 +1928,8 @@ async fn real_opencode2_records_the_pages_apps_read() {
 /// How each kind of run ending reads to apps, recorded from a real 2.2.3 server: one
 /// session per ending this runner produces on OpenCode 2, each read once its run has
 /// ended. `session.head` carries the ending (`last_run_state`, and `last_run_error` when
-/// it ended in error), `run.status` the run itself, `session.read` the transcript. Endings
+/// it ended in error), `run.status` the run itself, `session.read` the transcript both
+/// plain and with display facts, as apps read it. Endings
 /// that need a provider's own failure, or states this runner doesn't enter on OpenCode 2,
 /// are built from a recorded head instead with only the ending changed, and written with
 /// `.synthetic` in their name. With
@@ -1958,12 +1959,20 @@ async fn real_opencode2_records_run_endings() {
                 json!({"from_ordinal": 1, "limit": 50}),
             )
             .await;
+        let facts = rig
+            .call(
+                binding,
+                "session.read",
+                json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+            )
+            .await;
         serde_json::from_value::<HeadMeta>(head.clone())
             .unwrap_or_else(|error| panic!("{name}: the head doesn't decode: {error}: {head}"));
         assert_eq!(head["last_run_state"]["run_id"], *run_id, "{name}: {head}");
         recorded.push((format!("{name}-session-head.json"), head.clone()));
         recorded.push((format!("{name}-run-status.json"), status.clone()));
         recorded.push((format!("{name}-session-read.json"), read));
+        recorded.push((format!("{name}-session-read-display-facts.json"), facts));
         eprintln!(
             "run endings: {name}: head {} / {}; run {} {}",
             head["last_run_state"], head["last_run_error"], status["state"], status["error"]

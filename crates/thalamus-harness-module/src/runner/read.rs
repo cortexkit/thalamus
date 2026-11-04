@@ -416,6 +416,9 @@ fn tool_times(
                 if let Some(end) = time["completed"].as_u64() {
                     call = call.with_finished_at(end);
                 }
+                if let Some(why) = opencode2_unanswered(item) {
+                    call = call.with_unanswered(why);
+                }
                 if let Some(key) = super::call_identity::opencode2_key(message, item) {
                     if let Some(pin) = pin(&key)? {
                         call = call.with_schema_pin(pin);
@@ -460,6 +463,26 @@ fn tool_times(
             Ok(call)
         })
         .collect()
+}
+
+/// Why an OpenCode 2 tool call ended without its provider answering it, when the error
+/// stored on its item says so: this runner left it unrun because the run's last allowed
+/// step asked for it (`not_executed`), or the plugin's gate refused a tool the plan doesn't
+/// offer (`denied`). In both, the model gets an error result the runner wrote, and no tool
+/// ever ran. Any other failure is the tool's own answer.
+pub(super) fn opencode2_unanswered(item: &Value) -> Option<&'static str> {
+    if item["state"]["status"] != "error" {
+        return None;
+    }
+    match item["state"]["error"]["message"].as_str()? {
+        crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT => {
+            Some(cortexkit_role_llm_runner::tool_calls::outcomes::NOT_EXECUTED)
+        }
+        crate::opencode2::endpoint::TOOL_NOT_SELECTED => {
+            Some(cortexkit_role_llm_runner::live::tool_outcomes::DENIED)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Serialize)]
@@ -1834,6 +1857,33 @@ mod loop_tests {
                 {"tool_call_id":"call_1","started_at":7,"finished_at":9},
                 {"tool_call_id":"call_2"}
             ])
+        );
+    }
+
+    /// A call the step limit left unrun, or the plan's gate refused, ended without its
+    /// provider answering: its tool time says why, so an app doesn't draw it as a tool
+    /// that ran and failed. A tool's own failure carries no such mark.
+    #[test]
+    fn opencode2_calls_no_tool_answered_say_why() {
+        let failed = |id: &str, message: &str| {
+            json!({"type":"tool","id":id,"name":"bash","time":{"created":1,"ran":2,"completed":3},
+                "state":{"status":"error","input":{},"error":{"type":"unknown","message":message}}})
+        };
+        let message = json!({"type":"assistant","content":[
+            failed("call_limit", crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT),
+            failed("call_gate", crate::opencode2::endpoint::TOOL_NOT_SELECTED),
+            failed("call_own", "exit status 1")]});
+        let times = tool_times(crate::opencode2::HARNESS, &message, &|_| Ok(None)).unwrap();
+        let unanswered: Vec<Value> = serde_json::to_value(&times)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|time| time["unanswered"].clone())
+            .collect();
+        assert_eq!(
+            unanswered,
+            vec![json!("not_executed"), json!("denied"), Value::Null]
         );
     }
 

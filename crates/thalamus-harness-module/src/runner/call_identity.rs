@@ -88,6 +88,10 @@ pub(super) fn display(
             _ => None,
         });
         for (item, call) in opencode2_tools(message).zip(shown) {
+            // A call no tool answered says why, as its tool time does.
+            if let Some(why) = super::read::opencode2_unanswered(item) {
+                call.unanswered = Some(why.to_owned());
+            }
             call.call_key = opencode2_key(message, item);
             call.schema_pin = call
                 .call_key
