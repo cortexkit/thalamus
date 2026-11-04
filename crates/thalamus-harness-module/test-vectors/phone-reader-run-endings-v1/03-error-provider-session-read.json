@@ -1,0 +1,79 @@
+{
+  "head": {
+    "sub_index": 0,
+    "wal_seq": 6
+  },
+  "history_version": 0,
+  "incarnation": "inc_dcbdafa3411547b39a30e9ee923c23e8",
+  "messages": [
+    {
+      "message": {
+        "id": "msg_1a8423631001zC0TQOUIYpS88q",
+        "metadata": {
+          "cortexkit_delivery": {
+            "delivery_id": "llmr:2b7c03e71cd41d278ea4548fac7808bc:1:7bcd97af0a6af833577faf5c:start",
+            "mode": "idle_start"
+          }
+        },
+        "text": "FAIL_TURN now.",
+        "time": {
+          "created": 1793824274074
+        },
+        "type": "user"
+      },
+      "mid": "msg_1a8423631001zC0TQOUIYpS88q",
+      "ordinal": 1,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_e8db396ebc369115f4ab46f3"
+      },
+      "time": {
+        "created": 1793824274074
+      },
+      "tool_calls": [],
+      "written_at": 1793824274088
+    },
+    {
+      "message": {
+        "agent": "build",
+        "content": [],
+        "error": {
+          "message": "PROBE_PROVIDER_REFUSED",
+          "response": {
+            "body": "{\"error\":{\"message\":\"PROBE_PROVIDER_REFUSED\",\"type\":\"invalid_request_error\"}}"
+          },
+          "status": 400,
+          "type": "provider.invalid-request"
+        },
+        "finish": "error",
+        "id": "msg_1a84236a1001XdpqRzTt3p1G2s",
+        "model": {
+          "id": "probe",
+          "providerID": "probe",
+          "variant": "default"
+        },
+        "time": {
+          "completed": 1793824274104,
+          "created": 1793824274099
+        },
+        "type": "assistant"
+      },
+      "mid": "msg_1a84236a1001XdpqRzTt3p1G2s",
+      "ordinal": 2,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_e8db396ebc369115f4ab46f3"
+      },
+      "time": {
+        "completed": 1793824274104,
+        "created": 1793824274099
+      },
+      "tool_calls": [],
+      "written_at": 1793824274111
+    }
+  ]
+}

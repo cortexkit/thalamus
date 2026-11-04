@@ -2022,8 +2022,10 @@ async fn real_opencode2_records_run_endings() {
         "{completed}"
     );
 
-    // 02: a run that reaches its step limit with a tool call still to run.
+    // 02: a run that reaches its step limit with a tool call still to run. The plan
+    // offers the tool, so the call is left unrun by the limit, not refused.
     let mut limited = plain("TOOL_TURN at the step limit.", "end-2");
+    limited["plan"] = plan(&["aft", "prefrontal-core"]);
     limited["stop_when"] = json!({"max_steps": 1});
     let (binding, run) = start(&rig, "ses_endmaxsteps", limited).await;
     let head = record(&rig, &binding, &run, "02-max-steps", &mut recorded).await;
