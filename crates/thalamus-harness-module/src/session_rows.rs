@@ -18,13 +18,14 @@
 //!
 //! `ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]`
 //! reads a Pi session's journal read-only instead, best a stopped copy, and lists its
-//! active branch from the root to the leaf as `{"id", "kind", "number", "compaction",
-//! "role", "has_tool_call_id"}`: `kind` is the journal entry's `type`, and only message,
-//! custom message and branch summary entries are numbered. A message entry also names
-//! its `message.role`, and a tool result whether it names the call it answers
-//! (`has_tool_call_id`). A provider moving the session in needs both to rebuild the part
-//! numbers Pi's own compaction plugin gave it: that plugin folds a tool result that names
-//! its call into the message after it, and skips one that names none. With `--head` it
+//! active branch from the root to the leaf in the shape Magic Context's move-in reads:
+//! `{"mid", "entry", "pi": {"type", "role", "has_tool_call_id"}}`. `mid` is the journal
+//! entry's id and `pi.type` its `type`; only message, custom message and branch summary
+//! entries have an `entry` number. A message entry also names its `message.role`, and a
+//! tool result whether it names the call it answers (`has_tool_call_id`). A provider
+//! moving the session in needs both to rebuild the part numbers Pi's own compaction
+//! plugin gave it: that plugin folds a tool result that names its call into the message
+//! after it, and skips one that names none. With `--head` it
 //! prints the newest entry's cursor and the model of the branch's newest model change,
 //! with that model's provider rules; a journal holds no context window, which the head
 //! reports when it attaches.
@@ -118,26 +119,25 @@ fn pi_lines(rows: &[Value]) -> Vec<Value> {
     let mut number = 0u64;
     rows.iter()
         .map(|row| {
-            let mut line = json!({"id": row["id"], "kind": row["type"]});
+            let mut pi = json!({"type": row["type"]});
             if row["type"] == "message" {
                 let message = &row["message"];
-                line["role"] = message["role"].clone();
+                pi["role"] = message["role"].clone();
                 if message["role"] == "toolResult" {
-                    line["has_tool_call_id"] = json!(message["toolCallId"]
+                    pi["has_tool_call_id"] = json!(message["toolCallId"]
                         .as_str()
                         .is_some_and(|id| !id.is_empty()));
                 }
             }
+            let mut line = json!({"mid": row["id"]});
             if matches!(
                 row["type"].as_str(),
                 Some("message" | "custom_message" | "branch_summary")
             ) {
                 number += 1;
-                line["number"] = json!(number);
+                line["entry"] = json!(number);
             }
-            if row["type"] == "compaction" {
-                line["compaction"] = json!(true);
-            }
+            line["pi"] = pi;
             line
         })
         .collect()
@@ -486,14 +486,16 @@ mod tests {
         assert_eq!(
             pi_lines(&rows),
             [
-                json!({"id": "m1", "kind": "model_change"}),
-                json!({"id": "s1", "kind": "message", "role": "system", "number": 1}),
-                json!({"id": "u1", "kind": "message", "role": "user", "number": 2}),
-                json!({"id": "a1", "kind": "message", "role": "assistant", "number": 3}),
-                json!({"id": "r1", "kind": "message", "role": "toolResult", "has_tool_call_id": true, "number": 4}),
-                json!({"id": "r2", "kind": "message", "role": "toolResult", "has_tool_call_id": false, "number": 5}),
-                json!({"id": "c1", "kind": "compaction", "compaction": true}),
-                json!({"id": "n1", "kind": "custom_message", "number": 6}),
+                json!({"mid": "m1", "pi": {"type": "model_change"}}),
+                json!({"mid": "s1", "entry": 1, "pi": {"type": "message", "role": "system"}}),
+                json!({"mid": "u1", "entry": 2, "pi": {"type": "message", "role": "user"}}),
+                json!({"mid": "a1", "entry": 3, "pi": {"type": "message", "role": "assistant"}}),
+                json!({"mid": "r1", "entry": 4,
+                    "pi": {"type": "message", "role": "toolResult", "has_tool_call_id": true}}),
+                json!({"mid": "r2", "entry": 5,
+                    "pi": {"type": "message", "role": "toolResult", "has_tool_call_id": false}}),
+                json!({"mid": "c1", "pi": {"type": "compaction"}}),
+                json!({"mid": "n1", "entry": 6, "pi": {"type": "custom_message"}}),
             ]
         );
         let head = pi_head(&rows).unwrap();
