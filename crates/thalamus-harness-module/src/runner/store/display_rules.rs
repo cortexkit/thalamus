@@ -1,0 +1,153 @@
+//! A reader's copy of a session's history is good only while the runner shows that
+//! session's stored messages the same way. When a build changes how already-stored
+//! messages are shown (for example, model replies cleaned of the tag the model echoed),
+//! every live session's history version is raised once, at that build's first start,
+//! so apps drop the pages they cached and read the session again.
+use super::*;
+
+pub(crate) const NAMESPACE: &str = "runner_display_rules";
+pub(crate) const VERSION: u32 = 1;
+pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
+    version: VERSION,
+    statements: "CREATE TABLE harness_runner_display_rules (applied INTEGER NOT NULL);
+INSERT INTO harness_runner_display_rules(applied) VALUES (0);
+CREATE TABLE harness_runner_resealed_replies (session_ref TEXT PRIMARY KEY) WITHOUT ROWID;",
+}];
+
+/// How this build shows stored messages. Raise it with every change to how an
+/// already-stored message is shown:
+/// 1. Model replies are shown without the tag the model echoed.
+pub(crate) const DISPLAY_RULES: u64 = 1;
+
+pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
+    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
+        return Err("runner display rules schema ahead".into());
+    }
+    Ok(())
+}
+
+impl Store {
+    /// At start: when the store was last served under older display rules than this
+    /// build's, raise every live session's history version once and record the rules.
+    /// Returns how many sessions were raised. A start that stops partway raises them
+    /// all again next time; history versions only ever go up, so that is harmless.
+    pub fn raise_history_for_display_rules(&self, now: u64) -> Result<usize, Error> {
+        let applied: i64 = self.db.with_read(|c| {
+            c.query_row(
+                "SELECT applied FROM harness_runner_display_rules",
+                [],
+                |r| r.get(0),
+            )
+        })?;
+        if u64::try_from(applied).unwrap_or(0) >= DISPLAY_RULES {
+            return Ok(0);
+        }
+        let mut raised = 0;
+        for reference in self.session_refs()? {
+            if self.write(&reference, |tx| tx.raise_history_version(now))? {
+                raised += 1;
+            }
+        }
+        self.db.with_conn(|c| {
+            c.execute(
+                "UPDATE harness_runner_display_rules SET applied=?1",
+                [i64::try_from(DISPLAY_RULES).unwrap_or(i64::MAX)],
+            )
+            .map(drop)
+        })?;
+        Ok(raised)
+    }
+}
+
+impl Tx<'_> {
+    /// Whether every model reply this session had stored when it was last checked is on
+    /// the digest of its cleaned served form ([`Tx::reseal_replies`]).
+    pub(crate) fn replies_resealed(&self) -> rusqlite::Result<bool> {
+        self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_resealed_replies WHERE session_ref=?1)",
+            [self.session_ref],
+            |r| r.get(0),
+        )
+    }
+
+    pub(crate) fn mark_replies_resealed(&self) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_resealed_replies(session_ref) VALUES (?1)",
+            [self.session_ref],
+        )?;
+        Ok(())
+    }
+
+    /// Raise this session's history version by one without starting a new history
+    /// line, counted against the restore check like every other history change.
+    /// `false` for a session with no record, or one already expired.
+    pub(crate) fn raise_history_version(&self, now: u64) -> rusqlite::Result<bool> {
+        let Some(mut record) = self.session::<Value>()? else {
+            return Ok(false);
+        };
+        if !record["expired_at"].is_null() {
+            return Ok(false);
+        }
+        let version = record["history_version"]
+            .as_u64()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        record["history_version"] = version.into();
+        if let Some(handle) = self.high_water {
+            handle
+                .admit(self.tx, thalamus_high_water::LINEAGES.name, 1)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        }
+        self.tx.execute(
+            "UPDATE harness_runner_session SET record=?2, updated_at=?3 WHERE session_ref=?1",
+            params![self.session_ref, encode(&record)?, now as i64],
+        )?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_new_display_rule_raises_each_live_sessions_history_version_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let store = Store::open(db).unwrap();
+        let session = |reference: &str, expired: bool| {
+            json!({"lineage": format!("lin_{reference}"),
+                "expired_at": if expired { json!(9) } else { Value::Null }})
+        };
+        store
+            .write("live", |tx| tx.put_session(&session("live", false), 1))
+            .unwrap();
+        store
+            .write("gone", |tx| tx.put_session(&session("gone", true), 1))
+            .unwrap();
+        let version = |reference: &str| {
+            store
+                .read(reference, |tx| tx.session::<Value>())
+                .unwrap()
+                .unwrap()["history_version"]
+                .as_u64()
+                .unwrap()
+        };
+        let (before, expired) = (version("live"), version("gone"));
+        assert_eq!(store.raise_history_for_display_rules(2).unwrap(), 1);
+        assert_eq!(
+            version("live"),
+            before + 1,
+            "a cached page must not match any more"
+        );
+        assert_eq!(version("gone"), expired, "an expired session is left alone");
+        assert_eq!(
+            store.raise_history_for_display_rules(3).unwrap(),
+            0,
+            "the same rules raise nothing at the next start"
+        );
+        assert_eq!(version("live"), before + 1);
+    }
+}

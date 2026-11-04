@@ -271,6 +271,7 @@ impl Tx<'_> {
             return Ok(entries);
         }
         let reader = self.content_reader()?;
+        let cleans = self.cleans_replies()?;
         let mids: Vec<&str> = wanted.iter().map(|&i| entries[i].mid.as_str()).collect();
         let mut found = reader
             .messages(&mids)
@@ -281,14 +282,19 @@ impl Tx<'_> {
                 tracing::warn!(target: "runner", session = self.session_ref, mid = %entry.mid, "the harness no longer holds a numbered message");
                 refusal(EntryError::ContentMissing { mid: entry.mid.clone() })
             })?;
-            let served = super::harness_content::served_message(reader.profile(), &stored)
-                .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
-            if super::transcript::digest(&served) != entry.entry_digest {
+            let served = super::harness_content::served_if_unchanged(
+                reader.profile(),
+                cleans,
+                &stored,
+                &entry.entry_digest,
+            )
+            .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
+            let Some(served) = served else {
                 tracing::warn!(target: "runner", session = self.session_ref, mid = %entry.mid, "a numbered message changed in the harness's store; refusing to serve it");
                 return Err(refusal(EntryError::ServedBytesChanged {
                     mid: entry.mid.clone(),
                 }));
-            }
+            };
             entry.raw = serde_json::to_string(&served)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         }
@@ -343,6 +349,150 @@ impl Tx<'_> {
             Some(entry) => Ok(self.hydrate(vec![entry])?.pop()),
             None => Ok(None),
         }
+    }
+
+    /// One batch of moving a session's model replies to the digest of their cleaned
+    /// served form, for a session that serves its replies cleaned
+    /// ([`Self::cleans_replies`]). A reply ingested before replies were served cleaned
+    /// had its digest and descriptor record taken over the strip list's form alone;
+    /// reads accept that digest too (`harness_content::served_if_unchanged`), but the
+    /// descriptor record must describe the bytes now served. Each such reply whose
+    /// harness copy is unchanged gets the cleaned form's digest and a new descriptor
+    /// record, and a body the runner holds is replaced by its cleaned form. A reply
+    /// already on the cleaned digest is left alone; one the harness changed or no longer
+    /// holds is kept as it is, and reads refuse it as they did.
+    pub(crate) fn reseal_replies(
+        &self,
+        codec: &dyn super::entry_codec::EntryCodec,
+        after: Option<(String, u64)>,
+        limit: usize,
+    ) -> rusqlite::Result<Released> {
+        let (lineage, ordinal) = after.unwrap_or_default();
+        type Row = (String, u64, String, String, Option<String>, bool);
+        let rows: Vec<Row> = self
+            .tx
+            .prepare(
+                "SELECT lineage, ordinal, mid, entry_digest, raw, tag_rendered FROM harness_runner_entry
+                 WHERE session_ref=?1 AND role='assistant' AND (lineage, ordinal) > (?2, ?3)
+                 ORDER BY lineage, ordinal LIMIT ?4",
+            )?
+            .query_map(
+                params![
+                    self.session_ref,
+                    lineage,
+                    ordinal as i64 - i64::from(lineage.is_empty()),
+                    limit
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let next = rows
+            .last()
+            .filter(|_| rows.len() == limit)
+            .map(|(lineage, ordinal, ..)| (lineage.clone(), *ordinal));
+        let (mut released, mut kept) = (0, 0);
+        if rows.is_empty() {
+            return Ok(Released {
+                next,
+                released,
+                kept,
+            });
+        }
+        let reader = self.content_reader()?;
+        let profile = reader.profile();
+        let unheld: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.4.is_none())
+            .map(|row| row.2.as_str())
+            .collect();
+        let found = if unheld.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            reader
+                .messages(&unheld)
+                .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?
+        };
+        let unreadable = |error: String| refusal(EntryError::ContentUnreadable(error));
+        for (lineage, ordinal, mid, digest, raw, tag_rendered) in rows {
+            let body = match &raw {
+                Some(raw) => serde_json::from_str::<serde_json::Value>(raw).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(4, Type::Text, Box::new(e))
+                })?,
+                None => match found.get(&mid) {
+                    Some(body) => body.clone(),
+                    None => {
+                        kept += 1;
+                        continue;
+                    }
+                },
+            };
+            let stripped = super::harness_content::served_message(profile, false, &body)
+                .map_err(unreadable)?;
+            let cleaned =
+                super::harness_content::served_message(profile, true, &body).map_err(unreadable)?;
+            let cleaned_digest = super::transcript::digest(&cleaned);
+            if cleaned_digest == digest || cleaned == stripped {
+                continue;
+            }
+            if super::transcript::digest(&stripped) != digest {
+                kept += 1;
+                continue;
+            }
+            let held = raw
+                .is_some()
+                .then(|| serde_json::to_string(&cleaned))
+                .transpose()
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            self.tx.execute(
+                "UPDATE harness_runner_entry SET entry_digest=?4, raw=COALESCE(?5, raw)
+                 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+                params![self.session_ref, lineage, ordinal, cleaned_digest, held],
+            )?;
+            self.tx.execute(
+                "DELETE FROM harness_runner_entry_media WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+                params![self.session_ref, lineage, ordinal],
+            )?;
+            self.store_entry_description(
+                &lineage,
+                ordinal,
+                &mid,
+                codec.describe(&cleaned, tag_rendered),
+            );
+            released += 1;
+        }
+        Ok(Released {
+            next,
+            released,
+            kept,
+        })
+    }
+
+    /// Whether this session serves its model replies cleaned of echoed tags
+    /// ([`crate::runner::SessionRecord::cleans_replies`]). A session with no record yet
+    /// serves them as stored.
+    pub(crate) fn cleans_replies(&self) -> rusqlite::Result<bool> {
+        if let Some(known) = self
+            .content
+            .and_then(|sources| sources.cleans(self.session_ref))
+        {
+            return Ok(known);
+        }
+        // The record as JSON, so a record this build can't fully decode (one a newer
+        // writer left) still answers from the members that decide it.
+        let Some(session) = self.session::<serde_json::Value>()? else {
+            return Ok(false);
+        };
+        let cleans = crate::runner::cleans_replies(
+            session["render_tags"].as_bool().unwrap_or(false),
+            !session["compaction"].is_null(),
+            session["frozen"]
+                .as_object()
+                .unwrap_or(&serde_json::Map::new()),
+        );
+        if let Some(sources) = self.content {
+            sources.remember_cleans(self.session_ref, cleans);
+        }
+        Ok(cleans)
     }
 
     /// This session's harness reader, opened from its recorded locator.
@@ -447,6 +597,7 @@ impl Tx<'_> {
             });
         }
         let reader = self.content_reader()?;
+        let cleans = self.cleans_replies()?;
         let mids: Vec<&str> = candidates
             .iter()
             .map(|(_, _, mid, ..)| mid.as_str())
@@ -466,8 +617,8 @@ impl Tx<'_> {
                 continue;
             }
             let same = found.get(mid).is_some_and(|live| {
-                super::harness_content::served_message(reader.profile(), live)
-                    .is_ok_and(|served| super::transcript::digest(&served) == *digest)
+                super::harness_content::served_if_unchanged(reader.profile(), cleans, live, digest)
+                    .is_ok_and(|served| served.is_some())
             });
             if !same {
                 kept += 1;
@@ -596,6 +747,7 @@ impl Tx<'_> {
         }
         let catalog = self.entry_catalog(lineage)?;
         let start = catalog.end;
+        let cleans = self.cleans_replies()?;
         // Summaries that do not describe exactly the entries before this append (rows
         // stored before summaries existed, or a reset catalog) are rebuilt first.
         if catalog.projection_through != Some(start) {
@@ -630,9 +782,12 @@ impl Tx<'_> {
             // The served form: the message without the members its profile's strip list
             // leaves out. Its digest is the one every later read is checked against.
             let codec = decoded[offset].codec;
-            let stripped =
-                super::harness_content::served_message(codec.profile(), decoded[offset].value)
-                    .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
+            let stripped = super::harness_content::served_message(
+                codec.profile(),
+                cleans,
+                decoded[offset].value,
+            )
+            .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
             let stripped = (&stripped != decoded[offset].value).then_some(stripped);
             let served_raw = match &stripped {
                 Some(served) => std::borrow::Cow::Owned(

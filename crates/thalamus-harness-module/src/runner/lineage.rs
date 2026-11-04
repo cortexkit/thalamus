@@ -241,10 +241,16 @@ impl Runner {
                 .filter_map(|row| Some((row["info"]["id"].as_str()?.to_owned(), row)))
                 .collect();
             for entry in entries.iter_mut().filter(|entry| entry.raw.is_empty()) {
+                let cleans = session.cleans_replies();
                 if let Some(served) = current.get(&entry.mid).and_then(|row| {
-                    store::harness_content::served_message(profile, row)
-                        .ok()
-                        .filter(|served| store::transcript::digest(served) == entry.entry_digest)
+                    store::harness_content::served_if_unchanged(
+                        profile,
+                        cleans,
+                        row,
+                        &entry.entry_digest,
+                    )
+                    .ok()
+                    .flatten()
                 }) {
                     entry.raw = served.to_string();
                 }

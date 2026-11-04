@@ -29,6 +29,10 @@ pub(crate) fn chains() -> Vec<(&'static str, &'static [Migration])> {
             crate::runner::store::call_identity::NAMESPACE,
             crate::runner::store::call_identity::MIGRATIONS,
         ),
+        (
+            crate::runner::store::display_rules::NAMESPACE,
+            crate::runner::store::display_rules::MIGRATIONS,
+        ),
         (ledger::HARNESS_LEDGER_NAMESPACE, ledger::MIGRATIONS),
         (
             crate::bridge::shim::NAMESPACE,

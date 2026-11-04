@@ -58,25 +58,89 @@ pub(crate) trait HarnessContent: Send + Sync {
     fn profile(&self) -> &'static str;
 }
 
-/// A message's served form under `profile`'s strip list (the contract's
-/// `served_bytes::served_body` for a message ingested since the list was adopted): the
-/// stored message without the members the harness adds after the fact for its own
-/// bookkeeping. A profile the contract doesn't name is refused, so a session is never
+/// A message's served form: the stored message under `profile`'s strip list (the
+/// contract's `served_bytes::served_body`), without the members the harness adds after
+/// the fact for its own bookkeeping, and, when `cleans_replies`, with each text part of
+/// a model reply cleaned of the tag notation the model echoed (`clean_reply`, the rule
+/// the compaction view library maps replies with). The harness stores a reply exactly
+/// as the model wrote it, `§32§ ` prefix included, and keeps it; every read serves it
+/// cleaned. A person's text, a tool's output and every other message are served as
+/// stored. A profile the contract doesn't name is refused, so a session is never
 /// rebuilt by the wrong rule.
-pub(crate) fn served_message(profile: &str, message: &Value) -> Result<Value, String> {
-    cortexkit_role_llm_runner::served_bytes::served_body(profile, message, true)
-        .map_err(|error| error.to_string())
+pub(crate) fn served_message(
+    profile: &str,
+    cleans_replies: bool,
+    message: &Value,
+) -> Result<Value, String> {
+    let mut served = cortexkit_role_llm_runner::served_bytes::served_body(profile, message, true)
+        .map_err(|error| error.to_string())?;
+    if cleans_replies {
+        clean_reply_text(profile, &mut served);
+    }
+    Ok(served)
+}
+
+/// Clean each text part of a model reply in place, in `profile`'s message shape.
+fn clean_reply_text(profile: &str, message: &mut Value) {
+    let parts = match profile {
+        // An OpenCode 2 row: `{"type": "assistant", "content": [{"type": "text", ...}]}`.
+        crate::compaction::OPENCODE2_SERIALIZER_PROFILE if message["type"] == "assistant" => {
+            message.get_mut("content")
+        }
+        // A Pi entry: `{"type": "message", "message": {"role": "assistant", "content": [...]}}`.
+        crate::compaction::PI_SERIALIZER_PROFILE
+            if message["type"] == "message" && message["message"]["role"] == "assistant" =>
+        {
+            message
+                .get_mut("message")
+                .and_then(|inner| inner.get_mut("content"))
+        }
+        _ => None,
+    };
+    for part in parts.and_then(Value::as_array_mut).into_iter().flatten() {
+        if part["type"] != "text" {
+            continue;
+        }
+        if let Some(text) = part.get("text").and_then(Value::as_str) {
+            let cleaned = cortexkit_compaction_view::clean::clean_reply(text).text;
+            part["text"] = Value::String(cleaned);
+        }
+    }
+}
+
+/// The served form of `host` (a message as the harness stores it), when it is still
+/// the message that was served under `digest`. A message ingested before replies were
+/// served cleaned had its digest taken over the strip list's form alone; it is still
+/// the same message when that form matches, and it is served cleaned all the same.
+pub(crate) fn served_if_unchanged(
+    profile: &str,
+    cleans_replies: bool,
+    host: &Value,
+    digest: &str,
+) -> Result<Option<Value>, String> {
+    let served = served_message(profile, cleans_replies, host)?;
+    if super::transcript::digest(&served) == digest {
+        return Ok(Some(served));
+    }
+    if cleans_replies && super::transcript::digest(&served_message(profile, false, host)?) == digest
+    {
+        return Ok(Some(served));
+    }
+    Ok(None)
 }
 
 /// Whether `message` carries a member `profile`'s strip list leaves out.
 pub(crate) fn carries_stripped(profile: &str, message: &Value) -> Result<bool, String> {
-    Ok(served_message(profile, message)? != *message)
+    Ok(served_message(profile, false, message)? != *message)
 }
 
 /// Open readers, one per session, so a read doesn't reopen the harness's database.
 #[derive(Default)]
 pub(crate) struct ContentSources {
     open: Mutex<HashMap<String, Arc<dyn HarnessContent>>>,
+    /// Whether each session's model replies are served cleaned
+    /// ([`crate::runner::SessionRecord::cleans_replies`]), fixed for the session's life.
+    cleans: Mutex<HashMap<String, bool>>,
 }
 
 impl ContentSources {
@@ -121,6 +185,26 @@ impl ContentSources {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(session_ref);
+        self.cleans
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_ref);
+    }
+
+    /// Whether `session_ref` serves its replies cleaned, once known.
+    pub(crate) fn cleans(&self, session_ref: &str) -> Option<bool> {
+        self.cleans
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_ref)
+            .copied()
+    }
+
+    pub(crate) fn remember_cleans(&self, session_ref: &str, cleans: bool) {
+        self.cleans
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_ref.to_owned(), cleans);
     }
 }
 
@@ -364,7 +448,7 @@ mod tests {
     fn the_opencode_strip_list_leaves_out_only_a_user_messages_summary() {
         let user =
             json!({"info": {"id": "m1", "role": "user", "summary": {"diffs": []}}, "parts": []});
-        let served = served_message("opencode-aisdk", &user).unwrap();
+        let served = served_message("opencode-aisdk", false, &user).unwrap();
         assert_eq!(
             served,
             json!({"info": {"id": "m1", "role": "user"}, "parts": []})
@@ -374,13 +458,56 @@ mod tests {
         let assistant =
             json!({"info": {"id": "m2", "role": "assistant", "summary": true}, "parts": []});
         assert_eq!(
-            served_message("opencode-aisdk", &assistant).unwrap(),
+            served_message("opencode-aisdk", false, &assistant).unwrap(),
             assistant
         );
         assert!(!carries_stripped("opencode-aisdk", &assistant).unwrap());
         // Other profiles strip nothing, and a profile the contract doesn't name is refused.
-        assert_eq!(served_message("pi", &user).unwrap(), user);
-        assert!(served_message("unknown-profile", &user).is_err());
+        assert_eq!(served_message("pi", false, &user).unwrap(), user);
+        assert!(served_message("unknown-profile", false, &user).is_err());
+    }
+
+    /// In a session whose requests render tag numbers, a model reply is served cleaned
+    /// of the tag it echoed, on OpenCode 2 and Pi alike; a person's text, a tool's
+    /// output and a reply from a session that renders no numbers are served as stored.
+    /// A message digested before replies were cleaned still reads as unchanged.
+    #[test]
+    fn a_reply_is_served_cleaned_only_where_tags_render() {
+        let sign = '\u{a7}';
+        let echoed = format!("{sign}35{sign} ok");
+        let reply = json!({"id": "a1", "type": "assistant", "time": {"created": 1},
+            "content": [{"type": "text", "text": echoed}, {"type": "reasoning", "text": echoed}]});
+        let served = served_message("opencode-v2", true, &reply).unwrap();
+        assert_eq!(served["content"][0]["text"], "ok");
+        assert_eq!(
+            served["content"][1]["text"], echoed,
+            "reasoning is shown as written"
+        );
+        assert_eq!(served_message("opencode-v2", false, &reply).unwrap(), reply);
+        let typed = json!({"id": "u1", "type": "user", "text": format!("{sign}1{sign} is it")});
+        assert_eq!(served_message("opencode-v2", true, &typed).unwrap(), typed);
+        let pi = json!({"type": "message", "id": "e1", "message": {"role": "assistant",
+            "content": [{"type": "text", "text": echoed}]}});
+        assert_eq!(
+            served_message("pi", true, &pi).unwrap()["message"]["content"][0]["text"],
+            "ok"
+        );
+        let result = json!({"type": "message", "id": "e2", "message": {"role": "toolResult",
+            "content": [{"type": "text", "text": echoed}]}});
+        assert_eq!(served_message("pi", true, &result).unwrap(), result);
+        // A digest taken before cleaning, over the strip list's form, still matches.
+        let legacy = super::super::transcript::digest(&reply);
+        assert_eq!(
+            served_if_unchanged("opencode-v2", true, &reply, &legacy).unwrap(),
+            Some(served.clone())
+        );
+        let current = super::super::transcript::digest(&served);
+        assert!(served_if_unchanged("opencode-v2", true, &reply, &current)
+            .unwrap()
+            .is_some());
+        assert!(served_if_unchanged("opencode-v2", true, &reply, "other")
+            .unwrap()
+            .is_none());
     }
 
     /// A Pi session's entries come back from its journal as the contract serves them:

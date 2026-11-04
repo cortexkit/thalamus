@@ -686,7 +686,7 @@ impl DisplayState {
 /// sets a stored reply's cleaning bit (the session renders tags and does not answer its
 /// structured output as final text).
 fn cleans_model_text(record: &SessionRecord) -> bool {
-    record.render_tags && !super::structured::raw_final_text(&record.frozen)
+    record.cleans_replies()
 }
 
 /// How many trailing characters, from a `§` to the end of the text, may still be a tag

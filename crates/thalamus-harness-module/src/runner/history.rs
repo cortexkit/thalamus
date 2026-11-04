@@ -269,9 +269,10 @@ impl Runner {
                     }
                     _ => display::opencode_aisdk(&entry.message, limits),
                 };
+                // A reply is already cleaned of the tag its model echoed where the session
+                // renders tags: the served body is (`harness_content::served_message`).
                 let mut row = projected
                     .map_err(|_| Refusal::transient("host display projection unavailable"))?;
-                clean_reply_row(&mut row);
                 let (sender, client_message_id) = self
                     .store
                     .snapshot(reference, |tx| tx.message_send_facts(&entry.mid))?;
@@ -427,46 +428,12 @@ impl Runner {
     }
 }
 
-/// A model reply's display row, cleaned of the tag notation the model echoes. The host
-/// stores the reply as the model wrote it, `§32§ ` prefix included, since a runner never
-/// rewrites host data; an app shows the reply the way the model meant it, cleaned by the
-/// rule the compaction view library maps replies with (`clean_reply`). The person's own
-/// text and every other kind of row are shown as stored.
-fn clean_reply_row(row: &mut display::DisplayRow) {
-    if row.role != "assistant" {
-        return;
-    }
-    for part in &mut row.parts {
-        if let display::DisplayPart::Text(text) = part {
-            text.text = cortexkit_compaction_view::clean::clean_reply(&text.text).text;
-        }
-    }
-    row.text = cortexkit_compaction_view::clean::clean_reply(&row.text).text;
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::tests::{fixture, owner, Fixture};
     use super::*;
     use store::entries::EntryInput;
     use store::entries::SourceCheckpoint;
-
-    #[test]
-    fn a_reply_row_is_shown_without_the_tag_the_model_echoed_and_a_persons_text_as_typed() {
-        let reply = json!({"id": "msg_a", "type": "assistant", "time": {"created": 1, "completed": 2},
-            "finish": "stop", "content": [{"type": "text", "text": "§32§ I have read pass.rs"}]});
-        let mut row = display::opencode_v2(&reply, None).unwrap();
-        clean_reply_row(&mut row);
-        assert_eq!(row.text, "I have read pass.rs");
-        assert!(
-            matches!(&row.parts[0], display::DisplayPart::Text(text) if text.text == "I have read pass.rs")
-        );
-        let typed = json!({"id": "msg_u", "type": "user", "time": {"created": 3},
-            "text": "§1§ is the tag I mean"});
-        let mut row = display::opencode_v2(&typed, None).unwrap();
-        clean_reply_row(&mut row);
-        assert_eq!(row.text, "§1§ is the tag I mean");
-    }
 
     #[tokio::test]
     async fn display_sender_is_joined_per_send_without_changing_raw_reads() {

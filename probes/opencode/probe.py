@@ -102,6 +102,9 @@ class Mock(BaseHTTPRequestHandler):
         if ref:
             # A reply naming an earlier output by its number, as a rich UI reference.
             answer["choices"][0]["message"]["content"] = "See $$tc(" + ref.group(1) + ")."
+        elif last.get("role") == "user" and "TAG_ECHO" in json.dumps(last.get("content")):
+            # A reply that echoes the tag notation its request showed, as models do.
+            answer["choices"][0]["message"]["content"] = "\u00a735\u00a7 ok"
         elif last.get("role") == "user" and "ABSENT_TOOL_PROBE" in json.dumps(last.get("content")):
             # A call to a tool the session does not offer; OpenCode must answer it with an
             # error result instead of failing the run.

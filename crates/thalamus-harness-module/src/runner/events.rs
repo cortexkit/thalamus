@@ -2330,11 +2330,60 @@ impl Runner {
                 tracing::warn!(target: "runner", %error, "idle private host stop will retry");
             }
             self.release_held(&session_ref, &session);
+            self.reseal_replies(&session_ref, &session);
             if self.cut_work_pending(&session_ref).unwrap_or(false) {
                 drop(_guard.take());
                 let _ = self.prepare_window(&session_ref).await;
             }
         }
+    }
+
+    /// Once per session, for a session that serves its model replies cleaned of echoed
+    /// tags: move every reply stored before replies were served cleaned to the digest
+    /// and descriptor record of its cleaned form ([`store::Tx::reseal_replies`]). Reads
+    /// already serve those replies cleaned; this keeps their descriptor records true to
+    /// the bytes served. A failed pass retries on the next sweep.
+    pub(crate) fn reseal_replies(&self, session_ref: &str, session: &SessionRecord) {
+        if session.content.is_none() || !session.cleans_replies() {
+            return;
+        }
+        if self
+            .store
+            .snapshot(session_ref, |tx| tx.replies_resealed())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let Ok(codec) = store::entry_codec::for_session(session) else {
+            return;
+        };
+        let (mut resealed, mut kept, mut after) = (0, 0, None);
+        loop {
+            match self.store.write(session_ref, |tx| {
+                tx.reseal_replies(codec, after.take(), 256)
+            }) {
+                Ok(batch) => {
+                    resealed += batch.released;
+                    kept += batch.kept;
+                    match batch.next {
+                        Some(next) => after = Some(next),
+                        None => break,
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(target: "runner", session = session_ref, %error, "moving replies to their cleaned digest will retry");
+                    return;
+                }
+            }
+        }
+        if let Err(error) = self
+            .store
+            .write(session_ref, |tx| tx.mark_replies_resealed())
+        {
+            tracing::warn!(target: "runner", session = session_ref, %error, "recording the cleaned replies will retry");
+            return;
+        }
+        tracing::info!(target: "runner", session = session_ref, resealed, kept, "stored replies moved to the digest of their cleaned form");
     }
 
     /// Once per session and process, once the session's harness store is known: drop

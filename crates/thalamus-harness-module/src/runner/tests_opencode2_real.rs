@@ -340,6 +340,22 @@ async fn real_opencode2_session_runs_a_turn_and_stores_it() {
         .collect();
     assert_eq!(roles, ["user", "assistant"], "{history}");
     assert!(rows[0].to_string().contains("Say hello."), "{history}");
+    // A session whose plan renders no tag numbers serves a reply exactly as stored, even
+    // one that looks like tag notation.
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "TAG_ECHO", "send_id": "probe-tag"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let read = rig
+        .call(&binding, "session.read", json!({"from_ordinal": 1}))
+        .await;
+    assert!(
+        read.to_string().contains("\u{a7}35\u{a7} ok"),
+        "a reply was cleaned in a session that renders no numbers: {read}"
+    );
     rig.running.shutdown().await;
 }
 
@@ -612,6 +628,102 @@ async fn real_opencode2_session_renders_its_compaction_view() {
         1,
         "{page}"
     );
+
+    // A reply echoing the tag notation its request showed: OpenCode keeps it as the
+    // model wrote it, and every read serves it cleaned.
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "TAG_ECHO", "send_id": "compacted-3"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let host = rig.runner.host_for(&session).unwrap().clone();
+    let handle = session.host.clone().unwrap();
+    let rows = host.transcript(&session.key, &handle.id).await.unwrap();
+    let echoed = rows
+        .iter()
+        .rev()
+        .find(|row| row["type"] == "assistant")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        echoed["content"][0]["text"], "\u{a7}35\u{a7} ok",
+        "{echoed}"
+    );
+    let mid = echoed["id"].as_str().unwrap().to_owned();
+    let reply_text = |page: &Value| -> Value {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["mid"] == mid.as_str())
+            .map(|entry| entry["message"]["content"][0]["text"].clone())
+            .unwrap_or_else(|| panic!("{page}"))
+    };
+    let read = rig
+        .call(&binding, "session.read", json!({"from_ordinal": 1}))
+        .await;
+    assert_eq!(reply_text(&read), "ok", "{read}");
+    let history = rig
+        .call(&binding, "session.history", json!({"limit": 50}))
+        .await;
+    assert_eq!(reply_text(&history), "ok", "{history}");
+
+    // A reply stored before replies were served cleaned carries the digest of the strip
+    // list's form alone: reads still accept and clean it, and the session's reseal pass
+    // moves it to the cleaned form's digest.
+    let legacy = super::store::transcript::digest(
+        &super::store::harness_content::served_message("opencode-v2", false, &echoed).unwrap(),
+    );
+    let cleaned = super::store::transcript::digest(
+        &super::store::harness_content::served_message("opencode-v2", true, &echoed).unwrap(),
+    );
+    assert_ne!(legacy, cleaned);
+    let digest_of = || -> String {
+        rig.store
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT entry_digest FROM harness_runner_entry WHERE session_ref=?1 AND mid=?2",
+                    [reference.as_str(), mid.as_str()],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        digest_of(),
+        cleaned,
+        "a new reply is digested in its cleaned form"
+    );
+    rig.store
+        .with_conn(|c| {
+            c.execute(
+                "UPDATE harness_runner_entry SET entry_digest=?3 WHERE session_ref=?1 AND mid=?2",
+                [reference.as_str(), mid.as_str(), legacy.as_str()],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    let read = rig
+        .call(&binding, "session.read", json!({"from_ordinal": 1}))
+        .await;
+    assert_eq!(reply_text(&read), "ok", "{read}");
+    // The background sweep may already have checked this session; a store from before
+    // this build hasn't.
+    rig.store
+        .with_conn(|c| {
+            c.execute(
+                "DELETE FROM harness_runner_resealed_replies WHERE session_ref=?1",
+                [reference.as_str()],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    rig.runner.reseal_replies(&reference, &session);
+    assert_eq!(digest_of(), cleaned, "the reseal pass moved the reply");
     rig.running.shutdown().await;
 }
 

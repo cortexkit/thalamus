@@ -1132,7 +1132,26 @@ pub(crate) struct Compacting {
     pub(crate) moved_views: Option<std::path::PathBuf>,
 }
 
+/// [`SessionRecord::cleans_replies`] from the record's members, for a reader that
+/// holds the record as JSON.
+pub(crate) fn cleans_replies(
+    render_tags: bool,
+    has_compaction: bool,
+    frozen: &Map<String, Value>,
+) -> bool {
+    (render_tags || has_compaction) && !structured::raw_final_text(frozen)
+}
+
 impl SessionRecord {
+    /// Whether this session's model replies are served cleaned of the tag notation the
+    /// model echoes: the session's requests render tag numbers (its plan names a
+    /// compaction provider, or renders tags), and its runs don't keep their final text
+    /// raw for structured output. A session's plan can't change its compaction item, so
+    /// this holds for the session's whole life.
+    pub(crate) fn cleans_replies(&self) -> bool {
+        cleans_replies(self.render_tags, self.compaction.is_some(), &self.frozen)
+    }
+
     /// The incarnation readers bind pages to. A record written before incarnations
     /// existed gets one derived from its session and history version, stable for it.
     pub(crate) fn incarnation(&self) -> String {
