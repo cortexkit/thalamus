@@ -2428,16 +2428,24 @@ fn pi_turns(
 /// The module's process CPU per model step of a Pi head under a compaction provider, at
 /// 1,000 and 150,000 journal entries. Pi appends one turn before each step; the module
 /// then sends the provider the notice for that turn's new entries, as storing them does,
-/// and serves the step. The provider's view cuts all but the newest 1,000 entries at both sizes, as
-/// a real session's would, so only the history before the cut differs. Prints each
-/// step's CPU and wall time, with the step that runs Setup and the first step after the
-/// view applies reported apart. Run in release mode with `--nocapture`.
+/// and serves the step. At both sizes the provider's view keeps the newest 500 entries,
+/// and every 50 steps it hands over a new view that cuts back to the newest 500, as a
+/// provider folding a growing session does: so both sizes render the same window, and
+/// only the history before the cut differs. 200 measured steps per size, after 3
+/// warm-up steps; the step that runs Setup, the first step after the first view
+/// applies (which reads the whole transcript once to find where its window starts) and
+/// each handover of a view are reported apart. Prints the median, the 95th percentile
+/// and every step's CPU. Run in release mode with `--nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement: run in release mode with --nocapture"]
 async fn pi_step_cost_at_1k_and_150k_entries() {
     use crate::runner::test_providers::{attach_to_runner, Mc};
     use cortexkit_role_compaction::read::Role;
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    const KEPT: usize = 500;
+    const WARM_UP: usize = 3;
+    const STEPS: usize = 200;
+    const EVERY: usize = 50;
     for size in [1_000usize, 150_000] {
         let f = fixture();
         f.source.compaction.store(true, Ordering::SeqCst);
@@ -2447,18 +2455,14 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
         let reference = reference(&session);
         let file = f._dir.path().join(format!("{session}.jsonl"));
         let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
-            "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
-        .to_string()];
+            "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"}).to_string()];
         let mut leaf = pi_turns(&mut lines, None, 0, size);
         std::fs::write(&file, lines.join("\n") + "\n").unwrap();
         let mut open_payload = payload(&session);
         open_payload["session_file"] = json!(file);
         open_payload["model"]["context_window"] = json!(1_000_000);
         open_payload["model"]["max_output_tokens"] = json!(32_000);
-        let (_, opened) = f
-            .endpoint
-            .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, open_payload)
-            .await;
+        let (_, opened) = f.endpoint.exchange(&f.endpoint.boot, shim_v4::PI_OPEN, open_payload).await;
         assert_ne!(opened["accepted"], false, "{opened}");
         let token = opened["session_token"].as_str().unwrap().to_owned();
         let runner = f.endpoint.runner.clone();
@@ -2473,93 +2477,76 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
                 let cpu = process_cpu_us();
                 runner.compaction_notify(&reference).await.unwrap();
                 let (_, answer) = endpoint
-                    .exchange(
-                        &token,
-                        shim_v4::PI_STEP,
-                        json!({"protocol_version": 4,
-                        "request_id": uuid::Uuid::new_v4(), "session_id": session, "at_ms": at}),
-                    )
+                    .exchange(&token, shim_v4::PI_STEP, json!({"protocol_version": 4,
+                        "request_id": uuid::Uuid::new_v4(), "session_id": session, "at_ms": at}))
                     .await;
-                (
-                    process_cpu_us() - cpu,
-                    started.elapsed().as_micros() as u64,
-                    answer,
-                )
+                assert!(answer.get("refused").is_none(), "{answer}");
+                (process_cpu_us() - cpu, started.elapsed().as_micros() as u64)
             }
         };
-        let (setup_cpu, setup_wall, answer) = step(1).await;
-        assert!(answer.get("refused").is_none(), "{answer}");
-        // The provider's view cuts all but the newest 1,000 entries.
         let mut provider = head_binding(&session, "magic-context");
         provider.role_versions = Some(std::collections::BTreeMap::from([(
-            "compaction-runner".to_owned(),
-            "v1".to_owned(),
-        )]));
-        if size > 1_000 {
-            let through = format!("e{}", size - 1_000 - 1);
-            let view = View::seal(
-                1,
-                vec![
-                    Edit::new(
-                        1,
-                        EditOp::Insert {
-                            at: InsertAt::Start,
-                            message: InsertedMessage::new(
-                                "head",
-                                Role::User,
-                                vec!["summary".into()],
-                            ),
-                        },
-                    ),
-                    Edit::new(1, EditOp::Cut { through }),
-                ],
-            );
-            let accepted = call_as(
-                &runner,
-                &provider,
-                "session.apply_view",
-                json!({"view": view}),
-            )
-            .await
-            .unwrap_or_else(|refusal| panic!("apply_view refused: {refusal:?}"));
-            assert_eq!(accepted["answer"], "accepted", "{accepted}");
-        }
-        let mut rows = Vec::new();
+            "compaction-runner".to_owned(), "v1".to_owned())]));
+        // The provider's view: a summary at the start, and a cut that keeps the newest
+        // `KEPT` entries of `total`. Each turn is four entries, so the cut falls on a
+        // turn's final reply and never splits a tool call from its result.
+        let mut version = 0u64;
+        let hand_over = |total: usize, version: u64| {
+            let runner = runner.clone();
+            let provider = provider.clone();
+            async move {
+                let view = View::seal(version, vec![
+                    Edit::new(1, EditOp::Insert { at: InsertAt::Start,
+                        message: InsertedMessage::new("head", Role::User, vec!["summary".into()]) }),
+                    Edit::new(version, EditOp::Cut { through: format!("e{}", total - KEPT - 1) }),
+                ]);
+                let cpu = process_cpu_us();
+                let accepted = call_as(&runner, &provider, "session.apply_view", json!({"view": view}))
+                    .await
+                    .unwrap_or_else(|refusal| panic!("apply_view refused: {refusal:?}"));
+                assert_eq!(accepted["answer"], "accepted", "{accepted}");
+                process_cpu_us() - cpu
+            }
+        };
+        let (setup_cpu, _) = step(1).await;
+        version += 1;
+        let first_handover = hand_over(size, version).await;
         let mut next = size;
-        for n in 0..13u64 {
+        let turn = |leaf: Option<String>, next: &mut usize| {
             let mut appended = Vec::new();
-            leaf = pi_turns(&mut appended, leaf, next, 4);
-            next += 4;
-            let mut journal = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&file)
-                .unwrap();
+            let leaf = pi_turns(&mut appended, leaf, *next, 4);
+            *next += 4;
+            let mut journal = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
             writeln!(journal, "{}", appended.join("\n")).unwrap();
-            let (cpu, wall, answer) = step(2 + n).await;
-            assert!(answer.get("refused").is_none(), "{answer}");
-            rows.push((cpu, wall));
+            leaf
+        };
+        leaf = turn(leaf, &mut next);
+        let (applies_cpu, _) = step(2).await;
+        for n in 0..WARM_UP {
+            leaf = turn(leaf, &mut next);
+            step(3 + n as u64).await;
         }
-        // The first step after the view applies reads the whole transcript once, to find
-        // where its window starts; every later step reads only the window.
-        let (applied_cpu, applied_wall) = rows.remove(0);
-        let mut cpus: Vec<u64> = rows.iter().map(|r| r.0).collect();
-        cpus.sort_unstable();
-        eprintln!(
-            "pi step cost: entries={size} setup_step cpu_us={setup_cpu} wall_us={setup_wall}"
-        );
-        eprintln!(
-            "pi step cost: entries={size} view_applies cpu_us={applied_cpu} wall_us={applied_wall}"
-        );
-        eprintln!(
-            "pi step cost: entries={size} steps cpu_us={:?} wall_us={:?}",
-            rows.iter().map(|r| r.0).collect::<Vec<_>>(),
-            rows.iter().map(|r| r.1).collect::<Vec<_>>()
-        );
-        eprintln!(
-            "pi step cost: entries={size} cpu_us median={} min={} max={}",
-            cpus[cpus.len() / 2],
-            cpus[0],
-            cpus[cpus.len() - 1]
-        );
+        let mut cpus = Vec::with_capacity(STEPS);
+        let mut walls = Vec::with_capacity(STEPS);
+        let mut handovers = Vec::new();
+        for n in 0..STEPS {
+            if n > 0 && n % EVERY == 0 {
+                version += 1;
+                handovers.push(hand_over(next, version).await);
+            }
+            leaf = turn(leaf, &mut next);
+            let (cpu, wall) = step(10 + n as u64).await;
+            cpus.push(cpu);
+            walls.push(wall);
+        }
+        let mut sorted = cpus.clone();
+        sorted.sort_unstable();
+        let at = |q: f64| sorted[((sorted.len() as f64 - 1.0) * q).round() as usize];
+        eprintln!("pi step cost: entries={size} setup_step_cpu_us={setup_cpu} first_view_handover_cpu_us={first_handover} first_step_under_a_view_cpu_us={applies_cpu}");
+        eprintln!("pi step cost: entries={size} later_view_handovers_cpu_us={handovers:?}");
+        eprintln!("pi step cost: entries={size} steps={STEPS} cpu_us median={} p95={} min={} max={}",
+            at(0.5), at(0.95), sorted[0], sorted[sorted.len() - 1]);
+        eprintln!("pi step cost: entries={size} raw_cpu_us={cpus:?}");
+        eprintln!("pi step cost: entries={size} raw_wall_us={walls:?}");
     }
 }
