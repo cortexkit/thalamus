@@ -14,10 +14,11 @@ use cortexkit_role_compaction::setup::ModelRef;
 /// How long a step waits for a ride's answer.
 pub const DEADLINE_MS: u64 = 15_000;
 
-/// The causes our runners can detect, which the session's compaction Setup lists (RD5).
-/// They see every request they send, its model, its system text and tools and its size,
-/// and the routing relay sees the account an auth plugin asked for. Anything not listed
-/// is unknown to the provider, never "didn't happen":
+/// The causes our runners can detect, which the session's compaction Setup lists. The
+/// compaction contract has a runner list only causes it detects, and a provider treat any
+/// other cause as unknown, never as "didn't happen". Our runners see every request they
+/// send, its model, its system text and tools and its size, and the routing relay sees
+/// the account an auth plugin asked for. They leave out:
 /// - `cache_expired`: the auth plugin, not the runner, decides how long a prompt cache
 ///   lives. anthropic-auth asks for a 1-hour cache and can keep an idle session's cache
 ///   warm past that, so no timer the runner keeps says when it's gone. A guess costs the
