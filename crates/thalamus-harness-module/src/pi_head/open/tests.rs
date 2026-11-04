@@ -3159,7 +3159,7 @@ async fn batches_before_setup_send_no_notice() {
 
 /// The module accepts exactly the Pi versions the extension does. The extension checks
 /// first, so a version only it accepts would attach to a module that refuses it with a
-/// bare `invalid_request`, which is how Pi 1.5.0 first failed.
+/// bare `invalid_request`, leaving the person's Pi running unmanaged.
 #[test]
 fn the_module_and_the_extension_accept_the_same_pi_versions() {
     let source = include_str!("../../../../../pi-extension/thalamus/head/bootstrap.mjs");
