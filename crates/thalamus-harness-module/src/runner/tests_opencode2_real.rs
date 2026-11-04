@@ -2556,6 +2556,21 @@ impl CostHead {
     }
 }
 
+/// The module's (this process's) resident memory now, and its peak so far, as the system
+/// reports them; empty where it doesn't. OpenCode runs in its own process.
+fn module_memory() -> String {
+    std::fs::read_to_string("/proc/self/status")
+        .map(|status| {
+            status
+                .lines()
+                .filter(|line| line.starts_with("VmRSS") || line.starts_with("VmHWM"))
+                .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}
+
 /// The 50th and 95th percentiles of `values`.
 fn median_p95(values: &[u64]) -> (u64, u64) {
     let mut sorted = values.to_vec();
@@ -2653,8 +2668,12 @@ async fn opencode2_turn_cost_at_1k_and_150k_messages() {
 /// turns (1,000 by default). Then turns alternate between the two, 200 each, with which
 /// one goes first alternating too, so the host's load at any moment falls on both alike
 /// and drops out of the comparison. Both get a fresh view every `COST_EVERY` rounds,
-/// starting with the first, so their windows match throughout. Prints each head's median
-/// and 95th percentile, their ratio, and every turn's CPU.
+/// starting with the first, so their windows match throughout. Every turn, aging and
+/// measured alike, goes through the runner's `session.send` and is followed through
+/// `run.status` to its end, so the plugin's step, the provider's notice and the view
+/// fetch all run as in production. Prints the module's memory before and after aging,
+/// each head's median and 95th percentile, their ratio, and every turn's CPU in round
+/// order (each round's aged and fresh turn at the same index).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement: OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN, release mode, --nocapture"]
 async fn opencode2_turn_cost_by_turns_taken() {
@@ -2680,6 +2699,10 @@ async fn opencode2_turn_cost_by_turns_taken() {
         head.hand_over(&rig).await;
         head.turn(&rig).await;
     }
+    eprintln!(
+        "opencode2 turns taken: before aging, module memory {}",
+        module_memory()
+    );
     for n in 0..age {
         if n > 0 && n % COST_EVERY == 0 {
             aged.hand_over(&rig).await;
@@ -2687,8 +2710,9 @@ async fn opencode2_turn_cost_by_turns_taken() {
         aged.turn(&rig).await;
     }
     eprintln!(
-        "opencode2 turns taken: aged by {age} turns, now {} taken",
-        aged.turns
+        "opencode2 turns taken: aged by {age} turns, now {} taken; module memory {}",
+        aged.turns,
+        module_memory()
     );
     let (mut aged_cpus, mut fresh_cpus) = (Vec::new(), Vec::new());
     for n in 0..ROUNDS {
@@ -2718,6 +2742,10 @@ async fn opencode2_turn_cost_by_turns_taken() {
         "opencode2 turns taken: ratio aged/fresh median={:.3} p95={:.3}",
         aged_median as f64 / fresh_median as f64,
         aged_p95 as f64 / fresh_p95 as f64
+    );
+    eprintln!(
+        "opencode2 turns taken: after measuring, module memory {}",
+        module_memory()
     );
     eprintln!("opencode2 turns taken: aged raw_cpu_us={aged_cpus:?}");
     eprintln!("opencode2 turns taken: fresh raw_cpu_us={fresh_cpus:?}");

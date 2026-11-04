@@ -23,10 +23,11 @@
 //! entry's id and `pi.type` its `type`; only message, custom message and branch summary
 //! entries have an `entry` number. A message entry also names its `message.role`, and a
 //! tool result whether it names the call it answers (`has_tool_call_id`). A provider
-//! moving the session in needs both to rebuild the part numbers Pi's own compaction
-//! plugin gave it: that plugin folds a tool result that names its call into the message
-//! after it, and skips one that names none. With `--head` it
-//! prints the newest entry's cursor and the model of the branch's newest model change,
+//! moving the session in needs both to rebuild the numbers Pi's own compaction plugin
+//! showed the model before each message part (the numbers its summaries and `ctx_reduce`
+//! calls refer to): that plugin folds a tool result that names its call into the message
+//! after it, and skips one that names none. With `--head` it prints the newest entry's
+//! cursor and the model of the branch's newest model change,
 //! with that model's provider rules; a journal holds no context window, which the head
 //! reports when it attaches.
 
