@@ -165,7 +165,8 @@ impl CompactionStore {
     }
 
     /// Discard the session's compaction state, its part numbers and its replies' views.
-    /// Its history-version floor stays.
+    /// The highest history version it served stays (the floor, see the module notes), so
+    /// a session moved back under the same id never serves a version apps already hold.
     pub fn erase(&self, session_ref: &str) -> Result<(), crate::Error> {
         self.0.with_conn(|conn| {
             for table in [
