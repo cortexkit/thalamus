@@ -722,8 +722,49 @@ async fn real_opencode2_session_renders_its_compaction_view() {
             .map(drop)
         })
         .unwrap();
+    // Until the pass moves it, the reply's descriptor record is the uncleaned one, here
+    // stood in for by a digest no read may serve: a blocks read describes the cleaned
+    // body it serves, with the digests it keeps once the pass has moved the reply.
+    rig.store
+        .with_conn(|c| {
+            c.execute(
+                "UPDATE harness_runner_entry_media SET digest='uncleaned' WHERE session_ref=?1
+                 AND ordinal=(SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND mid=?2)",
+                [reference.as_str(), mid.as_str()],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    let blocks_digest = || {
+        let rig = &rig;
+        let binding = &binding;
+        let mid = mid.clone();
+        async move {
+            let page = rig
+                .call(
+                    binding,
+                    "session.read",
+                    json!({"from_ordinal": 1, "media": "blocks"}),
+                )
+                .await;
+            page["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["mid"] == mid.as_str())
+                .map(|entry| (entry["digest"].clone(), entry["part_digests"].clone()))
+                .unwrap_or_else(|| panic!("{page}"))
+        }
+    };
+    let before = blocks_digest().await;
+    assert_ne!(before.0, "uncleaned", "a read served the uncleaned record");
     rig.runner.reseal_replies(&reference, &session);
     assert_eq!(digest_of(), cleaned, "the reseal pass moved the reply");
+    assert_eq!(
+        blocks_digest().await,
+        before,
+        "the reply's digests changed when the pass moved it"
+    );
     rig.running.shutdown().await;
 }
 

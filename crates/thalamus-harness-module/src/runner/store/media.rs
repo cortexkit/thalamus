@@ -260,6 +260,22 @@ impl Tx<'_> {
         let Some((digest, parts, payloads)) = record else {
             return Ok(None);
         };
+        // A model reply stored before replies were served cleaned keeps the descriptor
+        // record of its uncleaned form until its session's reseal pass moves it
+        // (`Tx::reseal_replies`). Every read serves the cleaned body, so until then its
+        // description is computed here from that body, never taken from the record.
+        let unmoved = self.cleans_replies()?
+            && !self.replies_resealed()?
+            && self
+                .tx
+                .query_row(
+                    "SELECT role FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+                    params![self.session_ref, lineage, ordinal],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .is_some_and(|role| role == "assistant");
+        let rebuild = rebuild || unmoved;
         if !rebuild {
             let envelope = self.tx.query_row(
                 "SELECT written_at, run_id, delivered_as FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
@@ -290,6 +306,29 @@ impl Tx<'_> {
         };
         let message: serde_json::Value =
             serde_json::from_str(&entry.raw).map_err(|e| corrupt(0, e))?;
+        // The body read back is the cleaned one; an entry still on its uncleaned digest
+        // hasn't been moved, so describe the body served now.
+        if unmoved && super::transcript::digest(&message) != entry.entry_digest {
+            let (described, parts, _media) =
+                codec
+                    .describe(&message, entry.tag_rendered)
+                    .map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            5,
+                            rusqlite::types::Type::Text,
+                            error.into(),
+                        )
+                    })?;
+            return Ok(Some(DescribedEntry {
+                ordinal: entry.ordinal,
+                written_at: entry.written_at,
+                run_id: entry.run_id,
+                delivered_as: entry.delivered_as,
+                digest: described.digest.clone(),
+                parts,
+                described,
+            }));
+        }
         let exposed = codec.exposed(&message, entry.tag_rendered);
         let described = Described::rebuild(
             digest.clone(),
