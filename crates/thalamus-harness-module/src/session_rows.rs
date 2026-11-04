@@ -91,7 +91,8 @@ fn lines(rows: &[Value]) -> Vec<Value> {
 /// model, that model's context window, the reserve the runner keeps for the reply (as
 /// Setup reports it), the provider rules, and the cursor of its newest entry. The entries
 /// are mapped and numbered as the runner maps a session no module has sent to yet, so
-/// the checksum is the one the runner checks a view against.
+/// the checksum is the one the runner checks when it installs a compaction provider's
+/// first view of the moved session (the view names the newest entry it covers).
 fn head(info: &Value, models: &[Value], rows: &[Value]) -> Result<Value, String> {
     let provider = info["model"]["providerID"]
         .as_str()
