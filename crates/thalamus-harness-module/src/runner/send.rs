@@ -1431,45 +1431,53 @@ impl Runner {
                 ));
             }
         }
-        let runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.runs())?;
-        // A native POST may be in flight before its user row or first model request
-        // is visible. Steers belong to that starting run too. An accepted queue entry
-        // with no handoff is not enough evidence to join it.
-        let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
-        let starting_runs: std::collections::BTreeSet<String> = {
-            let ledger = self
-                .ledger
-                .lock()
-                .map_err(|_| Refusal::transient("ledger unavailable"))?;
-            sends
-                .iter()
-                .filter(|s| s.lineage == session.lineage)
-                .filter_map(|send| {
-                    let receipt = ledger
-                        .record(&DeliveryId(send.delivery_id.clone()))
-                        .ok()??;
-                    matches!(
-                        receipt.state,
-                        ReceiptState::HandedToHost
-                            | ReceiptState::OutcomeUnknown
-                            | ReceiptState::Landed { .. }
-                    )
-                    .then(|| send.run_id.clone())
-                })
-                .collect()
+        // Only the history line's runs in progress can be joined: they're read through
+        // their own index, and only the one joined is loaded whole.
+        let live: Vec<super::read::RunMeta> = self.store.read(session_ref, |tx| tx.live_runs())?;
+        let live: Vec<_> = live
+            .into_iter()
+            .filter(|run| run.lineage == session.lineage)
+            .collect();
+        let joined = match live.iter().rev().find(|run| run.state == "active") {
+            Some(run) => Some(run.run_id.clone()),
+            None if live.iter().any(|run| run.state == "pending") => {
+                // A native POST may be in flight before its user row or first model
+                // request is visible. Steers belong to that starting run too. An
+                // accepted queue entry with no handoff is not enough evidence to join it.
+                let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
+                let starting_runs: std::collections::BTreeSet<String> = {
+                    let ledger = self
+                        .ledger
+                        .lock()
+                        .map_err(|_| Refusal::transient("ledger unavailable"))?;
+                    sends
+                        .iter()
+                        .filter(|s| s.lineage == session.lineage)
+                        .filter_map(|send| {
+                            let receipt = ledger
+                                .record(&DeliveryId(send.delivery_id.clone()))
+                                .ok()??;
+                            matches!(
+                                receipt.state,
+                                ReceiptState::HandedToHost
+                                    | ReceiptState::OutcomeUnknown
+                                    | ReceiptState::Landed { .. }
+                            )
+                            .then(|| send.run_id.clone())
+                        })
+                        .collect()
+                };
+                live.iter()
+                    .rev()
+                    .find(|run| run.state == "pending" && starting_runs.contains(&run.run_id))
+                    .map(|run| run.run_id.clone())
+            }
+            None => None,
         };
-        let active = runs
-            .iter()
-            .rev()
-            .find(|r| r.lineage == session.lineage && r.state == "active")
-            .or_else(|| {
-                runs.iter().rev().find(|r| {
-                    r.lineage == session.lineage
-                        && r.state == "pending"
-                        && starting_runs.contains(&r.run_id)
-                })
-            })
-            .cloned();
+        let active: Option<RunRecord> = match joined {
+            Some(run_id) => self.store.read(session_ref, |tx| tx.run(&run_id))?,
+            None => None,
+        };
         let delivery = if ordered.is_some() {
             String::new()
         } else {
@@ -1568,7 +1576,9 @@ impl Runner {
                 tx.event(json!({"event": "admitted", "lineage_id": session.lineage}));
             }
             if let Some(order) = &send.ordered {
-                let previous: Vec<SendRecord> = tx.sends()?;
+                // Only a send still waiting can be replaced, so the waiting ones are read
+                // through their own index.
+                let previous: Vec<SendRecord> = tx.live_sends()?;
                 for mut old in previous {
                     if old.lineage == session.lineage && old.state == SendState::Accepted && old.delivery.is_empty()
                         && old.ordered.as_ref().is_some_and(|o| cortexkit_role_llm_runner::delivery_order::replaces(

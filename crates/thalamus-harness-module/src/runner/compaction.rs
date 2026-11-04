@@ -486,7 +486,7 @@ impl Runner {
         // the compaction contract requires, so the provider sees what the model saw.
         let sends: Vec<SendRecord> = self
             .store
-            .read(session_ref, |tx| tx.sends())
+            .read(session_ref, |tx| tx.tool_result_sends())
             .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
         for (send, landing) in super::tool_result::landings(&sends, &session.lineage) {
             let Some(ordered) = send.ordered.as_ref() else {

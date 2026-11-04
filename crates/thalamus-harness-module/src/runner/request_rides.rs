@@ -108,7 +108,7 @@ impl Runner {
         let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(Vec::new());
         };
-        let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
+        let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.tool_result_sends())?;
         Ok(landings(&sends, &session.lineage)
             .into_iter()
             .map(|(_, landing)| json!({"call_key": landing.call_key, "text": landing.rendered}))
@@ -138,9 +138,10 @@ impl Runner {
         if session.tool_result_step.as_deref() == Some(mid.as_str()) {
             return Ok(false);
         }
-        let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
-        let runs: Vec<super::read::RunMeta> =
-            self.store.read(session_ref, |tx| tx.run_summaries())?;
+        // Only sends still waiting can land, and only a run in progress carries them:
+        // both are read through their own indexes.
+        let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
+        let runs: Vec<super::read::RunMeta> = self.store.read(session_ref, |tx| tx.live_runs())?;
         // The run whose request carries the sends: the lineage's newest run in progress.
         let carrying = runs.iter().rev().find(|r| {
             r.lineage == session.lineage && matches!(r.state.as_str(), "active" | "pending")
@@ -221,11 +222,20 @@ impl Runner {
         let tag_rendered: Vec<bool> = changed
             .iter()
             .map(|index| {
-                runs.iter()
-                    .find(|r| r.run_id == sends[*index].run_id)
-                    .is_some_and(|r| r.tag_rendered)
+                let run_id = &sends[*index].run_id;
+                match runs.iter().find(|r| &r.run_id == run_id) {
+                    Some(run) => Ok(run.tag_rendered),
+                    // A send not joined to a run in progress keeps the run it was
+                    // accepted under.
+                    None => self
+                        .store
+                        .read(session_ref, |tx| {
+                            tx.run_summary::<super::read::RunMeta>(run_id)
+                        })
+                        .map(|run| run.is_some_and(|run| run.tag_rendered)),
+                }
             })
-            .collect();
+            .collect::<Result<_, Error>>()?;
         // Recorded before the surface answers: the request that sends it, and every
         // later one, replay it from here.
         self.store.write(session_ref, |tx| {

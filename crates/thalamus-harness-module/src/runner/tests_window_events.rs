@@ -717,9 +717,22 @@ struct Work {
     records: store::records::Cost,
 }
 
+/// What [`history_work`] measures once the history is seeded.
+#[derive(Clone, Copy)]
+enum Measured {
+    /// A model step's batch of two finished messages.
+    Batch,
+    /// A steer sent to the session while its run is active.
+    Steer,
+}
+
 /// Seed the complete pre-step history before taking counters. Completed runs,
 /// delivered sends, a long active run, and opaque call cursors all grow together.
 async fn history_work(size: usize) -> Work {
+    history_work_on(size, Measured::Batch).await
+}
+
+async fn history_work_on(size: usize, measured: Measured) -> Work {
     use cortexkit_role_llm_runner::tool_calls::RunToolCall;
     let f = fixture();
     let (reply, _) = active(&f).await;
@@ -769,7 +782,14 @@ async fn history_work(size: usize) -> Work {
     let mut parent = first["info"]["id"].as_str().unwrap().to_owned();
     push(&mut raw, &mut owners, first.clone(), &active_id);
     let mut ongoing = Vec::new();
-    for index in 0..size / 4 - 1 {
+    // A model step's batch is measured against an active run that grows with the
+    // history too. A steer joins the active run and loads it whole, so it is measured
+    // against a run of a few steps, and only the earlier runs and sends grow.
+    let steps = match measured {
+        Measured::Batch => size / 4 - 1,
+        Measured::Steer => 3,
+    };
+    for index in 0..steps {
         parent = format!("active-steer-{index:05}");
         let send = format!("active-send-{index:05}");
         let mid = format!("active-answer-{index:05}");
@@ -801,7 +821,9 @@ async fn history_work(size: usize) -> Work {
         "active-last-call".into(),
         ordinal,
     ));
-    assert_eq!(raw.len(), size);
+    if matches!(measured, Measured::Batch) {
+        assert_eq!(raw.len(), size);
+    }
     f.store.with_conn(|conn| {
         for table in ["harness_runner_entry_media","harness_runner_entry_part","harness_runner_entry_fact","harness_runner_entry","harness_runner_window_tag","harness_runner_message_index","harness_runner_run_summary"] { conn.execute(&format!("DELETE FROM {table} WHERE session_ref=?1"),[key()])?; }
         conn.execute("UPDATE harness_runner_lineage SET entry_count=0,host_count=0,last_mid=NULL,last_assistant_ordinal=NULL,latest_attributed_run=NULL,tagged_through=NULL,projection_through=NULL WHERE session_ref=?1",[key()])?;
@@ -876,24 +898,34 @@ async fn history_work(size: usize) -> Work {
     }).unwrap();
     store::entries::take_visits();
     store::records::take_cost();
-    batch(
-        &f,
-        (0..2)
-            .map(|index| {
-                answer(
-                    &format!("delta-{index}"),
-                    &parent,
-                    &format!("delta-call-{index}"),
-                    false,
-                )
-            })
-            .collect(),
-        vec![Step {
-            included_through_mid: Some("delta-1".into()),
-            ..Default::default()
-        }],
-    )
-    .await;
+    match measured {
+        Measured::Batch => {
+            batch(
+                &f,
+                (0..2)
+                    .map(|index| {
+                        answer(
+                            &format!("delta-{index}"),
+                            &parent,
+                            &format!("delta-call-{index}"),
+                            false,
+                        )
+                    })
+                    .collect(),
+                vec![Step {
+                    included_through_mid: Some("delta-1".into()),
+                    ..Default::default()
+                }],
+            )
+            .await;
+        }
+        Measured::Steer => {
+            let mut request = send("steer the active run", "measured-steer");
+            request["delivery"] = json!("steer");
+            let reply = f.call(&owner(), "session.send", request).await.unwrap();
+            assert!(reply.get("error").is_none(), "{reply}");
+        }
+    }
     let entries = store::entries::take_visits();
     Work {
         rows_read: entries.body_rows,
@@ -901,6 +933,30 @@ async fn history_work(size: usize) -> Work {
         rows_written: entries.written_rows,
         bytes_written: entries.written_bytes,
         records: store::records::take_cost(),
+    }
+}
+
+/// A steer sent while a run is active decodes no more records with 20 times the earlier
+/// runs and sends: finding the run to join reads the runs in progress and the sends
+/// still waiting, never every run or send the session ever had. The joined run is
+/// loaded whole, so its own calls and steers are read, but no earlier run's. The work
+/// the steer starts in the background (its notice, its turn event) can run while the
+/// counters are open, so run and call counts may differ by a few between the sizes;
+/// reading every earlier run would add thousands.
+#[tokio::test]
+async fn a_steer_decodes_no_earlier_runs_or_sends() {
+    let small = history_work_on(1_000, Measured::Steer).await;
+    let large = history_work_on(20_000, Measured::Steer).await;
+    eprintln!("steer at N=1000: {small:?}; N=20000: {large:?}");
+    assert_eq!(
+        small.records.decoded[0], large.records.decoded[0],
+        "a steer decoded earlier sends"
+    );
+    for (kind, name) in [(1, "runs"), (2, "calls")] {
+        assert!(
+            large.records.decoded[kind] <= small.records.decoded[kind] + 10,
+            "a steer decoded earlier {name}: {small:?} against {large:?}"
+        );
     }
 }
 

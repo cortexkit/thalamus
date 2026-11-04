@@ -703,7 +703,7 @@ impl Runner {
         }
         let sends: Vec<SendRecord> = self
             .store
-            .read(session_ref, |tx| tx.sends())
+            .read(session_ref, |tx| tx.tool_result_sends())
             .map_err(|_| "sends_unreadable")?;
         let appends = self
             .store

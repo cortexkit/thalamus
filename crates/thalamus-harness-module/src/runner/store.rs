@@ -361,6 +361,17 @@ impl Tx<'_> {
             records::Kind::Send,
         )
     }
+    /// The sends that rode a tool result (llm-runner's `tool_result` delivery), oldest
+    /// first, read through the index of such sends: every other send is skipped, so this
+    /// grows with the session's tool-result deliveries, not with all its sends.
+    pub fn tool_result_sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
+        self.record_rows(
+            "SELECT record FROM harness_runner_send INDEXED BY harness_runner_landing_mid \
+             WHERE session_ref=?1 AND json_extract(record,'$.ordered.tool_result') IS NOT NULL \
+             ORDER BY seq",
+            records::Kind::Send,
+        )
+    }
     pub fn run<T: DeserializeOwned>(&self, run_id: &str) -> rusqlite::Result<Option<T>> {
         self.load_run(run_id, true)
     }
