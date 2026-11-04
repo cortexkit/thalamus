@@ -415,9 +415,8 @@ impl HarnessContent for PiJournal {
                     Some(edit) if edit["replacement"].is_null() => PiEdit::Removed,
                     Some(edit) => PiEdit::Replaced(&edit["replacement"]),
                 };
-                pi_served_body(&found.entry, edit).map_err(|error| {
-                    format!("Pi entry {} unreadable: {error}", found.entry["id"])
-                })
+                pi_served_body(&found.entry, edit)
+                    .map_err(|error| format!("Pi entry {} unreadable: {error}", found.entry["id"]))
             })
             .collect()
     }

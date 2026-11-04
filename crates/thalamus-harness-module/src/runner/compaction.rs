@@ -300,7 +300,10 @@ impl Runner {
             .await
             .map_err(unavailable)?;
         if let (Some(marker), Some(handle)) = (due, session.host.as_ref()) {
-            match host.place_marker(&session.key, &handle.id, &marker.id).await {
+            match host
+                .place_marker(&session.key, &handle.id, &marker.id)
+                .await
+            {
                 Ok(()) => tracing::info!(target: "runner", session = %session_ref,
                     marker = %marker.id, version = marker.version, "asked the host for a compaction marker"),
                 Err(error) => tracing::warn!(target: "runner", session = %session_ref,

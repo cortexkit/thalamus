@@ -2063,7 +2063,9 @@ async fn real_pi_head_renders_its_compaction_view_and_writes_a_marker() {
         json!({"select": {"by": "after"}, "detail": "full"}),
     )
     .await;
-    let entries = page["entries"].as_array().unwrap_or_else(|| panic!("{page}"));
+    let entries = page["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"));
     let mid_at = |ordinal: u64| -> String {
         entries
             .iter()
@@ -2114,7 +2116,9 @@ async fn real_pi_head_renders_its_compaction_view_and_writes_a_marker() {
     };
     let before = request_with("FOURTH_TURN");
     assert!(
-        before.iter().any(|m| m.to_string().contains("SUMMARY_MARKER")),
+        before
+            .iter()
+            .any(|m| m.to_string().contains("SUMMARY_MARKER")),
         "the view's summary didn't reach the model: {before:?}"
     );
     assert!(
@@ -2206,5 +2210,8 @@ async fn core_turn(
         .iter()
         .filter(|e| e["type"] == "extension_error")
         .collect();
-    assert!(errors.is_empty(), "extension errors in {prompt}: {errors:?}");
+    assert!(
+        errors.is_empty(),
+        "extension errors in {prompt}: {errors:?}"
+    );
 }

@@ -194,7 +194,11 @@ fn the_whole_path_reads_in_order_and_later_reads_only_new_lines() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.jsonl");
     let long = "x".repeat(2_000);
-    let mut lines = vec![header(), message("a", None, "one"), message("x", Some("a"), "abandoned")];
+    let mut lines = vec![
+        header(),
+        message("a", None, "one"),
+        message("x", Some("a"), "abandoned"),
+    ];
     let mut parent = "a".to_owned();
     for n in 0..300 {
         let id = format!("m{n}");
@@ -208,12 +212,19 @@ fn the_whole_path_reads_in_order_and_later_reads_only_new_lines() {
     let total = std::fs::metadata(&path).unwrap().len();
     let mut journal = Journal::new(&path, SESSION);
     let ids = |found: &[Found]| -> Vec<String> {
-        found.iter().map(|f| f.entry["id"].as_str().unwrap().to_owned()).collect()
+        found
+            .iter()
+            .map(|f| f.entry["id"].as_str().unwrap().to_owned())
+            .collect()
     };
     let first = ids(&journal.path().unwrap());
     assert_eq!(first.len(), 303);
     assert_eq!(&first[..2], ["a", "m0"], "the abandoned branch is left out");
-    assert_eq!(&first[first.len() - 2..], ["c", "d"], "control entries stay in place");
+    assert_eq!(
+        &first[first.len() - 2..],
+        ["c", "d"],
+        "control entries stay in place"
+    );
     let read = journal.bytes_read();
     append(&path, &[message("e", Some("d"), "four")]);
     let second = ids(&journal.path().unwrap());

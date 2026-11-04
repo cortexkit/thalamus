@@ -160,7 +160,9 @@ impl Journal {
             Ok(file) => file,
             // Pi writes a session's file only once its first reply ends; until then the
             // session's entries are held in memory by Pi, and none are on disk.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Ok(Vec::new())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Ok(Vec::new()))
+            }
             Err(error) => return Ok(Err(error.into())),
         };
         self.cache.clear();
