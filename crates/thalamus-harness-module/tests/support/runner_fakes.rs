@@ -48,6 +48,9 @@ pub struct FakeProvider {
     pub command_replies: Mutex<BTreeMap<String, Value>>,
     /// Model-facing replies keyed by the provider module and native tool name.
     pub tool_replies: Mutex<BTreeMap<(String, String), Value>>,
+    /// While set, a tool call answered from `tool_replies` waits for a permit, so a test
+    /// can act while the call runs.
+    pub tool_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     pub command_delay_ms: Mutex<u64>,
     pub command_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     pub command_open_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
@@ -196,6 +199,10 @@ impl Route for FakeRoute {
                 .get(&(self.module.clone(), name.to_owned()))
                 .cloned()
         }) {
+            let gate = self.provider.tool_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                let _permit = gate.acquire().await.unwrap();
+            }
             return Ok(reply);
         }
         let composition = arguments.get("composition").cloned();

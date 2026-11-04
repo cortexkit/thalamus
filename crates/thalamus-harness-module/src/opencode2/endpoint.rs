@@ -206,6 +206,21 @@ impl Endpoint {
                     {
                         return Ok(json!({"managed": true, "refused": refused}));
                     }
+                    // Sends waiting to ride the tool results this request sends for the
+                    // first time land now, and every send the history carries on a tool
+                    // result goes out with the request (`Runner::request_rides`). A
+                    // landing that can't be recorded refuses the request, which never
+                    // goes out without it.
+                    match self.runner.request_rides(reference).await {
+                        Ok(rides) => surface["rides"] = json!(rides),
+                        Err(error) => {
+                            tracing::warn!(target: "opencode2", %session, %error,
+                                "a model step was refused: its tool-result sends could not be recorded");
+                            return Ok(
+                                json!({"managed": true, "refused": "tool_result_unrecorded"}),
+                            );
+                        }
+                    }
                 }
                 Ok(surface)
             }

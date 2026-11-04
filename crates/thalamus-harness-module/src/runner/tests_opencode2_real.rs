@@ -710,7 +710,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
     }
     assert_eq!(
         value["delivery_order_modes"],
-        json!(["steer", "idle_start"])
+        json!(["tool_result", "steer", "idle_start"])
     );
     assert_eq!(value["extensions"], json!([super::HOST_START_EXTENSION]));
 }
@@ -1125,6 +1125,116 @@ async fn real_opencode2_display_rows_name_each_messages_sender() {
     rig.running.shutdown().await;
 }
 
+/// A plan-named sender's `tool_result` send, accepted while a tool call runs, rides that
+/// call's result (llm-runner `delivery_order`): the next model request carries its text
+/// right after the result, every later request carries the same bytes, and no request
+/// carries it as a message of its own. The session then holds the send as an entry of its
+/// own, delivered with that call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
+    let rig = Rig::start("real-opencode2-tool-result").await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("ses_toolresultride1");
+    let mut named = plan(&["aft", "prefrontal-core"]);
+    named["senders"] = json!([{"module": "magic-context"}]);
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN with a reminder.", "send_id": "ride-1",
+                "model": model(), "plan": named}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    // The model asked for `bash`, and the call is held in the tool provider.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "aft" && body["name"] == "bash")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tool call never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let mut provider = binding.clone();
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let reminder = json!({"prompt": "REMINDER_TEXT", "send_id": "reminder-1",
+        "delivery": ["tool_result"]});
+    let accepted = rig.call(&provider, "session.send", reminder.clone()).await;
+    assert!(accepted.get("code").is_none(), "{accepted}");
+    gate.add_permits(1);
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+
+    let requests: Vec<String> = rig
+        .captures()
+        .iter()
+        .map(|request| request["body"]["messages"].to_string())
+        .filter(|messages| messages.contains("TOOL_TURN with a reminder."))
+        .collect();
+    let with_result: Vec<&String> = requests
+        .iter()
+        .filter(|messages| messages.contains("PROBE_TOOL"))
+        .collect();
+    assert!(!with_result.is_empty(), "{requests:?}");
+    for messages in &with_result {
+        assert!(
+            messages.contains("PROBE_TOOL\\n\\nREMINDER_TEXT"),
+            "a request sent the tool result without the reminder after it: {messages}"
+        );
+        assert_eq!(
+            messages.matches("REMINDER_TEXT").count(),
+            1,
+            "the reminder went out apart from the tool result: {messages}"
+        );
+    }
+    // The send reads back delivered, and the session holds it as an entry of its own,
+    // delivered with the call it rode.
+    let again = rig.call(&provider, "session.send", reminder).await;
+    assert_eq!(again["delivered"]["as"], "step", "{again}");
+    let call_key = again["delivered"]["ref"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(call_key.contains('/'), "{again}");
+    let page = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await;
+    let entry = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["message"].to_string().contains("REMINDER_TEXT"))
+        .unwrap_or_else(|| panic!("the reminder has no entry: {page}"))
+        .clone();
+    assert_eq!(entry["delivered_as"]["mode"], "tool_result", "{entry}");
+    assert_eq!(
+        entry["delivered_as"]["call_key"],
+        call_key.as_str(),
+        "{entry}"
+    );
+    rig.running.shutdown().await;
+}
+
 /// The run limits Magic Context's summarizer sends (runner contract `no_tools`,
 /// `max_output_tokens`, `max_steps`). A session admitted with `tools: []`, an output cap
 /// and one step is offered no tool, its request carries at most the cap, and the run
@@ -1485,7 +1595,7 @@ async fn real_opencode2_records_the_pages_apps_read() {
     // The owner is granted only the delivery modes OpenCode 2 sessions take.
     assert_eq!(
         head["sender"]["modes"],
-        json!(["steer", "idle_start"]),
+        json!(["tool_result", "steer", "idle_start"]),
         "{head}"
     );
 

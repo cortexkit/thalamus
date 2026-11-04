@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { renderWithPlan, trace } from "../render.mjs";
+import { renderWithPlan, trace, withRides } from "../render.mjs";
 
 // Stored rows as OpenCode 2's API serves them, and the request messages OpenCode builds
 // from them (`to-llm-message.ts`): a user prompt, an assistant step with a reasoning
@@ -93,3 +93,37 @@ test("a request part no row accounts for is refused", () => {
   changed[1].content[1].text = "something OpenCode never stored";
   assert.throws(() => trace(changed, rows), { code: "plan_stale" });
 });
+
+test("a ride's text follows its call's result, and only that call's", () => {
+  const rows = [
+    { id: "msg_u", type: "user", text: "go" },
+    { id: "msg_a", type: "assistant", finish: "tool-calls", content: [
+      { type: "tool", id: "call_1" }, { type: "tool", id: "call_2" }, { type: "tool", id: "call_3" },
+    ] },
+  ];
+  const messages = [
+    { role: "user", content: "go" },
+    { role: "assistant", content: [{ type: "tool-call", id: "call_1" }, { type: "tool-call", id: "call_2" }, { type: "tool-call", id: "call_3" }] },
+    { role: "tool", content: [
+      { type: "tool-result", id: "call_1", result: { type: "text", value: "one" } },
+      { type: "tool-result", id: "call_2", result: { type: "content", value: [{ type: "text", text: "two" }] } },
+      { type: "tool-result", id: "call_3", result: { type: "error-text", error: "three" } },
+    ] },
+  ];
+  const rides = [
+    { call_key: "msg_a/call_1", text: "\n\nfirst" },
+    { call_key: "msg_a/call_1", text: "\n\nsecond" },
+    { call_key: "msg_a/call_2", text: "\n\nnote" },
+    { call_key: "msg_a/call_3", text: "\n\nafter error" },
+    { call_key: "msg_gone/call_9", text: "\n\nnot in this request" },
+  ];
+  const out = withRides(messages, rows, rides);
+  const results = out[2].content.map((part) => part.result);
+  assert.deepEqual(results[0], { type: "text", value: "one\n\nfirst\n\nsecond" });
+  assert.deepEqual(results[1], { type: "content", value: [{ type: "text", text: "two\n\nnote" }] });
+  assert.deepEqual(results[2], { type: "error-text", error: "three\n\nafter error" });
+  assert.equal(out[0], messages[0], "messages without a ride are the same objects");
+  assert.equal(out[1], messages[1]);
+  assert.deepEqual(withRides(messages, rows, []), messages);
+});
+

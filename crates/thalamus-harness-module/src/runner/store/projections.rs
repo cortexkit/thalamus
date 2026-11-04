@@ -316,6 +316,19 @@ impl Tx<'_> {
             .and_then(|e| self.hydrate_one(e))
     }
 
+    /// The id of the lineage's newest entry the host stored, passing over entries the
+    /// runner wrote itself.
+    pub(crate) fn newest_host_mid(&self, lineage: &str) -> rusqlite::Result<Option<String>> {
+        self.tx
+            .query_row(
+                "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
+                AND origin='host' ORDER BY ordinal DESC LIMIT 1",
+                params![self.session_ref, lineage],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
     /// The lineage's newest assistant entry, found through the role index: the only body
     /// read.
     pub(crate) fn newest_assistant(&self, lineage: &str) -> rusqlite::Result<Option<Entry>> {

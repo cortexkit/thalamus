@@ -426,8 +426,10 @@ impl Runner {
         self.store.holds_live_session(harness)
     }
 
-    /// The id of the newest message the runner holds in `session_ref`'s history, read
-    /// from the index alone: the message itself may already be gone from the host.
+    /// The id of the newest host message the runner holds in `session_ref`'s history,
+    /// read from the index alone: the message itself may already be gone from the host.
+    /// An entry the runner wrote itself (a send delivered with a tool result) is never
+    /// the host's, so it is passed over.
     pub(crate) fn newest_stored_mid(
         &self,
         session_ref: &str,
@@ -438,15 +440,8 @@ impl Runner {
         else {
             return Ok(None);
         };
-        self.store.snapshot(session_ref, |tx| {
-            let end = tx.entry_catalog(&session.lineage)?.end;
-            match end.checked_sub(1) {
-                Some(newest) => Ok(tx
-                    .entry_identity(&session.lineage, newest)?
-                    .map(|(mid, _)| mid)),
-                None => Ok(None),
-            }
-        })
+        self.store
+            .snapshot(session_ref, |tx| tx.newest_host_mid(&session.lineage))
     }
 }
 

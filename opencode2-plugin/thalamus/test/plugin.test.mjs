@@ -20,11 +20,15 @@ function context() {
   const registered = new Map();
   const hooks = new Map();
   let reloads = 0;
-  return {
+  const ctx = {
     registered,
     hooks,
     get reloads() { return reloads; },
-    session: { async hook(name, callback) { hooks.set(name, callback); return { dispose: async () => {} }; } },
+    rows: [],
+    session: {
+      async hook(name, callback) { hooks.set(name, callback); return { dispose: async () => {} }; },
+      async context() { return ctx.rows; },
+    },
     tool: {
       async hook(name, callback) { hooks.set(`tool.${name}`, callback); return { dispose: async () => {} }; },
       async transform(callback) {
@@ -38,6 +42,7 @@ function context() {
       async reload() { reloads += 1; },
     },
   };
+  return ctx;
 }
 
 const schema = { type: "object", properties: { path: { type: "string" } } };
@@ -180,3 +185,29 @@ test("tool results take OpenCode 2's content shape", () => {
     { type: "file", uri: "data:image/png;base64,AAAA", mime: "image/png" },
   ] });
 });
+
+test("a request carries the module's rides after their calls' results", async () => {
+  const ctx = context();
+  ctx.rows = [
+    { id: "msg_u", type: "user", text: "go" },
+    { id: "msg_a", type: "assistant", finish: "tool-calls", content: [{ type: "tool", id: "call_1" }] },
+  ];
+  const surface = { ...plan, rides: [{ call_key: "msg_a/call_1", text: "\n\nRemember to reduce." }] };
+  const endpoint = module({ "/oc2/surface": surface });
+  const thalamus = createThalamus({ call: endpoint.call });
+  const result = { type: "text", value: "file contents" };
+  const event = {
+    sessionID: "ses_1",
+    tools: { board: {} },
+    messages: [
+      { role: "user", content: "go" },
+      { role: "assistant", content: [{ type: "tool-call", id: "call_1" }] },
+      { role: "tool", content: [{ type: "tool-result", id: "call_1", result }] },
+    ],
+  };
+  await thalamus.context(ctx, event);
+  assert.deepEqual(event.messages[2].content[0].result, { type: "text", value: "file contents\n\nRemember to reduce." });
+  assert.deepEqual(result, { type: "text", value: "file contents" }, "OpenCode's own result object is never changed");
+  assert.equal(endpoint.calls.find((c) => c.path === "/oc2/surface").body.step, true);
+});
+

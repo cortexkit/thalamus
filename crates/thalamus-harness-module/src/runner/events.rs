@@ -2599,6 +2599,8 @@ fn carry_concurrent_writes(
     carry!(content);
     carry!(host_model);
     carry!(launches);
+    carry!(relaunch_failure);
+    carry!(tool_result_step);
     if let (Some(into), Some(from), Some(read)) = (
         session.compaction.as_mut(),
         stored.compaction.as_ref(),

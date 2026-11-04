@@ -33,6 +33,7 @@ mod output_refs;
 pub mod plan;
 mod read;
 mod recovery;
+pub(crate) mod request_rides;
 mod retention;
 mod rich_ui;
 mod routing;
@@ -353,8 +354,9 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::FINISH_REASON,
     groups::RUN_CANCEL,
     groups::RUN_CANCEL_BY_INTERRUPT,
-    // Plan-named senders and ordered delivery lists, narrowed to `steer` and
-    // `idle_start` (`OPENCODE2_DELIVERY_MODES`).
+    // Plan-named senders and ordered delivery lists, narrowed to `tool_result`, `steer`
+    // and `idle_start` (`OPENCODE2_DELIVERY_MODES`): a `tool_result` send rides the next
+    // tool result a model request sends (`request_rides`).
     groups::DELIVERY_ORDER,
     groups::HEAD_SENDER,
     groups::SENDER_SUCCESSION,
@@ -437,7 +439,7 @@ pub const OPS_OPENCODE2: &[&str] = &[
 ];
 /// The delivery list modes OpenCode 2 sessions take: its plugin can neither carry a send
 /// with a tool result nor send turn-scoped system text.
-const OPENCODE2_DELIVERY_MODES: &[&str] = &["steer", "idle_start"];
+const OPENCODE2_DELIVERY_MODES: &[&str] = &["tool_result", "steer", "idle_start"];
 
 /// Each Pi slice enables its groups here only after both halves are implemented.
 pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[(groups::INTERRUPT, "H9a/H14")];
@@ -933,6 +935,12 @@ pub(crate) struct SessionRecord {
     /// before any model request. A relaunch that succeeds clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaunch_failure: Option<String>,
+    /// The host message whose tool results a model request last carried for the first
+    /// time, on a host whose plugin asks for each request's surface
+    /// (`request_rides`): a later request carrying the same results sends them again,
+    /// so no `tool_result` send lands on them then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_result_step: Option<String>,
     /// A head started by `harness.host_start`: a person drives it through `opencode
     /// attach`, so its host is never parked for being idle.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

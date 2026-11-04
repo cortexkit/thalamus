@@ -227,6 +227,54 @@ function inserted(item) {
   return { role: item.role, content: item.texts.map((text) => ({ type: "text", text })) };
 }
 
+// A tool result with `text` after it: the text follows the result's own text, its error
+// text, or its content's last text item (a new text item when the content ends in
+// another kind, such as an image). A result of another shape can't carry it and is left
+// as it is.
+function appendTo(result, text) {
+  if (result && "error" in result) return { ...result, error: String(result.error ?? "") + text };
+  if (result?.type === "text") return { ...result, value: result.value + text };
+  if (result?.type === "content") {
+    const value = [...result.value];
+    const last = value.length - 1;
+    if (last >= 0 && value[last].type === "text") value[last] = { ...value[last], text: value[last].text + text };
+    else value.push({ type: "text", text });
+    return { ...result, value };
+  }
+  return result;
+}
+
+// The request's messages with each ride's text after its tool call's result: the sends
+// the module delivered with a tool result (llm-runner `tool_result` delivery). A ride
+// names its call as `<message id>/<call id>`, the message being the stored assistant row
+// that holds the call (`rows`, OpenCode's session context). Rides on one call follow its
+// result in the order they came. A ride whose call this request doesn't carry is left out.
+export function withRides(messages, rows, rides) {
+  const owners = new Map();
+  for (const row of rows) {
+    if (row.type !== "assistant") continue;
+    for (const item of row.content ?? []) if (item.type === "tool") owners.set(item.id, row.id);
+  }
+  const texts = new Map();
+  for (const ride of rides) {
+    if (typeof ride?.call_key !== "string" || typeof ride?.text !== "string") continue;
+    texts.set(ride.call_key, (texts.get(ride.call_key) ?? "") + ride.text);
+  }
+  return messages.map((message) => {
+    if (message.role !== "tool" || !Array.isArray(message.content)) return message;
+    let changed = false;
+    const content = message.content.map((part) => {
+      if (part.type !== "tool-result") return part;
+      const owner = owners.get(part.id);
+      const text = owner === undefined ? undefined : texts.get(`${owner}/${part.id}`);
+      if (text === undefined) return part;
+      changed = true;
+      return { ...part, result: appendTo(part.result, text) };
+    });
+    return changed ? { ...message, content } : message;
+  });
+}
+
 // The request's messages rendered from `plan`. `rows` are the session's stored rows the
 // request was built from (OpenCode's session context), and `clean` removes from a reply
 // the `§N§` numbers the model wrote into it itself (the view library's `clean_reply`).

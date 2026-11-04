@@ -9,7 +9,7 @@
 // answers only for sessions it hosts.
 import { closeSync, readSync } from "node:fs";
 import { rememberHostMedia } from "./host-media.mjs";
-import { renderWithPlan } from "./render.mjs";
+import { renderWithPlan, withRides } from "./render.mjs";
 import { restoreRow } from "./restore.mjs";
 import { installRouting } from "./routing.mjs";
 import { load } from "./vendor/compaction-view/index.mjs";
@@ -254,9 +254,10 @@ export function createThalamus({
     }
     if (typeof surface.system_text === "string") event.system = [{ type: "text", text: surface.system_text }];
     // A session whose plan names a compaction provider renders from its view's plan.
+    let rows;
     if (surface.plan) {
       rememberHostMedia(event.messages);
-      let rows = await ctx.session.context({ sessionID: event.sessionID });
+      rows = await ctx.session.context({ sessionID: event.sessionID });
       let messages = event.messages;
       // After a compaction marker, OpenCode builds the request only from the marker on.
       // The rows the view keeps below the marker are read back from OpenCode through
@@ -267,6 +268,12 @@ export function createThalamus({
         rows = [...below, ...rows];
       }
       event.messages = renderWithPlan(messages, rows, surface.plan, await clean());
+    }
+    // The sends the module delivered with a tool result follow that result, on this
+    // request and every later one, so the request's bytes never change.
+    if (Array.isArray(surface.rides) && surface.rides.length > 0) {
+      rows ??= await ctx.session.context({ sessionID: event.sessionID });
+      event.messages = withRides(event.messages, rows, surface.rides);
     }
     // The run's output cap (runner contract `max_output_tokens`): never above what the
     // send asked for, nor above the model's own limit, which OpenCode puts here first.

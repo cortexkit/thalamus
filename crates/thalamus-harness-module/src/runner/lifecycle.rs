@@ -186,6 +186,7 @@ impl Runner {
                     awaiting_adopt: true,
                     ended_reason: None,
                     relaunch_failure: None,
+                    tool_result_step: None,
                     incarnation: super::new_incarnation(),
                     head: true,
                     change: Box::new(super::session_change::ChangeState {

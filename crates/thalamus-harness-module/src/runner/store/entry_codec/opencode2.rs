@@ -18,7 +18,7 @@ use serde_json::Value;
 /// delivery as the contract records it (`delivery_order::EntryDelivery`).
 pub(crate) const DELIVERY_KEY: &str = "cortexkit_delivery";
 
-pub(super) struct OpenCode2;
+pub(crate) struct OpenCode2;
 
 /// The role the model sees a row in, or `None` for a row OpenCode never sends: its
 /// compaction markers, idle and agent-switch rows, and background shell runs.
@@ -73,10 +73,14 @@ impl EntryCodec for OpenCode2 {
             mid: created.and(value["id"].as_str()),
             role,
             parent_mid: None,
-            // Every row is one OpenCode stored itself, the runner's delivered prompts
-            // included: `runner` marks only an entry the runner holds and the host
-            // doesn't, which OpenCode 2 never has.
-            origin: "host",
+            // Every row OpenCode stored, the runner's delivered prompts included, is the
+            // host's. `runner` marks an entry the runner holds and the host doesn't: a
+            // send delivered with a tool result (`runner::request_rides`).
+            origin: if value["metadata"][crate::runner::request_rides::RUNNER_ENTRY_KEY] == true {
+                "runner"
+            } else {
+                "host"
+            },
             semantic_digest: content_digest(value),
             content_digest: content_digest(value),
             delivered_as,
