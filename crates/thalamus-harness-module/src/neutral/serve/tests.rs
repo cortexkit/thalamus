@@ -1,14 +1,13 @@
-use std::cell::Cell;
-
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::setup::ModelRef;
 use cortexkit_role_compaction::view::{Edit, EditOp, View};
-use cortexkit_role_compaction::wire::{codes, Refusal};
+use cortexkit_role_compaction::wire::codes;
 use serde_json::json;
 
 use super::{serve, Served};
 use crate::neutral::setup::rules;
 use crate::neutral::store::Stored;
+use crate::neutral::views::WindowBase;
 use crate::neutral::{number, opencode1, Known};
 
 fn entries() -> Vec<Entry> {
@@ -48,11 +47,13 @@ fn an_accepted_view_waits_for_the_next_step_and_a_refused_one_changes_nothing() 
         serve(
             "session.apply_view",
             json!({"view": view}),
-            || Ok(entries()),
+            &entries(),
+            None,
             &rules,
             stored,
         )
         .unwrap()
+        .expect("the whole transcript answers")
     };
     let accepted = call(&mut stored, &drop_question(2));
     assert_eq!(
@@ -96,61 +97,100 @@ fn the_applied_view_and_entries_are_read_back() {
     let applied = serve(
         "session.applied_view",
         json!({}),
-        || panic!("no read needed"),
+        &[],
+        None,
         &rules,
         &mut stored,
     )
+    .unwrap()
     .unwrap();
     assert_eq!(applied.answer, json!({"view": drop_question(1)}));
 
     let page = serve(
         "session.entries",
         json!({"select": {"by": "after"}, "detail": "full"}),
-        || Ok(entries()),
+        &entries(),
+        None,
         &rules,
         &mut stored,
     )
+    .unwrap()
     .unwrap();
     assert_eq!(page.answer["entries"].as_array().unwrap().len(), 2);
     assert_eq!(page.answer["head"]["newest"]["mid"], "a1");
     assert_eq!(page.answer["head"]["applied_view"]["version"], 1);
 }
 
+/// A window (the entries after a cut) answers a read inside it; a read reaching before
+/// it, and a view naming a message before it, answer nothing, and change nothing, so the
+/// caller asks again with the whole transcript.
 #[test]
-fn bad_requests_unknown_methods_and_unreadable_transcripts_are_refused_by_name() {
+fn a_window_answers_only_what_lies_inside_it() {
     let mut stored = Stored::default();
     let rules = opus_rules();
-    let read = Cell::new(false);
-    let reads = || {
-        read.set(true);
-        Ok(entries())
+    let all = entries();
+    let window = &all[1..];
+    let base = WindowBase {
+        through: "u1".into(),
+        ordinal: 1,
+        checkpoint: all[0].parts[0].tag.unwrap(),
     };
+    let read = |select: serde_json::Value, stored: &mut Stored| {
+        serve(
+            "session.entries",
+            json!({"select": select, "detail": "full"}),
+            window,
+            Some(&base),
+            &rules,
+            stored,
+        )
+        .unwrap()
+    };
+    let inside = read(json!({"by": "after", "after_ordinal": 1}), &mut stored).unwrap();
+    assert_eq!(inside.answer["entries"][0]["mid"], "a1");
+    assert!(
+        read(json!({"by": "after"}), &mut stored).is_none(),
+        "a read from the start"
+    );
+    assert!(read(json!({"by": "mids", "mids": ["u1"]}), &mut stored).is_none());
+    assert!(read(json!({"by": "mids", "mids": ["a1"]}), &mut stored).is_some());
+
+    let before = stored.clone();
+    let outside = serve(
+        "session.apply_view",
+        json!({"view": drop_question(2)}),
+        window,
+        Some(&base),
+        &rules,
+        &mut stored,
+    )
+    .unwrap();
+    assert!(outside.is_none(), "a view naming u1, before the window");
+    assert_eq!(stored, before);
+}
+
+#[test]
+fn bad_requests_and_unknown_methods_are_refused_by_name() {
+    let mut stored = Stored::default();
+    let rules = opus_rules();
     let bad = serve(
         "session.entries",
         json!({"detail": "full"}),
-        reads,
+        &entries(),
+        None,
         &rules,
         &mut stored,
     )
     .unwrap_err();
     assert_eq!(bad.code, codes::INVALID_PARAMS);
-    assert!(!read.get(), "a bad request reads nothing");
     let unknown = serve(
         "session.read",
         json!({}),
-        || Ok(entries()),
+        &entries(),
+        None,
         &rules,
         &mut stored,
     )
     .unwrap_err();
     assert_eq!(unknown.code, codes::UNKNOWN_METHOD);
-    let unreadable = serve(
-        "session.entries",
-        json!({"select": {"by": "after"}, "detail": "compact"}),
-        || Err(Refusal::new("transcript_unreadable", "gone", None)),
-        &rules,
-        &mut stored,
-    )
-    .unwrap_err();
-    assert_eq!(unreadable.code, "transcript_unreadable");
 }

@@ -101,9 +101,9 @@ pub struct Journal {
     cache: Vec<u8>,
     /// Bytes read from the file, for the cost test.
     bytes_read: u64,
-    /// Entries already parsed, by their line's offset. A line never changes while the
-    /// file keeps its identity, so a whole-path read parses only lines new since the
-    /// last one.
+    /// Lines already parsed for a windowed read ([`Self::path_after`]), by offset. A line
+    /// never changes while the file keeps its identity, so the next read parses only
+    /// lines new since; lines before the window are dropped.
     parsed: HashMap<u64, Value>,
 }
 
@@ -140,28 +140,40 @@ impl Journal {
 
     /// Every entry on the active path, oldest first, each with the active path's last
     /// edit of it: the session as Pi builds it, control entries (compactions, model
-    /// changes, edits) included. Lines parsed by an earlier call aren't read again, so a
-    /// call after Pi appended reads only the new lines. A session whose file Pi hasn't
-    /// written yet has none.
+    /// changes, edits) included.
     pub fn path(&mut self) -> Result<Vec<Found>, Error> {
-        match self.whole_path() {
+        Ok(self.path_after(None)?.unwrap_or_default())
+    }
+
+    /// The entries after entry `after` on the active path (all of them when `after` is
+    /// `None`), oldest first, as [`Self::path`] gives them; `None` when `after` isn't on
+    /// the active path. Only the lines from `after` to the leaf are read: the walk back
+    /// from the leaf stops at `after`, and the lines parsed for one call are kept for the
+    /// next, so a call after Pi appended parses only the new lines. Nothing before
+    /// `after` is kept.
+    pub fn path_after(&mut self, after: Option<&str>) -> Result<Option<Vec<Found>>, Error> {
+        match self.read_after(after) {
             Err(Rewritten) => {
                 self.index = Index::default();
                 self.parsed.clear();
-                self.whole_path()
+                self.read_after(after)
                     .map_err(|_| Error::Invalid("journal changed while it was being read".into()))?
             }
             Ok(result) => result,
         }
     }
 
-    fn whole_path(&mut self) -> Result<Result<Vec<Found>, Error>, Rewritten> {
+    fn read_after(
+        &mut self,
+        after: Option<&str>,
+    ) -> Result<Result<Option<Vec<Found>>, Error>, Rewritten> {
         let mut file = match File::open(&self.path) {
             Ok(file) => file,
             // Pi writes a session's file only once its first reply ends; until then the
-            // session's entries are held in memory by Pi, and none are on disk.
+            // session's entries are held in memory by Pi, and none are on disk, so the
+            // path is empty and no entry starts a window on it.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Ok(Vec::new()))
+                return Ok(Ok(after.is_none().then(Vec::new)))
             }
             Err(error) => return Ok(Err(error.into())),
         };
@@ -169,20 +181,34 @@ impl Journal {
         if let Err(error) = self.refresh(&mut file) {
             return Ok(Err(error));
         }
-        if let Err(error) = self.walk_to_root(&mut file) {
+        if let Err(error) = self.walk_until(&mut file, after) {
             return Ok(Err(error));
         }
-        let mut path: Vec<(u64, &String)> = self
+        let start = match after {
+            None => None,
+            Some(after) => match self.index.on_path.get(after) {
+                Some(at) => Some(*at),
+                None => return Ok(Ok(None)),
+            },
+        };
+        match start {
+            // Lines before the window are never read again for it.
+            Some(start) => self.parsed.retain(|at, _| *at >= start),
+            // A whole-path read keeps nothing: it would hold the whole journal.
+            None => self.parsed.clear(),
+        }
+        let mut path: Vec<(u64, String)> = self
             .index
             .on_path
             .iter()
-            .map(|(id, offset)| (*offset, id))
+            .filter(|(_, at)| start.is_none_or(|start| **at > start))
+            .map(|(id, at)| (*at, id.clone()))
             .collect();
         path.sort_unstable();
-        let path: Vec<(u64, String)> = path.into_iter().map(|(at, id)| (at, id.clone())).collect();
+        let keep = start.is_some();
         let mut out = Vec::with_capacity(path.len());
         for (offset, id) in path {
-            let entry = match self.parsed_entry(&mut file, offset) {
+            let entry = match self.parsed_entry(&mut file, offset, keep) {
                 Ok(entry) => entry,
                 Err(error) => return Ok(Err(error)),
             };
@@ -190,7 +216,7 @@ impl Journal {
                 return Err(Rewritten);
             }
             let last_edit = match self.index.edits.get(&id).copied() {
-                Some(at) => match self.parsed_entry(&mut file, at) {
+                Some(at) => match self.parsed_entry(&mut file, at, keep) {
                     Ok(edit) => Some(edit),
                     Err(error) => return Ok(Err(error)),
                 },
@@ -198,21 +224,27 @@ impl Journal {
             };
             out.push(Found { entry, last_edit });
         }
-        Ok(Ok(out))
+        Ok(Ok(Some(out)))
     }
 
-    fn parsed_entry(&mut self, file: &mut File, offset: u64) -> Result<Value, Error> {
+    fn parsed_entry(&mut self, file: &mut File, offset: u64, keep: bool) -> Result<Value, Error> {
         if let Some(entry) = self.parsed.get(&offset) {
             return Ok(entry.clone());
         }
         let entry = self.read_entry(file, offset)?;
-        self.parsed.insert(offset, entry.clone());
+        if keep {
+            self.parsed.insert(offset, entry.clone());
+        }
         Ok(entry)
     }
 
-    /// Walk the active path backward to its first entry, indexing every entry on it.
-    fn walk_to_root(&mut self, file: &mut File) -> Result<(), Error> {
+    /// Walk the active path backward, indexing every entry on it, until `stop` is
+    /// indexed or the path's first entry is (always, when `stop` is `None`).
+    fn walk_until(&mut self, file: &mut File, stop: Option<&str>) -> Result<(), Error> {
         while let Some((mut end, want)) = self.index.frontier.clone() {
+            if stop.is_some_and(|stop| self.index.on_path.contains_key(stop)) {
+                return Ok(());
+            }
             let mut found = false;
             while let Some((offset, line)) = self.line_before(file, end)? {
                 end = offset;

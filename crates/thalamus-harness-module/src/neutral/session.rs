@@ -41,21 +41,7 @@ const RENDERED_KEPT: usize = 16;
 /// How long the runner waits for a marker it asked its host for before asking again.
 const MARKER_RETRY_MS: u64 = 10 * 60_000;
 
-use super::views::{cut_through, InstallRefusal, Moved};
-
-/// The numbering checkpoint of a marker at a cut through message `through`: the
-/// highest number on `entries` up to and including that message, 0 when none is
-/// numbered. `None` when the message isn't among `entries`.
-fn checkpoint_through(entries: &[Entry], through: &str) -> Option<u64> {
-    let end = entries.iter().position(|entry| entry.mid == through)?;
-    Some(
-        entries[..=end]
-            .iter()
-            .flat_map(|entry| entry.parts.iter().filter_map(|part| part.tag))
-            .max()
-            .unwrap_or(0),
-    )
-}
+use super::views::{checkpoint_through, cut_through, Fit, InstallRefusal, Moved, WindowBase};
 
 /// The plan's compaction item, frozen with the session: the provider module, the
 /// session's role (`preset`, which llm-runner requires and Setup carries unchanged),
@@ -182,6 +168,9 @@ pub struct StepPlan {
     /// Whether the provider manages the session: its Setup answered `ready`, or a view
     /// is applied. A step on an unmanaged session must not reach the model (W1.3a).
     pub managed: bool,
+    /// The runner's own estimate of the request the plan renders, in tokens, kept with
+    /// the request ([`Compaction::rendered`]) so a later step can measure against it.
+    pub estimate: u64,
 }
 
 pub struct Compaction {
@@ -317,6 +306,7 @@ impl Compaction {
         session_ref: &str,
         markers: &[String],
         entries: &[Entry],
+        window: Option<&WindowBase>,
         now_ms: u64,
         new_id: impl FnOnce() -> String,
     ) -> Result<Option<Marker>, String> {
@@ -330,18 +320,15 @@ impl Compaction {
             }
         }
         // A moved session's numbers after its first cut continue above the checkpoint
-        // its provider gave, so no marker at or after that cut records a lower one.
-        let floor = stored
-            .views
-            .moved
-            .as_ref()
-            .map_or(0, |moved| moved.checkpoint);
+        // its provider gave, so a marker there records that checkpoint, not the moved
+        // history's positional numbers.
+        let moved = stored.views.moved.clone();
         let cut = stored.views.applied.as_ref().and_then(|view| {
             let through = cut_through(view)?;
             Some((
                 view.version,
                 through.clone(),
-                checkpoint_through(entries, through)?.max(floor),
+                checkpoint_through(entries, through, window, moved.as_ref())?,
             ))
         });
         let due = match cut {
@@ -381,18 +368,25 @@ impl Compaction {
     }
 
     /// A model request of the session was rendered at `at_ms` (the host's clock) under
-    /// the view applied now, showing the model the part numbers `shown`.
+    /// the view applied now, showing the model the part numbers `shown`; `estimate` is the
+    /// runner's estimate of its size ([`StepPlan::estimate`]).
     pub async fn rendered(
         &self,
         session_ref: &str,
         at_ms: u64,
         shown: Option<super::views::Shown>,
+        estimate: Option<u64>,
     ) -> Result<(), String> {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut stored = self.load(session_ref)?;
         let view = stored.views.applied_name();
         let requests = &mut stored.views.requests;
-        requests.push(Rendered { at_ms, view, shown });
+        requests.push(Rendered {
+            at_ms,
+            view,
+            shown,
+            estimate,
+        });
         if requests.len() > RENDERED_KEPT {
             requests.drain(..requests.len() - RENDERED_KEPT);
         }
@@ -605,10 +599,8 @@ impl Compaction {
     /// ride when the request rewrites the cache anyway or wouldn't fit, then the pending
     /// view if it still fits. Returns the plan the step renders.
     ///
-    /// `entries` are the session's entries from the first one its host still sends:
-    /// the first kept entry of the host's latest compaction marker (OpenCode's compaction
-    /// message, Pi's compaction entry), or the first entry when there is none. Their parts
-    /// are numbered from `checkpoint`, the highest tag number before that entry.
+    /// `entries` are the session's numbered entries: its whole transcript when `window`
+    /// is `None`, else the window after `window`'s cut ([`Self::window_base`]).
     pub async fn before_step(
         &self,
         session_ref: &str,
@@ -616,17 +608,27 @@ impl Compaction {
         route: &dyn Route,
         before: &Before<'_>,
         entries: &[Entry],
-        checkpoint: u64,
+        window: Option<&WindowBase>,
     ) -> Result<StepPlan, String> {
-        let (ready, failed_at, applied, applied_view, moved) = {
+        let rules = facts.rules();
+        // A pending view that still fits applies first: the request renders from it, so
+        // whether the request fits is judged under it.
+        let (ready, failed_at, applied, applied_view, moved, requests) = {
             let _guard = self.lock(session_ref).lock_owned().await;
-            let stored = self.load(session_ref)?;
+            let mut stored = self.load(session_ref)?;
+            if let Some((version, refusal)) = stored.views.at_step_boundary(entries, window, &rules)
+            {
+                stored.outbox.event(Event::ViewRefused { version, refusal });
+            }
+            stored.views.rebase(entries, window);
+            self.save(session_ref, &stored)?;
             (
                 stored.setup.ready,
                 stored.setup.failed_at_ms,
                 stored.views.applied_name(),
                 stored.views.applied.clone(),
                 stored.views.moved.clone(),
+                stored.views.requests.clone(),
             )
         };
         // A failed Setup is called again at the next step, never twice in one.
@@ -643,14 +645,14 @@ impl Compaction {
         // The request sends the history the applied view renders, not the whole
         // transcript: a long session whose view keeps a fraction of it isn't over its
         // window. `before.request_tokens` holds the rest of the request.
+        let surface = before.request_tokens;
+        let estimate = surface.saturating_add(super::plan::rendered_tokens(
+            entries,
+            applied_view.as_ref(),
+            window,
+        ));
         let mut before = before.clone();
-        before.request_tokens = before
-            .request_tokens
-            .saturating_add(super::plan::rendered_tokens(
-                entries,
-                applied_view.as_ref(),
-                checkpoint,
-            ));
+        before.request_tokens = measured_estimate(entries, &requests, estimate);
         let ride = super::rides::ride(&before);
         let ridden = match &ride {
             Some(ride) => {
@@ -674,23 +676,29 @@ impl Compaction {
         };
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut stored = self.load(session_ref)?;
-        let rules = facts.rules();
         if let Some(outcome) = ridden {
             if outcome.setup_required {
                 stored.setup.ready = false;
             }
             if let Some(view) = outcome.view {
                 let version = view.version;
-                if let Err(refusal) = stored.views.accept(view, entries, &rules) {
+                let refused = match stored.views.accept(view.clone(), entries, window, &rules) {
+                    Ok(()) => None,
+                    Err(Fit::Refused(refusal)) => Some(refusal),
+                    // It names a message before the window: checked over the whole
+                    // transcript at the next step, which reads it for this pending view.
+                    Err(Fit::Outside(_)) => stored.views.accept_unchecked(view).err(),
+                };
+                if let Some(refusal) = refused {
                     stored.outbox.event(Event::ViewRefused { version, refusal });
                 }
             }
         }
-        if let Some((version, refusal)) = stored.views.at_step_boundary(entries, &rules) {
+        if let Some((version, refusal)) = stored.views.at_step_boundary(entries, window, &rules) {
             stored.outbox.event(Event::ViewRefused { version, refusal });
         }
-        let plan = match super::plan::host_plan(entries, stored.views.applied.as_ref(), checkpoint)
-        {
+        stored.views.rebase(entries, window);
+        let plan = match super::plan::host_plan(entries, stored.views.applied.as_ref(), window) {
             Ok(plan) => plan,
             Err(refusal) => {
                 // The applied view no longer fits (a revert removed what it names): the
@@ -701,23 +709,38 @@ impl Compaction {
                         refusal,
                     });
                 }
-                super::plan::host_plan(entries, None, checkpoint)
+                super::plan::host_plan(entries, None, window)
                     .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?
             }
         };
         // A moved session numbers its new messages from above its provider's checkpoint,
-        // so the plan's highest number is that, until a newer message is numbered.
+        // so over its whole transcript the plan's highest number is that, until a newer
+        // message is numbered. A window already counts from its base's checkpoint.
         let mut plan = plan;
-        if let Some(moved) = &stored.views.moved {
+        if let (Some(moved), None) = (&stored.views.moved, window) {
             plan.last_tag = last_number_after(entries, moved);
         }
         let view_version = stored.views.applied.as_ref().map(|view| view.version);
         let managed = stored.setup.ready || view_version.is_some();
+        // The estimate kept with the request is of the view it renders, which a ride's
+        // answer may have just replaced.
+        let estimate = if stored.views.applied.as_ref().map(|view| view.version)
+            == applied_view.as_ref().map(|view| view.version)
+        {
+            estimate
+        } else {
+            surface.saturating_add(super::plan::rendered_tokens(
+                entries,
+                stored.views.applied.as_ref(),
+                window,
+            ))
+        };
         self.save(session_ref, &stored)?;
         Ok(StepPlan {
             plan,
             view_version,
             managed,
+            estimate,
         })
     }
 
@@ -730,14 +753,15 @@ impl Compaction {
         session_ref: &str,
         facts: &Facts,
         entries: &[Entry],
+        window: Option<&WindowBase>,
     ) -> Result<BTreeMap<(String, String), u64>, String> {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut views = self.load(session_ref)?.views;
-        views.at_step_boundary(entries, &facts.rules());
-        let mut plan = super::plan::host_plan(entries, views.applied.as_ref(), 0)
-            .or_else(|_| super::plan::host_plan(entries, None, 0))
+        views.at_step_boundary(entries, window, &facts.rules());
+        let mut plan = super::plan::host_plan(entries, views.applied.as_ref(), window)
+            .or_else(|_| super::plan::host_plan(entries, None, window))
             .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?;
-        if let Some(moved) = &views.moved {
+        if let (Some(moved), None) = (&views.moved, window) {
             plan.last_tag = last_number_after(entries, moved);
         }
         let shown = plan.shown(entries);
@@ -755,6 +779,27 @@ impl Compaction {
     /// How the session's parts are numbered when it moved here from another host.
     pub fn moved(&self, session_ref: &str) -> Result<Option<Moved>, String> {
         Ok(self.load(session_ref)?.views.moved)
+    }
+
+    /// Where the session's window starts: a step reads only the entries after it.
+    /// `None` reads the whole transcript.
+    pub fn window_base(&self, session_ref: &str) -> Result<Option<WindowBase>, String> {
+        Ok(self.load(session_ref)?.views.base)
+    }
+
+    /// Whether the session's applied or pending view names a message before the window
+    /// `entries` were read as, so the step reads the whole transcript instead.
+    pub fn reaches_outside(
+        &self,
+        session_ref: &str,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+    ) -> Result<bool, String> {
+        Ok(window.is_some()
+            && self
+                .load(session_ref)?
+                .views
+                .reaches_outside(entries, window))
     }
 
     /// Install the first view of a session moved here from another host, with the
@@ -778,27 +823,66 @@ impl Compaction {
     }
 
     /// Serve the provider's call on the session's `compaction-runner/v1` route.
-    /// `entries` gives the session's numbered entries on the active path, in full.
+    /// `entries` are the session's numbered entries on the active path: its whole
+    /// transcript when `window` is `None`, else the window after `window`'s cut. A call
+    /// the window can't answer gives `Ok(None)`, and the caller serves it again with the
+    /// whole transcript.
     pub async fn serve(
         &self,
         session_ref: &str,
         facts: &Facts,
         method: &str,
         request: Value,
-        entries: impl FnOnce() -> Result<Vec<Entry>, Refusal>,
-    ) -> Result<Value, Refusal> {
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+    ) -> Result<Option<Value>, Refusal> {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut stored = self
             .load(session_ref)
             .map_err(|e| Refusal::new("internal", e, None))?;
-        let served = super::serve::serve(method, request, entries, &facts.rules(), &mut stored)?;
+        let Some(served) = super::serve::serve(
+            method,
+            request,
+            entries,
+            window,
+            &facts.rules(),
+            &mut stored,
+        )?
+        else {
+            return Ok(None);
+        };
         if served.changed {
             // An accepted view is saved before the answer goes out, so a restart can't
             // lose a view the provider was told was accepted.
             self.save(session_ref, &stored)
                 .map_err(|e| Refusal::new("internal", e, None))?;
         }
-        Ok(served.answer)
+        Ok(Some(served.answer))
+    }
+}
+
+/// The size of the request a step is about to send, in tokens, anchored on what the
+/// provider measured. `estimate` is the runner's own estimate of it (bytes over four,
+/// which can be far off for a given model's tokenizer and for what its host leaves out
+/// of a request). When the newest reply in `entries` reports its request's prompt size
+/// and that request's own estimate is kept in `requests`, the answer is that measured
+/// size plus how much the runner's estimate grew since: the error common to both
+/// estimates cancels, and parts a view dropped since count as shrinking. Otherwise the
+/// estimate itself.
+fn measured_estimate(entries: &[Entry], requests: &[Rendered], estimate: u64) -> u64 {
+    let measured = entries.iter().rev().find_map(|entry| {
+        let prompt = entry.usage.as_ref()?.prompt_tokens?;
+        let then = requests
+            .iter()
+            .rev()
+            .find(|request| request.at_ms <= entry.written_at)?
+            .estimate?;
+        Some((prompt, then))
+    });
+    match measured {
+        Some((prompt, then)) if estimate >= then => prompt.saturating_add(estimate - then),
+        Some((prompt, then)) => prompt.saturating_sub(then - estimate),
+        None => estimate,
     }
 }
 

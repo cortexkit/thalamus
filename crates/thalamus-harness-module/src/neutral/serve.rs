@@ -21,6 +21,7 @@ use serde_json::Value;
 
 use super::read::read;
 use super::store::Stored;
+use super::views::{Fit, WindowBase};
 
 /// What serving a request produced.
 #[derive(Debug, PartialEq)]
@@ -32,20 +33,24 @@ pub struct Served {
     pub changed: bool,
 }
 
-/// Answer `method` with `params` for a session. `entries` gives the session's numbered
-/// entries on the active path, in full; it is called only by ops that read them.
+/// Answer `method` with `params` for a session. `entries` are the session's numbered
+/// entries on the active path: its whole transcript when `window` is `None`, else the
+/// window after `window`'s cut. `Ok(None)` when the window can't answer (a read of
+/// entries before it, a view naming one), and nothing changed: answer again from the
+/// whole transcript.
 pub fn serve(
     method: &str,
     request: Value,
-    entries: impl FnOnce() -> Result<Vec<Entry>, Refusal>,
+    entries: &[Entry],
+    window: Option<&WindowBase>,
     rules: &ProviderRules,
     stored: &mut Stored,
-) -> Result<Served, Refusal> {
+) -> Result<Option<Served>, Refusal> {
     let answer = |value: Value, changed| {
-        Ok(Served {
+        Ok(Some(Served {
             answer: value,
             changed,
-        })
+        }))
     };
     match method {
         ops::SESSION_ENTRIES => {
@@ -60,16 +65,20 @@ pub fn serve(
                     "this runner doesn't know that selector",
                 ));
             }
-            let entries = entries()?;
-            let page = read(&entries, stored.views.applied_name(), &request);
+            if let Some(base) = window {
+                if !within(&request.select, entries, base) {
+                    return Ok(None);
+                }
+            }
+            let page = read(entries, stored.views.applied_name(), &request);
             answer(serde_json::to_value(page).map_err(internal)?, false)
         }
         ops::SESSION_APPLY_VIEW => {
             let request: ApplyViewRequest = params(request)?;
-            let entries = entries()?;
-            let (reply, changed) = match stored.views.accept(request.view, &entries, rules) {
+            let (reply, changed) = match stored.views.accept(request.view, entries, window, rules) {
                 Ok(()) => (ApplyViewAnswer::Accepted, true),
-                Err(refusal) => (ApplyViewAnswer::Refused { refusal }, false),
+                Err(Fit::Refused(refusal)) => (ApplyViewAnswer::Refused { refusal }, false),
+                Err(Fit::Outside(_)) => return Ok(None),
             };
             answer(serde_json::to_value(reply).map_err(internal)?, changed)
         }
@@ -82,6 +91,22 @@ pub fn serve(
             answer(serde_json::to_value(reply).map_err(internal)?, false)
         }
         other => Err(Refusal::unknown_method(other)),
+    }
+}
+
+/// Whether a read selecting `select` is answered by the window `entries` after `base`'s
+/// cut alone: entries after an ordinal at or past the cut, messages all in the window,
+/// or numbers all above the cut's checkpoint.
+fn within(select: &Select, entries: &[Entry], base: &WindowBase) -> bool {
+    match select {
+        Select::After { after_ordinal, .. } => {
+            after_ordinal.is_some_and(|after| after >= base.ordinal)
+        }
+        Select::Mids { mids } => mids
+            .iter()
+            .all(|mid| entries.iter().any(|entry| entry.mid == *mid)),
+        Select::Tags { tags } => tags.iter().all(|tag| *tag > base.checkpoint),
+        _ => false,
     }
 }
 

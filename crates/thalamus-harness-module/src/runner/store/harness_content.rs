@@ -62,6 +62,26 @@ pub(crate) trait HarnessContent: Send + Sync {
     fn transcript(&self) -> Result<Vec<Value>, String> {
         Err("this harness's store doesn't list a session's transcript".into())
     }
+    /// The entries after entry `after` on the session's active path (all of them when
+    /// `after` is `None`), as [`Self::transcript`] gives them; `None` when `after` isn't on
+    /// the path any more.
+    fn transcript_after(&self, after: Option<&str>) -> Result<Option<Vec<Value>>, String> {
+        Ok(rows_after(&self.transcript()?, after))
+    }
+}
+
+/// `rows` after the one whose `id` is `after` (all of them when `after` is `None`);
+/// `None` when no row has that id.
+pub(crate) fn rows_after(rows: &[Value], after: Option<&str>) -> Option<Vec<Value>> {
+    let start = match after {
+        None => 0,
+        Some(after) => {
+            rows.iter()
+                .position(|row| row["id"].as_str() == Some(after))?
+                + 1
+        }
+    };
+    Some(rows[start..].to_vec())
 }
 
 /// A message's served form: the stored message under `profile`'s strip list (the
@@ -402,13 +422,22 @@ impl HarnessContent for PiJournal {
     }
 
     fn transcript(&self) -> Result<Vec<Value>, String> {
+        Ok(self.transcript_after(None)?.unwrap_or_default())
+    }
+
+    /// Reads only the journal lines on the active path after `after`, so a step's read
+    /// follows its window, not the whole journal.
+    fn transcript_after(&self, after: Option<&str>) -> Result<Option<Vec<Value>>, String> {
         use cortexkit_role_llm_runner::serializer_profile::{pi_served_body, PiEdit};
-        let path = self
+        let Some(path) = self
             .journal
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .path()
-            .map_err(|error| format!("harness store unreadable: {error}"))?;
+            .path_after(after)
+            .map_err(|error| format!("harness store unreadable: {error}"))?
+        else {
+            return Ok(None);
+        };
         path.into_iter()
             .map(|found| {
                 let message = matches!(
@@ -426,7 +455,8 @@ impl HarnessContent for PiJournal {
                 pi_served_body(&found.entry, edit)
                     .map_err(|error| format!("Pi entry {} unreadable: {error}", found.entry["id"]))
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
     }
 
     fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {

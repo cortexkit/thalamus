@@ -164,6 +164,20 @@ pub trait Host: Send + Sync {
     async fn transcript(&self, _key: &str, _session: &SessionId) -> Result<Vec<Value>, ReadError> {
         Err(ReadError::Unsupported)
     }
+    /// The session's finished messages after message `after` on its active path (all of
+    /// them when `after` is `None`), oldest first: what a step maps when the session's
+    /// window starts after `after`. `Ok(None)` when `after` isn't on the path any more.
+    async fn transcript_after(
+        &self,
+        key: &str,
+        session: &SessionId,
+        after: Option<&str>,
+    ) -> Result<Option<Vec<Value>>, ReadError> {
+        let rows = self.transcript(key, session).await?;
+        Ok(crate::runner::store::harness_content::rows_after(
+            &rows, after,
+        ))
+    }
     async fn model_input(
         &self,
         _key: &str,

@@ -187,10 +187,10 @@ fn reads_near_the_leaf_never_read_older_history() {
 }
 
 /// The whole active path comes back oldest first, control entries included and an
-/// abandoned branch left out. A later call after Pi appended doesn't read the file again:
-/// it reads the new line and at most a block around the header, never the whole journal.
+/// abandoned branch left out. A window reads only the lines after its start, and a
+/// later read after Pi appended reads only the new one, never the whole journal.
 #[test]
-fn the_whole_path_reads_in_order_and_later_reads_only_new_lines() {
+fn the_path_reads_in_order_and_a_window_reads_only_its_lines() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.jsonl");
     let long = "x".repeat(2_000);
@@ -210,14 +210,13 @@ fn the_whole_path_reads_in_order_and_later_reads_only_new_lines() {
     lines.push(message("d", Some("c"), "three"));
     write(&path, &lines);
     let total = std::fs::metadata(&path).unwrap().len();
-    let mut journal = Journal::new(&path, SESSION);
     let ids = |found: &[Found]| -> Vec<String> {
         found
             .iter()
             .map(|f| f.entry["id"].as_str().unwrap().to_owned())
             .collect()
     };
-    let first = ids(&journal.path().unwrap());
+    let first = ids(&Journal::new(&path, SESSION).path().unwrap());
     assert_eq!(first.len(), 303);
     assert_eq!(&first[..2], ["a", "m0"], "the abandoned branch is left out");
     assert_eq!(
@@ -225,15 +224,28 @@ fn the_whole_path_reads_in_order_and_later_reads_only_new_lines() {
         ["c", "d"],
         "control entries stay in place"
     );
+
+    let mut journal = Journal::new(&path, SESSION);
+    let window = ids(&journal.path_after(Some("m290")).unwrap().unwrap());
+    assert_eq!(window.first().map(String::as_str), Some("m291"));
+    assert_eq!(&window[window.len() - 2..], ["c", "d"]);
     let read = journal.bytes_read();
-    append(&path, &[message("e", Some("d"), "four")]);
-    let second = ids(&journal.path().unwrap());
-    assert_eq!(second.last().map(String::as_str), Some("e"));
-    assert_eq!(second.len(), 304);
-    let again = journal.bytes_read() - read;
     assert!(
-        again < total / 2,
-        "a read after one append read {again} of the journal's {total} bytes"
+        read < total / 2,
+        "the first window read read {read} of {total} bytes"
+    );
+    append(&path, &[message("e", Some("d"), "four")]);
+    let again = ids(&journal.path_after(Some("m290")).unwrap().unwrap());
+    assert_eq!(again.last().map(String::as_str), Some("e"));
+    assert_eq!(again.len(), window.len() + 1);
+    let more = journal.bytes_read() - read;
+    assert!(
+        more < total / 2,
+        "a read after one append read {more} of the journal's {total} bytes"
+    );
+    assert!(
+        journal.path_after(Some("x")).unwrap().is_none(),
+        "an entry off the active path starts no window"
     );
 }
 

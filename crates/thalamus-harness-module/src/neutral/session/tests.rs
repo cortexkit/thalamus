@@ -137,7 +137,7 @@ fn mids(plan: &super::StepPlan) -> Vec<String> {
 async fn the_next_request_shows_the_numbers_of_the_parts_its_view_keeps() {
     let (_dir, compaction) = compaction();
     let all = compaction
-        .next_shown("s1", &facts(), &entries())
+        .next_shown("s1", &facts(), &entries(), None)
         .await
         .unwrap();
     assert_eq!(all.get(&("u1".into(), "q1".into())), Some(&1));
@@ -148,12 +148,14 @@ async fn the_next_request_shows_the_numbers_of_the_parts_its_view_keeps() {
             &facts(),
             "session.apply_view",
             json!({"view": drop_first_question(3)}),
-            || Ok(entries()),
+            &entries(),
+            None,
         )
         .await
+        .unwrap()
         .unwrap();
     let kept = compaction
-        .next_shown("s1", &facts(), &entries())
+        .next_shown("s1", &facts(), &entries(), None)
         .await
         .unwrap();
     assert_eq!(
@@ -177,7 +179,7 @@ async fn setup_comes_before_the_first_step_and_a_write_then_sends_its_notice() {
         .answer("compaction.notice", vec![json!({"answer": "received"})]);
     let model = opus();
     let plan = compaction
-        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), 0)
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
         .await
         .unwrap();
     assert_eq!(provider.calls("compaction.setup").len(), 1);
@@ -218,7 +220,7 @@ async fn a_view_a_ride_brings_back_applies_to_the_same_step() {
     let mut before = warm(&model);
     before.request_tokens = 170_000;
     let plan = compaction
-        .before_step("s1", &facts(), &provider, &before, &entries(), 0)
+        .before_step("s1", &facts(), &provider, &before, &entries(), None)
         .await
         .unwrap();
     let rides = provider.calls("compaction.ride");
@@ -243,13 +245,15 @@ async fn a_view_handed_over_applies_from_the_next_step() {
             &facts(),
             "session.apply_view",
             json!({"view": drop_first_question(3)}),
-            || Ok(entries()),
+            &entries(),
+            None,
         )
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(answer, json!({"answer": "accepted"}));
     let plan = compaction
-        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), 0)
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
         .await
         .unwrap();
     assert_eq!(plan.view_version, Some(3));
@@ -271,7 +275,7 @@ async fn a_provider_that_lost_the_session_gets_setup_again_and_the_whole_transcr
         );
     let model = opus();
     compaction
-        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), 0)
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
         .await
         .unwrap();
     compaction
@@ -348,14 +352,14 @@ async fn each_reply_is_attributed_the_view_its_request_was_rendered_under() {
             vec![json!({"answer": "view", "view": drop_first_question(2)})],
         );
     let model = opus();
-    compaction.rendered("s1", 1_000, None).await.unwrap();
+    compaction.rendered("s1", 1_000, None, None).await.unwrap();
     let mut before = warm(&model);
     before.request_tokens = 170_000;
     compaction
-        .before_step("s1", &facts(), &provider, &before, &entries(), 0)
+        .before_step("s1", &facts(), &provider, &before, &entries(), None)
         .await
         .unwrap();
-    compaction.rendered("s1", 2_000, None).await.unwrap();
+    compaction.rendered("s1", 2_000, None, None).await.unwrap();
     let replies = vec![
         ("before".to_owned(), 500),
         ("unviewed".to_owned(), 1_500),
@@ -366,7 +370,10 @@ async fn each_reply_is_attributed_the_view_its_request_was_rendered_under() {
     assert_eq!(attributed["viewed"].version, 2);
 
     for at in 0..super::RENDERED_KEPT as u64 {
-        compaction.rendered("s1", 3_000 + at, None).await.unwrap();
+        compaction
+            .rendered("s1", 3_000 + at, None, None)
+            .await
+            .unwrap();
     }
     let attributed = compaction.generated_under("s1", &replies).await.unwrap();
     assert_eq!(attributed["viewed"].version, 2, "an attribution is kept");
@@ -398,7 +405,7 @@ async fn notices_and_rides_carry_the_newest_reported_prompt_size() {
     let mut before = warm(&model);
     before.request_tokens = 170_000;
     compaction
-        .before_step("s1", &facts(), &provider, &before, &entries, 0)
+        .before_step("s1", &facts(), &provider, &before, &entries, None)
         .await
         .unwrap();
     compaction
@@ -435,7 +442,7 @@ async fn notices_carry_the_surface_counts_and_rides_do_not() {
     let mut before = warm(&model);
     before.request_tokens = 170_000;
     compaction
-        .before_step("s1", &facts, &provider, &before, &entries(), 0)
+        .before_step("s1", &facts, &provider, &before, &entries(), None)
         .await
         .unwrap();
     compaction
@@ -489,4 +496,51 @@ fn a_moved_session_reports_no_prompt_size_from_before_its_move() {
     number(0, &mut entries);
     let conditions = serde_json::to_value(facts().conditions(&entries, Some(&moved))).unwrap();
     assert_eq!(conditions["last_prompt_tokens"], 1_000, "{conditions}");
+}
+
+/// A request's size is judged against what the provider measured: the newest reply's
+/// prompt size, plus how much the runner's own estimate grew since the request that wrote
+/// that reply. An estimate that runs high by the same amount both times cancels out, a
+/// view that dropped parts since makes it shrink, and with no measured reply, or no
+/// estimate kept for its request, the runner's own estimate stands.
+#[test]
+fn a_request_is_sized_from_the_providers_measure_plus_the_change_since() {
+    let mut entries = entries();
+    let reply = entries.len() - 1;
+    let mut usage = cortexkit_role_compaction::read::StepUsage::default();
+    usage.prompt_tokens = Some(1_000);
+    entries[reply].usage = Some(usage);
+    entries[reply].written_at = 50;
+    let request = |at_ms: u64, estimate: Option<u64>| crate::neutral::views::Rendered {
+        at_ms,
+        view: None,
+        shown: None,
+        estimate,
+    };
+    let kept = [
+        request(10, Some(9_000)),
+        request(40, Some(2_200)),
+        request(60, Some(1)),
+    ];
+    assert_eq!(
+        super::measured_estimate(&entries, &kept, 2_500),
+        1_300,
+        "it grew by 300"
+    );
+    assert_eq!(
+        super::measured_estimate(&entries, &kept, 2_000),
+        800,
+        "a view dropped 200"
+    );
+    assert_eq!(
+        super::measured_estimate(&entries, &[request(40, None)], 2_500),
+        2_500,
+        "no estimate was kept for the request that wrote the reply"
+    );
+    entries[reply].usage = None;
+    assert_eq!(
+        super::measured_estimate(&entries, &kept, 2_500),
+        2_500,
+        "nothing measured"
+    );
 }

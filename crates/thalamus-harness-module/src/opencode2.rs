@@ -215,10 +215,10 @@ pub struct Opencode2Host {
     driver: OnceLock<std::sync::Weak<driver::Driver>>,
     server: tokio::sync::Mutex<Option<Server>>,
     attached: Mutex<BTreeMap<String, Attached>>,
-    /// Each session's finished messages, oldest first, read once from the server and then
-    /// extended with the ones it adds. Compaction maps every step's entries from them, so
-    /// a step reads only what is new. Memory only; the server keeps the messages.
-    transcripts: tokio::sync::Mutex<BTreeMap<String, Vec<Value>>>,
+    /// Each session's finished messages from the runner's window on, oldest first, read
+    /// once from the server and then extended with the ones it adds, so a step reads only
+    /// what is new and holds only the window. Memory only; the server keeps the messages.
+    transcripts: tokio::sync::Mutex<BTreeMap<String, Held>>,
     /// The context window and output limit of each model the server offers, by
     /// (provider, model).
     limits: Mutex<BTreeMap<(String, String), (u64, u64)>>,
@@ -256,6 +256,14 @@ const TRANSCRIPT_PAGE: u32 = 200;
 
 /// The finished prefix of `rows`, the session's messages oldest first: everything before
 /// the first assistant message still being written, as the runner stores them.
+/// A session's finished messages the host keeps between reads, oldest first: the whole
+/// session (`whole`), or from the start of the runner's window on, so what a step reads
+/// stays bounded by the window.
+struct Held {
+    rows: Vec<Value>,
+    whole: bool,
+}
+
 fn finished(rows: Vec<Value>) -> Vec<Value> {
     let end = rows
         .iter()
@@ -357,59 +365,158 @@ impl Opencode2Host {
             .map(|attached| attached.directory.clone())
     }
 
-    /// `native`'s finished messages, oldest first. The first call reads the whole session;
-    /// later ones read newest first back to the last message already held. A held message
-    /// the server no longer has (a revert) makes the next call read the session again.
+    /// `native`'s finished messages, oldest first: the whole session.
     pub(crate) async fn finished_messages(&self, native: &str) -> Result<Vec<Value>, ReadError> {
+        Ok(self
+            .finished_messages_after(native, None)
+            .await?
+            .unwrap_or_default())
+    }
+
+    /// `native`'s finished messages after message `after`, oldest first (all of them when
+    /// `after` is `None`); `None` when `after` isn't in the session any more. The host keeps
+    /// what it read, from `after` on, so a later read fetches only messages newer than the
+    /// newest it holds. Reading from `after` the first time pages newest first back to it,
+    /// never through the session's older history.
+    pub(crate) async fn finished_messages_after(
+        &self,
+        native: &str,
+        after: Option<&str>,
+    ) -> Result<Option<Vec<Value>>, ReadError> {
+        let held = self.held_messages(native).await?;
+        let mut transcripts = self.transcripts.lock().await;
+        if let Some(held) = held {
+            let covers = match after {
+                None => held.whole,
+                Some(after) => held
+                    .rows
+                    .iter()
+                    .any(|row| row["id"].as_str() == Some(after)),
+            };
+            if covers {
+                let rows = crate::runner::store::harness_content::rows_after(&held.rows, after);
+                // What's before `after` is never read again for this window.
+                let start = after
+                    .and_then(|after| {
+                        held.rows
+                            .iter()
+                            .position(|row| row["id"].as_str() == Some(after))
+                    })
+                    .unwrap_or(0);
+                let kept = Held {
+                    rows: held.rows[start..].to_vec(),
+                    whole: held.whole && start == 0,
+                };
+                transcripts.insert(native.to_owned(), kept);
+                return Ok(rows);
+            }
+        }
+        drop(transcripts);
         let client = self
             .client()
             .await
             .map_err(|_| ReadError::TransportUnavailable)?;
-        let mut transcripts = self.transcripts.lock().await;
-        let held = transcripts.get(native);
-        let last = held
-            .and_then(|rows| rows.last())
-            .and_then(|row| row["id"].as_str());
+        // Newest first back to `after`, or the whole session.
         let mut fresh = Vec::new();
-        let mut found = last.is_none();
         let mut cursor: Option<String> = None;
+        let mut found = None;
         loop {
-            let order = if last.is_some() { "desc" } else { "asc" };
+            let order = if after.is_some() { "desc" } else { "asc" };
             let (rows, cursors) = client
                 .messages(native, order, cursor.as_deref(), TRANSCRIPT_PAGE)
                 .await
                 .map_err(|_| ReadError::TransportUnavailable)?;
-            let mut done = false;
             for row in rows {
-                if last.is_some() && row["id"].as_str() == last {
-                    found = true;
-                    done = true;
+                if after.is_some() && row["id"].as_str() == after {
+                    found = Some(row);
                     break;
                 }
                 fresh.push(row);
             }
             match cursors["next"].as_str() {
-                Some(next) if !done => cursor = Some(next.to_owned()),
+                Some(next) if found.is_none() => cursor = Some(next.to_owned()),
                 _ => break,
             }
         }
-        let rows = match held {
-            Some(held) if found => {
+        let held = match (after, found) {
+            (None, _) => Held {
+                rows: finished(fresh),
+                whole: true,
+            },
+            (Some(_), Some(row)) => {
                 fresh.reverse();
-                let mut rows = held.clone();
+                let mut rows = vec![row];
                 rows.extend(finished(fresh));
-                rows
+                Held { rows, whole: false }
             }
-            Some(_) => {
-                // The message held last is gone: read the whole session again.
-                transcripts.remove(native);
-                drop(transcripts);
-                return Box::pin(self.finished_messages(native)).await;
+            // `after` isn't in the session any more: what was read is the whole session.
+            (Some(_), None) => {
+                fresh.reverse();
+                Held {
+                    rows: finished(fresh),
+                    whole: true,
+                }
             }
-            None => finished(fresh),
         };
-        transcripts.insert(native.to_owned(), rows.clone());
+        let rows = crate::runner::store::harness_content::rows_after(&held.rows, after);
+        self.transcripts
+            .lock()
+            .await
+            .insert(native.to_owned(), held);
         Ok(rows)
+    }
+
+    /// The messages held for `native`, brought up to date: newest first back to the last
+    /// one held. `None` when none are held, or the last one held is gone (a revert),
+    /// which drops what was held.
+    async fn held_messages(&self, native: &str) -> Result<Option<Held>, ReadError> {
+        let mut transcripts = self.transcripts.lock().await;
+        let Some(held) = transcripts.remove(native) else {
+            return Ok(None);
+        };
+        let Some(last) = held
+            .rows
+            .last()
+            .and_then(|row| row["id"].as_str())
+            .map(str::to_owned)
+        else {
+            return Ok(None);
+        };
+        drop(transcripts);
+        let client = self
+            .client()
+            .await
+            .map_err(|_| ReadError::TransportUnavailable)?;
+        let mut fresh = Vec::new();
+        let mut found = false;
+        let mut cursor: Option<String> = None;
+        loop {
+            let (rows, cursors) = client
+                .messages(native, "desc", cursor.as_deref(), TRANSCRIPT_PAGE)
+                .await
+                .map_err(|_| ReadError::TransportUnavailable)?;
+            for row in rows {
+                if row["id"].as_str() == Some(last.as_str()) {
+                    found = true;
+                    break;
+                }
+                fresh.push(row);
+            }
+            match cursors["next"].as_str() {
+                Some(next) if !found => cursor = Some(next.to_owned()),
+                _ => break,
+            }
+        }
+        if !found {
+            return Ok(None);
+        }
+        fresh.reverse();
+        let mut rows = held.rows;
+        rows.extend(finished(fresh));
+        Ok(Some(Held {
+            rows,
+            whole: held.whole,
+        }))
     }
 
     pub fn ledger(&self) -> SharedLedger {
@@ -751,6 +858,18 @@ impl Host for Opencode2Host {
             .filter(|attached| attached == session)
             .ok_or(ReadError::SessionGone)?;
         self.finished_messages(&session.0).await
+    }
+
+    async fn transcript_after(
+        &self,
+        key: &str,
+        session: &SessionId,
+        after: Option<&str>,
+    ) -> Result<Option<Vec<Value>>, ReadError> {
+        self.session(key)
+            .filter(|attached| attached == session)
+            .ok_or(ReadError::SessionGone)?;
+        self.finished_messages_after(&session.0, after).await
     }
 
     /// The window and output limit the server gives the model in the session's folder.

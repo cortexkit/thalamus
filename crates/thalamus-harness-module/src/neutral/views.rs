@@ -10,13 +10,20 @@
 //! apply, because the transcript may have changed in between (a revert, a host edit);
 //! a view that no longer fits is dropped and reported, and the runner keeps rendering
 //! with the view it had (V6).
+//!
+//! A long session is read as a window: the entries after the applied view's cut
+//! ([`WindowBase`]), which are all a request renders. So a step's work follows what the
+//! view keeps, not the session's whole history. A view whose edits name a message
+//! before the window is checked over the whole transcript instead.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 
 use cortexkit_compaction_view::render::{check_carried, plan};
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::rules::ProviderRules;
-use cortexkit_role_compaction::view::{AppliedView, View, ViewRefusal};
+use cortexkit_role_compaction::view::{AppliedView, Edit, EditOp, InsertAt, View, ViewRefusal};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Views {
@@ -46,6 +53,40 @@ pub struct Views {
     /// view installed before its first step ([`Views::install_moved`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved: Option<Moved>,
+    /// Where the session's window starts: the applied view's cut, once a step has
+    /// seen the entry it ends at. `None` reads the whole transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<WindowBase>,
+}
+
+/// The cut a session's window starts after. A step reads only the entries after
+/// `through`, numbered from `ordinal` + 1, their parts above `checkpoint`. Entries up
+/// to the cut never render, and never change unless a revert removes the cut's entry,
+/// which the next read finds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowBase {
+    /// The last entry the cut leaves out.
+    pub through: String,
+    /// That entry's ordinal.
+    pub ordinal: u64,
+    /// The highest part number given up to and including that entry.
+    pub checkpoint: u64,
+}
+
+/// Why a view doesn't fit the entries it was checked against.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fit {
+    /// The view doesn't apply, as the view library refuses it.
+    Refused(ViewRefusal),
+    /// The entries are a window, and the view names a message before it: check it
+    /// over the whole transcript.
+    Outside(String),
+}
+
+impl From<ViewRefusal> for Fit {
+    fn from(refusal: ViewRefusal) -> Self {
+        Self::Refused(refusal)
+    }
 }
 
 /// How a moved session's parts are numbered. Its provider numbered the moved history
@@ -82,6 +123,10 @@ pub struct Rendered {
     pub view: Option<AppliedView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shown: Option<Shown>,
+    /// The runner's estimate of the request's size, in tokens, which a later step's
+    /// estimate is measured against once the provider reports this request's real size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<u64>,
 }
 
 /// The part numbers one model request showed the model: those of the numbered parts its
@@ -156,13 +201,30 @@ impl Views {
 
     /// Check a view the provider handed over (`session.apply_view`) against the
     /// session's `entries` and `rules`, and keep it for the next step boundary. A refused
-    /// view changes nothing.
+    /// view changes nothing. `window` says how `entries` were read ([`window_edits`]).
     pub fn accept(
         &mut self,
         view: View,
         entries: &[Entry],
+        window: Option<&WindowBase>,
         rules: &ProviderRules,
-    ) -> Result<(), ViewRefusal> {
+    ) -> Result<(), Fit> {
+        self.admissible(&view)?;
+        fits(&view, entries, window, rules)?;
+        self.pending = Some(view);
+        Ok(())
+    }
+
+    /// Keep `view` for the next step boundary after only the checks that don't read the
+    /// transcript (checksum, version, carried edits): it is checked over the whole
+    /// transcript at that boundary, as every pending view is checked again there.
+    pub fn accept_unchecked(&mut self, view: View) -> Result<(), ViewRefusal> {
+        self.admissible(&view)?;
+        self.pending = Some(view);
+        Ok(())
+    }
+
+    fn admissible(&self, view: &View) -> Result<(), ViewRefusal> {
         if !view.verify() {
             return Err(ViewRefusal::BadChecksum);
         }
@@ -177,10 +239,46 @@ impl Views {
                 latest,
             });
         }
-        check_carried(self.applied.as_ref(), &view)?;
-        fits(&view, entries, rules)?;
-        self.pending = Some(view);
-        Ok(())
+        check_carried(self.applied.as_ref(), view)
+    }
+
+    /// Whether the applied or pending view names a message before the window
+    /// `entries` were read as: then the step reads the whole transcript.
+    pub fn reaches_outside(&self, entries: &[Entry], window: Option<&WindowBase>) -> bool {
+        [self.applied.as_ref(), self.pending.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|view| window_edits(view, entries, window).is_err())
+    }
+
+    /// Move the window's start to the applied view's cut, once `entries` (read as
+    /// `window` says) hold the entry it ends at. A view without a cut, or a cut no
+    /// longer in `entries` (a revert removed it, or it lies before the window), reads
+    /// the whole transcript next time, which finds it if it is there.
+    pub fn rebase(&mut self, entries: &[Entry], window: Option<&WindowBase>) {
+        let Some(through) = self.applied.as_ref().and_then(cut_through).cloned() else {
+            self.base = None;
+            return;
+        };
+        if self
+            .base
+            .as_ref()
+            .is_some_and(|base| base.through == through)
+        {
+            return;
+        }
+        let Some(entry) = entries.iter().find(|entry| entry.mid == through) else {
+            self.base = None;
+            return;
+        };
+        let ordinal = entry.ordinal;
+        let checkpoint =
+            checkpoint_through(entries, &through, window, self.moved.as_ref()).unwrap_or(0);
+        self.base = Some(WindowBase {
+            through,
+            ordinal,
+            checkpoint,
+        });
     }
 
     /// Install `view`, the first view of a session moved here from another host, before
@@ -198,35 +296,130 @@ impl Views {
             return Err(InstallRefusal::HasView);
         }
         let through = cut_through(&view).ok_or(InstallRefusal::NoCut)?.clone();
-        self.accept(view, entries, rules)
-            .map_err(InstallRefusal::Refused)?;
-        if let Some((_, refusal)) = self.at_step_boundary(entries, rules) {
+        let ordinal = entries
+            .iter()
+            .find(|entry| entry.mid == through)
+            .map(|entry| entry.ordinal);
+        self.accept(view, entries, None, rules)
+            .map_err(|fit| match fit {
+                Fit::Refused(refusal) => InstallRefusal::Refused(refusal),
+                Fit::Outside(mid) => InstallRefusal::Refused(ViewRefusal::UnknownMessage { mid }),
+            })?;
+        if let Some((_, refusal)) = self.at_step_boundary(entries, None, rules) {
             return Err(InstallRefusal::Refused(refusal));
         }
         self.moved = Some(Moved {
-            through,
+            through: through.clone(),
             checkpoint,
         });
+        // The accepted view's cut is in `entries`, so the window starts after it, above
+        // the provider's checkpoint.
+        if let Some(ordinal) = ordinal {
+            self.base = Some(WindowBase {
+                through,
+                ordinal,
+                checkpoint,
+            });
+        }
         Ok(())
     }
 
     /// At a step boundary, start rendering with the pending view if it still fits the
     /// transcript. A pending view that no longer fits is dropped, and its refusal is
-    /// returned for the next notice (`view_refused`); the applied view stays.
+    /// returned for the next notice (`view_refused`); the applied view stays. A pending
+    /// view that names a message before the window `entries` are waits for a step that
+    /// reads the whole transcript.
     pub fn at_step_boundary(
         &mut self,
         entries: &[Entry],
+        window: Option<&WindowBase>,
         rules: &ProviderRules,
     ) -> Option<(u64, ViewRefusal)> {
         let pending = self.pending.take()?;
-        match fits(&pending, entries, rules) {
+        match fits(&pending, entries, window, rules) {
             Ok(()) => {
                 self.applied = Some(pending);
                 None
             }
-            Err(refusal) => Some((pending.version, refusal)),
+            Err(Fit::Outside(_)) => {
+                self.pending = Some(pending);
+                None
+            }
+            Err(Fit::Refused(refusal)) => Some((pending.version, refusal)),
         }
     }
+}
+
+/// `view`'s edits as the view library takes them over `entries`. Over the whole
+/// transcript (`window` is `None`), all of them. Over a window, every edit but the
+/// window base's own cut, which the window already starts after: the library renders
+/// the window as it would the whole transcript under that cut. An edit naming another
+/// message outside the window gives that message's id, and the view is checked over the
+/// whole transcript instead.
+pub fn window_edits<'a>(
+    view: &'a View,
+    entries: &[Entry],
+    window: Option<&WindowBase>,
+) -> Result<Cow<'a, [Edit]>, String> {
+    let Some(base) = window else {
+        return Ok(Cow::Borrowed(&view.edits[..]));
+    };
+    let present: HashSet<&str> = entries.iter().map(|entry| entry.mid.as_str()).collect();
+    let mut edits = Vec::with_capacity(view.edits.len());
+    for edit in &view.edits {
+        let named = match &edit.op {
+            EditOp::Cut { through } if *through == base.through => continue,
+            EditOp::Cut { through } => Some(through),
+            EditOp::Drop { mid, .. } | EditOp::Replace { mid, .. } => Some(mid),
+            EditOp::Insert {
+                at: InsertAt::Before(mid),
+                ..
+            } => Some(mid),
+            _ => None,
+        };
+        if let Some(mid) = named.filter(|mid| !present.contains(mid.as_str())) {
+            return Err(mid.clone());
+        }
+        edits.push(edit.clone());
+    }
+    Ok(Cow::Owned(edits))
+}
+
+/// The highest part number given up to and including entry `through` of `entries`,
+/// read as `window` says. Over a window, numbers continue above its base's checkpoint
+/// (the base's own entry gives exactly that checkpoint). Over the whole transcript of a
+/// session moved here from another host, the moved history's numbers are positional and
+/// never shown, so numbering resumes above the provider's checkpoint after the move's
+/// cut. `None` when `entries` don't hold `through`.
+pub fn checkpoint_through(
+    entries: &[Entry],
+    through: &str,
+    window: Option<&WindowBase>,
+    moved: Option<&Moved>,
+) -> Option<u64> {
+    if let Some(base) = window.filter(|base| base.through == through) {
+        return Some(base.checkpoint);
+    }
+    let end = entries.iter().position(|entry| entry.mid == through)?;
+    let (from, floor) = match (window, moved) {
+        (Some(base), _) => (0, base.checkpoint),
+        (None, Some(moved)) => match entries.iter().position(|entry| entry.mid == moved.through) {
+            Some(at) if at <= end => (at + 1, moved.checkpoint),
+            // A cut before the move's: numbers there are the positional ones.
+            Some(_) => (0, 0),
+            // The move's cut is gone (a revert): every entry is numbered above it.
+            None => (0, moved.checkpoint),
+        },
+        (None, None) => (0, 0),
+    };
+    Some(
+        entries[from..=end]
+            .iter()
+            .flat_map(|entry| entry.parts.iter().filter_map(|part| part.tag))
+            .max()
+            .unwrap_or(floor)
+            .max(floor),
+    )
 }
 
 /// The id of the last message `view`'s cut leaves out, if it has one.
@@ -237,11 +430,18 @@ pub fn cut_through(view: &View) -> Option<&String> {
     })
 }
 
-/// Whether `view`'s edits apply to `entries` (their shape: every message, part, anchor
-/// and field they name) and keep the provider rules.
-fn fits(view: &View, entries: &[Entry], rules: &ProviderRules) -> Result<(), ViewRefusal> {
-    plan(entries, &view.edits)?;
-    cortexkit_compaction_view::rules::check(entries, &view.edits, rules).map_err(ViewRefusal::Rule)
+/// Whether `view`'s edits apply to `entries`, read as `window` says (their shape:
+/// every message, part, anchor and field they name) and keep the provider rules.
+fn fits(
+    view: &View,
+    entries: &[Entry],
+    window: Option<&WindowBase>,
+    rules: &ProviderRules,
+) -> Result<(), Fit> {
+    let edits = window_edits(view, entries, window).map_err(Fit::Outside)?;
+    plan(entries, &edits)?;
+    cortexkit_compaction_view::rules::check(entries, &edits, rules)
+        .map_err(|rule| Fit::Refused(ViewRefusal::Rule(rule)))
 }
 
 #[cfg(test)]

@@ -7,6 +7,16 @@ use cortexkit_compaction_view::render::PlanItem;
 use super::host_plan;
 use crate::neutral::{number, opencode1, Known};
 
+/// A window numbered above `checkpoint`, after a cut whose message none of these tests'
+/// entries hold.
+fn window(checkpoint: u64) -> crate::neutral::views::WindowBase {
+    crate::neutral::views::WindowBase {
+        through: "before-the-window".into(),
+        ordinal: 0,
+        checkpoint,
+    }
+}
+
 fn entries() -> Vec<cortexkit_role_compaction::read::Entry> {
     let messages = vec![
         json!({"info": {"id": "u1", "role": "user", "time": {"created": 1}},
@@ -57,7 +67,7 @@ fn a_view_becomes_items_with_the_parts_it_drops_named() {
             ),
         ],
     );
-    let plan = host_plan(&entries, Some(&view), 20).unwrap();
+    let plan = host_plan(&entries, Some(&view), Some(&window(20))).unwrap();
     let wire = serde_json::to_value(&plan).unwrap();
     let items: Vec<(&str, &str)> = wire["items"]
         .as_array()
@@ -86,7 +96,7 @@ fn a_view_becomes_items_with_the_parts_it_drops_named() {
 #[test]
 fn with_no_view_everything_is_kept_and_an_empty_session_counts_from_the_checkpoint() {
     let entries = entries();
-    let plan = host_plan(&entries, None, 20).unwrap();
+    let plan = host_plan(&entries, None, Some(&window(20))).unwrap();
     assert_eq!(plan.items.len(), 4);
     assert!(plan.drop.is_empty());
     // A part the view drops still holds its number, so newer parts never reuse it.
@@ -100,7 +110,7 @@ fn with_no_view_everything_is_kept_and_an_empty_session_counts_from_the_checkpoi
             },
         )],
     );
-    let plan = host_plan(&entries, Some(&last), 20).unwrap();
+    let plan = host_plan(&entries, Some(&last), Some(&window(20))).unwrap();
     // A message left with no part is left out whole, step marker and all.
     let named: Vec<&str> = plan
         .items
@@ -112,7 +122,7 @@ fn with_no_view_everything_is_kept_and_an_empty_session_counts_from_the_checkpoi
         .collect();
     assert_eq!(named, ["u1", "a1", "u2"]);
     assert_eq!(plan.last_tag, 25);
-    let empty = host_plan(&[], None, 7).unwrap();
+    let empty = host_plan(&[], None, Some(&window(7))).unwrap();
     assert_eq!(
         (empty.items.len(), empty.through, empty.last_tag),
         (0, None, 7)
@@ -231,7 +241,7 @@ fn render_case() -> Value {
             ),
         ],
     );
-    let plan = host_plan(&entries, Some(&view), checkpoint).unwrap();
+    let plan = host_plan(&entries, Some(&view), Some(&window(checkpoint))).unwrap();
     let expected = expected_texts(&entries, &view);
     json!({"name": "every_kind_with_a_cut_drops_and_replaces", "messages": messages,
            "plan": plan, "expected": expected})
@@ -433,7 +443,7 @@ fn pi_render_case() -> Value {
             ),
         ],
     );
-    let plan = host_plan(&entries, Some(&view), checkpoint).unwrap();
+    let plan = host_plan(&entries, Some(&view), Some(&window(checkpoint))).unwrap();
     json!({"name": "every_kind_with_a_cut_drops_and_replaces", "rows": rows,
            "plan": plan, "expected": expected_texts(&entries, &view)})
 }
@@ -456,7 +466,7 @@ fn an_estimate_counts_only_what_the_view_renders() {
     );
     let mut entries = opencode1::entries(&messages, 1, &Known::default()).unwrap();
     number(0, &mut entries);
-    let whole = super::rendered_tokens(&entries, None, 0);
+    let whole = super::rendered_tokens(&entries, None, None);
     assert!(whole > 20_000, "{whole}");
     let view = View::seal(
         1,
@@ -476,7 +486,7 @@ fn an_estimate_counts_only_what_the_view_renders() {
             ),
         ],
     );
-    let cut = super::rendered_tokens(&entries, Some(&view), 0);
+    let cut = super::rendered_tokens(&entries, Some(&view), None);
     assert!(
         (100..200).contains(&cut),
         "the cut history was counted: {cut}"

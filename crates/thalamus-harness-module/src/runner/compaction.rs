@@ -17,6 +17,7 @@ use cortexkit_role_compaction::setup::ModelRef;
 
 use super::*;
 use crate::neutral::session::{Facts, StepPlan, SurfaceCounts};
+use crate::neutral::views::WindowBase;
 
 /// The text of a compaction marker the runner asks its host for. The model never reads
 /// it: requests render from the view, which leaves the marker out.
@@ -99,31 +100,85 @@ impl Runner {
         }))
     }
 
-    /// The session's contract entries, numbered: every finished message on its active
-    /// path, mapped from the host's own store under the harness's rules (W4.2).
+    /// The session's contract entries, numbered, and how they were read: the window
+    /// after its applied view's cut ([`crate::neutral::views::WindowBase`]) when it has
+    /// one, else every finished message on its active path, mapped from the host's own
+    /// store under the harness's rules (W4.2).
     async fn compaction_entries(
         &self,
         session_ref: &str,
         session: &SessionRecord,
-    ) -> Result<Vec<Entry>, Refusal> {
-        Ok(self.compaction_transcript(session_ref, session).await?.1)
+    ) -> Result<(Vec<Entry>, Option<WindowBase>), Refusal> {
+        let (_, entries, window) = self.compaction_transcript(session_ref, session).await?;
+        Ok((entries, window))
     }
 
-    /// The host's stored messages of the session, oldest first, and its numbered entries.
+    /// The host's stored messages of the session, oldest first, its numbered entries,
+    /// and how both were read. A step reads only the window after the applied view's
+    /// cut, so its work follows what the view keeps, not the session's whole history.
+    /// It reads the whole transcript when there is no window yet, when the cut's entry
+    /// is no longer on the session's path (a revert), and when a view names a message
+    /// before the window.
     async fn compaction_transcript(
         &self,
         session_ref: &str,
         session: &SessionRecord,
-    ) -> Result<(Vec<Value>, Vec<Entry>), Refusal> {
+    ) -> Result<(Vec<Value>, Vec<Entry>, Option<WindowBase>), Refusal> {
+        let base = match self.compaction() {
+            Some(compaction) => compaction
+                .sessions
+                .window_base(session_ref)
+                .map_err(unavailable)?,
+            None => None,
+        };
+        if let Some(base) = base {
+            if let Some(rows) = self
+                .host_rows(session_ref, session, Some(&base.through))
+                .await?
+            {
+                let entries = self
+                    .map_rows(session_ref, session, &rows, Some(&base))
+                    .await?;
+                let outside = self
+                    .compaction()
+                    .map(|compaction| {
+                        compaction
+                            .sessions
+                            .reaches_outside(session_ref, &entries, Some(&base))
+                    })
+                    .transpose()
+                    .map_err(unavailable)?
+                    .unwrap_or(false);
+                if !outside {
+                    return Ok((rows, entries, Some(base)));
+                }
+            }
+        }
+        let rows = self
+            .host_rows(session_ref, session, None)
+            .await?
+            .unwrap_or_default();
+        let entries = self.map_rows(session_ref, session, &rows, None).await?;
+        Ok((rows, entries, None))
+    }
+
+    /// The session's finished messages after message `after` on its active path (all of
+    /// them when `after` is `None`), from the host, or from the harness's store for a
+    /// host that doesn't list its transcript (Pi, whose extension hands entries over as
+    /// they finish). `None` when `after` isn't on the path any more.
+    async fn host_rows(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        after: Option<&str>,
+    ) -> Result<Option<Vec<Value>>, Refusal> {
         let host = self.host_for(session)?;
         let handle = session
             .host
             .as_ref()
             .ok_or_else(|| unavailable("the session's host isn't running"))?;
-        let rows = match host.transcript(&session.key, &handle.id).await {
-            Ok(rows) => rows,
-            // A host that doesn't list its own transcript (Pi, whose extension hands
-            // entries over as they finish) is read from the harness's store.
+        match host.transcript_after(&session.key, &handle.id, after).await {
+            Ok(rows) => Ok(rows),
             Err(thalamus_harness::read_surface::ReadError::Unsupported) => {
                 let reader = self
                     .store
@@ -131,21 +186,33 @@ impl Runner {
                     .map_err(|error| {
                         unavailable(format!("the harness store is unreadable: {error}"))
                     })?;
-                tokio::task::spawn_blocking(move || reader.transcript())
+                let after = after.map(str::to_owned);
+                tokio::task::spawn_blocking(move || reader.transcript_after(after.as_deref()))
                     .await
                     .map_err(|error| unavailable(format!("the transcript read failed: {error}")))?
-                    .map_err(unavailable)?
+                    .map_err(unavailable)
             }
-            Err(error) => {
-                return Err(unavailable(format!(
-                    "the host's transcript is unreadable: {error:?}"
-                )))
-            }
-        };
-        let known = self.compaction_known(session_ref, session, &rows).await?;
+            Err(error) => Err(unavailable(format!(
+                "the host's transcript is unreadable: {error:?}"
+            ))),
+        }
+    }
+
+    /// `rows` as numbered entries. Read as `window` says: the window's entries continue
+    /// its cut's ordinals and numbers; the whole transcript is numbered from the first
+    /// entry, as a moved session's numbering says ([`crate::neutral::number_session`]).
+    async fn map_rows(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        rows: &[Value],
+        window: Option<&WindowBase>,
+    ) -> Result<Vec<Entry>, Refusal> {
+        let known = self.compaction_known(session_ref, session, rows).await?;
+        let first = window.map_or(1, |base| base.ordinal + 1);
         let mapped = match session.harness.as_str() {
-            crate::opencode2::HARNESS => crate::neutral::opencode2::entries(&rows, 1, &known),
-            "pi" => crate::neutral::pi::entries(&rows, 1, &known),
+            crate::opencode2::HARNESS => crate::neutral::opencode2::entries(rows, first, &known),
+            "pi" => crate::neutral::pi::entries(rows, first, &known),
             other => {
                 return Err(unavailable(format!(
                     "no compaction entry mapping for harness {other}"
@@ -162,15 +229,20 @@ impl Runner {
                 Some(json!({"mid": unreadable.message})),
             )
         })?;
-        let moved = match self.compaction() {
-            Some(compaction) => compaction
-                .sessions
-                .moved(session_ref)
-                .map_err(unavailable)?,
-            None => None,
-        };
-        crate::neutral::number_session(&mut entries, moved.as_ref());
-        Ok((rows, entries))
+        match window {
+            Some(base) => crate::neutral::number(base.checkpoint, &mut entries),
+            None => {
+                let moved = match self.compaction() {
+                    Some(compaction) => compaction
+                        .sessions
+                        .moved(session_ref)
+                        .map_err(unavailable)?,
+                    None => None,
+                };
+                crate::neutral::number_session(&mut entries, moved.as_ref());
+            }
+        }
+        Ok(entries)
     }
 
     /// What the runner knows of the session's messages beyond the host's rows: which
@@ -286,7 +358,9 @@ impl Runner {
         });
     }
 
-    async fn compaction_notify(&self, session_ref: &str) -> Result<(), Refusal> {
+    /// Send the session's compaction provider the notice it is owed, asking the host
+    /// for a marker when one is due: what a stored batch of entries starts.
+    pub(crate) async fn compaction_notify(&self, session_ref: &str) -> Result<(), Refusal> {
         let Some(session) = self.session(session_ref)? else {
             return Ok(());
         };
@@ -297,7 +371,7 @@ impl Runner {
             return Ok(());
         };
         let route = self.compaction_route(&session, &facts)?;
-        let (rows, entries) = self.compaction_transcript(session_ref, &session).await?;
+        let (rows, entries, window) = self.compaction_transcript(session_ref, &session).await?;
         // The notice reports what the session's newest request was handed besides its
         // messages.
         facts.surface = self.compaction().and_then(|compaction| {
@@ -319,9 +393,14 @@ impl Runner {
         let markers = host.written_markers(&rows);
         let due = compaction
             .sessions
-            .marker_due(session_ref, &markers, &entries, self.now(), || {
-                host.marker_id()
-            })
+            .marker_due(
+                session_ref,
+                &markers,
+                &entries,
+                window.as_ref(),
+                self.now(),
+                || host.marker_id(),
+            )
             .await
             .map_err(unavailable)?;
         if let (Some(marker), Some(handle)) = (due, session.host.as_ref()) {
@@ -395,7 +474,9 @@ impl Runner {
             .sessions
             .applied_cut(session_ref)
             .map_err(unavailable)?;
-        let (rows, _) = self.compaction_transcript(session_ref, &session).await?;
+        // The window starts after the applied view's cut, so the rows below the marker it
+        // keeps start at the window's start, or after a newer cut inside it.
+        let (rows, _, _) = self.compaction_transcript(session_ref, &session).await?;
         let end = rows
             .iter()
             .position(|row| row["id"] == marker)
@@ -426,10 +507,10 @@ impl Runner {
         let Some(compaction) = self.compaction() else {
             return Ok(None);
         };
-        let entries = self.compaction_entries(session_ref, &session).await?;
+        let (entries, window) = self.compaction_entries(session_ref, &session).await?;
         let shown = compaction
             .sessions
-            .next_shown(session_ref, &facts, &entries)
+            .next_shown(session_ref, &facts, &entries, window.as_ref())
             .await
             .map_err(unavailable)?;
         Ok(Some(Arc::new(ShownParts(shown))))
@@ -475,8 +556,8 @@ impl Runner {
         if let Err(refusal) = self.install_moved_view(session_ref, &session, &facts).await {
             return Err(refuse(self, refusal));
         }
-        let entries = match self.compaction_entries(session_ref, &session).await {
-            Ok(entries) => entries,
+        let (entries, window) = match self.compaction_entries(session_ref, &session).await {
+            Ok(read) => read,
             Err(refusal) => return Err(refuse(self, refusal)),
         };
         let compaction = self
@@ -506,7 +587,14 @@ impl Runner {
         };
         let step = compaction
             .sessions
-            .before_step(session_ref, &facts, route.as_ref(), &before, &entries, 0)
+            .before_step(
+                session_ref,
+                &facts,
+                route.as_ref(),
+                &before,
+                &entries,
+                window.as_ref(),
+            )
             .await
             .map_err(|error| refuse(self, unavailable(error)))?;
         if let Some(at_ms) = rendered_at_ms.filter(|_| step.managed) {
@@ -519,7 +607,12 @@ impl Runner {
                 .map_err(unavailable)?;
             compaction
                 .sessions
-                .rendered(session_ref, at_ms, Some(step.plan.shown(&entries)))
+                .rendered(
+                    session_ref,
+                    at_ms,
+                    Some(step.plan.shown(&entries)),
+                    Some(step.estimate),
+                )
                 .await
                 .map_err(unavailable)?;
         }
@@ -577,7 +670,9 @@ impl Runner {
             .map_err(unavailable)?
             .is_none()
         {
-            let entries = self.compaction_entries(session_ref, session).await?;
+            // A session that holds no view yet has no window: this reads its whole
+            // transcript, which the first view's cut is checked against.
+            let (entries, _) = self.compaction_entries(session_ref, session).await?;
             let version = waiting.view.version;
             if let Err(refusal) = compaction
                 .sessions
@@ -664,23 +759,51 @@ impl Runner {
             .compaction_facts(&session)
             .await?
             .ok_or_else(|| not_permitted("no_compaction_item"))?;
-        let entries = self.compaction_entries(&session_ref, &session).await;
+        // Only reads and views read the transcript: the window first, and the whole
+        // transcript when the window can't answer (a read before it, a view naming a
+        // message before it).
+        let reads = matches!(
+            method,
+            cortexkit_role_compaction::ops::SESSION_ENTRIES
+                | cortexkit_role_compaction::ops::SESSION_APPLY_VIEW
+        );
+        let (entries, window) = if reads {
+            self.compaction_entries(&session_ref, &session).await?
+        } else {
+            (Vec::new(), None)
+        };
         let compaction = self
             .compaction()
             .expect("checked by implements_compaction_for");
+        let wire = |refusal: cortexkit_role_compaction::wire::Refusal| {
+            Refusal::new(&refusal.code, &refusal.message, refusal.detail)
+        };
+        if let Some(answer) = compaction
+            .sessions
+            .serve(
+                &session_ref,
+                &facts,
+                method,
+                params.clone(),
+                &entries,
+                window.as_ref(),
+            )
+            .await
+            .map_err(wire)?
+        {
+            return Ok(answer);
+        }
+        let rows = self
+            .host_rows(&session_ref, &session, None)
+            .await?
+            .unwrap_or_default();
+        let entries = self.map_rows(&session_ref, &session, &rows, None).await?;
         compaction
             .sessions
-            .serve(&session_ref, &facts, method, params, move || {
-                entries.map_err(|refusal| {
-                    cortexkit_role_compaction::wire::Refusal::new(
-                        &refusal.code,
-                        refusal.message,
-                        refusal.detail,
-                    )
-                })
-            })
+            .serve(&session_ref, &facts, method, params, &entries, None)
             .await
-            .map_err(|refusal| Refusal::new(&refusal.code, &refusal.message, refusal.detail))
+            .map_err(wire)?
+            .ok_or_else(|| unavailable("the whole transcript didn't answer the call"))
     }
 }
 

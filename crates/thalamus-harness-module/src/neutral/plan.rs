@@ -17,6 +17,8 @@ use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::view::{View, ViewRefusal};
 use serde::Serialize;
 
+use super::views::WindowBase;
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HostPlan {
     /// The library's plan items, in render order.
@@ -67,10 +69,9 @@ impl HostPlan {
 /// An estimate, in tokens, of the history a request rendered from `view` sends: the
 /// texts the view inserts, the parts each entry it keeps keeps, and every entry newer
 /// than the plan covers, at four bytes a token. A view that no longer fits is left out,
-/// as the step leaves it out.
-pub fn rendered_tokens(entries: &[Entry], view: Option<&View>, checkpoint: u64) -> u64 {
-    let Ok(plan) =
-        host_plan(entries, view, checkpoint).or_else(|_| host_plan(entries, None, checkpoint))
+/// as the step leaves it out. `window` says how `entries` were read ([`host_plan`]).
+pub fn rendered_tokens(entries: &[Entry], view: Option<&View>, window: Option<&WindowBase>) -> u64 {
+    let Ok(plan) = host_plan(entries, view, window).or_else(|_| host_plan(entries, None, window))
     else {
         return 0;
     };
@@ -122,16 +123,21 @@ fn encoded<T: Serialize + ?Sized>(value: &T) -> usize {
     serde_json::to_vec(value).map_or(0, |bytes| bytes.len())
 }
 
-/// The plan for `entries`, the session's entries after its latest marker's cut, in
-/// order and numbered from `checkpoint` ([`super::number`]), with `view` applied, or as
-/// they are when the session has no view yet.
+/// The plan for `entries`, with `view` applied, or as they are when the session has no
+/// view yet. `entries` are the whole transcript when `window` is `None`, else the window
+/// after its base's cut, numbered above its checkpoint ([`super::views::window_edits`]).
 pub fn host_plan(
     entries: &[Entry],
     view: Option<&View>,
-    checkpoint: u64,
+    window: Option<&WindowBase>,
 ) -> Result<HostPlan, ViewRefusal> {
-    let edits = view.map_or(&[][..], |view| &view.edits[..]);
-    let items = plan(entries, edits)?.items;
+    let checkpoint = window.map_or(0, |base| base.checkpoint);
+    let edits = match view {
+        Some(view) => super::views::window_edits(view, entries, window)
+            .map_err(|mid| ViewRefusal::UnknownMessage { mid })?,
+        None => std::borrow::Cow::Borrowed(&[][..]),
+    };
+    let items = plan(entries, &edits)?.items;
     let by_mid: BTreeMap<&str, &Entry> = entries
         .iter()
         .map(|entry| (entry.mid.as_str(), entry))
