@@ -400,7 +400,8 @@ fn manifest_declares_this_runner_to_routing() {
                 "deepseek",
                 "cerebras",
                 "openrouter",
-                "opencode-go"
+                "opencode-go",
+                "ollama-cloud",
             ]
             .map(str::to_owned)
             .to_vec()

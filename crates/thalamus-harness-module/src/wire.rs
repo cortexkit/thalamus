@@ -114,6 +114,7 @@ const OPENCODE2_PROVIDERS: &[&str] = &[
     "cerebras",
     "openrouter",
     "opencode-go",
+    "ollama-cloud",
 ];
 
 /// The pairs Pi heads can drive: the Pi extension relays account choices for
