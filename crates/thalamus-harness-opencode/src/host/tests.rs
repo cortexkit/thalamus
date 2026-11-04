@@ -403,6 +403,24 @@ async fn unaccepted_version_is_refused_and_stopped() {
     );
 }
 
+/// A version probe left behind by a start that was killed, or one a racing start of the
+/// same server still holds, never refuses the next start: each probe runs in a folder of
+/// its own. The executable's answer is refused, which shows the probe ran.
+#[tokio::test]
+async fn a_leftover_version_probe_folder_does_not_refuse_the_next_start() {
+    let fixture = Fixture::new(serde_json::json!({"version": "1.18.36"}));
+    std::fs::create_dir_all(fixture.config.state_dir.with_extension("version")).unwrap();
+    let result = start(fixture.config.clone()).await;
+    assert!(
+        matches!(
+            result.as_ref().err().map(error_cause),
+            Some(HostError::VersionRefused(_))
+        ),
+        "the start failed before its probe ran: {:?}",
+        result.err()
+    );
+}
+
 #[tokio::test]
 async fn wrong_password_is_refused_and_stopped() {
     let fixture = Fixture::new(serde_json::json!({"password": "not-the-launch-password"}));

@@ -474,7 +474,15 @@ async fn probe_version(
     config: &HostConfig,
     deadline: tokio::time::Instant,
 ) -> Result<Probed, HostError> {
-    let probe_root = config.state_dir.with_extension("version");
+    // A folder of its own per probe: two starts of one host's server (a restart racing
+    // the previous start's teardown) must not share it, and a probe killed before its
+    // cleanup ran must not leave a folder that refuses every later start.
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let probe_root = config
+        .state_dir
+        .with_extension(format!("version-{}-{unique}", std::process::id()));
     fs::create_dir(&probe_root)?;
     private_dir(&probe_root)?;
     struct VersionHome(PathBuf);
