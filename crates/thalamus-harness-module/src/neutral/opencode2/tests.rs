@@ -201,3 +201,32 @@ fn a_row_this_runner_cannot_read_is_refused_by_name() {
     assert_eq!(refused.message, "m1");
     assert_eq!(refused.reason, "message type this runner doesn't know");
 }
+
+/// A reply is mapped as the model meant it: the tag it echoed (`§35§ ok`) is cleaned
+/// off, as `session.entries` serves it to the compaction provider. A person's own text
+/// keeps every character.
+#[test]
+fn a_reply_is_mapped_cleaned_of_the_tag_it_echoed_and_a_persons_text_as_typed() {
+    let sign = '\u{a7}';
+    let rows = vec![
+        row(
+            "u1",
+            "user",
+            1,
+            json!({"text": format!("{sign}1{sign} is what I mean")}),
+        ),
+        row(
+            "a1",
+            "assistant",
+            2,
+            json!({"finish": "stop", "time": {"created": 2, "completed": 3},
+            "content": [{"type": "text", "text": format!("{sign}35{sign} ok")}]}),
+        ),
+    ];
+    let entries = entries(&rows, 1, &Known::default()).unwrap();
+    assert_eq!(
+        text_of(&entries[0], 0),
+        format!("{sign}1{sign} is what I mean")
+    );
+    assert_eq!(text_of(&entries[1], 0), "ok");
+}
