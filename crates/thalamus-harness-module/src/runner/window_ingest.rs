@@ -430,6 +430,17 @@ impl Runner {
             .collect();
         let mut landed = false;
         let mut closed_result = false;
+        // OpenCode 2 messages stored now get their control events in production order
+        // with the live text the session's replies streamed, so a reader sees a reply's
+        // words before the message finishes (`subscribe::record_stored_opencode2`).
+        let stored_order = (session.harness == crate::opencode2::HARNESS).then(|| {
+            self.live_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entry(session_ref.to_owned())
+                .or_default()
+                .next_order()
+        });
         let (assigned, commit_seq, cut_ready) = self
             .store
             .write(session_ref, |tx| {
@@ -627,7 +638,11 @@ impl Runner {
                         }
                         super::output_refs::record(tx, &session, &message.message)?;
                         if session.harness == crate::opencode2::HARNESS {
-                            super::subscribe::record_stored_opencode2(tx, &message.message)?;
+                            super::subscribe::record_stored_opencode2(
+                                tx,
+                                &message.message,
+                                stored_order,
+                            )?;
                         } else {
                             super::subscribe::record_message(tx, &message.message, true)?;
                         }

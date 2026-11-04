@@ -722,7 +722,8 @@ fn message_control(tx: &mut store::Tx<'_>, event: Value) {
 }
 
 /// The control events of a message OpenCode 2 stored, all at once. OpenCode 2's messages
-/// reach the runner only once finished (`opencode2::driver`), so the message starts, each
+/// reach the runner only once finished (`opencode2::driver`), so the message starts (unless
+/// its reply already started live, as its text streamed), each
 /// of its tool calls starts and finishes with the times OpenCode 2 recorded on the call
 /// (`ran` and `completed`), and the message finishes with its id, its ordinal once
 /// assigned and its role (runner contract `live_events`). A call OpenCode 2 left neither completed nor failed was cut off, so it
@@ -730,14 +731,30 @@ fn message_control(tx: &mut store::Tx<'_>, event: Value) {
 pub(super) fn record_stored_opencode2(
     tx: &mut store::Tx<'_>,
     message: &Value,
+    order: Option<u64>,
 ) -> rusqlite::Result<()> {
+    // Its live text went out under earlier orders, so readers get it before these.
+    let message_control = |tx: &mut store::Tx<'_>, event: Value| match order {
+        Some(order) => tx.event(json!({"event": event, "_order": order})),
+        None => message_control(tx, event),
+    };
     let Some(mid) = message["id"].as_str() else {
         return Ok(());
     };
     if tx.source_retired(mid)? {
         return Ok(());
     }
-    message_control(tx, json!({"type":"message_started","mid":mid}));
+    // A reply whose text streamed live already started then (`opencode2::driver`).
+    let (_, mut state) = tx.transport()?;
+    let live = state["canonical_controls"]
+        .as_object_mut()
+        .and_then(|controls| controls.remove(mid));
+    if live.is_some() {
+        tx.put_transport(&state)?;
+    }
+    if live.is_none_or(|recorded| recorded["started"] != true) {
+        message_control(tx, json!({"type":"message_started","mid":mid}));
+    }
     for item in message["content"]
         .as_array()
         .into_iter()
@@ -780,11 +797,13 @@ pub(super) fn record_stored_opencode2(
         message_control(tx, finished);
     }
     let assigned = tx.message_assignment(mid)?;
-    tx.event(
-        json!({"event":{"type":"message_finished","mid":mid},"runner_event":"message",
+    let mut finished = json!({"event":{"type":"message_finished","mid":mid},"runner_event":"message",
         "mid":mid,"ordinal":assigned.map(|a| a.ordinal),
-        "role":crate::runner::store::entry_codec::opencode2::model_role(message)}),
-    );
+        "role":crate::runner::store::entry_codec::opencode2::model_role(message)});
+    if let Some(order) = order {
+        finished["_order"] = json!(order);
+    }
+    tx.event(finished);
     Ok(())
 }
 
@@ -844,6 +863,11 @@ fn record_canonical(
         "message_started" | "message_finished" | "tool_started" | "tool_finished"
     ) || tx.source_retired(mid)?
     {
+        return Ok(());
+    }
+    // A start sent while the message streams (OpenCode 2's) that reaches the runner after
+    // the message was stored is late: storing it already started and finished it.
+    if event["unless_stored"] == true && tx.message_assignment(mid)?.is_some() {
         return Ok(());
     }
     let (_, mut state) = tx.transport()?;
@@ -1262,7 +1286,7 @@ impl Runner {
         }
     }
 
-    pub(super) async fn ingest_events(
+    pub(crate) async fn ingest_events(
         &self,
         session: &str,
         batch: crate::bridge::shim_v4::EventBatch,
@@ -1416,6 +1440,17 @@ impl Runner {
                 "held user-message starts couldn't be released; the next stored entry retries");
         }
         self.store.window_changed(session);
+    }
+
+    /// Drop the live text readers were shown for `mids`, messages the runner has now
+    /// stored: their stored text replaces it.
+    pub(crate) fn finish_live<'a>(&self, session: &str, mids: impl Iterator<Item = &'a str>) {
+        let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(state) = states.get_mut(session) {
+            for mid in mids {
+                state.finish(mid);
+            }
+        }
     }
 
     fn ingest_canonical(

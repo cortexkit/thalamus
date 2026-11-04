@@ -5,6 +5,10 @@
 //! once it is finished, so an assistant message still being written waits for the next
 //! pass. Events missed while the stream was down are covered by a pass over every session
 //! when it reconnects.
+//!
+//! The same stream carries a reply's text while the model writes it. The driver passes it
+//! on as live display frames under the reply's message id ([`live`]), so readers see the
+//! words before the message is stored; the stored message then replaces them.
 use super::Opencode2Host;
 use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
 use crate::runner::store::entry_codec::opencode2::model_role;
@@ -28,6 +32,8 @@ pub struct Driver {
     wakes: Mutex<HashMap<String, Arc<Notify>>>,
     /// One pass at a time per session, whether a wake-up or a caller started it.
     passes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per session, the queue of live frames its task hands the runner in order.
+    live: Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<Value>>>,
 }
 
 impl Driver {
@@ -37,6 +43,7 @@ impl Driver {
             runner,
             wakes: Mutex::new(HashMap::new()),
             passes: Mutex::new(HashMap::new()),
+            live: Mutex::new(HashMap::new()),
         });
         tokio::spawn(follow(Arc::downgrade(&driver)));
         driver
@@ -76,6 +83,28 @@ impl Driver {
                 }
             }
         });
+    }
+
+    /// Pass `event`, one the server published for hosted session `native`, to that
+    /// session's live task, which turns the reply events among them into live frames.
+    fn live(self: &Arc<Self>, native: &str, event: &Value) {
+        if !live::relevant(event) {
+            return;
+        }
+        let mut queues = self.live.lock().unwrap();
+        if let Some(queue) = queues.get(native) {
+            if queue.send(event.clone()).is_ok() {
+                return;
+            }
+        }
+        let (queue, events) = tokio::sync::mpsc::unbounded_channel();
+        let _ = queue.send(event.clone());
+        queues.insert(native.to_owned(), queue);
+        tokio::spawn(live::follow(
+            Arc::downgrade(self),
+            native.to_owned(),
+            events,
+        ));
     }
 
     /// Bring `native`'s new finished messages in now, so what the runner stores is
@@ -231,6 +260,11 @@ pub(crate) async fn ingest(
             .record_opencode2_output_refs(reference, &replies)
             .await;
     }
+    // The stored replies replace the live text readers were shown while they were written.
+    runner.finish_live(
+        reference,
+        replies.iter().filter_map(|row| row["id"].as_str()),
+    );
     runner.host_reported(reference).await;
     // A user message's `message_started` event is held until the message is stored and
     // the send that delivered it is bound to it, so its sender reads back; any held
@@ -311,9 +345,214 @@ async fn follow(driver: Weak<Driver>) {
                 };
                 if current.host.hosted(session).is_some() {
                     current.wake(session);
+                    current.live(session, &event);
                 }
             }
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// A reply's live text, from the server's event stream to the runner's live frames.
+mod live {
+    use super::Driver;
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+    use std::sync::Weak;
+
+    /// The event types that start a reply, add a content item to it or stream its text.
+    const TYPES: &[&str] = &[
+        "session.step.started",
+        "session.text.started",
+        "session.reasoning.started",
+        "session.tool.input.started",
+        "session.text.delta",
+        "session.reasoning.delta",
+        "session.message.content.updated",
+    ];
+
+    pub(super) fn relevant(event: &Value) -> bool {
+        event["type"]
+            .as_str()
+            .is_some_and(|kind| TYPES.contains(&kind))
+    }
+
+    /// Where a reply's streamed fragments sit in its content. OpenCode 2 adds one content
+    /// item per text, reasoning or tool-input start, in the order they start, and numbers
+    /// text and reasoning fragments each from 0 within the reply. A stored row's parts are
+    /// its content items by position, so a fragment's part is the position of the item its
+    /// start added.
+    #[derive(Default)]
+    pub(super) struct Reply {
+        next: u32,
+        text: HashMap<u64, u32>,
+        reasoning: HashMap<u64, u32>,
+    }
+
+    /// The live frames `event` makes, given the replies whose start this stream saw. A
+    /// reply whose step started before the stream connected has no known positions, so
+    /// its text isn't streamed: readers get it once it's stored.
+    pub(super) fn frames(replies: &mut HashMap<String, Reply>, event: &Value) -> Vec<Value> {
+        let data = &event["data"];
+        let Some(mid) = data["assistantMessageID"].as_str() else {
+            return Vec::new();
+        };
+        let ordinal = data["ordinal"].as_u64();
+        match event["type"].as_str().unwrap_or_default() {
+            "session.step.started" => {
+                replies.insert(mid.to_owned(), Reply::default());
+                vec![json!({"kind": "control", "role": "assistant",
+                    "event": {"type": "message_started", "mid": mid, "unless_stored": true}})]
+            }
+            kind @ ("session.text.started" | "session.reasoning.started") => {
+                if let (Some(reply), Some(ordinal)) = (replies.get_mut(mid), ordinal) {
+                    let at = reply.next;
+                    reply.next += 1;
+                    let fragments = if kind == "session.text.started" {
+                        &mut reply.text
+                    } else {
+                        &mut reply.reasoning
+                    };
+                    fragments.insert(ordinal, at);
+                }
+                Vec::new()
+            }
+            "session.tool.input.started" => {
+                if let Some(reply) = replies.get_mut(mid) {
+                    reply.next += 1;
+                }
+                Vec::new()
+            }
+            kind @ ("session.text.delta" | "session.reasoning.delta") => {
+                let text = kind == "session.text.delta";
+                let part = replies.get(mid).zip(ordinal).and_then(|(reply, ordinal)| {
+                    if text { &reply.text } else { &reply.reasoning }
+                        .get(&ordinal)
+                        .copied()
+                });
+                match (part, data["delta"].as_str()) {
+                    (Some(part), Some(delta)) => vec![json!({"kind": "display", "event": {
+                        "type": if text { "text_delta" } else { "reasoning_delta" },
+                        "mid": mid, "part": part.to_string(), "delta": delta}})],
+                    _ => Vec::new(),
+                }
+            }
+            // OpenCode 2 replaced the reply's content outright: positions no longer hold.
+            "session.message.content.updated" => {
+                replies.remove(mid);
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Turn `native`'s events into live frames and hand them to the runner in order, as
+    /// many at once as have arrived.
+    pub(super) async fn follow(
+        driver: Weak<Driver>,
+        native: String,
+        mut events: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    ) {
+        let mut replies: HashMap<String, Reply> = HashMap::new();
+        while let Some(event) = events.recv().await {
+            let mut batch = frames(&mut replies, &event);
+            while let Ok(event) = events.try_recv() {
+                batch.extend(frames(&mut replies, &event));
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            let Some(driver) = driver.upgrade() else {
+                return;
+            };
+            let (Some(runner), Some((_, reference))) =
+                (driver.runner.upgrade(), driver.host.hosted(&native))
+            else {
+                continue;
+            };
+            drop(driver);
+            let batch = crate::bridge::shim_v4::EventBatch { batch, gap: false };
+            if let Err(error) = runner.ingest_events(&reference, batch).await {
+                tracing::debug!(target: "opencode2", session = %native, error, "live frames were not taken");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn event(kind: &str, data: Value) -> Value {
+            json!({"type": kind, "data": data})
+        }
+
+        /// A fragment's part is the position of the content item its start added, counted
+        /// across text, reasoning and tool inputs, while fragments number per kind.
+        #[test]
+        fn a_fragment_streams_under_its_content_position() {
+            let mut replies = HashMap::new();
+            let at = |ordinal| json!({"assistantMessageID": "msg_a", "ordinal": ordinal});
+            let started = frames(
+                &mut replies,
+                &event(
+                    "session.step.started",
+                    json!({"assistantMessageID": "msg_a"}),
+                ),
+            );
+            assert_eq!(
+                started[0]["event"],
+                json!({"type": "message_started", "mid": "msg_a", "unless_stored": true})
+            );
+            frames(&mut replies, &event("session.reasoning.started", at(0)));
+            frames(
+                &mut replies,
+                &event(
+                    "session.tool.input.started",
+                    json!({"assistantMessageID": "msg_a", "id": "call_1"}),
+                ),
+            );
+            frames(&mut replies, &event("session.text.started", at(0)));
+            let mut delta = at(0);
+            delta["delta"] = json!("Hel");
+            let text = frames(&mut replies, &event("session.text.delta", delta.clone()));
+            assert_eq!(
+                text[0]["event"],
+                json!({"type": "text_delta", "mid": "msg_a", "part": "2", "delta": "Hel"})
+            );
+            let reasoning = frames(&mut replies, &event("session.reasoning.delta", delta));
+            assert_eq!(reasoning[0]["event"]["part"], "0");
+            assert_eq!(reasoning[0]["event"]["type"], "reasoning_delta");
+        }
+
+        /// A reply whose start the stream didn't see, or whose content OpenCode replaced,
+        /// streams nothing: its position is unknown.
+        #[test]
+        fn a_reply_without_known_positions_streams_nothing() {
+            let mut replies = HashMap::new();
+            let delta = json!({"assistantMessageID": "msg_b", "ordinal": 0, "delta": "x"});
+            assert!(frames(&mut replies, &event("session.text.delta", delta.clone())).is_empty());
+            frames(
+                &mut replies,
+                &event(
+                    "session.step.started",
+                    json!({"assistantMessageID": "msg_b"}),
+                ),
+            );
+            frames(
+                &mut replies,
+                &event(
+                    "session.text.started",
+                    json!({"assistantMessageID": "msg_b", "ordinal": 0}),
+                ),
+            );
+            frames(
+                &mut replies,
+                &event(
+                    "session.message.content.updated",
+                    json!({"assistantMessageID": "msg_b"}),
+                ),
+            );
+            assert!(frames(&mut replies, &event("session.text.delta", delta)).is_empty());
+        }
     }
 }

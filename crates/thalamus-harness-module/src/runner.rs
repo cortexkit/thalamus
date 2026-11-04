@@ -366,10 +366,10 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::HISTORY_DISPLAY,
     groups::READ_DISPLAY_FACTS,
     groups::CLIENT_MESSAGE_ID,
-    // `session.subscribe` carries typed run, message and tool control events; a
-    // message's control events are sent once the message is stored. No text streams
-    // before then: llm-runner makes display deltas best-effort, and this host sends none
-    // yet.
+    // `session.subscribe` carries typed run, message and tool control events, and a
+    // reply's text and reasoning as display deltas while the model writes them, under
+    // the reply's message id (`opencode2::driver`). A message's other control events are
+    // sent once it's stored.
     groups::STREAMING,
     groups::LIVE_EVENTS,
     // A user message stored from a module's send names that module on its display row.

@@ -1537,18 +1537,30 @@ async fn real_opencode2_subscription_carries_typed_run_message_and_tool_events()
         .subscribe(&binding, &json!({"from": "start"}))
         .await
         .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
-    let mut events: Vec<Value> = Vec::new();
-    typed_events(&rig.runner, &mut live, &mut events);
+    // Every frame in the order the subscriber gets it: typed events and display deltas.
+    let mut frames: Vec<Value> = Vec::new();
+    let mut collect = |frames: &mut Vec<Value>| {
+        for frame in rig.runner.poll(&mut live).unwrap() {
+            if frame["event"]["type"].is_string() {
+                frames.push(frame["event"].clone());
+            } else if frame["type"].is_string() {
+                frames.push(frame);
+            }
+        }
+    };
+    collect(&mut frames);
+    // `LIVE_EVENTS` makes the stand-in model stream reasoning, then text, with pauses, so
+    // the reply's words reach the subscriber before OpenCode stores the reply.
     let second = rig
         .turn(
             &binding,
-            json!({"prompt": "Say hello.", "send_id": "events-2"}),
+            json!({"prompt": "LIVE_EVENTS Say hello.", "send_id": "events-2"}),
         )
         .await;
     assert_eq!(second["state"], "completed", "{second}");
     for _ in 0..40 {
-        typed_events(&rig.runner, &mut live, &mut events);
-        if events
+        collect(&mut frames);
+        if frames
             .iter()
             .filter(|e| e["type"] == "run_finished")
             .count()
@@ -1558,6 +1570,62 @@ async fn real_opencode2_subscription_carries_typed_run_message_and_tool_events()
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
+    let events: Vec<Value> = frames
+        .iter()
+        .filter(|frame| {
+            !matches!(
+                frame["type"].as_str(),
+                Some("text_delta" | "reasoning_delta")
+            )
+        })
+        .cloned()
+        .collect();
+    // The reply's text streamed live under its message id, at its content position after
+    // the reasoning, between its start and its finish.
+    let deltas: Vec<&Value> = frames
+        .iter()
+        .filter(|frame| frame["type"] == "text_delta")
+        .collect();
+    assert!(!deltas.is_empty(), "no live text: {frames:?}");
+    let reply = deltas[0]["mid"].clone();
+    assert!(
+        deltas
+            .iter()
+            .all(|delta| delta["mid"] == reply && delta["part"] == "1"),
+        "{deltas:?}"
+    );
+    assert!(
+        frames.iter().any(|frame| frame["type"] == "reasoning_delta"
+            && frame["mid"] == reply
+            && frame["part"] == "0"),
+        "no live reasoning: {frames:?}"
+    );
+    let position = |kind: &str| {
+        frames
+            .iter()
+            .position(|frame| frame["type"] == kind && frame["mid"] == reply)
+            .unwrap_or_else(|| panic!("no {kind} for {reply}: {frames:?}"))
+    };
+    assert!(
+        position("message_started") < position("text_delta"),
+        "{frames:?}"
+    );
+    assert!(
+        position("text_delta") < position("message_finished"),
+        "{frames:?}"
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame["type"] == "message_started" && frame["mid"] == reply)
+            .count(),
+        1,
+        "the reply started twice: {frames:?}"
+    );
+    let streamed: String = deltas
+        .iter()
+        .filter_map(|delta| delta["delta"].as_str())
+        .collect();
     let kinds: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
     let count = |kind: &str| kinds.iter().filter(|k| **k == kind).count();
     assert_eq!(count("run_started"), 2, "{kinds:?}");
@@ -1650,6 +1718,18 @@ async fn real_opencode2_subscription_carries_typed_run_message_and_tool_events()
         "{entry}"
     );
     assert!(entry["completed_at"].is_u64(), "{entry}");
+    // The streamed words are the stored reply's text.
+    let stored = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == reply)
+        .unwrap_or_else(|| panic!("no entry for {reply}: {read}"));
+    assert_eq!(
+        stored["message"]["content"][1]["text"].as_str(),
+        Some(streamed.as_str()),
+        "{stored}"
+    );
     let prompt = read["messages"]
         .as_array()
         .unwrap()
