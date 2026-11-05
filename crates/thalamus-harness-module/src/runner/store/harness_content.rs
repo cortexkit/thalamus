@@ -368,8 +368,8 @@ async fn read_messages(
     use futures_util::StreamExt;
     // Each read owns its id, so the whole read can run on another runtime's task.
     let found: Vec<_> = futures_util::stream::iter(
-        mids.to_vec()
-            .into_iter()
+        mids.iter()
+            .cloned()
             .map(|mid| async move { client.message(session, &mid).await }),
     )
     .buffered(READS_AT_ONCE)
