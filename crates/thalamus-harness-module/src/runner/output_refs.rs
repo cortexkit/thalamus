@@ -405,7 +405,8 @@ impl Runner {
     /// `output_refs`); a session without a compaction provider shows no numbers, so its
     /// references stay unresolved. Work that fails is tried again in the background until
     /// it is done, with no new message needed. The first call in a process also takes up
-    /// the work an earlier process left in every other session, idle heads included.
+    /// the work an earlier process left in every other session, including sessions that
+    /// take in no new message.
     pub(crate) async fn record_opencode2_output_refs(&self, session_ref: &str, rows: &[Value]) {
         if !retries(&self.self_ref, |retries| retries.resumed)
             && self.resume_output_refs(Some(session_ref))
