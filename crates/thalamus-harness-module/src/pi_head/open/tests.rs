@@ -2562,6 +2562,16 @@ async fn real_pi_head_sends_a_reminder_with_the_next_tool_result() {
         reminders, 1,
         "the reminder went out more than once: {after}"
     );
+
+    // Pi restarts on the same session, as a hosted head does when its module restarts.
+    // The reattach still opens, and the head takes a turn. Opening once looked the
+    // reminder's carrier up among the tool part's stored ids, which on Pi are positions,
+    // not call ids, and refused every reattach after a reminder had ridden.
+    let original = session_file(pi.root.path());
+    let _ = pi.child.kill();
+    let _ = pi.child.wait();
+    let mut again = start_real_pi_with(&f, &["--session".into(), original.into()]).await;
+    core_turn(&runner, &core, &mut again, "reattached", "REATTACHED_TURN").await;
 }
 
 /// Process CPU time used so far, every thread, user and system, in microseconds.

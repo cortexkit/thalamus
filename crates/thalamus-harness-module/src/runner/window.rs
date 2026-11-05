@@ -216,10 +216,22 @@ impl Runner {
             .session(session_ref)
             .map_err(unreadable!())?
             .ok_or("session_missing")?;
+        // A host that renders each model request from the session's plan (Pi, OpenCode 2)
+        // gets a send delivered with a tool result on that request's answer, so the
+        // window's view holds none: it never reads the view, and its tool parts aren't
+        // keyed by call id, so the lookup below finds no carrier there.
+        let rides_per_request = self
+            .host_for(&session)
+            .map(|host| host.renders_compaction())
+            .unwrap_or(false);
         self.store
             .write(session_ref, |tx| {
-                let sends: Vec<super::SendRecord> = tx.window_landings(&session.lineage)?;
-                let mut edits = super::tool_result::appends(&sends, &session.lineage, tx)?;
+                let mut edits = if rides_per_request {
+                    Vec::new()
+                } else {
+                    let sends: Vec<super::SendRecord> = tx.window_landings(&session.lineage)?;
+                    super::tool_result::appends(&sends, &session.lineage, tx)?
+                };
                 super::recovery::hide_dropped(&tx.crash_edits()?, &mut edits);
                 let version = if edits.is_empty() {
                     0
