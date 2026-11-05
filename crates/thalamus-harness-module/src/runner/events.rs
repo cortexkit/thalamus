@@ -1171,7 +1171,7 @@ impl Runner {
         let mut point_read = false;
         let live_rows = Some(parse_rows(
             self.store
-                .snapshot(session_ref, |tx| tx.newest_assistant(&session.lineage))?
+                .snapshot_reading_bodies(session_ref, |tx| tx.newest_assistant(&session.lineage))?
                 .into_iter()
                 .map(|entry| {
                     serde_json::value::RawValue::from_string(entry.raw).expect("stored JSON")
@@ -1564,7 +1564,7 @@ impl Runner {
                 if let Some(ids) = &receipt.host_metadata {
                     evidence = self
                         .store
-                        .snapshot(session_ref, |tx| {
+                        .snapshot_reading_bodies(session_ref, |tx| {
                             tx.entry_by_mid(&session.lineage, &ids.message_id.0)
                         })?
                         .map(|entry| {
@@ -1860,7 +1860,7 @@ impl Runner {
         });
         let mut submitted_bodies: BTreeMap<String, Value> = BTreeMap::new();
         let (rows, attribution, completed_steps, starts, latest_users) =
-            self.store.snapshot(session_ref, |tx| {
+            self.store.snapshot_reading_bodies(session_ref, |tx| {
                 let mut rows = Vec::new();
                 let mut attribution = Vec::new();
                 let mut steps = BTreeMap::new();

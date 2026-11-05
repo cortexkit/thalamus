@@ -356,7 +356,7 @@ impl Runner {
         // A cut rewrites the lineage: every kept entry moves to a new lineage and the
         // stored tool-call positions are remapped against both. That exceptional rewrite
         // reads the whole lineage once; recovery without a cut never reads it.
-        let mut snapshot = self.store.snapshot(session_ref, |tx| {
+        let mut snapshot = self.store.snapshot_reading_bodies(session_ref, |tx| {
             let page = tx.full_entry_snapshot(&session.lineage)?;
             Ok(super::store::transcript::FullSnapshot {
                 cut: tx.window_cut(&session.lineage)?,

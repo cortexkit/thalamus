@@ -1048,7 +1048,7 @@ impl Runner {
                 let marker_read = media == MediaMode::Inline
                     && self
                         .store
-                        .snapshot(session_ref, |tx| {
+                        .snapshot_reading_bodies(session_ref, |tx| {
                             tx.described_entry(
                                 super::store::entry_codec::for_session(session)?,
                                 &session.lineage,
@@ -1243,7 +1243,9 @@ impl Runner {
             .map_err(|_| Refusal::transient("a transcript entry cannot be read right now"))?;
         match self
             .store
-            .snapshot(session_ref, |tx| tx.described_entry(codec, lineage, ordinal, rebuild))?
+            .snapshot_reading_bodies(session_ref, |tx| {
+                tx.described_entry(codec, lineage, ordinal, rebuild)
+            })?
         {
             Some(found) => Ok(found),
             None => self
@@ -1479,7 +1481,6 @@ impl Runner {
         if let Some(head) = self.store.last_cursor(&session_ref)? {
             meta = meta.with_head(head.to_head());
         }
-        let runs: Vec<RunMeta> = self.store.read(&session_ref, |tx| tx.run_summaries())?;
         // The most recent run is the newest one that has started. A run whose own send
         // the host already has (handed over, landed or in doubt) has started even while
         // its record still says `pending`, as its send's reply and `run.status` answer:
@@ -1487,11 +1488,13 @@ impl Runner {
         // Without this, a run whose landing observation has not caught up (a window
         // session's head does not observe the host) would let an earlier, finished run
         // stand for it, so a turn waiting on a held call would read as completed.
-        for run in runs
-            .iter()
-            .rev()
-            .filter(|r| r.lineage == session.lineage && r.state != "retracted")
-        {
+        // Runs are read one at a time from the newest, so a session's long run history
+        // is never loaded; only the runs still queued behind another are passed over.
+        let mut before = None;
+        while let Some((seq, run)) = self.store.read(&session_ref, |tx| {
+            tx.newest_run_summary::<RunMeta>(&session.lineage, before)
+        })? {
+            before = Some(seq);
             let state = if run.state == "pending" {
                 let send: Option<SendRecord> =
                     self.store.read(&session_ref, |tx| tx.send(&run.send_id))?;
@@ -1507,7 +1510,7 @@ impl Runner {
                 state,
                 reason: run.reason.clone(),
             });
-            if let Some(error) = last_run_error(run) {
+            if let Some(error) = last_run_error(&run) {
                 meta = meta.with_last_run_error(error);
             }
             if let Some(stamp) = &run.rich_ui {
@@ -1551,7 +1554,7 @@ impl Runner {
         }
         let newest = self
             .store
-            .snapshot(session_ref, |tx| tx.newest_user_raw(&session.lineage))?;
+            .snapshot_reading_bodies(session_ref, |tx| tx.newest_user_raw(&session.lineage))?;
         let text = |value: &Value| {
             value
                 .as_str()
@@ -1621,7 +1624,7 @@ impl Runner {
     ) -> Result<Row, Refusal> {
         let stored = self
             .store
-            .snapshot(session_ref, |tx| tx.entry_at(&session.lineage, ordinal))?
+            .snapshot_reading_bodies(session_ref, |tx| tx.entry_at(&session.lineage, ordinal))?
             .ok_or_else(|| Refusal::transient("a transcript entry cannot be read right now"))?;
         let raw = RawValue::from_string(stored.raw)
             .map_err(|_| Refusal::transient("invalid ingested history"))?;

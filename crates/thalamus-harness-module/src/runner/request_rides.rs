@@ -126,7 +126,7 @@ impl Runner {
         }
         let newest = self
             .store
-            .snapshot(session_ref, |tx| tx.newest_assistant(&session.lineage))?;
+            .snapshot_reading_bodies(session_ref, |tx| tx.newest_assistant(&session.lineage))?;
         let Some((mid, part, call_key)) = newest
             .and_then(|entry| serde_json::from_str::<Value>(&entry.raw).ok())
             .and_then(|message| carrier(&session.harness, &message))

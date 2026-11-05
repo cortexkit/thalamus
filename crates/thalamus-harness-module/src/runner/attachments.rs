@@ -266,7 +266,9 @@ impl Runner {
                 Source::Stored { mid, path } => {
                     let url = self
                         .store
-                        .snapshot(&key, |tx| tx.entry_value(&session.lineage, &mid, &path))?
+                        .snapshot_reading_bodies(&key, |tx| {
+                            tx.entry_value(&session.lineage, &mid, &path)
+                        })?
                         .ok_or_else(|| refused(errors::UNKNOWN_MEDIA))?;
                     data_url_range(&url, start, end)
                         .ok_or_else(|| Refusal::transient("stored media is not base64 data"))?

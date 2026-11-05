@@ -193,10 +193,17 @@ impl Runner {
         )?;
         // The page's stored tool calls, read in one call to the harness rather than one
         // per event: a replay from the start walks every call the session ever made.
+        // That read holds the writer while the harness answers, so a page without tool
+        // events, the usual page, doesn't open it at all.
         let harness = session_harness.unwrap_or_default();
-        let tools = self.store.snapshot(&subscription.session_ref, |tx| {
-            hydrate_tools(tx, &subscription.lineage, &harness, &events)
-        })?;
+        let tools = if wanted_tools(&events).is_empty() {
+            HashMap::new()
+        } else {
+            self.store
+                .snapshot_reading_bodies(&subscription.session_ref, |tx| {
+                    hydrate_tools(tx, &subscription.lineage, &harness, &events)
+                })?
+        };
         let mut result = Vec::new();
         let replaying = subscription.replay_through.as_ref().is_some_and(|through| {
             subscription
@@ -839,13 +846,11 @@ struct SessionGlance {
 /// messages, all in one call to the harness; calls not yet stored, from the live record.
 /// `None` for a call whose message no longer holds it.
 type ToolSource = Option<(String, Value, Option<String>)>;
-fn hydrate_tools(
-    tx: &store::Tx<'_>,
-    lineage: &str,
-    harness: &str,
-    events: &[(Cursor, Value)],
-) -> rusqlite::Result<HashMap<(String, String), ToolSource>> {
-    let wanted: Vec<(&str, &str)> = events
+
+/// The `(mid, tool_call_id)` of each tool event in `events` that needs its call's name,
+/// input and call key ([`hydrate_tools`]).
+fn wanted_tools(events: &[(Cursor, Value)]) -> Vec<(&str, &str)> {
+    events
         .iter()
         .map(|(_, event)| &event["event"])
         .filter(|event| {
@@ -853,7 +858,16 @@ fn hydrate_tools(
                 || (event["type"] == "tool_finished" && event.get("call_key").is_none())
         })
         .filter_map(|event| Some((event["mid"].as_str()?, event["tool_call_id"].as_str()?)))
-        .collect();
+        .collect()
+}
+
+fn hydrate_tools(
+    tx: &store::Tx<'_>,
+    lineage: &str,
+    harness: &str,
+    events: &[(Cursor, Value)],
+) -> rusqlite::Result<HashMap<(String, String), ToolSource>> {
+    let wanted = wanted_tools(events);
     let mut found = HashMap::new();
     if wanted.is_empty() {
         return Ok(found);

@@ -81,6 +81,27 @@ pub(crate) static RECORD_DECODES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, (u64, u64)>>,
 > = std::sync::LazyLock::new(Default::default);
 
+/// The index that finds where a session's current history line begins in its event log
+/// ([`Store::lineage_cursor`]), which every subscription reads when it attaches. Without
+/// it that read parses every event the session ever logged; a head holds over a hundred
+/// thousand. Only the few events that name a lineage (`admitted`, `host_started`,
+/// `lineage_changed`) are indexed. An event that is not valid JSON is left out: without
+/// `json_valid` first, building the index fails on such a row, and with it the start.
+pub(crate) const EVENT_LINEAGE_NAMESPACE: &str = "runner_event_lineage";
+pub(crate) const EVENT_LINEAGE_VERSION: u32 = 1;
+pub(crate) const EVENT_LINEAGE_MIGRATIONS: &[cortexkit_store::Migration] =
+    &[cortexkit_store::Migration {
+        version: EVENT_LINEAGE_VERSION,
+        statements: "CREATE INDEX harness_runner_event_lineage ON harness_runner_event(session_ref, json_extract(event,'$.lineage_id'), wal_seq, sub_index) WHERE json_valid(event) AND json_extract(event,'$.lineage_id') IS NOT NULL;",
+    }];
+
+/// [`Store::lineage_cursor`]'s query. It repeats the index's expression and its
+/// condition word for word, which is what lets SQLite read it through
+/// `harness_runner_event_lineage` instead of walking the session's events.
+pub(crate) const LINEAGE_START: &str = "SELECT wal_seq, sub_index FROM harness_runner_event \
+     WHERE session_ref=?1 AND json_valid(event) AND json_extract(event,'$.lineage_id')=?2 \
+     ORDER BY wal_seq DESC, sub_index DESC LIMIT 1";
+
 #[derive(Clone)]
 pub(crate) struct Store {
     db: Arc<SqliteStore>,
@@ -666,7 +687,7 @@ impl Store {
     ) -> Result<String, Error> {
         let (session, prefix) = self
             .db
-            .with_conn(|c| system_state(c, session_ref, native_id, model))?;
+            .with_read(|c| system_state(c, session_ref, native_id, model))?;
         let (session, prefix) = if let Some(prefix) = prefix {
             (session, prefix)
         } else {
@@ -694,6 +715,12 @@ impl Store {
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
         thalamus_harness::ledger::llm_runner::enable(&store)?;
         thalamus_harness::ledger::llm_runner::enable_window(&store)?;
+        if store
+            .migrate(EVENT_LINEAGE_NAMESPACE, EVENT_LINEAGE_MIGRATIONS)?
+            .store_ahead()
+        {
+            return Err("runner event lineage index schema ahead".into());
+        }
         let content = Arc::new(harness_content::ContentSources::default());
         store.with_conn(|conn| {
             let invalid: bool = conn.query_row("SELECT EXISTS(
@@ -987,13 +1014,15 @@ impl Store {
         let check = tokio::task::spawn_blocking(move || db.with_conn(|_| Ok(())).is_ok());
         matches!(tokio::time::timeout(wait, check).await, Ok(Ok(true)))
     }
-    /// A read in one transaction, so the records it sees come from one snapshot.
+    /// A read in one transaction, so the records it sees come from one snapshot. It runs
+    /// on one of the store's read connections ([`Store::snapshot`]), so it never waits
+    /// for the writer; it can queue no events and write nothing.
     pub fn read<T>(
         &self,
         session_ref: &str,
-        f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
+        f: impl FnOnce(&Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
-        self.transact(session_ref, f)
+        self.snapshot(session_ref, f)
     }
     /// [`Tx::entry_page`], reading the bodies the runner doesn't hold back from the
     /// harness only after the store's connection is released: that read can be a slow
@@ -1015,8 +1044,45 @@ impl Store {
             entries::fill_bodies(page.entries, read).map_err(|error| Box::new(error) as Error)?;
         Ok(page)
     }
-    /// Read a consistent snapshot without reserving a write lock or publishing events.
+    /// Read a consistent snapshot of what was committed, on one of the store's pooled
+    /// read connections rather than the writer: a read neither waits behind a write nor
+    /// holds one up. It sees every write that committed before its first query, never
+    /// a write still in progress, so a read that must see its own transaction's rows
+    /// belongs inside that [`Store::write`]. The snapshot keeps the WAL from being reset
+    /// while it is open, and the pool is small, so `f` stays short: it never reads a
+    /// message body from the harness (see [`Store::snapshot_reading_bodies`]).
     pub fn snapshot<T>(
+        &self,
+        session_ref: &str,
+        f: impl FnOnce(&Tx<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, Error> {
+        let changed = std::cell::RefCell::new(None);
+        self.db
+            .with_read(|connection| {
+                // `with_read` runs this inside a read transaction it opened, but a `Tx`
+                // is built over a `rusqlite::Transaction`, which only opening one yields.
+                // Its transaction has read nothing yet, so it is ended and this one is
+                // opened in its place; the snapshot is still taken by the first query
+                // `f` makes. Another is begun afterwards for `with_read` to end.
+                connection.execute_batch("COMMIT")?;
+                let value = connection
+                    .unchecked_transaction()
+                    .and_then(|tx| served_change(&changed, f(&self.reading(&tx, session_ref))));
+                let begun = connection.execute_batch("BEGIN");
+                let value = value?;
+                begun?;
+                Ok(value)
+            })
+            .map_err(|error| typed_store_error(changed.into_inner(), error))
+    }
+    /// [`Store::snapshot`] on the writer connection, for the reads that still fetch
+    /// message bodies from the harness inside their transaction (`Tx::hydrate` and the
+    /// readers built on it). That fetch can be a slow HTTP request, and this holds the
+    /// writer, and with it every session's store work, until it returns. It exists so
+    /// those reads don't occupy the small read pool instead; new code reads bodies after
+    /// its transaction, with [`Tx::body_read`] and [`entries::fill_bodies`], as
+    /// [`Store::entry_page_unlocked`] does.
+    pub fn snapshot_reading_bodies<T>(
         &self,
         session_ref: &str,
         f: impl FnOnce(&Tx<'_>) -> rusqlite::Result<T>,
@@ -1025,20 +1091,23 @@ impl Store {
         self.db
             .with_conn(|connection| {
                 let tx = connection.unchecked_transaction()?;
-                let handle = Tx {
-                    tx: &tx,
-                    session_ref,
-                    events: Vec::new(),
-                    step_hints: None,
-                    finished_runs: Default::default(),
-                    high_water: None,
-                    lifetime_changed: Default::default(),
-                    content: Some(&self.content),
-                    fresh: Default::default(),
-                };
-                served_change(&changed, f(&handle))
+                served_change(&changed, f(&self.reading(&tx, session_ref)))
             })
             .map_err(|error| typed_store_error(changed.into_inner(), error))
+    }
+    /// A handle for reading in `tx`: it queues no events and admits nothing.
+    fn reading<'a>(&'a self, tx: &'a Transaction<'a>, session_ref: &'a str) -> Tx<'a> {
+        Tx {
+            tx,
+            session_ref,
+            events: Vec::new(),
+            step_hints: None,
+            finished_runs: Default::default(),
+            high_water: None,
+            lifetime_changed: Default::default(),
+            content: Some(&self.content),
+            fresh: Default::default(),
+        }
     }
     fn finish_routing(&self, session: &str, finished: std::collections::BTreeSet<String>) {
         if let Some(relay) = self
@@ -1054,7 +1123,7 @@ impl Store {
     }
 
     pub fn last_cursor(&self, session_ref: &str) -> Result<Option<Cursor>, Error> {
-        Ok(self.db.with_conn(|c| {
+        Ok(self.db.with_read(|c| {
             c.query_row(
                 "SELECT wal_seq, sub_index FROM harness_runner_event WHERE session_ref=?1 ORDER BY wal_seq DESC, sub_index DESC LIMIT 1",
                 [session_ref],
@@ -1064,14 +1133,22 @@ impl Store {
         })?)
     }
 
-    /// The admission or transition record that begins the current lineage.
+    /// The newest admission or transition event naming `lineage`: where the current
+    /// lineage began. Read through `harness_runner_event_lineage` ([`LINEAGE_START`]).
     pub(crate) fn lineage_cursor(
         &self,
         session_ref: &str,
         lineage: &str,
     ) -> Result<Option<Cursor>, Error> {
-        Ok(self.db.with_conn(|c| {
-            c.query_row("SELECT wal_seq,sub_index FROM harness_runner_event WHERE session_ref=?1 AND json_extract(event,'$.lineage_id')=?2 ORDER BY wal_seq DESC,sub_index DESC LIMIT 1", [session_ref,lineage], |row| Ok(Cursor { epoch:self.epoch(),wal_seq:row.get::<_,u64>(0)?,sub_index:row.get::<_,u64>(1)? })).optional()
+        Ok(self.db.with_read(|c| {
+            c.query_row(LINEAGE_START, [session_ref, lineage], |row| {
+                Ok(Cursor {
+                    epoch: self.epoch(),
+                    wal_seq: row.get::<_, u64>(0)?,
+                    sub_index: row.get::<_, u64>(1)?,
+                })
+            })
+            .optional()
         })?)
     }
     /// Durable events strictly after `after` (from the first event when `None`), at most
@@ -1084,7 +1161,7 @@ impl Store {
     ) -> Result<Vec<(Cursor, Value)>, Error> {
         let (wal, sub) = after.map_or((0, -1), |c| (c.wal_seq as i64, c.sub_index as i64));
         self.event_reads.fetch_add(1, Ordering::SeqCst);
-        Ok(self.db.with_conn(|c| {
+        let rows = self.db.with_read(|c| {
             let mut query = c.prepare(
                 "SELECT wal_seq, sub_index, event FROM harness_runner_event WHERE session_ref=?1 AND (wal_seq > ?2 OR (wal_seq = ?2 AND sub_index > ?3)) ORDER BY wal_seq, sub_index LIMIT ?4",
             )?;
@@ -1099,15 +1176,18 @@ impl Store {
                         r.get::<_, String>(2)?,
                     ))
                 })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows.into_iter()
-                .map(|(cursor, text)| Ok((cursor, decode(&text)?)))
-                .collect()
-        })?)
+                .collect::<rusqlite::Result<Vec<_>>>();
+            rows
+        })?;
+        // Decoded once the read connection is back in the pool.
+        Ok(rows
+            .into_iter()
+            .map(|(cursor, text)| Ok((cursor, decode(&text)?)))
+            .collect::<rusqlite::Result<_>>()?)
     }
     /// Whether a session hosted on `harness` is recorded and not expired.
     pub fn holds_live_session(&self, harness: &str) -> Result<bool, Error> {
-        Ok(self.db.with_conn(|c| {
+        Ok(self.db.with_read(|c| {
             c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE json_valid(record) AND json_extract(record,'$.harness')=?1 AND json_extract(record,'$.expired_at') IS NULL)",
                 [harness],
@@ -1116,7 +1196,7 @@ impl Store {
         })?)
     }
     pub fn session_refs(&self) -> Result<Vec<String>, Error> {
-        Ok(self.db.with_conn(|c| {
+        Ok(self.db.with_read(|c| {
             // Leave malformed records to per-session recovery: decoding one bad
             // record here would prevent every other session from recovering.
             let mut query =
@@ -1135,7 +1215,7 @@ impl Store {
         session_ref: &str,
         lineage: &str,
     ) -> Result<Option<(u64, bool)>, Error> {
-        Ok(self.db.with_conn(|c| {
+        Ok(self.db.with_read(|c| {
             c.query_row(
                 "SELECT expired_at, deleted FROM harness_runner_tombstone WHERE session_ref=?1 AND lineage=?2",
                 [session_ref, lineage],

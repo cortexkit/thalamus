@@ -186,7 +186,7 @@ impl Runner {
         let messages = if wanted.is_empty() {
             std::collections::HashMap::new()
         } else {
-            self.store.snapshot(&session_ref, |tx| {
+            self.store.snapshot_reading_bodies(&session_ref, |tx| {
                 tx.call_messages(&session.lineage, &wanted)
             })?
         };

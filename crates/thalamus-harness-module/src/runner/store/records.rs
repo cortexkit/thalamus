@@ -131,6 +131,14 @@ pub(crate) const DELIVERED_MESSAGE: &str =
      WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
      AND s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=+d.id";
 
+/// [`Tx::newest_run_summary`]'s query, walking the session's runs by `seq` from the
+/// newest down and stopping at the first one that matches.
+pub(crate) const NEWEST_RUN_SUMMARY: &str = "SELECT seq, summary FROM harness_runner_run \
+     WHERE session_ref=?1 AND seq<?3 \
+     AND json_extract(summary,'$.lineage')=?2 \
+     AND json_extract(summary,'$.state') IS NOT 'retracted' \
+     ORDER BY seq DESC LIMIT 1";
+
 impl Tx<'_> {
     pub(super) fn all_runs<T: DeserializeOwned>(&self, calls: bool) -> rusqlite::Result<Vec<T>> {
         let ids = self
@@ -144,6 +152,28 @@ impl Tx<'_> {
                     .ok_or(rusqlite::Error::InvalidQuery)
             })
             .collect()
+    }
+
+    /// The newest run of `lineage` that was not retracted, among the runs stored before
+    /// `before` (a run's `seq`; `None` reads from the newest), with its `seq`. It reads
+    /// the record [`Tx::run_summary`] reads, but not the run's steer members. One row is
+    /// read, walking the session's runs newest first, so a session's older runs cost
+    /// nothing however many there are.
+    pub(crate) fn newest_run_summary<T: DeserializeOwned>(
+        &self,
+        lineage: &str,
+        before: Option<i64>,
+    ) -> rusqlite::Result<Option<(i64, T)>> {
+        let row = self
+            .tx
+            .query_row(
+                NEWEST_RUN_SUMMARY,
+                params![self.session_ref, lineage, before.unwrap_or(i64::MAX)],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        row.map(|(seq, raw)| Ok((seq, parse(&raw, Kind::Run)?)))
+            .transpose()
     }
 
     fn store_payload(&self, id: &str, mut value: Value) -> rusqlite::Result<()> {
