@@ -81,6 +81,37 @@ impl Client {
         .await
     }
 
+    /// Switch the model the session's next provider turns use (`session.switchModel`).
+    /// `model` is `{providerID, id, variant?}`. The server stores the switch as a
+    /// `model-switched` message, and stores nothing when the model is already in use.
+    pub async fn switch_model(&self, session: &str, model: Value) -> Result<(), RunnerError> {
+        self.http
+            .json(
+                "POST",
+                &format!("/api/session/{}/model", segment(session)),
+                Some(json!({"model": model})),
+                BUDGET,
+            )
+            .await?
+            .ok_or(RunnerError::Gone)
+            .map(drop)
+    }
+
+    /// Switch the agent the session's next provider turns run under
+    /// (`session.switchAgent`), stored as an `agent-switched` message.
+    pub async fn switch_agent(&self, session: &str, agent: &str) -> Result<(), RunnerError> {
+        self.http
+            .json(
+                "POST",
+                &format!("/api/session/{}/agent", segment(session)),
+                Some(json!({"agent": agent})),
+                BUDGET,
+            )
+            .await?
+            .ok_or(RunnerError::Gone)
+            .map(drop)
+    }
+
     /// Stop the session's running execution. `false` when it was already idle.
     pub async fn interrupt(&self, session: &str) -> Result<bool, RunnerError> {
         let reply = self

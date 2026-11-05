@@ -20,16 +20,21 @@ pub(crate) struct Mc {
     pub down: AtomicBool,
     /// The view every `compaction.ride` answers; `nothing` when unset.
     pub ride_view: Mutex<Option<Value>>,
+    /// While set, calls are answered but not kept in `calls`, so a long measurement's
+    /// memory counts the runner, not this log.
+    pub unrecorded: AtomicBool,
 }
 
 impl Mc {
     fn answer(&self, body: &[u8], harness: &str, session: &str) -> Result<Vec<u8>, ()> {
         let call: Value = serde_json::from_slice(body).map_err(|_| ())?;
-        self.calls
-            .lock()
-            .unwrap()
-            .push(json!({"method": call["method"], "params": call["params"],
-            "harness": harness, "session": session}));
+        if !self.unrecorded.load(Ordering::Relaxed) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(json!({"method": call["method"], "params": call["params"],
+                "harness": harness, "session": session}));
+        }
         if self.down.load(Ordering::SeqCst) {
             return Err(());
         }

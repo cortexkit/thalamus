@@ -759,6 +759,11 @@ pub(crate) fn message_id() -> String {
     format!("msg_{time}{random}")
 }
 
+/// The agent every session on the shared server runs under: OpenCode 2's default
+/// (`core/src/agent.ts` `defaultID`, 2.2.3). The plugin replaces its system text and tools
+/// with the plan's on every request, so its own instructions never reach the model.
+const DEFAULT_AGENT: &str = "build";
+
 fn model_ref(model: Option<&OpenModel>, variant: Option<&str>) -> Option<Value> {
     let model = model?;
     let mut reference = json!({"providerID": model.provider, "id": model.id});
@@ -917,6 +922,93 @@ impl Host for Opencode2Host {
         Ok(serde_json::from_value(head_input(input.as_deref()))?)
     }
 
+    /// A model the server lists for `directory` can be selected there: the server lists
+    /// only models of providers its configuration enables. Its wire API follows the
+    /// provider, as the routing pairs this runner declares do (`wire::OPENCODE2_PAIRS`).
+    async fn model_route(&self, model: &OpenModel, directory: &str) -> Option<String> {
+        self.limits_in(model, directory).await?;
+        Some(
+            match model.provider.as_str() {
+                "anthropic" => "anthropic.messages",
+                "openai" => "openai.chatgpt_responses",
+                _ => "openai.chat_completions",
+            }
+            .to_owned(),
+        )
+    }
+
+    /// OpenCode 2 parks a handed prompt in the session's inbox, under the message id the
+    /// runner chose, and stores it only once a run takes it. A run that fails before
+    /// taking it (its agent or model is one the server doesn't have, say) ends with a
+    /// failed `idle` row carrying the error and leaves the prompt parked; nothing runs it
+    /// until something else wakes the session, which would then run it late, out of turn.
+    /// So a prompt still parked after a failed `idle` written since it was handed over is
+    /// withdrawn from the inbox here and refused. Rows recording a model, agent or folder
+    /// switch made since don't count as the session's last word.
+    async fn refused_delivery(
+        &self,
+        key: &str,
+        session: &SessionId,
+        message: &str,
+        since_ms: u64,
+    ) -> Option<Value> {
+        self.session(key).filter(|attached| attached == session)?;
+        let client = self.client().await.ok()?;
+        let inbox = client
+            .request("GET", &format!("/api/session/{}/inbox", session.0), None)
+            .await
+            .ok()??;
+        if !inbox.as_array()?.iter().any(|item| item["id"] == message) {
+            return None;
+        }
+        let (rows, _) = client.messages(&session.0, "desc", None, 20).await.ok()?;
+        let last = rows.iter().find(|row| {
+            !matches!(
+                row["type"].as_str(),
+                Some("model-switched" | "agent-switched" | "location-switched")
+            )
+        })?;
+        let refused = last["type"] == "idle"
+            && last["outcome"] == "failed"
+            && last["time"]["created"]
+                .as_u64()
+                .is_some_and(|created| created >= since_ms);
+        if !refused {
+            return None;
+        }
+        client
+            .request(
+                "DELETE",
+                &format!("/api/session/{}/inbox/{message}", session.0),
+                None,
+            )
+            .await
+            .ok()?;
+        Some(crate::runner::read::opencode2_error(&last["error"]))
+    }
+
+    /// The model on the session's record, which a person's pick in an attached terminal
+    /// changes as the runner's own switches do. OpenCode records a model chosen without a
+    /// variant as variant `default`, and compares models treating the two alike, so
+    /// `default` reads as no variant here.
+    async fn current_model(
+        &self,
+        key: &str,
+        session: &SessionId,
+    ) -> Option<thalamus_harness::ledger::RunModel> {
+        self.session(key).filter(|attached| attached == session)?;
+        let info = self.client().await.ok()?.session(&session.0).await.ok()??;
+        let model = &info["model"];
+        Some(thalamus_harness::ledger::RunModel {
+            provider: model["providerID"].as_str()?.to_owned(),
+            model: model["id"].as_str()?.to_owned(),
+            variant: model["variant"]
+                .as_str()
+                .filter(|variant| *variant != "default")
+                .map(str::to_owned),
+        })
+    }
+
     async fn model_limits(
         &self,
         key: &str,
@@ -957,15 +1049,32 @@ impl Host for Opencode2Host {
             .session(&native.0)
             .await
             .map_err(|error| refusal("host_unavailable", error))?;
-        if existing.is_none() {
-            client
-                .create_session(
-                    &native.0,
-                    &launch.project_root,
-                    model_ref(launch.model.as_ref(), launch.variant.as_deref()),
-                )
-                .await
-                .map_err(|error| refusal("host_unavailable", error))?;
+        let model = model_ref(launch.model.as_ref(), launch.variant.as_deref());
+        match existing {
+            None => {
+                client
+                    .create_session(&native.0, &launch.project_root, model)
+                    .await
+                    .map_err(|error| refusal("host_unavailable", error))?;
+            }
+            // A session the server already holds (a head moved in from another OpenCode)
+            // keeps the agent and model it ran under there. The sealed server has only its
+            // default agent, and refuses every prompt under any other one, so the session
+            // is put on that agent and on the launch's model, as a new session would be.
+            Some(info) => {
+                if info["agent"] != DEFAULT_AGENT {
+                    client
+                        .switch_agent(&native.0, DEFAULT_AGENT)
+                        .await
+                        .map_err(|error| refusal("host_unavailable", error))?;
+                }
+                if let Some(model) = model.filter(|model| info["model"] != *model) {
+                    client
+                        .switch_model(&native.0, model)
+                        .await
+                        .map_err(|error| refusal("host_unavailable", error))?;
+                }
+            }
         }
         self.attached.lock().unwrap().insert(
             key.into(),
@@ -1021,6 +1130,46 @@ impl Host for Opencode2Host {
             .client()
             .await
             .map_err(|_| DeliverError::TransportUnavailable)?;
+        // A delivery that starts a run names the model it runs under. OpenCode 2 keeps the
+        // model on the session and switches it for every later provider turn, a running
+        // one included. So a delivery whose model differs from the session's waits in the
+        // ledger while a turn runs (the runner offers it again once the session is idle),
+        // and is otherwise switched first. A failed read or switch hands nothing over, and
+        // the runner retries.
+        if let Some(model) = &request.model {
+            let reference = model_ref(
+                Some(&OpenModel {
+                    provider: model.provider.clone(),
+                    id: model.model.clone(),
+                }),
+                model.variant.as_deref(),
+            )
+            .expect("a model reference");
+            let current = client
+                .session(&session.0)
+                .await
+                .map_err(|_| DeliverError::TransportUnavailable)?
+                .ok_or(DeliverError::SessionGone)?;
+            if current["model"] != reference {
+                let busy = client
+                    .active(&session.0)
+                    .await
+                    .map_err(|_| DeliverError::TransportUnavailable)?;
+                if busy {
+                    return self
+                        .ledger
+                        .lock()
+                        .unwrap()
+                        .accept(request, crate::now())
+                        .map(|admission| admission.receipt)
+                        .map_err(|_| DeliverError::TransportUnavailable);
+                }
+                if let Err(error) = client.switch_model(&session.0, reference).await {
+                    tracing::warn!(target: "opencode2", %error, delivery = %request.delivery_id.0, "switching the session's model before a delivery failed");
+                    return Err(DeliverError::TransportUnavailable);
+                }
+            }
+        }
         let id = request.delivery_id.clone();
         let (receipt, message) = {
             let mut ledger = self.ledger.lock().unwrap();

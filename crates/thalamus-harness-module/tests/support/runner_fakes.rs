@@ -71,6 +71,9 @@ pub struct FakeProvider {
     /// Per module, a suffix on its catalog digest: a provider whose digest covers the
     /// composition moves it for a plan change that leaves every tool definition alone.
     pub catalog_salt: Mutex<BTreeMap<String, String>>,
+    /// While set, requests and route opens are answered but not kept in `requests` and
+    /// `opened`, so a long measurement's memory counts the runner, not this log.
+    pub unrecorded: std::sync::atomic::AtomicBool,
 }
 
 impl FakeProvider {
@@ -134,11 +137,17 @@ fn digest(value: &Value) -> String {
 #[async_trait]
 impl Route for FakeRoute {
     async fn request(&self, body: Value, _timeout: Duration) -> Result<Value, Outcome> {
-        self.provider
-            .requests
-            .lock()
-            .unwrap()
-            .push((self.module.clone(), body.clone()));
+        if !self
+            .provider
+            .unrecorded
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.provider
+                .requests
+                .lock()
+                .unwrap()
+                .push((self.module.clone(), body.clone()));
+        }
         if self.provider.down.lock().unwrap().contains(&self.module) {
             return Err(Outcome::ProviderUnavailable {
                 provider: self.module.clone(),
@@ -321,11 +330,13 @@ impl Provider for ProviderHandle {
         scope: Option<&SessionScope>,
     ) -> Result<OpenedRoute, Outcome> {
         let scope = scope.ok_or(Outcome::SessionScopeMissing)?;
-        self.0.opened.lock().unwrap().push((
-            module_id.into(),
-            bind.map(|bind| bind.session.clone()),
-            scope.clone(),
-        ));
+        if !self.0.unrecorded.load(std::sync::atomic::Ordering::Relaxed) {
+            self.0.opened.lock().unwrap().push((
+                module_id.into(),
+                bind.map(|bind| bind.session.clone()),
+                scope.clone(),
+            ));
+        }
         if bind.is_some() {
             let gate = self.0.command_open_gate.lock().unwrap().clone();
             if let Some(gate) = gate {

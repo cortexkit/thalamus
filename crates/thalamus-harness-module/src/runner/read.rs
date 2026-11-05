@@ -150,22 +150,7 @@ fn opencode2_row(raw: Box<RawValue>, value: &Value) -> Row {
     let error = value
         .get("error")
         .filter(|error| error.is_object())
-        .map(|error| {
-            let name = match error["type"].as_str() {
-                Some("aborted") => "MessageAbortedError",
-                Some(other) => other,
-                None => "error",
-            };
-            let mut data =
-                json!({"message": error["message"].as_str().unwrap_or("the provider failed")});
-            if let Some(status) = error["status"].as_u64() {
-                data["status"] = json!(status);
-            }
-            if let Some(wait) = error["retryAfterMs"].as_u64() {
-                data["retry_after_ms"] = json!(wait);
-            }
-            json!({"name": name, "data": data})
-        });
+        .map(opencode2_error);
     let mut text: Vec<String> = content
         .iter()
         .filter(|item| item["type"] == "text")
@@ -267,6 +252,25 @@ pub(super) fn outcome(
         return Some(("error".into(), Some(host_error(error))));
     }
     loop_finished(last, latest_user).then(|| ("completed".into(), None))
+}
+
+/// An OpenCode 2 session error (`{type, message, status?, retryAfterMs?}`) in the shape
+/// [`host_error`] reads, keeping the HTTP status and the wait the provider asked for.
+/// An interrupted step's `{type: "aborted"}` reads as OpenCode 1's `MessageAbortedError`.
+pub(crate) fn opencode2_error(error: &Value) -> Value {
+    let name = match error["type"].as_str() {
+        Some("aborted") => "MessageAbortedError",
+        Some(other) => other,
+        None => "error",
+    };
+    let mut data = json!({"message": error["message"].as_str().unwrap_or("the provider failed")});
+    if let Some(status) = error["status"].as_u64() {
+        data["status"] = json!(status);
+    }
+    if let Some(wait) = error["retryAfterMs"].as_u64() {
+        data["retry_after_ms"] = json!(wait);
+    }
+    json!({"name": name, "data": data})
 }
 
 /// A run's error from an error the host reported: its name and, when given, its message.
@@ -1479,16 +1483,25 @@ impl Runner {
         Ok(serde_json::to_value(meta).expect("head is JSON"))
     }
 
-    /// The model the session's next turn uses (`session.head.model`): the provider and
-    /// model the newest user message names when it names both, since the person may
-    /// switch models in their own client, and otherwise the model the session froze.
-    /// Read from that one stored row, never from history.
+    /// The model the session's next turn uses (`session.head.model`). On a harness with
+    /// head selection, the session's selection, once a plan or the host recorded one: a
+    /// send that names no model runs under it. Otherwise the provider and model the
+    /// newest user message names when it names both, since the person may switch models
+    /// in their own client, and otherwise the model the session froze. Read from that one
+    /// stored row, never from history.
     fn head_model(
         &self,
         session_ref: &str,
         session: &SessionRecord,
     ) -> Result<Option<cortexkit_role_llm_runner::read::HeadModel>, Refusal> {
         use cortexkit_role_llm_runner::read::HeadModel;
+        if let Some(choice) = &session.head_selection.current {
+            let head = HeadModel::new(choice.provider.clone(), choice.model.clone());
+            return Ok(Some(match &choice.variant {
+                Some(variant) => head.with_variant(variant.clone()),
+                None => head,
+            }));
+        }
         let newest = self
             .store
             .snapshot(session_ref, |tx| tx.newest_user_raw(&session.lineage))?;

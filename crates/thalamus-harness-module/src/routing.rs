@@ -117,8 +117,8 @@ impl Relay {
                 .await
                 {
                     Ok(Ok(_)) => None,
-                    // Routing's refusal code and the member it refused, or `unavailable`
-                    // when the call never reached it.
+                    // Routing's refusal code and the field it named (`detail.field`), or
+                    // `unavailable` when the call never reached routing.
                     Ok(Err(refusal)) => Some((
                         refusal["code"].as_str().unwrap_or("unavailable").to_owned(),
                         refusal["detail"]["field"].as_str().map(str::to_owned),

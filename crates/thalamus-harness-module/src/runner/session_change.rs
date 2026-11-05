@@ -334,6 +334,16 @@ impl Runner {
             self.implements_compaction_for(&session.harness),
             super::groups_for_harness(self.mode, &session.harness),
         )?;
+        // The plan's model is checked before anything is accepted (`head_selection`).
+        let plan_model = self
+            .check_plan_model(
+                &session_ref,
+                &mut guard,
+                &Value::Object(request.plan.clone()),
+                &session.harness,
+                &session.project_root,
+            )
+            .await?;
         // A change replaces the tools, the system text and the plan's senders. The
         // compaction provider and whether the session is interactive are fixed for its
         // life, so a plan that alters either is refused.
@@ -450,6 +460,11 @@ impl Runner {
         // rung's point. Sends already admitted under the earlier list stand.
         session.senders = pending.senders.clone();
         session.readers = pending.readers.clone();
+        // So does the selected model: a changed `plan.model` governs the next run, with
+        // no wait for a tools or text rebuild. An unchanged or absent one records nothing.
+        if session.head_selection.plan_accepted(plan_model, self.now()) {
+            tracing::info!(target: "runner", session = %session.session, generation = request.generation, model = ?session.head_selection.current, "a plan change selected the session's model");
+        }
         session.change.pending = Some(pending);
         remember(
             &mut session.change.refreshes,

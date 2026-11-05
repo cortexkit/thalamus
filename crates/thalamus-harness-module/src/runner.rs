@@ -22,6 +22,7 @@ mod delivery;
 pub(crate) mod descriptor;
 mod directives;
 mod events;
+mod head_selection;
 mod history;
 pub mod host;
 mod io_phase;
@@ -31,7 +32,7 @@ pub(crate) mod media;
 mod native_window;
 mod output_refs;
 pub mod plan;
-mod read;
+pub(crate) mod read;
 mod recovery;
 pub(crate) mod request_rides;
 mod retention;
@@ -410,6 +411,11 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // `host_relaunch_failed`.
     groups::SESSION_CHANGE,
     groups::REFRESH_RELAUNCH,
+    // A plan's `model` selects the model of later runs, as does a model a person picks in
+    // the server's own interface; a send may name its run's model. OpenCode 2 keeps the
+    // model on the session, so a run-starting delivery switches it first
+    // (`runner::head_selection`). Only the standard tier is taken: no `service_tier`.
+    groups::HEAD_SELECTION,
 ];
 pub const OPS_OPENCODE2: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -909,6 +915,13 @@ pub(crate) struct SessionRecord {
     /// each launch. Absent when the host could not name one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_model: Option<crate::management::OpenModel>,
+    /// The model a run whose send names none runs under, on a harness declaring
+    /// `head_selection` ([`head_selection`]): the latest switch from the plan or the host.
+    #[serde(
+        default,
+        skip_serializing_if = "head_selection::HeadSelection::is_empty"
+    )]
+    pub head_selection: head_selection::HeadSelection,
     /// The plan's `render_tags`, frozen with it: whether the session's tags are
     /// rendered to the model. Tags are assigned and served either way.
     #[serde(default)]
@@ -1008,6 +1021,11 @@ pub(crate) struct SendRecord {
     /// even when that run starts later than the send (an ordered send).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_decision_id: Option<String>,
+    /// The model the run this send starts runs under, on a harness declaring
+    /// `head_selection`: the send's own model, else the session's selection when the send
+    /// was accepted. Its delivery asks the host to run under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<thalamus_harness::ledger::RunModel>,
 }
 
 /// One run: started by a queue or interrupt send (or a steer with no run active), and
@@ -1066,6 +1084,10 @@ pub(crate) struct RunRecord {
     /// and a send joining the run may not name another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_decision_id: Option<String>,
+    /// The model the run was started under, on a harness declaring `head_selection`,
+    /// fixed for the run: a send joining it may not name another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<thalamus_harness::ledger::RunModel>,
 }
 impl RunRecord {
     fn terminal(&self) -> bool {

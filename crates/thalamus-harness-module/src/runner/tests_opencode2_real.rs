@@ -2982,6 +2982,16 @@ async fn opencode2_turn_cost_by_turns_taken() {
         head.hand_over(&rig).await;
         head.turn(&rig).await;
     }
+    // With `THALAMUS_COST_RECORDERS=off` the stand-in providers keep no log of the calls
+    // they answer, so memory read during aging is the runner's own.
+    if std::env::var("THALAMUS_COST_RECORDERS").as_deref() == Ok("off") {
+        mc.unrecorded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        rig.provider
+            .unrecorded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("opencode2 turns taken: stand-in providers keep no call log");
+    }
     eprintln!(
         "opencode2 turns taken: before aging, module memory {}",
         module_memory()
@@ -2991,6 +3001,13 @@ async fn opencode2_turn_cost_by_turns_taken() {
             aged.hand_over(&rig).await;
         }
         aged.turn(&rig).await;
+        if (n + 1) % 100 == 0 {
+            eprintln!(
+                "opencode2 turns taken: aging turn {}, module memory {}",
+                n + 1,
+                module_memory()
+            );
+        }
     }
     eprintln!(
         "opencode2 turns taken: aged by {age} turns, now {} taken; module memory {}",
@@ -3129,6 +3146,215 @@ async fn real_opencode2_model_switch_starts_no_run() {
     assert_eq!(
         request["body"]["model"], "blind",
         "the next turn runs under the model switched to"
+    );
+    rig.running.shutdown().await;
+}
+
+/// A session whose agent the shared server doesn't have, as a head moved in from another
+/// OpenCode carries its old agent. OpenCode 2 refuses its prompt before storing it and
+/// leaves it parked in the session's inbox: the run ends `error` with OpenCode's message,
+/// and the prompt is withdrawn so nothing runs it later. A relaunch puts the session back
+/// on the server's own agent, and the next turn runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_foreign_agent_is_refused_then_replaced() {
+    let mut rig = Rig::start("real-opencode2-foreign-agent").await;
+    let id = "ses_foreign_agent";
+    let binding = rig.binding(id);
+    let head_plan = plan(&["prefrontal-core"]);
+    let started = rig
+        .call(
+            &binding,
+            "harness.host_start",
+            json!({"send_id": "start", "plan": head_plan, "model": model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    rig.call(
+        &binding,
+        "session.adopt",
+        json!({"send_id": "adopt", "plan": head_plan}),
+    )
+    .await;
+    let status = rig
+        .turn(&binding, json!({"prompt": "First.", "send_id": "first"}))
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let requests = rig.captures().len();
+
+    let switched = server_api(
+        &rig,
+        "POST",
+        &format!("/api/session/{id}/agent"),
+        Some(&json!({"agent": "Alfonso"})),
+    );
+    assert!(switched.is_null(), "{switched}");
+    let status = rig
+        .turn_within(
+            &binding,
+            json!({"prompt": "Refused.", "send_id": "refused"}),
+            60,
+        )
+        .await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert!(
+        status.to_string().contains("Agent not found"),
+        "the run carries OpenCode's error: {status}"
+    );
+    let inbox = server_api(&rig, "GET", &format!("/api/session/{id}/inbox"), None);
+    assert_eq!(inbox["data"], json!([]), "the refused prompt was withdrawn");
+    assert_eq!(rig.captures().len(), requests, "no model request was made");
+
+    rig.restart().await;
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "After the relaunch.", "send_id": "after"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let prompts: Vec<String> = rig
+        .captures()
+        .iter()
+        .skip(requests)
+        .map(|request| request.to_string())
+        .collect();
+    assert!(
+        prompts.iter().all(|request| !request.contains("Refused.")),
+        "the withdrawn prompt never reached the model"
+    );
+    rig.running.shutdown().await;
+}
+
+/// Head selection (llm-runner `head_selection`) on a real OpenCode 2 server. The plan's
+/// model is the model of runs whose send names none; a send's own model holds for its run
+/// only; a refresh that changes the plan's model selects it at once, before any run; a
+/// model the server doesn't list is refused with nothing changed; and a model a person
+/// picks in an attached terminal becomes the selection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_head_selection() {
+    let rig = Rig::start("real-opencode2-head-selection").await;
+    let id = "ses_head_selection";
+    let binding = rig.binding(id);
+    let selecting = |model: &str| {
+        let mut plan = plan(&["prefrontal-core"]);
+        plan["model"] = json!({"provider": "probe", "model": model});
+        plan
+    };
+    let started = rig
+        .call(
+            &binding,
+            "harness.host_start",
+            json!({"send_id": "start", "plan": selecting("blind"), "model": model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    rig.call(
+        &binding,
+        "session.adopt",
+        json!({"send_id": "adopt", "plan": selecting("blind")}),
+    )
+    .await;
+    let head_model =
+        || async { rig.call(&binding, "session.head", json!({})).await["model"].clone() };
+    let last_model = || rig.captures().last().cloned().unwrap()["body"]["model"].clone();
+    let turn = |send: Value| async {
+        let status = rig.turn(&binding, send).await;
+        assert_eq!(status["state"], "completed", "{status}");
+    };
+    assert_eq!(
+        head_model().await,
+        json!({"provider": "probe", "model": "blind"})
+    );
+
+    // A send naming no model runs under the plan's, though the session started on another.
+    turn(json!({"prompt": "First.", "send_id": "first"})).await;
+    assert_eq!(last_model(), "blind", "the plan's model");
+    // A send's own model holds for its run only.
+    turn(json!({"prompt": "Second.", "send_id": "second", "model": model()})).await;
+    assert_eq!(last_model(), "probe", "the send's own model");
+    turn(json!({"prompt": "Third.", "send_id": "third"})).await;
+    assert_eq!(last_model(), "blind", "back to the selection");
+
+    // A changed plan model is the selection as soon as the refresh is accepted.
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": selecting("probe"), "policy": "immediately", "generation": 1}),
+        )
+        .await;
+    assert_eq!(reply["accepted_generation"], 1, "{reply}");
+    assert_eq!(
+        head_model().await,
+        json!({"provider": "probe", "model": "probe"})
+    );
+    turn(json!({"prompt": "Fourth.", "send_id": "fourth"})).await;
+    assert_eq!(last_model(), "probe", "the refreshed plan's model");
+
+    // A model the server doesn't list is refused, by plan and by send, changing nothing.
+    let refused = |method: &str, params: Value| {
+        let body = json!({"method": method, "params": params}).to_string();
+        let runner = rig.runner.clone();
+        let binding = binding.clone();
+        async move {
+            format!(
+                "{:?}",
+                runner
+                    .dispatch(&binding, body.as_bytes())
+                    .await
+                    .expect_err("an unlisted model is refused")
+            )
+        }
+    };
+    let by_plan = refused(
+        "session.refresh",
+        json!({"plan": selecting("missing"), "policy": "immediately", "generation": 2}),
+    )
+    .await;
+    assert!(
+        by_plan.contains("unsupported_model") && by_plan.contains("plan.model"),
+        "{by_plan}"
+    );
+    let by_send = refused(
+        "session.send",
+        json!({"prompt": "Never.", "send_id": "never",
+            "model": {"provider": "probe", "model": "missing"}}),
+    )
+    .await;
+    assert!(by_send.contains("unsupported_model"), "{by_send}");
+    assert_eq!(
+        head_model().await,
+        json!({"provider": "probe", "model": "probe"})
+    );
+
+    // A person picks a model in an attached terminal, through OpenCode's own route: the
+    // next run without a model runs under it, and the head reports it.
+    let switched = server_api(
+        &rig,
+        "POST",
+        &format!("/api/session/{id}/model"),
+        Some(&json!({"model": {"providerID": "probe", "id": "blind"}})),
+    );
+    assert!(switched.is_null(), "{switched}");
+    // OpenCode records the switch on the session shortly after answering; a person's
+    // next message comes later than that.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while server_api(&rig, "GET", &format!("/api/session/{id}"), None)["data"]["model"]["id"]
+        != "blind"
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the session never recorded the switch"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    turn(json!({"prompt": "Fifth.", "send_id": "fifth"})).await;
+    assert_eq!(last_model(), "blind", "the person's pick");
+    assert_eq!(
+        head_model().await,
+        json!({"provider": "probe", "model": "blind"})
     );
     rig.running.shutdown().await;
 }

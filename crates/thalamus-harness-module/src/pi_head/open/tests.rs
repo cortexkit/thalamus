@@ -777,6 +777,7 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
             template: None,
             caller: thalamus_harness::ledger::DeliveryCaller::Core,
             hold_limit: None,
+            model: None,
         },
     )
     .await

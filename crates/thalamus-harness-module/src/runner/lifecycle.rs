@@ -182,6 +182,7 @@ impl Runner {
                     compaction: spec.compaction,
                     lineage_generation: self.store.lineage_floor(),
                     host_model: Some(request.model.model.clone()),
+                    head_selection: Default::default(),
                     render_tags: false,
                     awaiting_adopt: true,
                     ended_reason: None,

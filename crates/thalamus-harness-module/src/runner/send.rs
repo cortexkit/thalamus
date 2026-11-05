@@ -15,7 +15,7 @@ use thalamus_harness::{
     contract::{DeliveryClass, DeliveryId, DeliveryOrigin, NativeSessionId},
     ledger::{
         DeliveryCaller, DeliveryRequest, HoldLimit, LedgerError, LedgerRefusal, NotSentReason,
-        ReceiptState,
+        ReceiptState, RunModel,
     },
 };
 
@@ -200,7 +200,9 @@ fn route_decision_id(object: &Map<String, Value>) -> Result<Option<String>, Refu
 }
 
 /// The send's `model` as the host's model and its optional variant.
-fn parse_model(value: Option<&Value>) -> Result<(Option<OpenModel>, Option<String>), Refusal> {
+pub(super) fn parse_model(
+    value: Option<&Value>,
+) -> Result<(Option<OpenModel>, Option<String>), Refusal> {
     let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok((None, None));
     };
@@ -520,7 +522,11 @@ impl Runner {
                 .and_then(|order| order.template.clone()),
             caller: DeliveryCaller::Core,
             hold_limit: Some(HoldLimit(QUEUE_HOLD_MS)),
-            model: None,
+            // Only a delivery that starts a run switches the host's model; a steer joins
+            // the run in progress under the model it started with.
+            model: (send.delivery != "steer")
+                .then(|| send.model.clone())
+                .flatten(),
         })
     }
 
@@ -805,7 +811,8 @@ impl Runner {
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Value, Refusal> {
         let selected_host = self.host_for_harness(binding.harness())?;
-        let (model, variant) = parse_model(object.get("model"))?;
+        let (mut model, mut variant) = parse_model(object.get("model"))?;
+        let head_selection = self.declares_head_selection(binding.harness());
         if let Some(model) = model
             .as_ref()
             .filter(|model| !selected_host.serves_provider(&model.provider))
@@ -897,6 +904,7 @@ impl Runner {
             .max(self.store.lineage_floor().saturating_add(1));
         let mut compaction_item = None;
         let mut interactive = true;
+        let mut plan_model = None;
         let limits = super::run_params::parse(&object)?;
         let mut step_items = Vec::new();
         let (admitted, plan_identity) = match &plan {
@@ -922,6 +930,17 @@ impl Runner {
                     )
                 })?;
                 let project_root = folder.as_deref().ok_or_else(no_folder)?;
+                // The plan's model is checked before anything is accepted: one the host
+                // can't select refuses the send with nothing written.
+                plan_model = self
+                    .check_plan_model(
+                        session_ref,
+                        guard,
+                        &Value::Object(plan.clone()),
+                        binding.harness(),
+                        project_root,
+                    )
+                    .await?;
                 let provider = self.plans.clone().ok_or_else(|| {
                     let provider = spec
                         .tool_items
@@ -951,6 +970,37 @@ impl Runner {
             }
         };
         let project_root = folder.ok_or_else(no_folder)?;
+        // On a harness with head selection, the first run runs under the send's own model,
+        // else the plan's; either must be one the host can select in this folder.
+        if head_selection {
+            if let Some(named) = &model {
+                if self
+                    .session_io(
+                        session_ref,
+                        guard,
+                        selected_host.model_route(named, &project_root),
+                    )
+                    .await?
+                    .is_none()
+                {
+                    return Err(super::head_selection::send_model_refusal());
+                }
+            } else if let Some(planned) = &plan_model {
+                model = Some(OpenModel {
+                    provider: planned.provider.clone(),
+                    id: planned.model.clone(),
+                });
+                variant = planned.variant.clone();
+            }
+        }
+        let first_model = head_selection
+            .then_some(model.as_ref())
+            .flatten()
+            .map(|model| RunModel {
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                variant: variant.clone(),
+            });
         // Structured output is checked against the tools the run is offered: none with
         // `tools: []`, otherwise the plan's.
         let structured = super::structured::parse(&object)?;
@@ -1156,6 +1206,11 @@ impl Runner {
             compaction: compaction_item,
             lineage_generation: self.store.lineage_floor(),
             host_model: launched.model,
+            head_selection: {
+                let mut selection = super::head_selection::HeadSelection::default();
+                selection.plan_accepted(plan_model, now);
+                selection
+            },
             render_tags: false,
             ended_reason: None,
             relaunch_failure: None,
@@ -1200,6 +1255,7 @@ impl Runner {
             super::directives::requested(&object)?,
             client_message_id(&object)?,
             route_decision_id(&object)?,
+            first_model,
             Some(interactive),
             Some(reference_slots),
             super::attachments::upload_ids(&object)?,
@@ -1260,14 +1316,34 @@ impl Runner {
                 .ok_or_else(|| Refusal::transient("session vanished while applying a change"))?;
         }
         // A send never runs under settings other than the ones it named: anything it
-        // names must be what the session froze.
+        // names must be what the session froze. On a harness with head selection, a send's
+        // model is instead the model of the run it starts (checked below).
+        let head_selection = self.declares_head_selection(&session.harness);
         for field in FROZEN_FIELDS {
+            if head_selection && *field == "model" {
+                continue;
+            }
             if let Some(value) = object.get(*field).filter(|v| !v.is_null()) {
                 if session.frozen.get(*field) != Some(value) {
                     return Err(Refusal::invalid(*field));
                 }
             }
         }
+        let send_model = if head_selection {
+            // Only between runs: a run's own switch may still be on its way to the host.
+            let between_runs = self
+                .store
+                .snapshot(session_ref, |tx| tx.live_runs::<Value>())?
+                .is_empty();
+            if between_runs {
+                self.note_host_switch(session_ref, guard, &mut session)
+                    .await?;
+            }
+            self.send_model(session_ref, guard, &object, &session)
+                .await?
+        } else {
+            None
+        };
         super::run_params::check_follow(&object, &session.frozen)?;
         super::structured::check_follow(&object, &session.frozen)?;
         if let Some(seconds) = retention {
@@ -1333,6 +1409,7 @@ impl Runner {
             super::directives::requested(&object)?,
             client_message_id(&object)?,
             route_decision_id(&object)?,
+            send_model,
             None,
             None,
             super::attachments::upload_ids(&object)?,
@@ -1358,6 +1435,7 @@ impl Runner {
         directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
         client_message_id: Option<String>,
         route_decision_id: Option<String>,
+        send_model: Option<RunModel>,
         interactive: Option<bool>,
         reference_slots: Option<super::output_refs::Catalog>,
         uploads: Vec<String>,
@@ -1375,8 +1453,9 @@ impl Runner {
         // rows before a legacy steer chooses whether to join or start another run.
         if !first {
             let retention = session.retention;
-            // The send may have just learned the session's agent or a newer scope epoch
-            // (see `follow`).
+            // The send may have just learned the session's agent, a newer scope epoch, or a
+            // model the host switched to on its own (see `follow`).
+            let selection = session.head_selection.clone();
             let agent = session.launch.agent.take();
             let scope = session.launch.scope.clone();
             if delivery == "steer" && ordered.is_none() {
@@ -1387,6 +1466,7 @@ impl Runner {
                 .session(session_ref)?
                 .ok_or_else(|| Refusal::transient("session record missing"))?;
             session.retention = retention;
+            session.head_selection = selection;
             session.launch.agent = session.launch.agent.take().or(agent);
             if scope.as_ref().is_some_and(|scope| {
                 session.launch.scope.as_ref().is_some_and(|stored| {
@@ -1509,6 +1589,24 @@ impl Runner {
             request
                 .check_route_decision_id(running)
                 .map_err(Refusal::invalid)?;
+            // Likewise the model: a joining send may omit it, but not name another one.
+            if send_model.is_some()
+                && active.as_ref().and_then(|run| run.model.as_ref()) != send_model.as_ref()
+            {
+                return Err(Refusal::invalid("model"));
+            }
+        }
+        // The model a run started now runs under: the send's own, else the session's
+        // selection (both only on a harness with head selection).
+        let run_model = send_model.clone().or_else(|| {
+            session
+                .head_selection
+                .current
+                .as_ref()
+                .map(super::head_selection::Choice::run_model)
+        });
+        if !joins && run_model.is_some() {
+            session.head_selection.asked = run_model.clone();
         }
         let run_id = match (&active, joins) {
             (Some(active), true) => active.run_id.clone(),
@@ -1547,6 +1645,7 @@ impl Runner {
             prompt: Some(prompt.clone()),
             client_message_id,
             route_decision_id: route_decision_id.clone(),
+            model: (!joins).then(|| run_model.clone()).flatten(),
         };
         let interrupting = delivery == "interrupt" && active.is_some();
         // No prompt reaches the host, and the run ends `error`, when a required plan
@@ -1635,6 +1734,7 @@ impl Runner {
                         structured_output: None,
                         rich_ui: None,
                         route_decision_id: route_decision_id.clone(),
+                        model: run_model.clone(),
                     },
                 )?;
                 tx.event(json!({"event": "run_ended", "run_id": run_id, "state": "error"}));
@@ -1667,6 +1767,7 @@ impl Runner {
                         // Landing overwrites it from the plan in effect at that point.
                         rich_ui: super::rich_ui::of_frozen(&session.frozen),
                         route_decision_id: route_decision_id.clone(),
+                        model: run_model.clone(),
                     },
                 )?;
             }

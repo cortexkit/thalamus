@@ -1277,6 +1277,7 @@ impl Runner {
                         // its stamp then. Landing overwrites it from the plan in effect.
                         rich_ui: super::rich_ui::of_frozen(&session.frozen),
                         route_decision_id: send.route_decision_id.clone(),
+                        model: send.model.clone(),
                     });
                     changed_runs.insert(send.run_id.clone());
                 }
@@ -1904,6 +1905,61 @@ impl Runner {
             },
         );
         let mut idle_abandoned = false;
+        // A run whose prompt was handed over but never stored, and which the idle host
+        // says it refused (OpenCode 2 refuses a prompt whose agent or model it lacks before
+        // storing it), never starts: it ends now with the host's error instead of waiting
+        // as `pending` with later sends queued behind it.
+        let mut refused_runs = BTreeMap::new();
+        if state == host::HostState::Idle {
+            for run in runs
+                .iter()
+                .filter(|r| r.lineage == session.lineage && r.state == "pending")
+            {
+                let Some(send) = sends.iter().find(|send| send.send_id == run.send_id) else {
+                    continue;
+                };
+                let receipt = self
+                    .ledger
+                    .lock()
+                    .map_err(|_| "ledger mutex poisoned")?
+                    .record(&DeliveryId(send.delivery_id.clone()))?;
+                let Some((message, since)) = receipt
+                    .filter(|receipt| receipt.state == ReceiptState::HandedToHost)
+                    .and_then(|receipt| {
+                        Some((receipt.host_metadata?.message_id.0, receipt.updated_at.0))
+                    })
+                else {
+                    continue;
+                };
+                let refused = self
+                    .session_io_host(
+                        session_ref,
+                        guard,
+                        self.host_for(&session)?.refused_delivery(
+                            &session.key,
+                            &host.id,
+                            &message,
+                            since,
+                        ),
+                    )
+                    .await?;
+                if let Some(error) = refused {
+                    tracing::warn!(target: "runner", session = %session.session, run = %run.run_id, %message, error = %error, "the host refused a run's prompt without storing it; the run ends with its error");
+                    refused_runs.insert(run.run_id.clone(), super::read::host_error(&error));
+                }
+            }
+        }
+        for run in runs.iter_mut() {
+            let Some(error) = refused_runs.remove(&run.run_id) else {
+                continue;
+            };
+            run.state = "error".to_owned();
+            run.error = Some(serde_json::to_value(error).expect("run error is JSON"));
+            run.ended_at = Some(now);
+            changed_runs.insert(run.run_id.clone());
+            session.last_activity = now;
+            events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
+        }
         for run in runs
             .iter_mut()
             .filter(|r| r.lineage == session.lineage && r.state == "active")

@@ -388,6 +388,9 @@ impl PlanSpec {
             "senders",
             "interactive",
             "readers",
+            // The selected model (`head_selection`): checked on a harness that declares
+            // the group, and otherwise left uninterpreted, as the contract asks.
+            "model",
         ];
         if let Some(name) = plan.keys().find(|k| !MEMBERS.contains(&k.as_str())) {
             return Err(invalid(format!("plan.{name}")));

@@ -198,6 +198,20 @@ pub trait Host: Send + Sync {
     async fn refused_prompt(&self, _key: &str, _session: &SessionId) -> Option<(String, Value)> {
         None
     }
+    /// The error the host recorded when it refused a prompt it was handed without ever
+    /// storing it, once the prompt is withdrawn so it can't run later: `message` is the id
+    /// the prompt was posted under, and `since` when it was handed over. None when the
+    /// prompt was stored, may still be, or the host can't tell. A run whose prompt this
+    /// answers for never starts, so it ends with the error.
+    async fn refused_delivery(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _message: &str,
+        _since_ms: u64,
+    ) -> Option<Value> {
+        None
+    }
     /// Move a live host to a newer epoch of its session's scope. Hosts that open no
     /// routes of their own under the scope ignore it.
     async fn rescope(&self, _key: &str, _session: &SessionId, _scope: &SessionScope) {}
@@ -205,6 +219,22 @@ pub trait Host: Send + Sync {
     /// the prompt only after the send was admitted, so admission asks first.
     fn serves_provider(&self, _provider: &str) -> bool {
         true
+    }
+    /// The wire API this host would drive `model` with for a session in `directory`, or
+    /// `None` when it can't select or serve that model there. Read without changing any
+    /// session: a selected model is checked against it before it is accepted. Only a host
+    /// whose harness declares `head_selection` is asked; others select no model.
+    async fn model_route(&self, _model: &OpenModel, _directory: &str) -> Option<String> {
+        None
+    }
+    /// The model the host has in use for the session now, when it keeps one on the
+    /// session and can say; `None` otherwise. Read without changing anything.
+    async fn current_model(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+    ) -> Option<thalamus_harness::ledger::RunModel> {
+        None
     }
     /// A runner-decided stop supplied by the views engine, never a provider overflow.
     /// Hosts without views have no measured ceiling and must not invent one.
