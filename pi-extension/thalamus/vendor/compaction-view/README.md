@@ -6,10 +6,10 @@ the provider's byte for byte. The extension's tests also check, through it, that
 plans the module sends list the same parts and rides the library plans (`plan_at`).
 
 - Source: `cortexkit-compaction-view-wasm` 0.1.0 from `cortexkit/commons` commit
-  `ac72b0aa0f0a5e2a225feb075912cab5c38bd226`, built there with that checkout's
-  `Cargo.lock`. It builds on `cortexkit-compaction-view` 0.1.3, the same release the
+  `30b91ad2444ba2983d4ea3d727df21bb52745956`, built there with that checkout's
+  `Cargo.lock`. It builds on `cortexkit-compaction-view` 0.1.4, the same release the
   module's `Cargo.toml` pins.
-- `compaction_view.wasm`: sha256 `99a8708a22ad397d5f9d9020704ff0f71913750907e22994d4338c8b9ccd0c2d`,
+- `compaction_view.wasm`: sha256 `038a1d46687da6c300746a5d6c41e413e31d646c493f05aa647ccc1674f8f6fd`,
   built on the Linux build server with rustc 1.99.0. The module embeds the source
   paths of the crates it takes from crates.io, under the build's cargo home (there
   `/motor-home/cargo`), so a build with another cargo home gives other bytes.

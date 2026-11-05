@@ -100,7 +100,7 @@ cortexkit-claustrum-client = "=0.8.0"
 # publishes both to crates.io.
 cortexkit-role-compaction = "=0.2.6"
 cortexkit-tokens = "=0.1.0"
-cortexkit-compaction-view = "=0.1.3"
+cortexkit-compaction-view = "=0.1.4"
 
 # Managed storage crates share a crates.io source so the daemon's HELLO_ACK
 # descriptor and the leased store opener use the same StorageDescriptor type.
