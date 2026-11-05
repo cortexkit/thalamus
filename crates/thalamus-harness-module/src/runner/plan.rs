@@ -349,7 +349,11 @@ async fn preset_less_system_text_checked(
     let declared: BTreeSet<String> = provider
         .system_text_default_modules()
         .await
-        .map_err(|_| fetch_unavailable(&first.provider, "unknown_module", None))?
+        .map_err(|error| {
+            tracing::warn!(target: "runner", ?error, provider = %first.provider,
+                "the module catalog could not be read to check system text defaults");
+            fetch_unavailable(&first.provider, "unknown_module", None)
+        })?
         .into_iter()
         .collect();
     for item in plan.system_text_items.iter().filter(|i| i.preset.is_none()) {
@@ -514,11 +518,15 @@ pub async fn fetch(
 ) -> Result<Admitted, Refusal> {
     let deadline = tokio::time::Instant::now() + ADMISSION_DEADLINE;
     preset_less_system_text_checked(plan, provider).await?;
-    let modules: BTreeSet<String> = provider
-        .modules()
-        .await
-        .map(|m| m.into_iter().collect())
-        .unwrap_or_default();
+    // A catalog that can't be read confirms no module, so each tool item is then refused
+    // as naming an unknown one; the warning says the catalog was the cause.
+    let modules: BTreeSet<String> = match provider.modules().await {
+        Ok(modules) => modules.into_iter().collect(),
+        Err(error) => {
+            tracing::warn!(target: "runner", ?error, "the module catalog could not be read at plan admission");
+            BTreeSet::new()
+        }
+    };
     let get = |module: String, request: CatalogRequest| {
         let provider = provider.clone();
         let scope = scope.clone();

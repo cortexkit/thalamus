@@ -474,7 +474,12 @@ impl Endpoint {
         {
             Ok(admitted) => admitted,
             Err(error) => {
-                return Ok(json!({"accepted":false,"reason":error.code,"detail":error.detail}))
+                // The extension shows the person only the code; the detail (for a plan
+                // refusal, which provider failed and why) is logged here.
+                tracing::warn!(target: "pi_head", session = %request.session_id, code = %error.code,
+                    message = %error.message, detail = ?error.detail,
+                    "a Pi head's attach was refused");
+                return Ok(json!({"accepted":false,"reason":error.code,"detail":error.detail}));
             }
         };
         let mut reply = self
