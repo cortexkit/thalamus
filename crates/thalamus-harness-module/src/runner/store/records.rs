@@ -11,6 +11,15 @@ pub(super) enum Kind {
     Call = 2,
 }
 
+/// What the runner keeps beside a user message from the send that wrote it, never inside
+/// the message: who sent it, the caller's own id for it and its display marks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SendFacts {
+    pub sender: Option<String>,
+    pub client_message_id: Option<String>,
+    pub marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Cost {
@@ -103,7 +112,7 @@ pub(super) fn view_encoded(bytes: usize) {
 /// found from that delivery, as [`DELIVERED_MESSAGE`] is. Driven from the sends instead,
 /// it reads every send of the session for each message.
 pub(crate) const MESSAGE_SEND_FACTS: &str = "SELECT COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')), \
-     json_extract(s.record,'$.client_message_id') \
+     json_extract(s.record,'$.client_message_id'), json_extract(s.record,'$.marks') \
      FROM harness_delivery d INDEXED BY harness_delivery_message \
      CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery \
      WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
@@ -722,19 +731,28 @@ impl Tx<'_> {
             |row| row.get(0),
         )
     }
-    /// The sender and `client_message_id` of the send that wrote user message `mid`.
-    pub(crate) fn message_send_facts(
-        &self,
-        mid: &str,
-    ) -> rusqlite::Result<(Option<String>, Option<String>)> {
+    /// The facts kept beside user message `mid` from the send that wrote it: its sender,
+    /// its `client_message_id` and its display marks.
+    pub(crate) fn message_send_facts(&self, mid: &str) -> rusqlite::Result<SendFacts> {
         // A steer may join another principal's run. Join the exact native receipt,
         // not the run owner, and keep this metadata outside the stored message.
-        self.tx
+        let found: Option<(Option<String>, Option<String>, Option<String>)> = self
+            .tx
             .query_row(MESSAGE_SEND_FACTS, params![self.session_ref, mid], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
-            .optional()
-            .map(Option::unwrap_or_default)
+            .optional()?;
+        let Some((sender, client_message_id, marks)) = found else {
+            return Ok(SendFacts::default());
+        };
+        Ok(SendFacts {
+            sender,
+            client_message_id,
+            marks: marks
+                .map(|marks| decode(&marks))
+                .transpose()?
+                .unwrap_or_default(),
+        })
     }
     /// The deliveries that wrote any of `mids`, each with its send's sender and template.
     /// It reads only those messages' deliveries, through the index of deliveries by the

@@ -29,6 +29,9 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "delivery_order",
         "session_change",
         "refresh_relaunch",
+        "call_identity",
+        "notices",
+        "message_marks",
     ];
     assert_eq!(GROUPS_PI, declared);
     let mut capabilities: Vec<String> =

@@ -145,7 +145,7 @@ impl EntryCodec for Pi {
     }
 
     /// A Pi assistant entry holds each call as a `toolCall` content block named by its
-    /// `id`. Pi has no call key separate from that id.
+    /// `id`; the call's key also names the entry (`call_identity::pi_key`).
     fn tool_call(&self, value: &Value, call: &str) -> Option<super::ToolCallRef> {
         let block = value["message"]["content"]
             .as_array()?
@@ -154,7 +154,7 @@ impl EntryCodec for Pi {
         Some(super::ToolCallRef {
             name: block["name"].as_str()?.to_owned(),
             input: block.get("arguments")?.clone(),
-            call_key: None,
+            call_key: crate::runner::call_identity::pi_key(value, call),
         })
     }
 
@@ -167,7 +167,9 @@ impl EntryCodec for Pi {
         Some(super::ToolCallRef {
             name: block["name"].as_str()?.to_owned(),
             input: block.get("arguments")?.clone(),
-            call_key: None,
+            call_key: block["id"]
+                .as_str()
+                .and_then(|call| crate::runner::call_identity::pi_key(value, call)),
         })
     }
 

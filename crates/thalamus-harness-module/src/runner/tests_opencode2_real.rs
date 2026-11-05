@@ -870,6 +870,8 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "attachments",
         "media_only_send",
         "output_refs",
+        "notices",
+        "message_marks",
     ] {
         assert!(
             capabilities.iter().any(|c| c == declared),

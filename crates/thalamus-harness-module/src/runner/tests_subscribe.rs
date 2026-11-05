@@ -476,7 +476,7 @@ async fn new_lineage_start_excludes_old_tool_controls_and_old_cursors_are_unknow
             .await
             .unwrap_err()
             .code,
-        "invalid_params"
+        "cursor_expired"
     );
     assert_eq!(names(&f.runner.poll(&mut live).unwrap()), ["display_gap"]);
 }
@@ -655,7 +655,7 @@ async fn optional_tool_times_decode_strictly_and_replay_without_substitutes() {
 
 /// A subscription to a session never written is accepted, as its reads answer an empty
 /// page, and carries the first run's events once a send creates the session. A `head`
-/// cursor, which such a session can't have handed out, is still refused.
+/// cursor, which such a session can't have handed out, is one the runner doesn't hold.
 #[tokio::test]
 async fn a_subscription_to_a_never_written_session_follows_its_first_lineage() {
     let f = fixture();
@@ -666,8 +666,9 @@ async fn a_subscription_to_a_never_written_session_follows_its_first_lineage() {
             &json!({"from": {"epoch": "e", "wal_seq": 1, "sub_index": 0}}),
         )
         .await;
-    assert!(
-        refused.is_err(),
+    assert_eq!(
+        refused.map(|_| ()).unwrap_err().code,
+        "cursor_expired",
         "a head cursor was accepted for a session never written"
     );
     let mut live = f

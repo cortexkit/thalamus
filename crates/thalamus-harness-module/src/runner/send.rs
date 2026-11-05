@@ -62,6 +62,9 @@ const ACCEPTED_FIELDS: &[&str] = &[
     "tools",
     "generation",
     "stop_when",
+    // Display marks, refused by `message_marks` unless the runner declares the group.
+    "speaks_for",
+    "notice",
 ];
 /// Members frozen at admission that a later send must repeat exactly or omit.
 const FROZEN_FIELDS: &[&str] = &[
@@ -115,6 +118,39 @@ pub(super) fn client_message_id(object: &Map<String, Value>) -> Result<Option<St
     request
         .client_message_id(&[groups::CLIENT_MESSAGE_ID])
         .map(|id| id.map(str::to_owned))
+        .map_err(Refusal::invalid)
+}
+
+/// The send's display marks (llm-runner `message_marks`): whose words it carries
+/// (`speaks_for`) or that it is the module's own automatic message (`notice`). Both are
+/// refused, naming the member, unless the session's runner declares the group, and
+/// `speaks_for` only from the owner of the route's scope. The sender and the scope owner
+/// are the ones the daemon attested on the route, never a request field. Nothing is
+/// written here, so a refusal leaves no trace.
+pub(super) fn message_marks(
+    binding: &Binding,
+    groups: &[&str],
+    object: &Map<String, Value>,
+) -> Result<cortexkit_role_llm_runner::message_marks::MessageMarks, Refusal> {
+    let mut request = cortexkit_role_llm_runner::send::SendRequest::new("", "");
+    for name in ["speaks_for", "notice"] {
+        if let Some(value) = object.get(name) {
+            request.runner_params.insert(name.to_owned(), value.clone());
+        }
+    }
+    fn module(principal: &Principal) -> Option<&str> {
+        match principal {
+            Principal::Reserved { module_id } => Some(module_id.as_str()),
+            _ => None,
+        }
+    }
+    let sender = binding.attested().and_then(module).unwrap_or_default();
+    let scope_owner = binding
+        .stamp
+        .as_ref()
+        .and_then(|stamp| module(&stamp.owner));
+    request
+        .message_marks(groups.contains(&groups::MESSAGE_MARKS), scope_owner, sender)
         .map_err(Refusal::invalid)
 }
 
@@ -546,6 +582,12 @@ impl Runner {
         let media_only_send = super::groups_for_harness(self.mode, binding.harness())
             .contains(&groups::MEDIA_ONLY_SEND);
         let request = delivery::request(&object, media_only_send)?;
+        // Marks are checked first: the session may be awakened below, which writes.
+        message_marks(
+            binding,
+            super::groups_for_harness(self.mode, binding.harness()),
+            &object,
+        )?;
         let wire_send_id = object
             .get("send_id")
             .and_then(Value::as_str)
@@ -1261,6 +1303,11 @@ impl Runner {
             Some(interactive),
             Some(reference_slots),
             super::attachments::upload_ids(&object)?,
+            message_marks(
+                binding,
+                super::groups_for_harness(self.mode, binding.harness()),
+                &object,
+            )?,
             guard,
         )
         .await
@@ -1415,6 +1462,11 @@ impl Runner {
             None,
             None,
             super::attachments::upload_ids(&object)?,
+            message_marks(
+                binding,
+                super::groups_for_harness(self.mode, binding.harness()),
+                &object,
+            )?,
             guard,
         )
         .await
@@ -1441,6 +1493,7 @@ impl Runner {
         interactive: Option<bool>,
         reference_slots: Option<super::output_refs::Catalog>,
         uploads: Vec<String>,
+        marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Value, Refusal> {
         if first && interactive.is_none() {
@@ -1648,6 +1701,7 @@ impl Runner {
             client_message_id,
             route_decision_id: route_decision_id.clone(),
             model: (!joins).then(|| run_model.clone()).flatten(),
+            marks,
         };
         let interrupting = delivery == "interrupt" && active.is_some();
         // No prompt reaches the host, and the run ends `error`, when a required plan

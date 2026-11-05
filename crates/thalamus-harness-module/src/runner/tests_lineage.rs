@@ -528,8 +528,8 @@ async fn revert_retires_live_sources_and_subscription_cursors_at_its_boundary() 
         .subscribe(&owner(), &json!({"from":old_cursor}))
         .await
         .unwrap_err();
-    assert_eq!(error.code, "invalid_params");
-    assert_eq!(error.detail.unwrap()["field"], "from");
+    // A well-formed cursor from before the boundary is one the runner no longer holds.
+    assert_eq!(error.code, "cursor_expired");
     let stored = f.runner.store.events_after(&key, None, 1000).unwrap();
     assert!(stored
         .iter()

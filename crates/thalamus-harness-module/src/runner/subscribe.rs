@@ -7,6 +7,16 @@ use std::collections::HashMap;
 
 const SUBSCRIBE_BATCH: usize = 256;
 
+/// The refusal of a well-formed resume cursor the runner no longer holds. A subscriber
+/// drops it, attaches `live` and reads the session's head.
+fn cursor_expired() -> Refusal {
+    Refusal::new(
+        errors::CURSOR_EXPIRED,
+        "the subscription cursor is no longer held",
+        None,
+    )
+}
+
 /// One open subscription, its durable position, and its change signal.
 #[derive(Debug)]
 pub struct Subscription {
@@ -48,6 +58,16 @@ impl Runner {
                 serde_json::from_value(value.clone()).map_err(|_| Refusal::invalid("from"))?
             }
         };
+        // A cursor object is checked for its shape first: one that isn't a cursor this
+        // runner could have issued is malformed, which is a different answer from a
+        // well-formed cursor it no longer holds (below).
+        let resume = match &from {
+            SubscribeFrom::After(head) => Some(
+                serde_json::from_value::<Cursor>(Value::Object(head.clone()))
+                    .map_err(|_| Refusal::invalid("from"))?,
+            ),
+            _ => None,
+        };
         let live_ids = match params.get("live_ids") {
             None | Some(Value::Null) => false,
             Some(Value::Bool(asked)) => *asked,
@@ -75,13 +95,11 @@ impl Runner {
         let _guard = self.lock(&session_ref).await;
         // A session never written has no lineage and no events yet. As its reads answer
         // an empty page (llm-runner §4.2), its subscription is accepted and waits: it
-        // follows the first lineage once a send creates it. Only a `head` cursor, which
-        // such a session can't have handed out, is refused.
+        // follows the first lineage once a send creates it. A cursor, which such a
+        // session can't have handed out, is one this runner doesn't hold.
         let lineage = match self.session(&session_ref)? {
             Some(session) => session.lineage,
-            None if matches!(from, SubscribeFrom::After(_)) => {
-                return Err(Refusal::invalid("from"))
-            }
+            None if resume.is_some() => return Err(cursor_expired()),
             None => String::new(),
         };
         let first = self.store.lineage_cursor(&session_ref, &lineage)?;
@@ -97,24 +115,40 @@ impl Runner {
             } else {
                 first.sub_index - 1
             },
+            session: first.session.clone(),
         });
         // Register before reading the position so an intervening commit still wakes us.
         let changes = self.store.changes(&session_ref);
         let last = self.store.last_cursor(&session_ref)?;
-        let after = match from {
-            SubscribeFrom::Start => before_first,
-            SubscribeFrom::Live => last.clone(),
-            SubscribeFrom::After(head) => {
-                let cursor: Cursor = serde_json::from_value(Value::Object(head))
-                    .map_err(|_| Refusal::invalid("from"))?;
+        let after = match (from, resume) {
+            (SubscribeFrom::Start, _) => before_first,
+            (SubscribeFrom::Live, _) => last.clone(),
+            (SubscribeFrom::After(_), Some(mut cursor)) => {
+                // A well-formed cursor the runner no longer holds: one issued for another
+                // session, from before a restore of its store (the epoch changes on
+                // restore, so a reused event position never replays or skips events),
+                // from an earlier history line of the session, or past its newest event.
+                let own = Cursor::session_of(&session_ref);
+                if cursor
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| *session != own)
+                {
+                    return Err(cursor_expired());
+                }
+                // A cursor issued before cursors named their session is taken as this
+                // session's own, and compared as one.
+                cursor.session = Some(own);
                 if cursor.epoch != self.store.epoch()
                     || first.as_ref().is_some_and(|first| &cursor < first)
                     || last.as_ref().is_none_or(|last| &cursor > last)
+                    || !self.store.holds_event(&session_ref, &cursor)?
                 {
-                    return Err(Refusal::invalid("from"));
+                    return Err(cursor_expired());
                 }
                 Some(cursor)
             }
+            (SubscribeFrom::After(_), None) => return Err(Refusal::invalid("from")),
         };
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         let state = states.entry(session_ref.clone()).or_default();
@@ -272,9 +306,14 @@ impl Runner {
                     }
                 }
                 if let Some(key) = event["event"]["call_key"].as_str() {
-                    let pin = self
-                        .store
-                        .snapshot(&subscription.session_ref, |tx| tx.call_dispatch(key))?;
+                    let call = event["event"]["tool_call_id"].as_str().unwrap_or_default();
+                    let pin = self.store.snapshot(&subscription.session_ref, |tx| {
+                        if harness == "pi" {
+                            super::call_identity::pi_dispatch(tx, key, call)
+                        } else {
+                            tx.call_dispatch(key)
+                        }
+                    })?;
                     if let Some((_, pin)) = pin {
                         event["event"]["schema_pin"] = json!(pin);
                     }
@@ -928,6 +967,7 @@ fn hydrate_tools(
 /// subscription merges the two lanes in the order the extension sent them.
 fn record_canonical(
     tx: &mut store::Tx<'_>,
+    harness: &str,
     event: &Value,
     role: Option<&str>,
     order: u64,
@@ -991,6 +1031,10 @@ fn record_canonical(
             let Some(call) = event["tool_call_id"].as_str() else {
                 return Ok(());
             };
+            // A Pi call reported running has been handed to execution, so it has its
+            // key: the assistant entry holding it and its call id
+            // (`call_identity::pi_key`). The schema pin is added when the event is served.
+            let call_key = (harness == "pi" && !call.is_empty()).then(|| format!("{mid}/{call}"));
             let position = recorded["tools"].as_object().map_or(0, |tools| tools.len()) as u32;
             let tool = &mut recorded["tools"][call];
             if !tool.is_object() {
@@ -1024,10 +1068,11 @@ fn record_canonical(
                     tx.put_live_call(&owner.run_id, mid, &source)?;
                     tool["run_id"] = json!(owner.run_id);
                 }
-                control(
-                    tx,
-                    json!({"type":"tool_started","mid":mid,"tool_call_id":call}),
-                );
+                let mut started = json!({"type":"tool_started","mid":mid,"tool_call_id":call});
+                if let Some(key) = &call_key {
+                    started["call_key"] = json!(key);
+                }
+                control(tx, started);
                 tool["started"] = json!(true);
             }
             if kind == "tool_finished" && tool["finished"] != true {
@@ -1040,11 +1085,12 @@ fn record_canonical(
                         )
                     })
                     .unwrap_or("error");
-                control(
-                    tx,
-                    json!({"type":"tool_finished","mid":mid,"tool_call_id":call,
-                    "outcome":outcome,"output_bytes":event["output_bytes"].as_u64().unwrap_or(0)}),
-                );
+                let mut finished = json!({"type":"tool_finished","mid":mid,"tool_call_id":call,
+                    "outcome":outcome,"output_bytes":event["output_bytes"].as_u64().unwrap_or(0)});
+                if let Some(key) = &call_key {
+                    finished["call_key"] = json!(key);
+                }
+                control(tx, finished);
                 tool["finished"] = json!(true);
             }
         }
@@ -1068,7 +1114,7 @@ fn canonical_finished(tx: &mut store::Tx<'_>, mid: &str, order: u64) -> rusqlite
 /// its binding (so the message came from no send, such as a person typing in the host).
 fn sender_settled(tx: &mut store::Tx<'_>, mid: &str) -> rusqlite::Result<bool> {
     Ok(tx.message_assignment(mid)?.is_some()
-        && (tx.message_send_facts(mid)?.0.is_some() || !tx.delivery_awaiting_binding()?))
+        && (tx.message_send_facts(mid)?.sender.is_some() || !tx.delivery_awaiting_binding()?))
 }
 
 /// Send each held user-message start whose sender is now settled, with its finish if
@@ -1591,7 +1637,13 @@ impl Runner {
                             tx.put_transport(&transport)?;
                         }
                         for (frame, (order, _)) in run.iter().zip(&orders) {
-                            record_canonical(tx, &frame["event"], frame["role"].as_str(), *order)?;
+                            record_canonical(
+                                tx,
+                                &record.harness,
+                                &frame["event"],
+                                frame["role"].as_str(),
+                                *order,
+                            )?;
                         }
                         Ok(())
                     })

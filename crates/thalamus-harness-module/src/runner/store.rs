@@ -1149,7 +1149,7 @@ impl Store {
             c.query_row(
                 "SELECT wal_seq, sub_index FROM harness_runner_event WHERE session_ref=?1 ORDER BY wal_seq DESC, sub_index DESC LIMIT 1",
                 [session_ref],
-                |r| Ok(Cursor { epoch: self.epoch(), wal_seq: r.get::<_, i64>(0)? as u64, sub_index: r.get::<_, i64>(1)? as u64 }),
+                |r| Ok(Cursor { epoch: self.epoch(), wal_seq: r.get::<_, i64>(0)? as u64, sub_index: r.get::<_, i64>(1)? as u64, session: Some(Cursor::session_of(session_ref)) }),
             )
             .optional()
         })?)
@@ -1168,9 +1168,28 @@ impl Store {
                     epoch: self.epoch(),
                     wal_seq: row.get::<_, u64>(0)?,
                     sub_index: row.get::<_, u64>(1)?,
+                    session: Some(Cursor::session_of(session_ref)),
                 })
             })
             .optional()
+        })?)
+    }
+    /// Whether `cursor` names an event this session holds. Every cursor the runner
+    /// issues for a session names one of its events, so one that names none names an
+    /// event no longer kept (or was made up).
+    pub(crate) fn holds_event(&self, session_ref: &str, cursor: &Cursor) -> Result<bool, Error> {
+        let (Ok(wal_seq), Ok(sub_index)) = (
+            i64::try_from(cursor.wal_seq),
+            i64::try_from(cursor.sub_index),
+        ) else {
+            return Ok(false);
+        };
+        Ok(self.db.with_read(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_event WHERE session_ref=?1 AND wal_seq=?2 AND sub_index=?3)",
+                params![session_ref, wal_seq, sub_index],
+                |row| row.get(0),
+            )
         })?)
     }
     /// Durable events strictly after `after` (from the first event when `None`), at most
@@ -1183,6 +1202,7 @@ impl Store {
     ) -> Result<Vec<(Cursor, Value)>, Error> {
         let (wal, sub) = after.map_or((0, -1), |c| (c.wal_seq as i64, c.sub_index as i64));
         self.event_reads.fetch_add(1, Ordering::SeqCst);
+        let session = Some(Cursor::session_of(session_ref));
         let rows = self.db.with_read(|c| {
             let mut query = c.prepare(
                 "SELECT wal_seq, sub_index, event FROM harness_runner_event WHERE session_ref=?1 AND (wal_seq > ?2 OR (wal_seq = ?2 AND sub_index > ?3)) ORDER BY wal_seq, sub_index LIMIT ?4",
@@ -1194,6 +1214,7 @@ impl Store {
                             epoch: self.epoch(),
                             wal_seq: r.get::<_, i64>(0)? as u64,
                             sub_index: r.get::<_, i64>(1)? as u64,
+                            session: session.clone(),
                         },
                         r.get::<_, String>(2)?,
                     ))

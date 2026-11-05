@@ -176,13 +176,15 @@ impl Runner {
                 if cursor.session != reference {
                     return Err(expired_cursor());
                 }
-                if cursor.history_version != session.history_version {
-                    let current = self.store.snapshot(reference, |tx| {
-                        tx.entry_identity(&session.lineage, cursor.anchor.ordinal)
-                    })?;
-                    if current != Some((cursor.anchor.mid.clone(), cursor.anchor.digest.clone())) {
-                        return Err(expired_cursor());
-                    }
+                // The cursor holds while the entry it was minted beside is still at its
+                // ordinal, unchanged. That is checked even at the history version it was
+                // minted under: a store restored from an older copy can be back at that
+                // version without the entry, and an empty page would wrongly answer it.
+                let current = self.store.snapshot(reference, |tx| {
+                    tx.entry_identity(&session.lineage, cursor.anchor.ordinal)
+                })?;
+                if current != Some((cursor.anchor.mid.clone(), cursor.anchor.digest.clone())) {
+                    return Err(expired_cursor());
                 }
                 if cursor.forward {
                     Span::Forward { from: cursor.at }
@@ -273,16 +275,25 @@ impl Runner {
                 // renders tags: the served body is (`harness_content::served_message`).
                 let mut row = projected
                     .map_err(|_| Refusal::transient("host display projection unavailable"))?;
-                let (sender, client_message_id) = self
-                    .store
-                    .snapshot(reference, |tx| tx.message_send_facts(&entry.mid))?;
-                row.sender = sender;
-                row.client_message_id = client_message_id;
-                // Only the replies a stamped run's model wrote carry its stamp.
-                if roles
+                let role = roles
                     .get(&entry.mid)
-                    .is_some_and(|role| role == "assistant")
-                {
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                if role == "user" {
+                    let facts = self
+                        .store
+                        .snapshot(reference, |tx| tx.message_send_facts(&entry.mid))?;
+                    row.sender = facts.sender;
+                    row.client_message_id = facts.client_message_id;
+                    row.speaks_for = facts.marks.speaks_for;
+                    row.notice = facts.marks.notice;
+                }
+                if super::declares_group(&session.harness, groups::NOTICES) {
+                    row.notices =
+                        self.notices_on(reference, &session, entry.ordinal, &entry.message)?;
+                }
+                // Only the replies a stamped run's model wrote carry its stamp.
+                if role == "assistant" {
                     if let Some(run) = &entry.run {
                         row.rich_ui = self
                             .store
@@ -300,6 +311,24 @@ impl Runner {
                         super::call_identity::display(tx, &entry.message, &mut row)?;
                         super::output_refs::display(tx, &entry.mid, &mut row)
                     })?;
+                }
+                // A Pi reply's calls: their keys and schema pins, and their times, which are
+                // the times Pi stored the reply and each call's result entry.
+                if profile == crate::compaction::PI_SERIALIZER_PROFILE && role == "assistant" {
+                    self.store.snapshot(reference, |tx| {
+                        super::call_identity::display(tx, &entry.message, &mut row)
+                    })?;
+                    let made = super::read::pi_entry_time(&entry.message);
+                    let answers = self.pi_answer_times(
+                        reference,
+                        &session.lineage,
+                        entry.ordinal,
+                        row.tool_calls_mut().count(),
+                    )?;
+                    for call in row.tool_calls_mut() {
+                        call.started_at = made;
+                        call.finished_at = answers.get(&call.tool_call_id).copied();
+                    }
                 }
                 Ok::<_, Refusal>(row)
             })
@@ -395,7 +424,8 @@ impl Runner {
         while next < to {
             // The read serializer, so bytes, run envelopes and digests cannot drift
             // between `session.read` and `session.history`. History entries carry no
-            // run stamp or display facts; a display row takes its run's stamp below.
+            // run stamp or display facts, but do carry the sender and display marks of
+            // the send that wrote them; a display row takes its run's stamp below.
             let page = self.page(
                 reference,
                 session,
@@ -403,7 +433,10 @@ impl Runner {
                 (to - next) as usize,
                 MAX_BYTES_MAXIMUM as usize,
                 request.media.unwrap_or_default(),
-                super::read::ReadOptions::default(),
+                super::read::ReadOptions {
+                    senders: super::declares_group(&session.harness, groups::MESSAGE_SENDERS),
+                    ..super::read::ReadOptions::default()
+                },
             )?;
             let page: Value = serde_json::from_str(&page)
                 .map_err(|_| Refusal::transient("history page unavailable"))?;
@@ -493,16 +526,28 @@ mod tests {
             .iter()
             .filter(|entry| entry["row"]["role"] == "assistant")
             .all(|entry| entry["row"].get("sender").is_none()));
+        // No sender ever enters a stored body. A default read carries none beside it
+        // either; raw history entries carry it beside the body (llm-runner 0.8.11).
         for method in ["session.read", "session.history"] {
             let raw = f.call(&owner(), method, json!({})).await.unwrap();
+            let entries = raw["messages"].as_array().unwrap();
             assert!(
-                raw["messages"].as_array().unwrap().iter().all(|entry| entry
-                    .get("sender")
-                    .is_none()
-                    && entry["message"].get("sender").is_none()
-                    && entry["message"]["info"].get("sender").is_none()),
+                entries
+                    .iter()
+                    .all(|entry| entry["message"].get("sender").is_none()
+                        && entry["message"]["info"].get("sender").is_none()),
                 "{raw}"
             );
+            let senders: Vec<&Value> = entries.iter().map(|entry| &entry["sender"]).collect();
+            if method == "session.read" {
+                assert!(senders.iter().all(|sender| sender.is_null()), "{raw}");
+            } else {
+                assert_eq!(
+                    senders,
+                    [&json!("prefrontal-core"), &json!("aft"), &Value::Null],
+                    "{raw}"
+                );
+            }
         }
     }
 
