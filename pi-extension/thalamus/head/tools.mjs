@@ -7,6 +7,11 @@
 // on the module's answer. The module enforces each tool's own limit first.
 const UNDECLARED_CALL_MS = 10 * 60_000;
 const REPLY_MARGIN_MS = 30_000;
+// One tool request's wait. The module answers each `execute` or `wait` within its own
+// slice (under a minute), `pending` while the call still runs, so no request outlives
+// the runtime's own fetch limit (Node gives up after 300 s without a reply) however long
+// a call is held.
+const TOOL_REQUEST_MS = 120_000;
 
 function deadline(tool, args) {
   const reply = tool.reply;
@@ -119,8 +124,20 @@ export function registerPlanTools(pi, { session, onError = () => {} }) {
           if (signal?.aborted) throw new Error("cancelled");
           signal?.addEventListener("abort", cancel, { once: true });
           try {
-            const reply = await current.connection.tool({ call_id: toolCallId, tool: tool.name, args: params ?? {} },
-              deadline(tool, params));
+            const until = performance.now() + deadline(tool, params);
+            let reply = await current.connection.tool({ call_id: toolCallId, tool: tool.name, args: params ?? {} },
+              TOOL_REQUEST_MS);
+            // The call still runs in the module (a provider may hold it until a person
+            // consents): ask again until it settles or its own limit passes.
+            while (reply?.pending === true) {
+              if (signal?.aborted) throw new Error("cancelled");
+              const remaining = until - performance.now();
+              if (remaining <= 0) {
+                cancel();
+                throw new Error("deadline");
+              }
+              reply = await current.connection.waitTool({ call_id: toolCallId }, Math.min(TOOL_REQUEST_MS, remaining));
+            }
             if (reply?.accepted === false) throw new Error(reply.reason ?? "tool_refused");
             const outcome = reply?.result;
             if (outcome?.outcome === "completed") return piResult(outcome.result);

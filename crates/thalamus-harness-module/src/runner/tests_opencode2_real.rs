@@ -1421,7 +1421,27 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_held_tool_call_completes_with_its_late_result() {
-    let rig = Rig::start("real-opencode2-held-call").await;
+    // A short slice, so the plugin asks again several times while the call is held.
+    crate::head_tools::set_wait_slice_for_test(std::time::Duration::from_millis(500));
+    held_call_completes("real-opencode2-held-call", "ses_heldcall1", 2).await;
+}
+
+/// The same, with the call held for over six and a half minutes before its late result,
+/// as a person may take to consent, under the module's own 50 s slice: no request
+/// between the plugin and the module stays open long enough for OpenCode 2's runtime to
+/// give up on it (Bun cuts a fetch at 360 s). Runs only when asked by name; it takes
+/// seven minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model; seven minutes"]
+async fn real_opencode2_held_tool_call_outlives_five_minutes() {
+    crate::head_tools::set_wait_slice_for_test(std::time::Duration::from_secs(50));
+    held_call_completes("real-opencode2-held-long", "ses_heldcall2", 400).await;
+}
+
+/// Hold a `bash` call in the provider for `hold_secs`, then settle it through the
+/// provider's late results, and check the run waits for it and completes with it.
+async fn held_call_completes(rig_name: &str, session: &str, hold_secs: u64) {
+    let rig = Rig::start(rig_name).await;
     // Only a tool answering in `tool-result/v1` can hold a call, as Basal's codemode does.
     rig.provider
         .result_formats
@@ -1432,7 +1452,7 @@ async fn real_opencode2_held_tool_call_completes_with_its_late_result() {
         ("aft".into(), "bash".into()),
         json!({"held": {"reason": "waiting for consent"}}),
     );
-    let binding = rig.binding("ses_heldcall1");
+    let binding = rig.binding(session);
     let started = rig
         .call(
             &binding,
@@ -1468,7 +1488,7 @@ async fn real_opencode2_held_tool_call_completes_with_its_late_result() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     };
     // Held, the run waits: no request after the call goes out yet.
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    tokio::time::sleep(std::time::Duration::from_secs(hold_secs)).await;
     let status = rig
         .call(&binding, "run.status", json!({"run_id": run_id}))
         .await;

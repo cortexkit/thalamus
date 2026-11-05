@@ -249,3 +249,40 @@ test("a request carries the module's rides after their calls' results", async ()
   assert.equal(endpoint.calls.find((c) => c.path === "/oc2/surface").body.step, true);
 });
 
+
+test("a tool call still running in the module is asked for again until it settles, and is stopped by its key", async () => {
+  const ctx = context();
+  let waits = 0;
+  const endpoint = module({
+    "/oc2/surface": plan,
+    "/oc2/tools/execute": { pending: true },
+    "/oc2/tools/wait": () => (waits === -Infinity ? pending() : ++waits < 3 ? { pending: true }
+      : { result: { outcome: "completed", result: { content: [{ type: "text", text: "consented" }] } } }),
+    "/oc2/tools/cancel": () => { stopped = true; return { accepted: true }; },
+  });
+  const thalamus = createThalamus({ call: endpoint.call });
+  await thalamus.prompt(ctx, { sessionID: "ses_1", prompt: { text: "hi" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } });
+  const board = ctx.registered.get("board");
+  const result = await board.execute({ path: "a" }, { sessionID: "ses_1", id: "call_1", messageID: "msg_1" });
+  assert.deepEqual(JSON.stringify(result).includes("consented"), true);
+  const asked = endpoint.calls.filter((c) => c.path.startsWith("/oc2/tools/"));
+  assert.deepEqual(asked.map((c) => c.path),
+    ["/oc2/tools/execute", "/oc2/tools/wait", "/oc2/tools/wait", "/oc2/tools/wait"]);
+  for (const c of asked) assert.equal(c.body.call_key, "msg_1/call_1");
+
+  // A stop names the call by its key, which is how the module knows a running call.
+  const signal = new EventTarget();
+  signal.aborted = false;
+  endpoint.calls.length = 0;
+  // This call stays pending, each answer taking a moment as the module's would.
+  let stopped = false;
+  waits = -Infinity;
+  const pending = () => new Promise((resolve) => setTimeout(() => resolve(stopped ? { result: { outcome: "cancelled" } } : { pending: true }), 1));
+  const running = board.execute({ path: "b" }, { sessionID: "ses_1", id: "call_2", messageID: "msg_2", signal });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  signal.aborted = true;
+  signal.dispatchEvent(new Event("abort"));
+  await assert.rejects(running);
+  const cancel = endpoint.calls.find((c) => c.path === "/oc2/tools/cancel");
+  assert.equal(cancel?.body.call_key, "msg_2/call_2");
+});

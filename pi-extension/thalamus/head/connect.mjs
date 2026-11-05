@@ -206,6 +206,8 @@ export function createHeadConnector({
     // Runs one plan tool call in the module. A call may take as long as its tool's own
     // reply limit, so the caller passes the deadline.
     tool: (payload, deadline) => routePath("/pi/tools/execute", payload, deadline),
+    // Asks again for a call the module still runs (`pending`).
+    waitTool: (payload, deadline) => routePath("/pi/tools/wait", payload, deadline),
     cancelTool: (payload) => routePath("/pi/tools/cancel", payload),
     // An auth plugin's account request or outcome report, relayed to routing under the
     // head's session scope. The caller passes its own deadline.

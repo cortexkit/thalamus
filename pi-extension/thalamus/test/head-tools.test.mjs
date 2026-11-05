@@ -22,6 +22,14 @@ function rig({ surface, confirm, override } = {}) {
   const notices = [];
   let aborted = 0;
   const connection = {
+    toolCalls: [],
+    tool: async (request) => { connection.toolCalls.push(["execute", request]); return { pending: true }; },
+    waitTool: async (request) => {
+      connection.toolCalls.push(["wait", request]);
+      return connection.toolCalls.length < 4 ? { pending: true }
+        : { result: { outcome: "completed", result: { content: [{ type: "text", text: "consented" }] } } };
+    },
+    cancelTool: async () => ({ accepted: true }),
     surface: async () => surface(),
     surfaceDiverged: async (request) => { diverged.push(request); return { accepted: true }; },
     confirmSurface: async (request) => { confirmed.push(request); return confirm(request); },
@@ -36,6 +44,7 @@ function rig({ surface, confirm, override } = {}) {
     ui: { notify: (text) => notices.push(text) },
   };
   return {
+    connection, definitions, ctx,
     active: () => active,
     confirmed, diverged, notices, aborted: () => aborted,
     // One model request's `context_with_system`, its system messages declaring `tools`.
@@ -120,4 +129,13 @@ test("a_request_whose_tools_changed_mid_run_stops_the_run", async () => {
   assert.equal(r.aborted(), 1);
   assert.deepEqual(r.diverged, [{ generation: 0 }]);
   assert.match(r.notices.at(-1), /host_relaunch_failed/);
+});
+
+test("a_tool_call_still_running_in_the_module_is_asked_for_again_until_it_settles", async () => {
+  const r = rig({ surface: () => effective, confirm: () => effective });
+  await r.start();
+  const result = await r.definitions.get("read").execute("c1", {}, undefined, undefined, r.ctx);
+  assert.deepEqual(result.content, [{ type: "text", text: "consented" }]);
+  assert.deepEqual(r.connection.toolCalls.map(([kind]) => kind), ["execute", "wait", "wait", "wait"]);
+  for (const [, request] of r.connection.toolCalls) assert.equal(request.call_id, "c1");
 });

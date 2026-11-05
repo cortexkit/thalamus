@@ -7,7 +7,9 @@
 //! - `/oc2/surface`: the system text and tools the session's next model request uses,
 //!   with `install: true` when a due plan change is offered (see `confirm`).
 //! - `/oc2/surface/confirm`: the plugin applied an offered change (`verified`), or not.
-//! - `/oc2/tools/execute`, `/oc2/tools/cancel`: one plan tool call, run in the module.
+//! - `/oc2/tools/execute`, `/oc2/tools/wait`, `/oc2/tools/cancel`: one plan tool call,
+//!   run in the module; a call still running after one slice answers `pending`, and the
+//!   plugin asks again with `wait`.
 //! - `/oc2/pre_user`: typed text through the session's pre-user hooks.
 //! - `/oc2/routing`: the account routing chose for the session's active run.
 use super::Opencode2Host;
@@ -22,6 +24,7 @@ use std::sync::Arc;
 pub const SURFACE: &str = "/oc2/surface";
 pub const SURFACE_CONFIRM: &str = "/oc2/surface/confirm";
 pub const TOOLS_EXECUTE: &str = "/oc2/tools/execute";
+pub const TOOLS_WAIT: &str = "/oc2/tools/wait";
 pub const TOOLS_CANCEL: &str = "/oc2/tools/cancel";
 pub const PRE_USER: &str = "/oc2/pre_user";
 pub const ROUTING: &str = "/oc2/routing";
@@ -117,6 +120,7 @@ impl Endpoint {
             SURFACE
                 | SURFACE_CONFIRM
                 | TOOLS_EXECUTE
+                | TOOLS_WAIT
                 | TOOLS_CANCEL
                 | PRE_USER
                 | ROUTING
@@ -254,7 +258,7 @@ impl Endpoint {
                 }
                 Ok(answer)
             }
-            TOOLS_EXECUTE | TOOLS_CANCEL => {
+            TOOLS_EXECUTE | TOOLS_WAIT | TOOLS_CANCEL => {
                 // A call the run's last allowed step asked for is never run: the run ends
                 // `max_steps` once the step is stored, with this call failed unrun.
                 if path == TOOLS_EXECUTE {
@@ -276,7 +280,11 @@ impl Endpoint {
                         crate::native_tools::NoticeTarget::Host(host, key.to_owned()),
                         reference,
                         session,
-                        path == TOOLS_CANCEL,
+                        match path {
+                            TOOLS_EXECUTE => crate::head_tools::ToolOp::Execute,
+                            TOOLS_WAIT => crate::head_tools::ToolOp::Wait,
+                            _ => crate::head_tools::ToolOp::Cancel,
+                        },
                         &value,
                     )
                     .await

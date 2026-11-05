@@ -19,6 +19,10 @@ import { load } from "./vendor/compaction-view/index.mjs";
 const UNDECLARED_CALL_MS = 10 * 60_000;
 const REPLY_MARGIN_MS = 30_000;
 const ROUTE_MS = 10_000;
+// One tool request's wait. The module answers each `execute` or `wait` within its own
+// slice (under a minute), `pending` while the call still runs, so no request outlives
+// the runtime's own fetch limit (Bun gives up after 360 s) however long a call is held.
+const TOOL_REQUEST_MS = 120_000;
 // How long a model request waits for the module's step answer. The module may first
 // wait on its compaction provider's Setup answer (10 s) and then on a ride's answer
 // (15 s), each bounded by the module, and maps the session's transcript; giving up
@@ -163,11 +167,24 @@ export function createThalamus({
         // may reuse a call id in a later step, so the key names the assistant message too.
         // The module derives the same key from the stored message.
         const call_key = context?.messageID && call_id ? `${context.messageID}/${call_id}` : undefined;
-        const cancel = () => { void call("/oc2/tools/cancel", { session_id, call_id }).catch(onError); };
+        const cancel = () => { void call("/oc2/tools/cancel", { session_id, call_id, call_key }).catch(onError); };
         context?.signal?.addEventListener?.("abort", cancel, { once: true });
         try {
-          const reply = await call("/oc2/tools/execute",
-            { session_id, call_id, call_key, tool: tool.name, args: input ?? {} }, deadline(tool, input));
+          const until = Date.now() + deadline(tool, input);
+          let reply = await call("/oc2/tools/execute",
+            { session_id, call_id, call_key, tool: tool.name, args: input ?? {} }, TOOL_REQUEST_MS);
+          // The call still runs in the module (a provider may hold it until a person
+          // consents): ask again until it settles or its own limit passes.
+          while (reply?.pending === true) {
+            if (context?.signal?.aborted) throw failure("cancelled");
+            const remaining = until - Date.now();
+            if (remaining <= 0) {
+              cancel();
+              throw failure("deadline");
+            }
+            reply = await call("/oc2/tools/wait", { session_id, call_id, call_key },
+              Math.min(TOOL_REQUEST_MS, remaining));
+          }
           if (reply?.accepted === false) throw failure(reply.reason ?? "tool_refused");
           const outcome = reply?.result;
           if (outcome?.outcome === "completed") return toolResult(outcome.result);

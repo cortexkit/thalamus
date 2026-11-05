@@ -208,7 +208,7 @@ impl Endpoint {
                     .map_err(|_| "shim_unavailable")?;
                 return Ok(json!({"accepted": true}));
             }
-            shim_v4::PI_TOOLS_EXECUTE | shim_v4::PI_TOOLS_CANCEL => {
+            shim_v4::PI_TOOLS_EXECUTE | shim_v4::PI_TOOLS_WAIT | shim_v4::PI_TOOLS_CANCEL => {
                 let record = self
                     .runner
                     .session(reference)
@@ -221,7 +221,11 @@ impl Endpoint {
                         crate::native_tools::NoticeTarget::Host(host, record.key),
                         reference,
                         session,
-                        path == shim_v4::PI_TOOLS_CANCEL,
+                        match path {
+                            shim_v4::PI_TOOLS_EXECUTE => crate::head_tools::ToolOp::Execute,
+                            shim_v4::PI_TOOLS_WAIT => crate::head_tools::ToolOp::Wait,
+                            _ => crate::head_tools::ToolOp::Cancel,
+                        },
                         &value,
                     )
                     .await;

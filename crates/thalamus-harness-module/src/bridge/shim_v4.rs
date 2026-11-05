@@ -41,6 +41,8 @@ pub const PI_SURFACE_CONFIRM: &str = "/pi/surface/confirm";
 pub const PI_SURFACE_DIVERGED: &str = "/pi/surface/diverged";
 /// A plan tool call from Pi, run by the module through the provider that serves it.
 pub const PI_TOOLS_EXECUTE: &str = "/pi/tools/execute";
+/// A call still running after one slice answers `pending`; Pi asks again here.
+pub const PI_TOOLS_WAIT: &str = "/pi/tools/wait";
 pub const PI_TOOLS_CANCEL: &str = "/pi/tools/cancel";
 /// Before each model request of a session whose plan names a compaction provider: the
 /// session's compaction runs, and the request renders from the plan it answers.
@@ -74,6 +76,7 @@ pub fn pi_route(path: &str) -> bool {
             | PI_SURFACE_CONFIRM
             | PI_SURFACE_DIVERGED
             | PI_TOOLS_EXECUTE
+            | PI_TOOLS_WAIT
             | PI_TOOLS_CANCEL
             | PI_STEP
             | PI_STEP_REFUSED

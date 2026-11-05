@@ -9,7 +9,40 @@ use crate::native_tools::{CallIdentity, Lane, NoticeTarget, Outcome};
 use crate::runner::Runner;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// How long one `execute` or `wait` request waits for its call before answering
+/// `{"pending": true}`, so the host asks again. A held call may run for many minutes
+/// (until a person consents), and a single request held open that long is cut by the
+/// host's own HTTP client: OpenCode 2's runtime (Bun) gives up on a fetch after 360 s,
+/// and Node's (Pi's) after 300 s without a reply. Settable for tests.
+static WAIT_SLICE_MS: AtomicU64 = AtomicU64::new(50_000);
+
+/// How long a finished call's answer waits for the host to collect it, when the host
+/// stopped asking (it was stopped or restarted), before it is dropped.
+const UNCOLLECTED: Duration = Duration::from_secs(600);
+
+#[cfg(test)]
+pub(crate) fn set_wait_slice_for_test(slice: Duration) {
+    WAIT_SLICE_MS.store(slice.as_millis() as u64, Ordering::Relaxed);
+}
+
+/// What a host asks of a plan tool call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolOp {
+    /// Start the call, and wait for it up to one slice.
+    Execute,
+    /// Wait again, up to one slice, for a call an earlier request left pending.
+    Wait,
+    /// Stop the call.
+    Cancel,
+}
+
+/// Calls running in the module, by native session id and call key, each with the
+/// answer it settles to.
+type Running = Arc<Mutex<BTreeMap<(String, String), tokio::sync::watch::Receiver<Option<Value>>>>>;
 
 pub(crate) struct HeadTools {
     runner: Arc<Runner>,
@@ -17,6 +50,7 @@ pub(crate) struct HeadTools {
     ledger: SharedLedger,
     /// Each session's lane, by native session id.
     lanes: Mutex<BTreeMap<String, Arc<Lane>>>,
+    running: Running,
 }
 
 impl HeadTools {
@@ -30,6 +64,7 @@ impl HeadTools {
             transport,
             ledger,
             lanes: Mutex::new(BTreeMap::new()),
+            running: Arc::default(),
         }
     }
 
@@ -69,16 +104,21 @@ impl HeadTools {
             .clone())
     }
 
-    /// One plan tool call, or its cancellation. The runner's committed lifetime is read
-    /// first, so an ended session never reaches its provider, and a tool dropped by a plan
-    /// change the session's owner sent, accepted but not yet in effect, is refused.
-    /// Provider notices go to `target`.
+    /// One plan tool call: started, waited on again, or stopped. The runner's committed
+    /// lifetime is read first, so an ended session never reaches its provider, and a tool
+    /// dropped by a plan change the session's owner sent, accepted but not yet in effect,
+    /// is refused. Provider notices go to `target`.
+    ///
+    /// The call runs in the module apart from the request that started it. Each `execute`
+    /// or `wait` request answers within one slice ([`WAIT_SLICE_MS`]): the call's answer
+    /// when it has settled, or `{"pending": true}`, and the host then asks again with
+    /// `wait`. No request stays open longer than a slice, however long the call is held.
     pub(crate) async fn call(
         &self,
         target: NoticeTarget,
         reference: &str,
         session: &str,
-        cancel: bool,
+        op: ToolOp,
         value: &Value,
     ) -> Result<Value, &'static str> {
         let well_formed =
@@ -93,15 +133,35 @@ impl HeadTools {
             None | Some(Value::Null) => call,
             Some(key) => key.as_str().filter(well_formed).ok_or("invalid_request")?,
         };
-        let lane = self.lane(reference, session).await?;
-        if cancel {
-            lane.cancel(call).await;
-            return Ok(json!({"accepted": true}));
+        let running_key = (session.to_owned(), key.to_owned());
+        match op {
+            ToolOp::Cancel => {
+                let lane = self.lane(reference, session).await?;
+                // The lane knows a running call by its key.
+                lane.cancel(key).await;
+                return Ok(json!({"accepted": true}));
+            }
+            ToolOp::Wait => {
+                let answer = self.running.lock().unwrap().get(&running_key).cloned();
+                return match answer {
+                    Some(answer) => Ok(self.settle(running_key, answer).await),
+                    None => Ok(json!({"accepted": false, "reason": "unknown_call"})),
+                };
+            }
+            ToolOp::Execute => {}
         }
+        // A repeated `execute` of a call already running waits on it rather than running
+        // it twice.
+        let already = self.running.lock().unwrap().get(&running_key).cloned();
+        if let Some(answer) = already {
+            return Ok(self.settle(running_key, answer).await);
+        }
+        let lane = self.lane(reference, session).await?;
         let tool = value["tool"]
             .as_str()
             .filter(|tool| !tool.is_empty() && tool.len() <= 256)
-            .ok_or("invalid_request")?;
+            .ok_or("invalid_request")?
+            .to_owned();
         if !value["args"].is_object() {
             return Err("invalid_request");
         }
@@ -119,7 +179,7 @@ impl HeadTools {
             .map_err(|_| "shim_unavailable")?
             .map(|lifetime| lifetime.withheld)
             .unwrap_or_default();
-        if withheld.iter().any(|withheld| withheld == tool) {
+        if withheld.contains(&tool) {
             return Ok(json!({"result": Outcome::ProviderError {
                 code: "tool_not_selected".into(),
                 message: "the session's pending plan no longer offers this tool".into(),
@@ -127,24 +187,71 @@ impl HeadTools {
             }}));
         }
         let handle = record.host.clone().ok_or("session_missing")?;
-        let dispatch = |module: &str, pin: &str| {
-            self.transport
-                .record_call_dispatch(reference, key, module, pin)
-                .map_err(|_| ())
+        let (settled, answer) = tokio::sync::watch::channel(None);
+        self.running
+            .lock()
+            .unwrap()
+            .insert(running_key.clone(), answer.clone());
+        let transport = self.transport.clone();
+        let running = self.running.clone();
+        let reference = reference.to_owned();
+        let (call, key, args) = (call.to_owned(), key.to_owned(), value["args"].clone());
+        let forget = running_key.clone();
+        tokio::spawn(async move {
+            let dispatch = |module: &str, pin: &str| {
+                transport
+                    .record_call_dispatch(&reference, &key, module, pin)
+                    .map_err(|_| ())
+            };
+            let outcome = lane
+                .execute_identified(
+                    target,
+                    handle,
+                    &tool,
+                    CallIdentity {
+                        tool_call_id: &call,
+                        call_key: &key,
+                        record: Some(&dispatch),
+                    },
+                    args,
+                )
+                .await;
+            let _ = settled.send(Some(json!({"result": outcome})));
+            // The host collects the answer with its next request; one it never asks for
+            // again is dropped after a while, unless the key now names a newer call.
+            tokio::time::sleep(UNCOLLECTED).await;
+            let mut running = running.lock().unwrap();
+            if running
+                .get(&forget)
+                .is_some_and(|current| current.same_channel(&settled.subscribe()))
+            {
+                running.remove(&forget);
+            }
+        });
+        Ok(self.settle(running_key, answer).await)
+    }
+
+    /// Wait up to one slice for a running call's answer: the answer, collected and
+    /// forgotten, or `{"pending": true}`.
+    async fn settle(
+        &self,
+        running_key: (String, String),
+        mut answer: tokio::sync::watch::Receiver<Option<Value>>,
+    ) -> Value {
+        let slice = Duration::from_millis(WAIT_SLICE_MS.load(Ordering::Relaxed));
+        let settled = match tokio::time::timeout(slice, answer.wait_for(Option::is_some)).await {
+            Err(_) => return json!({"pending": true}),
+            Ok(Ok(value)) => value.clone().unwrap_or(Value::Null),
+            // The call's task ended without an answer (it panicked): the call failed.
+            Ok(Err(_)) => json!({"result": Outcome::Cancelled}),
         };
-        let outcome = lane
-            .execute_identified(
-                target,
-                handle,
-                tool,
-                CallIdentity {
-                    tool_call_id: call,
-                    call_key: key,
-                    record: Some(&dispatch),
-                },
-                value["args"].clone(),
-            )
-            .await;
-        Ok(json!({"result": outcome}))
+        let mut running = self.running.lock().unwrap();
+        if running
+            .get(&running_key)
+            .is_some_and(|current| current.same_channel(&answer))
+        {
+            running.remove(&running_key);
+        }
+        settled
     }
 }
