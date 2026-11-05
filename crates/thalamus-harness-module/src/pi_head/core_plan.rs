@@ -106,8 +106,8 @@ struct AttachReply {
 }
 
 /// The head's scope in core's reply: `selector` is the scope a route opened for the head
-/// names, as subc serializes it; `workdir` is the session's folder, which the runner takes
-/// from the Pi session itself.
+/// names, in the daemon protocol's `ScopeSelector` form; `workdir` is the session's
+/// folder, which the runner takes from the Pi session itself.
 #[derive(Deserialize)]
 struct AttachScope {
     selector: Value,
