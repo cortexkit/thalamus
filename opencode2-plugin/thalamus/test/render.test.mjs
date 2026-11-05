@@ -106,9 +106,9 @@ test("a plan naming a message the request didn't load is refused", () => {
 });
 
 test("an effort marker goes with the model switch row it comes from", () => {
-  // A model switch that changes only the effort (a moved head switched to its launch
-  // variant): OpenCode stores agent and model switch rows, and sends the model switch as
-  // a system message holding one effort item, with no id.
+  // A model switch that changes only the effort level within one model: OpenCode stores
+  // agent and model switch rows, and sends the model switch as a system message holding
+  // one effort item, with no id.
   const switched = [
     ...rows.slice(0, 2),
     { id: "as1", type: "agent-switched", agent: "build" },
