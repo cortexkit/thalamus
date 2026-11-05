@@ -539,22 +539,21 @@ struct OwnerContext {
     ledger: SharedLedger,
     scope: crate::management::SessionScope,
     bind: Option<SessionBind>,
-    calls: Arc<Mutex<std::collections::HashMap<String, oneshot::Sender<()>>>>,
+    calls: Calls,
     closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Readers of one provider's late-results feed take turns, so two never move its cursor
-/// at once.
-fn late_reader(provider: &str) -> Arc<Mutex<()>> {
-    static READERS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>> =
-        std::sync::OnceLock::new();
-    READERS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .entry(provider.to_owned())
-        .or_default()
-        .clone()
+/// A session's running calls, by call key, each with the sender that cancels it. A plain
+/// mutex, so a call is entered before its first await: a cancel that comes while the
+/// call's route opens finds it.
+type Calls = Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<()>>>>;
+
+/// What one read of a provider's late-results feed found.
+struct LatePage {
+    /// The call keys of the entries it stored.
+    keys: Vec<String>,
+    /// Whether the feed has more to read now.
+    more: bool,
 }
 
 /// Read one page of `provider`'s late-results feed for this module, store every entry in
@@ -562,28 +561,29 @@ fn late_reader(provider: &str) -> Arc<Mutex<()>> {
 /// can erase it. The feed holds every session's late results (and people's command
 /// results), so this reads it from the module's one cursor for the provider and keeps
 /// each entry until the call or command it belongs to takes it: acknowledging never
-/// erases an entry another session still waits for. `request` sends one tool call to the
-/// provider. `Ok(true)` when the feed has more to read now.
-pub(crate) async fn pull_late<F, Fut>(
+/// erases an entry another session still waits for. A page without entries changes
+/// nothing, so it is not acknowledged, and not stored unless it moves the cursor. Only
+/// the feed's one poller ([`LateFeed`]) reads it, a page at a time, so two reads never
+/// move the cursor at once. `request` sends one tool call to the provider.
+async fn pull_late<F, Fut>(
     ledger: &SharedLedger,
     provider: &str,
     request: F,
-) -> Result<bool, Outcome>
+) -> Result<LatePage, Outcome>
 where
     F: Fn(Value) -> Fut,
     Fut: std::future::Future<Output = Result<Value, Outcome>>,
 {
     use cortexkit_role_tool_provider::late_results::{Cursor, LateResultsRequest};
-    let reader = late_reader(provider);
-    let _turn = reader.lock().await;
-    let cursor: Option<Cursor> = ledger
+    let stored = ledger
         .lock()
         .map_err(|_| Outcome::Cancelled)?
         .late_cursor(provider)
-        .map_err(|_| Outcome::Cancelled)?
-        .and_then(|cursor| serde_json::from_str(&cursor).ok());
+        .map_err(|_| Outcome::Cancelled)?;
     let mut ask = LateResultsRequest::new().with_limit(100);
-    ask.since = cursor;
+    ask.since = stored
+        .as_deref()
+        .and_then(|cursor| serde_json::from_str::<Cursor>(cursor).ok());
     let wire = match request(json!({"name": "late_results", "arguments": ask})).await {
         Ok(wire) => wire,
         // The provider's feed started over (it lost its state): read it from the start.
@@ -592,16 +592,18 @@ where
             ledger
                 .store_late_page(provider, &[], "null", crate::now().0)
                 .map_err(|_| Outcome::Cancelled)?;
-            return Ok(true);
+            return Ok(LatePage {
+                keys: Vec::new(),
+                more: true,
+            });
         }
         Err(outcome) => return Err(outcome),
     };
     let wire = wire.get("result").unwrap_or(&wire);
+    let page = wire["entries"].as_array().ok_or(Outcome::Cancelled)?;
     // Entries are stored as the provider wrote them; whoever takes one decodes it. One
     // that names no event or call can't be taken by anyone and is passed over.
-    let entries: Vec<(String, String, String)> = wire["entries"]
-        .as_array()
-        .ok_or(Outcome::Cancelled)?
+    let entries: Vec<(String, String, String)> = page
         .iter()
         .filter_map(|entry| {
             Some((
@@ -616,19 +618,381 @@ where
         .filter(|c| !c.is_null())
         .ok_or(Outcome::Cancelled)?;
     let cursor = next.to_string();
+    let more = wire["more"].as_bool().unwrap_or(false);
+    if page.is_empty() && stored.as_deref() == Some(cursor.as_str()) {
+        return Ok(LatePage {
+            keys: Vec::new(),
+            more,
+        });
+    }
     ledger
         .lock()
         .map_err(|_| Outcome::Cancelled)?
         .store_late_page(provider, &entries, &cursor, crate::now().0)
         .map_err(|_| Outcome::Cancelled)?;
-    // Stored, so the provider may erase them. A lost acknowledgement only means they are
-    // read once more, and stored entries are kept as they were.
-    let _ = request(json!({
-        "name": "late_results.ack",
-        "arguments": {"through": next},
-    }))
-    .await;
-    Ok(wire["more"].as_bool().unwrap_or(false))
+    if !page.is_empty() {
+        // Stored, so the provider may erase them. A lost acknowledgement only means they
+        // are read once more, and stored entries are kept as they were.
+        let _ = request(json!({
+            "name": "late_results.ack",
+            "arguments": {"through": next},
+        }))
+        .await;
+    }
+    Ok(LatePage {
+        keys: entries.into_iter().map(|(_, key, _)| key).collect(),
+        more,
+    })
+}
+
+/// While a held call waits on a provider's late-results feed, the feed is read again
+/// [`LATE_FAST`] after a read that found an entry, and twice as long after each read
+/// that found none, up to [`LATE_SLOW`].
+const LATE_FAST: Duration = Duration::from_millis(250);
+const LATE_SLOW: Duration = Duration::from_secs(4);
+/// How often a feed is read while no held call waits on it. The provider keeps each
+/// entry until the module acknowledges it, including one for a call nobody waits for any
+/// more (the module restarted, or the call gave up), so the feed is still read, stored
+/// and acknowledged now and then.
+const LATE_IDLE: Duration = Duration::from_secs(60);
+/// How long a hosted session's route keeps serving a feed's reads after the session was
+/// last seen live ([`keep_late_source`]).
+const LATE_SOURCE_KEPT: Duration = Duration::from_secs(300);
+/// How long one request to a feed may take to answer, and to open its route.
+const LATE_BUDGET: Duration = Duration::from_secs(5);
+/// The longest one request to a feed may take in all before the read is given up and
+/// tried again later, so one stuck route can't stall every call waiting on the feed.
+const LATE_READ_LIMIT: Duration = Duration::from_secs(15);
+
+/// A route a provider's late-results feed can be read through. The feed holds this
+/// module's late results for every session, so any session's route to the provider
+/// reads all of it.
+#[async_trait]
+pub(crate) trait LateSource: Send + Sync {
+    /// Send one tool call to the provider.
+    async fn request(&self, body: Value) -> Result<Value, Outcome>;
+}
+
+/// A session's route to one provider: the route a held call already holds, or, when
+/// there is none or the provider closed it, one opened for the request.
+pub(crate) struct RouteSource {
+    route: Option<Arc<dyn Route>>,
+    provider: Arc<dyn Provider>,
+    module_id: String,
+    bind: subc_protocol::BindIdentity,
+    scope: crate::management::SessionScope,
+}
+impl RouteSource {
+    /// Requests to `module_id` through a route opened for each, bound as session
+    /// `host_session` ([`tool_bind`]) under `scope`.
+    pub(crate) fn opening(
+        provider: Arc<dyn Provider>,
+        module_id: &str,
+        host_session: &str,
+        bind: Option<&SessionBind>,
+        scope: crate::management::SessionScope,
+    ) -> Self {
+        Self {
+            route: None,
+            provider,
+            module_id: module_id.to_owned(),
+            bind: tool_bind(host_session, bind),
+            scope,
+        }
+    }
+}
+#[async_trait]
+impl LateSource for RouteSource {
+    async fn request(&self, body: Value) -> Result<Value, Outcome> {
+        if let Some(route) = self.route.as_ref().filter(|route| !route.is_closed()) {
+            return route.request(body, LATE_BUDGET).await;
+        }
+        // Provider restarts close their old routes. The late-result log belongs
+        // to this module's authenticated identity and the same session scope,
+        // not to a connection, so reopening never dispatches the tool again.
+        let opened = tokio::time::timeout(
+            LATE_BUDGET,
+            self.provider
+                .open(&self.module_id, Some(&self.bind), Some(&self.scope)),
+        )
+        .await
+        .map_err(|_| Outcome::DeadlineExceeded)??;
+        let result = opened.route.request(body, LATE_BUDGET).await;
+        let _ = tokio::time::timeout(Duration::from_millis(250), opened.route.close()).await;
+        result
+    }
+}
+
+/// One provider's late-results feed as this module reads it. A single poller reads it
+/// for every held call and person's command waiting on it, stores each page in the
+/// ledger, acknowledges it, and wakes the calls it holds entries for. It keeps reading,
+/// slowly, while nothing waits, for as long as some route to the provider is offered.
+struct LateFeed {
+    ledger: SharedLedger,
+    provider: String,
+    state: std::sync::Mutex<FeedState>,
+    /// Wakes the poller from its pause when a read is asked for.
+    kick: tokio::sync::Notify,
+    /// How many reads have finished.
+    finished: tokio::sync::watch::Sender<u64>,
+}
+
+struct FeedState {
+    /// Held calls waiting on the feed, by waiter number: each one's call key and how it
+    /// is woken.
+    waiters: HashMap<u64, (String, Arc<tokio::sync::Notify>)>,
+    /// Routes the feed can be read through, by who offered them, each with when it
+    /// lapses: a waiter's own route for as long as it waits, a hosted session's until it
+    /// is no longer seen live.
+    sources:
+        std::collections::BTreeMap<String, (Arc<dyn LateSource>, Option<tokio::time::Instant>)>,
+    next_waiter: u64,
+    /// How many reads have started.
+    started: u64,
+    /// Someone needs a read that hasn't started yet, so the poller's pause ends now.
+    /// Everyone asking before that read starts shares it.
+    asked: bool,
+    /// Which source the next read goes through; moved on when a read fails.
+    turn: usize,
+    /// The pause after the next read that finds nothing while a call waits.
+    pace: Duration,
+    polling: bool,
+}
+
+/// `provider`'s feed for the module whose ledger is `ledger`, shared by everyone reading
+/// it. A process may hold several ledgers (tests do), so feeds are kept per ledger too; a
+/// feed holds its ledger, so the ledger's address names one ledger while the feed lives.
+fn late_feed(ledger: &SharedLedger, provider: &str) -> Arc<LateFeed> {
+    type Feeds = HashMap<(usize, String), std::sync::Weak<LateFeed>>;
+    static FEEDS: std::sync::OnceLock<std::sync::Mutex<Feeds>> = std::sync::OnceLock::new();
+    let mut feeds = FEEDS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    feeds.retain(|_, feed| feed.strong_count() > 0);
+    let key = (Arc::as_ptr(ledger) as usize, provider.to_owned());
+    if let Some(feed) = feeds.get(&key).and_then(std::sync::Weak::upgrade) {
+        return feed;
+    }
+    let feed = Arc::new(LateFeed {
+        ledger: ledger.clone(),
+        provider: provider.to_owned(),
+        state: std::sync::Mutex::new(FeedState {
+            waiters: HashMap::new(),
+            sources: Default::default(),
+            next_waiter: 0,
+            started: 0,
+            asked: false,
+            turn: 0,
+            pace: LATE_FAST,
+            polling: false,
+        }),
+        kick: tokio::sync::Notify::new(),
+        finished: tokio::sync::watch::channel(0).0,
+    });
+    feeds.insert(key, Arc::downgrade(&feed));
+    feed
+}
+
+/// Read `provider`'s late-results feed through session `key`'s route, which `source`
+/// builds the first time, until `key` hasn't offered it again for [`LATE_SOURCE_KEPT`].
+/// A hosted session offers its route this way for every provider its plan names, so
+/// each feed is read while none of the module's calls or commands waits on it too.
+pub(crate) fn keep_late_source(
+    ledger: &SharedLedger,
+    provider: &str,
+    key: &str,
+    source: impl FnOnce() -> Arc<dyn LateSource>,
+) {
+    let feed = late_feed(ledger, provider);
+    let mut state = feed.state();
+    let until = tokio::time::Instant::now() + LATE_SOURCE_KEPT;
+    let key = format!("session:{key}");
+    match state.sources.get_mut(&key) {
+        Some((_, lapses)) => *lapses = Some(until),
+        None => {
+            state.sources.insert(key, (source(), Some(until)));
+        }
+    }
+    feed.start(&mut state);
+}
+
+/// Have `provider`'s late-results feed read in a read that starts after this call, through
+/// `source` if no other route serves, and wait until that read finished or `limit`
+/// passed. Callers asking before that read starts share it.
+pub(crate) async fn read_late_once(
+    ledger: &SharedLedger,
+    provider: &str,
+    source: Arc<dyn LateSource>,
+    limit: Duration,
+) {
+    let feed = late_feed(ledger, provider);
+    let mut finished = feed.finished.subscribe();
+    let (_lent, target) = {
+        let mut state = feed.state();
+        let lent = feed.enlist(&mut state, source);
+        feed.ask(&mut state);
+        (lent, state.started + 1)
+    };
+    let _ = tokio::time::timeout(limit, finished.wait_for(|read| *read >= target)).await;
+}
+
+/// A held call's place in a feed, and the route it lends the feed while it waits.
+struct LateWaiter {
+    feed: Arc<LateFeed>,
+    id: u64,
+    notify: Arc<tokio::sync::Notify>,
+}
+impl LateWaiter {
+    /// Wait until an entry for the call is stored, or was since the last wait.
+    async fn woken(&self) {
+        self.notify.notified().await
+    }
+}
+impl Drop for LateWaiter {
+    fn drop(&mut self) {
+        let mut state = self.feed.state();
+        state.waiters.remove(&self.id);
+        state.sources.remove(&format!("waiter:{}", self.id));
+    }
+}
+
+impl LateFeed {
+    fn state(&self) -> std::sync::MutexGuard<'_, FeedState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Start the poller unless it runs.
+    fn start(self: &Arc<Self>, state: &mut FeedState) {
+        if !state.polling {
+            state.polling = true;
+            tokio::spawn(self.clone().poll());
+        }
+    }
+
+    /// Ask for a read now, unless one is already asked for and hasn't started.
+    fn ask(&self, state: &mut FeedState) {
+        if !state.asked {
+            state.asked = true;
+            self.kick.notify_waiters();
+        }
+    }
+
+    /// Lend `source` to the feed until the returned waiter is dropped, starting the
+    /// poller if needed.
+    fn enlist(self: &Arc<Self>, state: &mut FeedState, source: Arc<dyn LateSource>) -> LateWaiter {
+        let id = state.next_waiter;
+        state.next_waiter += 1;
+        state.sources.insert(format!("waiter:{id}"), (source, None));
+        self.start(state);
+        LateWaiter {
+            feed: self.clone(),
+            id,
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    /// Wait on `call_key`'s entries through the returned waiter, lending `source`.
+    fn wait(self: &Arc<Self>, call_key: &str, source: Arc<dyn LateSource>) -> LateWaiter {
+        let mut state = self.state();
+        let waiter = self.enlist(&mut state, source);
+        state
+            .waiters
+            .insert(waiter.id, (call_key.to_owned(), waiter.notify.clone()));
+        // A call's result may come soon after it is held: read now, and at the fast
+        // pace again.
+        state.pace = LATE_FAST;
+        self.ask(&mut state);
+        waiter
+    }
+
+    /// Read the feed until no route to it is left: a page at once while the feed has
+    /// more or a read is asked for, otherwise after a pause, at the waiting pace while a
+    /// held call waits and every [`LATE_IDLE`] while none does.
+    async fn poll(self: Arc<Self>) {
+        loop {
+            let source = {
+                let mut state = self.state();
+                let now = tokio::time::Instant::now();
+                state
+                    .sources
+                    .retain(|_, (_, lapses)| lapses.is_none_or(|lapses| lapses > now));
+                if state.sources.is_empty() {
+                    state.polling = false;
+                    return;
+                }
+                let turn = state.turn % state.sources.len();
+                let source = state
+                    .sources
+                    .values()
+                    .nth(turn)
+                    .map(|(source, _)| source.clone());
+                state.started += 1;
+                state.asked = false;
+                source.expect("a source within the map's length")
+            };
+            let read = pull_late(&self.ledger, &self.provider, |body| {
+                let source = source.clone();
+                async move {
+                    tokio::time::timeout(LATE_READ_LIMIT, source.request(body))
+                        .await
+                        .unwrap_or(Err(Outcome::DeadlineExceeded))
+                }
+            })
+            .await;
+            self.finished.send_modify(|read| *read += 1);
+            let pause = {
+                let mut state = self.state();
+                match &read {
+                    Ok(page) => {
+                        for (key, notify) in state.waiters.values() {
+                            if page.keys.contains(key) {
+                                notify.notify_one();
+                            }
+                        }
+                    }
+                    // Another route may serve where this one failed.
+                    Err(_) => state.turn += 1,
+                }
+                if matches!(&read, Ok(page) if !page.keys.is_empty()) {
+                    state.pace = LATE_FAST;
+                }
+                let pause = state.pace;
+                state.pace = (pause * 2).min(LATE_SLOW);
+                pause
+            };
+            if matches!(&read, Ok(page) if page.more) {
+                continue;
+            }
+            let read_at = tokio::time::Instant::now();
+            loop {
+                // Registered before `asked` is read, so an ask made after that read
+                // still wakes this pause.
+                let kicked = self.kick.notified();
+                tokio::pin!(kicked);
+                kicked.as_mut().enable();
+                let due = {
+                    let state = self.state();
+                    if state.asked {
+                        break;
+                    }
+                    read_at
+                        + if state.waiters.is_empty() {
+                            LATE_IDLE
+                        } else {
+                            pause
+                        }
+                };
+                if tokio::time::Instant::now() >= due {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep_until(due) => {}
+                    _ = kicked => {}
+                }
+            }
+        }
+    }
 }
 
 fn held_result(entry: &cortexkit_role_tool_provider::late_results::LateEntry) -> Option<Value> {
@@ -651,7 +1015,7 @@ struct OwnerLane {
     provider: Arc<dyn Provider>,
     ledger: SharedLedger,
     route: Mutex<Option<Arc<dyn Route>>>,
-    calls: Arc<Mutex<std::collections::HashMap<String, oneshot::Sender<()>>>>,
+    calls: Calls,
     closed: Arc<std::sync::atomic::AtomicBool>,
     scope: crate::management::SessionScope,
     /// The session's own identity, which this module's routes bind with ([`tool_bind`]).
@@ -661,7 +1025,7 @@ impl Lane {
     /// Keep the frozen catalog, but retire every old-epoch route and notice subscription.
     pub(crate) async fn rebind(&self, scope: crate::management::SessionScope) -> Arc<Self> {
         self.close().await;
-        let calls = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let calls = Calls::default();
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         Arc::new(Self {
             entries: self
@@ -699,7 +1063,7 @@ impl Lane {
         let mut registrations = Vec::new();
         let mut names = HashSet::new();
         let mut catalog_cache = HashMap::new();
-        let calls = Arc::new(Mutex::new(Default::default()));
+        let calls = Calls::default();
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let owner_context = OwnerContext {
             provider: provider.clone(),
@@ -853,35 +1217,29 @@ impl Lane {
     }
 }
 impl OwnerLane {
-    async fn held_request(
-        &self,
-        route: &Arc<dyn Route>,
-        session: &SessionHandle,
-        body: Value,
-        budget: Duration,
-    ) -> Result<Value, Outcome> {
-        if !route.is_closed() {
-            return route.request(body, budget).await;
-        }
-        // Provider restarts close their old routes. The late-result log belongs
-        // to this module's authenticated identity and the same session scope,
-        // not to a connection, so reopening never dispatches the tool again.
-        let opened = self.open_for(session).await?;
-        let result = opened.route.request(body, budget).await;
-        opened.route.close().await;
-        result
-    }
+    /// Wait for held call `call_id`'s late result. The provider's one feed poller reads
+    /// the feed for every waiting call, through this call's route among others, and
+    /// wakes the call when an entry for it is stored.
     async fn await_held(
         &self,
         route: &Arc<dyn Route>,
         session: &SessionHandle,
         call_id: &str,
     ) -> Value {
-        let budget = Duration::from_secs(5);
         let owner = match &self.scope.owner {
             subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
             _ => String::new(),
         };
+        let waiter = late_feed(&self.ledger, &self.module_id).wait(
+            call_id,
+            Arc::new(RouteSource {
+                route: Some(route.clone()),
+                provider: self.provider.clone(),
+                module_id: self.module_id.clone(),
+                bind: tool_bind(&session.native_id.0, self.bind.as_ref()),
+                scope: self.scope.clone(),
+            }),
+        );
         loop {
             // The call's result may already be stored, read by any session's reader.
             let stored = self
@@ -918,13 +1276,7 @@ impl OwnerLane {
                     .remove(call_id);
                 return result;
             }
-            let more = pull_late(&self.ledger, &self.module_id, |body| {
-                self.held_request(route, session, body, budget)
-            })
-            .await;
-            if !matches!(more, Ok(true)) {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
+            waiter.woken().await;
         }
     }
     async fn freeze(
@@ -1046,13 +1398,11 @@ impl OwnerLane {
                 detail: Value::Null,
             };
         };
-        let route = match self.execution_route(runner.into(), session.clone()).await {
-            Ok(route) => route,
-            Err(outcome) => return outcome,
-        };
+        // Enter the call before anything awaits: a cancel that arrives while its route
+        // opens must find it and stop it before it reaches the provider.
         let (tx, mut cancelled) = oneshot::channel();
         {
-            let mut calls = self.calls.lock().await;
+            let mut calls = self.calls.lock().unwrap_or_else(|p| p.into_inner());
             if self.closed.load(std::sync::atomic::Ordering::Acquire) {
                 return Outcome::Cancelled;
             }
@@ -1065,6 +1415,17 @@ impl OwnerLane {
             }
             calls.insert(call_id.into(), tx);
         }
+        let route = tokio::select! {
+            _ = &mut cancelled => Err(Outcome::Cancelled),
+            route = self.execution_route(runner.into(), session.clone()) => route,
+        };
+        let route = match route {
+            Ok(route) => route,
+            Err(outcome) => {
+                self.leave(call_id);
+                return outcome;
+            }
+        };
         let recorded = self.ledger.lock().map_err(|_| ()).and_then(|mut ledger| {
             ledger
                 .record_provider_call(
@@ -1085,7 +1446,7 @@ impl OwnerLane {
                 .record
                 .is_some_and(|record| record(&self.module_id, &pin).is_err())
             {
-                self.calls.lock().await.remove(call_id);
+                self.leave(call_id);
                 return Outcome::Cancelled;
             }
             let mut body = json!({"name":name,"arguments":args,"tool_call_id":identity.tool_call_id,"call_key":call_id,"schema_pin":pin});
@@ -1116,19 +1477,37 @@ impl OwnerLane {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(call_id);
-        self.calls.lock().await.remove(call_id);
+        self.leave(call_id);
         // A held call is measured on its late result, the payload the model sees.
         bounded(tool, outcome)
     }
+    /// Forget a call that ended, so its key can't be cancelled any more.
+    fn leave(&self, call_id: &str) {
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(call_id);
+    }
     pub async fn cancel(&self, call_id: &str) {
-        if let Some(tx) = self.calls.lock().await.remove(call_id) {
+        let cancel = self
+            .calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(call_id);
+        if let Some(tx) = cancel {
             let _ = tx.send(());
         }
     }
     pub async fn close(&self) {
         self.closed
             .store(true, std::sync::atomic::Ordering::Release);
-        for (_, tx) in self.calls.lock().await.drain() {
+        let calls: Vec<_> = self
+            .calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain()
+            .collect();
+        for (_, tx) in calls {
             let _ = tx.send(());
         }
         if let Some(route) = self.route.lock().await.take() {

@@ -170,20 +170,35 @@ async fn user_command_pull_releases_model_step_lock_and_sweep_other_sessions() {
 
 /// At most four commands pull at once, and a sweep starts no more while they do. Their
 /// reads of one provider's late-results feed take turns, since the module reads each
-/// feed through one cursor: one request reaches the provider at a time.
+/// feed through one poller: one request reaches the provider at a time. A pull asks that
+/// poller for a read that starts after it asks, and pulls asking before that read starts
+/// share it, so the provider sees three reads: the module's own first read of the feed
+/// at the first sweep, one shared by the first four pulls, and one shared by the last
+/// two. Every command is still pulled: each takes the progress entry the feed holds for
+/// it.
 #[tokio::test]
 async fn user_command_pulls_have_a_global_non_queuing_concurrency_bound() {
     let f = fixture();
     accepted(&f);
     admit(&f, plan(&["magic-context"], None)).await.unwrap();
+    let mut keys = Vec::new();
     for id in 0..6 {
-        f.call(
-            &owner(),
-            ops::SESSION_USER_COMMAND,
-            invoke(&format!("job-{id}")),
-        )
-        .await
-        .unwrap();
+        let answer = f
+            .call(
+                &owner(),
+                ops::SESSION_USER_COMMAND,
+                invoke(&format!("job-{id}")),
+            )
+            .await
+            .unwrap();
+        f.provider
+            .late
+            .lock()
+            .unwrap()
+            .push(json!({"kind":"progress",
+            "event_id":format!("progress-{id}"),"call_key":answer["call_key"],
+            "text":format!("progress {id}")}));
+        keys.push(answer["call_key"].clone());
     }
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     f.provider
@@ -204,8 +219,24 @@ async fn user_command_pulls_have_a_global_non_queuing_concurrency_bound() {
     gate.add_permits(1);
     drain_pulls(&f).await;
     f.runner.sweep().await;
+    assert_eq!(
+        f.runner.command_tasks.active_pulls(),
+        2,
+        "a later sweep pulls the two commands the bound left out"
+    );
     drain_pulls(&f).await;
-    assert_eq!(count(&f, "magic-context", "late_results"), 6);
+    assert_eq!(count(&f, "magic-context", "late_results"), 3);
+    for (id, key) in keys.iter().enumerate() {
+        let status = f
+            .call(&owner(), ops::SESSION_USER_COMMAND_STATUS, status(key))
+            .await
+            .unwrap();
+        assert_eq!(
+            status["progress"],
+            json!([format!("progress {id}")]),
+            "command {id} wasn't pulled"
+        );
+    }
 }
 
 #[tokio::test]
@@ -342,7 +373,9 @@ async fn user_command_expired_result_is_unknown_not_failure() {
         ready_status(&f, &first["call_key"]).await.unwrap_err().code,
         errors::UNKNOWN_INVOCATION
     );
-    assert_eq!(count(&f, "magic-context", "late_results"), 1);
+    // The module's own first read of the feed, at the first status call's sweep of the
+    // session, and the command's one pull: a finished command is not pulled again.
+    assert_eq!(count(&f, "magic-context", "late_results"), 2);
 }
 
 #[tokio::test(start_paused = true)]

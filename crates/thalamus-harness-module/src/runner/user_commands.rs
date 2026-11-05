@@ -33,7 +33,7 @@ pub(super) struct Invocation {
     #[serde(deserialize_with = "bounded_seen")]
     seen: VecDeque<String>,
     /// No longer read: the module reads each provider's late results through one shared
-    /// cursor (`native_tools::pull_late`). Kept, always null, so an older build can still
+    /// cursor (`native_tools::LateFeed`). Kept, always null, so an older build can still
     /// read a record this one wrote.
     #[serde(default)]
     cursor: Value,
@@ -229,6 +229,7 @@ impl Runner {
             self.command_tasks.forget_session(session_ref);
             return Ok(());
         }
+        self.offer_late_sources(session_ref, session);
         self.expire_commands_if_needed(session_ref)?;
         let now = self.now();
         if !self
@@ -294,6 +295,41 @@ impl Runner {
         Ok(())
     }
 
+    /// Offer this session's routes for reading the late-results feed of every provider
+    /// its plan names, its tools' and its commands', so the module reads each feed now and
+    /// then even while none of its calls or commands waits on it: a provider keeps an
+    /// entry until the module acknowledges it, also one for a call nobody waits for any
+    /// more (the module restarted, or the call gave up).
+    fn offer_late_sources(&self, session_ref: &str, session: &SessionRecord) {
+        let (Some(plans), Some(scope)) = (&self.plans, &session.launch.scope) else {
+            return;
+        };
+        let providers: std::collections::BTreeSet<&str> = session
+            .launch
+            .selections
+            .iter()
+            .map(|selection| selection.module_id.as_str())
+            .chain(
+                session
+                    .baseline
+                    .user_commands
+                    .iter()
+                    .map(|command| command.provider.as_str()),
+            )
+            .collect();
+        for provider in providers {
+            crate::native_tools::keep_late_source(&self.ledger, provider, session_ref, || {
+                Arc::new(crate::native_tools::RouteSource::opening(
+                    plans.clone(),
+                    provider,
+                    &session.session,
+                    Some(&session.session_bind()),
+                    scope.clone(),
+                ))
+            });
+        }
+    }
+
     fn expire_commands_if_needed(&self, session_ref: &str) -> Result<(), Refusal> {
         let now = self.now();
         if self
@@ -333,18 +369,26 @@ impl Runner {
             }
             (record, CommandRoute::from(&session))
         };
-        // The provider's feed holds every session's late results; the module reads it
-        // through one cursor and stores each entry, and the command takes its own.
-        let pulled = crate::native_tools::pull_late(&self.ledger, &record.provider, |body| async {
-            self.command_request(&route, &record.provider, body)
-                .await
-                .map_err(|refusal| crate::native_tools::Outcome::ProviderError {
-                    code: refusal.code,
-                    message: refusal.message,
-                    detail: refusal.detail.unwrap_or(Value::Null),
-                })
-        })
-        .await;
+        // The provider's feed holds every session's late results. The module's one poller
+        // for the provider reads it and stores each entry; the pull asks it for a read
+        // that starts now, waits for that read (at most one pull interval), and then
+        // takes the command's own entries.
+        if let (Some(plans), Some(scope)) = (self.plans.clone(), route.scope.clone()) {
+            let source = crate::native_tools::RouteSource::opening(
+                plans,
+                &record.provider,
+                &route.session,
+                Some(&route.bind),
+                scope,
+            );
+            crate::native_tools::read_late_once(
+                &self.ledger,
+                &record.provider,
+                Arc::new(source),
+                std::time::Duration::from_millis(PULL_MS),
+            )
+            .await;
+        }
         let stored: Vec<Value> = self
             .ledger
             .lock()
@@ -387,7 +431,6 @@ impl Runner {
                 let _ = ledger.forget_late(&latest.provider, &latest.call_key);
             }
         }
-        let _ = pulled;
         Ok(latest.active())
     }
 
@@ -679,16 +722,6 @@ impl Runner {
         self.store
             .snapshot(session_ref, |tx| tx.commands_interactive())?
             .ok_or_else(missing_policy)
-    }
-
-    async fn command_request(
-        &self,
-        session: &CommandRoute,
-        module: &str,
-        body: Value,
-    ) -> Result<Value, Refusal> {
-        let opened = self.open_command_route(session, module).await?;
-        self.command_reply(&opened, body).await
     }
 
     async fn open_command_route(
