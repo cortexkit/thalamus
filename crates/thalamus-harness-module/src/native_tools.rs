@@ -1415,7 +1415,10 @@ impl OwnerLane {
             }
             calls.insert(call_id.into(), tx);
         }
+        // `biased`: a cancel that has already arrived wins over a route or a reply that is
+        // ready at the same moment, so a cancelled call never reaches its provider.
         let route = tokio::select! {
+            biased;
             _ = &mut cancelled => Err(Outcome::Cancelled),
             route = self.execution_route(runner.into(), session.clone()) => route,
         };
@@ -1454,6 +1457,7 @@ impl OwnerLane {
                 body["preset"] = json!(preset);
             }
             tokio::select! {
+                biased;
                 _ = &mut cancelled => Outcome::Cancelled,
                 result = tokio::time::timeout(budget, route.request(body, budget)) => match result {
                     Ok(Ok(result)) => {
@@ -1461,6 +1465,7 @@ impl OwnerLane {
                         if let Some(reason) = held_reason(tool, value) {
                             self.held.lock().unwrap_or_else(|p| p.into_inner()).insert(call_id.into(), cortexkit_role_llm_runner::run::HeldCall::new(call_id, name, &self.module_id, reason, crate::now().0));
                             tokio::select! {
+                                biased;
                                 _ = &mut cancelled => Outcome::Cancelled,
                                 result = self.await_held(&route, &session, call_id) => Outcome::Completed { result },
                             }
