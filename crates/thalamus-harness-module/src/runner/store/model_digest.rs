@@ -1,13 +1,8 @@
-//! What the model saw of each finished message, so a host start can tell whether one
-//! changed while the host was stopped.
-//!
-//! The plugin reports each message's model-view digest with it: SHA-256 of the
-//! canonical form of what OpenCode sends to the model for that message, leaving out
-//! what OpenCode rewrites afterwards for its own bookkeeping (a user message's summary,
-//! for example). The runner keeps it by message id, which a later lineage keeps across
-//! a cut, and hands the window's digests to the plugin when it opens. Before its first
-//! model call the plugin compares them with OpenCode's current copies, and any
-//! difference goes through resync, which starts a new lineage.
+//! What the model saw of each finished message, as a plugin reports it with each
+//! batch: SHA-256 of the canonical form of what the host sends to the model for that
+//! message. OpenCode 1's plugin compared these with its host's copies before the first
+//! model call after a start, and resynced on any difference. No current host makes
+//! that check, so nothing reads them, and an open does not hand them back.
 //!
 //! Its own namespace, so an older build that doesn't know this table still opens the
 //! store.
@@ -58,24 +53,5 @@ impl Tx<'_> {
             [self.session_ref],
         )?;
         Ok(())
-    }
-
-    /// The model-view digests of `lineage`'s stored window, by message id: only
-    /// messages whose digest the plugin reported. One pass over the window, made once
-    /// per open.
-    pub(crate) fn window_model_digests(
-        &self,
-        lineage: &str,
-    ) -> rusqlite::Result<serde_json::Map<String, serde_json::Value>> {
-        let mut statement = self.tx.prepare_cached(
-            "SELECT e.mid, d.digest FROM harness_runner_entry e
-             JOIN harness_runner_model_digest d ON d.session_ref=e.session_ref AND d.mid=e.mid
-             WHERE e.session_ref=?1 AND e.lineage=?2",
-        )?;
-        let rows = statement.query_map(params![self.session_ref, lineage], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        rows.map(|row| row.map(|(mid, digest)| (mid, serde_json::Value::String(digest))))
-            .collect()
     }
 }

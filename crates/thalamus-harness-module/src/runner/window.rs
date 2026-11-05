@@ -556,21 +556,10 @@ impl WindowIngest for Runner {
     async fn open(&self, session: &str) -> Result<OpenState, &'static str> {
         let guard = self.bridge_lock(session).await?;
         self.prepare_window_guarded(session, guard).await?;
-        let (_, mut state) = self.window_state(session, Some(None))?;
-        // What the model saw of each message in the window, so the plugin can check
-        // before its first model call that none changed while the host was stopped
-        //. Read once per open.
-        if let Some(lineage) = state.fields.get("lineage").and_then(Value::as_str) {
-            let digests = self
-                .store
-                .snapshot(session, |tx| tx.window_model_digests(lineage))
-                .map_err(unreadable!())?;
-            if !digests.is_empty() {
-                state
-                    .fields
-                    .insert("frozen_digests".into(), Value::Object(digests));
-            }
-        }
+        // The reply carries the window's state, never a list with one item per stored
+        // message: a head arrives with tens of thousands of them, and the Pi extension
+        // refuses a reply over 1 MiB.
+        let (_, state) = self.window_state(session, Some(None))?;
         Ok(state)
     }
 

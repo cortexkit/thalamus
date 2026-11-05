@@ -114,7 +114,10 @@ async fn pi_runner_registers_only_the_refusing_head_host() {
         .launch("key", &launch, None)
         .await
         .unwrap_err();
-    assert_eq!(refused["error"], "pi_head_launch_unsupported");
+    assert_eq!(refused["error"], "resume_unsupported");
+    // Restart recovery treats it as final: it parks the session and ends the runs the
+    // restart cut off, rather than retrying while every operation waits for it.
+    assert!(crate::runner::recovery::Failure::refusal(&refused).permanent);
     assert!(!runner.hosts.contains_key("opencode"));
 }
 

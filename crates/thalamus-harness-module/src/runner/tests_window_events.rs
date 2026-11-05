@@ -1668,12 +1668,12 @@ async fn a_run_waiting_on_a_held_call_is_the_heads_active_run_while_the_window_i
     assert_eq!(head["last_run_state"]["state"], "active", "{head}");
 }
 
-/// The plugin reports what the model saw of each message with it; the runner keeps it
-/// for the message it stores, an open hands the window's digests back so the plugin
-/// can check them before its first model call, and a resync replaces
-/// them with the ones it reports.
+/// The plugin reports what the model saw of each message with it, and the runner keeps
+/// it, but an open never hands the digests back: no host reads them, and for a head
+/// with tens of thousands of messages the list made the open reply larger than the Pi
+/// extension accepts, so every reattach was refused.
 #[tokio::test]
-async fn stored_model_digests_come_back_on_open_and_a_resync_replaces_them() {
+async fn an_open_carries_no_model_digests() {
     let f = fixture();
     let (_, parent) = active(&f).await;
     let reply = tool_message(&parent, true);
@@ -1706,7 +1706,11 @@ async fn stored_model_digests_come_back_on_open_and_a_resync_replaces_them() {
         .await
         .unwrap();
     let open = f.runner.open(&key()).await.unwrap();
-    assert_eq!(open.fields["frozen_digests"]["tool-step"], json!(first));
+    assert!(
+        open.fields.get("frozen_digests").is_none(),
+        "{:?}",
+        open.fields
+    );
     // A message the runner already holds keeps the digest it was stored with.
     f.runner
         .batch(
@@ -1723,7 +1727,11 @@ async fn stored_model_digests_come_back_on_open_and_a_resync_replaces_them() {
         .await
         .unwrap();
     let open = f.runner.open(&key()).await.unwrap();
-    assert_eq!(open.fields["frozen_digests"]["tool-step"], json!(first));
+    assert!(
+        open.fields.get("frozen_digests").is_none(),
+        "{:?}",
+        open.fields
+    );
     // The tool result was edited while the host was stopped: the resync replaces the
     // window and its digests.
     let mut window: Vec<Value> = f.host.session(|s| {
@@ -1769,7 +1777,11 @@ async fn stored_model_digests_come_back_on_open_and_a_resync_replaces_them() {
     let after = f.runner.session(&key()).unwrap().unwrap().lineage;
     assert_ne!(after, lineage, "a resync starts a new lineage");
     let open = f.runner.open(&key()).await.unwrap();
-    assert_eq!(open.fields["frozen_digests"]["tool-step"], json!(second));
+    assert!(
+        open.fields.get("frozen_digests").is_none(),
+        "{:?}",
+        open.fields
+    );
 }
 
 /// An answer that finishes after the last model step has no later message-list update

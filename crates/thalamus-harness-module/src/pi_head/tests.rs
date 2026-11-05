@@ -308,8 +308,11 @@ async fn rolled_back_confirmation_changes_neither_receipt_nor_push() {
     assert_eq!(after.fields, before.fields);
 }
 
+/// The module never starts a Pi: a relaunch resumes the session's attached Pi, and
+/// without one it is refused for good, so restart recovery parks the session instead of
+/// retrying a launch that can't happen while every operation on it waits.
 #[tokio::test]
-async fn launch_refuses_by_name() {
+async fn launch_resumes_an_attached_pi_and_refuses_a_detached_one() {
     let f = fixture();
     let launch = Launch {
         session_ref: KEY.into(),
@@ -325,9 +328,16 @@ async fn launch_refuses_by_name() {
         submit: None,
         agent: None,
     };
-    let refusal = f.host.launch(KEY, &launch, None).await.unwrap_err();
+    let resumed = f.host.launch(KEY, &launch, None).await.unwrap();
+    assert_eq!(resumed.session.id, f.session);
+    assert!(resumed.registrations.is_empty());
+    let refusal = f
+        .host
+        .launch("runner:detached:1", &launch, None)
+        .await
+        .unwrap_err();
     assert_eq!(refusal["ok"], false);
-    assert_eq!(refusal["error"], "pi_head_launch_unsupported");
+    assert_eq!(refusal["error"], "resume_unsupported");
 }
 
 #[tokio::test]

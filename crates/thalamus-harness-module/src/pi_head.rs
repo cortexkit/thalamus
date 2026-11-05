@@ -18,7 +18,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 use thalamus_harness::{
-    contract::{DeliverError, DeliveryId, InterruptError, MessageId, SessionId},
+    contract::{
+        DeliverError, DeliveryId, HarnessIdentity, HostHandle, HostId, InterruptError, MessageId,
+        NativeSessionId, SessionHandle, SessionId,
+    },
     ledger::{
         DeliveryRequest, HostDeliveryMetadata, LedgerError, LedgerRefusal, Receipt, ReceiptState,
     },
@@ -528,15 +531,43 @@ impl Host for PiHeadHost {
         Ok(())
     }
 
+    /// A Pi head runs as its own Pi process and attaches; the module never starts one.
+    /// So a relaunch (after a module restart, or to resume a parked session) succeeds
+    /// only while the session's Pi is attached, and resumes that attachment. Without
+    /// one it is refused for good (`resume_unsupported`): restart recovery then parks
+    /// the session and ends the runs the restart cut off, instead of retrying a launch
+    /// that can never happen while every operation on the session waits for it. The
+    /// session carries on when its Pi attaches again.
     async fn launch(
         &self,
-        _key: &str,
+        key: &str,
         _launch: &Launch,
         _stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value> {
-        Err(
-            json!({"ok":false,"error":"pi_head_launch_unsupported","message":"Pi heads attach to an existing session; there is nothing to launch"}),
-        )
+        let attached = self
+            .attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|attached| (attached.session.clone(), attached.model.model.clone()));
+        match attached {
+            Some((session, model)) => Ok(Launched {
+                session: SessionHandle {
+                    native_id: NativeSessionId(session.0.clone()),
+                    id: session,
+                    host: HostHandle {
+                        id: HostId("pi-head".into()),
+                        harness: HarnessIdentity::Pi,
+                    },
+                },
+                registrations: vec![],
+                model: Some(model),
+                content: None,
+            }),
+            None => Err(
+                json!({"ok":false,"error":"resume_unsupported","message":"the Pi head is not attached; it resumes when its Pi attaches"}),
+            ),
+        }
     }
 
     /// Pi assigns an entry's id only when it appends it, so a steer can't have its ids
