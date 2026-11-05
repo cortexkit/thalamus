@@ -93,7 +93,8 @@ fn api(native: &str, rest: &str) -> String {
     format!("/api/session/{native}/{rest}")
 }
 
-/// The tool result a notice rode, read from the server's own store: the assistant
+/// The tool result a notice rode (a send delivered with that result rather than as a
+/// message of its own), read from the server's own store: the assistant
 /// message holding the call made with `arguments`, the tool item's index in that
 /// message's content, the call's key (`<message id>/<call id>`, as the runner keys it)
 /// and the result's text as OpenCode 2 stored it, without anything appended to it.

@@ -373,7 +373,7 @@ impl Runner {
         if super::declares_group(&session.harness, groups::NOTICES) {
             row.notices = self.notices_on(reference, session, entry.ordinal, &entry.message)?;
         }
-        // Only the replies a stamped run's model wrote carry its stamp.
+        // Only the replies a run's model wrote carry that run's rich UI stamp.
         if role == "assistant" {
             if let Some(run) = &entry.run {
                 row.rich_ui = self
@@ -384,7 +384,8 @@ impl Runner {
                     .and_then(|run| run.rich_ui);
             }
         }
-        // Call keys, schema pins and output references, for OpenCode 1 and 2 rows.
+        // Call keys, schema pins (the tool definition each call ran under) and output
+        // references, for OpenCode 1 and 2 rows.
         if profile == crate::compaction::SERIALIZER_PROFILE
             || profile == crate::compaction::OPENCODE2_SERIALIZER_PROFILE
         {
@@ -393,8 +394,8 @@ impl Runner {
                 super::output_refs::display(tx, &entry.mid, &mut row)
             })?;
         }
-        // A Pi reply's calls: their keys and schema pins, and their times, which are the
-        // times Pi stored the reply and each call's result entry.
+        // A Pi reply's calls: their keys, the tool definitions they ran under, and their
+        // times, which are the times Pi stored the reply and each call's result entry.
         if profile == crate::compaction::PI_SERIALIZER_PROFILE && role == "assistant" {
             self.store.snapshot(reference, |tx| {
                 super::call_identity::display(tx, &entry.message, &mut row)
