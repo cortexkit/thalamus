@@ -1438,13 +1438,16 @@ async fn subscribe_replays_from_start_and_a_cursor_survives_a_module_restart() {
         assert_eq!(refused.code, "invalid_params", "{from}");
         assert_eq!(refused.detail.unwrap()["field"], "from", "{from}");
     }
-    // A well-formed cursor the runner doesn't hold: past the session's newest event, or
-    // naming no event of this session (one issued for another session).
+    // A well-formed cursor the runner doesn't hold: past the session's newest event,
+    // naming no event of this session, or issued under another store epoch (a restore
+    // changes the epoch, so every cursor from before it is refused).
     let mut past = head.clone();
     past["wal_seq"] = json!(999_999);
     let mut between = head.clone();
     between["sub_index"] = json!(head["sub_index"].as_u64().unwrap() + 1_000);
-    for from in [past, between] {
+    let mut restored = head.clone();
+    restored["epoch"] = json!("an-epoch-before-a-restore");
+    for from in [past, between, restored] {
         assert_eq!(
             f.runner
                 .subscribe(&owner(), &json!({"from": from}))

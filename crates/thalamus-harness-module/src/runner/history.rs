@@ -837,6 +837,35 @@ mod tests {
         assert_eq!(error.code, errors::CURSOR_EXPIRED);
     }
 
+    /// A store restored from another copy can be back at the history version a cursor
+    /// names while holding a different entry where the cursor's was. The cursor expires
+    /// then too, rather than paging on from an entry that isn't the one it was minted
+    /// beside.
+    #[tokio::test]
+    async fn a_cursor_expires_when_its_entry_differs_at_its_own_version() {
+        let f = seeded(20).await;
+        let newest = history(&f, json!({"limit": 5})).await.unwrap();
+        let older = newest["older"].clone();
+        let key = owner().session_ref().unwrap();
+        let before = f.runner.session(&key).unwrap().unwrap().history_version;
+        f.store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE harness_runner_entry SET entry_digest='restored' WHERE session_ref=?1 AND ordinal=16",
+                    [&key],
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            f.runner.session(&key).unwrap().unwrap().history_version,
+            before
+        );
+        let error = history(&f, json!({"cursor": older, "limit": 5}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, errors::CURSOR_EXPIRED);
+    }
+
     /// `session.history` serves the same entries, ordinals and bytes as `session.read`.
     #[tokio::test]
     async fn history_entries_match_the_read_of_the_same_messages() {
