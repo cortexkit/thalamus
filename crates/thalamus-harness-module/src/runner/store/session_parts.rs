@@ -636,7 +636,8 @@ mod tests {
         let (db, _ledger) = crate::tests::open(&path);
         let store = Store::open(db).unwrap();
         let row = row(&store, "s");
-        // As the billing roots and the system prefix lookup read a record.
+        // Decoded directly, as code does that reads a record without asking the store for
+        // its parts.
         let read: Record = serde_json::from_str(&row).unwrap();
         assert_eq!(*read.big, vec![unique]);
     }
