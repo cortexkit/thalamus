@@ -237,6 +237,7 @@ mod tests {
             entry_mid: String::new(),
             entry: String::new(),
             at: 1,
+            forms: None,
         }
     }
 
