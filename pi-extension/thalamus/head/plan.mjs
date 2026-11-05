@@ -86,8 +86,8 @@ function inserted(item) {
   return { role: item.role, content: item.texts.map((text) => ({ type: "text", text })), timestamp: 0 };
 }
 
-// Render `rows`, the session's entries after its latest compaction's cut in
-// active-path order (`{id, entry}`), from `plan`. `toMessages(entry)` gives an entry's
+// Render `rows`, the session's entries in active-path order (`{id, entry}`) from at
+// least the oldest one the plan names to Pi's leaf, from `plan`. `toMessages(entry)` gives an entry's
 // context messages as Pi sends them; `clean` cleans a reply's text of tag notation (the
 // view library's `clean_reply`). Returns the messages and, for each, the entry or
 // inserted message it came from. Throws `plan_stale` when the rows no longer hold what

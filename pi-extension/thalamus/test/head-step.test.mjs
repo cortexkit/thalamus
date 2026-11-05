@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { SUPPORTED_VERSIONS } from "../head/bootstrap.mjs";
 import { activeRows, createStep, loadPiHelpers, servedEntry } from "../head/step.mjs";
 import { createMarker, MARKER_DETAIL } from "../head/marker.mjs";
+import { renderWithPlan } from "../head/plan.mjs";
 
 // A session manager over a list of entries, each naming its parent.
 function manager(entries, leaf = entries.at(-1)?.id ?? null) {
@@ -71,6 +72,84 @@ test("a request renders from the module's plan, after the queue drains", async (
   assert.ok(Array.isArray(messages) && messages.length === 3);
   assert.notEqual(JSON.stringify(messages).indexOf("summary of a"), -1);
   assert.equal(JSON.stringify(messages).indexOf("first"), -1, "the summarised message is left out");
+});
+
+// A session manager over `entries` that records the id of every entry it is asked for.
+function counting(entries) {
+  const looked = [];
+  const inner = manager(entries);
+  return { looked, getLeafId: inner.getLeafId, getEntry: (id) => { looked.push(id); return inner.getEntry(id); } };
+}
+const call = (id, parentId, callId) => ({ type: "message", id, parentId,
+  message: { role: "assistant", content: [{ type: "text", text: `calling ${callId}` }, { type: "toolCall", id: callId, name: "read", arguments: {} }] } });
+const result = (id, parentId, callId, text) => ({ type: "message", id, parentId,
+  message: { role: "toolResult", toolCallId: callId, content: [{ type: "text", text }] } });
+const edit = (id, parentId, targetId, content) => ({ type: "context_edit", id, parentId, targetId, replacement: { content } });
+
+test("a planned request reads only the plan's window and the entries after it, and renders as the whole path does", async () => {
+  const entries = [];
+  const add = (make) => entries.push(make(entries.at(-1)?.id ?? null));
+  // A long history the provider's view summarises, with its own calls and results, an
+  // edit of one of its entries, and Pi's compaction entry ahead of the window.
+  for (let i = 0; i < 5000; i++) {
+    add((parent) => message(`o${i}u`, parent, "user", `old question ${i}`));
+    add((parent) => call(`o${i}a`, parent, `call_o${i}`));
+    add((parent) => result(`o${i}r`, parent, `call_o${i}`, `old result ${i}`));
+  }
+  add((parent) => edit("old_edit", parent, "o0u", "old question, edited"));
+  add((parent) => ({ type: "compaction", id: "cut", parentId: parent, summary: "older history", firstKeptEntryId: "w0" }));
+  // The plan's window: what it keeps, a message the view leaves out, a control entry and
+  // an edit of a kept entry, up to its `through`.
+  add((parent) => message("w0", parent, "user", "task"));
+  add((parent) => call("w1", parent, "call_w1"));
+  add((parent) => result("w2", parent, "call_w1", "w1's result"));
+  add((parent) => message("w3", parent, "user", "left out by the view"));
+  add((parent) => edit("w0_edit", parent, "w0", "task, edited in the window"));
+  add((parent) => ({ type: "model_change", id: "w4", parentId: parent, provider: "p", modelId: "q" }));
+  add((parent) => call("w5", parent, "call_w5"));
+  // Newer than the plan: the result of a call the plan keeps, later edits of kept entries
+  // (the last one of `w0` wins), and a new question.
+  add((parent) => result("n0", parent, "call_w5", "w5's result, after the cut"));
+  add((parent) => edit("n1", parent, "w1",
+    [{ type: "text", text: "w1's text, edited later" }, { type: "toolCall", id: "call_w1", name: "read", arguments: {} }]));
+  add((parent) => edit("n2", parent, "w0", "task, edited last"));
+  add((parent) => message("n3", parent, "user", "new question"));
+  const window = ["w0", "w1", "w2", "w3", "w0_edit", "w4", "w5"];
+  const newer = ["n0", "n1", "n2", "n3"];
+  const keep = (mid) => ({ item: "keep", mid, parts: [] });
+  const plan = {
+    items: [{ item: "insert", id: "summary", role: "user", texts: ["summary of the old history"] }, keep("w0"), keep("w1"), keep("w5")],
+    drop: {},
+    through: "w5",
+    last_tag: 7,
+  };
+  const module = connection({ answer: { plan, view_version: 1 } });
+  const step = createStep({ queue, connection: module, helpers: { toMessages }, clean });
+  const journal = counting(entries);
+  const messages = await step.render({}, journal);
+
+  const allowed = new Set([...window, ...newer]);
+  assert.deepEqual(journal.looked.filter((id) => !allowed.has(id)), [], "no entry outside the plan's window or after it is read");
+  assert.ok(journal.looked.length <= allowed.size, `${journal.looked.length} lookups for ${allowed.size} entries`);
+  const whole = renderWithPlan(activeRows(manager(entries)), plan, { clean: await clean(), toMessages }).messages;
+  assert.deepEqual(messages, whole, "the request is what rendering from the whole path gives");
+  const text = JSON.stringify(messages);
+  for (const shown of ["summary of the old history", "task, edited last", "w1's text, edited later", "w1's result", "w5's result, after the cut", "new question"]) {
+    assert.notEqual(text.indexOf(shown), -1, shown);
+  }
+  for (const hidden of ["old question", "old result", "left out by the view", "edited in the window"]) {
+    assert.equal(text.indexOf(hidden), -1, hidden);
+  }
+});
+
+test("a plan naming an entry off the active path is refused as stale", async () => {
+  const entries = [message("a", null, "user", "first"), message("b", "a", "assistant", "reply"),
+    message("x", "b", "user", "abandoned branch"), message("c", "b", "user", "second")];
+  const plan = { items: [{ item: "keep", mid: "x", parts: [] }, { item: "keep", mid: "c", parts: [] }], drop: {}, through: "c", last_tag: 0 };
+  const module = connection({ answer: { plan } });
+  const step = createStep({ queue, connection: module, helpers: { toMessages }, clean });
+  await assert.rejects(step.render({}, manager(entries)), { code: "plan_stale" });
+  assert.deepEqual(module.refusals.map((refusal) => refusal.reason), ["plan_stale"]);
 });
 
 test("a session the module says needn't ask stops asking after the first answer", async () => {

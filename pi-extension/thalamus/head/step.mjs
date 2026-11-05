@@ -86,7 +86,17 @@ export function servedEntry(entry, edit) {
 // message and branch summary from the session's first entry to Pi's leaf, each under the
 // path's last context edit of it. Pi's own compaction entries aren't among them: the
 // provider's view stands in for what they summarise.
-export function activeRows(manager) {
+//
+// Given the `plan`, the rows start at the oldest entry it names (an entry it keeps, or
+// its `through`) instead, so a request reads the plan's window and the entries after
+// it, not a journal of many thousands of messages each time. Nothing older changes what
+// the plan renders: Pi appends a context edit after the entry it edits, and a tool
+// result after the message holding its call, so both are among these rows. A plan that
+// names an entry off the active path still walks to the session's first entry and is
+// refused as stale; one that covers nothing yet (no `through`) renders every entry.
+export function activeRows(manager, plan) {
+  const named = plan?.through == null ? null
+    : new Set([plan.through, ...(plan.items ?? []).filter((item) => item.item !== "insert").map((item) => item.mid)]);
   const path = [];
   const edits = new Map();
   const visited = new Set();
@@ -98,6 +108,7 @@ export function activeRows(manager) {
     // Walking back from the leaf, the first edit of a target met is the path's last.
     if (entry.type === "context_edit" && !edits.has(entry.targetId)) edits.set(entry.targetId, entry);
     path.push(entry);
+    if (named?.delete(entry.id) && named.size === 0) break;
     id = entry.parentId;
   }
   return path.reverse().filter(counted).map((entry) => ({ id: entry.id, entry: servedEntry(entry, edits.get(entry.id)) }));
@@ -148,7 +159,7 @@ export function createStep({ queue, connection, helpers, clean = libraryClean, n
         return rides.length > 0 ? withRides(event?.messages ?? [], rides) : undefined;
       }
       const cleaner = await clean();
-      const rendered = renderWithPlan(activeRows(manager), answer.plan, { clean: cleaner, toMessages: helpers.toMessages }).messages;
+      const rendered = renderWithPlan(activeRows(manager, answer.plan), answer.plan, { clean: cleaner, toMessages: helpers.toMessages }).messages;
       return withRides(rendered, rides);
     } catch (error) {
       if (!error?.fromModule) {
