@@ -663,6 +663,58 @@ async fn a_step_that_changes_no_view_writes_none() {
     assert_eq!(provider.calls("compaction.setup").len(), 1);
 }
 
+/// The part numbers a request shows and the request itself are stored in one
+/// transaction: when the request can't be stored, neither are its numbers. A request
+/// recorded again with nothing new writes nothing.
+#[tokio::test]
+async fn a_requests_numbers_and_the_request_are_stored_together() {
+    let (_dir, store, compaction) = counted();
+    // Storing the request fails this once.
+    store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE refuse(armed INTEGER NOT NULL);
+                 INSERT INTO refuse VALUES(1);
+                 CREATE TRIGGER refuse_request BEFORE INSERT ON runner_compaction_progress
+                 WHEN (SELECT armed FROM refuse) BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+        })
+        .unwrap();
+    let shown = crate::neutral::views::Shown::new(vec![1, 2, 3], 3);
+    let failed = compaction
+        .rendered_from("s1", 1_000, &entries(), shown.clone(), 10)
+        .await;
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(
+        compaction.numbered("s1", 1, 1_000).unwrap(),
+        None,
+        "the numbers were stored without their request"
+    );
+    store
+        .with_conn(|conn| conn.execute("UPDATE refuse SET armed=0", []))
+        .unwrap();
+    writes(&store);
+    compaction
+        .rendered_from("s1", 1_000, &entries(), shown.clone(), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        compaction.numbered("s1", 1, 1_000).unwrap(),
+        Some(("u1".to_owned(), "q1".to_owned()))
+    );
+    assert_eq!(writes(&store), (0, 1));
+    compaction
+        .rendered_from("s1", 1_000, &entries(), shown, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        writes(&store),
+        (0, 0),
+        "a request already recorded was written again"
+    );
+    assert_eq!(compaction.load("s1").unwrap().requests.len(), 1);
+}
+
 /// A reply is produced under the view of the latest request rendered before the host
 /// stamped it: none before any view applies, the applied one after. Once attributed it
 /// is kept, even after the requests it was attributed by are no longer kept.

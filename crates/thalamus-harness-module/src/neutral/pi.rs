@@ -24,6 +24,7 @@ use cortexkit_role_compaction::part::{
 use cortexkit_role_compaction::read::{Entry, Role, StepUsage};
 use serde_json::Value;
 
+use super::session::mapped::{tool_parts, InputsRef};
 use super::{Known, Unreadable};
 use crate::compaction::pi as journal;
 
@@ -35,76 +36,116 @@ pub fn entries(
     first_ordinal: u64,
     known: &Known,
 ) -> Result<Vec<Entry>, Unreadable> {
-    let results: HashMap<&str, &Value> = rows
-        .iter()
-        .filter(|row| journal::role(row) == Some("toolResult"))
-        .filter_map(|row| Some((row["message"]["toolCallId"].as_str()?, &row["message"])))
-        .collect();
+    let results = results(rows);
     let mut out = Vec::new();
     for (index, row) in rows.iter().enumerate() {
-        let Some(host_role) = journal::role(row) else {
-            continue;
-        };
-        let mid = row["id"].as_str().ok_or_else(|| Unreadable {
-            message: format!("#{index}"),
-            reason: "row has no id",
-        })?;
-        let unreadable = |reason| Unreadable {
-            message: mid.to_owned(),
-            reason,
-        };
-        let role = match host_role {
-            "assistant" => Role::Assistant,
-            "system" => Role::System,
-            "user" | "toolResult" | "custom" | "branchSummary" | "bashExecution" => Role::User,
-            _ => return Err(unreadable("row has a role Pi doesn't send")),
-        };
-        let written_at = row["timestamp"]
-            .as_str()
-            .and_then(|stamp| async_nats::datetime::parse_rfc3339(stamp).ok())
-            .and_then(|stamp| {
-                u64::try_from(stamp.unix_timestamp_nanos().div_euclid(1_000_000)).ok()
-            })
-            .ok_or_else(|| unreadable("row has no readable timestamp"))?;
-        let parts = if host_role == "toolResult" {
-            Vec::new()
-        } else {
-            let blocks = journal::parts(row).map_err(|_| unreadable("row content is malformed"))?;
-            blocks
-                .iter()
-                .filter_map(|(key, block)| part(role.clone(), key, block, &results, known))
-                .collect()
-        };
-        let notice = match role {
-            Role::User => known.notices.get(mid).cloned(),
-            _ => None,
-        };
-        let (usage, generated_under) = match role {
-            Role::Assistant => (
-                usage(&row["message"]),
-                known.generated_under.get(mid).cloned(),
-            ),
-            _ => (None, None),
-        };
-        let mut entry = Entry::new(
+        if let Some(entry) = entry(
+            index,
+            row,
             first_ordinal + out.len() as u64,
-            mid,
-            role,
-            written_at,
-            parts,
-        );
-        if let Some(notice) = notice {
-            entry = entry.with_notice(notice);
+            known,
+            &results,
+        )? {
+            out.push(entry);
         }
-        if let Some(usage) = usage {
-            entry = entry.with_usage(usage);
-        }
-        if let Some(view) = generated_under {
-            entry = entry.with_generated_under(view);
-        }
-        out.push(entry);
     }
     Ok(out)
+}
+
+/// The `toolResult` rows of `rows`, by the id of the call each answers: where a call's
+/// tool part takes its result from.
+pub fn results(rows: &[Value]) -> HashMap<&str, &Value> {
+    rows.iter()
+        .filter(|row| journal::role(row) == Some("toolResult"))
+        .filter_map(|row| Some((row["message"]["toolCallId"].as_str()?, &row["message"])))
+        .collect()
+}
+
+/// Map `row`, the row at `index` of the rows being mapped, to the entry that takes
+/// ordinal `ordinal`; `None` for a row that is no entry. `results` are those rows'
+/// results ([`results`]). What it reads besides the row is what [`inputs`] lists, so an
+/// entry kept from an earlier mapping is reused only while those are unchanged
+/// (`super::session::mapped`): a fact read here must be listed there too.
+pub fn entry(
+    index: usize,
+    row: &Value,
+    ordinal: u64,
+    known: &Known,
+    results: &HashMap<&str, &Value>,
+) -> Result<Option<Entry>, Unreadable> {
+    let Some(host_role) = journal::role(row) else {
+        return Ok(None);
+    };
+    let mid = row["id"].as_str().ok_or_else(|| Unreadable {
+        message: format!("#{index}"),
+        reason: "row has no id",
+    })?;
+    let unreadable = |reason| Unreadable {
+        message: mid.to_owned(),
+        reason,
+    };
+    let role = match host_role {
+        "assistant" => Role::Assistant,
+        "system" => Role::System,
+        "user" | "toolResult" | "custom" | "branchSummary" | "bashExecution" => Role::User,
+        _ => return Err(unreadable("row has a role Pi doesn't send")),
+    };
+    let written_at = row["timestamp"]
+        .as_str()
+        .and_then(|stamp| async_nats::datetime::parse_rfc3339(stamp).ok())
+        .and_then(|stamp| u64::try_from(stamp.unix_timestamp_nanos().div_euclid(1_000_000)).ok())
+        .ok_or_else(|| unreadable("row has no readable timestamp"))?;
+    let parts = if host_role == "toolResult" {
+        Vec::new()
+    } else {
+        let blocks = journal::parts(row).map_err(|_| unreadable("row content is malformed"))?;
+        blocks
+            .iter()
+            .filter_map(|(key, block)| part(role.clone(), key, block, results, known))
+            .collect()
+    };
+    let notice = match role {
+        Role::User => known.notices.get(mid).cloned(),
+        _ => None,
+    };
+    let (usage, generated_under) = match role {
+        Role::Assistant => (
+            usage(&row["message"]),
+            known.generated_under.get(mid).cloned(),
+        ),
+        _ => (None, None),
+    };
+    let mut entry = Entry::new(ordinal, mid, role, written_at, parts);
+    if let Some(notice) = notice {
+        entry = entry.with_notice(notice);
+    }
+    if let Some(usage) = usage {
+        entry = entry.with_usage(usage);
+    }
+    if let Some(view) = generated_under {
+        entry = entry.with_generated_under(view);
+    }
+    Ok(Some(entry))
+}
+
+/// What mapping row `mid` to `entry` read besides the row: its notice origin and the
+/// view its reply was written under from `known`, and for each tool call, the sends
+/// delivered with its result and the result itself from `results`, under the ids
+/// [`part`] and [`tool`] read them by: a tool part's id is the call's result id, and its
+/// call id the key of its delivered sends.
+pub fn inputs<'a>(
+    mid: &str,
+    entry: Option<&Entry>,
+    known: &'a Known,
+    results: &HashMap<&str, &'a Value>,
+) -> InputsRef<'a> {
+    InputsRef {
+        notice: known.notices.get(mid),
+        generated_under: known.generated_under.get(mid),
+        calls: tool_parts(entry)
+            .map(|(id, call_id)| (known.delivered.get(call_id), results.get(id).copied()))
+            .collect(),
+    }
 }
 
 /// The part a content block is, or `None` for a text block stored empty: it carries

@@ -79,6 +79,12 @@ pub fn rendered_tokens(entries: &[Entry], view: Option<&View>, window: Option<&W
     else {
         return 0;
     };
+    plan_tokens(entries, &plan)
+}
+
+/// [`rendered_tokens`] of a request rendered from `plan`, a plan over `entries` under
+/// any plan version.
+pub fn plan_tokens(entries: &[Entry], plan: &HostPlan) -> u64 {
     let by_mid: BTreeMap<&str, &Entry> = entries
         .iter()
         .map(|entry| (entry.mid.as_str(), entry))
@@ -122,9 +128,21 @@ pub fn rendered_tokens(entries: &[Entry], view: Option<&View>, window: Option<&W
     u64::try_from(bytes / 4).unwrap_or(u64::MAX)
 }
 
-/// A value's size, JSON-encoded, in bytes.
+/// A value's size, JSON-encoded, in bytes: counted as it is written, without keeping the
+/// encoding.
 fn encoded<T: Serialize + ?Sized>(value: &T) -> usize {
-    serde_json::to_vec(value).map_or(0, |bytes| bytes.len())
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_or(0, |()| count.0)
 }
 
 /// The plan for `entries`, with `view` applied, or as they are when the session has no
@@ -147,11 +165,14 @@ pub fn host_plan(
             .map_err(|mid| ViewRefusal::UnknownMessage { mid })?,
         None => std::borrow::Cow::Borrowed(&[][..]),
     };
-    let items = match plan_at(plan_version, entries, &edits) {
-        Some(planned) => planned?.items,
-        // A version this library doesn't render, written by a newer build before a
-        // rollback: the library's own rules are the nearest it has.
-        None => plan(entries, &edits)?.items,
+    let items = {
+        let _span = super::session::timing::span("plan/library");
+        match plan_at(plan_version, entries, &edits) {
+            Some(planned) => planned?.items,
+            // A version this library doesn't render, written by a newer build before a
+            // rollback: the library's own rules are the nearest it has.
+            None => plan(entries, &edits)?.items,
+        }
     };
     let by_mid: BTreeMap<&str, &Entry> = entries
         .iter()
