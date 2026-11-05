@@ -25,11 +25,6 @@ path = "src/main.rs"
 name = "harness-native-fixture"
 path = "tests/support/native_fixture.rs"
 
-[[example]]
-name = "head-backup-cost"
-path = "examples/head-backup-cost.rs"
-required-features = ["test-support"]
-
 [dependencies]
 cortexkit-role-compaction = { workspace = true }
 cortexkit-tokens = { workspace = true }
