@@ -1,0 +1,5 @@
+{
+  "name": "spike-mod",
+  "version": "0.1.0",
+  "description": "Observes Claude Code's hooks and answers compaction for the Claude Code 2.1.318 spike."
+}
