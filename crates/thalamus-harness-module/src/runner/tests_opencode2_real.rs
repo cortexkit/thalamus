@@ -2408,6 +2408,124 @@ async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_message
         );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
+
+    // A head moved in from another OpenCode brings that OpenCode's compaction marker with
+    // it, older than its first view's cut. Here this session's rows, marker included, are
+    // imported as a new session, which then gets a moved first view cutting through its
+    // newest message. OpenCode starts its requests at the imported marker, which is older
+    // than the window after that cut: no rows below it need restoring, and the turn
+    // renders from the moved view.
+    // A session started by a send has an OpenCode id derived from its launch.
+    let native = handle.native_id.0.clone();
+    let listed = server_api(
+        &rig,
+        "GET",
+        &format!("/api/session/{native}/message?order=asc&limit=100"),
+        None,
+    );
+    let rows = listed["data"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| panic!("{listed}"));
+    assert!(
+        rows.iter().any(|row| row["type"] == "compaction"),
+        "{rows:?}"
+    );
+    let moved_id = "ses_markermoved";
+    let mut copied = Value::Array(rows.clone());
+    replace_strings(&mut copied, &native, moved_id);
+    // Message ids are unique across the server: the copies get their own, of the same
+    // length.
+    for row in &rows {
+        let old = row["id"].as_str().unwrap();
+        replace_strings(&mut copied, old, &format!("{}MV", &old[..old.len() - 2]));
+    }
+    let mut info = server_api(
+        &rig,
+        "POST",
+        "/api/session",
+        Some(&json!({"location": {"directory": rig.root.join(format!("project-{moved_id}"))}})),
+    )["data"]
+        .clone();
+    info["id"] = json!(moved_id);
+    let imported = server_api(
+        &rig,
+        "POST",
+        "/api/experimental/session/import",
+        Some(&json!({"info": info, "messages": copied})),
+    );
+    assert_eq!(imported["data"]["id"], json!(moved_id), "{imported}");
+    let moved_binding = rig.binding(moved_id);
+    let started = rig
+        .call(
+            &moved_binding,
+            "harness.host_start",
+            json!({"send_id": "moved-start", "plan": managed, "model": model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    rig.call(
+        &moved_binding,
+        "session.adopt",
+        json!({"send_id": "moved-adopt", "plan": managed}),
+    )
+    .await;
+    let newest = copied
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|row| row["type"] == "assistant")
+        .and_then(|row| row["id"].as_str())
+        .unwrap()
+        .to_owned();
+    let moved_view = View::seal(
+        1,
+        vec![
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec!["MOVED_SUMMARY of the moved history.".into()],
+                    ),
+                },
+            ),
+            Edit::new(1, EditOp::Cut { through: newest }),
+        ],
+    );
+    let folder = rig.root.join("moved-views");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join(format!("{moved_id}.json")),
+        serde_json::to_vec(&json!({"view": moved_view, "tag_checkpoint": 100})).unwrap(),
+    )
+    .unwrap();
+    super::test_providers::attach_with_moved_views(&rig.runner, &rig.store, &mc, Some(folder));
+    let status = rig
+        .turn(
+            &moved_binding,
+            json!({"prompt": "First moved turn.", "send_id": "moved-1"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let request = rig
+        .captures()
+        .into_iter()
+        .rfind(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("First moved turn.")
+        })
+        .expect("the moved session's request");
+    let request = request["body"]["messages"].to_string();
+    assert!(request.contains("MOVED_SUMMARY"), "{request}");
+    assert!(
+        !request.contains("Fourth turn."),
+        "moved history reached the model past the cut: {request}"
+    );
     rig.running.shutdown().await;
 }
 
@@ -3205,6 +3323,17 @@ async fn real_opencode2_foreign_agent_is_refused_then_replaced() {
     assert_eq!(inbox["data"], json!([]), "the refused prompt was withdrawn");
     assert_eq!(rig.captures().len(), requests, "no model request was made");
 
+    // Refused again, and the module restarts at once: the prompt sits in the inbox while
+    // the runner is down, and the restart's recovery withdraws it before counting the
+    // send as not sent.
+    let again = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "Refused again.", "send_id": "again"}),
+        )
+        .await;
+    assert!(!again["run_id"].is_null(), "{again}");
     rig.restart().await;
     let status = rig
         .turn(
@@ -3213,6 +3342,8 @@ async fn real_opencode2_foreign_agent_is_refused_then_replaced() {
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
+    let inbox = server_api(&rig, "GET", &format!("/api/session/{id}/inbox"), None);
+    assert_eq!(inbox["data"], json!([]), "{inbox}");
     let prompts: Vec<String> = rig
         .captures()
         .iter()
@@ -3220,8 +3351,10 @@ async fn real_opencode2_foreign_agent_is_refused_then_replaced() {
         .map(|request| request.to_string())
         .collect();
     assert!(
-        prompts.iter().all(|request| !request.contains("Refused.")),
-        "the withdrawn prompt never reached the model"
+        prompts
+            .iter()
+            .all(|request| !request.contains("Refused.") && !request.contains("Refused again.")),
+        "no withdrawn prompt reached the model"
     );
     rig.running.shutdown().await;
 }

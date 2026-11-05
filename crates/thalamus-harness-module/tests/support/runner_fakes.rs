@@ -383,6 +383,11 @@ pub const RESIZED_IMAGE: &[u8] = b"resized image";
 /// test answers it with [`FakeHost::answer`]; a steer lands at once; a queued prompt
 /// waits in the ledger while a turn runs.
 pub struct FakeHost {
+    /// Handed prompts the host holds to run later without having stored them, as OpenCode
+    /// 2 parks prompts in a session's inbox; `withdraw_unstored` removes them.
+    pub parked: Mutex<BTreeSet<String>>,
+    /// While set, `withdraw_unstored` fails as a host that can't be asked would.
+    pub fail_withdraw: Mutex<bool>,
     pub private_root: Mutex<Option<std::path::PathBuf>>,
     pub held: Mutex<Vec<cortexkit_role_llm_runner::run::HeldCall>>,
     pub files: Mutex<Option<Arc<dyn thalamus_harness_opencode::runner::PromptFiles>>>,
@@ -473,6 +478,8 @@ pub struct FakeHost {
 impl FakeHost {
     pub fn new(ledger: SharedLedger, provider: Option<Arc<FakeProvider>>) -> Arc<Self> {
         Arc::new(Self {
+            parked: Mutex::new(BTreeSet::new()),
+            fail_withdraw: Mutex::new(false),
             private_root: Mutex::new(None),
             held: Mutex::new(Vec::new()),
             files: Mutex::new(None),
@@ -1030,6 +1037,19 @@ impl Host for FakeHost {
                 .collect(),
             from > 0,
         ))
+    }
+
+    async fn withdraw_unstored(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        message: &str,
+    ) -> Result<(), super::hm::Error> {
+        if *self.fail_withdraw.lock().unwrap() {
+            return Err("the host could not be asked".into());
+        }
+        self.parked.lock().unwrap().remove(message);
+        Ok(())
     }
 
     async fn message(

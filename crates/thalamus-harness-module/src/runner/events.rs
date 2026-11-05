@@ -1614,7 +1614,30 @@ impl Runner {
                                 .clone(),
                         },
                     })
-                } else if (state == host::HostState::Ended || recovering) && absent {
+                } else if (state == host::HostState::Ended || recovering)
+                    && absent
+                    // A host that still holds the prompt to run later (OpenCode 2's inbox)
+                    // withdraws it first, so a send recorded as not sent never runs after
+                    // all. Until it can, the send stays unresolved.
+                    && self
+                        .session_io_host(
+                            session_ref,
+                            guard,
+                            self.host_for(&session)?.withdraw_unstored(
+                                &session.key,
+                                &host.id,
+                                &receipt
+                                    .host_metadata
+                                    .as_ref()
+                                    .expect("an absent message was looked up by id")
+                                    .message_id
+                                    .0,
+                            ),
+                        )
+                        .await?
+                        .inspect_err(|error| tracing::warn!(target: "runner", session = %session.session, %error, "a handed prompt the host never stored could not be withdrawn; its send stays unresolved"))
+                        .is_ok()
+                {
                     Some(ReceiptState::NotSent {
                         reason: NotSentReason::HostExitedBeforeLanding,
                     })

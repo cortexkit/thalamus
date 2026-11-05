@@ -127,6 +127,17 @@ pub(crate) fn attach_to_runner(
     store: &Arc<cortexkit_store::SqliteStore>,
     mc: &Arc<Mc>,
 ) {
+    attach_with_moved_views(runner, store, mc, None);
+}
+
+/// [`attach_to_runner`], with moved sessions' first views waiting in `moved_views`, as
+/// `install-moved-view` leaves them.
+pub(crate) fn attach_with_moved_views(
+    runner: &Arc<Runner>,
+    store: &Arc<cortexkit_store::SqliteStore>,
+    mc: &Arc<Mc>,
+    moved_views: Option<std::path::PathBuf>,
+) {
     let routes = Arc::new(McRoutes(mc.clone()));
     runner.set_compaction(Arc::new(Compacting {
         sessions: crate::neutral::session::Compaction::new(
@@ -136,6 +147,6 @@ pub(crate) fn attach_to_runner(
         modules: routes,
         last_requests: Default::default(),
         notices: Default::default(),
-        moved_views: None,
+        moved_views,
     }));
 }

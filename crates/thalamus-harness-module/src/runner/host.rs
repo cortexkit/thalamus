@@ -212,6 +212,19 @@ pub trait Host: Send + Sync {
     ) -> Option<Value> {
         None
     }
+    /// Make sure a prompt handed over as `message` and never stored can't run later. A host
+    /// that holds handed prompts until it runs them (OpenCode 2 parks them in the session's
+    /// inbox) withdraws it here. `Ok` once nothing of it is left to run; an error when the
+    /// host couldn't be asked, so it may still run. A host that holds nothing it hasn't
+    /// stored has nothing to withdraw.
+    async fn withdraw_unstored(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _message: &str,
+    ) -> Result<(), crate::Error> {
+        Ok(())
+    }
     /// Move a live host to a newer epoch of its session's scope. Hosts that open no
     /// routes of their own under the scope ignore it.
     async fn rescope(&self, _key: &str, _session: &SessionId, _scope: &SessionScope) {}

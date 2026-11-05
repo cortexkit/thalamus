@@ -987,6 +987,38 @@ impl Host for Opencode2Host {
         Some(crate::runner::read::opencode2_error(&last["error"]))
     }
 
+    async fn withdraw_unstored(
+        &self,
+        key: &str,
+        session: &SessionId,
+        message: &str,
+    ) -> Result<(), crate::Error> {
+        self.session(key)
+            .filter(|attached| attached == session)
+            .ok_or("session_not_held")?;
+        let client = self.client().await.map_err(|error| error.to_string())?;
+        let inbox = client
+            .request("GET", &format!("/api/session/{}/inbox", session.0), None)
+            .await?
+            .ok_or("session_gone")?;
+        let parked = inbox
+            .as_array()
+            .ok_or("inbox list unreadable")?
+            .iter()
+            .any(|item| item["id"] == message);
+        if parked {
+            client
+                .request(
+                    "DELETE",
+                    &format!("/api/session/{}/inbox/{message}", session.0),
+                    None,
+                )
+                .await?;
+            tracing::info!(target: "opencode2", session = %session.0, %message, "withdrew a handed prompt the server never ran");
+        }
+        Ok(())
+    }
+
     /// The model on the session's record, which a person's pick in an attached terminal
     /// changes as the runner's own switches do. OpenCode records a model chosen without a
     /// variant as variant `default`, and compares models treating the two alike, so

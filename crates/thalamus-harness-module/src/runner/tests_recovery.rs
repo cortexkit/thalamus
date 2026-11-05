@@ -40,6 +40,59 @@ async fn startup_reconciles_uncertain_handoffs_against_native_history() {
     }
 }
 
+/// A prompt handed over before a restart and never stored may still be held by the host
+/// to run later, as OpenCode 2 parks prompts in a session's inbox. Recovery asks the host
+/// to withdraw it before counting the send as not sent, so it never runs after all; while
+/// the host can't be asked, the send stays unresolved.
+#[tokio::test]
+async fn recovery_withdraws_an_unstored_prompt_the_host_still_holds() {
+    let mut f = fixture();
+    *f.host.defer_next_landing.lock().unwrap() = true;
+    *f.host.defer_next_user_write.lock().unwrap() = true;
+    f.call(&owner(), "session.send", send("parked", "handoff"))
+        .await
+        .unwrap();
+    let key = owner().session_ref().unwrap();
+    let receipt = |f: &Fixture| {
+        let sends: Vec<SendRecord> = f.runner.store.read(&key, |tx| tx.sends()).unwrap();
+        f.ledger
+            .lock()
+            .unwrap()
+            .record(&thalamus_harness::contract::DeliveryId(
+                sends[0].delivery_id.clone(),
+            ))
+            .unwrap()
+            .unwrap()
+    };
+    let message = receipt(&f).host_metadata.unwrap().message_id.0;
+    f.host.parked.lock().unwrap().insert(message.clone());
+    *f.host.fail_withdraw.lock().unwrap() = true;
+    forget_hosts(&f.host);
+    f.restart();
+    let _ = f.runner.recover().await;
+    assert_eq!(
+        receipt(&f).state,
+        thalamus_harness::ledger::ReceiptState::OutcomeUnknown,
+        "a prompt the host may still run is not counted as not sent"
+    );
+    assert!(f.host.parked.lock().unwrap().contains(&message));
+
+    *f.host.fail_withdraw.lock().unwrap() = false;
+    forget_hosts(&f.host);
+    f.restart();
+    f.runner.recover().await.unwrap();
+    assert!(
+        f.host.parked.lock().unwrap().is_empty(),
+        "the held prompt was withdrawn"
+    );
+    assert!(matches!(
+        receipt(&f).state,
+        thalamus_harness::ledger::ReceiptState::NotSent { .. }
+    ));
+    let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
+    assert_eq!(runs[0].state, "interrupted");
+}
+
 #[tokio::test]
 async fn admitted_and_send_recorded_sends_are_recovered() {
     for point in ["Admitted", "SendRecorded", "PlanStale"] {

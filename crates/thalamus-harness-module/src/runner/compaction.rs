@@ -737,11 +737,18 @@ impl Runner {
             .map_err(unavailable)?;
         // The window starts after the applied view's cut, so the rows below the marker it
         // keeps start at the window's start, or after a newer cut inside it.
-        let (rows, _, _) = self.compaction_transcript(session_ref, &session).await?;
-        let end = rows
-            .iter()
-            .position(|row| row["id"] == marker)
-            .ok_or_else(|| unavailable("the marker isn't in the session's transcript"))?;
+        let (rows, _, base) = self.compaction_transcript(session_ref, &session).await?;
+        let Some(end) = rows.iter().position(|row| row["id"] == marker) else {
+            // A marker older than the window, such as one a moved-in session brought with
+            // it from before its first view's cut: every row the window holds comes after
+            // it, so none below it needs restoring.
+            if let Some(base) = &base {
+                if self.older_than(&session, marker, &base.through).await? {
+                    return Ok(Vec::new());
+                }
+            }
+            return Err(unavailable("the marker isn't in the session's transcript"));
+        };
         let start = match cut {
             Some(through) => rows[..end]
                 .iter()
@@ -750,6 +757,37 @@ impl Runner {
             None => 0,
         };
         Ok(rows[start..end].to_vec())
+    }
+
+    /// Whether host message `marker` was written no later than message `through`, by the
+    /// creation times the host recorded for both. False when either can't be read.
+    async fn older_than(
+        &self,
+        session: &SessionRecord,
+        marker: &str,
+        through: &str,
+    ) -> Result<bool, Refusal> {
+        let Some(handle) = &session.host else {
+            return Ok(false);
+        };
+        let host = self.host_for(session).map_err(Refusal::from)?;
+        let created = |raw: Option<Box<serde_json::value::RawValue>>| {
+            raw.and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+                .and_then(|row| row["time"]["created"].as_u64())
+        };
+        let marker = created(
+            host.message(&session.key, &handle.id, marker)
+                .await
+                .ok()
+                .flatten(),
+        );
+        let through = created(
+            host.message(&session.key, &handle.id, through)
+                .await
+                .ok()
+                .flatten(),
+        );
+        Ok(matches!((marker, through), (Some(marker), Some(through)) if marker <= through))
     }
 
     /// The part numbers the session's next model request shows, for a send's `part_tag`
