@@ -1118,6 +1118,25 @@ impl Runner {
         method: &str,
         params: Value,
     ) -> Result<Value, Refusal> {
+        let started = std::time::Instant::now();
+        let answer = self.compaction_answer(binding, method, params).await?;
+        if method == cortexkit_role_compaction::ops::SESSION_ENTRIES {
+            let session = binding.session_ref().unwrap_or_default();
+            let entries = answer["entries"].as_array().map_or(0, Vec::len);
+            tracing::info!(target: "compaction", session = %session,
+                elapsed_ms = crate::logging::elapsed_ms(started), entries,
+                "session.entries page served");
+        }
+        Ok(answer)
+    }
+
+    /// [`Self::compaction_serve`]'s answer.
+    async fn compaction_answer(
+        &self,
+        binding: &Binding,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Refusal> {
         let caller = match binding.attested() {
             Some(Principal::Reserved { module_id }) => module_id.clone(),
             _ => return Err(not_permitted("provider_mismatch")),

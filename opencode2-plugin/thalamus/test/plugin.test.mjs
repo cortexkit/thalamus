@@ -339,6 +339,28 @@ test("a request carries the module's rides after their calls' results", async ()
   assert.equal(endpoint.calls.find((c) => c.path === "/oc2/surface").body.step, true);
 });
 
+test("each rendered request reports its timing once, after the hook returns and without waiting on the report", async () => {
+  let clock = 1_000;
+  const endpoint = module({
+    // The module's answer takes 30 ms, a wait on the compaction provider included.
+    "/oc2/surface": (body) => { if (body.step) clock += 30; return { ...plan, view_version: 4 }; },
+    // A report the module never answers.
+    "/oc2/step/rendered": () => new Promise(() => {}),
+    "/oc2/step/refused": {},
+  });
+  const thalamus = createThalamus({ call: endpoint.call, now: () => clock });
+  const event = { sessionID: "ses_1", tools: { board: {} }, messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "yes" }] };
+  await thalamus.context(context(), event);
+  const reports = () => endpoint.calls.filter((c) => c.path === "/oc2/step/rendered").map((c) => c.body);
+  assert.deepEqual(reports(), [], "the report goes out after the hook has returned");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(reports(), [{ session_id: "ses_1", elapsed_ms: 30, wait_ms: 30, entries: 2, view_version: 4, cached: false }]);
+  // A request the plugin refuses isn't a rendered request: it reports no timing.
+  await assert.rejects(thalamus.context(context(), { sessionID: "ses_1", tools: {} }));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(reports().length, 1);
+});
+
 
 test("a tool call still running in the module is asked for again until it settles, and is stopped by its key", async () => {
   const ctx = context();

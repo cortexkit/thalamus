@@ -218,6 +218,8 @@ export function createHeadConnector({
     step: (payload, deadline) => routePath("/pi/step", payload, deadline),
     // A model request the extension refused; the run ends with the reason.
     stepRefused: (payload) => routePath("/pi/step/refused", payload),
+    // How long a model request's render took, for the module's log.
+    stepRendered: (payload) => routePath("/pi/step/rendered", payload),
     // The text, checkpoint and cut of the compaction marker the module asked Pi to write.
     marker: (payload) => routePath("/pi/marker", payload),
     // A fresh open of the same session. The module keeps the session credential,

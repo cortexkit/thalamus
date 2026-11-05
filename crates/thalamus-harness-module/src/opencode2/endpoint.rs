@@ -12,6 +12,8 @@
 //!   plugin asks again with `wait`.
 //! - `/oc2/pre_user`: typed text through the session's pre-user hooks.
 //! - `/oc2/routing`: the account routing chose for the session's active run.
+//! - `/oc2/step/rendered`: how long a model request's render took, logged once per
+//!   request.
 use super::Opencode2Host;
 use crate::bridge::shim_v4::{self, Transport};
 use crate::runner::Runner;
@@ -31,6 +33,9 @@ pub const ROUTING: &str = "/oc2/routing";
 pub const MARKER: &str = "/oc2/marker";
 pub const ROWS: &str = "/oc2/rows";
 pub const STEP_REFUSED: &str = "/oc2/step/refused";
+/// A model request's render, as the plugin timed it: reported after the request went
+/// out, so it never holds the request up.
+pub const STEP_RENDERED: &str = "/oc2/step/rendered";
 
 pub struct Endpoint {
     runner: Arc<Runner>,
@@ -127,6 +132,7 @@ impl Endpoint {
                 | MARKER
                 | ROWS
                 | STEP_REFUSED
+                | STEP_RENDERED
         ) {
             return (StatusCode::NOT_FOUND, json!({"error": "unknown_route"}));
         }
@@ -342,6 +348,10 @@ impl Endpoint {
                 tracing::warn!(target: "opencode2", session = %reference, %reason, %detail,
                     "the plugin refused a model request; its run ends with the reason");
                 self.runner.refuse_step(reference, reason);
+                Ok(json!({}))
+            }
+            STEP_RENDERED => {
+                crate::logging::step_render(session, &value)?;
                 Ok(json!({}))
             }
             ROWS => {

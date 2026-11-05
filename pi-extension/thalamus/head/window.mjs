@@ -193,8 +193,11 @@ export function createWindow({ client, initial, persist = () => {}, queueOptions
   return {
     context: (_event, manager) => handoff(manager, true),
     // The request's messages from the module's answer, or undefined when it goes out as
-    // Pi built it; see head/step.mjs.
-    render: (event, manager) => renderer?.render(event, manager),
+    // Pi built it; see head/step.mjs. `timing` gets how long the render waited on the
+    // module and the view it rendered from.
+    render: (event, manager, timing) => renderer?.render(event, manager, timing),
+    // A rendered request's timing, reported to the module without waiting on it.
+    rendered: (report) => renderer?.rendered(report),
     turnEnd: (_event, manager) => handoff(manager, false),
     branchChanged() { branchChanged = true; },
     parentMid,
@@ -206,7 +209,7 @@ export function createWindow({ client, initial, persist = () => {}, queueOptions
 // head.session(id) admits only attached sessions. The caller supplies a factory
 // that binds the opened connection to a shared-queue client; the transport
 // adapter owns those routes. Unattached sessions remain entirely unmanaged.
-export function registerWindow(pi, { head, create, onError = () => {} }) {
+export function registerWindow(pi, { head, create, onError = () => {}, now = Date.now }) {
   const windows = new Map();
   function active(ctx) {
     const sessionID = ctx.sessionManager.getSessionId();
@@ -224,9 +227,22 @@ export function registerWindow(pi, { head, create, onError = () => {} }) {
   // empty list keeps history out of it should the abort come too late. The person sees
   // the refusal's fixed code, never an error's text.
   // A step of a session that doesn't compact stays synchronous: it never waits.
+  // Each request's render is timed from the handler's entry to its return, and reported
+  // once the request is rendered, never awaited, so the report holds no request up.
   pi.on("context", (event, ctx) => {
     const window = active(ctx);
     if (!window) return undefined;
+    const started = now();
+    const timing = { wait_ms: 0, view_version: null };
+    const report = (messages) => {
+      window.rendered?.({
+        elapsed_ms: now() - started, wait_ms: timing.wait_ms,
+        entries: (messages ?? event?.messages ?? []).length,
+        // The renderer renders each request afresh; it never reuses an earlier one.
+        view_version: timing.view_version, cached: false,
+      });
+      return messages ? { messages } : undefined;
+    };
     const refuse = (error) => {
       onError(error);
       ctx.abort();
@@ -237,12 +253,12 @@ export function registerWindow(pi, { head, create, onError = () => {} }) {
     let rendered;
     try {
       window.context(event, ctx.sessionManager);
-      rendered = window.render(event, ctx.sessionManager);
+      rendered = window.render(event, ctx.sessionManager, timing);
     } catch (error) {
       return refuse(error);
     }
-    if (rendered === undefined) return undefined;
-    return rendered.then((messages) => (messages ? { messages } : undefined), refuse);
+    if (rendered === undefined) return report(undefined);
+    return rendered.then(report, refuse);
   });
   pi.on("turn_end", (event, ctx) => { active(ctx)?.turnEnd(event, ctx.sessionManager); });
   pi.on("session_tree", (_event, ctx) => { active(ctx)?.branchChanged(); });

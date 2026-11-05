@@ -621,7 +621,11 @@ impl Compaction {
                 self.save(session_ref, &mut stored)?;
                 notice
             };
+            let started = std::time::Instant::now();
             let answer = provider::notice(route, &notice).await;
+            tracing::info!(target: "compaction", session = session_ref,
+                elapsed_ms = crate::logging::elapsed_ms(started), answered = answer.is_some(),
+                "compaction notice round trip");
             let after = {
                 let _guard = self.lock(session_ref).lock_owned().await;
                 let mut stored = self.load(session_ref)?;
@@ -724,7 +728,12 @@ impl Compaction {
                 if let Some(tokens) = ride.request_tokens {
                     request = request.with_request_tokens(tokens);
                 }
-                Some(provider::ride(route, &request).await)
+                let started = std::time::Instant::now();
+                let outcome = provider::ride(route, &request).await;
+                tracing::info!(target: "compaction", session = session_ref,
+                    elapsed_ms = crate::logging::elapsed_ms(started),
+                    with_view = outcome.view.is_some(), "compaction ride round trip");
+                Some(outcome)
             }
             None => None,
         };

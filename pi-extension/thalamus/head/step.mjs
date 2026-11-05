@@ -177,14 +177,19 @@ export function withRides(messages, items) {
 export function createStep({ queue, connection, helpers, clean = libraryClean, now = Date.now,
   deadlineMs = STEP_DEADLINE_MS }) {
   let asking = true;
-  async function step(event, manager) {
+  // `timing` gets how long the request waited on the module's answer, which includes any
+  // wait on the session's compaction provider, and the version of the view it renders.
+  async function step(event, manager, timing) {
     const deadline = now() + deadlineMs;
     try {
       // The module maps the session from Pi's journal; the entries it records as the
       // session's must be there first.
       await within(queue.idle(), deadline, now);
+      const asked = now();
       const answer = await within(
         connection.step({ at_ms: now() }, Math.max(1, deadline - now())), deadline, now);
+      timing.wait_ms = now() - asked;
+      timing.view_version = Number.isSafeInteger(answer?.view_version) ? answer.view_version : null;
       if (typeof answer?.refused === "string") {
         throw Object.assign(failure(answer.refused), { fromModule: true });
       }
@@ -207,8 +212,16 @@ export function createStep({ queue, connection, helpers, clean = libraryClean, n
     }
   }
   return {
-    render(event, manager) {
-      return asking ? step(event, manager) : undefined;
+    render(event, manager, timing = {}) {
+      return asking ? step(event, manager, timing) : undefined;
+    },
+    // A rendered request's timing, for the module's log. Sent after the context handler
+    // has returned and never awaited, so it adds no wait to any request; a report that
+    // fails is dropped.
+    rendered(report) {
+      setTimeout(() => {
+        Promise.resolve().then(() => connection.stepRendered(report)).catch(() => {});
+      }, 0);
     },
   };
 }

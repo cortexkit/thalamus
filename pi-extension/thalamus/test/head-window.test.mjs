@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createWindow, registerWindow } from "../head/window.mjs";
+import { createStep } from "../head/step.mjs";
 import { FakeSessionManager, fakePi, message } from "./fake-pi.mjs";
 
 function chain(size) {
@@ -274,4 +275,27 @@ test("hook_registrar_leaves_unattached_sessions_alone_and_closes_on_shutdown", a
   assert.strictEqual(registration.window("pi-session"), r.window);
   await pi.emit("session_shutdown", {}, ctx);
   assert.equal(registration.window("pi-session"), undefined);
+});
+
+test("each rendered request reports its timing once, and the request never waits on the report", async (t) => {
+  let clock = 100;
+  const sent = [];
+  const connection = {
+    // The module's answer takes 30 ms, a wait on the compaction provider included.
+    step: async () => { clock += 30; return { per_request: true, view_version: null }; },
+    stepRefused: async () => ({}),
+    // A report the module never answers.
+    stepRendered: (report) => { sent.push(report); return new Promise(() => {}); },
+  };
+  const r = rig(t, chain(3), { step: (queue) => createStep({ queue, connection, helpers: { toMessages: () => [] },
+    clean: async () => (text) => text, now: () => clock }) });
+  const pi = fakePi();
+  registerWindow(pi, { head: { session: () => ({ connection, initial: {} }) }, create: () => r.window, now: () => clock });
+  const ctx = { sessionManager: r.manager, abort() {} };
+  const messages = [{ role: "user", content: "hi" }, { role: "assistant", content: [{ type: "text", text: "yes" }] }];
+  // With no plan and no rides, the request goes out as Pi built it.
+  assert.deepEqual(await pi.emit("context", { messages }, ctx), [undefined]);
+  assert.deepEqual(sent, [], "the report goes out after the handler has returned");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(sent, [{ elapsed_ms: 30, wait_ms: 30, entries: 2, view_version: null, cached: false }]);
 });

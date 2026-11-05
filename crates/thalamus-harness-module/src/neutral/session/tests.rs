@@ -237,6 +237,48 @@ fn replace_read_output(version: u64, entries: &[Entry]) -> View {
     )
 }
 
+/// Each round trip to the provider logs one line with the session and how long the
+/// provider took: a ride asked before a step that wouldn't fit, and a notice of a write,
+/// each saying whether it was answered.
+#[tokio::test]
+async fn each_ride_and_notice_round_trip_logs_one_line() {
+    let (lines, _guard) = crate::logging::tests::Lines::of(&[
+        "compaction notice round trip",
+        "compaction ride round trip",
+    ]);
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.ride", vec![json!({"answer": "nothing"})])
+        .answer("compaction.notice", vec![json!({"answer": "received"})]);
+    let model = opus();
+    let mut before = warm(&model);
+    before.request_tokens = 170_000;
+    compaction
+        .before_step("s1", &facts(), &provider, &before, &entries(), None)
+        .await
+        .unwrap();
+    compaction
+        .wrote("s1", &facts(), &provider, &entries(), None, 600_100)
+        .await
+        .unwrap();
+    assert_eq!(provider.calls("compaction.ride").len(), 1);
+    assert_eq!(provider.calls("compaction.notice").len(), 1);
+    let logged = lines.taken();
+    let messages: Vec<&str> = logged.iter().map(|line| line.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        ["compaction ride round trip", "compaction notice round trip"]
+    );
+    for line in &logged {
+        assert_eq!(line.target, "compaction");
+        assert_eq!(line.fields["session"], "s1");
+        assert!(line.fields["elapsed_ms"].parse::<u64>().is_ok(), "{line:?}");
+    }
+    assert_eq!(logged[0].fields["with_view"], "false");
+    assert_eq!(logged[1].fields["answered"], "true");
+}
+
 /// A view a build before plan versions were recorded applied keeps rendering its rides as
 /// that build rendered them, at plan version 2: the send riding a result it replaced
 /// still follows it, so the request's bytes and the prompt cache holding them stay. The
