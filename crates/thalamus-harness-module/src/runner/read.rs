@@ -1028,6 +1028,11 @@ impl Runner {
         };
         let mut picked: Vec<(usize, String)> = Vec::new();
         let mut bytes = 0;
+        // The bodies of the page's entries, read from the harness in one batch before the
+        // loop below (`prefetch`); an entry the batch didn't cover is read on its own.
+        let prefetched: std::cell::RefCell<
+            std::collections::HashMap<usize, super::store::entries::Entry>,
+        > = Default::default();
         let fetch = |index: usize| -> Result<super::store::entries::Entry, Refusal> {
             let size = self
                 .store
@@ -1064,15 +1069,17 @@ impl Runner {
                     ));
                 }
             }
+            if let Some(entry) = prefetched.borrow_mut().remove(&index) {
+                return Ok(entry);
+            }
             self.store
-                .snapshot(session_ref, |tx| {
-                    tx.entry_page(
-                        &session.lineage,
-                        super::store::entries::PageFrom::Range(index as u64),
-                        1,
-                        super::store::entries::MAX_ENTRY_BYTES,
-                    )
-                })?
+                .entry_page_unlocked(
+                    session_ref,
+                    &session.lineage,
+                    super::store::entries::PageFrom::Range(index as u64),
+                    1,
+                    super::store::entries::MAX_ENTRY_BYTES,
+                )?
                 .entries
                 .into_iter()
                 .next()
@@ -1087,6 +1094,46 @@ impl Runner {
                 limit.saturating_add(1),
             )
         })?;
+        if media != MediaMode::Descriptors {
+            // The entries this page can take, by their stored sizes: up to the limit, and
+            // while their sizes fit the byte cap (the first always counts, as below). An
+            // entry's served form is a little larger than its stored body, so the loop
+            // may stop before the batch's end; it reads an entry past the batch on its
+            // own. An entry too large for a frame ends the batch: the loop handles it.
+            let sizes = self.store.snapshot(session_ref, |tx| {
+                ordinals
+                    .iter()
+                    .take(limit)
+                    .map(|&ordinal| Ok((ordinal, tx.entry_size(&session.lineage, ordinal)?)))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })?;
+            let mut planned = Vec::new();
+            let mut total = 0usize;
+            for (ordinal, size) in sizes {
+                let Some(size) = size else { break };
+                if size as u64 + FRAME_HEADER > FRAME_LIMIT
+                    || (!planned.is_empty() && total + size > cap)
+                {
+                    break;
+                }
+                planned.push(ordinal);
+                total += size;
+            }
+            if let (Some(&low), Some(&high)) = (planned.iter().min(), planned.iter().max()) {
+                let page = self.store.entry_page_unlocked(
+                    session_ref,
+                    &session.lineage,
+                    super::store::entries::PageFrom::Range(low),
+                    (high - low + 1) as usize,
+                    super::store::entries::MAX_ENTRY_BYTES,
+                )?;
+                prefetched.borrow_mut().extend(
+                    page.entries
+                        .into_iter()
+                        .map(|entry| (entry.ordinal as usize, entry)),
+                );
+            }
+        }
         let produce = |index: usize| -> Result<String, Refusal> {
             match media {
                 MediaMode::Descriptors => self.described(

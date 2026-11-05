@@ -1838,6 +1838,23 @@ async fn real_opencode2_replay_reads_tool_calls_by_page() {
         "{pages} pages read message bodies {} times",
         after.1 - before.1
     );
+    // An ordinary read of the session's messages reads their bodies from OpenCode once
+    // for the page, not once per message.
+    let reads = counts().1;
+    let page = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await;
+    let served = page["messages"].as_array().map_or(0, Vec::len);
+    assert!(served >= 12, "{page}");
+    assert!(
+        counts().1 - reads <= 2,
+        "a {served}-message page read bodies {} times",
+        counts().1 - reads
+    );
     rig.running.shutdown().await;
 }
 

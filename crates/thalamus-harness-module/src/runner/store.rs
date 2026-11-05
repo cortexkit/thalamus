@@ -948,6 +948,26 @@ impl Store {
     ) -> Result<T, Error> {
         self.transact(session_ref, f)
     }
+    /// [`Tx::entry_page`], reading the bodies the runner doesn't hold back from the
+    /// harness only after the store's connection is released: that read can be a slow
+    /// HTTP request, and every session's store work waits while the connection is held.
+    pub(crate) fn entry_page_unlocked(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        from: entries::PageFrom<'_>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<entries::Page, Error> {
+        let (mut page, read) = self.snapshot(session_ref, |tx| {
+            let mut page = tx.entry_page_index(lineage, from, limit, max_bytes)?;
+            let read = tx.body_read(&mut page.entries)?;
+            Ok((page, read))
+        })?;
+        page.entries =
+            entries::fill_bodies(page.entries, read).map_err(|error| Box::new(error) as Error)?;
+        Ok(page)
+    }
     /// Read a consistent snapshot without reserving a write lock or publishing events.
     pub fn snapshot<T>(
         &self,

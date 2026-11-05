@@ -251,13 +251,85 @@ pub(super) fn extract(row: &Row<'_>) -> rusqlite::Result<Entry> {
     })
 }
 
+/// What reading entries' bodies back from the harness needs from the store: the
+/// session's reader and whether its replies are served cleaned. Taken under a
+/// transaction ([`Tx::body_read`]); [`fill_bodies`] then reads the bodies, which can
+/// mean a slow HTTP request, after the store's connection is released.
+pub(crate) struct BodyRead {
+    session_ref: String,
+    reader: std::sync::Arc<dyn super::harness_content::HarnessContent>,
+    cleans: bool,
+}
+
+/// Fill in each entry's body the runner doesn't hold from the harness's store, in one
+/// read, and check every one against the digest taken at intake. A message the store no
+/// longer holds, or whose served form changed, is refused by name. `read` is `None`
+/// when no entry lacks its body.
+pub(crate) fn fill_bodies(
+    mut entries: Vec<Entry>,
+    read: Option<BodyRead>,
+) -> rusqlite::Result<Vec<Entry>> {
+    let Some(read) = read else {
+        return Ok(entries);
+    };
+    let wanted: Vec<usize> = (0..entries.len())
+        .filter(|&i| entries[i].raw.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return Ok(entries);
+    }
+    let mids: Vec<&str> = wanted.iter().map(|&i| entries[i].mid.as_str()).collect();
+    #[cfg(test)]
+    {
+        *super::HOST_BODY_READS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(read.session_ref.clone())
+            .or_default() += 1;
+    }
+    let mut found = read
+        .reader
+        .messages(&mids)
+        .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
+    for index in wanted {
+        let entry = &mut entries[index];
+        let stored = found.remove(&entry.mid).ok_or_else(|| {
+            tracing::warn!(target: "runner", session = %read.session_ref, mid = %entry.mid, "the harness no longer holds a numbered message");
+            refusal(EntryError::ContentMissing { mid: entry.mid.clone() })
+        })?;
+        let served = super::harness_content::served_if_unchanged(
+            read.reader.profile(),
+            read.cleans,
+            &stored,
+            &entry.entry_digest,
+        )
+        .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
+        let Some(served) = served else {
+            tracing::warn!(target: "runner", session = %read.session_ref, mid = %entry.mid, "a numbered message changed in the harness's store; refusing to serve it");
+            return Err(refusal(EntryError::ServedBytesChanged {
+                mid: entry.mid.clone(),
+            }));
+        };
+        entry.raw = serde_json::to_string(&served)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    }
+    Ok(entries)
+}
+
 impl Tx<'_> {
-    /// Fill in each entry's body the runner doesn't hold from the harness's store, in
-    /// one read, and check every one against the digest taken at intake. A message the
-    /// store no longer holds, or whose served form changed, is refused by name.
+    /// Fill in each entry's body the runner doesn't hold from the harness's store
+    /// ([`fill_bodies`]), within this transaction. A reader that can wait for the
+    /// harness should use [`Tx::body_read`] instead and fill after the transaction.
     pub(crate) fn hydrate(&self, mut entries: Vec<Entry>) -> rusqlite::Result<Vec<Entry>> {
-        let mut wanted = Vec::new();
-        for (index, entry) in entries.iter_mut().enumerate() {
+        let read = self.body_read(&mut entries)?;
+        fill_bodies(entries, read)
+    }
+
+    /// Fill in the bodies this transaction itself wrote, and take what reading the
+    /// rest from the harness needs: `None` when every entry has its body.
+    pub(crate) fn body_read(&self, entries: &mut [Entry]) -> rusqlite::Result<Option<BodyRead>> {
+        let mut missing = false;
+        for entry in entries.iter_mut() {
             if !entry.raw.is_empty() {
                 continue;
             }
@@ -265,48 +337,16 @@ impl Tx<'_> {
                 entry.raw = raw.clone();
                 continue;
             }
-            wanted.push(index);
+            missing = true;
         }
-        if wanted.is_empty() {
-            return Ok(entries);
+        if !missing {
+            return Ok(None);
         }
-        let reader = self.content_reader()?;
-        let cleans = self.cleans_replies()?;
-        let mids: Vec<&str> = wanted.iter().map(|&i| entries[i].mid.as_str()).collect();
-        #[cfg(test)]
-        {
-            *super::HOST_BODY_READS
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .entry(self.session_ref.to_owned())
-                .or_default() += 1;
-        }
-        let mut found = reader
-            .messages(&mids)
-            .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
-        for index in wanted {
-            let entry = &mut entries[index];
-            let stored = found.remove(&entry.mid).ok_or_else(|| {
-                tracing::warn!(target: "runner", session = self.session_ref, mid = %entry.mid, "the harness no longer holds a numbered message");
-                refusal(EntryError::ContentMissing { mid: entry.mid.clone() })
-            })?;
-            let served = super::harness_content::served_if_unchanged(
-                reader.profile(),
-                cleans,
-                &stored,
-                &entry.entry_digest,
-            )
-            .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
-            let Some(served) = served else {
-                tracing::warn!(target: "runner", session = self.session_ref, mid = %entry.mid, "a numbered message changed in the harness's store; refusing to serve it");
-                return Err(refusal(EntryError::ServedBytesChanged {
-                    mid: entry.mid.clone(),
-                }));
-            };
-            entry.raw = serde_json::to_string(&served)
-                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        }
-        Ok(entries)
+        Ok(Some(BodyRead {
+            session_ref: self.session_ref.to_owned(),
+            reader: self.content_reader()?,
+            cleans: self.cleans_replies()?,
+        }))
     }
 
     /// The numbered messages that hold a run's calls, rebuilt from the harness's store
@@ -1033,6 +1073,22 @@ impl Tx<'_> {
         limit: usize,
         max_bytes: usize,
     ) -> rusqlite::Result<Page> {
+        let page = self.entry_page_index(lineage, from, limit, max_bytes)?;
+        Ok(Page {
+            catalog: page.catalog,
+            entries: self.hydrate(page.entries)?,
+        })
+    }
+
+    /// [`Self::entry_page`] without reading bodies back from the harness: an entry the
+    /// runner holds no body for keeps an empty `raw`.
+    pub(crate) fn entry_page_index(
+        &self,
+        lineage: &str,
+        from: PageFrom<'_>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> rusqlite::Result<Page> {
         let catalog = self.entry_catalog(lineage)?;
         let start = match from {
             PageFrom::Range(n) => n,
@@ -1085,7 +1141,6 @@ impl Tx<'_> {
             #[cfg(test)]
             visit(|v| v.vm_steps += statement.get_status(rusqlite::StatementStatus::VmStep));
         }
-        let entries = self.hydrate(entries)?;
         Ok(Page { catalog, entries })
     }
 

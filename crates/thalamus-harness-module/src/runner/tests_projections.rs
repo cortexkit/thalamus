@@ -1186,15 +1186,17 @@ async fn session_read_page_visits_only_served_entries() {
         served["messages"][49]["run"]["final"], true,
         "the run's newest entry is its final one"
     );
+    // The page's bodies are read in one batch, oldest first.
     assert_eq!(
         visited,
-        (951..=1000).rev().collect::<Vec<_>>(),
+        (951..=1000).collect::<Vec<_>>(),
         "session.read visited an unserved transcript entry"
     );
     assert_eq!(visits.rebuild_rows, 0);
 
-    // A byte cap stops the page after a few entries: one more entry is read to learn it
-    // does not fit, and nothing after it.
+    // A byte cap stops the page after a few entries. The page reads in one batch the
+    // bodies of the entries whose stored sizes fit the cap, and on its own the one entry
+    // that tells it the next doesn't fit, and nothing after either.
     let capped = page(
         &f,
         ReadMode::After {
@@ -1209,10 +1211,29 @@ async fn session_read_page_visits_only_served_entries() {
     let served = mids(&capped);
     assert!(!served.is_empty() && served.len() < 10, "{served:?}");
     assert_eq!(served[0], "seed-300");
+    let session = current(&f);
+    let sizes = f
+        .runner
+        .store
+        .snapshot(&key(), |tx| {
+            (300..350u64)
+                .map(|ordinal| Ok(tx.entry_size(&session.lineage, ordinal)?.unwrap_or(0)))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap();
+    let (mut batch, mut total) = (0u64, 0usize);
+    for size in sizes {
+        if batch > 0 && total + size > 2_400 {
+            break;
+        }
+        total += size;
+        batch += 1;
+    }
+    let end = batch.max(served.len() as u64 + 1);
     assert_eq!(
         visited,
-        (300..=300 + served.len() as u64).collect::<Vec<_>>(),
-        "session.read visited an unserved transcript entry"
+        (300..300 + end).collect::<Vec<_>>(),
+        "session.read visited an entry past the byte cap"
     );
     assert!(visits.body_bytes < SENTINEL, "{visits:?}");
 }
