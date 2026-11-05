@@ -130,8 +130,9 @@ pub(crate) fn attach_to_runner(
     attach_with_moved_views(runner, store, mc, None);
 }
 
-/// [`attach_to_runner`], with moved sessions' first views waiting in `moved_views`, as
-/// `install-moved-view` leaves them.
+/// [`attach_to_runner`], with moved sessions' first views waiting in the `moved_views`
+/// folder, one `<session id>.json` each, as the module's `install-moved-view` command
+/// writes them there for the runner to install at the session's next model step.
 pub(crate) fn attach_with_moved_views(
     runner: &Arc<Runner>,
     store: &Arc<cortexkit_store::SqliteStore>,
