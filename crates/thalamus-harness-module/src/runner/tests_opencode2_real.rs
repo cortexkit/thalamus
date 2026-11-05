@@ -1758,7 +1758,8 @@ async fn real_opencode2_reads_on_an_idle_session_cost_a_few_messages() {
 
 /// A subscriber that follows a session from the start replays every tool call the
 /// session made. Its pages read the calls' messages from OpenCode in one call per page
-/// and never decode the whole session record, which holds the plan: replaying a session
+/// and never decode the whole session record, which holds the session's whole plan (its
+/// tool definitions and system text, hundreds of kilobytes for a head): replaying a session
 /// imported with a long history can involve tens of thousands of calls.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
