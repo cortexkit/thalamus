@@ -23,6 +23,10 @@ use tokio::{
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 const QUEUE_CAPACITY: usize = 64;
+/// How many `session.subscribe` streams one connection holds open at once. A stream is
+/// an idle task until its session changes, so it is bounded apart from the requests in
+/// flight ([`QUEUE_CAPACITY`]), and ends when its route closes.
+const SUBSCRIPTION_CAPACITY: usize = 1024;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// The llm-runner contract's transport frame limit, 4,194,304 bytes including the
 /// 21-byte frame header (CONTRACT.md §2 and §12, where the same limit bounds replies).
@@ -788,6 +792,7 @@ pub async fn serve_with_runner<R: AsyncRead + Unpin>(
                     routes.remove(&key);
                     role_versions.remove(&key);
                     closing.remove(&key);
+                    end_subscriptions(&mut subscriptions, key);
                 }
                 FrameType::Push if frame.header.channel == 0 => {
                     if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&frame.body) {
@@ -810,6 +815,7 @@ pub async fn serve_with_runner<R: AsyncRead + Unpin>(
                                     routes.remove(&key);
                                     role_versions.remove(&key);
                                     closing.remove(&key);
+                                    end_subscriptions(&mut subscriptions, key);
                                 }
                             }
                         }
@@ -957,7 +963,14 @@ pub async fn serve_with_runner<R: AsyncRead + Unpin>(
                             .await?;
                             continue;
                         };
-                        if runner_jobs.len() + subscriptions.len() >= QUEUE_CAPACITY {
+                        // Subscriptions run in `runner_jobs` too; each is bounded on its own.
+                        let streaming = method == cortexkit_role_llm_runner::ops::SESSION_SUBSCRIBE;
+                        let full = if streaming {
+                            subscriptions.len() >= SUBSCRIPTION_CAPACITY
+                        } else {
+                            runner_jobs.len().saturating_sub(subscriptions.len()) >= QUEUE_CAPACITY
+                        };
+                        if full {
                             send(tx, error(&frame, "transient", "bounded runner queue full")?)
                                 .await?;
                             continue;
@@ -1039,6 +1052,23 @@ pub async fn serve_with_runner<R: AsyncRead + Unpin>(
 /// above [`RUNNER_FRAME_LIMIT`] is refused `invalid_params`, naming its size and the
 /// limit; the transport closes a connection that sends such a frame before it gets
 /// here, so this only guards a transport that does not.
+/// Stop the `session.subscribe` streams opened on the route `key`, which has closed. A
+/// stream on a quiet session sends nothing, so it would never notice its route had gone
+/// and would hold its slot until the module restarts.
+fn end_subscriptions(
+    subscriptions: &mut std::collections::HashMap<(u16, u32, u64), tokio::task::AbortHandle>,
+    key: (u16, u32),
+) {
+    subscriptions.retain(|&(channel, epoch, _), handle| {
+        if (channel, epoch) == key {
+            handle.abort();
+            false
+        } else {
+            true
+        }
+    });
+}
+
 pub(crate) fn runner_operation(
     frame: &Frame,
 ) -> Option<Result<(String, serde_json::Value), crate::runner::Refusal>> {

@@ -454,6 +454,12 @@ impl Default for DisplayState {
     }
 }
 impl DisplayState {
+    /// How many subscriptions are listening for this session's live frames.
+    #[cfg(test)]
+    pub(super) fn subscribers(&self) -> usize {
+        self.sender.receiver_count()
+    }
+
     /// The live parts a new subscriber starts from. Parts of a message not stored yet,
     /// keyed by `live_id`, go only to a subscriber that asked for them.
     fn replay(&self, live_ids: bool) -> Vec<Value> {
