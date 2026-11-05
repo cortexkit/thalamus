@@ -118,6 +118,8 @@ impl Default for RunnerOptions {
 pub enum RunnerError {
     Ledger(LedgerError),
     Transport,
+    /// The reply was larger than the reader takes in one response.
+    TooLarge,
     InvalidResponse,
     NotAdmitted,
     Gone,

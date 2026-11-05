@@ -9,6 +9,9 @@ use hyper_util::{
 use serde_json::Value;
 use std::time::Duration;
 
+/// The largest reply [`Http::json`] takes.
+const JSON_BYTES: usize = 8 * 1024 * 1024;
+
 pub(crate) struct Http {
     base: String,
     authorization: String,
@@ -78,7 +81,8 @@ impl Http {
         path: &str,
         budget: Duration,
     ) -> Result<Option<Value>, RunnerError> {
-        self.json_mode("GET", path, None, budget, true).await
+        self.json_mode("GET", path, None, budget, true, JSON_BYTES)
+            .await
     }
     pub(crate) async fn json(
         &self,
@@ -87,7 +91,18 @@ impl Http {
         body: Option<Value>,
         budget: Duration,
     ) -> Result<Option<Value>, RunnerError> {
-        self.json_mode(method, path, body, budget, false).await
+        self.json_mode(method, path, body, budget, false, JSON_BYTES)
+            .await
+    }
+    /// [`Self::json`] for a reply of up to `cap` bytes; a larger one is refused as
+    /// [`RunnerError::TooLarge`], so the caller can ask for less.
+    pub(crate) async fn json_capped(
+        &self,
+        path: &str,
+        budget: Duration,
+        cap: usize,
+    ) -> Result<Option<Value>, RunnerError> {
+        self.json_mode("GET", path, None, budget, false, cap).await
     }
     /// The response body exactly as the host sent it, for readers that must pass host
     /// rows on without re-encoding them. `None` when the host answers 404.
@@ -122,6 +137,7 @@ impl Http {
         body: Option<Value>,
         budget: Duration,
         preserve: bool,
+        cap: usize,
     ) -> Result<Option<Value>, RunnerError> {
         tokio::time::timeout(budget, async {
             let response = self.request(method, path, body).await?;
@@ -136,10 +152,16 @@ impl Http {
             if !response.status().is_success() || !json_content_type(&response) {
                 return Err(RunnerError::InvalidResponse);
             }
-            let bytes = Limited::new(response.into_body(), 8 * 1024 * 1024)
+            let bytes = Limited::new(response.into_body(), cap)
                 .collect()
                 .await
-                .map_err(|_| RunnerError::Transport)?
+                .map_err(|error| {
+                    if error.is::<http_body_util::LengthLimitError>() {
+                        RunnerError::TooLarge
+                    } else {
+                        RunnerError::Transport
+                    }
+                })?
                 .to_bytes();
             Ok(Some(
                 (if preserve {

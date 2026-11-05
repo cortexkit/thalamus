@@ -8,6 +8,11 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 const BUDGET: Duration = Duration::from_secs(10);
+/// The largest page of messages one reply may carry; a larger page is asked again for
+/// fewer messages.
+const PAGE_BYTES: usize = 16 * 1024 * 1024;
+/// The largest single message a reader takes.
+const MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct Client {
     http: Http,
@@ -169,11 +174,10 @@ impl Client {
     pub async fn message(&self, session: &str, mid: &str) -> Result<Option<Value>, RunnerError> {
         Ok(self
             .http
-            .json(
-                "GET",
+            .json_capped(
                 &format!("/api/session/{}/message/{}", segment(session), segment(mid)),
-                None,
                 BUDGET,
+                MESSAGE_BYTES,
             )
             .await?
             .map(|reply| reply["data"].clone()))
@@ -188,21 +192,35 @@ impl Client {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<(Vec<Value>, Value), RunnerError> {
-        let mut path = format!("/api/session/{}/message?limit={limit}", segment(session));
-        match cursor {
-            Some(cursor) => path.push_str(&format!("&cursor={}", segment(cursor))),
-            None => path.push_str(&format!("&order={order}")),
+        // A page of large messages (long tool outputs) can outgrow what one reply takes:
+        // the same page is asked again for fewer messages, down to one, and the cursors
+        // carry on from wherever the shorter page ends. Callers follow `next`, never the
+        // page's length.
+        let mut limit = limit.max(1);
+        loop {
+            let mut path = format!("/api/session/{}/message?limit={limit}", segment(session));
+            match cursor {
+                Some(cursor) => path.push_str(&format!("&cursor={}", segment(cursor))),
+                None => path.push_str(&format!("&order={order}")),
+            }
+            let cap = if limit == 1 {
+                MESSAGE_BYTES
+            } else {
+                PAGE_BYTES
+            };
+            let reply = match self.http.json_capped(&path, BUDGET, cap).await {
+                Err(RunnerError::TooLarge) if limit > 1 => {
+                    limit = (limit / 4).max(1);
+                    continue;
+                }
+                reply => reply?.ok_or(RunnerError::Gone)?,
+            };
+            let rows = reply["data"]
+                .as_array()
+                .cloned()
+                .ok_or(RunnerError::InvalidResponse)?;
+            return Ok((rows, reply["cursor"].clone()));
         }
-        let reply = self
-            .http
-            .json("GET", &path, None, BUDGET)
-            .await?
-            .ok_or(RunnerError::Gone)?;
-        let rows = reply["data"]
-            .as_array()
-            .cloned()
-            .ok_or(RunnerError::InvalidResponse)?;
-        Ok((rows, reply["cursor"].clone()))
     }
 
     /// The chat models the server offers sessions in `directory`, as it describes them

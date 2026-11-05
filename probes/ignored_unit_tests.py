@@ -85,6 +85,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_the_pages_apps_read",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_run_endings",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_messages",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_pages_larger_than_one_reply",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_refused_step_ends_its_run_without_a_model_call",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_subscription_carries_typed_run_message_and_tool_events",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_survives_a_module_restart",

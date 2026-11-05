@@ -537,6 +537,12 @@ fn wait(
 /// Starts the stand-in model service and a real Pi with this repository's extension,
 /// and waits until the extension has attached Pi's session to `f`'s endpoint.
 async fn start_real_pi(f: &Fixture) -> RealPi {
+    start_real_pi_with(f, &[]).await
+}
+
+/// [`start_real_pi`], with `extra` added to Pi's arguments, such as `--fork <file>` to
+/// start from a copy of another session's history.
+async fn start_real_pi_with(f: &Fixture, extra: &[std::ffi::OsString]) -> RealPi {
     let pi = std::env::var("PI_BIN").expect("PI_BIN names the pi binary");
     // The module's warnings, such as a refused Pi request, print with the test output.
     let _ = tracing_subscriber::fmt()
@@ -586,6 +592,7 @@ async fn start_real_pi(f: &Fixture) -> RealPi {
     let mut child = Command::new(&pi)
         .args(["--mode", "rpc", "--session-dir"])
         .arg(root.path().join("sessions"))
+        .args(extra)
         .args(["--no-extensions", "--extension"])
         .arg(repo.join("pi-extension/thalamus/index.mjs"))
         .args([
@@ -1377,6 +1384,24 @@ fn walkdir_files(dir: &Path) -> Vec<std::path::PathBuf> {
 }
 
 /// A binding for `module` on the Pi head `session`, in core's head scope.
+/// The one session file Pi wrote under `root`'s session folder.
+fn session_file(root: &Path) -> std::path::PathBuf {
+    let mut found = Vec::new();
+    let mut folders = vec![root.join("sessions")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "jsonl") {
+                found.push(path);
+            }
+        }
+    }
+    assert_eq!(found.len(), 1, "{found:?}");
+    found.remove(0)
+}
+
 fn head_binding(session: &str, module: &str) -> crate::runner::Binding {
     crate::runner::Binding {
         identity: subc_protocol::BindIdentity::new("pi", session),
@@ -2103,7 +2128,12 @@ async fn real_pi_head_renders_its_compaction_view_and_writes_a_marker() {
             ),
         ],
     );
-    let accepted = call(provider, "session.apply_view", json!({"view": view})).await;
+    let accepted = call(
+        provider.clone(),
+        "session.apply_view",
+        json!({"view": view}),
+    )
+    .await;
     assert_eq!(accepted["answer"], "accepted", "{accepted}");
 
     core_turn(&runner, &core, &mut pi, "fourth", "FOURTH_TURN").await;
@@ -2185,6 +2215,147 @@ async fn real_pi_head_renders_its_compaction_view_and_writes_a_marker() {
             mc.calls_to("compaction.notice")
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // A newer view cuts past Pi's compaction marker, as a moved-in head's first view cuts
+    // past the compactions its history already holds: the marker's entry stays out of
+    // what's rendered, nothing below it is needed, and the turn renders from the newer
+    // view.
+    let page = call(
+        provider.clone(),
+        "session.entries",
+        json!({"select": {"by": "after"}, "detail": "full"}),
+    )
+    .await;
+    let newest = page["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"))
+        .iter()
+        .max_by_key(|entry| entry["ordinal"].as_u64())
+        .and_then(|entry| entry["mid"].as_str())
+        .unwrap()
+        .to_owned();
+    let view = View::seal(
+        2,
+        vec![
+            Edit::new(
+                2,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head2",
+                        Role::User,
+                        vec!["SECOND_SUMMARY of six turns.".into()],
+                    ),
+                },
+            ),
+            Edit::new(2, EditOp::Cut { through: newest }),
+        ],
+    );
+    let accepted = call(
+        provider.clone(),
+        "session.apply_view",
+        json!({"view": view}),
+    )
+    .await;
+    assert_eq!(accepted["answer"], "accepted", "{accepted}");
+    core_turn(&runner, &core, &mut pi, "seventh", "SEVENTH_TURN").await;
+    let seventh = request_with("SEVENTH_TURN");
+    let seventh = Value::Array(seventh).to_string();
+    assert!(seventh.contains("SECOND_SUMMARY"), "{seventh}");
+    for cut in ["FOURTH_TURN", "SIXTH_TURN"] {
+        assert!(
+            !seventh.contains(cut),
+            "{cut} reached the model past the cut: {seventh}"
+        );
+    }
+
+    // A head moved in from another Pi: a second Pi starts from a copy of this session's
+    // history (Pi's own `--fork`), which holds Pi's compaction entry from before, and gets
+    // a moved first view cutting through its newest entry, as `install-moved-view` leaves
+    // it. Its first turn renders from that view: the compaction entry and everything
+    // before the cut stay out of the request.
+    let original = session_file(pi.root.path());
+    let mut moved = start_real_pi_with(&f, &["--fork".into(), original.clone().into()]).await;
+    let forked = std::fs::read_to_string(session_file(moved.root.path())).unwrap();
+    assert!(
+        forked.contains("\"type\":\"compaction\""),
+        "the forked history holds no compaction entry"
+    );
+    let moved_core = head_binding(&moved.session, "prefrontal-core");
+    call(
+        moved_core.clone(),
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await;
+    let mut moved_provider = moved_core.clone();
+    moved_provider.principal = provider.principal.clone();
+    moved_provider.role_versions = provider.role_versions.clone();
+    let page = call(
+        moved_provider,
+        "session.entries",
+        json!({"select": {"by": "after"}, "detail": "full"}),
+    )
+    .await;
+    let newest = page["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"))
+        .iter()
+        .max_by_key(|entry| entry["ordinal"].as_u64())
+        .and_then(|entry| entry["mid"].as_str())
+        .unwrap_or_else(|| panic!("the moved session has no entries: {page}"))
+        .to_owned();
+    let moved_view = View::seal(
+        1,
+        vec![
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec!["MOVED_SUMMARY of the moved history.".into()],
+                    ),
+                },
+            ),
+            Edit::new(1, EditOp::Cut { through: newest }),
+        ],
+    );
+    let folder = moved.root.path().join("moved-views");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join(format!("{}.json", moved.session)),
+        serde_json::to_vec(&json!({"view": moved_view, "tag_checkpoint": 100})).unwrap(),
+    )
+    .unwrap();
+    crate::runner::test_providers::attach_with_moved_views(
+        &f.endpoint.runner,
+        &f.store,
+        &mc,
+        Some(folder.clone()),
+    );
+    core_turn(&runner, &moved_core, &mut moved, "moved", "MOVED_TURN").await;
+    assert!(
+        !folder.join(format!("{}.json", moved.session)).exists(),
+        "the moved view was never installed"
+    );
+    let request = captures(moved.port)
+        .iter()
+        .rfind(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("MOVED_TURN")
+        })
+        .unwrap_or_else(|| panic!("no request carried MOVED_TURN"))["body"]["messages"]
+        .to_string();
+    assert!(request.contains("MOVED_SUMMARY"), "{request}");
+    for cut in ["FIRST_TURN", "SIXTH_TURN", "SEVENTH_TURN", "SECOND_SUMMARY"] {
+        assert!(
+            !request.contains(cut),
+            "{cut} reached the moved head's model past its cut: {request}"
+        );
     }
 }
 

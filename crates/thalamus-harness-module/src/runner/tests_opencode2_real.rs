@@ -2529,6 +2529,115 @@ async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_message
     rig.running.shutdown().await;
 }
 
+/// A session whose messages are large (long tool outputs) is read whole even when a page
+/// of them is larger than one reply may be: the client asks for that page again with
+/// fewer messages, and the paging carries on from where the shorter page ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_reads_pages_larger_than_one_reply() {
+    let rig = Rig::start("real-opencode2-big-pages").await;
+    let binding = rig.binding("ses_bigseed");
+    let managed = plan(&["prefrontal-core"]);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "big-0", "model": model(), "plan": managed}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    let seed = rig.runner.session(&reference).unwrap().unwrap();
+    let native = seed.host.clone().unwrap().native_id.0;
+    let listed = server_api(
+        &rig,
+        "GET",
+        &format!("/api/session/{native}/message?order=asc&limit=100"),
+        None,
+    );
+    let rows = listed["data"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| panic!("{listed}"));
+    let prompt = rows
+        .iter()
+        .find(|row| row["type"] == "user")
+        .unwrap_or_else(|| panic!("{rows:?}"))
+        .clone();
+    let reply = rows
+        .iter()
+        .rfind(|row| row["type"] == "assistant")
+        .unwrap_or_else(|| panic!("{rows:?}"))
+        .clone();
+
+    // Ten turns whose replies are 3 MiB each: 30 MiB of history, more than one reply
+    // takes, in fewer messages than one page asks for.
+    let id = "ses_bigpages";
+    let big = "x".repeat(3 * 1024 * 1024);
+    let start_ms = 1_780_000_000_000u64;
+    let mut messages = Vec::new();
+    for n in 0..20u64 {
+        let mut message = if n % 2 == 0 {
+            prompt.clone()
+        } else {
+            reply.clone()
+        };
+        if let Some(fields) = message.as_object_mut() {
+            fields.remove("metadata");
+        }
+        replace_strings(&mut message, &native, id);
+        message["id"] = json!(format!(
+            "msg_{:012x}bigpBIGPAGExxxx",
+            (start_ms + n) * 0x1000
+        ));
+        message["time"]["created"] = json!(start_ms + n);
+        if n % 2 == 1 {
+            message["time"]["completed"] = json!(start_ms + n);
+            message["content"] = json!([{"type": "text", "text": big}]);
+        }
+        messages.push(message);
+    }
+    let mut info = server_api(
+        &rig,
+        "POST",
+        "/api/session",
+        Some(&json!({"location": {"directory": rig.root.join(format!("project-{id}"))}})),
+    )["data"]
+        .clone();
+    info["id"] = json!(id);
+    let imported = server_api(
+        &rig,
+        "POST",
+        "/api/experimental/session/import",
+        Some(&json!({"info": info, "messages": messages})),
+    );
+    assert_eq!(imported["data"]["id"], json!(id), "{imported}");
+    let moved = rig.binding(id);
+    let started = rig
+        .call(
+            &moved,
+            "harness.host_start",
+            json!({"send_id": "big-start", "plan": managed, "model": model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+
+    let reference = moved.session_ref().unwrap();
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let host = rig.runner.host_for(&session).unwrap().clone();
+    let handle = session.host.clone().unwrap();
+    let transcript = host
+        .transcript(&session.key, &handle.id)
+        .await
+        .unwrap_or_else(|error| panic!("the large history couldn't be read: {error:?}"));
+    let read: Vec<&str> = transcript
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .filter(|id| id.contains("BIGPAGE"))
+        .collect();
+    assert_eq!(read.len(), 20, "{read:?}");
+    rig.running.shutdown().await;
+}
+
 /// A session whose plan names a compaction provider that doesn't answer: no view is in
 /// place, so its turn must not reach the model (compaction contract W1.3a). The module
 /// refuses the step, the plugin refuses OpenCode's model request, and the run ends
