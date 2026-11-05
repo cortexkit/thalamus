@@ -1414,6 +1414,118 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
     rig.running.shutdown().await;
 }
 
+/// A tool call its provider holds, as Basal's codemode holds a call until a person
+/// consents, completes on OpenCode 2 once the provider settles it: the module keeps the
+/// call open, collects the provider's late result, and the model's next request carries
+/// that result as the call's output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_held_tool_call_completes_with_its_late_result() {
+    let rig = Rig::start("real-opencode2-held-call").await;
+    // Only a tool answering in `tool-result/v1` can hold a call, as Basal's codemode does.
+    rig.provider
+        .result_formats
+        .lock()
+        .unwrap()
+        .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"held": {"reason": "waiting for consent"}}),
+    );
+    let binding = rig.binding("ses_heldcall1");
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN held for consent.", "send_id": "held-1",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    // The model asked for `bash`, and the provider holds the call.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let call_key = loop {
+        let found = rig
+            .provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(module, body)| module == "aft" && body["name"] == "bash")
+            .map(|(_, body)| body.clone());
+        if let Some(body) = found {
+            break body["call_key"]
+                .as_str()
+                .or_else(|| body["arguments"]["call_key"].as_str())
+                .unwrap_or_else(|| panic!("the call carries no key: {body}"))
+                .to_owned();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tool call never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    // Held, the run waits: no request after the call goes out yet.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let status = rig
+        .call(&binding, "run.status", json!({"run_id": run_id}))
+        .await;
+    assert_eq!(status["state"], "active", "{status}");
+    assert!(
+        !rig.captures()
+            .iter()
+            .any(|request| request["body"]["messages"]
+                .to_string()
+                .contains("CONSENTED")),
+        "a result went out before the provider settled the call"
+    );
+
+    // The provider settles the call for the session's scope, as Basal does once the
+    // person consents.
+    let scope = rig
+        .provider
+        .opened
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(module, _, _)| module == "aft")
+        .map(|(_, _, scope)| scope.clone())
+        .expect("a route to aft was opened");
+    let owner = match &scope.owner {
+        subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
+        other => panic!("{other:?}"),
+    };
+    let entry = cortexkit_role_tool_provider::late_results::LateEntry::new(
+        "result",
+        &owner,
+        &scope.scope_ref,
+        scope.epoch,
+        format!("reserved:{}", crate::MODULE_ID),
+        &call_key,
+        "consented",
+        1_780_000_000_000,
+    )
+    .with_result(json!({"content": [{"type": "text", "text": "CONSENTED"}]}));
+    rig.provider
+        .late
+        .lock()
+        .unwrap()
+        .push(serde_json::to_value(entry).unwrap());
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(
+        rig.captures()
+            .iter()
+            .any(|request| request["body"]["messages"]
+                .to_string()
+                .contains("CONSENTED")),
+        "no request carried the late result"
+    );
+    rig.running.shutdown().await;
+}
+
 /// The run limits Magic Context's summarizer sends (runner contract `no_tools`,
 /// `max_output_tokens`, `max_steps`). A session admitted with `tools: []`, an output cap
 /// and one step is offered no tool, its request carries at most the cap, and the run

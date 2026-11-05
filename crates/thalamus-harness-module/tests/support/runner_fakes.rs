@@ -48,6 +48,9 @@ pub struct FakeProvider {
     pub command_replies: Mutex<BTreeMap<String, Value>>,
     /// Model-facing replies keyed by the provider module and native tool name.
     pub tool_replies: Mutex<BTreeMap<(String, String), Value>>,
+    /// Per module and tool, the result format its catalog entry declares
+    /// (`tool-result/v1` lets the tool hold a call).
+    pub result_formats: Mutex<BTreeMap<(String, String), String>>,
     /// While set, a tool call answered from `tool_replies` waits for a permit, so a test
     /// can act while the call runs.
     pub tool_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
@@ -287,17 +290,22 @@ impl Route for FakeRoute {
             }
         }
         {
+            let formats = self.provider.result_formats.lock().unwrap().clone();
             answer["tools"] = tools
                 .iter()
                 .map(|(name, capabilities)| {
-                    json!({
+                    let mut tool = json!({
                         "name": name,
                         "schema_digest": "a".repeat(64),
                         "semantics": 1,
                         "capabilities": capabilities,
                         "description": format!("{name} from {}", self.module),
                         "input_schema": {"type": "object", "properties": {}},
-                    })
+                    });
+                    if let Some(format) = formats.get(&(self.module.clone(), name.clone())) {
+                        tool["result_format"] = json!(format);
+                    }
+                    tool
                 })
                 .collect();
         }
