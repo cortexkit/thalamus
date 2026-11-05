@@ -1668,10 +1668,10 @@ async fn a_run_waiting_on_a_held_call_is_the_heads_active_run_while_the_window_i
     assert_eq!(head["last_run_state"]["state"], "active", "{head}");
 }
 
-/// The plugin reports what the model saw of each message with it, and the runner keeps
-/// it, but an open never hands the digests back: no host reads them, and for a head
-/// with tens of thousands of messages the list made the open reply larger than the Pi
-/// extension accepts, so every reattach was refused.
+/// The plugin reports what the model saw of each message with each batch, and the
+/// runner keeps those digests, but an open never hands them back: no host reads them,
+/// and for a head with tens of thousands of messages the list made the open reply
+/// larger than the Pi extension accepts, so every reattach was refused.
 #[tokio::test]
 async fn an_open_carries_no_model_digests() {
     let f = fixture();
