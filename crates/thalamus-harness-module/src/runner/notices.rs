@@ -1,0 +1,378 @@
+//! Notices (llm-runner `notices`): a send that rode a tool result (`tool_result`
+//! delivery) has no message of its own. Readers learn of it from a fact on the message
+//! holding the carrying tool result, served beside that message's body, and from a live
+//! `notice_delivered` event when it lands. Both come from the ride record the runner
+//! keeps on the send (its landing), read through the index of sends by the message the
+//! landing names, so a page costs one lookup per message it serves and never a walk over
+//! the session's rides. Neither the fact nor the event changes a stored message or its
+//! numbering.
+//!
+//! Where the fact sits differs by host. OpenCode 2 keeps a call and its result in one
+//! tool item of the assistant message, so the notice sits on that message, at the item's
+//! index, which is exactly what the ride record holds. Pi stores a call's result as an
+//! entry of its own (role `toolResult`) after the assistant entry holding the `toolCall`
+//! block; the ride record still names the assistant entry and that block, which identify
+//! the call, and the notice is served on the result entry, at its first part (the one
+//! part its display row shows).
+use super::tool_result::{landings, Landing, SEPARATOR};
+use super::*;
+use cortexkit_role_llm_runner::read::NoticeFact;
+
+/// The id the caller gave a send. Records name a send by its attested sender and that
+/// id together, so two senders' ids never collide; records from before that hold the
+/// caller's id alone.
+pub(super) fn wire_send_id(send: &SendRecord) -> String {
+    serde_json::from_str::<Vec<String>>(&send.send_id)
+        .ok()
+        .and_then(|key| key.get(1).cloned())
+        .unwrap_or_else(|| send.send_id.clone())
+}
+
+/// The key a ride's carrying call is served under: the key display rows and live events
+/// give that call. An OpenCode 2 ride record holds it whole (`<message id>/<call id>`). A
+/// Pi ride record holds the call id alone, which is what Pi's extension matches a tool
+/// result by when it appends the ride, and the assistant entry holding the call, which
+/// together make the call's key.
+pub(super) fn served_call_key(harness: &str, landing: &Landing) -> String {
+    if harness == "pi" {
+        format!("{}/{}", landing.mid, landing.call_key)
+    } else {
+        landing.call_key.clone()
+    }
+}
+
+/// The text a ride carried: exactly what the sender sent, without the separator that
+/// sets it apart from the tool's own output.
+fn ride_text(landing: &Landing) -> &str {
+    landing
+        .rendered
+        .strip_prefix(SEPARATOR)
+        .unwrap_or(&landing.rendered)
+}
+
+/// The fact a ride is served as, on the message and part holding its carrying result.
+pub(super) fn fact(send: &SendRecord, landing: &Landing, part: u32, call_key: &str) -> NoticeFact {
+    let sender = send
+        .ordered
+        .as_ref()
+        .map(|order| order.sender.clone())
+        .or_else(|| send.sender.clone())
+        .unwrap_or_default();
+    let mut fact = NoticeFact::new(part, wire_send_id(send), sender, ride_text(landing))
+        .with_call_key(call_key);
+    if let Some(speaks_for) = send.marks.speaks_for.clone() {
+        fact = fact.with_speaks_for(speaks_for);
+    }
+    fact
+}
+
+/// The `notice_delivered` control event of a ride that just landed, as the event table
+/// stores typed events: the message and part holding its carrying result, never an entry
+/// of its own.
+pub(super) fn delivered_event(fact: &NoticeFact, mid: &str) -> Value {
+    let mut event = cortexkit_role_llm_runner::live::NoticeDelivered::new(
+        mid,
+        fact.part,
+        &fact.call_key,
+        &fact.send_id,
+        &fact.sender,
+    )
+    .with_text(&fact.text);
+    if let Some(speaks_for) = fact.speaks_for.clone() {
+        event = event.with_speaks_for(speaks_for);
+    }
+    let mut event = serde_json::to_value(event).expect("a notice event is JSON");
+    event["type"] = json!(cortexkit_role_llm_runner::live::event_types::NOTICE_DELIVERED);
+    json!({ "event": event })
+}
+
+impl Runner {
+    /// The notices riding the tool results of the entry at `ordinal`, `message`, in the
+    /// order they were delivered. Only a message that can hold a carrying result is
+    /// looked up: an OpenCode 2 assistant message, or a Pi `toolResult` entry.
+    pub(super) fn notices_on(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        ordinal: u64,
+        message: &Value,
+    ) -> Result<Vec<NoticeFact>, Refusal> {
+        if super::call_identity::is_pi_entry(message) {
+            let reply = &message["message"];
+            let Some(call) = reply["toolCallId"]
+                .as_str()
+                .filter(|_| reply["role"] == "toolResult")
+            else {
+                return Ok(Vec::new());
+            };
+            // The assistant entry that made the call is the newest one before its result:
+            // Pi stores a reply's results right after it, before anything else.
+            let found = self.store.snapshot(session_ref, |tx| {
+                let Some(assistant) = tx.assistant_before(&session.lineage, ordinal)? else {
+                    return Ok(None);
+                };
+                let sends: Vec<SendRecord> = tx.tool_result_sends_on(&[assistant.as_str()])?;
+                Ok(Some((assistant, sends)))
+            })?;
+            let Some((assistant, sends)) = found else {
+                return Ok(Vec::new());
+            };
+            return Ok(landings(&sends, &session.lineage)
+                .into_iter()
+                .filter(|(_, landing)| landing.mid == assistant && landing.call_key == call)
+                .map(|(send, landing)| {
+                    fact(
+                        send,
+                        landing,
+                        0,
+                        &served_call_key(&session.harness, landing),
+                    )
+                })
+                .collect());
+        }
+        if message["type"] != "assistant" {
+            return Ok(Vec::new());
+        }
+        let Some(mid) = message["id"].as_str() else {
+            return Ok(Vec::new());
+        };
+        let sends: Vec<SendRecord> = self
+            .store
+            .snapshot(session_ref, |tx| tx.tool_result_sends_on(&[mid]))?;
+        Ok(landings(&sends, &session.lineage)
+            .into_iter()
+            .filter(|(_, landing)| landing.mid == mid)
+            .map(|(send, landing)| {
+                fact(
+                    send,
+                    landing,
+                    landing.part,
+                    &served_call_key(&session.harness, landing),
+                )
+            })
+            .collect())
+    }
+
+    /// When Pi stored the answer to each tool call of the assistant entry at `ordinal`,
+    /// by call id, in Unix milliseconds: the `timestamp` of the call's `toolResult` entry.
+    /// Pi stores a reply's results right after the reply, so only the `calls` entries
+    /// after it are read; a call with no stored result has no time.
+    pub(super) fn pi_answer_times(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        ordinal: u64,
+        calls: usize,
+    ) -> Result<BTreeMap<String, u64>, Refusal> {
+        let mut times = BTreeMap::new();
+        if calls == 0 {
+            return Ok(times);
+        }
+        let page = self.store.entry_page_unlocked(
+            session_ref,
+            lineage,
+            super::store::entries::PageFrom::Range(ordinal + 1),
+            calls,
+            super::store::entries::MAX_ENTRY_BYTES,
+        )?;
+        for entry in page.entries.iter().filter(|e| e.role == "toolResult") {
+            let Ok(value) = serde_json::from_str::<Value>(&entry.raw) else {
+                continue;
+            };
+            if let (Some(call), Some(at)) = (
+                value["message"]["toolCallId"].as_str(),
+                super::read::pi_entry_time(&value),
+            ) {
+                times.entry(call.to_owned()).or_insert(at);
+            }
+        }
+        Ok(times)
+    }
+
+    /// The id of the Pi `toolResult` entry answering call `call` of the assistant entry
+    /// `assistant`, among the entries stored right after it.
+    pub(super) fn pi_result_entry(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        assistant: &str,
+        call: &str,
+        calls: usize,
+    ) -> Result<Option<String>, Error> {
+        let Some(ordinal) = self
+            .store
+            .read(session_ref, |tx| tx.entry_ordinal(lineage, assistant))?
+        else {
+            return Ok(None);
+        };
+        let page = self.store.entry_page_unlocked(
+            session_ref,
+            lineage,
+            super::store::entries::PageFrom::Range(ordinal + 1),
+            calls.max(1),
+            super::store::entries::MAX_ENTRY_BYTES,
+        )?;
+        Ok(page
+            .entries
+            .into_iter()
+            .filter(|entry| entry.role == "toolResult")
+            .find(|entry| {
+                serde_json::from_str::<Value>(&entry.raw)
+                    .is_ok_and(|value| value["message"]["toolCallId"] == call)
+            })
+            .map(|entry| entry.mid))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn landing(mid: &str, part: u32, call_key: &str, text: &str) -> Landing {
+        Landing {
+            mid: mid.into(),
+            part,
+            call_key: call_key.into(),
+            rendered: format!("{SEPARATOR}{text}"),
+            entry_mid: String::new(),
+            entry: String::new(),
+            at: 1,
+        }
+    }
+
+    #[test]
+    fn a_pi_ride_is_served_under_its_calls_key_and_an_opencode2_ride_as_recorded() {
+        let pi = landing("e1", 2, "toolu_2", "reminder");
+        assert_eq!(served_call_key("pi", &pi), "e1/toolu_2");
+        let opencode2 = landing("msg_a", 1, "msg_a/call_2", "reminder");
+        assert_eq!(served_call_key("opencode2", &opencode2), "msg_a/call_2");
+    }
+
+    #[test]
+    fn a_fact_names_the_callers_send_id_its_sender_the_sent_text_and_who_it_speaks_for() {
+        let mut send: SendRecord = serde_json::from_value(json!({
+            "send_id": json!(["notifier", "send-1"]).to_string(),
+            "sender": "notifier", "lineage": "l", "fields": {}, "delivery": "tool_result",
+            "ordered": {"modes": ["tool_result"], "sender": "notifier", "dedupe_key": null,
+                "expires_at_ms": null, "landed_as": "tool_result"},
+            "run_id": "r", "delivery_id": "d", "state": "accepted", "first": false,
+            "accepted_at": 1,
+        }))
+        .unwrap();
+        let ride = landing("msg_a", 3, "msg_a/call_2", "status\nline");
+        let plain = fact(&send, &ride, 3, "msg_a/call_2");
+        assert_eq!(
+            plain,
+            NoticeFact::new(3, "send-1", "notifier", "status\nline").with_call_key("msg_a/call_2")
+        );
+        send.marks.speaks_for = Some(cortexkit_role_llm_runner::message_marks::SpeaksFor::new(
+            "agent-a",
+        ));
+        let marked = fact(&send, &ride, 3, "msg_a/call_2");
+        assert_eq!(marked.speaks_for.unwrap().agent_id, "agent-a");
+        let event = delivered_event(&fact(&send, &ride, 3, "msg_a/call_2"), "msg_a");
+        let decoded =
+            cortexkit_role_llm_runner::live::LiveEvent::decode_strict(&event["event"]).unwrap();
+        let cortexkit_role_llm_runner::live::LiveEvent::NoticeDelivered(delivered) = decoded else {
+            panic!("not a notice event: {event}");
+        };
+        assert_eq!(
+            (
+                delivered.mid.as_str(),
+                delivered.part,
+                delivered.call_key.as_str()
+            ),
+            ("msg_a", 3, "msg_a/call_2")
+        );
+        assert_eq!(delivered.text, "status\nline");
+        assert_eq!(delivered.speaks_for.unwrap().agent_id, "agent-a");
+    }
+
+    /// A send that rode a tool result, as the ride record keeps it.
+    fn ride(send_id: &str, lineage: &str, landing: Option<Landing>) -> SendRecord {
+        let mut send: SendRecord = serde_json::from_value(json!({
+            "send_id": json!(["notifier", send_id]).to_string(),
+            "sender": "notifier", "lineage": lineage, "fields": {}, "delivery": "tool_result",
+            "ordered": {"modes": ["tool_result"], "sender": "notifier", "dedupe_key": null,
+                "expires_at_ms": null, "landed_as": "tool_result"},
+            "run_id": "r", "delivery_id": send_id, "state": "accepted", "first": false,
+            "accepted_at": 1,
+        }))
+        .unwrap();
+        send.ordered.as_mut().unwrap().tool_result = landing;
+        send
+    }
+
+    /// On OpenCode 2 the notice sits on the assistant message whose tool item carried
+    /// the send, at that item's index, and only the sends that rode that message's
+    /// results in the session's current history line are served there.
+    #[tokio::test]
+    async fn an_opencode2_ride_is_a_notice_on_the_message_holding_its_tool_item() {
+        let f = crate::runner::tests::fixture();
+        let owner = crate::runner::tests::owner();
+        f.call(
+            &owner,
+            "session.send",
+            json!({"prompt":"hello","send_id":"a",
+                "model":{"provider":"anthropic","model":"claude-opus-5"}}),
+        )
+        .await
+        .unwrap();
+        let reference = owner.session_ref().unwrap();
+        let mut session = f.runner.session(&reference).unwrap().unwrap();
+        session.harness = crate::opencode2::HARNESS.into();
+        let lineage = session.lineage.clone();
+        let sends = [
+            ride(
+                "first",
+                &lineage,
+                Some(landing("msg_a", 1, "msg_a/call_2", "first")),
+            ),
+            ride(
+                "second",
+                &lineage,
+                Some(landing("msg_a", 1, "msg_a/call_2", "second")),
+            ),
+            ride(
+                "elsewhere",
+                &lineage,
+                Some(landing("msg_b", 0, "msg_b/call_9", "elsewhere")),
+            ),
+            ride(
+                "old-line",
+                "another-lineage",
+                Some(landing("msg_a", 1, "msg_a/call_2", "old")),
+            ),
+            ride("waiting", &lineage, None),
+        ];
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                for send in &sends {
+                    tx.put_send(&send.send_id, send)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let message = json!({"id":"msg_a","type":"assistant","finish":"tool-calls","content":[
+            {"type":"text","text":"reading"},
+            {"type":"tool","id":"call_2","name":"read","state":{"status":"completed","input":{}}}]});
+        let facts = f
+            .runner
+            .notices_on(&reference, &session, 3, &message)
+            .unwrap();
+        assert_eq!(
+            facts,
+            [
+                NoticeFact::new(1, "first", "notifier", "first").with_call_key("msg_a/call_2"),
+                NoticeFact::new(1, "second", "notifier", "second").with_call_key("msg_a/call_2"),
+            ]
+        );
+        let user = json!({"id":"msg_a","type":"user","text":"hi"});
+        assert!(f
+            .runner
+            .notices_on(&reference, &session, 3, &user)
+            .unwrap()
+            .is_empty());
+    }
+}

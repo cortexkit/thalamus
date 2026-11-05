@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { registerPlanTools } from "../head/tools.mjs";
+import { callKey, registerPlanTools } from "../head/tools.mjs";
 import { fakePi } from "./fake-pi.mjs";
 
 const tool = (name, description = `${name} tool`) => ({ name, description, input_schema: { type: "object", properties: {} } });
@@ -186,4 +186,38 @@ test("a_tool_call_still_running_in_the_module_is_asked_for_again_until_it_settle
   assert.deepEqual(result.content, [{ type: "text", text: "consented" }]);
   assert.deepEqual(r.connection.toolCalls.map(([kind]) => kind), ["execute", "wait", "wait", "wait"]);
   for (const [, request] of r.connection.toolCalls) assert.equal(request.call_id, "c1");
+});
+
+// Pi's journal as a session manager reads it: entries by id, each naming its parent.
+function journal(entries) {
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  return { getLeafId: () => entries.at(-1)?.id ?? null, getEntry: (id) => byId.get(id) };
+}
+const reply = (id, parentId, calls) => ({ type: "message", id, parentId, message: { role: "assistant",
+  content: calls.map((call) => ({ type: "toolCall", id: call, name: "read", arguments: {} })) } });
+const answer = (id, parentId, call) => ({ type: "message", id, parentId,
+  message: { role: "toolResult", toolCallId: call, content: [] } });
+
+test("a_call_is_keyed_by_the_reply_holding_it_even_when_a_later_step_reuses_its_id", () => {
+  // The model used `call_0` in two steps; each step's call is keyed by its own reply.
+  const entries = [reply("r1", null, ["call_0"]), answer("t1", "r1", "call_0"),
+    reply("r2", "t1", ["call_0", "call_1"])];
+  assert.equal(callKey(journal(entries), "call_0"), "r2/call_0");
+  // A sibling's result already stored doesn't hide the reply.
+  entries.push(answer("t2", "r2", "call_0"), { type: "model_change", id: "m", parentId: "t2" });
+  assert.equal(callKey(journal(entries), "call_1"), "r2/call_1");
+  // The newest reply doesn't hold this call: no key rather than another reply's.
+  assert.equal(callKey(journal(entries), "call_9"), undefined);
+  assert.equal(callKey(undefined, "call_0"), undefined);
+});
+
+test("a_keyed_call_names_its_key_on_every_request_for_it", async () => {
+  const r = rig({ surface: () => effective, confirm: () => effective });
+  await r.start();
+  r.ctx.sessionManager = { ...r.ctx.sessionManager, ...journal([reply("r1", null, ["c1"])]) };
+  await r.definitions.get("read").execute("c1", {}, undefined, undefined, r.ctx);
+  for (const [, request] of r.connection.toolCalls) {
+    assert.equal(request.call_id, "c1");
+    assert.equal(request.call_key, "r1/c1");
+  }
 });

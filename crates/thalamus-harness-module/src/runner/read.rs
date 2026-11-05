@@ -342,17 +342,23 @@ pub(super) fn loop_finished(last: &Row, latest_user: Option<&str>) -> bool {
 
 /// What a `session.read` asks for beside each entry, never inside its message: the
 /// writing run's rich UI stamp (`include_rich_ui`) and the entry's display facts
-/// (`include_display_facts`).
+/// (`include_display_facts`). `senders` serves the sender and display marks of the send
+/// that wrote an entry without the other display facts, as raw `session.history` entries
+/// carry them.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ReadOptions {
     pub rich_ui: bool,
     pub display_facts: bool,
+    pub senders: bool,
 }
 
 /// Each tool call's stored times, in call order (llm-runner `read_display_facts`). An
 /// OpenCode tool part keeps its call's start and end in `state.time`, keyed by the
-/// provider's `callID` as display rows are. Pi stores no per-call times, so its calls
-/// carry only their ids. A missing time stays absent, never taken from another clock.
+/// provider's `callID` as display rows are. Pi keeps no per-call times, but it stores the
+/// reply making a call when the model finishes it, just before running its calls, and
+/// each call's result as an entry of its own when it is answered: a Pi call's times are
+/// those two entries' own times (`answers`, by call id). A missing time stays absent,
+/// never taken from another clock.
 /// The display facts of each tool call in `message`, in call order. On OpenCode, which
 /// declares `call_identity`, each call also carries its call key (the durable part id
 /// once the call was handed to execution) and the schema pin `pin` finds stored for that
@@ -389,7 +395,7 @@ fn created_at(harness: &str, message: &Value, time: &Value) -> Option<u64> {
 
 /// The time Pi wrote a journal entry, from its RFC 3339 `timestamp`, in Unix
 /// milliseconds.
-fn pi_entry_time(entry: &Value) -> Option<u64> {
+pub(super) fn pi_entry_time(entry: &Value) -> Option<u64> {
     entry["timestamp"]
         .as_str()
         .and_then(|stamp| async_nats::datetime::parse_rfc3339(stamp).ok())
@@ -400,6 +406,7 @@ fn tool_times(
     harness: &str,
     message: &Value,
     pin: &dyn Fn(&str) -> Result<Option<String>, Refusal>,
+    answers: &BTreeMap<String, u64>,
 ) -> Result<Vec<cortexkit_role_llm_runner::read::ToolTime>, Refusal> {
     use cortexkit_role_llm_runner::read::ToolTime;
     if harness == crate::opencode2::HARNESS {
@@ -434,14 +441,31 @@ fn tool_times(
             .collect();
     }
     if harness == "pi" {
-        return Ok(message["message"]["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|block| block["type"] == "toolCall")
+        let made = pi_entry_time(message);
+        return super::call_identity::pi_calls(message)
             .filter_map(|block| block["id"].as_str())
-            .map(ToolTime::new)
-            .collect());
+            .map(|id| {
+                let mut call = ToolTime::new(id);
+                if let Some(at) = made {
+                    call = call.with_started_at(at);
+                }
+                if let Some(at) = answers.get(id) {
+                    call = call.with_finished_at(*at);
+                }
+                if let Some(key) = super::call_identity::pi_key(message, id) {
+                    // A call an older extension ran was recorded under its call id alone.
+                    let pinned = match pin(&key)? {
+                        Some(pin) => Some(pin),
+                        None => pin(id)?,
+                    };
+                    if let Some(pin) = pinned {
+                        call = call.with_schema_pin(pin);
+                    }
+                    call = call.with_call_key(key);
+                }
+                Ok(call)
+            })
+            .collect();
     }
     message["parts"]
         .as_array()
@@ -489,6 +513,17 @@ pub(super) fn opencode2_unanswered(item: &Value) -> Option<&'static str> {
     }
 }
 
+/// What [`Runner::beside`] finds to serve beside an entry.
+#[derive(Default)]
+struct Beside {
+    client_message_id: Option<String>,
+    sender: Option<String>,
+    speaks_for: Option<cortexkit_role_llm_runner::message_marks::SpeaksFor>,
+    notice: bool,
+    tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
+    notices: Vec<cortexkit_role_llm_runner::read::NoticeFact>,
+}
+
 #[derive(Serialize)]
 pub(super) struct Entry<'a> {
     pub ordinal: u64,
@@ -509,6 +544,18 @@ pub(super) struct Entry<'a> {
     /// when the read asks for display facts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_message_id: Option<String>,
+    /// The module whose send wrote the message, and that send's display marks, served
+    /// when the read asks for display facts and on every raw history entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaks_for: Option<cortexkit_role_llm_runner::message_marks::SpeaksFor>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub notice: bool,
+    /// The sends that rode this message's tool results, served only when the read asks
+    /// for display facts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<cortexkit_role_llm_runner::read::NoticeFact>,
     /// Each tool call's stored times, served only when the read asks for display facts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
@@ -812,6 +859,7 @@ impl Runner {
             ReadOptions {
                 rich_ui: request.include_rich_ui,
                 display_facts: request.include_display_facts,
+                senders: false,
             },
         )
     }
@@ -936,23 +984,15 @@ impl Runner {
                 None => None,
             };
             let rich_ui = entry_stamp(stored.run_id.as_ref(), &row.role)?;
-            let client_message_id = if options.display_facts && row.role == "user" {
-                self.store
-                    .snapshot(session_ref, |tx| tx.message_send_facts(&row.id))?
-                    .1
-            } else {
-                None
-            };
-            let tool_times = if options.display_facts {
-                tool_times(&session.harness, &message, &|key| {
-                    Ok(self
-                        .store
-                        .snapshot(session_ref, |tx| tx.call_dispatch(key))?
-                        .map(|(_, pin)| pin))
-                })?
-            } else {
-                Vec::new()
-            };
+            let beside = self.beside(
+                session_ref,
+                session,
+                stored.ordinal,
+                &row.id,
+                &row.role,
+                &message,
+                options,
+            )?;
             let completed_at = options
                 .display_facts
                 .then(|| completed_at(&session.harness, &message, &row.role, &row.time))
@@ -990,8 +1030,12 @@ impl Runner {
                 })?,
                 run,
                 rich_ui,
-                client_message_id,
-                tool_times,
+                client_message_id: beside.client_message_id,
+                sender: beside.sender,
+                speaks_for: beside.speaks_for,
+                notice: beside.notice,
+                notices: beside.notices,
+                tool_times: beside.tool_times,
                 completed_at,
                 created_at,
                 message: exposed.as_deref().unwrap_or(&row.raw),
@@ -1142,7 +1186,7 @@ impl Runner {
                     index as u64,
                     &final_of,
                     &entry_stamp,
-                    options.display_facts,
+                    options,
                 ),
                 _ => encode(&fetch(index)?),
             }
@@ -1264,6 +1308,63 @@ impl Runner {
         }
     }
 
+    /// The facts a read serves beside the entry at `ordinal` (message `mid`, of `role`),
+    /// never inside it, as `options` asks. Each is read from what the runner keeps apart
+    /// from the stored message: the send that wrote it, the call dispatch records, the
+    /// ride records naming it and, for a Pi reply, the result entries Pi stored after it.
+    #[allow(clippy::too_many_arguments)]
+    fn beside(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        ordinal: u64,
+        mid: &str,
+        role: &str,
+        message: &Value,
+        options: ReadOptions,
+    ) -> Result<Beside, Refusal> {
+        let mut beside = Beside::default();
+        if (options.display_facts || options.senders) && role == "user" {
+            let facts = self
+                .store
+                .snapshot(session_ref, |tx| tx.message_send_facts(mid))?;
+            if options.display_facts {
+                beside.client_message_id = facts.client_message_id;
+            }
+            beside.sender = facts.sender;
+            beside.speaks_for = facts.marks.speaks_for;
+            beside.notice = facts.marks.notice;
+        }
+        if !options.display_facts {
+            return Ok(beside);
+        }
+        let answers = if session.harness == "pi" && role == "assistant" {
+            self.pi_answer_times(
+                session_ref,
+                &session.lineage,
+                ordinal,
+                super::call_identity::pi_calls(message).count(),
+            )?
+        } else {
+            BTreeMap::new()
+        };
+        beside.tool_times = tool_times(
+            &session.harness,
+            message,
+            &|key| {
+                Ok(self
+                    .store
+                    .snapshot(session_ref, |tx| tx.call_dispatch(key))?
+                    .map(|(_, pin)| pin))
+            },
+            &answers,
+        )?;
+        if super::declares_group(&session.harness, groups::NOTICES) {
+            beside.notices = self.notices_on(session_ref, session, ordinal, message)?;
+        }
+        Ok(beside)
+    }
+
     /// One descriptors-mode page entry, from the entry's envelope columns and its
     /// descriptor record: the message with media and large payloads already replaced at
     /// intake, the fixed-budget fallback applied with references hashed at intake, and
@@ -1277,8 +1378,9 @@ impl Runner {
         ordinal: u64,
         final_of: &dyn Fn(&str) -> Result<Option<u64>, Refusal>,
         entry_stamp: &EntryStamp<'_>,
-        display_facts: bool,
+        options: ReadOptions,
     ) -> Result<String, Refusal> {
+        let display_facts = options.display_facts;
         let unreadable = |problem: &str| {
             tracing::warn!(target: "runner", reason = "read_entry_unreadable", ordinal, problem, "session.read page refused");
             Refusal::transient("a transcript entry cannot be read right now")
@@ -1314,23 +1416,15 @@ impl Runner {
         let rich_ui = entry_stamp(found.run_id.as_ref(), role)?;
         // The described message keeps each tool part's times and call ids: intake
         // replaces only media and large strings.
-        let client_message_id = if display_facts && role == "user" {
-            self.store
-                .snapshot(session_ref, |tx| tx.message_send_facts(mid))?
-                .1
-        } else {
-            None
-        };
-        let tool_times = if display_facts {
-            tool_times(&session.harness, base, &|key| {
-                Ok(self
-                    .store
-                    .snapshot(session_ref, |tx| tx.call_dispatch(key))?
-                    .map(|(_, pin)| pin))
-            })?
-        } else {
-            Vec::new()
-        };
+        let beside = self.beside(
+            session_ref,
+            session,
+            found.ordinal,
+            mid,
+            role,
+            base,
+            options,
+        )?;
         // OpenCode 1 keeps a message's time under `info`, OpenCode 2 at the top level; a
         // Pi entry's is the time Pi wrote it, from its own `timestamp`.
         let pi_time = (session.harness == "pi").then(|| {
@@ -1359,8 +1453,12 @@ impl Runner {
             })?,
             run,
             rich_ui,
-            client_message_id,
-            tool_times,
+            client_message_id: beside.client_message_id,
+            sender: beside.sender,
+            speaks_for: beside.speaks_for,
+            notice: beside.notice,
+            notices: beside.notices,
+            tool_times: beside.tool_times,
             completed_at,
             created_at,
             message: &placeholder,
@@ -1904,6 +2002,43 @@ mod loop_tests {
         assert_eq!(completed_at("pi", &stopped, "user", &unfinished), None);
     }
 
+    /// A Pi call's times are the times Pi stored the reply making it and the call's own
+    /// result entry, and its key names the reply. A schema pin recorded under the call id
+    /// alone, by an extension that didn't send the key, is still found.
+    #[test]
+    fn pi_tool_times_come_from_the_reply_and_its_result_entries() {
+        let message = json!({"type":"message","id":"e7","parentId":"e6",
+            "timestamp":"2026-11-04T10:35:41.765Z","message":{"role":"assistant","stopReason":"toolUse",
+            "content":[{"type":"text","text":"reading"},
+                {"type":"toolCall","id":"call_0","name":"read","arguments":{}},
+                {"type":"toolCall","id":"call_1","name":"read","arguments":{}}]}});
+        let answers = BTreeMap::from([("call_0".to_owned(), 1_793_788_542_000)]);
+        let pin = |key: &str| {
+            Ok(match key {
+                "e7/call_0" => Some("pin-keyed".to_owned()),
+                "call_1" => Some("pin-by-id".to_owned()),
+                _ => None,
+            })
+        };
+        let times = tool_times("pi", &message, &pin, &answers).unwrap();
+        assert_eq!(
+            serde_json::to_value(&times).unwrap(),
+            json!([
+                {"tool_call_id":"call_0","started_at":1_793_788_541_765_u64,
+                    "finished_at":1_793_788_542_000_u64,"call_key":"e7/call_0","schema_pin":"pin-keyed"},
+                {"tool_call_id":"call_1","started_at":1_793_788_541_765_u64,
+                    "call_key":"e7/call_1","schema_pin":"pin-by-id"}
+            ])
+        );
+        // A reply cut off before Pi ran its calls: no keys, and no answers.
+        let mut cut = message.clone();
+        cut["message"]["stopReason"] = json!("aborted");
+        let times = tool_times("pi", &cut, &pin, &BTreeMap::new()).unwrap();
+        assert!(times.iter().all(|time| time.call_key.is_none()
+            && time.schema_pin.is_none()
+            && time.finished_at.is_none()));
+    }
+
     #[test]
     fn opencode2_tool_times_come_from_the_stored_tool_item() {
         let message = json!({"type":"assistant","content":[
@@ -1913,7 +2048,8 @@ mod loop_tests {
             {"type":"tool","id":"call_2","name":"bash","time":{"created":11},
                 "state":{"status":"running","input":{}}}]});
         let pin = |_: &str| Ok(Some("tp1:read:abc:1".to_owned()));
-        let times = tool_times(crate::opencode2::HARNESS, &message, &pin).unwrap();
+        let times =
+            tool_times(crate::opencode2::HARNESS, &message, &pin, &BTreeMap::new()).unwrap();
         assert_eq!(
             serde_json::to_value(&times).unwrap(),
             json!([
@@ -1936,7 +2072,13 @@ mod loop_tests {
             failed("call_limit", crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT),
             failed("call_gate", crate::opencode2::endpoint::TOOL_NOT_SELECTED),
             failed("call_own", "exit status 1")]});
-        let times = tool_times(crate::opencode2::HARNESS, &message, &|_| Ok(None)).unwrap();
+        let times = tool_times(
+            crate::opencode2::HARNESS,
+            &message,
+            &|_| Ok(None),
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let unanswered: Vec<Value> = serde_json::to_value(&times)
             .unwrap()
             .as_array()

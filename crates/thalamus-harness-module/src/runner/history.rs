@@ -176,13 +176,15 @@ impl Runner {
                 if cursor.session != reference {
                     return Err(expired_cursor());
                 }
-                if cursor.history_version != session.history_version {
-                    let current = self.store.snapshot(reference, |tx| {
-                        tx.entry_identity(&session.lineage, cursor.anchor.ordinal)
-                    })?;
-                    if current != Some((cursor.anchor.mid.clone(), cursor.anchor.digest.clone())) {
-                        return Err(expired_cursor());
-                    }
+                // The cursor holds while the entry it was minted beside is still at its
+                // ordinal, unchanged. That is checked even at the history version it was
+                // minted under: a store restored from an older copy can be back at that
+                // version without the entry, and an empty page would wrongly answer it.
+                let current = self.store.snapshot(reference, |tx| {
+                    tx.entry_identity(&session.lineage, cursor.anchor.ordinal)
+                })?;
+                if current != Some((cursor.anchor.mid.clone(), cursor.anchor.digest.clone())) {
+                    return Err(expired_cursor());
                 }
                 if cursor.forward {
                     Span::Forward { from: cursor.at }
@@ -260,51 +262,18 @@ impl Runner {
                     .map_err(|_| Refusal::transient("history page unavailable"));
             }
             let display = DisplayPage::from_history(page, |entry| {
-                // Each harness's rows project through the contract's own display rules.
-                let limits = request.limits.as_ref();
-                let projected = match profile {
-                    crate::compaction::PI_SERIALIZER_PROFILE => display::pi(&entry.message, limits),
-                    crate::compaction::OPENCODE2_SERIALIZER_PROFILE => {
-                        display::opencode_v2(&entry.message, limits)
-                    }
-                    _ => display::opencode_aisdk(&entry.message, limits),
-                };
-                // A reply is already cleaned of the tag its model echoed where the session
-                // renders tags: the served body is (`harness_content::served_message`).
-                let mut row = projected
-                    .map_err(|_| Refusal::transient("host display projection unavailable"))?;
-                let (sender, client_message_id) = self
-                    .store
-                    .snapshot(reference, |tx| tx.message_send_facts(&entry.mid))?;
-                row.sender = sender;
-                row.client_message_id = client_message_id;
-                // Only the replies a stamped run's model wrote carry its stamp.
-                if roles
+                let role = roles
                     .get(&entry.mid)
-                    .is_some_and(|role| role == "assistant")
-                {
-                    if let Some(run) = &entry.run {
-                        row.rich_ui = self
-                            .store
-                            .snapshot(reference, |tx| {
-                                tx.run_summary::<super::read::RunMeta>(&run.run_id)
-                            })?
-                            .and_then(|run| run.rich_ui);
-                    }
-                }
-                // Call keys, schema pins and output references, for OpenCode 1 and 2 rows.
-                if profile == crate::compaction::SERIALIZER_PROFILE
-                    || profile == crate::compaction::OPENCODE2_SERIALIZER_PROFILE
-                {
-                    self.store.snapshot(reference, |tx| {
-                        super::call_identity::display(tx, &entry.message, &mut row)?;
-                        let opencode2 = (profile
-                            == crate::compaction::OPENCODE2_SERIALIZER_PROFILE)
-                            .then_some(&entry.message);
-                        super::output_refs::display(tx, &entry.mid, opencode2, &mut row)
-                    })?;
-                }
-                Ok::<_, Refusal>(row)
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                self.display_row(
+                    reference,
+                    &session,
+                    profile,
+                    role,
+                    entry,
+                    request.limits.as_ref(),
+                )
             })
             .map_err(|_| Refusal::transient("host display projection unavailable"))?;
             serde_json::to_string(&display)
@@ -366,6 +335,89 @@ impl Runner {
         }
     }
 
+    /// The display row of history entry `entry`, whose role the index recorded as
+    /// `role`. Each harness's rows project through the contract's own display rules for
+    /// the session's serializer profile; the projection itself marks a tool the model
+    /// provider ran (`provider_executed`, from OpenCode 2's stored `executed` flag; Pi has
+    /// no such tools). The runner then fills what the stored body lacks, from what it
+    /// keeps beside it.
+    pub(super) fn display_row(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        profile: &str,
+        role: &str,
+        entry: &HistoryEntry,
+        limits: Option<&display::Limits>,
+    ) -> Result<display::DisplayRow, Refusal> {
+        let projected = match profile {
+            crate::compaction::PI_SERIALIZER_PROFILE => display::pi(&entry.message, limits),
+            crate::compaction::OPENCODE2_SERIALIZER_PROFILE => {
+                display::opencode_v2(&entry.message, limits)
+            }
+            _ => display::opencode_aisdk(&entry.message, limits),
+        };
+        // A reply is already cleaned of the tag its model echoed where the session
+        // renders tags: the served body is (`harness_content::served_message`).
+        let mut row =
+            projected.map_err(|_| Refusal::transient("host display projection unavailable"))?;
+        if role == "user" {
+            let facts = self
+                .store
+                .snapshot(reference, |tx| tx.message_send_facts(&entry.mid))?;
+            row.sender = facts.sender;
+            row.client_message_id = facts.client_message_id;
+            row.speaks_for = facts.marks.speaks_for;
+            row.notice = facts.marks.notice;
+        }
+        if super::declares_group(&session.harness, groups::NOTICES) {
+            row.notices = self.notices_on(reference, session, entry.ordinal, &entry.message)?;
+        }
+        // Only the replies a run's model wrote carry that run's rich UI stamp.
+        if role == "assistant" {
+            if let Some(run) = &entry.run {
+                row.rich_ui = self
+                    .store
+                    .snapshot(reference, |tx| {
+                        tx.run_summary::<super::read::RunMeta>(&run.run_id)
+                    })?
+                    .and_then(|run| run.rich_ui);
+            }
+        }
+        // Call keys, schema pins (the tool definition each call ran under) and output
+        // references, for OpenCode 1 and 2 rows.
+        if profile == crate::compaction::SERIALIZER_PROFILE
+            || profile == crate::compaction::OPENCODE2_SERIALIZER_PROFILE
+        {
+            self.store.snapshot(reference, |tx| {
+                super::call_identity::display(tx, &entry.message, &mut row)?;
+                // An OpenCode 2 reply that names no reference shows its derived empty set.
+                let served = (profile == crate::compaction::OPENCODE2_SERIALIZER_PROFILE)
+                    .then_some(&entry.message);
+                super::output_refs::display(tx, &entry.mid, served, &mut row)
+            })?;
+        }
+        // A Pi reply's calls: their keys, the tool definitions they ran under, and their
+        // times, which are the times Pi stored the reply and each call's result entry.
+        if profile == crate::compaction::PI_SERIALIZER_PROFILE && role == "assistant" {
+            self.store.snapshot(reference, |tx| {
+                super::call_identity::display(tx, &entry.message, &mut row)
+            })?;
+            let made = super::read::pi_entry_time(&entry.message);
+            let answers = self.pi_answer_times(
+                reference,
+                &session.lineage,
+                entry.ordinal,
+                row.tool_calls_mut().count(),
+            )?;
+            for call in row.tool_calls_mut() {
+                call.started_at = made;
+                call.finished_at = answers.get(&call.tool_call_id).copied();
+            }
+        }
+        Ok(row)
+    }
+
     /// The anchor of the entry at `ordinal`, if the line still holds it.
     fn anchor_at(
         &self,
@@ -398,7 +450,8 @@ impl Runner {
         while next < to {
             // The read serializer, so bytes, run envelopes and digests cannot drift
             // between `session.read` and `session.history`. History entries carry no
-            // run stamp or display facts; a display row takes its run's stamp below.
+            // run stamp or display facts, but do carry the sender and display marks of
+            // the send that wrote them; a display row takes its run's stamp below.
             let page = self.page(
                 reference,
                 session,
@@ -406,7 +459,10 @@ impl Runner {
                 (to - next) as usize,
                 MAX_BYTES_MAXIMUM as usize,
                 request.media.unwrap_or_default(),
-                super::read::ReadOptions::default(),
+                super::read::ReadOptions {
+                    senders: super::declares_group(&session.harness, groups::MESSAGE_SENDERS),
+                    ..super::read::ReadOptions::default()
+                },
             )?;
             let page: Value = serde_json::from_str(&page)
                 .map_err(|_| Refusal::transient("history page unavailable"))?;
@@ -496,16 +552,28 @@ mod tests {
             .iter()
             .filter(|entry| entry["row"]["role"] == "assistant")
             .all(|entry| entry["row"].get("sender").is_none()));
+        // No sender ever enters a stored body. A default read carries none beside it
+        // either; raw history entries carry it beside the body (llm-runner 0.8.11).
         for method in ["session.read", "session.history"] {
             let raw = f.call(&owner(), method, json!({})).await.unwrap();
+            let entries = raw["messages"].as_array().unwrap();
             assert!(
-                raw["messages"].as_array().unwrap().iter().all(|entry| entry
-                    .get("sender")
-                    .is_none()
-                    && entry["message"].get("sender").is_none()
-                    && entry["message"]["info"].get("sender").is_none()),
+                entries
+                    .iter()
+                    .all(|entry| entry["message"].get("sender").is_none()
+                        && entry["message"]["info"].get("sender").is_none()),
                 "{raw}"
             );
+            let senders: Vec<&Value> = entries.iter().map(|entry| &entry["sender"]).collect();
+            if method == "session.read" {
+                assert!(senders.iter().all(|sender| sender.is_null()), "{raw}");
+            } else {
+                assert_eq!(
+                    senders,
+                    [&json!("prefrontal-core"), &json!("aft"), &Value::Null],
+                    "{raw}"
+                );
+            }
         }
     }
 
@@ -793,6 +861,104 @@ mod tests {
         let foreign = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&foreign).unwrap());
         let error = history(&f, json!({"cursor": foreign})).await.unwrap_err();
         assert_eq!(error.code, errors::CURSOR_EXPIRED);
+    }
+
+    /// A store restored from another copy can be back at the history version a cursor
+    /// names while holding a different entry where the cursor's was. The cursor expires
+    /// then too, rather than paging on from an entry that isn't the one it was minted
+    /// beside.
+    #[tokio::test]
+    async fn a_cursor_expires_when_its_entry_differs_at_its_own_version() {
+        let f = seeded(20).await;
+        let newest = history(&f, json!({"limit": 5})).await.unwrap();
+        let older = newest["older"].clone();
+        let key = owner().session_ref().unwrap();
+        let before = f.runner.session(&key).unwrap().unwrap().history_version;
+        f.store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE harness_runner_entry SET entry_digest='restored' WHERE session_ref=?1 AND ordinal=16",
+                    [&key],
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            f.runner.session(&key).unwrap().unwrap().history_version,
+            before
+        );
+        let error = history(&f, json!({"cursor": older, "limit": 5}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, errors::CURSOR_EXPIRED);
+    }
+
+    /// A tool the model provider ran itself, such as a hosted web search, is stored by
+    /// OpenCode 2 with its tool item marked `executed: true`. Its display row says so on
+    /// both the call and the result (`provider_executed`), so a reader knows the result
+    /// text isn't something the model read as a tool result. A tool the runner ran carries
+    /// no flag, and the call keys the runner adds leave the flag as it is.
+    #[tokio::test]
+    async fn an_opencode2_tool_the_provider_ran_is_marked_on_its_display_row() {
+        let f = fixture();
+        f.call(
+            &owner(),
+            "session.send",
+            json!({"prompt":"hello","send_id":"a"}),
+        )
+        .await
+        .unwrap();
+        let reference = owner().session_ref().unwrap();
+        let mut session = f.runner.session(&reference).unwrap().unwrap();
+        session.harness = crate::opencode2::HARNESS.into();
+        let stored = json!({"id":"msg_a","type":"assistant","finish":"stop",
+            "time":{"created":1,"completed":3},"model":{"providerID":"openai","id":"gpt-5"},
+            "content":[
+                {"type":"tool","id":"ws_1","name":"web_search","executed":true,
+                    "state":{"status":"completed","input":{"query":"news"},
+                        "content":[{"type":"text","text":"search results"}]},
+                    "time":{"created":1,"ran":1,"completed":2}},
+                {"type":"tool","id":"call_2","name":"read",
+                    "state":{"status":"completed","input":{"path":"a.txt"},
+                        "content":[{"type":"text","text":"file"}]},
+                    "time":{"created":2,"ran":2,"completed":3}},
+                {"type":"text","text":"done"}]});
+        let entry = HistoryEntry::new(2, "msg_a", 1, stored);
+        let row = f
+            .runner
+            .display_row(
+                &reference,
+                &session,
+                crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
+                "assistant",
+                &entry,
+                None,
+            )
+            .unwrap();
+        let parts = serde_json::to_value(&row).unwrap()["parts"].clone();
+        let shown: Vec<(Value, Value, Value)> = parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| matches!(part["type"].as_str(), Some("tool_call" | "tool_result")))
+            .map(|part| {
+                (
+                    part["type"].clone(),
+                    part["tool_call_id"].clone(),
+                    part["provider_executed"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (json!("tool_call"), json!("ws_1"), json!(true)),
+                (json!("tool_result"), json!("ws_1"), json!(true)),
+                (json!("tool_call"), json!("call_2"), Value::Null),
+                (json!("tool_result"), json!("call_2"), Value::Null),
+            ],
+            "{parts}"
+        );
+        assert_eq!(parts[0]["call_key"], "msg_a/ws_1", "{parts}");
     }
 
     /// `session.history` serves the same entries, ordinals and bytes as `session.read`.

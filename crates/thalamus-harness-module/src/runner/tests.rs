@@ -1426,20 +1426,76 @@ async fn subscribe_replays_from_start_and_a_cursor_survives_a_module_restart() {
         "the stream repeated an event"
     );
     assert!(after.iter().any(|e| e["event"]["type"] == "run_finished"));
-    for from in [
-        json!("sometime"),
-        json!({"wal_seq": 999, "sub_index": 0}),
-        json!({"wal": 1}),
-    ] {
+    // A `from` that is no cursor at all is malformed.
+    for from in [json!("sometime"), json!({"wal": 1}), json!(3), json!([])] {
+        let refused = f
+            .runner
+            .subscribe(&owner(), &json!({"from": from}))
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(refused.code, "invalid_params", "{from}");
+        assert_eq!(refused.detail.unwrap()["field"], "from", "{from}");
+    }
+    // A well-formed cursor the runner doesn't hold: past the session's newest event,
+    // naming no event of this session, or issued under another store epoch (a restore
+    // changes the epoch, so every cursor from before it is refused).
+    let mut past = head.clone();
+    past["wal_seq"] = json!(999_999);
+    let mut between = head.clone();
+    between["sub_index"] = json!(head["sub_index"].as_u64().unwrap() + 1_000);
+    let mut restored = head.clone();
+    restored["epoch"] = json!("an-epoch-before-a-restore");
+    for from in [past, between, restored] {
         assert_eq!(
             f.runner
                 .subscribe(&owner(), &json!({"from": from}))
                 .await
+                .map(|_| ())
                 .unwrap_err()
                 .code,
-            "invalid_params"
+            "cursor_expired",
+            "{from}"
         );
     }
+}
+
+/// A cursor one session handed out is refused by another as a cursor the runner doesn't
+/// hold, even where its position falls inside the other session's range of events.
+#[tokio::test]
+async fn a_cursor_from_another_session_is_one_the_runner_does_not_hold() {
+    let f = fixture();
+    let mut other = owner();
+    other.identity = BindIdentity::new("opencode", "s2");
+    f.call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    let mut source = f
+        .runner
+        .subscribe(&owner(), &json!({"from": "start"}))
+        .await
+        .unwrap();
+    let foreign = f.runner.poll(&mut source).unwrap()[0]["cursor"].clone();
+    f.call(&other, "session.send", send("hello", "b"))
+        .await
+        .unwrap();
+    // The other session's own events come after the foreign cursor's position.
+    f.call(&owner(), "session.send", send("again", "c"))
+        .await
+        .unwrap();
+    let refused = f
+        .runner
+        .subscribe(&other, &json!({"from": foreign}))
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(refused.code, "cursor_expired");
+    // The session that issued it still resumes from it.
+    assert!(f
+        .runner
+        .subscribe(&owner(), &json!({"from": foreign}))
+        .await
+        .is_ok());
 }
 
 #[tokio::test]

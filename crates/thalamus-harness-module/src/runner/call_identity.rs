@@ -26,6 +26,49 @@ fn opencode2_tools(message: &Value) -> impl Iterator<Item = &Value> {
         .filter(|item| item["type"] == "tool")
 }
 
+/// Whether `message` is a Pi journal entry: an id and type at the top level, and the
+/// RFC 3339 `timestamp` Pi writes on every entry (an OpenCode 2 row has `time` instead).
+pub(crate) fn is_pi_entry(message: &Value) -> bool {
+    message.get("info").is_none() && message["type"].is_string() && message["timestamp"].is_string()
+}
+
+/// A Pi assistant entry's tool calls (its `toolCall` content blocks), in the order the
+/// model wrote them.
+pub(crate) fn pi_calls(entry: &Value) -> impl Iterator<Item = &Value> {
+    entry["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "toolCall")
+}
+
+/// The durable key of a Pi tool call: `<assistant entry id>/<call id>`, the same shape as
+/// OpenCode 2's and for the same reason: the call id is the model's, which a model may
+/// reuse in a later step, and the entry id tells the two apart. Pi hands every call of a
+/// reply that stopped to use tools to execution once that reply is stored, so such a
+/// reply's calls have keys and any other reply's calls (cut off before Pi ran them) have
+/// none.
+pub(crate) fn pi_key(entry: &Value, call: &str) -> Option<String> {
+    let entry_id = entry["id"].as_str().filter(|id| !id.is_empty())?;
+    (entry["message"]["stopReason"] == "toolUse" && !call.is_empty())
+        .then(|| format!("{entry_id}/{call}"))
+}
+
+/// Where a Pi call was dispatched and the schema pin it ran under. The extension names a
+/// plan tool call by its key when it runs it in the module, and the dispatch is recorded
+/// under that key; an older extension named it by the call id alone, so a call it ran is
+/// found under that id.
+pub(crate) fn pi_dispatch(
+    tx: &store::Tx<'_>,
+    key: &str,
+    call: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    match tx.call_dispatch(key)? {
+        Some(found) => Ok(Some(found)),
+        None => tx.call_dispatch(call),
+    }
+}
+
 /// Pending arguments are not prepared yet. Once OpenCode hands the durable part
 /// to execution, its id names that call independently of a reused model callID.
 pub(super) fn key(part: &Value) -> Option<&str> {
@@ -41,6 +84,26 @@ pub(super) fn attribution(
     tx: &store::Tx<'_>,
     message: &Value,
 ) -> rusqlite::Result<Vec<ToolCallAttribution>> {
+    if is_pi_entry(message) {
+        let mid = message["id"].as_str().unwrap_or_default();
+        return pi_calls(message)
+            .filter_map(|block| block["id"].as_str())
+            .map(|id| {
+                let mut call = ToolCallAttribution::new(id);
+                if let Some(key) = pi_key(message, id) {
+                    if let Some((module, _)) = pi_dispatch(tx, &key, id)? {
+                        call.dispatched_to = Some(module);
+                        // Pi stores a call's result as an entry of its own, so the reply
+                        // holding the call can't say whether it was answered. A call the
+                        // runner still holds as running has no answer yet.
+                        call.indeterminate = tx.live_tool(mid, id)?.is_some();
+                    }
+                    call.call_key = Some(key);
+                }
+                Ok(call)
+            })
+            .collect();
+    }
     if message["content"].is_array() {
         return opencode2_tools(message)
             .filter_map(|item| item["id"].as_str().map(|id| (item, id)))
@@ -82,6 +145,19 @@ pub(super) fn display(
     message: &Value,
     row: &mut cortexkit_role_llm_runner::display::DisplayRow,
 ) -> rusqlite::Result<()> {
+    if is_pi_entry(message) {
+        for (block, call) in pi_calls(message).zip(row.tool_calls_mut()) {
+            let Some(id) = block["id"].as_str() else {
+                continue;
+            };
+            call.call_key = pi_key(message, id);
+            call.schema_pin = match &call.call_key {
+                Some(key) => pi_dispatch(tx, key, id)?.map(|(_, pin)| pin),
+                None => None,
+            };
+        }
+        return Ok(());
+    }
     if message["content"].is_array() {
         let shown = row.parts.iter_mut().filter_map(|part| match part {
             cortexkit_role_llm_runner::display::DisplayPart::ToolCall(call) => Some(call),

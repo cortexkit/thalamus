@@ -29,7 +29,7 @@ management dialect is gone, and any method not listed here or in the
 |---|---|
 | major | `llm-runner/v1`, stability `alpha` |
 | ops | `session.output_refs`, `session.output_ref_read`, `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `run.tool_calls`, `session.user_command`, `session.user_command_status`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix` |
-| base capabilities | `output_refs`, `app_readers`, `sender_succession`, `read_display_facts`, `call_identity`, `transcript_reads`, `host_history`, `history_display`, `client_message_id`, `run_ops`, `run_status`, `held_calls`, `run_cancel`, `run_cancel_by_interrupt`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `live_events`, `step_events`, `plans`, `system_text_default`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `user_commands`, `attachments`, `adopt`, `structured_output`, `submit_streamed_siblings`, `structured_output_per_session`, `session_usage`, `head_sender`, `session_change`, `refresh_relaunch`, `rich_ui_stamp`, `finish_reason`, `message_senders` |
+| base capabilities | `output_refs`, `app_readers`, `sender_succession`, `read_display_facts`, `call_identity`, `transcript_reads`, `host_history`, `history_display`, `client_message_id`, `run_ops`, `run_status`, `held_calls`, `run_cancel`, `run_cancel_by_interrupt`, `queue`, `steer`, `interrupt`, `retract`, `streaming`, `live_events`, `step_events`, `plans`, `system_text_default`, `retention`, `delivery_order`, `send_status`, `run_tool_calls`, `run_usage`, `turn_directives`, `interrupt_reason`, `user_commands`, `attachments`, `adopt`, `structured_output`, `submit_streamed_siblings`, `structured_output_per_session`, `session_usage`, `head_sender`, `session_change`, `refresh_relaunch`, `rich_ui_stamp`, `finish_reason`, `message_senders`, `message_marks` |
 | conditional capabilities | `max_steps`, `max_output_tokens`, `no_tools`, each added only when the host reports that it enforces that limit |
 | `session_capabilities_from` | `admission` |
 | `max_bytes` | default 1 MiB, maximum 3 MiB |
@@ -440,6 +440,8 @@ Every refusal is an ERROR body `{code, message, detail?}` and writes nothing.
 | `plan_drift` | A later send's plan, or an adoption's plan, differs from the plan applied at host start | `frozen?`, `sent` |
 | `lineage_changed` | A read naming a lineage that is not the session's current one | — |
 | `unknown_mid` | `after_mid` names no message in the lineage | — |
+| `cursor_expired` | A well-formed `session.subscribe` cursor the runner no longer holds: issued for another session, from before a store restore (another epoch), from an earlier history line, or past the session's newest event. A `session.history` cursor whose entry, or an older one, changed or was removed (checked at every history version, so a restored store is covered), or one minted for another session | — |
+| `invalid_params` | `speaks_for` or `notice` on a send to a runner that doesn't declare `message_marks`; both at once (`field: "notice"`); `speaks_for` from a sender that doesn't own the route's scope (`field: "speaks_for"`); a malformed agent id (`field: "speaks_for.agent_id"`). Checked before anything is written, a parked session's wake included | `field` |
 | `unknown_run` | `run.result` or `run.tool_calls` for a run the session does not have | — |
 | `reply_too_large` | A page holding a single message that does not fit one 4 MiB frame | `bytes`, `limit`, `subject` |
 | `expired` | A read, `run.status`, `run.cancel`, `session.retract` or `session.subscribe` on a session past its retention | `expired_at_ms` |
@@ -666,16 +668,19 @@ A plan's `compaction_item` (`{provider, preset?, params?}`) names the session's
 `session.subscribe` streams durable metadata from the module store as STREAM_DATA frames:
 `admitted`, `send_accepted`, `delivered`, `run_started`, `run_ended`, `message`,
 `retracted`, `adopted`, `landed_late` and `run_status`, named by `runner_event`. Each carries `kind: "control"` and a `cursor` of the
-form `{wal_seq, sub_index, epoch?}`. Until the module first repairs a restored store
+form `{wal_seq, sub_index, epoch?, session?}`. Event positions are numbered per session,
+so `session` (a short digest of the session reference) says which session issued the
+cursor; a cursor without it, from a build before it was kept, is taken as the
+session's own. Until the module first repairs a restored store
 (a scrub, described under "Storage and rollback" below), the epoch is absent and old
 heads remain valid across ordinary restarts. Every scrub creates a fresh OS-random
 128-bit epoch, encoded as a hexadecimal string and committed in the durable scrub
 row. Normal restarts reuse that token. The random token does not derive from the
 clock or restored diagnostic generation. After a scrub, a cursor with an absent or different
-epoch is refused as
-`invalid_params` naming `from`, like other invalid `session.subscribe.from` positions
-(the subscription contract is `llm-runner/v1` §7: an unknown attach point is
-refused naming `from`; `invalid_params` is the malformed-request code in §12.1). The caller must use `"start"` or a fresh read's `head`;
+epoch is refused `cursor_expired`, as is any other well-formed cursor the runner no
+longer holds (another session's, one from an earlier history line, or one past the
+session's newest event); a `from` that is no cursor at all is refused `invalid_params`
+naming `from` (`llm-runner/v1` §7). The caller must use `"start"` or a fresh read's `head`;
 no position is guessed in the restored stream. `from` otherwise takes `"start"`,
 `"live"` (the default) or a cursor. A CANCEL frame ends the stream. An open
 subscription does not poll: it reads the log when it starts, then waits on the session's
@@ -819,8 +824,10 @@ the member, before any send is recorded. There is no generic fallback to `queue`
 | `dispatch_attribution` | refused | Finished calls expose durable keys and recorded providers, but session.read does not yet expose unfinished assistant rows |
 | `app_readers` | supported | A plan's `readers` list decides who reads the session: the listed modules, the owner and the compaction provider. Without it, read admission is unchanged. A refresh's readers and senders take effect when it is accepted |
 | `sender_succession` | supported | A plan sender may name the module it succeeds. A successor's keyed send and `send.status` check that predecessor's record first, one hop only |
-| `read_display_facts` | supported | `include_display_facts` adds a user message's `client_message_id` and each tool call's stored times beside the entry, never inside it. OpenCode's times come from the tool part; Pi stores none |
-| `call_identity` | supported | Display tool calls and live tool events carry the attribution key and the provider pin recorded at dispatch, never a later catalog pin |
+| `read_display_facts` | supported | `include_display_facts` adds a user message's `client_message_id`, sender and display marks, the notices riding its tool results, and each tool call's stored times beside the entry, never inside it. OpenCode's times come from the tool part; a Pi call's are the times Pi stored the reply making it and the call's result entry |
+| `call_identity` | supported | Display tool calls and live tool events carry the attribution key and the provider pin recorded at dispatch, never a later catalog pin. On Pi a call's key is `<reply entry id>/<call id>`; the extension sends it when it runs a plan tool, and a call an older extension ran is found by its call id |
+| `notices` | served on OpenCode 2 and Pi | A send that rode a tool result is served as a `notices` fact on the message holding that result (on Pi, the `toolResult` entry, part 0), from the ride record, and announced by `notice_delivered` when it lands. Neither moves `history_version` |
+| `message_marks` | served | `speaks_for` (scope owner only) and `notice` are kept with the send's record and served beside its sender on opted-in reads, raw history and display rows |
 | `streaming` | served | Durable subscription cursors |
 | `live_events` | served | Typed lifecycle controls, coalesced display deltas and mid-turn attach replay |
 | `message_senders` | served | A sent user message's display row names the sending module and the send's `client_message_id` from its `message_started` on. The OpenCode runner names a send's message before OpenCode writes it, and holds every user message's start until the message is stored. On Pi, a user message's start also waits for the extension to report which delivery wrote it |

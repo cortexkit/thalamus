@@ -30,6 +30,7 @@ mod lifecycle;
 mod lineage;
 pub(crate) mod media;
 mod native_window;
+mod notices;
 mod output_refs;
 pub mod plan;
 pub(crate) mod read;
@@ -58,6 +59,8 @@ mod tests;
 mod turn_events;
 #[cfg(test)]
 pub(crate) use tests::fakes as test_fakes;
+#[cfg(test)]
+mod tests_message_marks;
 #[cfg(test)]
 mod tests_opencode2_real;
 #[cfg(test)]
@@ -228,6 +231,9 @@ pub const GROUPS: &[&str] = &[
     // `message_started` on: the runner names a send's message before OpenCode writes it,
     // and holds a user message's start until that message is stored.
     groups::MESSAGE_SENDERS,
+    // A send's display marks are kept with its record and served beside its sender,
+    // whatever host stores the message.
+    groups::MESSAGE_MARKS,
 ];
 
 /// The role ops served, which are exactly the ops of [`GROUPS`] plus the required ones.
@@ -314,6 +320,17 @@ pub const GROUPS_PI: &[&str] = &[
     // starting run, which ends `error` with `host_relaunch_failed`.
     groups::SESSION_CHANGE,
     groups::REFRESH_RELAUNCH,
+    // Each tool call's key is `<assistant entry id>/<call id>`, as on OpenCode 2, since a
+    // model may reuse a call id in a later step. The extension sends that key when it runs
+    // a plan tool in the module, so the schema pin recorded at dispatch is found by it; a
+    // call an older extension ran is found by its call id alone.
+    groups::CALL_IDENTITY,
+    // A send that rode a tool result is served as a notice on the `toolResult` entry that
+    // carried it, from the ride record the runner keeps, and announced live when it lands.
+    groups::NOTICES,
+    // A send may say whose words it carries (`speaks_for`) or that it is the module's own
+    // automatic message (`notice`); the marks are kept with the send's record.
+    groups::MESSAGE_MARKS,
 ];
 /// The delivery list modes Pi heads take (runner contract `delivery_order_modes`).
 const PI_DELIVERY_MODES: &[&str] = &["tool_result", "steer", "idle_start"];
@@ -417,6 +434,12 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // model on the session, so a run-starting delivery switches it first
     // (`runner::head_selection`). Only the standard tier is taken: no `service_tier`.
     groups::HEAD_SELECTION,
+    // A send that rode a tool result is served as a notice on the message holding that
+    // result, from the ride record the runner keeps, and announced live when it lands.
+    groups::NOTICES,
+    // A send may say whose words it carries (`speaks_for`) or that it is the module's own
+    // automatic message (`notice`); the marks are kept with the send's record.
+    groups::MESSAGE_MARKS,
 ];
 pub const OPS_OPENCODE2: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -837,6 +860,12 @@ pub struct Cursor {
     pub epoch: Option<String>,
     pub wal_seq: u64,
     pub sub_index: u64,
+    /// The session the cursor was issued for ([`Cursor::session_of`]). Positions are
+    /// numbered per session, so one session's position can name another event in
+    /// another session. Absent on cursors issued before it was kept, which are taken to
+    /// be the session's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 impl Cursor {
     pub fn to_head(&self) -> Map<String, Value> {
@@ -844,6 +873,14 @@ impl Cursor {
             Ok(Value::Object(map)) => map,
             _ => Map::new(),
         }
+    }
+
+    /// How a cursor names the session `session_ref`: a short digest, so the reference
+    /// itself never travels in a cursor a reader stores.
+    pub(crate) fn session_of(session_ref: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(format!("{session_ref}:cursor"));
+        digest[..8].iter().map(|b| format!("{b:02x}")).collect()
     }
 }
 
@@ -1027,6 +1064,15 @@ pub(crate) struct SendRecord {
     /// was accepted. Its delivery asks the host to run under it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<thalamus_harness::ledger::RunModel>,
+    /// Whose words the send carries, or that it is the sending module's own automatic
+    /// message (the `message_marks` group): served beside the sender of the message the
+    /// send wrote, or of the notice it rode as. Kept here, never in the stored message.
+    #[serde(default, skip_serializing_if = "unmarked")]
+    pub marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
+}
+
+fn unmarked(marks: &cortexkit_role_llm_runner::message_marks::MessageMarks) -> bool {
+    *marks == Default::default()
 }
 
 /// One run: started by a queue or interrupt send (or a steer with no run active), and
@@ -1610,6 +1656,17 @@ impl Runner {
         ) {
             if let Some(plan) = params.get("plan") {
                 plan::check_output_refs(plan, groups_for_harness(self.mode, binding.harness()))?;
+            }
+        }
+        // A send's display marks are refused before anything is written, the wake of a
+        // parked session below included.
+        if method == ops::SESSION_SEND {
+            if let Some(object) = params.as_object() {
+                send::message_marks(
+                    binding,
+                    groups_for_harness(self.mode, binding.harness()),
+                    object,
+                )?;
             }
         }
         if method != ops::ROLE_DESCRIBE && !self.reads_as_provider(binding, method) {

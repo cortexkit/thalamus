@@ -836,13 +836,13 @@ impl Runner {
 }
 
 /// Put the reference set descriptors of message `mid` on its display row: each call
-/// set's on its call, and its reply text's on the row. `opencode2` is the message's
-/// served body when it is an OpenCode 2 row, whose reply that names no reference shows
-/// its derived empty set.
+/// set's on its call, and its reply text's on the row. `served` is the message's served
+/// body when it is an OpenCode 2 row, whose reply that names no reference shows its
+/// derived empty set.
 pub(super) fn display(
     tx: &store::Tx<'_>,
     mid: &str,
-    opencode2: Option<&Value>,
+    served: Option<&Value>,
     row: &mut cortexkit_role_llm_runner::display::DisplayRow,
 ) -> rusqlite::Result<()> {
     for descriptor in tx.output_ref_descriptors(mid)? {
@@ -858,7 +858,7 @@ pub(super) fn display(
             row.output_refs = Some(descriptor);
         }
     }
-    if let Some(message) = opencode2 {
+    if let Some(message) = served {
         if row.output_refs.is_none() {
             row.output_refs = empty_reply_set(tx, mid, message)?;
         }

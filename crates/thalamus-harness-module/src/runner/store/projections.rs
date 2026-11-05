@@ -370,6 +370,23 @@ impl Tx<'_> {
             .and_then(|e| self.hydrate_one(e))
     }
 
+    /// The id of the newest assistant entry before `ordinal`, found through the role
+    /// index without reading any body.
+    pub(crate) fn assistant_before(
+        &self,
+        lineage: &str,
+        ordinal: u64,
+    ) -> rusqlite::Result<Option<String>> {
+        self.tx
+            .query_row(
+                "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
+                 AND role='assistant' AND ordinal<?3 ORDER BY ordinal DESC LIMIT 1",
+                params![self.session_ref, lineage, ordinal],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
     /// An entry's ordinal and whether the runner wrote it (a send delivered with a tool
     /// result) rather than the host.
     #[cfg(test)]

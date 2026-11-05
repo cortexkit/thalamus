@@ -23,8 +23,6 @@ impl Rig {
     /// A Pi head whose journal holds e0..e9 on its active path plus one abandoned
     /// branch; the runner has indexed the active path, e0..e9, as ordinals 1..10.
     async fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("session.jsonl");
         let mut rows = Vec::new();
         for index in 0..10u32 {
             let parent = (index > 0).then(|| format!("e{}", index - 1));
@@ -38,6 +36,14 @@ impl Rig {
             ));
         }
         let abandoned = entry("abandoned", Some("e2"), "user", "old branch", 30);
+        Self::journal(rows, Some((4, abandoned))).await
+    }
+
+    /// A Pi head whose journal holds `rows` in order, with `abandoned` written before the
+    /// row at its index; the runner has indexed `rows`, numbered from 1.
+    async fn journal(rows: Vec<Value>, abandoned: Option<(usize, Value)>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("session.jsonl");
         let mut out = std::fs::File::create(&file).unwrap();
         writeln!(
             out,
@@ -45,11 +51,10 @@ impl Rig {
             json!({"type":"session","version":3,"id":"pi-history","cwd":"/p"})
         )
         .unwrap();
-        for row in rows.iter().take(4) {
-            writeln!(out, "{row}").unwrap();
-        }
-        writeln!(out, "{abandoned}").unwrap();
-        for row in rows.iter().skip(4) {
+        for (index, row) in rows.iter().enumerate() {
+            if let Some((_, abandoned)) = abandoned.as_ref().filter(|(at, _)| *at == index) {
+                writeln!(out, "{abandoned}").unwrap();
+            }
             writeln!(out, "{row}").unwrap();
         }
         drop(out);
@@ -134,8 +139,11 @@ impl Rig {
     }
 
     async fn history(&self, params: Value) -> Result<Value, Refusal> {
-        let body =
-            serde_json::to_vec(&json!({"method": "session.history", "params": params})).unwrap();
+        self.call("session.history", params).await
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, Refusal> {
+        let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
         let reply = self.runner.dispatch(&self.binding, &body).await?;
         Ok(serde_json::from_str(&reply).unwrap())
     }
@@ -247,4 +255,148 @@ async fn history_display_rows_use_the_pi_projection() {
     assert_eq!(rows[0]["row"]["role"], "user");
     assert_eq!(rows[1]["row"]["role"], "assistant");
     assert_eq!(rows[1]["row"]["text"], "text 1");
+}
+
+/// A Pi head whose journal holds one step that used tools: a prompt (e0), a reply
+/// calling `call_0` and `call_1` (e1), each call's result (e2, e3) and the final reply
+/// (e4). One send rode `call_1`'s result, as a notice speaking for an agent.
+async fn tool_step() -> Rig {
+    let call = |id: &str| json!({"type": "toolCall", "id": id, "name": "read", "arguments": {}});
+    let answer = |id: &str, parent: &str, call: &str, at: &str| {
+        json!({"type": "message", "id": id, "parentId": parent, "timestamp": at,
+            "message": {"role": "toolResult", "toolCallId": call, "toolName": "read",
+                "content": [{"type": "text", "text": format!("{call} output")}], "isError": false}})
+    };
+    let rows = vec![
+        entry("e0", None, "user", "read both", 0),
+        json!({"type": "message", "id": "e1", "parentId": "e0",
+            "timestamp": "2026-10-31T10:00:01.250Z",
+            "message": {"role": "assistant", "stopReason": "toolUse",
+                "content": [{"type": "text", "text": "reading"}, call("call_0"), call("call_1")]}}),
+        answer("e2", "e1", "call_0", "2026-10-31T10:00:03.500Z"),
+        answer("e3", "e2", "call_1", "2026-10-31T10:00:07.000Z"),
+        entry("e4", Some("e3"), "assistant", "done", 9),
+    ];
+    let rig = Rig::journal(rows, None).await;
+    let reference = rig.binding.session_ref().unwrap();
+    let lineage = rig.runner.session(&reference).unwrap().unwrap().lineage;
+    // The ride record a landing keeps on Pi: the assistant entry and the call's own id.
+    let mut send: SendRecord = serde_json::from_value(json!({
+        "send_id": json!(["notifier", "ride-1"]).to_string(),
+        "sender": "notifier", "lineage": lineage, "fields": {}, "delivery": "tool_result",
+        "ordered": {"modes": ["tool_result"], "sender": "notifier", "dedupe_key": null,
+            "expires_at_ms": null, "landed_as": "tool_result",
+            "tool_result": {"mid": "e1", "part": 2, "call_key": "call_1",
+                "rendered": "\n\nreminder", "entry_mid": "", "entry": "", "at": 5}},
+        "run_id": "r", "delivery_id": "ride-1", "state": "accepted", "first": false,
+        "accepted_at": 1,
+    }))
+    .unwrap();
+    send.marks.speaks_for = Some(cortexkit_role_llm_runner::message_marks::SpeaksFor::new(
+        "agent-a",
+    ));
+    rig.runner
+        .store
+        .write(&reference, |tx| tx.put_send(&send.send_id, &send))
+        .unwrap();
+    rig
+}
+
+fn by_mid<'a>(page: &'a Value, mid: &str) -> &'a Value {
+    page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == mid)
+        .unwrap_or_else(|| panic!("no {mid}: {page}"))
+}
+
+/// Each Pi call is served with its key, `<reply entry id>/<call id>`, and its two times:
+/// when Pi stored the reply making it, and when it stored the call's result. Both come
+/// from Pi's own journal, so history Pi kept before the runner hosted it has them too.
+#[tokio::test]
+async fn pi_calls_carry_their_key_and_the_times_pi_stored_them() {
+    let rig = tool_step().await;
+    let before = rig.call("session.head", json!({})).await.unwrap();
+    let facts = rig
+        .call(
+            "session.read",
+            json!({"from_ordinal": 1, "include_display_facts": true}),
+        )
+        .await
+        .unwrap();
+    let reply = by_mid(&facts, "e1");
+    assert_eq!(
+        reply["tool_times"],
+        json!([
+            {"tool_call_id": "call_0", "started_at": 1_793_440_801_250_u64,
+                "finished_at": 1_793_440_803_500_u64, "call_key": "e1/call_0"},
+            {"tool_call_id": "call_1", "started_at": 1_793_440_801_250_u64,
+                "finished_at": 1_793_440_807_000_u64, "call_key": "e1/call_1"},
+        ])
+    );
+    let keys: Vec<&Value> = reply["tool_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| &call["call_key"])
+        .collect();
+    assert_eq!(keys, [&json!("e1/call_0"), &json!("e1/call_1")]);
+    let display = rig
+        .history(json!({"from_ordinal": 1, "limit": 10, "form": "display"}))
+        .await
+        .unwrap();
+    let calls: Vec<Value> = by_mid(&display, "e1")["row"]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|part| part["type"] == "tool_call")
+        .map(|part| json!([part["call_key"], part["started_at"], part["finished_at"]]))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            json!(["e1/call_0", 1_793_440_801_250_u64, 1_793_440_803_500_u64]),
+            json!(["e1/call_1", 1_793_440_801_250_u64, 1_793_440_807_000_u64]),
+        ]
+    );
+    let after = rig.call("session.head", json!({})).await.unwrap();
+    assert_eq!(after["history_version"], before["history_version"]);
+}
+
+/// A send that rode a Pi tool result is a notice on the `toolResult` entry that carried
+/// it, at its first part, under the carrying call's key, and nowhere else. A default read
+/// carries no notice.
+#[tokio::test]
+async fn a_pi_ride_is_a_notice_on_the_result_entry_that_carried_it() {
+    let rig = tool_step().await;
+    let fact = json!([{"part": 0, "call_key": "e1/call_1", "send_id": "ride-1",
+        "sender": "notifier", "text": "reminder", "delivered_as": "tool_result",
+        "speaks_for": {"agent_id": "agent-a"}}]);
+    let facts = rig
+        .call(
+            "session.read",
+            json!({"from_ordinal": 1, "include_display_facts": true}),
+        )
+        .await
+        .unwrap();
+    for mid in ["e0", "e1", "e2", "e4"] {
+        assert!(by_mid(&facts, mid).get("notices").is_none(), "{mid}");
+    }
+    assert_eq!(by_mid(&facts, "e3")["notices"], fact);
+    let display = rig
+        .history(json!({"from_ordinal": 1, "limit": 10, "form": "display"}))
+        .await
+        .unwrap();
+    assert_eq!(by_mid(&display, "e3")["row"]["notices"], fact);
+    assert!(by_mid(&display, "e2")["row"].get("notices").is_none());
+    let plain = rig
+        .call("session.read", json!({"from_ordinal": 1}))
+        .await
+        .unwrap();
+    assert!(plain["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|entry| entry.get("notices").is_none()));
 }

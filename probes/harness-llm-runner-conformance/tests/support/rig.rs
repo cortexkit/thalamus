@@ -1036,6 +1036,16 @@ impl LlmRunnerSubject for Subject {
         }
         result
     }
+    /// The carrying result of a notice, read from OpenCode 2's own store rather than from
+    /// any runner reply.
+    async fn notices_stored_output(
+        &self,
+        handle: &Instance,
+        session: &str,
+        arguments: &Value,
+    ) -> Result<(String, u32, String, String), HarnessError> {
+        native::notices_stored_output(&handle.root, session, arguments).await
+    }
     async fn seed_session_history(
         &self,
         _handle: &Instance,

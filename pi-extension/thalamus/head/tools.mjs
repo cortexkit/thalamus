@@ -17,6 +17,9 @@ const TOOL_REQUEST_MS = 120_000;
 // with that surface, and one it never heard about as a first report.
 const CONFIRM_ATTEMPTS = 3;
 const CONFIRM_RETRY_MS = 500;
+// How many entries back from the leaf a call's reply is looked for. A reply's results
+// and the controls between them are all that can follow it while its calls run.
+const CALL_KEY_WALK = 512;
 
 function deadline(tool, args) {
   const reply = tool.reply;
@@ -94,6 +97,29 @@ function readSurface(value) {
     system_text: value.system_text, install: value.install === true };
 }
 
+// A tool call's durable key, `<assistant entry id>/<call id>`: the call id is the
+// model's, which a model may reuse in a later step, and the entry holding the call tells
+// the two apart. Pi stores a reply before it runs the reply's calls and stores each
+// result after it, so the reply is the first assistant entry on the path back from the
+// session's leaf. Undefined when that entry doesn't hold the call, or isn't found.
+export function callKey(manager, toolCallId) {
+  let id = manager?.getLeafId?.();
+  const seen = new Set();
+  while (id !== null && id !== undefined && !seen.has(id) && seen.size < CALL_KEY_WALK) {
+    seen.add(id);
+    const entry = manager.getEntry?.(id);
+    if (!entry) return undefined;
+    const message = entry.type === "message" ? entry.message : undefined;
+    if (message?.role === "assistant") {
+      const holds = Array.isArray(message.content)
+        && message.content.some((block) => block?.type === "toolCall" && block.id === toolCallId);
+      return holds ? `${entry.id}/${toolCallId}` : undefined;
+    }
+    id = entry.parentId;
+  }
+  return undefined;
+}
+
 // Registers the plan's tools for each attached session and answers Pi's system prompt
 // with the plan's text. `session(id)` returns the attached session's
 // `{connection, initial}`, where `initial` is the module's open reply.
@@ -125,12 +151,16 @@ export function registerPlanTools(pi, { session, onError = () => {}, confirmRetr
         async execute(toolCallId, params, signal, _onUpdate, ctx) {
           const current = session(ctx.sessionManager.getSessionId());
           if (!current) throw new Error("thalamus_session_detached");
-          const cancel = () => { void current.connection.cancelTool({ call_id: toolCallId }).catch(onError); };
+          // The module records the call's dispatch under its key, which every reader of
+          // the session is served; a call whose reply can't be found goes by its id alone.
+          const key = callKey(ctx.sessionManager, toolCallId);
+          const ids = key === undefined ? { call_id: toolCallId } : { call_id: toolCallId, call_key: key };
+          const cancel = () => { void current.connection.cancelTool(ids).catch(onError); };
           if (signal?.aborted) throw new Error("cancelled");
           signal?.addEventListener("abort", cancel, { once: true });
           try {
             const until = performance.now() + deadline(tool, params);
-            let reply = await current.connection.tool({ call_id: toolCallId, tool: tool.name, args: params ?? {} },
+            let reply = await current.connection.tool({ ...ids, tool: tool.name, args: params ?? {} },
               TOOL_REQUEST_MS);
             // The call still runs in the module (a provider may hold it until a person
             // consents): ask again until it settles or its own limit passes.
@@ -141,7 +171,7 @@ export function registerPlanTools(pi, { session, onError = () => {}, confirmRetr
                 cancel();
                 throw new Error("deadline");
               }
-              reply = await current.connection.waitTool({ call_id: toolCallId }, Math.min(TOOL_REQUEST_MS, remaining));
+              reply = await current.connection.waitTool(ids, Math.min(TOOL_REQUEST_MS, remaining));
             }
             if (reply?.accepted === false) throw new Error(reply.reason ?? "tool_refused");
             const outcome = reply?.result;

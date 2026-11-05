@@ -7,8 +7,9 @@
 //! message is the one whose results this request carries. If it asked for tool results
 //! (`finish: "tool-calls"`) and no earlier request carried them, each waiting send lands
 //! on its last completed tool call. The landing is recorded durably before the surface
-//! answers, together with the send's own transcript entry, a user message the runner
-//! holds and the host doesn't. Every request from then on carries the same `rides`,
+//! answers, and is the send's whole record: the send has no transcript entry of its own,
+//! and readers are served it as a notice on the message holding that result (`notices`).
+//! Every request from then on carries the same `rides`,
 //! which the plugin appends to that call's result, so a request's bytes never change.
 //! The host's stored tool result is never changed.
 use super::tool_result::{entry_mid, landings, Landing, SEPARATOR};
@@ -127,10 +128,11 @@ impl Runner {
         let newest = self
             .store
             .snapshot_reading_bodies(session_ref, |tx| tx.newest_assistant(&session.lineage))?;
-        let Some((mid, part, call_key)) = newest
-            .and_then(|entry| serde_json::from_str::<Value>(&entry.raw).ok())
-            .and_then(|message| carrier(&session.harness, &message))
+        let Some(message) = newest.and_then(|entry| serde_json::from_str::<Value>(&entry.raw).ok())
         else {
+            return Ok(false);
+        };
+        let Some((mid, part, call_key)) = carrier(&session.harness, &message) else {
             return Ok(false);
         };
         // An earlier request already carried these results: a later one sends them
@@ -191,7 +193,10 @@ impl Runner {
             ordered.landed_as = Some(Mode::ToolResult);
             ordered.tool_result = Some(landing.clone());
             send.delivery = Mode::ToolResult.as_str().into();
-            let delivered = Delivered::new(delivered_as::STEP).with_ref(&call_key);
+            // The receipt names the carrying call by the key the call is served under.
+            let delivered = Delivered::new(delivered_as::STEP)
+                .with_ref(&call_key)
+                .with_call_key(super::notices::served_call_key(&session.harness, &landing));
             send.delivered = Some(delivered.clone());
             // It joins the run whose request carries it, as a steer does.
             if let Some(run) = carrying {
@@ -214,8 +219,39 @@ impl Runner {
             ));
             changed.push(index);
         }
-        session.tool_result_step = Some(mid);
+        session.tool_result_step = Some(mid.clone());
         session.last_activity = now;
+        // Readers hear of each landed send as a notice on the message holding the result
+        // it rode (see `notices`): on OpenCode 2 the assistant message whose tool item
+        // carried it, on Pi the `toolResult` entry Pi stored for that call, already
+        // recorded, since the extension asks only once the session's entries are in.
+        let carrying = if changed.is_empty() {
+            None
+        } else if session.harness == "pi" {
+            let calls = super::call_identity::pi_calls(&message).count();
+            let found =
+                self.pi_result_entry(session_ref, &session.lineage, &mid, &call_key, calls)?;
+            if found.is_none() {
+                tracing::warn!(target: "runner", session = %session_ref, %mid,
+                    "a tool result carrying a notice is not recorded yet; no live notice event");
+            }
+            found.map(|result| (result, 0))
+        } else {
+            Some((mid.clone(), part))
+        };
+        let notices: Vec<Value> = match &carrying {
+            Some((at, part)) => changed
+                .iter()
+                .filter_map(|index| {
+                    let send = &sends[*index];
+                    let landing = send.ordered.as_ref()?.tool_result.as_ref()?;
+                    let key = super::notices::served_call_key(&session.harness, landing);
+                    let fact = super::notices::fact(send, landing, *part, &key);
+                    Some(super::notices::delivered_event(&fact, at))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         // Recorded before the surface answers: the request that sends it, and every
         // later one, replay it from here. The send's landing is its whole record: its
         // text lives in the tool result it rode, as the model saw it, never in a
@@ -230,6 +266,9 @@ impl Runner {
             }
             for (_, delivered) in &landed {
                 tx.event(delivered.clone());
+            }
+            for notice in &notices {
+                tx.event(notice.clone());
             }
             Ok(())
         })?;

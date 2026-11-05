@@ -93,6 +93,51 @@ fn api(native: &str, rest: &str) -> String {
     format!("/api/session/{native}/{rest}")
 }
 
+/// The tool result a notice rode (a send delivered with that result rather than as a
+/// message of its own), read from the server's own store: the assistant
+/// message holding the call made with `arguments`, the tool item's index in that
+/// message's content, the call's key (`<message id>/<call id>`, as the runner keys it)
+/// and the result's text as OpenCode 2 stored it, without anything appended to it.
+pub async fn notices_stored_output(
+    root: &Path,
+    name: &str,
+    arguments: &Value,
+) -> Result<(String, u32, String, String), HarnessError> {
+    let (client, native) = host(root, name)?;
+    for message in messages(&client, &native).await? {
+        let Some(items) = message["content"].as_array() else {
+            continue;
+        };
+        for (index, item) in items.iter().enumerate() {
+            if item["type"] != "tool" || item["state"]["input"] != *arguments {
+                continue;
+            }
+            let mid = message["id"]
+                .as_str()
+                .ok_or_else(|| error("a message has no id"))?;
+            let call = item["id"]
+                .as_str()
+                .ok_or_else(|| error("a tool item has no id"))?;
+            let output: String = match &item["state"]["content"] {
+                Value::String(text) => text.clone(),
+                blocks => blocks
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|block| block["text"].as_str())
+                    .collect(),
+            };
+            return Ok((
+                mid.to_owned(),
+                u32::try_from(index).map_err(error)?,
+                format!("{mid}/{call}"),
+                output,
+            ));
+        }
+    }
+    Err(error("no stored tool call was made with those arguments"))
+}
+
 /// The names in the server's command menu that the runner registered.
 ///
 /// The kit asks for the commands a runner listed in its host's menu. OpenCode's
