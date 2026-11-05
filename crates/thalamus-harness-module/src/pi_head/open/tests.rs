@@ -2394,8 +2394,8 @@ async fn core_turn(
 /// Context). A send whose delivery list is `tool_result` waits while Pi is idle, then
 /// goes out with the first request that sends a tool result: its text follows that
 /// result. Every later request carries it the same way, so the request bytes before it
-/// never change. The send reads as delivered with that call, and the provider reads it
-/// in that tool part's `delivered` list.
+/// never change. The send reads as delivered with that call, the provider reads it in
+/// that tool part's `delivered` list, and no message of its own holds its text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_head_sends_a_reminder_with_the_next_tool_result() {
@@ -2483,18 +2483,18 @@ async fn real_pi_head_sends_a_reminder_with_the_next_tool_result() {
     )
     .await
     .unwrap_or_else(|refusal| panic!("session.read refused: {refusal:?}"));
-    let entry = page["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["message"].to_string().contains("RIDE_REMINDER"))
-        .unwrap_or_else(|| panic!("the reminder has no entry: {page}"))
-        .clone();
-    assert_eq!(entry["delivered_as"]["mode"], "tool_result", "{entry}");
-    assert_eq!(
-        entry["delivered_as"]["call_key"],
-        call_key.as_str(),
-        "{entry}"
+    assert!(
+        page["messages"].as_array().is_some_and(|m| !m.is_empty()),
+        "{page}"
+    );
+    // Its text lives in the tool result it rode, never in a message of its own.
+    let own = page["messages"].as_array().unwrap().iter().find(|entry| {
+        entry["message"].to_string().contains("RIDE_REMINDER")
+            || entry["delivered_as"]["mode"] == "tool_result"
+    });
+    assert!(
+        own.is_none(),
+        "the reminder became a message of its own: {own:?}"
     );
     // The provider reads it in the carrying tool part's `delivered` list.
     let mut provider = core.clone();

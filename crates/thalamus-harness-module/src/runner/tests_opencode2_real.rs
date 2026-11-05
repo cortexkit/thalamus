@@ -1307,8 +1307,8 @@ async fn real_opencode2_display_rows_name_each_messages_sender() {
 /// A plan-named sender's `tool_result` send, accepted while a tool call runs, rides that
 /// call's result (llm-runner `delivery_order`): the next model request carries its text
 /// right after the result, every later request carries the same bytes, and no request
-/// carries it as a message of its own. The session then holds the send as an entry of its
-/// own, delivered with that call.
+/// carries it as a message of its own. The session holds no message of its own for the
+/// send either: it reads back delivered with that call, and no entry carries its text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
@@ -1398,18 +1398,17 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
             json!({"from_ordinal": 1, "limit": 50}),
         )
         .await;
-    let entry = page["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["message"].to_string().contains("REMINDER_TEXT"))
-        .unwrap_or_else(|| panic!("the reminder has no entry: {page}"))
-        .clone();
-    assert_eq!(entry["delivered_as"]["mode"], "tool_result", "{entry}");
-    assert_eq!(
-        entry["delivered_as"]["call_key"],
-        call_key.as_str(),
-        "{entry}"
+    assert!(
+        page["messages"].as_array().is_some_and(|m| !m.is_empty()),
+        "{page}"
+    );
+    let own = page["messages"].as_array().unwrap().iter().find(|entry| {
+        entry["message"].to_string().contains("REMINDER_TEXT")
+            || entry["delivered_as"]["mode"] == "tool_result"
+    });
+    assert!(
+        own.is_none(),
+        "the reminder became a message of its own: {own:?}"
     );
     rig.running.shutdown().await;
 }
@@ -1757,10 +1756,10 @@ async fn real_opencode2_reads_on_an_idle_session_cost_a_few_messages() {
     rig.running.shutdown().await;
 }
 
-/// A subscriber that follows a session from the start (core does, each time it
-/// reconnects) replays every tool call the session made. Its pages read the calls'
-/// messages from OpenCode in one call per page and never decode the whole session
-/// record, which holds the plan: a moved head replays tens of thousands of calls.
+/// A subscriber that follows a session from the start replays every tool call the
+/// session made. Its pages read the calls' messages from OpenCode in one call per page
+/// and never decode the whole session record, which holds the plan: replaying a session
+/// imported with a long history can involve tens of thousands of calls.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_replay_reads_tool_calls_by_page() {

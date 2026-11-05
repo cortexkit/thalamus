@@ -216,48 +216,11 @@ impl Runner {
         }
         session.tool_result_step = Some(mid);
         session.last_activity = now;
-        let delivered_as =
-            serde_json::to_string(&EntryDelivery::new(Mode::ToolResult).with_call_key(&call_key))
-                .expect("an entry delivery is JSON");
-        let tag_rendered: Vec<bool> = changed
-            .iter()
-            .map(|index| {
-                let run_id = &sends[*index].run_id;
-                match runs.iter().find(|r| &r.run_id == run_id) {
-                    Some(run) => Ok(run.tag_rendered),
-                    // A send not joined to a run in progress keeps the run it was
-                    // accepted under.
-                    None => self
-                        .store
-                        .read(session_ref, |tx| {
-                            tx.run_summary::<super::read::RunMeta>(run_id)
-                        })
-                        .map(|run| run.is_some_and(|run| run.tag_rendered)),
-                }
-            })
-            .collect::<Result<_, Error>>()?;
         // Recorded before the surface answers: the request that sends it, and every
-        // later one, replay it from here.
+        // later one, replay it from here. The send's landing is its whole record: its
+        // text lives in the tool result it rode, as the model saw it, never in a
+        // message of its own, so nothing is added to the transcript.
         self.store.write(session_ref, |tx| {
-            let entries: Vec<super::store::transcript::NewEntry<'_>> = landed
-                .iter()
-                .zip(&changed)
-                .zip(&tag_rendered)
-                .map(|(((landing, _), index), tag_rendered)| {
-                    super::store::transcript::NewEntry {
-                        raw: &landing.entry,
-                        written_at: landing.at,
-                        run_id: Some(&sends[*index].run_id),
-                        delivered_as: Some(&delivered_as),
-                        tag_rendered: *tag_rendered,
-                    }
-                })
-                .collect();
-            let start = if entries.is_empty() {
-                0
-            } else {
-                tx.append_transcript(&session, &entries)?
-            };
             tx.put_session(&session, now)?;
             for index in &changed {
                 tx.put_send(&sends[*index].send_id, &sends[*index])?;
@@ -265,8 +228,7 @@ impl Runner {
             for run in joined.values() {
                 tx.put_run(&run.run_id, run)?;
             }
-            for (offset, (landing, delivered)) in landed.iter().enumerate() {
-                tx.event(json!({"event": "message", "ordinal": start + offset as u64, "mid": landing.entry_mid, "role": "user"}));
+            for (_, delivered) in &landed {
                 tx.event(delivered.clone());
             }
             Ok(())
