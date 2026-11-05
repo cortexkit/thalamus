@@ -175,9 +175,16 @@ pub trait Provider: Send + Sync {
     ) -> Result<OpenedRoute, Outcome>;
 }
 
-/// The harness name a tool route binds with when the session's own identity isn't known
-/// (a route opened outside a hosted session).
-pub(crate) const TOOL_HARNESS: &str = "opencode";
+/// The harness name a tool route binds with when it is for no hosted session (a plan's
+/// catalog read) or its session's identity isn't recorded: the harness this module
+/// hosts, `pi` on Pi heads and `opencode2` otherwise. A tool module may trust a
+/// (module, harness) pair, and no session of ours runs under any other harness.
+pub(crate) fn tool_harness() -> &'static str {
+    match crate::config::ModuleMode::running() {
+        crate::config::ModuleMode::PiHeads => "pi",
+        crate::config::ModuleMode::OpenCode => "opencode2",
+    }
+}
 
 /// The identity a session's routes bind with: its harness and its session id, as its
 /// compaction route binds too.
@@ -194,14 +201,14 @@ pub struct SessionBind {
 /// session id but not its harness, so its routes never look like the old host's copy of
 /// the session, which may still run: a background task's completion must reach the moved
 /// session, not wake the old copy. Without a known session identity the route binds
-/// [`TOOL_HARNESS`] and the host's session id.
+/// [`tool_harness`] and the host's session id.
 pub(crate) fn tool_bind(
     host_session: &str,
     bind: Option<&SessionBind>,
 ) -> subc_protocol::BindIdentity {
     match bind {
         Some(bind) => bind.identity.clone(),
-        None => subc_protocol::BindIdentity::new(TOOL_HARNESS, host_session),
+        None => subc_protocol::BindIdentity::new(tool_harness(), host_session),
     }
 }
 
@@ -241,7 +248,7 @@ pub fn route_open_body(
     scope: Option<&crate::management::SessionScope>,
     identity: ConsumerIdentity,
 ) -> Result<Value, Outcome> {
-    let bind = native_session_id.map(|id| subc_protocol::BindIdentity::new(TOOL_HARNESS, id));
+    let bind = native_session_id.map(|id| subc_protocol::BindIdentity::new(tool_harness(), id));
     subc_route::open_body(module_id, bind.as_ref(), scope, identity)
 }
 /// The reason a provider's reply holds the call, when the reply is a held reply

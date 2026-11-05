@@ -770,7 +770,7 @@ async fn native_call_reaches_owner_with_host_call_id() {
             (
                 "aft".to_owned(),
                 Some(subc_protocol::BindIdentity::new(
-                    crate::native_tools::TOOL_HARNESS,
+                    crate::native_tools::tool_harness(),
                     &session.native_id.0
                 )),
                 crate::native_tools::tests::scope()

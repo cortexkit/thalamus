@@ -231,7 +231,7 @@ pub(super) fn open_body(
     // A catalog read is for no session.
     let binding = bind
         .cloned()
-        .unwrap_or_else(|| BindIdentity::new(super::TOOL_HARNESS, "catalog-preflight"));
+        .unwrap_or_else(|| BindIdentity::new(super::tool_harness(), "catalog-preflight"));
     Ok(
         json!({"op":"route.open","target":RouteTarget::ToolProvider { module_id: module_id.into() },
         "identity":binding, "consumer_identity":identity,

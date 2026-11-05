@@ -1243,8 +1243,13 @@ pub(crate) fn new_incarnation() -> String {
 }
 
 impl Runner {
+    /// Whether this runner serves `method` at all. Pi heads serve their llm-runner ops and
+    /// the compaction provider's three (thalamus-pi declares `compaction-runner/v1`);
+    /// which caller may use them is decided per route at dispatch.
     pub(crate) fn serves_method(&self, method: &str) -> bool {
-        self.mode != crate::config::ModuleMode::PiHeads || OPS_PI.contains(&method)
+        self.mode != crate::config::ModuleMode::PiHeads
+            || OPS_PI.contains(&method)
+            || compaction::COMPACTION_RUNNER_OPS.contains(&method)
     }
     /// `plans` is the tool-provider route factory plan items are fetched through; without
     /// one, a plan is refused `fetch_unavailable`.

@@ -220,7 +220,7 @@ fn missing_scope_never_falls_back_to_bare_carrier() {
         module_id: crate::MODULE_ID.into(),
         launch_nonce: "test".into(),
     };
-    let bind = subc_protocol::BindIdentity::new(TOOL_HARNESS, "ses_host");
+    let bind = subc_protocol::BindIdentity::new(tool_harness(), "ses_host");
     let result = subc_route::open_body("aft", Some(&bind), None, identity);
     assert_eq!(
         result,
@@ -237,7 +237,10 @@ fn scoped_route_open_preserves_core_selector_and_host_identity() {
     };
     let body = subc_route::open_body(
         "different-provider",
-        Some(&subc_protocol::BindIdentity::new(TOOL_HARNESS, "ses_host")),
+        Some(&subc_protocol::BindIdentity::new(
+            tool_harness(),
+            "ses_host",
+        )),
         Some(&scope()),
         identity,
     )
@@ -246,7 +249,7 @@ fn scoped_route_open_preserves_core_selector_and_host_identity() {
         body["scope"],
         json!({"owner":{"kind":"reserved","module_id":"prefrontal-core"},"ref":"agent-scope","scope_epoch":9})
     );
-    assert_eq!(body["identity"]["harness"], "opencode");
+    assert_eq!(body["identity"]["harness"], "opencode2");
     assert_eq!(body["target"]["module_id"], "different-provider");
     assert_eq!(body["identity"]["session"], "ses_host");
     assert!(!body["identity"]
@@ -271,7 +274,10 @@ fn project_attribution_does_not_change_scope_authority() {
     assert_eq!(original.ledger_id(), attributed.ledger_id());
     let body = subc_route::open_body(
         "tools",
-        Some(&subc_protocol::BindIdentity::new(TOOL_HARNESS, "ses_host")),
+        Some(&subc_protocol::BindIdentity::new(
+            tool_harness(),
+            "ses_host",
+        )),
         Some(&attributed),
         ConsumerIdentity {
             module_id: crate::MODULE_ID.into(),
@@ -897,4 +903,18 @@ async fn every_tool_route_binds_the_sessions_own_identity() {
             ),
         ]
     );
+}
+
+/// A tool route for no hosted session (a plan's catalog read) binds the harness this
+/// module hosts: a tool module trusts known (module, harness) pairs, and none of our
+/// sessions runs under OpenCode 1's `opencode`.
+#[test]
+fn a_catalog_read_binds_the_hosted_harness() {
+    let identity = ConsumerIdentity {
+        module_id: "thalamus-harness".into(),
+        launch_nonce: "test".into(),
+    };
+    let body = subc_route::open_body("aft", None, Some(&scope()), identity).unwrap();
+    assert_eq!(body["identity"]["harness"], "opencode2", "{body}");
+    assert_eq!(body["identity"]["session"], "catalog-preflight", "{body}");
 }
