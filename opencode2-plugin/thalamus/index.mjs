@@ -9,7 +9,7 @@
 // answers only for sessions it hosts.
 import { closeSync, readSync } from "node:fs";
 import { rememberHostMedia } from "./host-media.mjs";
-import { renderWithPlan, withRides } from "./render.mjs";
+import { carriesRides, renderWithPlan, withRides } from "./render.mjs";
 import { restoreRow } from "./restore.mjs";
 import { installRouting } from "./routing.mjs";
 import { load } from "./vendor/compaction-view/index.mjs";
@@ -336,10 +336,13 @@ export function createThalamus({
       event.messages = renderWithPlan(messages, rows, surface.plan, await clean());
     }
     // The sends the module delivered with a tool result follow that result, on this
-    // request and every later one, so the request's bytes never change.
-    if (Array.isArray(surface.rides) && surface.rides.length > 0) {
+    // request and every later one, so the request's bytes never change. They come only
+    // from a plan: the compaction plan's tool parts, or the rides-only plan the module
+    // answers a session without one.
+    const items = surface.plan?.items ?? surface.ride_plan?.items;
+    if (carriesRides(items)) {
       rows ??= await ctx.session.context({ sessionID: event.sessionID });
-      event.messages = withRides(event.messages, rows, surface.rides);
+      event.messages = withRides(event.messages, rows, items);
     }
     // The run's output cap (runner contract `max_output_tokens`): never above what the
     // send asked for, nor above the model's own limit, which OpenCode puts here first.

@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use cortexkit_compaction_view::render::{plan, PlanItem};
+use cortexkit_compaction_view::render::{plan, plan_at, PlanItem};
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::view::{View, ViewRefusal};
 use serde::Serialize;
@@ -71,7 +71,11 @@ impl HostPlan {
 /// than the plan covers, at four bytes a token. A view that no longer fits is left out,
 /// as the step leaves it out. `window` says how `entries` were read ([`host_plan`]).
 pub fn rendered_tokens(entries: &[Entry], view: Option<&View>, window: Option<&WindowBase>) -> u64 {
-    let Ok(plan) = host_plan(entries, view, window).or_else(|_| host_plan(entries, None, window))
+    // The plan version only decides which rides render, and the estimate counts each
+    // kept part whole, rides included, so any version gives the same estimate.
+    let version = cortexkit_compaction_view::PLAN_VERSION;
+    let Ok(plan) = host_plan(entries, view, version, window)
+        .or_else(|_| host_plan(entries, None, version, window))
     else {
         return 0;
     };
@@ -126,9 +130,15 @@ fn encoded<T: Serialize + ?Sized>(value: &T) -> usize {
 /// The plan for `entries`, with `view` applied, or as they are when the session has no
 /// view yet. `entries` are the whole transcript when `window` is `None`, else the window
 /// after its base's cut, numbered above its checkpoint ([`super::views::window_edits`]).
+///
+/// `plan_version` is the view library's plan version the view was first rendered under
+/// ([`super::views::Views::applied_plan_version`]). Each tool part lists the sends that
+/// ride its result under that version's rules, so a view keeps rendering its rides as
+/// its first request did.
 pub fn host_plan(
     entries: &[Entry],
     view: Option<&View>,
+    plan_version: u32,
     window: Option<&WindowBase>,
 ) -> Result<HostPlan, ViewRefusal> {
     let checkpoint = window.map_or(0, |base| base.checkpoint);
@@ -137,7 +147,12 @@ pub fn host_plan(
             .map_err(|mid| ViewRefusal::UnknownMessage { mid })?,
         None => std::borrow::Cow::Borrowed(&[][..]),
     };
-    let items = plan(entries, &edits)?.items;
+    let items = match plan_at(plan_version, entries, &edits) {
+        Some(planned) => planned?.items,
+        // A version this library doesn't render, written by a newer build before a
+        // rollback: the library's own rules are the nearest it has.
+        None => plan(entries, &edits)?.items,
+    };
     let by_mid: BTreeMap<&str, &Entry> = entries
         .iter()
         .map(|entry| (entry.mid.as_str(), entry))

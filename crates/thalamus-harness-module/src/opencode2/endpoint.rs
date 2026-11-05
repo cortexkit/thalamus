@@ -188,6 +188,15 @@ impl Endpoint {
                 // Before a model request (`step: true`), the session's compaction runs
                 // first: the request renders from the plan it answers, or is refused.
                 if step {
+                    // Sends waiting to ride the tool results this request sends for the
+                    // first time land first (`Runner::land_request_rides`), so the plan
+                    // built next lists them. A landing that can't be recorded refuses
+                    // the request, which never goes out without it.
+                    if let Err(error) = self.runner.land_request_rides(reference).await {
+                        tracing::warn!(target: "opencode2", %session, %error,
+                            "a model step was refused: its tool-result sends could not be recorded");
+                        return Ok(json!({"managed": true, "refused": "tool_result_unrecorded"}));
+                    }
                     let digest = crate::runner::store::transcript::digest(
                         &json!({"system": surface["system_text"], "tools": surface["tools"]}),
                     );
@@ -223,19 +232,22 @@ impl Endpoint {
                     {
                         return Ok(json!({"managed": true, "refused": refused}));
                     }
-                    // Sends waiting to ride the tool results this request sends for the
-                    // first time land now, and every send the history carries on a tool
-                    // result goes out with the request (`Runner::request_rides`). A
-                    // landing that can't be recorded refuses the request, which never
-                    // goes out without it.
-                    match self.runner.request_rides(reference).await {
-                        Ok(rides) => surface["rides"] = json!(rides),
-                        Err(error) => {
-                            tracing::warn!(target: "opencode2", %session, %error,
-                                "a model step was refused: its tool-result sends could not be recorded");
-                            return Ok(
-                                json!({"managed": true, "refused": "tool_result_unrecorded"}),
-                            );
+                    // A session with no plan still carries every send its history put on
+                    // a tool result: the plugin renders them from a rides-only plan.
+                    if surface.get("plan").is_none() {
+                        match self.runner.request_ride_plan(reference) {
+                            Ok(Some(rides)) => {
+                                surface["ride_plan"] =
+                                    serde_json::to_value(&rides).map_err(|_| "shim_unavailable")?;
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                tracing::warn!(target: "opencode2", %session, %error,
+                                    "a model step was refused: its tool-result sends could not be read");
+                                return Ok(
+                                    json!({"managed": true, "refused": "tool_result_unrecorded"}),
+                                );
+                            }
                         }
                     }
                 }

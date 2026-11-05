@@ -76,6 +76,13 @@ pub(crate) struct Landing {
     pub entry: String,
     /// When it was delivered, in milliseconds since the Unix epoch.
     pub at: u64,
+    /// The send's ride forms: its delivery list restricted to `tool_result` and
+    /// `turn_system`, in list order, as the compaction contract lists them on the
+    /// carrying tool part. Recorded only by the runners that render a ride with the
+    /// llm-runner contract's shared `rides` helper, so it also tells a ride landed before
+    /// them, whose bytes keep their old placement, from one landed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forms: Option<Vec<cortexkit_role_compaction::part::RideForm>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -189,6 +196,45 @@ pub(super) fn landings<'a>(
     // Stable: sends delivered at one step keep the order they were accepted in.
     found.sort_by_key(|(_, landing)| landing.at);
     found
+}
+
+/// A landed send as the compaction contract lists it in its carrying tool part's
+/// `delivered` list: its sender, its plan template when it has one, and its text, the
+/// bytes after the separator that a ride renders after the result. A ride landed with
+/// its forms recorded also names its send and its forms; one landed before never gains
+/// them, since its entry was already served without them. `None` for a send that
+/// isn't an ordered one, which never lands.
+pub(super) fn delivered_item(
+    send: &SendRecord,
+    landing: &Landing,
+) -> Option<cortexkit_role_compaction::part::Delivered> {
+    let ordered = send.ordered.as_ref()?;
+    let text = landing
+        .rendered
+        .strip_prefix(SEPARATOR)
+        .unwrap_or(&landing.rendered);
+    let mut item = cortexkit_role_compaction::part::Delivered::new(&ordered.sender, text);
+    if let Some(template) = &ordered.template {
+        item = item.with_template(template);
+    }
+    if let Some(forms) = &landing.forms {
+        item = item.with_send_id(&send.send_id).with_forms(forms.clone());
+    }
+    Some(item)
+}
+
+/// A send's ride forms: its delivery list restricted to the two forms a ride can take,
+/// in list order (llm-runner `tool_result` delivery).
+pub(super) fn ride_forms(modes: &[Mode]) -> Vec<cortexkit_role_compaction::part::RideForm> {
+    use cortexkit_role_compaction::part::RideForm;
+    modes
+        .iter()
+        .filter_map(|mode| match mode {
+            Mode::ToolResult => Some(RideForm::ToolResult),
+            Mode::TurnSystem => Some(RideForm::TurnSystem),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The edits that replay each delivered send's text and files in the lineage.
@@ -509,6 +555,9 @@ impl Runner {
                         entry_mid,
                         entry,
                         at: now,
+                        // OpenCode 1's rides go out as the shim's own append edits, not
+                        // through a render plan.
+                        forms: None,
                     });
                     order.landed_as = Some(Mode::ToolResult);
                 }
@@ -838,6 +887,7 @@ impl Runner {
                             ),
                             entry_mid,
                             at: now,
+                            forms: None,
                         },
                     };
                     // A retry must tag and append the same entry, even if the process

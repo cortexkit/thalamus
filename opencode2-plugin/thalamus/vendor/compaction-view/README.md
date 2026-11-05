@@ -2,12 +2,17 @@
 
 The compaction contract's view library, built for JavaScript runners. The OpenCode 2 plugin uses it to
 clean a model reply's text (`clean_reply`), so its rendering matches the module's and
-the provider's byte for byte.
+the provider's byte for byte. The plugin's tests also check, through it, that the plans
+the module sends list the same parts and rides the library plans (`plan_at`).
 
-- Source: `cortexkit-compaction-view-wasm` 0.1.0 from crates.io, published from
-  `cortexkit/commons` commit `1f1a17bf050457932fe58dc390138ec4936f7738`. It builds on
-  `cortexkit-compaction-view` 0.1.0, the same release the module's `Cargo.toml` pins.
-- `compaction_view.wasm`: sha256 `af7f45004058a4542a7628a3d941903985ee6f91ac8371882d72eb7aaf22196b`.
+- Source: `cortexkit-compaction-view-wasm` 0.1.0 from `cortexkit/commons` commit
+  `ac72b0aa0f0a5e2a225feb075912cab5c38bd226`, built there with that checkout's
+  `Cargo.lock`. It builds on `cortexkit-compaction-view` 0.1.3, the same release the
+  module's `Cargo.toml` pins.
+- `compaction_view.wasm`: sha256 `99a8708a22ad397d5f9d9020704ff0f71913750907e22994d4338c8b9ccd0c2d`,
+  built on the Linux build server with rustc 1.99.0. The module embeds the source
+  paths of the crates it takes from crates.io, under the build's cargo home (there
+  `/motor-home/cargo`), so a build with another cargo home gives other bytes.
 - `index.mjs`: the crate's own loader (`js/index.mjs`), unchanged, sha256
   `8153c52bb1343df08d5e59a9723f9cee45bb9c161ef6c7087722a0d8fd495855`.
 
@@ -21,4 +26,5 @@ cp crates/cortexkit-compaction-view-wasm/js/index.mjs index.mjs
 ```
 
 The crate's `build.sh` does the same and runs every rendering vector through the loader.
-Move both files and this note together with the module's pin.
+Move both files and this note together with the module's pin, and keep the Pi
+extension's copy (`pi-extension/thalamus/vendor/compaction-view/`) the same.

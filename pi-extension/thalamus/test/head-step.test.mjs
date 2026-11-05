@@ -153,12 +153,21 @@ test("a plan naming an entry off the active path is refused as stale", async () 
 });
 
 test("a session the module says needn't ask stops asking after the first answer", async () => {
-  const module = connection({ answer: { per_request: false, rides: [] } });
+  const module = connection({ answer: { per_request: false } });
   const step = createStep({ queue, connection: module, helpers: { toMessages }, clean });
   assert.equal(await step.render({}, manager([message("a", null, "user", "hi")])), undefined);
   assert.equal(step.render({}, manager([])), undefined, "later requests don't wait on the module");
   assert.equal(module.calls.length, 1);
 });
+
+// A ride as a plan lists it on its tool part: its place in the part's `delivered` list and
+// that list's item. A ride the module landed since it records ride forms names its send.
+const ride = (index, text, send_id = `send-${index}`) => ({
+  index, sender: "notifier", text, text_bytes: text.length,
+  ...(send_id === null ? {} : { send_id, forms: ["tool_result"] }),
+});
+// Plan items holding one entry `mid` whose tool call `callId` carries `rides`.
+const carrying = (mid, callId, rides, extra = {}) => [{ item: "entry", ordinal: 2, mid, parts: [{ id: callId, prefix: false, ...extra, rides }] }];
 
 test("a send delivered with a tool result follows that result, on Pi's own messages too", async () => {
   const pi = [
@@ -167,8 +176,8 @@ test("a send delivered with a tool result follows that result, on Pi's own messa
     { role: "toolResult", toolCallId: "toolu_1", content: [{ type: "text", text: "file text" }] },
   ];
   const before = structuredClone(pi);
-  const rides = [{ call_key: "toolu_1", text: "\n\nreminder one" }, { call_key: "toolu_1", text: "\n\nreminder two" }];
-  const module = connection({ answer: { per_request: true, rides } });
+  const ride_plan = { items: carrying("b", "toolu_1", [ride(0, "reminder one"), ride(1, "reminder two")]) };
+  const module = connection({ answer: { per_request: true, ride_plan } });
   const step = createStep({ queue, connection: module, helpers: { toMessages }, clean });
   const messages = await step.render({ messages: pi }, manager([message("a", null, "user", "go")]));
   assert.deepEqual(messages[2].content, [{ type: "text", text: "file text\n\nreminder one\n\nreminder two" }]);
@@ -176,6 +185,44 @@ test("a send delivered with a tool result follows that result, on Pi's own messa
   assert.deepEqual(pi, before, "Pi's own messages are not changed");
   await step.render({ messages: pi }, manager([]));
   assert.equal(module.calls.length, 2, "a session carrying rides keeps asking");
+});
+
+test("a planned request carries exactly the rides its plan lists", async () => {
+  const entries = [
+    message("u", null, "user", "go"),
+    call("a", "u", "toolu_1"),
+    result("r", "a", "toolu_1", "file text"),
+  ];
+  const plan = (rides) => ({
+    items: [{ item: "entry", ordinal: 1, mid: "u", parts: [{ id: "0", prefix: false }] },
+      { item: "entry", ordinal: 2, mid: "a", parts: [{ id: "0", prefix: false }, { id: "toolu_1", prefix: false, ...(rides ? { rides } : {}) }] }],
+    drop: {}, through: "r", last_tag: 0,
+  });
+  const render = async (answer) => {
+    const step = createStep({ queue, connection: connection({ answer }), helpers: { toMessages }, clean });
+    const messages = await step.render({}, manager(entries));
+    return messages.find((m) => m.role === "toolResult").content;
+  };
+  assert.deepEqual(await render({ plan: plan([ride(0, "reminder")]) }), [{ type: "text", text: "file text\n\nreminder" }]);
+  // A view that drops the ride, or replaces the result without naming it, leaves the
+  // plan's part without rides: the result goes out alone.
+  assert.deepEqual(await render({ plan: plan(undefined) }), [{ type: "text", text: "file text" }]);
+});
+
+test("a ride landed before the module recorded ride forms keeps Pi's old place, a newer one takes the helper's", async () => {
+  const pi = [
+    { role: "assistant", content: [{ type: "toolCall", id: "toolu_1", name: "read", arguments: {} }] },
+    { role: "toolResult", toolCallId: "toolu_1", content: [{ type: "text", text: "Read image file" }, { type: "image", data: "AAAA", mimeType: "image/png" }] },
+  ];
+  const render = async (rides) => {
+    const step = createStep({ queue, connection: connection({ answer: { per_request: true, ride_plan: { items: carrying("a", "toolu_1", rides) } } }), helpers: { toMessages }, clean });
+    return (await step.render({ messages: pi }, manager([])))[1].content;
+  };
+  const image = pi[1].content[1];
+  // Today's bytes: after the last text block, before the image.
+  assert.deepEqual(await render([ride(0, "reminder", null)]), [{ type: "text", text: "Read image file\n\nreminder" }, image]);
+  // The shared helper's: a text block of its own after the image.
+  assert.deepEqual(await render([ride(0, "reminder")]), [{ type: "text", text: "Read image file" }, image, { type: "text", text: "\n\nreminder" }]);
 });
 
 test("a module refusal refuses the request, and isn't reported back", async () => {

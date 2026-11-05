@@ -55,6 +55,39 @@ fn an_accepted_view_waits_for_the_next_step_boundary() {
     assert_eq!(views.pending, None);
 }
 
+/// Builds before plan versions were recorded rendered every view at plan version 2, so a
+/// view they applied renders at version 2 until the next view applies, which records
+/// the library's own version. The stored form of older views reads as it did, and a
+/// session with no view renders at the library's version.
+#[test]
+fn a_view_renders_at_the_plan_version_it_was_first_rendered_at() {
+    use cortexkit_compaction_view::PLAN_VERSION;
+    let entries = entries();
+    let rules = rules(SignedParts::None);
+    assert_eq!(Views::default().applied_plan_version(), PLAN_VERSION);
+    let first = View::seal(1, vec![drop(1, "u2", "t3")]);
+    let mut older: Views = serde_json::from_value(json!({"applied": first})).unwrap();
+    assert_eq!(older.applied_plan_version(), super::UNRECORDED_PLAN_VERSION);
+    assert_eq!(older.applied_plan_version(), 2);
+    let next = View::seal(2, vec![drop(1, "u2", "t3"), drop(2, "u1", "t1")]);
+    older.accept(next, &entries, None, &rules).unwrap();
+    assert_eq!(
+        older.applied_plan_version(),
+        2,
+        "a view waiting for the boundary isn't rendered yet"
+    );
+    assert_eq!(older.at_step_boundary(&entries, None, &rules), None);
+    assert_eq!(older.applied_plan_version(), PLAN_VERSION);
+    let stored = serde_json::to_value(&older).unwrap();
+    assert_eq!(stored["plan_version"], PLAN_VERSION);
+    let read: Views = serde_json::from_value(stored).unwrap();
+    assert_eq!(
+        read.applied_plan_version(),
+        PLAN_VERSION,
+        "the recorded version survives a restart"
+    );
+}
+
 #[test]
 fn a_tampered_or_older_view_is_refused_and_changes_nothing() {
     let entries = entries();

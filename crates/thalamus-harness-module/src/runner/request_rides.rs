@@ -7,12 +7,21 @@
 //! message is the one whose results this request carries. If it asked for tool results
 //! (`finish: "tool-calls"`) and no earlier request carried them, each waiting send lands
 //! on its last completed tool call. The landing is recorded durably before the surface
-//! answers, together with the send's own transcript entry, a user message the runner
-//! holds and the host doesn't. Every request from then on carries the same `rides`,
-//! which the plugin appends to that call's result, so a request's bytes never change.
-//! The host's stored tool result is never changed.
-use super::tool_result::{entry_mid, landings, Landing, SEPARATOR};
+//! answers, and before the request's plan is built, together with the send's own
+//! transcript entry, a user message the runner holds and the host doesn't. The host's
+//! stored tool result is never changed.
+//!
+//! Rides reach the model one way: from a render plan, where the view library lists the
+//! sends riding each tool part, and the plugin appends each one's text after that
+//! result on this request and every later one, so a request's bytes never change. A
+//! session whose plan names a compaction provider renders from its view's plan, whose
+//! tool parts carry their `delivered` lists. Any other session renders no plan, so the
+//! module answers a rides-only plan ([`RidePlan`]) for it, planned the same way.
+use super::tool_result::{delivered_item, entry_mid, landings, ride_forms, Landing, SEPARATOR};
 use super::*;
+use cortexkit_compaction_view::render::PlanItem;
+use cortexkit_role_compaction::part::{Part, PartBody, ToolPart, ToolStatus};
+use cortexkit_role_compaction::read::{Entry, Role};
 use cortexkit_role_llm_runner::{
     delivery_order::{Boundary, EntryDelivery, Mode},
     send::delivered_as,
@@ -88,16 +97,93 @@ fn entry(harness: &str, mid: &str, call_key: &str, text: &str, at: u64) -> Value
     })
 }
 
+/// The sends riding tool results in a session that renders no compaction plan, as the
+/// view library's plan items: one entry per message that carries a ride, holding only
+/// its carrying tool parts, each listing its rides (`rides`) as a full render plan
+/// would. The plugin reads rides only from plan items, from this or from a full plan.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct RidePlan {
+    pub items: Vec<PlanItem>,
+}
+
+/// The contract part id of a landing's carrying tool part, as the session's harness
+/// maps it (`crate::neutral::opencode2`, `crate::neutral::pi`): on Pi the call's own id,
+/// on OpenCode 2 the tool item's position in its message's content.
+fn carrying_part_id(harness: &str, landing: &Landing) -> String {
+    if harness == "pi" {
+        landing.call_key.clone()
+    } else {
+        landing.part.to_string()
+    }
+}
+
+/// The rides-only plan of `landings` (in delivery order), or `None` when there are none.
+/// Each carrying message becomes an entry at its ordinal in the runner's index
+/// (`ordinal`) holding only its carrying tool parts, in host order, with each part's
+/// `delivered` list as the compaction contract gives it. The view library then plans
+/// them with no view, so the rides it lists are those a full plan would list.
+fn ride_plan(
+    harness: &str,
+    landings: &[(&SendRecord, &Landing)],
+    ordinal: impl Fn(&str) -> Option<u64>,
+) -> Result<Option<RidePlan>, Error> {
+    // By message, then by carrying part: the sends that rode it, in delivery order.
+    let mut carried: BTreeMap<&str, BTreeMap<u32, (String, Vec<_>)>> = BTreeMap::new();
+    for (send, landing) in landings {
+        let Some(item) = delivered_item(send, landing) else {
+            continue;
+        };
+        carried
+            .entry(landing.mid.as_str())
+            .or_default()
+            .entry(landing.part)
+            .or_insert_with(|| (carrying_part_id(harness, landing), Vec::new()))
+            .1
+            .push((landing.call_key.clone(), item));
+    }
+    if carried.is_empty() {
+        return Ok(None);
+    }
+    let mut entries: Vec<Entry> = carried
+        .into_iter()
+        .map(|(mid, parts)| {
+            let parts = parts
+                .into_values()
+                .map(|(id, rides)| {
+                    let call_key = rides[0].0.clone();
+                    // OpenCode 2's call key names the message too; the call id follows.
+                    let call_id = call_key
+                        .strip_prefix(&format!("{mid}/"))
+                        .unwrap_or(&call_key)
+                        .to_owned();
+                    let delivered = rides.into_iter().map(|(_, item)| item).collect();
+                    let tool = ToolPart::new(call_id, "", Value::Null, ToolStatus::Completed)
+                        .with_delivered(delivered);
+                    Part::new(id, PartBody::Tool(tool))
+                })
+                .collect();
+            // Only the ordinal and the parts reach the plan; when the message was
+            // written doesn't.
+            Entry::new(ordinal(mid).unwrap_or(0), mid, Role::Assistant, 0, parts)
+        })
+        .collect();
+    entries.sort_by_key(|entry| entry.ordinal);
+    let planned = cortexkit_compaction_view::render::plan(&entries, &[])
+        .map_err(|refusal| format!("the rides don't plan: {refusal:?}"))?;
+    Ok(Some(RidePlan {
+        items: planned.items,
+    }))
+}
+
 impl Runner {
-    /// Land the `tool_result` sends waiting for this model request, then answer every
-    /// send the session's current history carries on a tool result: `[{call_key, text}]`,
-    /// `text` being exactly what the plugin appends to that call's result. A landing
-    /// changes the carrying entry (its tool part's `delivered` list), so the session's
-    /// compaction provider hears of it in a notice.
-    pub(crate) async fn request_rides(
+    /// Land the `tool_result` sends waiting for this model request (see the module's
+    /// doc). Called before the request's plan is built, so the plan lists each send on
+    /// the tool part it landed on. A landing changes the carrying entry (its tool part's
+    /// `delivered` list), so the session's compaction provider hears of it in a notice.
+    pub(crate) async fn land_request_rides(
         self: &Arc<Self>,
         session_ref: &str,
-    ) -> Result<Vec<Value>, Error> {
+    ) -> Result<(), Error> {
         let landed = {
             let _guard = self.lock(session_ref).await;
             self.land_request_tool_results(session_ref)?
@@ -105,14 +191,38 @@ impl Runner {
         if landed {
             self.compaction_wrote(session_ref);
         }
+        Ok(())
+    }
+
+    /// The rides-only plan of a model request of a session that renders no compaction
+    /// plan: every send its history carries on a tool result ([`RidePlan`]). Read
+    /// through the index of such sends and the entry index, so a long session costs no
+    /// more than the messages that carry rides. `None` when no send has landed.
+    pub(crate) fn request_ride_plan(&self, session_ref: &str) -> Result<Option<RidePlan>, Error> {
         let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.tool_result_sends())?;
-        Ok(landings(&sends, &session.lineage)
-            .into_iter()
-            .map(|(_, landing)| json!({"call_key": landing.call_key, "text": landing.rendered}))
-            .collect())
+        let landings = landings(&sends, &session.lineage);
+        if landings.is_empty() {
+            return Ok(None);
+        }
+        let mids: std::collections::BTreeSet<&str> = landings
+            .iter()
+            .map(|(_, landing)| landing.mid.as_str())
+            .collect();
+        let ordinals: BTreeMap<&str, u64> = self.store.read(session_ref, |tx| {
+            let mut found = BTreeMap::new();
+            for mid in &mids {
+                if let Some(ordinal) = tx.entry_ordinal(&session.lineage, mid)? {
+                    found.insert(*mid, ordinal);
+                }
+            }
+            Ok(found)
+        })?;
+        ride_plan(&session.harness, &landings, |mid| {
+            ordinals.get(mid).copied()
+        })
     }
 
     /// Lands the waiting `tool_result` sends the request's fresh tool results can carry,
@@ -187,6 +297,7 @@ impl Runner {
                 entry: entry(&session.harness, &entry_mid, &call_key, &text, now).to_string(),
                 entry_mid,
                 at: now,
+                forms: Some(ride_forms(&ordered.modes)),
             };
             ordered.landed_as = Some(Mode::ToolResult);
             ordered.tool_result = Some(landing.clone());
@@ -241,6 +352,95 @@ impl Runner {
 mod tests {
     use super::*;
     use crate::runner::store::entry_codec::EntryCodec;
+
+    /// A send that rode the result of `call_key`, the tool item at `part` of message
+    /// `mid`, delivered at `at`. `forms` says whether it landed since rides record their
+    /// forms.
+    fn landed(
+        send_id: &str,
+        (mid, part, call_key): (&str, u32, &str),
+        text: &str,
+        at: u64,
+        forms: bool,
+    ) -> SendRecord {
+        let mut landing = json!({"mid": mid, "part": part, "call_key": call_key,
+            "rendered": format!("{SEPARATOR}{text}"), "entry_mid": entry_mid(send_id), "entry": "{}", "at": at});
+        if forms {
+            landing["forms"] = json!(["tool_result"]);
+        }
+        serde_json::from_value(json!({
+            "send_id": send_id, "lineage": "main", "fields": {}, "delivery": "tool_result",
+            "ordered": {"modes": ["tool_result", "steer"], "sender": "notifier", "dedupe_key": null,
+                "expires_at_ms": null, "landed_as": "tool_result", "tool_result": landing},
+            "run_id": "", "delivery_id": "", "state": "accepted", "first": false, "accepted_at": 0,
+        }))
+        .unwrap()
+    }
+
+    /// The rides-only plan lists every landed send on its carrying tool part, in
+    /// delivery order, as the view library plans a part's `delivered` list: an entry per
+    /// carrying message, in transcript order, with only its carrying parts, and a ride
+    /// landed since rides record their forms naming its send.
+    #[test]
+    fn the_rides_only_plan_lists_each_landed_send_on_its_tool_part() {
+        let sends = vec![
+            landed(
+                "late",
+                ("msg_b", 1, "msg_b/call_9"),
+                "later reminder",
+                30,
+                true,
+            ),
+            landed("first", ("msg_a", 2, "msg_a/call_2"), "one", 10, false),
+            landed("second", ("msg_a", 2, "msg_a/call_2"), "two", 11, false),
+        ];
+        let found = landings(&sends, "main");
+        let ordinals = BTreeMap::from([("msg_a", 4), ("msg_b", 9)]);
+        let plan = ride_plan("opencode2", &found, |mid| ordinals.get(mid).copied())
+            .unwrap()
+            .expect("sends landed");
+        let ride = |index: u64, text: &str| json!({"index": index, "sender": "notifier", "text": text, "text_bytes": text.len()});
+        assert_eq!(
+            serde_json::to_value(&plan).unwrap(),
+            json!({"items": [
+                {"item": "entry", "ordinal": 4, "mid": "msg_a", "parts": [
+                    {"id": "2", "prefix": false, "rides": [ride(0, "one"), ride(1, "two")]}]},
+                {"item": "entry", "ordinal": 9, "mid": "msg_b", "parts": [
+                    {"id": "1", "prefix": false, "rides": [{"index": 0, "sender": "notifier",
+                        "send_id": "late", "forms": ["tool_result"], "text": "later reminder", "text_bytes": 14}]}]},
+            ]})
+        );
+        // On Pi, a tool part's contract id is its call's own id.
+        let pi = vec![landed("p", ("e7", 3, "toolu_1"), "note", 5, true)];
+        let plan = ride_plan("pi", &landings(&pi, "main"), |_| Some(7))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan).unwrap()["items"][0]["parts"][0]["id"],
+            "toolu_1"
+        );
+        assert_eq!(
+            ride_plan("pi", &[], |_| None).unwrap(),
+            None,
+            "nothing landed"
+        );
+    }
+
+    /// A send lands with its ride forms, its delivery list restricted to the two forms
+    /// a ride can take, in list order.
+    #[test]
+    fn a_landing_records_the_sends_ride_forms() {
+        use cortexkit_role_compaction::part::RideForm;
+        assert_eq!(
+            ride_forms(&[
+                Mode::Steer,
+                Mode::TurnSystem,
+                Mode::IdleStart,
+                Mode::ToolResult
+            ]),
+            [RideForm::TurnSystem, RideForm::ToolResult]
+        );
+    }
 
     #[test]
     fn the_carrier_is_the_last_completed_call_of_a_reply_that_asked_for_results() {

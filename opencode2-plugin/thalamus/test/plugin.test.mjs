@@ -315,7 +315,12 @@ test("a request carries the module's rides after their calls' results", async ()
     { id: "msg_u", type: "user", text: "go" },
     { id: "msg_a", type: "assistant", finish: "tool-calls", content: [{ type: "tool", id: "call_1" }] },
   ];
-  const surface = { ...plan, rides: [{ call_key: "msg_a/call_1", text: "\n\nRemember to reduce." }] };
+  // A session with no compaction plan gets its rides as a rides-only plan: the tool part
+  // at position 0 of `msg_a` carries one.
+  const ride_plan = { items: [{ item: "entry", ordinal: 2, mid: "msg_a", parts: [{ id: "0", prefix: false, rides: [
+    { index: 0, sender: "notifier", send_id: "reminder-1", forms: ["tool_result"], text: "Remember to reduce.", text_bytes: 19 },
+  ] }] }] };
+  const surface = { ...plan, ride_plan };
   const endpoint = module({ "/oc2/surface": surface });
   const thalamus = createThalamus({ call: endpoint.call });
   const result = { type: "text", value: "file contents" };

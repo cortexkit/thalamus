@@ -187,6 +187,8 @@ function renderResult(part, instruction) {
     } else if (field === "attachments" && result?.type === "content") {
       const keep = new Set(value);
       result = { ...result, value: result.value.filter((item, index) => item.type === "text" || keep.has(String(index))) };
+    } else if (field === "delivered") {
+      // Which sends still ride the result: the plan's `rides` already lists only those.
     } else if (!field.startsWith("input.")) {
       throw stale(`tool result field ${field}`);
     }
@@ -224,7 +226,7 @@ function renderMessage({ message, ids }, instructions, dropped, clean) {
       if (field === "text") rendered = { type: "text", text: value };
       else if (field.startsWith("input.") && part.type === "tool-call") {
         rendered = { ...rendered, input: { ...rendered.input, [field.slice("input.".length)]: value } };
-      } else if (field === "output" || field === "attachments") {
+      } else if (field === "output" || field === "attachments" || field === "delivered") {
         // Applied to the call's result, which renders separately.
       } else throw stale(`part field ${field}`);
     }
@@ -262,32 +264,59 @@ function appendTo(result, text) {
   return result;
 }
 
-// The request's messages with each ride's text after its tool call's result: the sends
-// the module delivered with a tool result (llm-runner `tool_result` delivery). A ride
-// names its call as `<message id>/<call id>`, the message being the stored assistant row
-// that holds the call (`rows`, OpenCode's session context). Rides on one call follow its
-// result in the order they came. A ride whose call this request doesn't carry is left out.
-export function withRides(messages, rows, rides) {
-  const owners = new Map();
+// Where a plan's items list a tool part: its message id and contract part id.
+const placeOf = (mid, part) => `${mid}\u0000${part}`;
+
+// The sends riding each tool part of a plan's `items`, by `placeOf`: each part's `rides`,
+// the sends the module delivered with that tool's result (llm-runner `tool_result`
+// delivery), in delivery order, exactly as the view library planned them. A ride with
+// no text to show is left out.
+function ridesOf(items) {
+  const rides = new Map();
+  for (const item of Array.isArray(items) ? items : []) {
+    if (item?.item !== "entry" || !Array.isArray(item.parts)) continue;
+    for (const part of item.parts) {
+      const listed = (Array.isArray(part?.rides) ? part.rides : []).filter((ride) => typeof ride?.text === "string");
+      if (listed.length > 0) rides.set(placeOf(item.mid, part.id), listed);
+    }
+  }
+  return rides;
+}
+
+// Whether a plan's `items` put any send after a tool result.
+export const carriesRides = (items) => ridesOf(items).size > 0;
+
+// The bytes that follow a result for `rides`, in order: two newlines, then the ride's
+// text, for each one. This is the llm-runner contract's shared `rides` helper, which
+// every runner renders rides with, so every runner sends the same bytes.
+export const rideText = (rides) => rides.map((ride) => `\n\n${ride.text}`).join("");
+
+// The request's messages with each ride's text after its tool's result. `items` are plan
+// items, from the request's compaction plan or, for a session without one, from the
+// rides-only plan the module answers, so rides reach the model only as a plan lists
+// them. A result is found by its call: the stored assistant row holding the call
+// (`rows`, OpenCode's session context) and the call's position in that row's content,
+// which is the tool part's contract id. A ride whose result this request doesn't carry
+// is left out.
+export function withRides(messages, rows, items) {
+  const rides = ridesOf(items);
+  if (rides.size === 0) return messages;
+  const calls = new Map();
   for (const row of rows) {
     if (row.type !== "assistant") continue;
-    for (const item of row.content ?? []) if (item.type === "tool") owners.set(item.id, row.id);
-  }
-  const texts = new Map();
-  for (const ride of rides) {
-    if (typeof ride?.call_key !== "string" || typeof ride?.text !== "string") continue;
-    texts.set(ride.call_key, (texts.get(ride.call_key) ?? "") + ride.text);
+    (row.content ?? []).forEach((item, index) => {
+      if (item.type === "tool") calls.set(item.id, placeOf(row.id, String(index)));
+    });
   }
   return messages.map((message) => {
     if (message.role !== "tool" || !Array.isArray(message.content)) return message;
     let changed = false;
     const content = message.content.map((part) => {
       if (part.type !== "tool-result") return part;
-      const owner = owners.get(part.id);
-      const text = owner === undefined ? undefined : texts.get(`${owner}/${part.id}`);
-      if (text === undefined) return part;
+      const listed = rides.get(calls.get(part.id));
+      if (listed === undefined) return part;
       changed = true;
-      return { ...part, result: appendTo(part.result, text) };
+      return { ...part, result: appendTo(part.result, rideText(listed)) };
     });
     return changed ? { ...message, content } : message;
   });

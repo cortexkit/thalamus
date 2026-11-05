@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { renderWithPlan, trace, withRides } from "../render.mjs";
+import { load } from "../vendor/compaction-view/index.mjs";
 
 // Stored rows as OpenCode 2's API serves them, and the request messages OpenCode builds
 // from them (`to-llm-message.ts`): a user prompt, an assistant step with a reasoning
@@ -158,20 +160,106 @@ test("a ride's text follows its call's result, and only that call's", () => {
       { type: "tool-result", id: "call_3", result: { type: "error-text", error: "three" } },
     ] },
   ];
-  const rides = [
-    { call_key: "msg_a/call_1", text: "\n\nfirst" },
-    { call_key: "msg_a/call_1", text: "\n\nsecond" },
-    { call_key: "msg_a/call_2", text: "\n\nnote" },
-    { call_key: "msg_a/call_3", text: "\n\nafter error" },
-    { call_key: "msg_gone/call_9", text: "\n\nnot in this request" },
+  const ride = (index, text) => ({ index, sender: "notifier", text, text_bytes: text.length });
+  const items = [
+    { item: "entry", ordinal: 2, mid: "msg_a", parts: [
+      { id: "0", prefix: false, rides: [ride(0, "first"), ride(1, "second")] },
+      { id: "1", prefix: false, rides: [ride(0, "note")] },
+      { id: "2", prefix: false, rides: [ride(0, "after error")] },
+    ] },
+    { item: "entry", ordinal: 9, mid: "msg_gone", parts: [{ id: "0", prefix: false, rides: [ride(0, "not in this request")] }] },
   ];
-  const out = withRides(messages, rows, rides);
+  const out = withRides(messages, rows, items);
   const results = out[2].content.map((part) => part.result);
   assert.deepEqual(results[0], { type: "text", value: "one\n\nfirst\n\nsecond" });
   assert.deepEqual(results[1], { type: "content", value: [{ type: "text", text: "two\n\nnote" }] });
   assert.deepEqual(results[2], { type: "error-text", error: "three\n\nafter error" });
   assert.equal(out[0], messages[0], "messages without a ride are the same objects");
   assert.equal(out[1], messages[1]);
+  assert.equal(JSON.stringify(out).includes("not in this request"), false);
   assert.deepEqual(withRides(messages, rows, []), messages);
 });
 
+test("a planned request carries exactly the rides its plan lists, and a view may name delivered", () => {
+  const ride = { index: 0, sender: "notifier", send_id: "s", forms: ["tool_result"], text: "reminder", text_bytes: 8 };
+  const plan = (part) => ({ items: [{ item: "entry", mid: "a1", parts: [{ id: "0", prefix: false }, { id: "2", prefix: false }, { id: "3", prefix: false, ...part }] }],
+    drop: {}, through: "a1", last_tag: 0 });
+  const render = (planned) => withRides(renderWithPlan(messages, rows, planned, clean), rows, planned.items)[1].content[0].result;
+  assert.deepEqual(render(plan({ rides: [ride] })), { type: "text", value: "file a\n\nreminder" });
+  // A view that replaces the result keeps its rides only where its plan still lists them.
+  assert.deepEqual(render(plan({ replace: [{ field: "output", value: "[dropped]" }] })), { type: "text", value: "[dropped]" });
+  assert.deepEqual(render(plan({ replace: [{ field: "output", value: "[dropped]" }], rides: [ride] })),
+    { type: "text", value: "[dropped]\n\nreminder" });
+  // A view that names the delivered list renders, where OpenCode 2 used to refuse it.
+  assert.deepEqual(render(plan({ replace: [{ field: "delivered", value: [] }] })), { type: "text", value: "file a" });
+});
+
+
+// The module builds each case's plan over OpenCode 2 rows and records the texts the
+// view library itself renders for it, each tool result followed by the sends that ride
+// it (neutral::plan::tests::the_render_vectors_are_what_the_library_renders).
+const renderVectors = JSON.parse(readFileSync(new URL("./vectors/render-plan-opencode2.json", import.meta.url), "utf8"));
+// The llm-runner contract's own ride vectors, with the bytes its shared `rides` helper
+// gives for each, recorded by the same module test.
+const rideVectors = JSON.parse(readFileSync(new URL("../../../crates/thalamus-harness-module/src/neutral/vectors/rides.json", import.meta.url), "utf8"));
+
+const resultText = (result) => {
+  if (result?.type === "text") return result.value;
+  if (result && "error" in result) return String(result.error);
+  return (result?.value ?? []).filter((item) => item.type === "text").map((item) => item.text).join("\n");
+};
+
+// The texts the model sees, one list per row as the library counts them: a tool call's
+// result text sits with the message holding the call, at the call's place.
+function textsBySource(messages) {
+  const results = new Map(messages.filter((m) => m.role === "tool").flatMap((m) => m.content.map((part) => [part.id, part.result])));
+  return messages.filter((message) => message.role !== "tool").map((message) => ({
+    source: message.id,
+    texts: (typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content).flatMap((part) => {
+      if (part.type === "text") return part.text === "" ? [] : [part.text];
+      if (part.type === "tool-call" && results.has(part.id)) return [resultText(results.get(part.id))];
+      return [];
+    }),
+  }));
+}
+
+test("the plan and its rides render what the library renders", async () => {
+  const library = await load();
+  const cleaned = (text) => {
+    const answer = library.call("clean_reply", { text });
+    assert.ok(answer.ok, JSON.stringify(answer));
+    return answer.ok.text;
+  };
+  assert.ok(renderVectors.cases.length > 0);
+  for (const vector of renderVectors.cases) {
+    const rendered = renderWithPlan(vector.messages, vector.rows, vector.plan, cleaned);
+    const sent = withRides(rendered, vector.rows, vector.plan.items);
+    assert.deepEqual(textsBySource(sent), vector.expected, vector.name);
+    // The WebAssembly build plans the same parts and rides at the same plan version.
+    const planned = library.call("plan_at", { version: vector.version, entries: vector.entries, edits: vector.edits });
+    assert.ok(planned.ok, JSON.stringify(planned));
+    assert.deepEqual(planned.ok.items, vector.plan.items, vector.name);
+  }
+});
+
+test("rides land where the shared helper puts them, on the helper's own vectors", () => {
+  const rows = [{ id: "a", type: "assistant", content: [{ type: "tool", id: "call" }] }];
+  // The tool part at position 0 of `a` carries the case's rides.
+  const listed = (texts) => [{ item: "entry", ordinal: 1, mid: "a", parts: [{ id: "0", prefix: false,
+    rides: texts.map((text, index) => ({ index, sender: "notifier", send_id: `send-${index}`, forms: ["tool_result"], text, text_bytes: text.length })) }] }];
+  const carried = (result, texts) =>
+    withRides([{ role: "tool", content: [{ type: "tool-result", id: "call", result }] }], rows, listed(texts))[0].content[0].result;
+  for (const vector of rideVectors.strings) {
+    // A result's text and a failed call's error text are each one text item.
+    assert.deepEqual(carried({ type: "text", value: vector.output }, vector.rides), { type: "text", value: vector.expected }, vector.name);
+    assert.deepEqual(carried({ type: "error-text", error: vector.output }, vector.rides), { type: "error-text", error: vector.expected }, vector.name);
+  }
+  // A vector's other items stand for files, which OpenCode carries as items of their own.
+  const item = (value) => (typeof value.text === "string" ? { type: "text", text: value.text }
+    : { type: "media", data: JSON.stringify(value), mediaType: "image/png" });
+  assert.ok(rideVectors.content.length > 0 && rideVectors.strings.length > 0);
+  for (const vector of rideVectors.content) {
+    assert.deepEqual(carried({ type: "content", value: vector.input.map(item) }, vector.rides),
+      { type: "content", value: vector.expected.map(item) }, vector.name);
+  }
+});
