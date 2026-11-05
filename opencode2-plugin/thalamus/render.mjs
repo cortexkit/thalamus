@@ -160,7 +160,9 @@ export function trace(messages, rows) {
 }
 
 // A tool result with `instruction` applied: the replaced output, the kept attachments,
-// then the number prefix in front of the result text.
+// then the number prefix in front of the result text. The instruction is the tool part's
+// whole one, so a replaced input field (`input.<name>`) is applied to the call in the
+// assistant message instead, and is skipped here.
 function renderResult(part, instruction) {
   let result = part.result;
   for (const { field, value } of instruction.replace ?? []) {
@@ -169,7 +171,7 @@ function renderResult(part, instruction) {
     } else if (field === "attachments" && result?.type === "content") {
       const keep = new Set(value);
       result = { ...result, value: result.value.filter((item, index) => item.type === "text" || keep.has(String(index))) };
-    } else {
+    } else if (!field.startsWith("input.")) {
       throw stale(`tool result field ${field}`);
     }
   }

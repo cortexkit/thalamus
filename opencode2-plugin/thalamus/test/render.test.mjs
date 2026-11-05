@@ -71,6 +71,23 @@ test("the plan's inserts, drops, replaces and numbers are applied to OpenCode's 
   assert.equal(out[3], messages[3]);
 });
 
+test("a replaced input field changes the call's input and leaves its result alone", () => {
+  const plan = {
+    items: [{ item: "entry", mid: "a1", parts: [
+      { id: "0", prefix: false },
+      { id: "2", prefix: false },
+      { id: "3", prefix: false, replace: [{ field: "input.path", value: "[trimmed]" }] },
+    ] }],
+    drop: {},
+    through: "a1",
+    last_tag: 0,
+  };
+  const out = renderWithPlan(messages, rows, plan, clean);
+  assert.deepEqual(out.map((message) => message.id ?? message.role), ["a1", "tool", "u2"]);
+  assert.deepEqual(out[0].content[2].input, { path: "[trimmed]" });
+  assert.deepEqual(out[1].content[0].result, { type: "text", value: "file a" });
+});
+
 test("a dropped tool part leaves out its call and its result", () => {
   const plan = {
     items: [{ item: "entry", mid: "a1", parts: [{ id: "0", prefix: false }, { id: "2", prefix: false }] }],
