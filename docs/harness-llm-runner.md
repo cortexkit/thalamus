@@ -77,13 +77,11 @@ Display history carries set descriptors, while default reads and stored bodies s
 unchanged. `session.output_refs` pages records and `session.output_ref_read` reads
 session-bound snapshots; neither resolves against current numbering. Records and
 SHA-256-deduplicated content live in the independent `runner_output_refs` v1
-namespace, with an index from reference id to set in `runner_output_ref_index` v1,
-survive cuts, and are erased with their message on rewind or their
-session on retention.
+namespace, with an index from reference id to set in `runner_output_ref_index` v1.
+They survive a compaction view hiding their message from the model, and are erased
+with their message on rewind or with their session on retention.
 
-The surface is served only when the module hosts OpenCode 1, which means OpenCode 2 is
-not configured and an OpenCode executable is. In any other configuration a runner op
-gets `transient`.
+The module serves this surface for OpenCode 2 sessions. Pi sessions don't declare it.
 
 The session owner invokes `user_commands` through the runner, which forwards the
 person's arguments to the declaring provider. No host-menu items are registered.
