@@ -308,8 +308,9 @@ The heads start only with a `hosted_heads` section in `config.json`; without one
 anthropic-auth reaches the vault through Claustrum's connection file, named by
 `PI_ANTHROPIC_AUTH_CLAUSTRUM_CONNECTION_FILE` or, failing that, `CLAUSTRUM_SUBC_CONNECTION`;
 without either it looks for `subc-connection.json` under `XDG_RUNTIME_DIR` (not set for
-a hosted head) and then `~/.local/share/cortexkit/run/`. Its Pi enrollment file is
-named by `PI_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE`, or found under
+a hosted head) and then `~/.local/share/cortexkit/run/`. Its enrollment file, which
+holds the token that identifies anthropic-auth to the vault, is named by
+`PI_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE`, or found under
 `$XDG_STATE_HOME/cortexkit/anthropic-auth/` (`~/.local/state/...` without it). Set in
 `env` whichever of these isn't at its default place. `PI_SKIP_VERSION_CHECK` and
 `PI_TELEMETRY` can be set there too, since nothing else gives them to a hosted head.

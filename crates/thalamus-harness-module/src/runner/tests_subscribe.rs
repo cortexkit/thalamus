@@ -1000,7 +1000,7 @@ async fn a_user_message_starts_only_once_stored() {
 
 /// Where the current history line began is found through the event log's lineage
 /// index, never by parsing every event the session logged: a subscription reads it on
-/// each attach, and a head's log holds over a hundred thousand events.
+/// each attach, and a long-running session's log holds over a hundred thousand events.
 #[test]
 fn the_lineage_start_is_read_through_its_index() {
     let f = fixture();

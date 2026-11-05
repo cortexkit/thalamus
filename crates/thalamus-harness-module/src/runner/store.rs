@@ -83,8 +83,8 @@ pub(crate) static RECORD_DECODES: std::sync::LazyLock<
 
 /// The index that finds where a session's current history line begins in its event log
 /// ([`Store::lineage_cursor`]), which every subscription reads when it attaches. Without
-/// it that read parses every event the session ever logged; a head holds over a hundred
-/// thousand. Only the few events that name a lineage (`admitted`, `host_started`,
+/// it that read parses every event the session ever logged, which for a long-running
+/// session (an agent's main one) is over a hundred thousand. Only the few events that name a lineage (`admitted`, `host_started`,
 /// `lineage_changed`) are indexed. An event that is not valid JSON is left out: without
 /// `json_valid` first, building the index fails on such a row, and with it the start.
 pub(crate) const EVENT_LINEAGE_NAMESPACE: &str = "runner_event_lineage";
