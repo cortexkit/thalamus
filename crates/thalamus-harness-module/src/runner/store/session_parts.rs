@@ -221,16 +221,24 @@ fn part_digest(value: &Value) -> Option<&str> {
     object.get(PART_KEY)?.as_str()
 }
 
-/// Decoded parts by digest and type, and their JSON by digest, shared by every session
-/// (identical values share one copy). Both are rebuilt from the store when dropped.
+/// Parts in memory, shared by every session (identical values share one copy).
+///
+/// `json` holds the JSON of every part the store holds: all of them are read when the
+/// store opens ([`Store::load_parts`]) and each new one when it is stored. So any code
+/// can decode a record row, whatever path read it, without asking the store first; a
+/// process that has just started reads records exactly as the one that wrote them. It is
+/// never emptied: a session's parts change only with its plan, so it holds a few per
+/// session, plus those a plan change replaced while this process ran.
+///
+/// `decoded` holds decoded values by digest and type, and is emptied past
+/// [`CACHE_LIMIT`] entries; a value it no longer holds is decoded again from `json`.
 #[derive(Default)]
 struct Cache {
     json: HashMap<String, Arc<str>>,
     decoded: HashMap<(String, TypeId), Arc<dyn Any + Send + Sync>>,
 }
 
-/// Past this many parts held, the cache is emptied rather than grown: a session's parts
-/// change only with its plan, so the live set is a few per session.
+/// Past this many decoded values held, they are dropped rather than grown.
 const CACHE_LIMIT: usize = 512;
 
 fn cache() -> &'static Mutex<Cache> {
@@ -238,11 +246,12 @@ fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(Mutex::default)
 }
 
-fn remember(digest: &str, source: Arc<dyn PartSource>) {
+fn remember(digest: &str, json: Arc<str>, source: Arc<dyn PartSource>) {
     let mut cache = cache().lock().unwrap_or_else(|p| p.into_inner());
     if cache.decoded.len() >= CACHE_LIMIT {
-        *cache = Cache::default();
+        cache.decoded.clear();
     }
+    cache.json.entry(digest.to_owned()).or_insert(json);
     let kind = source.type_id_of_value();
     cache
         .decoded
@@ -273,7 +282,7 @@ where
     });
     let mut cache = cache().lock().unwrap_or_else(|p| p.into_inner());
     if cache.decoded.len() >= CACHE_LIMIT {
-        *cache = Cache::default();
+        cache.decoded.clear();
     }
     cache.decoded.insert(key, inner.clone());
     Ok(Shared(inner))
@@ -353,22 +362,29 @@ impl Tx<'_> {
     /// Store each part a record write refers to that the store doesn't hold yet.
     pub(crate) fn store_parts(&self, parts: Vec<Pending>) -> rusqlite::Result<()> {
         for part in parts {
-            let stored: bool = self.tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM harness_runner_session_part WHERE digest=?1)",
-                [&part.digest],
-                |r| r.get(0),
-            )?;
-            if !stored {
-                let json = part
-                    .source
-                    .json()
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-                self.tx.execute(
-                    "INSERT INTO harness_runner_session_part(digest, json) VALUES (?1, ?2)",
-                    params![part.digest, json],
-                )?;
-            }
-            remember(&part.digest, part.source);
+            let stored: Option<String> = self
+                .tx
+                .query_row(
+                    "SELECT json FROM harness_runner_session_part WHERE digest=?1",
+                    [&part.digest],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let json = match stored {
+                Some(json) => json,
+                None => {
+                    let json = part
+                        .source
+                        .json()
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                    self.tx.execute(
+                        "INSERT INTO harness_runner_session_part(digest, json) VALUES (?1, ?2)",
+                        params![part.digest, json],
+                    )?;
+                    json
+                }
+            };
+            remember(&part.digest, Arc::from(json), part.source);
         }
         Ok(())
     }
@@ -379,6 +395,22 @@ impl Tx<'_> {
 const INLINE_RECORD_BYTES: i64 = 32 * 1024;
 
 impl Store {
+    /// Read every stored part into memory, so a record decodes on any path. At open,
+    /// after [`Store::drop_unnamed_parts`].
+    pub(crate) fn load_parts(&self) -> Result<usize, Error> {
+        let parts: Vec<(String, String)> = self.db.with_conn(|c| {
+            c.prepare("SELECT digest, json FROM harness_runner_session_part")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })?;
+        let count = parts.len();
+        let mut cache = cache().lock().unwrap_or_else(|p| p.into_inner());
+        for (digest, json) in parts {
+            cache.json.entry(digest).or_insert_with(|| Arc::from(json));
+        }
+        Ok(count)
+    }
+
     /// At start: rewrite each record written before parts that still holds its plan
     /// members inline, so they move to the parts table now. A record moves them at its
     /// next write anyway, but an idle session can go days without one, and until then
@@ -568,6 +600,45 @@ mod tests {
         store.write("s", |tx| tx.put_session(&record, 2)).unwrap();
         let read: Record = store.read("s", |tx| tx.session()).unwrap().unwrap();
         assert_eq!(*read.big, vec!["x".to_owned()]);
+    }
+
+    /// A process that has just started reads records it never wrote, through any path,
+    /// including those that decode a row without asking the store for its parts.
+    #[test]
+    fn a_new_process_decodes_records_an_earlier_one_wrote_on_any_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        // Content no other test writes, so no earlier write in this process holds it.
+        let unique = format!(
+            "tool definition written by an earlier process {:?}",
+            dir.path()
+        );
+        let part = serde_json::to_string(&vec![unique.clone()]).unwrap();
+        let digest = format!("{:x}", Sha256::digest(part.as_bytes()));
+        {
+            let (db, _ledger) = crate::tests::open(&path);
+            let store = Store::open(db).unwrap();
+            store
+                .db
+                .with_conn(|c| {
+                    c.execute(
+                        "INSERT INTO harness_runner_session_part(digest, json) VALUES (?1, ?2)",
+                        params![digest, part],
+                    )?;
+                    c.execute(
+                        "INSERT INTO harness_runner_session(session_ref, record, updated_at) VALUES ('s', ?1, 0)",
+                        [json!({"small": 1, "big": {"$part": digest}}).to_string()],
+                    )
+                    .map(drop)
+                })
+                .unwrap();
+        }
+        let (db, _ledger) = crate::tests::open(&path);
+        let store = Store::open(db).unwrap();
+        let row = row(&store, "s");
+        // As the billing roots and the system prefix lookup read a record.
+        let read: Record = serde_json::from_str(&row).unwrap();
+        assert_eq!(*read.big, vec![unique]);
     }
 
     #[test]

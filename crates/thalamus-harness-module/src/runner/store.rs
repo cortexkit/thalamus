@@ -791,6 +791,7 @@ impl Store {
             write_sites: Arc::default(),
         };
         opened.drop_unnamed_parts()?;
+        opened.load_parts()?;
         Ok(opened)
     }
     pub fn with_high_water(mut self, handle: Arc<thalamus_high_water::HighWater>) -> Self {
