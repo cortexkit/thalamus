@@ -44,6 +44,9 @@ const MARKER_RETRY_MS: u64 = 10 * 60_000;
 
 use super::views::{checkpoint_through, cut_through, Fit, InstallRefusal, Moved, WindowBase};
 
+pub mod timing;
+use timing::span;
+
 /// The plan's compaction item, frozen with the session: the provider module, the
 /// session's role (`preset`, which llm-runner requires and Setup carries unchanged),
 /// and the provider's own parameters. `composition` is the plan's tool composition,
@@ -673,6 +676,7 @@ impl Compaction {
         // whether the request fits is judged under it.
         let (ready, failed_at, applied, applied_view, moved, requests) = {
             let _guard = self.lock(session_ref).lock_owned().await;
+            let _span = span("step_state");
             let mut stored = self.load(session_ref)?;
             if let Some((version, refusal)) = stored.views.at_step_boundary(entries, window, &rules)
             {
@@ -704,6 +708,7 @@ impl Compaction {
         // transcript: a long session whose view keeps a fraction of it isn't over its
         // window. `before.request_tokens` holds the rest of the request.
         let surface = before.request_tokens;
+        let estimating = span("estimate");
         let estimate = surface.saturating_add(super::plan::rendered_tokens(
             entries,
             applied_view.as_ref(),
@@ -711,9 +716,11 @@ impl Compaction {
         ));
         let mut before = before.clone();
         before.request_tokens = measured_estimate(entries, &requests, estimate);
+        drop(estimating);
         let ride = super::rides::ride(&before);
         let ridden = match &ride {
             Some(ride) => {
+                let _span = span("ride");
                 tracing::info!(target: "compaction", session = session_ref, causes = ?ride.causes,
                     request_tokens = before.request_tokens, usable_tokens = before.usable_tokens,
                     "asked the compaction provider for a view before a step");
@@ -738,6 +745,7 @@ impl Compaction {
             None => None,
         };
         let _guard = self.lock(session_ref).lock_owned().await;
+        let state = span("step_state");
         let mut stored = self.load(session_ref)?;
         if let Some(outcome) = ridden {
             if outcome.setup_required {
@@ -768,6 +776,8 @@ impl Compaction {
             self.save(session_ref, &mut stored)?;
             return Err(STALE_WINDOW.into());
         }
+        drop(state);
+        let planning = span("plan");
         let version = stored.views.applied_plan_version();
         let plan =
             match super::plan::host_plan(entries, stored.views.applied.as_ref(), version, window) {
@@ -802,6 +812,7 @@ impl Compaction {
         if let (Some(moved), None) = (&stored.views.moved, window) {
             plan.last_tag = last_number_after(entries, moved);
         }
+        drop(planning);
         let view_version = stored.views.applied.as_ref().map(|view| view.version);
         let managed = stored.setup.ready || view_version.is_some();
         // The estimate kept with the request is of the view it renders, which a ride's
@@ -811,13 +822,16 @@ impl Compaction {
         {
             estimate
         } else {
+            let _span = span("estimate");
             surface.saturating_add(super::plan::rendered_tokens(
                 entries,
                 stored.views.applied.as_ref(),
                 window,
             ))
         };
+        let saving = span("step_state");
         self.save(session_ref, &mut stored)?;
+        drop(saving);
         Ok(StepPlan {
             plan,
             view_version,

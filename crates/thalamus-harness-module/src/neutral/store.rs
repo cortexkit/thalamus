@@ -35,6 +35,7 @@ use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension};
 
 use super::notices::Outbox;
+use super::session::timing::span;
 use super::views::{Rendered, Views};
 
 /// The chains `--migration-chains` reports, so the deploy check sees these tables.
@@ -337,7 +338,9 @@ impl CompactionStore {
         // outbox and an unanswered Setup there, so an older build calls Setup first.
         let empty_outbox = serde_json::to_string(&Outbox::default())?;
         let empty_setup = serde_json::to_string(&SetupState::default())?;
+        let waiting = span("store/wait");
         self.0.with_conn(|conn| {
+            drop(waiting);
             let tx = conn.unchecked_transaction()?;
             if let Some(views) = &views {
                 tx.execute(
@@ -354,6 +357,7 @@ impl CompactionStore {
                     params![session_ref, outbox, setup, requests],
                 )?;
             }
+            let _span = span("store/commit");
             tx.commit()
         })?;
         Ok(())
@@ -492,7 +496,9 @@ impl CompactionStore {
         numbers: &[(u64, String, String)],
     ) -> Result<(), crate::Error> {
         let at_ms = i64::try_from(at_ms).unwrap_or(i64::MAX);
+        let waiting = span("store/wait");
         self.0.with_conn(|conn| {
+            drop(waiting);
             let tx = conn.unchecked_transaction()?;
             {
                 let mut latest = tx.prepare_cached(
@@ -516,6 +522,7 @@ impl CompactionStore {
                     insert.execute(params![session_ref, number, at_ms, mid, part])?;
                 }
             }
+            let _span = span("store/commit");
             tx.commit()
         })?;
         Ok(())

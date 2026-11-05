@@ -17,6 +17,7 @@ use cortexkit_role_compaction::setup::ModelRef;
 
 use super::*;
 
+use crate::neutral::session::timing::span;
 use crate::neutral::session::{Facts, StepPlan, SurfaceCounts};
 use crate::neutral::views::WindowBase;
 
@@ -168,6 +169,7 @@ impl Runner {
         let Read::Window(cut) = read else {
             return self.whole_transcript(session_ref, session).await;
         };
+        let reading = span("window_state");
         let (base, view_cut) = match self.compaction() {
             Some(compaction) => (
                 compaction
@@ -181,6 +183,7 @@ impl Runner {
             ),
             None => (None, None),
         };
+        drop(reading);
         let base = match (base, cut.map(str::to_owned).or(view_cut)) {
             (Some(base), _) => Some((base, None)),
             (None, Some(cut)) => self
@@ -206,6 +209,7 @@ impl Runner {
                 },
             };
             if let Some((rows, entries)) = read {
+                let checking = span("outside");
                 let outside = self
                     .compaction()
                     .map(|compaction| {
@@ -216,6 +220,7 @@ impl Runner {
                     .transpose()
                     .map_err(unavailable)?
                     .unwrap_or(false);
+                drop(checking);
                 if !outside {
                     return Ok((rows, entries, Some(base)));
                 }
@@ -396,6 +401,7 @@ impl Runner {
             .host
             .as_ref()
             .ok_or_else(|| unavailable("the session's host isn't running"))?;
+        let _span = span("host_read");
         #[cfg(test)]
         self.transcript_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -430,8 +436,12 @@ impl Runner {
         rows: &[Value],
         window: Option<&WindowBase>,
     ) -> Result<Vec<Entry>, Refusal> {
-        let known = self.compaction_known(session_ref, session, rows).await?;
+        let known = {
+            let _span = span("known");
+            self.compaction_known(session_ref, session, rows).await?
+        };
         let first = window.map_or(1, |base| base.ordinal + 1);
+        let mapping = span("map");
         let mapped = match session.harness.as_str() {
             crate::opencode2::HARNESS => crate::neutral::opencode2::entries(rows, first, &known),
             "pi" => crate::neutral::pi::entries(rows, first, &known),
@@ -451,6 +461,8 @@ impl Runner {
                 Some(json!({"mid": unreadable.message})),
             )
         })?;
+        drop(mapping);
+        let _span = span("number");
         match window {
             Some(base) => crate::neutral::number(base.checkpoint, &mut entries),
             None => {
@@ -867,10 +879,17 @@ impl Runner {
         surface_text: Option<(&str, &str)>,
         rendered_at_ms: Option<u64>,
     ) -> Result<Option<StepPlan>, Refusal> {
+        let _total = span("total");
+        let loading = span("session");
         let session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
-        let Some(facts) = self.compaction_facts(&session).await? else {
+        drop(loading);
+        let facts = {
+            let _span = span("facts");
+            self.compaction_facts(&session).await?
+        };
+        let Some(facts) = facts else {
             return Ok(None);
         };
         let refuse = |runner: &Runner, refusal: Refusal| {
@@ -883,9 +902,11 @@ impl Runner {
         let route = self.compaction_route(&session, &facts)?;
         // A session moved here from another host has its provider's first view waiting
         // to be installed before its first step; a step never runs without it.
+        let installing = span("moved_view");
         if let Err(refusal) = self.install_moved_view(session_ref, &session, &facts).await {
             return Err(refuse(self, refusal));
         }
+        drop(installing);
         let (mut entries, window) = match self.compaction_entries(session_ref, &session).await {
             Ok(read) => read,
             Err(refusal) => return Err(refuse(self, refusal)),
@@ -945,6 +966,7 @@ impl Runner {
                 .await;
         }
         let step = step.map_err(|error| refuse(self, unavailable(error)))?;
+        let recording = span("record");
         if let Some(at_ms) = rendered_at_ms.filter(|_| step.managed) {
             // What the model is shown under each number, kept for the output references
             // its reply makes: every newly numbered part, and which numbers this request
@@ -964,12 +986,18 @@ impl Runner {
                 .await
                 .map_err(unavailable)?;
         }
+        drop(recording);
         if !step.managed {
             return Err(refuse(
                 self,
                 unavailable(format!("{} manages no view of the session", facts.provider)),
             ));
         }
+        let counts = {
+            let _span = span("surface_counts");
+            surface_text
+                .and_then(|(system, tools)| SurfaceCounts::count(&facts.model, system, tools))
+        };
         compaction
             .last_requests
             .0
@@ -980,9 +1008,7 @@ impl Runner {
                 LastRequest {
                     model: facts.model.clone(),
                     surface: surface.to_owned(),
-                    counts: surface_text.and_then(|(system, tools)| {
-                        SurfaceCounts::count(&facts.model, system, tools)
-                    }),
+                    counts,
                 },
             );
         Ok(Some(step))
@@ -1300,6 +1326,11 @@ mod notice_tests {
         assert_eq!(notices["reminder"].template, None);
     }
 }
+
+#[cfg(test)]
+mod cost_tests;
+#[cfg(test)]
+mod rig;
 
 /// The part numbers a request shows, by message id and part id.
 struct ShownParts(BTreeMap<(String, String), u64>);

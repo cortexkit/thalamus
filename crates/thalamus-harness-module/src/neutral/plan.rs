@@ -147,11 +147,14 @@ pub fn host_plan(
             .map_err(|mid| ViewRefusal::UnknownMessage { mid })?,
         None => std::borrow::Cow::Borrowed(&[][..]),
     };
-    let items = match plan_at(plan_version, entries, &edits) {
-        Some(planned) => planned?.items,
-        // A version this library doesn't render, written by a newer build before a
-        // rollback: the library's own rules are the nearest it has.
-        None => plan(entries, &edits)?.items,
+    let items = {
+        let _span = super::session::timing::span("plan/library");
+        match plan_at(plan_version, entries, &edits) {
+            Some(planned) => planned?.items,
+            // A version this library doesn't render, written by a newer build before a
+            // rollback: the library's own rules are the nearest it has.
+            None => plan(entries, &edits)?.items,
+        }
     };
     let by_mid: BTreeMap<&str, &Entry> = entries
         .iter()
