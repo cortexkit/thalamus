@@ -37,11 +37,12 @@ pub struct Views {
     /// then seen written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker: Option<Marker>,
-    /// The session's latest model requests, oldest first: when each was rendered and
-    /// under which view. The host stamps a request's reply only after the request is
-    /// rendered, so a reply belongs to the latest request rendered before it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub requests: Vec<Rendered>,
+    /// The session's latest model requests, as builds before the
+    /// `runner_compaction_progress` table kept them here. Loading moves them to
+    /// [`super::store::Stored::requests`], and views are never written with them again,
+    /// so a step that only records a request doesn't rewrite the views.
+    #[serde(default, rename = "requests", skip_serializing)]
+    pub legacy_requests: Vec<Rendered>,
     /// The view each assistant message was produced under, by message id, as builds
     /// before the `runner_reply_view` table kept it here; read once and moved there
     /// (`Compaction::generated_under`), so new state leaves it empty. Some providers sign

@@ -26,7 +26,7 @@ fn a_sessions_views_and_outbox_survive_a_reopen() {
         let (store, _ledger) = crate::tests::open(&path);
         let compaction = CompactionStore::open(store).unwrap();
         assert_eq!(compaction.load("s1").unwrap(), Stored::default());
-        compaction.save("s1", &stored).unwrap();
+        compaction.put("s1", &stored).unwrap();
     }
     let (store, _ledger) = crate::tests::open(&path);
     let compaction = CompactionStore::open(store).unwrap();
@@ -39,7 +39,7 @@ fn erasing_a_session_keeps_its_history_floor_which_only_rises() {
     let (_dir, compaction) = open();
     let mut stored = Stored::default();
     stored.outbox.wrote();
-    compaction.save("s1", &stored).unwrap();
+    compaction.put("s1", &stored).unwrap();
     compaction.raise_history_floor("s1", 4).unwrap();
     compaction.raise_history_floor("s1", 2).unwrap();
     assert_eq!(
@@ -77,4 +77,69 @@ fn a_reused_number_resolves_to_the_part_shown_at_the_time() {
     assert_eq!(store.numbered("s2", 5, 300).unwrap(), None);
     store.erase("s1").unwrap();
     assert_eq!(named(300), None);
+}
+
+/// A session stored by a build that kept its outbox and Setup status in the views' row,
+/// and its requests inside the views, loads as that build left it. Its first save moves
+/// them to the progress row, and the old row keeps them as they were, for a build rolled
+/// back to; later changes go to the progress row only.
+#[test]
+fn an_older_builds_row_moves_its_outbox_setup_and_requests_on_the_first_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let compaction = CompactionStore::open(store.clone()).unwrap();
+    let old_outbox = r#"{"seq":4,"dirty":true}"#;
+    let old_setup = r#"{"ready":true}"#;
+    store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO runner_compaction_session(session_ref,views,outbox,setup) VALUES(?1,?2,?3,?4)",
+                rusqlite::params![
+                    "s1",
+                    r#"{"requests":[{"at_ms":5,"estimate":9}],"moved":{"through":"m1","checkpoint":2}}"#,
+                    old_outbox,
+                    old_setup
+                ],
+            )
+        })
+        .unwrap();
+    let old_row = || {
+        store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT views,outbox,setup FROM runner_compaction_session WHERE session_ref='s1'",
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+                )
+            })
+            .unwrap()
+    };
+    let before = old_row();
+
+    let mut loaded = compaction.load_to_change("s1").unwrap();
+    assert_eq!(loaded.outbox.seq, 4);
+    assert!(loaded.outbox.dirty && loaded.setup.ready);
+    assert_eq!(loaded.requests.len(), 1);
+    assert_eq!(loaded.requests[0].at_ms, 5);
+    assert_eq!(loaded.requests[0].estimate, Some(9));
+    assert!(loaded.views.moved.is_some());
+    let migrated = loaded.clone();
+    compaction.save("s1", &mut loaded).unwrap();
+    assert_eq!(
+        compaction.load("s1").unwrap(),
+        migrated,
+        "moving the state changed it"
+    );
+    assert_eq!(old_row(), before, "the move rewrote the old row");
+
+    loaded.outbox.seq = 5;
+    loaded.requests.clear();
+    compaction.save("s1", &mut loaded).unwrap();
+    let reloaded = compaction.load("s1").unwrap();
+    assert_eq!(reloaded.outbox.seq, 5);
+    assert!(
+        reloaded.requests.is_empty(),
+        "the old row's requests came back"
+    );
+    assert_eq!(old_row(), before, "a state change rewrote the views' row");
 }

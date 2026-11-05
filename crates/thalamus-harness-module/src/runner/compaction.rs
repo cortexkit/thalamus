@@ -58,6 +58,12 @@ pub(crate) struct LastRequests(Mutex<HashMap<String, LastRequest>>);
 #[derive(Default)]
 pub(crate) struct NoticeRuns(pub(crate) Mutex<HashMap<String, bool>>);
 
+/// How long a notice that failed before reaching the provider waits before it is tried
+/// again, the first time; each failure after doubles the wait, up to
+/// [`NOTICE_RETRY_MAX`], so a host that stays unreadable isn't read in a loop.
+pub(crate) const NOTICE_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const NOTICE_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// A refusal on the `compaction-runner/v1` route, in the contract's own codes.
 fn not_permitted(reason: &str) -> Refusal {
     Refusal::new(
@@ -465,7 +471,7 @@ impl Runner {
     /// user messages a module's send delivered (a notice: a sender other than the
     /// session's owner, or a template send), and which view each reply was produced
     /// under. The owner's own prompts are the session's turns, not notices.
-    async fn compaction_known(
+    pub(super) async fn compaction_known(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -486,9 +492,10 @@ impl Runner {
         // Sends delivered with a tool result (llm-runner's `tool_result` delivery): the
         // carrying tool part lists them in its `delivered` list, in delivery order, as
         // the compaction contract requires, so the provider sees what the model saw.
+        // Only the tool parts of the messages being mapped need theirs.
         let sends: Vec<SendRecord> = self
             .store
-            .read(session_ref, |tx| tx.tool_result_sends())
+            .read(session_ref, |tx| tx.tool_result_sends_on(&mids))
             .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
         for (send, landing) in super::tool_result::landings(&sends, &session.lineage) {
             let Some(ordered) = send.ordered.as_ref() else {
@@ -565,6 +572,14 @@ impl Runner {
     /// The session's transcript changed durably: tell its provider (the notice, W5.2).
     /// Runs in the background, since a notice waits for the provider, which reads the
     /// session while answering.
+    ///
+    /// A notice that fails before it reaches the provider (the host's transcript or the
+    /// store unreadable for a moment) is tried again after a wait that doubles from
+    /// [`NOTICE_RETRY_FIRST`] up to [`NOTICE_RETRY_MAX`], until it goes: an idle session
+    /// writes nothing more that would start another. The notice owed is stored before
+    /// any of that can fail ([`Self::compaction_notify`]), so a restart meanwhile doesn't
+    /// lose it either. A provider that doesn't answer isn't called again this way: what
+    /// it missed goes with the session's next notice.
     pub(crate) fn compaction_wrote(self: &Arc<Self>, session_ref: &str) {
         let Some(compaction) = self.compaction() else {
             return;
@@ -584,22 +599,38 @@ impl Runner {
         let runner = self.clone();
         let session_ref = session_ref.to_owned();
         tokio::spawn(async move {
+            let mut wait = NOTICE_RETRY_FIRST;
             loop {
-                if let Err(refusal) = runner.compaction_notify(&session_ref).await {
-                    tracing::warn!(target: "runner", session = %session_ref, code = %refusal.code,
-                        message = %refusal.message, "compaction notice not sent");
-                }
-                let mut runs = compaction
-                    .notices
-                    .0
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                match runs.get_mut(&session_ref) {
-                    Some(again) if *again => *again = false,
-                    _ => {
-                        runs.remove(&session_ref);
-                        return;
+                let failed = match runner.compaction_notify(&session_ref).await {
+                    Ok(()) => false,
+                    Err(refusal) => {
+                        tracing::warn!(target: "runner", session = %session_ref, code = %refusal.code,
+                            message = %refusal.message, retry_in_ms = wait.as_millis() as u64,
+                            "compaction notice not sent; trying again");
+                        true
                     }
+                };
+                {
+                    let mut runs = compaction
+                        .notices
+                        .0
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    match runs.get_mut(&session_ref) {
+                        // The next pass reads the transcript again, so it covers the
+                        // writes that came during this one.
+                        Some(again) if failed || *again => *again = false,
+                        _ => {
+                            runs.remove(&session_ref);
+                            return;
+                        }
+                    }
+                }
+                if failed {
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(NOTICE_RETRY_MAX);
+                } else {
+                    wait = NOTICE_RETRY_FIRST;
                 }
             }
         });
@@ -611,26 +642,32 @@ impl Runner {
         let Some(session) = self.session(session_ref)? else {
             return Ok(());
         };
-        if !self.implements_compaction_for(&session.harness) {
+        if !self.implements_compaction_for(&session.harness) || session.compaction.is_none() {
             return Ok(());
         }
-        let Some(mut facts) = self.compaction_facts(&session).await? else {
-            return Ok(());
-        };
+        // The notice owed is stored first, before anything here that can fail reads the
+        // host or the transcript, so such a failure delays the notice but never loses it.
         // No notice goes to a provider that doesn't manage the session yet, so its
-        // transcript isn't read for one: the write is only recorded. Setup, at the
-        // session's next step, names the newest entry, and the next write after it sends
-        // the notice.
-        if self
+        // transcript isn't read for one: Setup, at the session's next step, names the
+        // newest entry, and the next write after it sends the notice.
+        if !self
             .compaction()
             .expect("checked by implements_compaction_for")
             .sessions
-            .wrote_unmanaged(session_ref)
+            .owe_notice(session_ref)
             .await
             .map_err(unavailable)?
         {
             return Ok(());
         }
+        // A session whose host isn't running has no transcript to read: its notice
+        // waits, stored, for the session's next write.
+        if session.host.is_none() {
+            return Ok(());
+        }
+        let Some(mut facts) = self.compaction_facts(&session).await? else {
+            return Ok(());
+        };
         let route = self.compaction_route(&session, &facts)?;
         let (rows, entries, window) = self.compaction_transcript(session_ref, &session).await?;
         // The notice reports what the session's newest request was handed besides its

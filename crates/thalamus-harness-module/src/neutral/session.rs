@@ -29,7 +29,7 @@ use super::plan::HostPlan;
 use super::provider::{self, Route, SetupOutcome};
 use super::rides::Before;
 use super::setup::Session;
-use super::store::{CompactionStore, Stored};
+use super::store::{CompactionStore, Loaded, Stored};
 use super::views::{Marker, Rendered};
 use cortexkit_role_compaction::view::AppliedView;
 
@@ -200,20 +200,39 @@ impl Compaction {
             .clone()
     }
 
-    fn load(&self, session_ref: &str) -> Result<Stored, String> {
-        let mut stored = self.store.load(session_ref).map_err(|e| e.to_string())?;
-        let first = self
+    /// The session's state, to be changed and saved ([`Self::save`]) under its lock.
+    fn load(&self, session_ref: &str) -> Result<Loaded, String> {
+        let mut stored = self
+            .store
+            .load_to_change(session_ref)
+            .map_err(|e| e.to_string())?;
+        let first = !self
             .recovered
             .lock()
             .expect("recovered set")
-            .insert(session_ref.to_owned());
-        if first && stored.outbox.in_flight {
-            stored.outbox.answered(None);
+            .contains(session_ref);
+        if first {
+            if stored.outbox.in_flight {
+                stored.outbox.answered(None);
+                // Saved at once: an operation that changes nothing else saves nothing,
+                // and a notice left in flight would hold back every later one.
+                self.save(session_ref, &mut stored)?;
+            }
+            self.recovered
+                .lock()
+                .expect("recovered set")
+                .insert(session_ref.to_owned());
         }
         Ok(stored)
     }
 
-    fn save(&self, session_ref: &str, stored: &Stored) -> Result<(), String> {
+    /// The session's state, only to be read.
+    fn read(&self, session_ref: &str) -> Result<Stored, String> {
+        self.store.load(session_ref).map_err(|e| e.to_string())
+    }
+
+    /// Store what changed of `stored` since it was loaded or last saved.
+    fn save(&self, session_ref: &str, stored: &mut Loaded) -> Result<(), String> {
         self.store
             .save(session_ref, stored)
             .map_err(|e| e.to_string())
@@ -223,7 +242,7 @@ impl Compaction {
     /// called holds, for tests of what erasing the session removes.
     #[cfg(test)]
     pub fn hold_for_test(&self, session_ref: &str) {
-        self.save(session_ref, &Stored::default()).unwrap();
+        self.store.put(session_ref, &Stored::default()).unwrap();
     }
 
     /// Erase the session's provider state, raising its history-version floor past
@@ -259,7 +278,7 @@ impl Compaction {
     ) -> Result<SetupOutcome, String> {
         let applied = {
             let _guard = self.lock(session_ref).lock_owned().await;
-            self.load(session_ref)?.views.applied_name()
+            self.read(session_ref)?.views.applied_name()
         };
         let request = super::setup::request(&facts.setup_session(), applied, newest, now_ms);
         let outcome = provider::setup(route, &request).await;
@@ -290,7 +309,7 @@ impl Compaction {
                 stored.setup.failed_at_ms = Some(now_ms);
             }
         }
-        self.save(session_ref, &stored)?;
+        self.save(session_ref, &mut stored)?;
         Ok(outcome)
     }
 
@@ -363,7 +382,7 @@ impl Compaction {
                 }
             },
         };
-        self.save(session_ref, &stored)?;
+        self.save(session_ref, &mut stored)?;
         Ok(due)
     }
 
@@ -380,7 +399,7 @@ impl Compaction {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut stored = self.load(session_ref)?;
         let view = stored.views.applied_name();
-        let requests = &mut stored.views.requests;
+        let requests = &mut stored.requests;
         requests.push(Rendered {
             at_ms,
             view,
@@ -390,7 +409,7 @@ impl Compaction {
         if requests.len() > RENDERED_KEPT {
             requests.drain(..requests.len() - RENDERED_KEPT);
         }
-        self.save(session_ref, &stored)
+        self.save(session_ref, &mut stored)
     }
 
     /// The view each assistant message was produced under, by message id. `replies` are
@@ -406,10 +425,11 @@ impl Compaction {
         replies: &[(String, u64)],
     ) -> Result<HashMap<String, AppliedView>, String> {
         let _guard = self.lock(session_ref).lock_owned().await;
-        let mut stored = self.load(session_ref)?;
+        let stored = self.read(session_ref)?;
         // Attributions recorded by builds that kept them in the session's state move to
         // their own table once.
         if !stored.views.generated_under.is_empty() {
+            let mut stored = self.load(session_ref)?;
             let legacy: Vec<(String, AppliedView)> =
                 std::mem::take(&mut stored.views.generated_under)
                     .into_iter()
@@ -417,7 +437,7 @@ impl Compaction {
             self.store
                 .put_reply_views(session_ref, &legacy)
                 .map_err(|error| error.to_string())?;
-            self.save(session_ref, &stored)?;
+            self.save(session_ref, &mut stored)?;
         }
         let mids: Vec<&str> = replies.iter().map(|(mid, _)| mid.as_str()).collect();
         let mut known = self
@@ -430,7 +450,6 @@ impl Compaction {
                 continue;
             }
             let view = stored
-                .views
                 .requests
                 .iter()
                 .rev()
@@ -457,9 +476,8 @@ impl Compaction {
         created: u64,
     ) -> Result<Option<(u64, super::views::Shown)>, String> {
         let _guard = self.lock(session_ref).lock_owned().await;
-        let stored = self.load(session_ref)?;
+        let stored = self.read(session_ref)?;
         Ok(stored
-            .views
             .requests
             .iter()
             .rev()
@@ -520,7 +538,7 @@ impl Compaction {
     /// stores when it runs.
     pub fn awaited_marker(&self, session_ref: &str) -> Result<Option<Marker>, String> {
         Ok(self
-            .load(session_ref)?
+            .read(session_ref)?
             .views
             .marker
             .filter(|marker| !marker.written))
@@ -529,7 +547,7 @@ impl Compaction {
     /// The id of the last message the applied view's cut leaves out, if it has a cut.
     pub fn applied_cut(&self, session_ref: &str) -> Result<Option<String>, String> {
         Ok(self
-            .load(session_ref)?
+            .read(session_ref)?
             .views
             .applied
             .as_ref()
@@ -537,24 +555,23 @@ impl Compaction {
             .cloned())
     }
 
+    /// Record that the session's transcript changed, before anything that can fail reads
+    /// it: the notice owed is then stored, and goes with the next notice the provider
+    /// receives even if this one is never sent. Answers whether the provider manages the
+    /// session: `false` until a Setup is answered or a view arrives, and no notice goes
+    /// before Setup, so the transcript isn't needed; `true`, and the caller sends the
+    /// notice ([`Self::wrote`]).
+    pub async fn owe_notice(&self, session_ref: &str) -> Result<bool, String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        stored.outbox.wrote();
+        self.save(session_ref, &mut stored)?;
+        Ok(stored.setup.ready || stored.views.applied.is_some() || stored.views.pending.is_some())
+    }
+
     /// The transcript changed durably: entries were written, or from `changed_from` on
     /// they differ from what the provider was told (a revert, a branch switch). Sends
     /// notices until none is owed, one at a time.
-    /// Record that the session's transcript changed, when its provider doesn't manage it
-    /// yet (no Setup answered, no view): no notice goes before Setup, so the transcript
-    /// isn't needed. `false` when the provider manages the session, and the caller sends
-    /// the notice ([`Self::wrote`]).
-    pub async fn wrote_unmanaged(&self, session_ref: &str) -> Result<bool, String> {
-        let _guard = self.lock(session_ref).lock_owned().await;
-        let mut stored = self.load(session_ref)?;
-        if stored.setup.ready || stored.views.applied.is_some() || stored.views.pending.is_some() {
-            return Ok(false);
-        }
-        stored.outbox.wrote();
-        self.save(session_ref, &stored)?;
-        Ok(true)
-    }
-
     pub async fn wrote(
         &self,
         session_ref: &str,
@@ -571,7 +588,7 @@ impl Compaction {
                 Some(from) => stored.outbox.changed_from(from),
                 None => stored.outbox.wrote(),
             }
-            self.save(session_ref, &stored)?;
+            self.save(session_ref, &mut stored)?;
         }
         self.send_notices(session_ref, facts, route, entries, now_ms)
             .await
@@ -596,14 +613,11 @@ impl Compaction {
                     return Ok(());
                 }
                 let applied = stored.views.applied_name();
-                let Some(notice) = stored.outbox.next(
-                    entries,
-                    applied,
-                    facts.notice_conditions(entries, stored.views.moved.as_ref()),
-                ) else {
+                let conditions = facts.notice_conditions(entries, stored.views.moved.as_ref());
+                let Some(notice) = stored.outbox.next(entries, applied, conditions) else {
                     return Ok(());
                 };
-                self.save(session_ref, &stored)?;
+                self.save(session_ref, &mut stored)?;
                 notice
             };
             let answer = provider::notice(route, &notice).await;
@@ -614,7 +628,7 @@ impl Compaction {
                 if after == After::Setup {
                     stored.setup.ready = false;
                 }
-                self.save(session_ref, &stored)?;
+                self.save(session_ref, &mut stored)?;
                 after
             };
             match after {
@@ -660,14 +674,14 @@ impl Compaction {
                 stored.outbox.event(Event::ViewRefused { version, refusal });
             }
             stored.views.rebase(entries, window);
-            self.save(session_ref, &stored)?;
+            self.save(session_ref, &mut stored)?;
             (
                 stored.setup.ready,
                 stored.setup.failed_at_ms,
                 stored.views.applied_name(),
                 stored.views.applied.clone(),
                 stored.views.moved.clone(),
-                stored.views.requests.clone(),
+                stored.requests.clone(),
             )
         };
         // A failed Setup is called again at the next step, never twice in one.
@@ -741,7 +755,7 @@ impl Compaction {
         // view whose cut it holds (a pending first view that didn't apply, a cut before
         // the window), it isn't the history the step renders.
         if window.is_some() && stored.views.base.is_none() {
-            self.save(session_ref, &stored)?;
+            self.save(session_ref, &mut stored)?;
             return Err(STALE_WINDOW.into());
         }
         let plan = match super::plan::host_plan(entries, stored.views.applied.as_ref(), window) {
@@ -757,7 +771,7 @@ impl Compaction {
                 }
                 // Without the view, the whole transcript renders, not just the window.
                 if window.is_some() {
-                    self.save(session_ref, &stored)?;
+                    self.save(session_ref, &mut stored)?;
                     return Err(STALE_WINDOW.into());
                 }
                 super::plan::host_plan(entries, None, window)
@@ -786,7 +800,7 @@ impl Compaction {
                 window,
             ))
         };
-        self.save(session_ref, &stored)?;
+        self.save(session_ref, &mut stored)?;
         Ok(StepPlan {
             plan,
             view_version,
@@ -807,7 +821,7 @@ impl Compaction {
         window: Option<&WindowBase>,
     ) -> Result<BTreeMap<(String, String), u64>, String> {
         let _guard = self.lock(session_ref).lock_owned().await;
-        let mut views = self.load(session_ref)?.views;
+        let mut views = self.read(session_ref)?.views;
         views.at_step_boundary(entries, window, &facts.rules());
         let mut plan = super::plan::host_plan(entries, views.applied.as_ref(), window)
             .or_else(|_| super::plan::host_plan(entries, None, window))
@@ -829,20 +843,20 @@ impl Compaction {
 
     /// How the session's parts are numbered when it moved here from another host.
     pub fn moved(&self, session_ref: &str) -> Result<Option<Moved>, String> {
-        Ok(self.load(session_ref)?.views.moved)
+        Ok(self.read(session_ref)?.views.moved)
     }
 
     /// Where the session's window starts: a step reads only the entries after it.
     /// `None` reads the whole transcript.
     pub fn window_base(&self, session_ref: &str) -> Result<Option<WindowBase>, String> {
-        Ok(self.load(session_ref)?.views.base)
+        Ok(self.read(session_ref)?.views.base)
     }
 
     /// The cut a window could start at when the session has no window yet: the applied
     /// view's cut, else the pending view's. The pending view's holds only if it applies
     /// at the next step boundary ([`STALE_WINDOW`]).
     pub fn view_cut(&self, session_ref: &str) -> Result<Option<String>, String> {
-        let views = self.load(session_ref)?.views;
+        let views = self.read(session_ref)?.views;
         Ok(views
             .applied
             .as_ref()
@@ -872,7 +886,7 @@ impl Compaction {
     ) -> Result<bool, String> {
         Ok(window.is_some()
             && self
-                .load(session_ref)?
+                .read(session_ref)?
                 .views
                 .reaches_outside(entries, window))
     }
@@ -895,7 +909,7 @@ impl Compaction {
         stored
             .views
             .install_moved(view, checkpoint, entries, window, &facts.rules())?;
-        self.save(session_ref, &stored)
+        self.save(session_ref, &mut stored)
             .map_err(InstallRefusal::Store)
     }
 
@@ -931,7 +945,7 @@ impl Compaction {
         if served.changed {
             // An accepted view is saved before the answer goes out, so a restart can't
             // lose a view the provider was told was accepted.
-            self.save(session_ref, &stored)
+            self.save(session_ref, &mut stored)
                 .map_err(|e| Refusal::new("internal", e, None))?;
         }
         Ok(Some(served.answer))

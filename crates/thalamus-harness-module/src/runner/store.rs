@@ -418,6 +418,35 @@ impl Tx<'_> {
             records::Kind::Send,
         )
     }
+    /// [`Tx::tool_result_sends_on`]'s query. The messages are one JSON array parameter,
+    /// so a whole transcript's ids stay under SQLite's limit on parameters.
+    pub(crate) const TOOL_RESULT_SENDS_ON: &'static str =
+        "SELECT record FROM harness_runner_send INDEXED BY harness_runner_landing_mid \
+         WHERE session_ref=?1 \
+         AND json_extract(record,'$.ordered.tool_result.mid') IN (SELECT value FROM json_each(?2)) \
+         AND json_extract(record,'$.ordered.tool_result') IS NOT NULL \
+         ORDER BY seq";
+    /// The sends of [`Self::tool_result_sends`] whose tool result is in one of the
+    /// messages `mids`, oldest first: one lookup of the same index per message, so
+    /// mapping a few messages reads only their sends, not every send that ever rode a
+    /// tool result in the session.
+    pub fn tool_result_sends_on<T: DeserializeOwned>(
+        &self,
+        mids: &[&str],
+    ) -> rusqlite::Result<Vec<T>> {
+        if mids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut query = self.tx.prepare_cached(Self::TOOL_RESULT_SENDS_ON)?;
+        let raw = query.query_map(params![self.session_ref, encode(&mids)?], |row| {
+            row.get::<_, String>(0)
+        })?;
+        raw.map(|raw| {
+            records::decoded(records::Kind::Send);
+            decode(&raw?)
+        })
+        .collect()
+    }
     pub fn run<T: DeserializeOwned>(&self, run_id: &str) -> rusqlite::Result<Option<T>> {
         self.load_run(run_id, true)
     }

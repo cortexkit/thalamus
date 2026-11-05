@@ -1,8 +1,21 @@
 //! Where a session's compaction state is kept between steps and across restarts: its
-//! views and its notice outbox, plus the highest history version it ever served.
+//! views, its notice outbox, its Setup status and its latest model requests, plus the
+//! highest history version it ever served.
 //!
-//! Views and the outbox live in their own table, not in the session record: a view can
-//! be several megabytes, and the session record is rewritten on every update.
+//! This state lives in tables of its own, not in the session record: a view can be
+//! several megabytes, and the session record is rewritten on every update. The views
+//! have a row of their own (`runner_compaction_session`), apart from the outbox, the
+//! Setup status and the requests (`runner_compaction_progress`): those change at nearly
+//! every step and notice, the views only when the provider hands one over, and SQLite
+//! rewrites a whole row when any of its columns changes. Each part is written only when
+//! an operation changed it ([`CompactionStore::save`]).
+//!
+//! Builds before `runner_compaction_progress` kept the outbox and the Setup status in the
+//! views' row and the requests inside the views; a session's first save moves them to
+//! the new table, and the old columns are never written again. So a build rolled back
+//! to sees each session's notice and Setup state as of that move: it may send notice
+//! sequence numbers the provider already handled, which the provider ignores until the
+//! sequence passes them or a Setup restarts it.
 //!
 //! The numbers a session's parts were given are kept too, so a reply's output references
 //! resolve to the part the model was shown under a number when the reply was written. A
@@ -22,7 +35,7 @@ use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension};
 
 use super::notices::Outbox;
-use super::views::Views;
+use super::views::{Rendered, Views};
 
 /// The chains `--migration-chains` reports, so the deploy check sees these tables.
 pub(crate) const NAMESPACE: &str = "runner_compaction_session";
@@ -34,6 +47,21 @@ CREATE TABLE runner_compaction_session (
     views TEXT NOT NULL,
     outbox TEXT NOT NULL,
     setup TEXT NOT NULL
+);",
+}];
+/// The parts of a session's compaction state that change at nearly every step and
+/// notice, apart from its views (see the module notes). Not `runner_compaction_state`:
+/// stores an earlier compaction engine wrote may still hold a table of that name, which
+/// `crate::high_water::runner_state` repairs.
+pub(crate) const PROGRESS_NAMESPACE: &str = "runner_compaction_progress";
+pub(crate) const PROGRESS_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: "
+CREATE TABLE runner_compaction_progress (
+    session_ref TEXT PRIMARY KEY NOT NULL,
+    outbox TEXT NOT NULL,
+    setup TEXT NOT NULL,
+    requests TEXT NOT NULL
 );",
 }];
 pub(crate) const NUMBERS_NAMESPACE: &str = "runner_part_numbers";
@@ -78,8 +106,61 @@ CREATE TABLE runner_history_floor (
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stored {
     pub views: Views,
+    /// The session's latest model requests, oldest first: when each was rendered and
+    /// under which view. The host stamps a request's reply only after the request is
+    /// rendered, so a reply belongs to the latest request rendered before it.
+    pub requests: Vec<Rendered>,
     pub outbox: Outbox,
     pub setup: SetupState,
+}
+
+/// A session's state loaded to be changed, with what the store held when it was loaded
+/// or last saved: [`CompactionStore::save`] writes only the parts that differ from that.
+#[derive(Debug)]
+pub struct Loaded {
+    stored: Stored,
+    /// The views the store holds; the empty views when it holds none.
+    saved_views: Views,
+    /// What `runner_compaction_progress` holds of the session; `None` while only an older
+    /// build's row holds its outbox and Setup status, which the next save moves there.
+    saved_state: Option<State>,
+}
+
+impl std::ops::Deref for Loaded {
+    type Target = Stored;
+    fn deref(&self) -> &Stored {
+        &self.stored
+    }
+}
+
+impl std::ops::DerefMut for Loaded {
+    fn deref_mut(&mut self) -> &mut Stored {
+        &mut self.stored
+    }
+}
+
+/// The members of [`Stored`] that `runner_compaction_progress` holds.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct State {
+    outbox: Outbox,
+    setup: SetupState,
+    requests: Vec<Rendered>,
+}
+
+impl State {
+    fn of(stored: &Stored) -> Self {
+        Self {
+            outbox: stored.outbox.clone(),
+            setup: stored.setup.clone(),
+            requests: stored.requests.clone(),
+        }
+    }
+
+    fn holds(&self, stored: &Stored) -> bool {
+        self.outbox == stored.outbox
+            && self.setup == stored.setup
+            && self.requests == stored.requests
+    }
 }
 
 /// Whether the provider manages the session.
@@ -120,46 +201,160 @@ impl CompactionStore {
         {
             return Err("runner_reply_view_schema_ahead".into());
         }
+        if store
+            .migrate(PROGRESS_NAMESPACE, PROGRESS_MIGRATIONS)?
+            .store_ahead()
+        {
+            return Err("runner_compaction_progress_schema_ahead".into());
+        }
         Ok(Self(store))
     }
 
     /// The session's stored state, or the empty state when it has none.
     pub fn load(&self, session_ref: &str) -> Result<Stored, crate::Error> {
-        let row = self.0.with_read(|conn| {
+        Ok(self.fetch(session_ref)?.0)
+    }
+
+    /// [`Self::load`], kept with what the store holds, so that [`Self::save`] writes only
+    /// what an operation changed.
+    pub fn load_to_change(&self, session_ref: &str) -> Result<Loaded, crate::Error> {
+        let (stored, state_stored) = self.fetch(session_ref)?;
+        Ok(Loaded {
+            saved_views: stored.views.clone(),
+            saved_state: state_stored.then(|| State::of(&stored)),
+            stored,
+        })
+    }
+
+    /// The session's state, and whether `runner_compaction_progress` describes it: false
+    /// while an older build's row still holds its outbox and Setup status.
+    fn fetch(&self, session_ref: &str) -> Result<(Stored, bool), crate::Error> {
+        type Columns = [Option<String>; 6];
+        // One statement, so both rows are read as one write left them.
+        let columns: Columns = self.0.with_read(|conn| {
             conn.query_row(
-                "SELECT views,outbox,setup FROM runner_compaction_session WHERE session_ref=?1",
+                "SELECT v.views, v.outbox, v.setup, s.outbox, s.setup, s.requests \
+                 FROM (SELECT ?1 AS session_ref) AS k \
+                 LEFT JOIN runner_compaction_session v ON v.session_ref=k.session_ref \
+                 LEFT JOIN runner_compaction_progress s ON s.session_ref=k.session_ref",
                 params![session_ref],
                 |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
+                    Ok([
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ])
                 },
             )
-            .optional()
         })?;
-        match row {
-            None => Ok(Stored::default()),
-            Some((views, outbox, setup)) => Ok(Stored {
-                views: serde_json::from_str(&views)?,
+        let [views, old_outbox, old_setup, outbox, setup, requests] = columns;
+        let mut views: Views = match views {
+            Some(views) => serde_json::from_str(&views)?,
+            None => Views::default(),
+        };
+        let old_requests = std::mem::take(&mut views.legacy_requests);
+        if let (Some(outbox), Some(setup), Some(requests)) = (outbox, setup, requests) {
+            let stored = Stored {
+                views,
+                requests: serde_json::from_str(&requests)?,
                 outbox: serde_json::from_str(&outbox)?,
                 setup: serde_json::from_str(&setup)?,
-            }),
+            };
+            return Ok((stored, true));
+        }
+        match (old_outbox, old_setup) {
+            (Some(outbox), Some(setup)) => {
+                let stored = Stored {
+                    views,
+                    requests: old_requests,
+                    outbox: serde_json::from_str(&outbox)?,
+                    setup: serde_json::from_str(&setup)?,
+                };
+                Ok((stored, false))
+            }
+            // A session with no state at all: its empty state is what the store holds.
+            _ => Ok((Stored::default(), true)),
         }
     }
 
-    pub fn save(&self, session_ref: &str, stored: &Stored) -> Result<(), crate::Error> {
-        let views = serde_json::to_string(&stored.views)?;
-        let outbox = serde_json::to_string(&stored.outbox)?;
-        let setup = serde_json::to_string(&stored.setup)?;
+    /// Write the parts of `loaded` that changed since it was loaded or last saved, in one
+    /// transaction: the views' row only when the views changed, and the progress row when
+    /// the outbox, the Setup status or the requests did, or when an older build's row
+    /// still holds them. Saving a state that didn't change writes nothing.
+    pub fn save(&self, session_ref: &str, loaded: &mut Loaded) -> Result<(), crate::Error> {
+        let views_changed = loaded.stored.views != loaded.saved_views;
+        let state_changed = loaded
+            .saved_state
+            .as_ref()
+            .is_none_or(|saved| !saved.holds(&loaded.stored));
+        if !views_changed && !state_changed {
+            return Ok(());
+        }
+        self.write(
+            session_ref,
+            views_changed.then_some(&loaded.stored.views),
+            state_changed.then_some(&loaded.stored),
+        )?;
+        if views_changed {
+            loaded.saved_views = loaded.stored.views.clone();
+        }
+        if state_changed {
+            loaded.saved_state = Some(State::of(&loaded.stored));
+        }
+        Ok(())
+    }
+
+    /// Store `stored` whole, whatever the store held: for tests that start from a given
+    /// state.
+    #[cfg(test)]
+    pub fn put(&self, session_ref: &str, stored: &Stored) -> Result<(), crate::Error> {
+        self.write(session_ref, Some(&stored.views), Some(stored))
+    }
+
+    /// Write `views` to the views' row and the outbox, Setup status and requests of
+    /// `state` to the progress row, each when given, in one transaction.
+    fn write(
+        &self,
+        session_ref: &str,
+        views: Option<&Views>,
+        state: Option<&Stored>,
+    ) -> Result<(), crate::Error> {
+        let views = views.map(serde_json::to_string).transpose()?;
+        let state = state
+            .map(|stored| {
+                Ok::<_, serde_json::Error>((
+                    serde_json::to_string(&stored.outbox)?,
+                    serde_json::to_string(&stored.setup)?,
+                    serde_json::to_string(&stored.requests)?,
+                ))
+            })
+            .transpose()?;
+        // The views' row keeps the outbox and Setup columns older builds read, never
+        // written again (see the module notes). A row this build adds holds the empty
+        // outbox and an unanswered Setup there, so an older build calls Setup first.
+        let empty_outbox = serde_json::to_string(&Outbox::default())?;
+        let empty_setup = serde_json::to_string(&SetupState::default())?;
         self.0.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO runner_compaction_session(session_ref,views,outbox,setup) VALUES(?1,?2,?3,?4) \
-                 ON CONFLICT(session_ref) DO UPDATE SET views=excluded.views,outbox=excluded.outbox,setup=excluded.setup",
-                params![session_ref, views, outbox, setup],
-            )
-            .map(drop)
+            let tx = conn.unchecked_transaction()?;
+            if let Some(views) = &views {
+                tx.execute(
+                    "INSERT INTO runner_compaction_session(session_ref,views,outbox,setup) VALUES(?1,?2,?3,?4) \
+                     ON CONFLICT(session_ref) DO UPDATE SET views=excluded.views",
+                    params![session_ref, views, empty_outbox, empty_setup],
+                )?;
+            }
+            if let Some((outbox, setup, requests)) = &state {
+                tx.execute(
+                    "INSERT INTO runner_compaction_progress(session_ref,outbox,setup,requests) VALUES(?1,?2,?3,?4) \
+                     ON CONFLICT(session_ref) DO UPDATE SET \
+                     outbox=excluded.outbox,setup=excluded.setup,requests=excluded.requests",
+                    params![session_ref, outbox, setup, requests],
+                )?;
+            }
+            tx.commit()
         })?;
         Ok(())
     }
@@ -169,17 +364,21 @@ impl CompactionStore {
     /// a session moved back under the same id never serves a version apps already hold.
     pub fn erase(&self, session_ref: &str) -> Result<(), crate::Error> {
         self.0.with_conn(|conn| {
+            // One transaction: a progress row left without its views' row would come back
+            // as the state of a session moved here again under the same id.
+            let tx = conn.unchecked_transaction()?;
             for table in [
                 "runner_compaction_session",
+                "runner_compaction_progress",
                 "runner_part_number",
                 "runner_reply_view",
             ] {
-                conn.execute(
+                tx.execute(
                     &format!("DELETE FROM {table} WHERE session_ref=?1"),
                     params![session_ref],
                 )?;
             }
-            Ok(())
+            tx.commit()
         })?;
         Ok(())
     }

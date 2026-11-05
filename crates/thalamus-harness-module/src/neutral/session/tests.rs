@@ -119,6 +119,50 @@ fn compaction() -> (tempfile::TempDir, Compaction) {
     (dir, Compaction::new(CompactionStore::open(store).unwrap()))
 }
 
+/// [`compaction`] over a store that counts each row written to the views' table and to
+/// the progress table ([`writes`]).
+fn counted() -> (
+    tempfile::TempDir,
+    std::sync::Arc<cortexkit_store::SqliteStore>,
+    Compaction,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let compaction = Compaction::new(CompactionStore::open(store.clone()).unwrap());
+    store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE written(part TEXT NOT NULL);
+                 CREATE TRIGGER views_added AFTER INSERT ON runner_compaction_session
+                 BEGIN INSERT INTO written VALUES('views'); END;
+                 CREATE TRIGGER views_changed AFTER UPDATE ON runner_compaction_session
+                 BEGIN INSERT INTO written VALUES('views'); END;
+                 CREATE TRIGGER state_added AFTER INSERT ON runner_compaction_progress
+                 BEGIN INSERT INTO written VALUES('state'); END;
+                 CREATE TRIGGER state_changed AFTER UPDATE ON runner_compaction_progress
+                 BEGIN INSERT INTO written VALUES('state'); END;",
+            )
+        })
+        .unwrap();
+    (dir, store, compaction)
+}
+
+/// How many times the views' row and the progress row were written since the last call.
+fn writes(store: &cortexkit_store::SqliteStore) -> (u64, u64) {
+    store
+        .with_conn(|conn| {
+            let counts = conn.query_row(
+                "SELECT COUNT(*) FILTER (WHERE part='views'), COUNT(*) FILTER (WHERE part='state') \
+                 FROM written",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            conn.execute("DELETE FROM written", [])?;
+            Ok(counts)
+        })
+        .unwrap()
+}
+
 fn mids(plan: &super::StepPlan) -> Vec<String> {
     plan.plan
         .items
@@ -316,7 +360,7 @@ async fn a_notice_in_flight_when_the_process_stopped_goes_again_with_its_events(
             super::Facts::conditions(&facts(), &entries(), None),
         );
         assert!(stored.outbox.in_flight);
-        store.save("s1", &stored).unwrap();
+        store.put("s1", &stored).unwrap();
     }
     let (store, _ledger) = crate::tests::open(&path);
     let compaction = Compaction::new(CompactionStore::open(store).unwrap());
@@ -337,6 +381,120 @@ async fn a_notice_in_flight_when_the_process_stopped_goes_again_with_its_events(
         json!([{"event": "transcript_changed", "from_ordinal": 2}]),
         "the events it carried go again"
     );
+}
+
+/// A notice left in flight by a stopped process holds back no later notice, whatever
+/// the restarted process does first: a read, or an operation that changes nothing and so
+/// saves nothing, such as the provider reading the session back.
+#[tokio::test]
+async fn a_notice_left_in_flight_is_released_even_when_nothing_is_saved_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    {
+        let (store, _ledger) = crate::tests::open(&path);
+        let store = CompactionStore::open(store).unwrap();
+        let mut stored = store.load("s1").unwrap();
+        stored.setup.ready = true;
+        stored.outbox.wrote();
+        let _ = stored.outbox.next(
+            &entries(),
+            None,
+            super::Facts::conditions(&facts(), &entries(), None),
+        );
+        assert!(stored.outbox.in_flight);
+        store.put("s1", &stored).unwrap();
+    }
+    let (store, _ledger) = crate::tests::open(&path);
+    let compaction = Compaction::new(CompactionStore::open(store).unwrap());
+    assert_eq!(compaction.window_base("s1").unwrap(), None);
+    let applied = compaction
+        .serve(
+            "s1",
+            &facts(),
+            "session.applied_view",
+            json!({}),
+            &entries(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(applied.is_some());
+    let provider =
+        Provider::default().answer("compaction.notice", vec![json!({"answer": "received"})]);
+    compaction
+        .wrote("s1", &facts(), &provider, &entries(), None, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        provider.calls("compaction.notice").len(),
+        1,
+        "the notice left in flight held back the next one"
+    );
+}
+
+/// A model step whose views don't change writes no view: one that only records its
+/// request rewrites the small progress row alone, and a step that changes nothing writes
+/// nothing. A session's views can be megabytes, and a long session takes thousands of
+/// steps.
+#[tokio::test]
+async fn a_step_that_changes_no_view_writes_none() {
+    let (_dir, store, compaction) = counted();
+    let provider = Provider::default().answer("compaction.setup", vec![json!({"answer": "ready"})]);
+    let model = opus();
+    compaction
+        .serve(
+            "s1",
+            &facts(),
+            "session.apply_view",
+            json!({"view": drop_first_question(3)}),
+            &entries(),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    // The first step calls Setup and applies the view handed over.
+    let plan = compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
+        .await
+        .unwrap();
+    assert_eq!(plan.view_version, Some(3));
+    compaction
+        .rendered("s1", 1_000, Some(plan.plan.shown(&entries())), Some(10))
+        .await
+        .unwrap();
+    let (views, state) = writes(&store);
+    assert!(views > 0 && state > 0, "the first step stored nothing");
+
+    let plan = compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
+        .await
+        .unwrap();
+    assert_eq!(plan.view_version, Some(3));
+    assert_eq!(
+        writes(&store),
+        (0, 0),
+        "planning a step that changed nothing wrote"
+    );
+    compaction
+        .rendered("s1", 2_000, Some(plan.plan.shown(&entries())), Some(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        writes(&store),
+        (0, 1),
+        "recording the request wrote more than the progress row"
+    );
+    assert_eq!(
+        compaction
+            .writing_request("s1", 2_500)
+            .await
+            .unwrap()
+            .map(|(at, _)| at),
+        Some(2_000),
+        "the request was recorded"
+    );
+    assert_eq!(provider.calls("compaction.setup").len(), 1);
 }
 
 /// A reply is produced under the view of the latest request rendered before the host
@@ -392,7 +550,7 @@ async fn attributions_stay_out_of_the_state_each_step_loads() {
         .views
         .generated_under
         .insert("legacy".into(), view.clone());
-    compaction.save("s1", &stored).unwrap();
+    compaction.save("s1", &mut stored).unwrap();
     compaction.rendered("s1", 1_000, None, None).await.unwrap();
 
     let attributed = compaction
