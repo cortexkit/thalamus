@@ -104,6 +104,11 @@ function assistantIds(row, message) {
   return ids;
 }
 
+// An effort marker: a system message whose only item is an effort change.
+function isEffortChange(message) {
+  return Array.isArray(message.content) && message.content.length === 1 && message.content[0]?.type === "effort";
+}
+
 // Trace each request message to the row it came from: `owner` is that row's id (null
 // when no row precedes it), and `ids` the contract part id of each of its parts (null
 // for a part that is no contract part).
@@ -117,6 +122,7 @@ export function trace(messages, rows) {
     });
   }
   const systemRows = rows.filter((row) => row.type === "system");
+  const at = new Map(rows.map((row, index) => [row.id, index]));
   let systemSeen = 0;
   let previous = null;
   return messages.map((message, position) => {
@@ -143,6 +149,16 @@ export function trace(messages, rows) {
       }
       owner = found[0].owner;
       ids = found.map((call) => call.id);
+    } else if (message.role === "system" && isEffortChange(message)) {
+      // A model switch that changes only the effort level, within one model, is sent as
+      // an effort marker (`to-llm-message.ts` `modelSwitched`), a system message with no
+      // id. It belongs to the next model switch row after the message before it: rows
+      // between the two (agent switches, idle markers) render nothing.
+      const from = previous === null ? 0 : (at.get(previous) ?? -1) + 1;
+      const row = rows.slice(from).find((candidate) => candidate.type === "model-switched");
+      if (!row) throw stale("an effort change has no model switch row");
+      owner = row.id;
+      ids = new Array(count).fill(null);
     } else if (message.role === "system") {
       const row = systemRows[systemSeen++];
       if (!row) throw stale("a system message has no stored row");

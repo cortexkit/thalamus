@@ -105,6 +105,37 @@ test("a plan naming a message the request didn't load is refused", () => {
   assert.throws(() => renderWithPlan(messages, rows, plan, clean), { code: "plan_stale" });
 });
 
+test("an effort marker goes with the model switch row it comes from", () => {
+  // A model switch that changes only the effort (a moved head switched to its launch
+  // variant): OpenCode stores agent and model switch rows, and sends the model switch as
+  // a system message holding one effort item, with no id.
+  const switched = [
+    ...rows.slice(0, 2),
+    { id: "as1", type: "agent-switched", agent: "build" },
+    { id: "ms1", type: "model-switched", model: { providerID: "anthropic", id: "opus", variant: "high" } },
+    rows[2],
+  ];
+  const effort = { role: "system", content: [{ type: "effort", effort: "high", previous: "max" }] };
+  const request = [...messages.slice(0, 3), effort, messages[3]];
+  const traced = trace(request, switched);
+  assert.deepEqual(traced.map(({ owner }) => owner), ["u1", "a1", "a1", "ms1", "u2"]);
+  assert.deepEqual(traced[3].ids, [null]);
+
+  // Newer than the plan, it goes out as OpenCode built it, in its place.
+  const plan = {
+    items: [{ item: "entry", mid: "a1", parts: [{ id: "0", prefix: false }, { id: "2", prefix: false }, { id: "3", prefix: false }] }],
+    drop: {},
+    through: "a1",
+    last_tag: 0,
+  };
+  const out = renderWithPlan(request, switched, plan, clean);
+  assert.deepEqual(out.map((message) => message.id ?? message.role), ["a1", "tool", "system", "u2"]);
+  assert.equal(out[2], effort);
+
+  // Without a model switch row to come from, it is refused.
+  assert.throws(() => trace(request, rows), { code: "plan_stale" });
+});
+
 test("a request part no row accounts for is refused", () => {
   const changed = structuredClone(messages);
   changed[1].content[1].text = "something OpenCode never stored";
