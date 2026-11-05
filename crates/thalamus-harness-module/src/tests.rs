@@ -71,6 +71,136 @@ async fn a_full_start_records_exactly_the_reported_chains() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The schema a full start gives a store, as `(type, name, sql)` of every object the
+/// module's migrations create, sorted.
+fn started_schema(path: &Path) -> Vec<(String, String, String)> {
+    let (store, ledger, data_root) = wire::open_ledger(&ack(path)).unwrap();
+    let high_water = ledger.lock().unwrap().high_water().unwrap();
+    let opened = wire::open_runner(
+        &store,
+        &ledger,
+        &data_root,
+        high_water,
+        &Arc::new(Health::default()),
+        &path.with_file_name("subc.json"),
+        None,
+    )
+    .unwrap();
+    let schema = store
+        .with_read(|conn| {
+            conn.prepare(
+                "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL \
+                 AND name NOT LIKE 'sqlite_%' ORDER BY type, name",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect()
+        })
+        .unwrap();
+    drop(opened);
+    schema
+}
+
+/// The committed baseline: the tables, indexes and rows (the recorded migration
+/// versions and the rows migrations seed) a fresh store had when the file was written,
+/// as SQL that recreates them.
+const SCHEMA_BASELINE: &str = "test-vectors/store-schema-baseline.sql";
+
+/// A store never reruns a migration version it recorded, so an edit to a version that
+/// has already shipped reaches only stores created after it: every store created
+/// before keeps the old schema, and a query relying on the edit fails there. (Three
+/// indexes added to the window storage's first version that way left an older store
+/// without them, and every pass over its sessions failed with "no such index".) This
+/// starts a store recreated from the committed baseline and a fresh one, and requires
+/// the same schema from both. A new migration reaches both; an edit to a shipped one
+/// reaches only the fresh store, and fails here: add a new version, or a namespace of
+/// its own, instead. To move the baseline on deliberately, run this test with
+/// `THALAMUS_WRITE_SCHEMA_BASELINE=1`, which rewrites the file from a fresh start.
+#[tokio::test]
+async fn a_store_from_the_schema_baseline_starts_into_the_fresh_schema() {
+    let root = scratch::scratch("schema-baseline");
+    let fresh_path = root.join("fresh").join("store.db");
+    std::fs::create_dir_all(fresh_path.parent().unwrap()).unwrap();
+    let fresh = started_schema(&fresh_path);
+    let baseline = Path::new(env!("CARGO_MANIFEST_DIR")).join(SCHEMA_BASELINE);
+    if std::env::var_os("THALAMUS_WRITE_SCHEMA_BASELINE").is_some() {
+        let conn = rusqlite::Connection::open(&fresh_path).unwrap();
+        let mut sql = String::from(
+            "-- Written by a_store_from_the_schema_baseline_starts_into_the_fresh_schema.\n\
+             -- Regenerate only to move the baseline on deliberately; never edit it.\n",
+        );
+        let objects: Vec<String> = conn
+            .prepare(
+                "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' \
+                 AND name NOT IN ('cortexkit_owner', 'cortexkit_fence') ORDER BY rowid",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for object in objects {
+            sql.push_str(&object);
+            sql.push_str(";\n");
+        }
+        // A fresh store's rows are the ones its migrations seed; a store recreated
+        // without them is not one a build ever opened.
+        let tables: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+                 AND name NOT IN ('cortexkit_owner', 'cortexkit_fence') ORDER BY rowid",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for table in tables {
+            let columns: Vec<String> = conn
+                .prepare(&format!(
+                    "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
+                ))
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let values = columns
+                .iter()
+                .map(|column| format!("quote(\"{column}\")"))
+                .collect::<Vec<_>>()
+                .join(" || ',' || ");
+            let rows: Vec<String> = conn
+                .prepare(&format!("SELECT {values} FROM \"{table}\""))
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            for row in rows {
+                sql.push_str(&format!("INSERT INTO \"{table}\" VALUES ({row});\n"));
+            }
+        }
+        std::fs::write(&baseline, sql).unwrap();
+        return;
+    }
+    let old_path = root.join("old").join("store.db");
+    std::fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&old_path)
+        .unwrap()
+        .execute_batch(&std::fs::read_to_string(&baseline).unwrap())
+        .unwrap();
+    let started = started_schema(&old_path);
+    let missing: Vec<_> = fresh.iter().filter(|o| !started.contains(o)).collect();
+    let extra: Vec<_> = started.iter().filter(|o| !fresh.contains(o)).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "a store from the baseline starts into a different schema than a fresh one, so a \
+         shipped migration was edited: add a new version instead.\n\
+         only in a fresh store: {missing:#?}\nonly in the baseline's: {extra:#?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn daemon_descriptor_is_required_owned_and_leased() {
     let dir = scratch::scratch("descriptor");
