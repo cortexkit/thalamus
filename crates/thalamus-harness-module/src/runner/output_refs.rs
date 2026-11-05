@@ -425,6 +425,14 @@ impl Runner {
         }
     }
 
+    /// At start: take up the reference work an earlier process left, in every session,
+    /// including sessions no host reports anything for until much later.
+    pub(crate) fn resume_output_refs_at_start(&self) {
+        if self.resume_output_refs(None) {
+            retries(&self.self_ref, |retries| retries.resumed = true);
+        }
+    }
+
     /// Start a retry for every session but `except` that owes reference work: what a
     /// start does for the work the process before it left. Answers whether the store
     /// could say which sessions those are.

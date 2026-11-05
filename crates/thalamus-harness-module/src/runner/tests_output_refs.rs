@@ -360,6 +360,21 @@ async fn references_owed_when_a_process_stopped_are_resolved_by_the_next() {
     assert!(!owes(&next));
 }
 
+/// The same work is taken up at the next process's start, before any host reports
+/// anything: a session can stay idle for hours.
+#[tokio::test]
+async fn references_owed_when_a_process_stopped_are_resolved_at_the_next_start() {
+    let (f, runner, session) = opencode2_setup().await;
+    let reply = reply("msg_left", 1500, "Nothing named here.");
+    hold(&f, &session, &[&reply]);
+    store_replies(&runner, &session, &[&reply]);
+    drop(runner);
+    let next = opencode2_runner(&f);
+    next.background_recovery().await;
+    wait_for_set(&next, "msg_left").await;
+    assert!(!owes(&next));
+}
+
 /// One ingest's replies get their reference sets in one write transaction, however
 /// many replies it brings.
 #[tokio::test]

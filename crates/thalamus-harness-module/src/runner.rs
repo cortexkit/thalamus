@@ -1373,6 +1373,11 @@ impl Runner {
             tracing::info!(target: "runner", raised, rules = store::display_rules::DISPLAY_RULES,
                 "display rules changed; raised each live session's history version");
         }
+        let moved = store.move_inline_parts::<SessionRecord>(clock())?;
+        if moved > 0 {
+            tracing::info!(target: "runner", moved,
+                "moved the plan members of records written before parts into the parts table");
+        }
         ledger
             .lock()
             .map_err(|_| "ledger mutex poisoned")?

@@ -374,7 +374,38 @@ impl Tx<'_> {
     }
 }
 
+/// A record row longer than this that names no part was written before parts and still
+/// holds its plan members inline; a record with parts is a few kilobytes.
+const INLINE_RECORD_BYTES: i64 = 32 * 1024;
+
 impl Store {
+    /// At start: rewrite each record written before parts that still holds its plan
+    /// members inline, so they move to the parts table now. A record moves them at its
+    /// next write anyway, but an idle session can go days without one, and until then
+    /// every read of its record parses its whole plan.
+    pub(crate) fn move_inline_parts<T: DeserializeOwned + Serialize>(
+        &self,
+        now: u64,
+    ) -> Result<usize, Error> {
+        let inline: Vec<String> = self.db.with_conn(|c| {
+            c.prepare(
+                "SELECT session_ref FROM harness_runner_session
+                 WHERE length(record) > ?1 AND instr(record, '\"$part\"') = 0",
+            )?
+            .query_map([INLINE_RECORD_BYTES], |r| r.get(0))?
+            .collect()
+        })?;
+        let mut moved = 0;
+        for reference in inline {
+            let wrote = self.write(&reference, |tx| match tx.session::<T>()? {
+                Some(record) => tx.put_session(&record, now).map(|()| true),
+                None => Ok(false),
+            })?;
+            moved += usize::from(wrote);
+        }
+        Ok(moved)
+    }
+
     /// Remove the parts no session record names any more (a plan replaced, a session
     /// erased). At start, before anything reads or writes a record.
     pub(crate) fn drop_unnamed_parts(&self) -> Result<usize, Error> {
@@ -537,6 +568,33 @@ mod tests {
         store.write("s", |tx| tx.put_session(&record, 2)).unwrap();
         let read: Record = store.read("s", |tx| tx.session()).unwrap().unwrap();
         assert_eq!(*read.big, vec!["x".to_owned()]);
+    }
+
+    #[test]
+    fn a_record_written_whole_has_its_parts_moved_out_at_start() {
+        let (_dir, store) = store();
+        let big: Vec<String> = (0..4000).map(|n| format!("tool definition {n}")).collect();
+        let inline = json!({"small": 7, "big": big, "other": "text"});
+        store
+            .db
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO harness_runner_session(session_ref, record, updated_at) VALUES ('old', ?1, 0)",
+                    [inline.to_string()],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        assert_eq!(store.move_inline_parts::<Record>(1).unwrap(), 1);
+        let stored = row(&store, "old");
+        assert!(stored.len() < 1_000, "{stored}");
+        assert_eq!(
+            store.move_inline_parts::<Record>(2).unwrap(),
+            0,
+            "once is enough"
+        );
+        let read: Record = store.read("old", |tx| tx.session()).unwrap().unwrap();
+        assert_eq!(read.big.len(), 4000);
     }
 
     #[test]

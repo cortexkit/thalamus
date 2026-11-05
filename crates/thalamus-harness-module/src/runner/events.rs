@@ -592,6 +592,7 @@ impl Runner {
             if let Err(error) = runner.recover_pending().await {
                 tracing::warn!(target: "runner", reason = "recovery_scan_failed", error = %error, "startup recovery will retry from the watcher");
             }
+            runner.resume_output_refs_at_start();
             runner.wake.notify_waiters();
         }
     }
