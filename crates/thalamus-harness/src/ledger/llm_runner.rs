@@ -54,7 +54,7 @@ pub fn enable(store: &SqliteStore) -> Result<()> {
 }
 
 pub const WINDOW_NAMESPACE: &str = "runner_window";
-pub const WINDOW_VERSION: u32 = 4;
+pub const WINDOW_VERSION: u32 = 3;
 
 pub const WINDOW_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
@@ -69,15 +69,6 @@ CREATE INDEX harness_runner_cut_marker ON harness_runner_window(session_ref,json
 }, Migration {
     version: 3,
     statements: "CREATE INDEX harness_runner_send_delivery ON harness_runner_send(session_ref,json_extract(record,'$.delivery_id'));",
-}, Migration {
-    // Version 1 gained these three indexes after some stores had already applied it,
-    // and a store never reruns a version it recorded. Such a store lacked them, and
-    // every query naming one failed with "no such index". `IF NOT EXISTS` leaves a
-    // store that has them unchanged. Never edit a version that has shipped: add one.
-    version: 4,
-    statements: "CREATE INDEX IF NOT EXISTS harness_runner_entry_origin_order ON harness_runner_entry(session_ref, lineage, origin, ordinal);
-CREATE INDEX IF NOT EXISTS harness_runner_unowned_mid ON harness_runner_entry(session_ref, lineage, mid) WHERE run_id IS NULL;
-CREATE INDEX IF NOT EXISTS harness_runner_unowned_parent ON harness_runner_entry(session_ref, lineage, parent_mid) WHERE run_id IS NULL;",
 }];
 
 /// Install window storage without converting older sessions. Their marker digests

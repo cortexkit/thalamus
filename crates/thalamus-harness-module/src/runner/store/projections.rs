@@ -439,14 +439,8 @@ mod tests {
             .filter(|line| !ADDED.iter().any(|name| line.contains(name)))
             .collect::<Vec<_>>()
             .join("\n");
-        let shipped = [
-            cortexkit_store::Migration {
-                version: 1,
-                statements: Box::leak(first.into_boxed_str()),
-            },
-            ledger::WINDOW_MIGRATIONS[1],
-            ledger::WINDOW_MIGRATIONS[2],
-        ];
+        let mut shipped = ledger::WINDOW_MIGRATIONS.to_vec();
+        shipped[0].statements = Box::leak(first.into_boxed_str());
         db.migrate(ledger::WINDOW_NAMESPACE, &shipped).unwrap();
         let present = |db: &cortexkit_store::SqliteStore| -> Vec<String> {
             db.with_read(|conn| {

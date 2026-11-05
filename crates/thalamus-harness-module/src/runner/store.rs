@@ -95,6 +95,21 @@ pub(crate) const EVENT_LINEAGE_MIGRATIONS: &[cortexkit_store::Migration] =
         statements: "CREATE INDEX harness_runner_event_lineage ON harness_runner_event(session_ref, json_extract(event,'$.lineage_id'), wal_seq, sub_index) WHERE json_valid(event) AND json_extract(event,'$.lineage_id') IS NOT NULL;",
     }];
 
+/// Three indexes the window storage's first version gained after some stores had
+/// already applied it. A store never reruns a version it recorded, so such a store
+/// lacked them, and every query naming one failed with "no such index". They are
+/// created here under their own chain, which an older build ignores, so its rollback
+/// still opens the store; `IF NOT EXISTS` leaves a store that has them unchanged.
+pub(crate) const ENTRY_INDEXES_NAMESPACE: &str = "runner_entry_indexes";
+pub(crate) const ENTRY_INDEXES_VERSION: u32 = 1;
+pub(crate) const ENTRY_INDEXES_MIGRATIONS: &[cortexkit_store::Migration] =
+    &[cortexkit_store::Migration {
+        version: ENTRY_INDEXES_VERSION,
+        statements: "CREATE INDEX IF NOT EXISTS harness_runner_entry_origin_order ON harness_runner_entry(session_ref, lineage, origin, ordinal);
+CREATE INDEX IF NOT EXISTS harness_runner_unowned_mid ON harness_runner_entry(session_ref, lineage, mid) WHERE run_id IS NULL;
+CREATE INDEX IF NOT EXISTS harness_runner_unowned_parent ON harness_runner_entry(session_ref, lineage, parent_mid) WHERE run_id IS NULL;",
+    }];
+
 /// [`Store::lineage_cursor`]'s query. It repeats the index's expression and its
 /// condition word for word, which is what lets SQLite read it through
 /// `harness_runner_event_lineage` instead of walking the session's events.
@@ -720,6 +735,12 @@ impl Store {
             .store_ahead()
         {
             return Err("runner event lineage index schema ahead".into());
+        }
+        if store
+            .migrate(ENTRY_INDEXES_NAMESPACE, ENTRY_INDEXES_MIGRATIONS)?
+            .store_ahead()
+        {
+            return Err("runner entry index schema ahead".into());
         }
         let content = Arc::new(harness_content::ContentSources::default());
         store.with_conn(|conn| {
