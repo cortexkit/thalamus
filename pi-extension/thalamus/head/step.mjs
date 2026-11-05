@@ -13,10 +13,11 @@ import { renderWithPlan } from "./plan.mjs";
 // context hook's history unmodified when the hook fails, so nothing unreduced may go
 // out in its place.
 //
-// The same answer lists the sends the module delivered with a tool result (llm-runner
-// `tool_result` delivery): each one's text follows that call's result, on this request
-// and every later one, so a request's bytes never change. Pi's stored result is never
-// changed.
+// The same answer's plan lists the sends the module delivered with a tool result
+// (llm-runner `tool_result` delivery), on the tool part each one rode; a session without
+// a compaction provider gets a rides-only plan for them. Each one's text follows that
+// call's result, on this request and every later one, so a request's bytes never
+// change. Pi's stored result is never changed.
 //
 // A session the module says needn't ask (`per_request: false`: no compaction provider,
 // no such sends and no senders who could make one) learns so from its first answer, and
@@ -114,21 +115,55 @@ export function activeRows(manager, plan) {
   return path.reverse().filter(counted).map((entry) => ({ id: entry.id, entry: servedEntry(entry, edits.get(entry.id)) }));
 }
 
-// `messages` with each delivered send's text after the result of the call it rode
-// (`rides`: `[{call_key, text}]`, Pi's call id as the key, in delivery order). Messages
-// that change are copies: Pi's own message objects are never changed.
-export function withRides(messages, rides) {
-  if (!Array.isArray(rides) || rides.length === 0) return messages;
-  const byCall = new Map();
-  for (const ride of rides) byCall.set(ride.call_key, (byCall.get(ride.call_key) ?? "") + ride.text);
+// The sends riding each tool call of a plan's `items`, by the call's id (a Pi tool part's
+// contract id): each tool part's `rides`, the sends the module delivered with that
+// call's result (llm-runner `tool_result` delivery), in delivery order, exactly as the
+// view library planned them. A ride with no text to show is left out.
+function ridesOf(items) {
+  const rides = new Map();
+  for (const item of Array.isArray(items) ? items : []) {
+    if (item?.item !== "entry" || !Array.isArray(item.parts)) continue;
+    for (const part of item.parts) {
+      const listed = (Array.isArray(part?.rides) ? part.rides : []).filter((ride) => typeof ride?.text === "string");
+      if (listed.length > 0) rides.set(part.id, listed);
+    }
+  }
+  return rides;
+}
+
+// Whether a plan's `items` put any send after a tool result.
+export const carriesRides = (items) => ridesOf(items).size > 0;
+
+// The bytes that follow a result for `rides`, in order: two newlines, then the ride's
+// text, for each one. This is the llm-runner contract's shared `rides` helper, which
+// every runner renders rides with, so every runner sends the same bytes.
+export const rideText = (rides) => rides.map((ride) => `\n\n${ride.text}`).join("");
+
+// `messages` with each delivered send's text after the result of the call it rode.
+// `items` are plan items, from the request's compaction plan or, for a session without
+// one, from the rides-only plan the module answers, so rides reach the model only as a
+// plan lists them. The text follows the result's last block when that is text, or is a
+// text block of its own after it when the result ends in another kind (an image); a
+// result given as a string is one text block. Messages that change are copies: Pi's
+// own message objects are never changed.
+export function withRides(messages, items) {
+  const byCall = ridesOf(items);
+  if (byCall.size === 0) return messages;
   return messages.map((message) => {
-    const text = message?.role === "toolResult" ? byCall.get(message.toolCallId) : undefined;
-    if (text === undefined) return message;
+    const rides = message?.role === "toolResult" ? byCall.get(message.toolCallId) : undefined;
+    if (rides === undefined) return message;
+    const text = rideText(rides);
     const content = Array.isArray(message.content)
       ? message.content.map((block) => ({ ...block }))
       : [{ type: "text", text: String(message.content ?? "") }];
-    const last = content.findLastIndex((block) => block.type === "text");
-    if (last >= 0) content[last].text += text;
+    // A ride the module landed before it recorded each ride's forms names no send
+    // (`send_id`). Those keep the place Pi gave them then, after the result's last text
+    // block even when an image follows it: requests already sent them there, and their
+    // bytes sit in the model provider's prompt cache. Every later ride goes where the
+    // shared helper puts it.
+    const before = rides.some((ride) => ride.send_id === undefined);
+    const last = before ? content.findLastIndex((block) => block.type === "text") : content.length - 1;
+    if (last >= 0 && content[last].type === "text") content[last].text += text;
     else content.push({ type: "text", text });
     return { ...message, content };
   });
@@ -142,25 +177,30 @@ export function withRides(messages, rides) {
 export function createStep({ queue, connection, helpers, clean = libraryClean, now = Date.now,
   deadlineMs = STEP_DEADLINE_MS }) {
   let asking = true;
-  async function step(event, manager) {
+  // `timing` gets how long the request waited on the module's answer, which includes any
+  // wait on the session's compaction provider, and the version of the view it renders.
+  async function step(event, manager, timing) {
     const deadline = now() + deadlineMs;
     try {
       // The module maps the session from Pi's journal; the entries it records as the
       // session's must be there first.
       await within(queue.idle(), deadline, now);
+      const asked = now();
       const answer = await within(
         connection.step({ at_ms: now() }, Math.max(1, deadline - now())), deadline, now);
+      timing.wait_ms = now() - asked;
+      timing.view_version = Number.isSafeInteger(answer?.view_version) ? answer.view_version : null;
       if (typeof answer?.refused === "string") {
         throw Object.assign(failure(answer.refused), { fromModule: true });
       }
       if (answer?.per_request !== true) asking = false;
-      const rides = answer?.rides ?? [];
       if (!answer?.plan) {
-        return rides.length > 0 ? withRides(event?.messages ?? [], rides) : undefined;
+        const items = answer?.ride_plan?.items;
+        return carriesRides(items) ? withRides(event?.messages ?? [], items) : undefined;
       }
       const cleaner = await clean();
       const rendered = renderWithPlan(activeRows(manager, answer.plan), answer.plan, { clean: cleaner, toMessages: helpers.toMessages }).messages;
-      return withRides(rendered, rides);
+      return withRides(rendered, answer.plan.items);
     } catch (error) {
       if (!error?.fromModule) {
         const reason = typeof error?.code === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(error.code) ? error.code : "thalamus_step_failed";
@@ -172,8 +212,16 @@ export function createStep({ queue, connection, helpers, clean = libraryClean, n
     }
   }
   return {
-    render(event, manager) {
-      return asking ? step(event, manager) : undefined;
+    render(event, manager, timing = {}) {
+      return asking ? step(event, manager, timing) : undefined;
+    },
+    // A rendered request's timing, for the module's log. Sent after the context handler
+    // has returned and never awaited, so it adds no wait to any request; a report that
+    // fails is dropped.
+    rendered(report) {
+      setTimeout(() => {
+        Promise.resolve().then(() => connection.stepRendered(report)).catch(() => {});
+      }, 0);
     },
   };
 }

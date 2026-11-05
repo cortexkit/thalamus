@@ -174,6 +174,172 @@ fn mids(plan: &super::StepPlan) -> Vec<String> {
         .collect()
 }
 
+/// The texts of the sends a step's plan puts after tool results, in order.
+fn rides(plan: &super::StepPlan) -> Vec<String> {
+    plan.plan
+        .items
+        .iter()
+        .flat_map(|item| match item {
+            PlanItem::Entry { parts, .. } => parts.clone(),
+            _ => Vec::new(),
+        })
+        .flat_map(|part| part.rides)
+        .filter_map(|ride| ride.delivered.text)
+        .collect()
+}
+
+/// A question and a reply whose tool call `read` carried a send, as Pi stores them.
+fn ridden_entries() -> Vec<Entry> {
+    let at = |second: u32| format!("2026-11-02T11:00:{second:02}.000Z");
+    let rows = vec![
+        json!({"type": "message", "id": "u1", "parentId": null, "timestamp": at(0),
+               "message": {"role": "user", "content": "look", "timestamp": 0}}),
+        json!({"type": "message", "id": "a1", "parentId": "u1", "timestamp": at(1),
+               "message": {"role": "assistant", "stopReason": "toolUse",
+                           "content": [{"type": "toolCall", "id": "read", "name": "read", "arguments": {}}]}}),
+        json!({"type": "message", "id": "r1", "parentId": "a1", "timestamp": at(2),
+               "message": {"role": "toolResult", "toolCallId": "read", "toolName": "read",
+                           "isError": false, "content": [{"type": "text", "text": "file text"}]}}),
+    ];
+    let mut known = Known::default();
+    known.delivered.insert(
+        "read".into(),
+        vec![cortexkit_role_compaction::part::Delivered::new(
+            "notifier", "reminder",
+        )],
+    );
+    let mut entries = crate::neutral::pi::entries(&rows, 1, &known).unwrap();
+    number(0, &mut entries);
+    entries
+}
+
+/// A view replacing the output of the tool call `read` carried a send on.
+fn replace_read_output(version: u64, entries: &[Entry]) -> View {
+    let digest = entries
+        .iter()
+        .flat_map(|entry| &entry.parts)
+        .find(|part| part.id == "read")
+        .unwrap()
+        .digest
+        .clone();
+    View::seal(
+        version,
+        vec![Edit::new(
+            1,
+            EditOp::Replace {
+                mid: "a1".into(),
+                part: "read".into(),
+                field: "output".into(),
+                value: json!("[dropped]"),
+                expect: digest,
+            },
+        )],
+    )
+}
+
+/// Each round trip to the provider logs one line with the session and how long the
+/// provider took: a ride (`compaction.ride`, asking the provider for a fresh view before a
+/// step that wouldn't fit), and a notice of a write, each saying whether it was answered.
+#[tokio::test]
+async fn each_ride_and_notice_round_trip_logs_one_line() {
+    let (lines, _guard) = crate::logging::tests::Lines::of(&[
+        "compaction notice round trip",
+        "compaction ride round trip",
+    ]);
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.ride", vec![json!({"answer": "nothing"})])
+        .answer("compaction.notice", vec![json!({"answer": "received"})]);
+    let model = opus();
+    let mut before = warm(&model);
+    before.request_tokens = 170_000;
+    compaction
+        .before_step("s1", &facts(), &provider, &before, &entries(), None)
+        .await
+        .unwrap();
+    compaction
+        .wrote("s1", &facts(), &provider, &entries(), None, 600_100)
+        .await
+        .unwrap();
+    assert_eq!(provider.calls("compaction.ride").len(), 1);
+    assert_eq!(provider.calls("compaction.notice").len(), 1);
+    let logged = lines.taken();
+    let messages: Vec<&str> = logged.iter().map(|line| line.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        ["compaction ride round trip", "compaction notice round trip"]
+    );
+    for line in &logged {
+        assert_eq!(line.target, "compaction");
+        assert_eq!(line.fields["session"], "s1");
+        assert!(line.fields["elapsed_ms"].parse::<u64>().is_ok(), "{line:?}");
+    }
+    assert_eq!(logged[0].fields["with_view"], "false");
+    assert_eq!(logged[1].fields["answered"], "true");
+}
+
+/// A view a build before plan versions were recorded applied keeps rendering its rides as
+/// that build rendered them, at plan version 2: the send riding a result it replaced
+/// still follows it, so the request's bytes and the prompt cache holding them stay. The
+/// provider's next view applies at the library's own version, where a replaced result
+/// takes its rides with it.
+#[tokio::test]
+async fn a_view_applied_before_plan_versions_were_recorded_keeps_its_rides_until_the_next_view() {
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default().answer("compaction.setup", vec![json!({"answer": "ready"})]);
+    let model = opus();
+    let entries = ridden_entries();
+    let first = replace_read_output(1, &entries);
+    // What such a build stored: the applied view, and no plan version.
+    let mut older = super::Stored::default();
+    older.views.applied = Some(first.clone());
+    compaction.store.put("s1", &older).unwrap();
+
+    let plan = compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries, None)
+        .await
+        .unwrap();
+    assert_eq!(plan.view_version, Some(1));
+    assert_eq!(
+        rides(&plan),
+        ["reminder"],
+        "the ride still follows the replaced result"
+    );
+
+    let next = View::seal(2, first.edits.clone());
+    compaction
+        .serve(
+            "s1",
+            &facts(),
+            "session.apply_view",
+            json!({"view": next}),
+            &entries,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let plan = compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries, None)
+        .await
+        .unwrap();
+    assert_eq!(plan.view_version, Some(2));
+    assert_eq!(
+        rides(&plan),
+        Vec::<String>::new(),
+        "the next view's replaced result goes out alone"
+    );
+
+    // A session with no view renders every ride after its result, as before.
+    let plan = compaction
+        .before_step("s2", &facts(), &provider, &warm(&model), &entries, None)
+        .await
+        .unwrap();
+    assert_eq!(plan.view_version, None);
+    assert_eq!(rides(&plan), ["reminder"]);
+}
+
 /// A send's `part_tag` slot renders the number the next request shows for the part: a
 /// view handed over and not yet applied counts, so a part it drops shows no number, and
 /// nothing stored changes.

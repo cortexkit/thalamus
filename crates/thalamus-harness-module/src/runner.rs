@@ -306,7 +306,7 @@ pub const GROUPS_PI: &[&str] = &[
     // Plan-named senders, plan templates and ordered delivery lists, narrowed to
     // `tool_result`, `steer` and `idle_start` (`PI_DELIVERY_MODES`): a `tool_result` send
     // lands when the extension asks before the request that first sends a tool result,
-    // which then carries it after that result (`Runner::request_rides`). Pi's extension
+    // which then carries it after that result (`Runner::land_request_rides`). Pi's extension
     // can't send turn-scoped system text.
     groups::DELIVERY_ORDER,
     // Mid-session plan changes. Pi is the person's own process and can't be restarted,
@@ -377,7 +377,7 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::RUN_CANCEL_BY_INTERRUPT,
     // Plan-named senders and ordered delivery lists, narrowed to `tool_result`, `steer`
     // and `idle_start` (`OPENCODE2_DELIVERY_MODES`): a `tool_result` send rides the next
-    // tool result a model request sends (`request_rides`).
+    // tool result a model request sends (`land_request_rides`).
     groups::DELIVERY_ORDER,
     groups::HEAD_SENDER,
     groups::SENDER_SUCCESSION,
@@ -990,7 +990,7 @@ pub(crate) struct SessionRecord {
     pub relaunch_failure: Option<String>,
     /// The host message whose tool results a model request last carried for the first
     /// time, on a host whose plugin asks for each request's surface
-    /// (`request_rides`): a later request carrying the same results sends them again,
+    /// (`land_request_rides`): a later request carrying the same results sends them again,
     /// so no `tool_result` send lands on them then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_result_step: Option<String>,

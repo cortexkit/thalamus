@@ -1755,6 +1755,153 @@ async fn written(rig: &Rig, binding: &super::Binding) -> (Value, Value, Value) {
     )
 }
 
+/// A compaction view decides which sends still ride a tool result: once the session's
+/// provider applies a view that drops the reminder from the carrying tool part's
+/// `delivered` list, the next request carries the tool result alone, with no reminder
+/// text anywhere, where the requests before it carried the reminder right after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_view_dropping_a_ride_sends_its_result_without_it() {
+    use cortexkit_role_compaction::view::{Edit, EditOp, View};
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-ride-dropped", Some(mc.clone())).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("ses_ridedropped1");
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["senders"] = json!([{"module": "magic-context"}]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN with a reminder.", "send_id": "ride-dropped-1",
+                "model": model(), "plan": managed}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "aft" && body["name"] == "bash")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tool call never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let mut provider = binding.clone();
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let accepted = rig
+        .call(
+            &provider,
+            "session.send",
+            json!({"prompt": "REMINDER_TEXT", "send_id": "reminder-dropped-1",
+                "delivery": ["tool_result"]}),
+        )
+        .await;
+    assert!(accepted.get("code").is_none(), "{accepted}");
+    gate.add_permits(1);
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let carried: Vec<String> = rig
+        .captures()
+        .iter()
+        .map(|request| request["body"]["messages"].to_string())
+        .filter(|messages| messages.contains("PROBE_TOOL"))
+        .collect();
+    assert!(!carried.is_empty(), "no request carried the tool result");
+    for messages in &carried {
+        assert!(
+            messages.contains("PROBE_TOOL\\n\\nREMINDER_TEXT"),
+            "before the view, a request sent the tool result without the reminder: {messages}"
+        );
+    }
+
+    // The provider drops the reminder from the carrying part's `delivered` list.
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    let page = rig
+        .call(
+            &provider,
+            "session.entries",
+            json!({"select": {"by": "after"}, "detail": "full"}),
+        )
+        .await;
+    let (mid, part) = page["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"))
+        .iter()
+        .find_map(|entry| {
+            let part = entry["parts"].as_array()?.iter().find(|part| {
+                part["delivered"]
+                    .as_array()
+                    .is_some_and(|delivered| !delivered.is_empty())
+            })?;
+            Some((entry["mid"].clone(), part.clone()))
+        })
+        .unwrap_or_else(|| panic!("no tool part carries the reminder: {page}"));
+    assert_eq!(part["delivered"][0]["text"], "REMINDER_TEXT", "{part}");
+    let view = View::seal(
+        1,
+        vec![Edit::new(
+            1,
+            EditOp::Replace {
+                mid: mid.as_str().unwrap().into(),
+                part: part["id"].as_str().unwrap().into(),
+                field: "delivered".into(),
+                value: json!([]),
+                expect: part["digest"].as_str().unwrap().into(),
+            },
+        )],
+    );
+    let applied = rig
+        .call(&provider, "session.apply_view", json!({"view": view}))
+        .await;
+    assert_eq!(applied["answer"], "accepted", "{applied}");
+
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "AFTER_TURN without the reminder.", "send_id": "ride-dropped-2"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let after = rig
+        .captures()
+        .into_iter()
+        .rfind(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("AFTER_TURN without the reminder.")
+        })
+        .expect("the model got the turn after the view");
+    let messages = after["body"]["messages"].to_string();
+    assert!(
+        messages.contains("PROBE_TOOL"),
+        "the view kept the tool result, yet it is gone: {messages}"
+    );
+    assert!(
+        !messages.contains("REMINDER_TEXT"),
+        "the view dropped the reminder, yet the request carries it: {messages}"
+    );
+    rig.running.shutdown().await;
+}
+
 /// A tool call its provider holds, as Basal's codemode holds a call until a person
 /// consents, completes on OpenCode 2 once the provider settles it: the module keeps the
 /// call open, collects the provider's late result, and the model's next request carries

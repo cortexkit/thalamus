@@ -3142,6 +3142,97 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
     }
 }
 
+/// Each `session.entries` page the compaction provider reads logs one line, with the
+/// session and how long the page took from the call to its answer, transcript read
+/// included, and how many entries it holds. A step's render report logs the step render
+/// line once, with the fields the extension reported, under Pi's own session id.
+#[tokio::test]
+async fn an_entries_page_and_a_render_report_each_log_one_line() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    let f = fixture();
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    let session = "timed-page".to_owned();
+    let file = f._dir.path().join(format!("{session}.jsonl"));
+    let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
+        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+    .to_string()];
+    pi_turns(&mut lines, None, 0, 4);
+    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let mut open_payload = payload(&session);
+    open_payload["session_file"] = json!(file);
+    let (_, opened) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, open_payload)
+        .await;
+    assert_ne!(opened["accepted"], false, "{opened}");
+    let token = opened["session_token"].as_str().unwrap().to_owned();
+    let runner = f.endpoint.runner.clone();
+    let lineage = runner
+        .session(&reference(&session))
+        .unwrap()
+        .unwrap()
+        .lineage;
+    let history: Vec<Value> = lines[1..]
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    hand_over_entries(&f.endpoint, &token, &session, &lineage, &history).await;
+    let mut provider = head_binding(&session, "magic-context");
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+
+    let (logged, _guard) =
+        crate::logging::tests::Lines::of(&["session.entries page served", "step render"]);
+    let page = call_as(
+        &runner,
+        &provider,
+        "session.entries",
+        json!({"select": {"by": "after"}, "detail": "full"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.entries refused: {refusal:?}"));
+    let served = logged.taken();
+    assert_eq!(served.len(), 1, "{served:?}");
+    assert_eq!(served[0].target, "compaction");
+    assert_eq!(served[0].fields["session"], reference(&session));
+    assert!(
+        served[0].fields["elapsed_ms"].parse::<u64>().is_ok(),
+        "{served:?}"
+    );
+    assert_eq!(
+        served[0].fields["entries"],
+        page["entries"].as_array().unwrap().len().to_string()
+    );
+
+    let (_, answer) = f
+        .endpoint
+        .exchange(
+            &token,
+            shim_v4::PI_STEP_RENDERED,
+            json!({"protocol_version": 4, "request_id": uuid::Uuid::new_v4(), "session_id": session,
+                "elapsed_ms": 52, "wait_ms": 40, "entries": 4, "view_version": null, "cached": false}),
+        )
+        .await;
+    assert!(answer.get("accepted").is_none(), "{answer}");
+    let rendered = logged.taken();
+    assert_eq!(rendered.len(), 1, "{rendered:?}");
+    assert_eq!(
+        rendered[0].fields,
+        crate::logging::tests::fields(&[
+            ("session", session.as_str()),
+            ("elapsed_ms", "52"),
+            ("wait_ms", "40"),
+            ("entries", "4"),
+            ("view", "none"),
+            ("cached", "false")
+        ])
+    );
+}
+
 /// A long session's first view starts its window without reading the whole transcript:
 /// the cut's ordinal comes from the runner's index and its checkpoint from the part
 /// numbers the earlier request showed. The window it stores is the one the whole

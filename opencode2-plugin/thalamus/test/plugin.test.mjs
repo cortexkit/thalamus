@@ -315,7 +315,12 @@ test("a request carries the module's rides after their calls' results", async ()
     { id: "msg_u", type: "user", text: "go" },
     { id: "msg_a", type: "assistant", finish: "tool-calls", content: [{ type: "tool", id: "call_1" }] },
   ];
-  const surface = { ...plan, rides: [{ call_key: "msg_a/call_1", text: "\n\nRemember to reduce." }] };
+  // A session with no compaction plan gets its rides as a rides-only plan: the tool part
+  // at position 0 of `msg_a` carries one.
+  const ride_plan = { items: [{ item: "entry", ordinal: 2, mid: "msg_a", parts: [{ id: "0", prefix: false, rides: [
+    { index: 0, sender: "notifier", send_id: "reminder-1", forms: ["tool_result"], text: "Remember to reduce.", text_bytes: 19 },
+  ] }] }] };
+  const surface = { ...plan, ride_plan };
   const endpoint = module({ "/oc2/surface": surface });
   const thalamus = createThalamus({ call: endpoint.call });
   const result = { type: "text", value: "file contents" };
@@ -332,6 +337,28 @@ test("a request carries the module's rides after their calls' results", async ()
   assert.deepEqual(event.messages[2].content[0].result, { type: "text", value: "file contents\n\nRemember to reduce." });
   assert.deepEqual(result, { type: "text", value: "file contents" }, "OpenCode's own result object is never changed");
   assert.equal(endpoint.calls.find((c) => c.path === "/oc2/surface").body.step, true);
+});
+
+test("each rendered request reports its timing once, after the hook returns and without waiting on the report", async () => {
+  let clock = 1_000;
+  const endpoint = module({
+    // The module's answer takes 30 ms, a wait on the compaction provider included.
+    "/oc2/surface": (body) => { if (body.step) clock += 30; return { ...plan, view_version: 4 }; },
+    // A report the module never answers.
+    "/oc2/step/rendered": () => new Promise(() => {}),
+    "/oc2/step/refused": {},
+  });
+  const thalamus = createThalamus({ call: endpoint.call, now: () => clock });
+  const event = { sessionID: "ses_1", tools: { board: {} }, messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "yes" }] };
+  await thalamus.context(context(), event);
+  const reports = () => endpoint.calls.filter((c) => c.path === "/oc2/step/rendered").map((c) => c.body);
+  assert.deepEqual(reports(), [], "the report goes out after the hook has returned");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(reports(), [{ session_id: "ses_1", elapsed_ms: 30, wait_ms: 30, entries: 2, view_version: 4, cached: false }]);
+  // A request the plugin refuses isn't a rendered request: it reports no timing.
+  await assert.rejects(thalamus.context(context(), { sessionID: "ses_1", tools: {} }));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(reports().length, 1);
 });
 
 

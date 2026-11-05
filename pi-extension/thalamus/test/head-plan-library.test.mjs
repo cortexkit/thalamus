@@ -4,12 +4,17 @@ import { readFileSync } from "node:fs";
 
 import { load } from "../vendor/compaction-view/index.mjs";
 import { renderWithPlan } from "../head/plan.mjs";
+import { withRides } from "../head/step.mjs";
 
 // The module builds each case's plan and records the texts the view library itself
 // renders for it (neutral::plan::tests::the_render_vectors_are_what_the_library_renders).
-// Rendering the plan here, with the library's own reply cleaning, must give the model
-// exactly those texts.
+// Rendering the plan here, with the library's own reply cleaning, then putting the
+// sends its tool parts list after their results, must give the model exactly those
+// texts.
 const vectors = JSON.parse(readFileSync(new URL("./vectors/render-plan-pi.json", import.meta.url), "utf8"));
+// The llm-runner contract's own ride vectors, with the bytes its shared `rides` helper
+// gives for each, recorded by the same module test.
+const rideVectors = JSON.parse(readFileSync(new URL("../../../crates/thalamus-harness-module/src/neutral/vectors/rides.json", import.meta.url), "utf8"));
 
 const resultText = (message) =>
   typeof message.content === "string"
@@ -47,6 +52,32 @@ test("the_plan_renders_what_the_library_renders", async () => {
   for (const vector of vectors.cases) {
     const rows = vector.rows.map((entry) => ({ id: entry.id, entry }));
     const { messages, sources } = renderWithPlan(rows, vector.plan, { clean, toMessages });
-    assert.deepEqual(textsBySource(messages, sources), vector.expected, vector.name);
+    const sent = withRides(messages, vector.plan.items);
+    assert.deepEqual(textsBySource(sent, sources), vector.expected, vector.name);
+    if (vector.entries) {
+      // The WebAssembly build plans the same parts and rides at the same plan version.
+      const planned = library.call("plan_at", { version: vector.version, entries: vector.entries, edits: vector.edits });
+      assert.ok(planned.ok, JSON.stringify(planned));
+      assert.deepEqual(planned.ok.items, vector.plan.items, vector.name);
+    }
+  }
+});
+
+test("rides land where the shared helper puts them, on the helper's own vectors", () => {
+  // One tool call carrying the case's rides, each landed since rides record their forms.
+  const listed = (texts) => [{ item: "entry", ordinal: 1, mid: "a", parts: [{ id: "call", prefix: false,
+    rides: texts.map((text, index) => ({ index, sender: "notifier", send_id: `send-${index}`, forms: ["tool_result"], text, text_bytes: text.length })) }] }];
+  const carried = (content, texts) => withRides([{ role: "toolResult", toolCallId: "call", content }], listed(texts))[0].content;
+  for (const vector of rideVectors.strings) {
+    // A result given as a string is one text block once a ride follows it.
+    const expected = vector.rides.length === 0 ? vector.output : [{ type: "text", text: vector.expected }];
+    assert.deepEqual(carried(vector.output, vector.rides), expected, vector.name);
+  }
+  // A vector's other items stand for images, which Pi carries as blocks of their own.
+  const block = (item) => (typeof item.text === "string" ? { type: "text", text: item.text }
+    : { type: "image", data: JSON.stringify(item), mimeType: "image/png" });
+  assert.ok(rideVectors.content.length > 0 && rideVectors.strings.length > 0);
+  for (const vector of rideVectors.content) {
+    assert.deepEqual(carried(vector.input.map(block), vector.rides), vector.expected.map(block), vector.name);
   }
 });

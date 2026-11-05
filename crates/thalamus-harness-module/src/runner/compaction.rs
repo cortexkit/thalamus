@@ -491,24 +491,18 @@ impl Runner {
         known.notices = notice_origins(owner, delivered);
         // Sends delivered with a tool result (llm-runner's `tool_result` delivery): the
         // carrying tool part lists them in its `delivered` list, in delivery order, as
-        // the compaction contract requires, so the provider sees what the model saw.
+        // the compaction contract requires, so the provider sees what the model saw. A
+        // request's plan takes its rides from these lists too, so the model sees them
+        // only as the view library renders them.
         // Only the tool parts of the messages being mapped need theirs.
         let sends: Vec<SendRecord> = self
             .store
             .read(session_ref, |tx| tx.tool_result_sends_on(&mids))
             .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
         for (send, landing) in super::tool_result::landings(&sends, &session.lineage) {
-            let Some(ordered) = send.ordered.as_ref() else {
+            let Some(item) = super::tool_result::delivered_item(send, landing) else {
                 continue;
             };
-            let text = landing
-                .rendered
-                .strip_prefix(super::tool_result::SEPARATOR)
-                .unwrap_or(&landing.rendered);
-            let mut item = cortexkit_role_compaction::part::Delivered::new(&ordered.sender, text);
-            if let Some(template) = &ordered.template {
-                item = item.with_template(template);
-            }
             known
                 .delivered
                 .entry(landing.call_key.clone())
@@ -1119,6 +1113,25 @@ impl Runner {
     /// One call of the session's compaction provider on its `compaction-runner/v1` route.
     /// Only the provider the session's applied plan names may call it (W2.5).
     pub(crate) async fn compaction_serve(
+        &self,
+        binding: &Binding,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Refusal> {
+        let started = std::time::Instant::now();
+        let answer = self.compaction_answer(binding, method, params).await?;
+        if method == cortexkit_role_compaction::ops::SESSION_ENTRIES {
+            let session = binding.session_ref().unwrap_or_default();
+            let entries = answer["entries"].as_array().map_or(0, Vec::len);
+            tracing::info!(target: "compaction", session = %session,
+                elapsed_ms = crate::logging::elapsed_ms(started), entries,
+                "session.entries page served");
+        }
+        Ok(answer)
+    }
+
+    /// [`Self::compaction_serve`]'s answer.
+    async fn compaction_answer(
         &self,
         binding: &Binding,
         method: &str,

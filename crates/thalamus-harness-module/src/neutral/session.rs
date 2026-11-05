@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use cortexkit_compaction_view::PLAN_VERSION;
 use cortexkit_role_compaction::notice::{Conditions, Event};
 use cortexkit_role_compaction::read::{Cursor, Entry};
 use cortexkit_role_compaction::ride::RideRequest;
@@ -620,7 +621,11 @@ impl Compaction {
                 self.save(session_ref, &mut stored)?;
                 notice
             };
+            let started = std::time::Instant::now();
             let answer = provider::notice(route, &notice).await;
+            tracing::info!(target: "compaction", session = session_ref,
+                elapsed_ms = crate::logging::elapsed_ms(started), answered = answer.is_some(),
+                "compaction notice round trip");
             let after = {
                 let _guard = self.lock(session_ref).lock_owned().await;
                 let mut stored = self.load(session_ref)?;
@@ -723,7 +728,12 @@ impl Compaction {
                 if let Some(tokens) = ride.request_tokens {
                     request = request.with_request_tokens(tokens);
                 }
-                Some(provider::ride(route, &request).await)
+                let started = std::time::Instant::now();
+                let outcome = provider::ride(route, &request).await;
+                tracing::info!(target: "compaction", session = session_ref,
+                    elapsed_ms = crate::logging::elapsed_ms(started),
+                    with_view = outcome.view.is_some(), "compaction ride round trip");
+                Some(outcome)
             }
             None => None,
         };
@@ -758,26 +768,33 @@ impl Compaction {
             self.save(session_ref, &mut stored)?;
             return Err(STALE_WINDOW.into());
         }
-        let plan = match super::plan::host_plan(entries, stored.views.applied.as_ref(), window) {
-            Ok(plan) => plan,
-            Err(refusal) => {
-                // The applied view no longer fits (a revert removed what it names): the
-                // step renders without it, and the provider is told.
-                if let Some(applied) = stored.views.applied.take() {
-                    stored.outbox.event(Event::ViewRefused {
-                        version: applied.version,
-                        refusal,
-                    });
-                }
-                // Without the view, the whole transcript renders, not just the window.
-                if window.is_some() {
-                    self.save(session_ref, &mut stored)?;
-                    return Err(STALE_WINDOW.into());
-                }
-                super::plan::host_plan(entries, None, window)
+        let version = stored.views.applied_plan_version();
+        let plan =
+            match super::plan::host_plan(entries, stored.views.applied.as_ref(), version, window) {
+                Ok(plan) => plan,
+                Err(refusal) => {
+                    // The applied view no longer fits (a revert removed what it names): the
+                    // step renders without it, and the provider is told.
+                    if let Some(applied) = stored.views.applied.take() {
+                        stored.outbox.event(Event::ViewRefused {
+                            version: applied.version,
+                            refusal,
+                        });
+                    }
+                    // Without the view, the whole transcript renders, not just the window.
+                    if window.is_some() {
+                        self.save(session_ref, &mut stored)?;
+                        return Err(STALE_WINDOW.into());
+                    }
+                    super::plan::host_plan(
+                        entries,
+                        None,
+                        stored.views.applied_plan_version(),
+                        window,
+                    )
                     .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?
-            }
-        };
+                }
+            };
         // A moved session numbers its new messages from above its provider's checkpoint,
         // so over its whole transcript the plan's highest number is that, until a newer
         // message is numbered. A window already counts from its base's checkpoint.
@@ -823,8 +840,9 @@ impl Compaction {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut views = self.read(session_ref)?.views;
         views.at_step_boundary(entries, window, &facts.rules());
-        let mut plan = super::plan::host_plan(entries, views.applied.as_ref(), window)
-            .or_else(|_| super::plan::host_plan(entries, None, window))
+        let version = views.applied_plan_version();
+        let mut plan = super::plan::host_plan(entries, views.applied.as_ref(), version, window)
+            .or_else(|_| super::plan::host_plan(entries, None, PLAN_VERSION, window))
             .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?;
         if let (Some(moved), None) = (&views.moved, window) {
             plan.last_tag = last_number_after(entries, moved);

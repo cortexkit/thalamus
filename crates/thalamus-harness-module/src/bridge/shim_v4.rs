@@ -49,6 +49,9 @@ pub const PI_TOOLS_CANCEL: &str = "/pi/tools/cancel";
 pub const PI_STEP: &str = "/pi/step";
 /// The extension refused a model request; the run ends with its reason.
 pub const PI_STEP_REFUSED: &str = "/pi/step/refused";
+/// A model request's render, as the extension timed it: reported after the request went
+/// out, so it never holds the request up.
+pub const PI_STEP_RENDERED: &str = "/pi/step/rendered";
 /// The compaction marker the module asked Pi to write: its text, checkpoint and cut.
 pub const PI_MARKER: &str = "/pi/marker";
 /// An auth plugin in Pi asking routing for an account, or reporting the outcome, through
@@ -80,6 +83,7 @@ pub fn pi_route(path: &str) -> bool {
             | PI_TOOLS_CANCEL
             | PI_STEP
             | PI_STEP_REFUSED
+            | PI_STEP_RENDERED
             | PI_MARKER
             | PI_ROUTING
     )

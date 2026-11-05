@@ -20,6 +20,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use cortexkit_compaction_view::render::{check_carried, plan};
+use cortexkit_compaction_view::PLAN_VERSION;
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::rules::ProviderRules;
 use cortexkit_role_compaction::view::{AppliedView, Edit, EditOp, InsertAt, View, ViewRefusal};
@@ -60,7 +61,19 @@ pub struct Views {
     /// seen the entry it ends at. `None` reads the whole transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<WindowBase>,
+    /// The view library's plan version (`PLAN_VERSION`) the applied view was first
+    /// rendered under. The view keeps rendering under that version's rules until the
+    /// next view applies, so a newer library never changes the bytes of requests a view
+    /// already went out in, which would rewrite the model provider's prompt cache.
+    /// Builds that didn't record it rendered under [`UNRECORDED_PLAN_VERSION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_version: Option<u32>,
 }
+
+/// The plan version a view applied by a build that didn't record one renders under:
+/// those builds rendered every view with the view library's version 2, where the sends
+/// riding a tool result follow it even when the view replaced its output.
+pub const UNRECORDED_PLAN_VERSION: u32 = 2;
 
 /// The cut a session's window starts after. A step reads only the entries after
 /// `through`, numbered from `ordinal` + 1, their parts above `checkpoint`. Entries up
@@ -203,6 +216,15 @@ impl Views {
     /// The applied view's name, as notices and Setup report it.
     pub fn applied_name(&self) -> Option<AppliedView> {
         self.applied.as_ref().map(View::applied)
+    }
+
+    /// The plan version the applied view renders under: the one it was first rendered
+    /// under. Without an applied view, the library's own.
+    pub fn applied_plan_version(&self) -> u32 {
+        match self.applied {
+            Some(_) => self.plan_version.unwrap_or(UNRECORDED_PLAN_VERSION),
+            None => PLAN_VERSION,
+        }
     }
 
     /// Check a view the provider handed over (`session.apply_view`) against the
@@ -358,6 +380,7 @@ impl Views {
         match fits(&pending, entries, window, rules) {
             Ok(()) => {
                 self.applied = Some(pending);
+                self.plan_version = Some(PLAN_VERSION);
                 None
             }
             Err(Fit::Outside(_)) => {

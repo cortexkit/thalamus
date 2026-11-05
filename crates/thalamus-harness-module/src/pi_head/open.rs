@@ -253,6 +253,11 @@ impl Endpoint {
                 self.runner.refuse_step(reference, reason);
                 return Ok(json!({}));
             }
+            // How long a model request's render took, logged once per request.
+            shim_v4::PI_STEP_RENDERED => {
+                crate::logging::step_render(session, &value)?;
+                return Ok(json!({}));
+            }
             // Pi is writing a compaction marker: its text and checkpoint, when the runner
             // asked for one; otherwise an empty answer, and the extension writes none.
             shim_v4::PI_MARKER => {
@@ -302,33 +307,45 @@ impl Endpoint {
     /// whose plan names no compaction provider answers no plan.
     ///
     /// Sends waiting to go out with the tool results this request sends for the first
-    /// time land now (`tool_result` delivery), and the answer's `rides` lists every send
-    /// the history carries on a tool result, which the extension appends to that call's
-    /// result on this and every later request. `per_request` says whether the extension
-    /// must ask before each request: while the session compacts, carries rides, or names
-    /// senders that may send with a tool result.
+    /// time land first (`tool_result` delivery), so the plan lists each one on the tool
+    /// part it rides, and the extension appends its text to that call's result on this
+    /// and every later request. A session with no plan gets a rides-only plan
+    /// (`ride_plan`) instead, when its history carries any. `per_request` says whether
+    /// the extension must ask before each request: while the session compacts, carries
+    /// rides, or names senders that may send with a tool result.
     async fn step(&self, reference: &str, value: &Value) -> Result<Value, &'static str> {
+        // A landing that can't be recorded refuses the request, which never goes out
+        // without it.
+        if let Err(error) = self.runner.land_request_rides(reference).await {
+            tracing::warn!(target: "pi_head", session = %reference, %error,
+                "a model step was refused: its tool-result sends could not be recorded");
+            return Ok(json!({"refused": "tool_result_unrecorded"}));
+        }
         let mut answer = match self.compaction_step(reference, value).await? {
             Ok(answer) => answer,
             Err(refused) => return Ok(refused),
         };
-        // A landing that can't be recorded refuses the request, which never goes out
-        // without it.
-        let rides = match self.runner.request_rides(reference).await {
-            Ok(rides) => rides,
-            Err(error) => {
-                tracing::warn!(target: "pi_head", session = %reference, %error,
-                    "a model step was refused: its tool-result sends could not be recorded");
-                return Ok(json!({"refused": "tool_result_unrecorded"}));
+        if answer.get("plan").is_none() {
+            match self.runner.request_ride_plan(reference) {
+                Ok(Some(rides)) => {
+                    answer["ride_plan"] =
+                        serde_json::to_value(&rides).map_err(|_| "shim_unavailable")?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(target: "pi_head", session = %reference, %error,
+                        "a model step was refused: its tool-result sends could not be read");
+                    return Ok(json!({"refused": "tool_result_unrecorded"}));
+                }
             }
-        };
+        }
         let senders = self
             .runner
             .session(reference)
             .map_err(|_| "shim_unavailable")?
             .is_some_and(|session| !session.senders.is_empty());
-        answer["per_request"] = json!(answer.get("plan").is_some() || !rides.is_empty() || senders);
-        answer["rides"] = json!(rides);
+        answer["per_request"] =
+            json!(answer.get("plan").is_some() || answer.get("ride_plan").is_some() || senders);
         Ok(answer)
     }
 
