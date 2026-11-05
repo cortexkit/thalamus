@@ -46,6 +46,10 @@ struct LastRequest {
     surface: String,
     /// The token counts of the system text and tool definitions it was handed.
     counts: Option<SurfaceCounts>,
+    /// A checksum of that system text and those tool definitions ([`surface_checksum`]),
+    /// so the next request handed the same ones takes their counts without counting
+    /// again.
+    counted: Option<[u8; 32]>,
 }
 
 /// The previous model request of each session.
@@ -170,21 +174,15 @@ impl Runner {
             return self.whole_transcript(session_ref, session).await;
         };
         let reading = span("window_state");
-        let (base, view_cut) = match self.compaction() {
-            Some(compaction) => (
-                compaction
-                    .sessions
-                    .window_base(session_ref)
-                    .map_err(unavailable)?,
-                compaction
-                    .sessions
-                    .view_cut(session_ref)
-                    .map_err(unavailable)?,
-            ),
-            None => (None, None),
+        let state = match self.compaction() {
+            Some(compaction) => compaction
+                .sessions
+                .window_state(session_ref)
+                .map_err(unavailable)?,
+            None => Default::default(),
         };
         drop(reading);
-        let base = match (base, cut.map(str::to_owned).or(view_cut)) {
+        let base = match (state.base, cut.map(str::to_owned).or(state.cut)) {
             (Some(base), _) => Some((base, None)),
             (None, Some(cut)) => self
                 .derived_window(session_ref, session, &cut)
@@ -201,7 +199,7 @@ impl Runner {
                 {
                     Some(rows) => {
                         let entries = self
-                            .map_rows(session_ref, session, &rows, Some(&base))
+                            .map_window(session_ref, session, &rows, &base, state.view)
                             .await?;
                         Some((rows, entries))
                     }
@@ -451,16 +449,7 @@ impl Runner {
                 )))
             }
         };
-        let mut entries = mapped.map_err(|unreadable| {
-            Refusal::new(
-                "transcript_unreadable",
-                &format!(
-                    "message {} can't be read as an entry: {}",
-                    unreadable.message, unreadable.reason
-                ),
-                Some(json!({"mid": unreadable.message})),
-            )
-        })?;
+        let mut entries = mapped.map_err(transcript_unreadable)?;
         drop(mapping);
         let _span = span("number");
         match window {
@@ -477,6 +466,77 @@ impl Runner {
             }
         }
         Ok(entries)
+    }
+
+    /// `rows`, the window after `base`'s cut read with view `view` applied, as numbered
+    /// entries: what [`Self::map_rows`] gives them as, taking each entry the session's
+    /// previous read of its window mapped when nothing it was mapped from changed
+    /// ([`crate::neutral::session::mapped`]), so a request maps only the messages new
+    /// since the one before.
+    async fn map_window(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        rows: &[Value],
+        base: &WindowBase,
+        view: Option<cortexkit_role_compaction::view::AppliedView>,
+    ) -> Result<Vec<Entry>, Refusal> {
+        let Some(compaction) = self
+            .compaction()
+            .filter(|compaction| compaction.sessions.mapped().enabled())
+        else {
+            return self.map_rows(session_ref, session, rows, Some(base)).await;
+        };
+        let known = {
+            let _span = span("known");
+            self.compaction_known(session_ref, session, rows).await?
+        };
+        let _span = span("map");
+        let scope = crate::neutral::session::mapped::Scope {
+            harness: session.harness.clone(),
+            lineage: session.lineage.clone(),
+            history_version: session.history_version,
+            model: session
+                .host_model
+                .as_ref()
+                .or(session.launch.model.as_ref())
+                .map(|model| (model.provider.clone(), model.id.clone())),
+            base: base.clone(),
+            view,
+        };
+        let mapped = compaction.sessions.mapped();
+        let first = base.ordinal + 1;
+        let entries = match session.harness.as_str() {
+            crate::opencode2::HARNESS => mapped.entries(
+                session_ref,
+                &scope,
+                rows,
+                first,
+                base.checkpoint,
+                |mid, entry| crate::neutral::opencode2::inputs(mid, entry, &known),
+                |index, row, ordinal| crate::neutral::opencode2::entry(index, row, ordinal, &known),
+            ),
+            "pi" => {
+                let results = crate::neutral::pi::results(rows);
+                mapped.entries(
+                    session_ref,
+                    &scope,
+                    rows,
+                    first,
+                    base.checkpoint,
+                    |mid, entry| crate::neutral::pi::inputs(mid, entry, &known, &results),
+                    |index, row, ordinal| {
+                        crate::neutral::pi::entry(index, row, ordinal, &known, &results)
+                    },
+                )
+            }
+            other => {
+                return Err(unavailable(format!(
+                    "no compaction entry mapping for harness {other}"
+                )))
+            }
+        };
+        entries.map_err(transcript_unreadable)
     }
 
     /// What the runner knows of the session's messages beyond the host's rows: which
@@ -970,18 +1030,15 @@ impl Runner {
         if let Some(at_ms) = rendered_at_ms.filter(|_| step.managed) {
             // What the model is shown under each number, kept for the output references
             // its reply makes: every newly numbered part, and which numbers this request
-            // shows.
+            // shows. Stored before the request's answer returns, so before its reply.
             compaction
                 .sessions
-                .record_numbers(session_ref, at_ms, &entries)
-                .map_err(unavailable)?;
-            compaction
-                .sessions
-                .rendered(
+                .rendered_from(
                     session_ref,
                     at_ms,
-                    Some(step.plan.shown(&entries)),
-                    Some(step.estimate),
+                    &entries,
+                    step.plan.shown(&entries),
+                    step.estimate,
                 )
                 .await
                 .map_err(unavailable)?;
@@ -993,10 +1050,15 @@ impl Runner {
                 unavailable(format!("{} manages no view of the session", facts.provider)),
             ));
         }
-        let counts = {
-            let _span = span("surface_counts");
-            surface_text
-                .and_then(|(system, tools)| SurfaceCounts::count(&facts.model, system, tools))
+        let counted = surface_text.map(|(system, tools)| surface_checksum(system, tools));
+        let counts = match last {
+            // The same model handed the same text: its counts are the same.
+            Some(last) if last.model == facts.model && last.counted == counted => last.counts,
+            _ => {
+                let _span = span("surface_counts");
+                surface_text
+                    .and_then(|(system, tools)| SurfaceCounts::count(&facts.model, system, tools))
+            }
         };
         compaction
             .last_requests
@@ -1009,6 +1071,7 @@ impl Runner {
                     model: facts.model.clone(),
                     surface: surface.to_owned(),
                     counts,
+                    counted,
                 },
             );
         Ok(Some(step))
@@ -1253,6 +1316,30 @@ impl Runner {
     }
 }
 
+/// A SHA-256 checksum of a request's system text and tool definitions, which tells two
+/// requests handed the same ones apart from requests handed different ones.
+fn surface_checksum(system: &str, tools: &str) -> [u8; 32] {
+    use sha2::Digest;
+    let mut checksum = sha2::Sha256::new();
+    // The system text's length first, so no text moved from one to the other matches.
+    checksum.update((system.len() as u64).to_le_bytes());
+    checksum.update(system.as_bytes());
+    checksum.update(tools.as_bytes());
+    checksum.finalize().into()
+}
+
+/// The refusal for a message that can't be read as an entry.
+fn transcript_unreadable(unreadable: crate::neutral::Unreadable) -> Refusal {
+    Refusal::new(
+        "transcript_unreadable",
+        &format!(
+            "message {} can't be read as an entry: {}",
+            unreadable.message, unreadable.reason
+        ),
+        Some(json!({"mid": unreadable.message})),
+    )
+}
+
 /// The notice origin of each delivered message, from `(message id, sender, template)`
 /// of the sends that delivered them: every send but the session owner's own plain
 /// prompts, which are the session's turns.
@@ -1329,6 +1416,8 @@ mod notice_tests {
 
 #[cfg(test)]
 mod cost_tests;
+#[cfg(test)]
+mod reuse_tests;
 #[cfg(test)]
 mod rig;
 

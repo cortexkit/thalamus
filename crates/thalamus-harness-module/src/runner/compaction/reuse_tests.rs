@@ -1,0 +1,203 @@
+//! A request built from the entries kept from the session's previous request is the
+//! request built afresh. Two sessions are taken through the same history in lockstep,
+//! one with its runner keeping entries between requests, the other building each
+//! request afresh, as the runner did before entries were kept: every step's plan must
+//! be the same bytes, and the state each step stores the same, through a multi-step
+//! turn, a send riding an earlier result, a message changed in place, reverts, a new
+//! view and a model change.
+
+use serde_json::Value;
+
+use super::rig::{surface, Rig, Shape};
+
+/// The two sessions, and the system text and tools their requests are handed.
+struct Pair {
+    kept: Rig,
+    afresh: Rig,
+    system: String,
+    tools: String,
+}
+
+impl Pair {
+    async fn new(shape: Shape, rows: Vec<Value>) -> Self {
+        let kept = Rig::new(shape, rows.clone()).await;
+        let afresh = Rig::new(shape, rows).await;
+        afresh.compaction().sessions.build_afresh();
+        let (system, tools) = surface();
+        Self {
+            kept,
+            afresh,
+            system,
+            tools,
+        }
+    }
+
+    fn each(&mut self, change: impl Fn(&mut Rig)) {
+        change(&mut self.kept);
+        change(&mut self.afresh);
+    }
+
+    /// Change both hosts' transcripts alike.
+    fn edit(&self, change: impl Fn(&mut Vec<Value>)) {
+        change(&mut self.kept.host.rows.lock().unwrap());
+        change(&mut self.afresh.host.rows.lock().unwrap());
+    }
+
+    async fn hand_over(&mut self, kept: usize) {
+        self.kept.hand_over(kept).await;
+        self.afresh.hand_over(kept).await;
+    }
+
+    /// One model step of each session, and everything it built compared. Answers how
+    /// many rows the session that keeps entries mapped for the step.
+    async fn step(&mut self, label: &str) -> usize {
+        let mapped = self.kept.compaction().sessions.mapped().maps();
+        let kept = self.kept.step(&self.system, &self.tools).await;
+        let mapped = self.kept.compaction().sessions.mapped().maps() - mapped;
+        let afresh = self.afresh.step(&self.system, &self.tools).await;
+        assert_eq!(
+            serde_json::to_string(&kept.plan).unwrap(),
+            serde_json::to_string(&afresh.plan).unwrap(),
+            "{label}: the plans differ"
+        );
+        assert_eq!(kept, afresh, "{label}: the steps differ");
+        assert_eq!(
+            self.kept.stored(),
+            self.afresh.stored(),
+            "{label}: the stored states differ"
+        );
+        assert_eq!(
+            self.kept.numbers(),
+            self.afresh.numbers(),
+            "{label}: the part numbers differ"
+        );
+        let (kept, afresh) = (self.entries().await, Self::entries_of(&self.afresh).await);
+        assert_eq!(kept, afresh, "{label}: the window's entries differ");
+        mapped
+    }
+
+    async fn entries(&self) -> Vec<cortexkit_role_compaction::read::Entry> {
+        Self::entries_of(&self.kept).await
+    }
+
+    /// The entries the session's window maps to now.
+    async fn entries_of(rig: &Rig) -> Vec<cortexkit_role_compaction::read::Entry> {
+        let session = rig.runner.session(&rig.key).unwrap().unwrap();
+        rig.runner
+            .compaction_transcript(&rig.key, &session)
+            .await
+            .unwrap()
+            .1
+    }
+}
+
+/// Append to the first text the row carries.
+fn edit_text(value: &mut Value) -> bool {
+    match value {
+        Value::Object(fields) => {
+            if let Some(Value::String(text)) = fields.get_mut("text") {
+                text.push_str(" (edited)");
+                return true;
+            }
+            fields.values_mut().any(edit_text)
+        }
+        Value::Array(items) => items.iter_mut().any(edit_text),
+        _ => false,
+    }
+}
+
+/// The number of the newest row before `before` that is a model step's own row.
+fn step_row(rows: &[Value], before: usize) -> usize {
+    (0..before)
+        .rev()
+        .find(|&n| rows[n]["type"] == "assistant" || rows[n]["message"]["role"] == "assistant")
+        .unwrap()
+}
+
+async fn plans_from_kept_entries_are_the_plans_built_afresh(shape: Shape) {
+    let rows = shape.turns(0, 6, 3, 1_000);
+    let mut pair = Pair::new(shape, rows).await;
+    pair.step("setup").await;
+    pair.hand_over(12).await;
+    pair.step("the first view applies").await;
+    pair.step("the first read of the window").await;
+    assert!(
+        pair.kept.compaction().sessions.mapped().kept().1 == 1,
+        "the window wasn't kept"
+    );
+
+    // A turn of several model steps, each adding the step before's reply: each request
+    // after the first maps only the reply's rows.
+    let per_step = shape.step(0, 0).len();
+    pair.each(|rig| rig.prompt());
+    for step in 0..4 {
+        let mapped = pair.step(&format!("step {step} of a turn")).await;
+        assert_eq!(mapped, if step == 0 { 1 } else { per_step }, "step {step}");
+        pair.each(|rig| rig.reply());
+    }
+    pair.step("the turn's last step").await;
+
+    // A send rides the result of a call an earlier request already sent.
+    let rows = pair.kept.host.rows.lock().unwrap().clone();
+    let carrier = step_row(&rows, step_row(&rows, rows.len()));
+    pair.each(|rig| rig.land_send("ride_1", carrier));
+    pair.step("a send rides an earlier result").await;
+
+    // An earlier message of the window changes in place, keeping its id.
+    pair.edit(|rows| {
+        let at = rows.len() - 6;
+        assert!(edit_text(&mut rows[at]));
+    });
+    pair.step("a message changed in place").await;
+
+    // A revert on the same history line: the newest messages go, and new ones take
+    // their ids with other content.
+    pair.edit(|rows| {
+        let from = rows.len() - 4;
+        rows.truncate(from);
+        rows.extend(shape.prompt(from, 99_000_000));
+    });
+    pair.step("a revert that reuses message ids").await;
+
+    // A revert onto a new history line, as the runner records one.
+    pair.each(|rig| {
+        let key = rig.key.clone();
+        rig.rewrite(|session| {
+            session.lineage_generation = 2;
+            session.lineage = crate::runner::lineage::lineage_id(&key, 2);
+        })
+    });
+    pair.edit(|rows| rows.truncate(rows.len() - 1));
+    pair.step("a revert onto a new history line").await;
+
+    // A new view moves the cut.
+    pair.each(|rig| rig.reply());
+    pair.hand_over(8).await;
+    pair.step("the second view applies").await;
+    pair.step("the first read of the second window").await;
+
+    // Another model.
+    pair.each(|rig| {
+        rig.rewrite(|session| {
+            session.host_model = Some(crate::management::OpenModel {
+                provider: "anthropic".into(),
+                id: "claude-sonnet-5".into(),
+            })
+        })
+    });
+    pair.each(|rig| rig.prompt());
+    pair.step("another model").await;
+    pair.each(|rig| rig.reply());
+    let mapped = pair.step("another model's second step").await;
+    assert_eq!(mapped, per_step, "rows mapped before were mapped again");
+}
+
+#[tokio::test]
+async fn opencode2_plans_from_kept_entries_are_the_plans_built_afresh() {
+    plans_from_kept_entries_are_the_plans_built_afresh(Shape::Opencode2).await;
+}
+
+#[tokio::test]
+async fn pi_plans_from_kept_entries_are_the_plans_built_afresh() {
+    plans_from_kept_entries_are_the_plans_built_afresh(Shape::Pi).await;
+}

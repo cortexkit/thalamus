@@ -212,6 +212,10 @@ LOCAL_BENCHMARKS = {
     "thalamus-harness-module runner::tests_opencode2_real::opencode2_turn_cost_at_1k_and_150k_messages",
     # Whether an OpenCode 2 turn costs more after many turns: an aged and a fresh head, interleaved.
     "thalamus-harness-module runner::tests_opencode2_real::opencode2_turn_cost_by_turns_taken",
+    # Where a model request's compaction step spends its time, phase by phase, over a
+    # 500-message window of OpenCode 2 and Pi rows on an in-memory host, in release mode
+    # with --nocapture.
+    "thalamus-harness-module runner::compaction::cost_tests::a_steps_compaction_time_split_by_phase_on_a_500_message_window",
 }
 
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic

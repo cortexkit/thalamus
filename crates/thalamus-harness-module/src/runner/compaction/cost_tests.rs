@@ -117,7 +117,8 @@ async fn a_steps_compaction_time_split_by_phase_on_a_500_message_window() {
             tools.len()
         );
         // Every phase any step reached, in the order steps first reached them; a step
-        // that didn't reach one (no ride, say) spent nothing in it.
+        // that didn't reach a phase (one that asked the provider for no view, say) spent
+        // nothing in it.
         let mut names: Vec<&str> = Vec::new();
         for step in &steps {
             for (name, _) in step {

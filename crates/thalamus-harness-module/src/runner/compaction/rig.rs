@@ -14,7 +14,7 @@ use super::super::{Binding, Runner};
 
 /// The model's context window and output limit as the host reports them: large enough
 /// that a 500-message window of these rows fits, so no step asks the provider for a view
-/// because it wouldn't (a quiet head's steady state).
+/// because the request wouldn't fit, as on a long-lived session between its views.
 const LIMITS: (u64, u64) = (1_000_000, 32_000);
 
 /// The harness whose rows a [`Rig`]'s host lists.
@@ -141,7 +141,8 @@ pub(super) fn prose(seed: usize, bytes: usize) -> String {
     text
 }
 
-/// A head's system text and tool definitions, at sizes like a production head's.
+/// System text and tool definitions, at sizes like those a production session's
+/// requests carry.
 pub(super) fn surface() -> (String, String) {
     let system = prose(7, 24_000);
     let tools: Vec<Value> = (0..40)
@@ -244,6 +245,11 @@ impl Rig {
         }
     }
 
+    /// The session's compaction state.
+    pub fn compaction(&self) -> Arc<crate::runner::Compacting> {
+        self.runner.compaction().unwrap()
+    }
+
     /// Hand over the provider's next view: a summary at the start and a cut that keeps
     /// the newest `kept` rows. The next step applies it.
     pub async fn hand_over(&mut self, kept: usize) {
@@ -317,6 +323,66 @@ impl Rig {
     /// The store's write-ahead log.
     pub fn wal(&self) -> std::path::PathBuf {
         self._fixture._dir.path().join("store.db-wal")
+    }
+
+    /// The session's compaction state as stored.
+    pub fn stored(&self) -> crate::neutral::store::Stored {
+        crate::neutral::store::CompactionStore::open(self._fixture.store.clone())
+            .unwrap()
+            .load(&self.key)
+            .unwrap()
+    }
+
+    /// Every part number recorded for the session: `(number, since_ms, mid, part)`.
+    pub fn numbers(&self) -> Vec<(i64, i64, String, String)> {
+        self._fixture
+            .store
+            .with_read(|conn| {
+                conn.prepare(
+                    "SELECT number, since_ms, mid, part FROM runner_part_number \
+                     WHERE session_ref=?1 ORDER BY number, since_ms",
+                )?
+                .query_map([&self.key], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect()
+            })
+            .unwrap()
+    }
+
+    /// Record that send `send_id` rode the result of the call row `n` made, as the
+    /// runner records a tool-result send once it lands.
+    pub fn land_send(&self, send_id: &str, n: usize) {
+        let session = self.runner.session(&self.key).unwrap().unwrap();
+        let call_key = match self.shape {
+            Shape::Opencode2 => format!("{}/call_{n}", mid(n)),
+            Shape::Pi => format!("call_{n}"),
+        };
+        let send = json!({
+            "send_id": send_id, "lineage": session.lineage, "fields": {},
+            "delivery": "tool_result",
+            "ordered": {"modes": [], "sender": "magic-context", "dedupe_key": null,
+                "expires_at_ms": null, "landed_as": null,
+                "tool_result": {"mid": mid(n), "part": 0, "call_key": call_key,
+                    "rendered": format!("note {send_id}"), "entry_mid": format!("entry_{send_id}"),
+                    "entry": "{}", "at": self.at_ms}},
+            "run_id": "run", "delivery_id": format!("delivery_{send_id}"),
+            "state": "accepted", "first": false, "accepted_at": self.at_ms,
+        });
+        self.runner
+            .store
+            .write(&self.key, |tx| tx.put_send(send_id, &send))
+            .unwrap();
+    }
+
+    /// Change the session's record as `change` says, as the runner writes it.
+    pub fn rewrite(&self, change: impl FnOnce(&mut crate::runner::SessionRecord)) {
+        let mut session = self.runner.session(&self.key).unwrap().unwrap();
+        change(&mut session);
+        self.runner
+            .store
+            .write(&self.key, |tx| tx.put_session(&session, 1_000_000))
+            .unwrap();
     }
 }
 
