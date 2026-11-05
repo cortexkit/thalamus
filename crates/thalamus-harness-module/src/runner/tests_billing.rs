@@ -139,7 +139,7 @@ async fn folder_survives_below_watermark_and_unreachable_until_recorded() {
     let (mut f, astrocyte) = configured();
     let (_, reference, path) = start(&f).await;
     let mut setup = f.runner.session(&reference).unwrap().unwrap();
-    setup.launch.bootstrap.system = Some("private worker setup".into());
+    setup.launch.bootstrap.make_mut().system = Some("private worker setup".into());
     f.runner
         .store
         .write(&reference, |tx| {

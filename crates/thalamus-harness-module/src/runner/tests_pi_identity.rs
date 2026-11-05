@@ -102,7 +102,7 @@ async fn pi_runner_registers_only_the_refusing_head_host() {
         model: None,
         variant: None,
         bootstrap: Default::default(),
-        selections: vec![],
+        selections: Default::default(),
         scope: None,
         native_id: None,
         open_id: uuid::Uuid::new_v4(),

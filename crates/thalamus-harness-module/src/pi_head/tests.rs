@@ -317,7 +317,7 @@ async fn launch_refuses_by_name() {
         model: None,
         variant: None,
         bootstrap: Default::default(),
-        selections: vec![],
+        selections: Default::default(),
         scope: None,
         native_id: None,
         open_id: uuid::Uuid::new_v4(),

@@ -539,7 +539,7 @@ impl Runner {
             .await
             .map_err(|_| super::recovery::Failure::transient("recovery_shutdown"))?;
         let mut launch = session.launch.clone();
-        frozen_selections(&mut launch.selections, &session.registrations);
+        frozen_selections(launch.selections.make_mut(), &session.registrations);
         launch.open_id = relaunch_open_id(
             session_ref,
             session.lineage_no,
@@ -2229,7 +2229,8 @@ impl Runner {
         let changed = !changed_sends.is_empty()
             || !changed_runs.is_empty()
             || !events.is_empty()
-            || serde_json::to_vec(&session).ok() != serde_json::to_vec(&*original).ok();
+            || store::session_parts::row_bytes(&session)
+                != store::session_parts::row_bytes(&*original);
         if changed {
             self.store.write(session_ref, |tx| {
                 if let Some(stored) = tx.session::<SessionRecord>()? {

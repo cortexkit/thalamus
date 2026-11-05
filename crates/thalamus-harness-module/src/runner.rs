@@ -46,6 +46,7 @@ mod step_events;
 mod step_transform;
 pub(crate) mod steps;
 pub(crate) mod store;
+pub use store::session_parts::Shared;
 mod structured;
 mod subscribe;
 #[cfg(test)]
@@ -883,7 +884,7 @@ pub(crate) struct SessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_identity: Option<String>,
     #[serde(default)]
-    pub senders: Vec<cortexkit_role_llm_runner::delivery_order::PlanSender>,
+    pub senders: Shared<Vec<cortexkit_role_llm_runner::delivery_order::PlanSender>>,
     /// The plan's readers (llm-runner `app_readers`), from the latest accepted plan like
     /// `senders`. Absent keeps this runner's own read admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -892,7 +893,7 @@ pub(crate) struct SessionRecord {
     pub admission_send_id: String,
     /// Send members frozen at admission, which later sends must repeat or omit.
     #[serde(default)]
-    pub frozen: Map<String, Value>,
+    pub frozen: Shared<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention: Option<u64>,
     pub last_activity: u64,

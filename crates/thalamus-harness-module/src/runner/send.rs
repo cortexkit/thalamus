@@ -625,7 +625,7 @@ impl Runner {
         // names it or the session froze it: nothing runs without its limits.
         super::run_params::check_support(
             &super::run_params::parse(&object)?,
-            record.as_ref().map(|s| &s.frozen),
+            record.as_ref().map(|s| &*s.frozen),
             match record.as_ref() {
                 Some(session) => self.host_for(session)?.run_limit_support(),
                 None => self
@@ -1027,11 +1027,12 @@ impl Runner {
             project_root: project_root.clone(),
             model,
             variant,
-            bootstrap,
+            bootstrap: bootstrap.into(),
             selections: admitted
                 .as_ref()
                 .map(|a| a.selections.clone())
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .into(),
             scope,
             native_id: head.clone(),
             open_id: launch_id(session_ref, lineage_no, 0),
@@ -1191,11 +1192,12 @@ impl Runner {
             senders: delivery::plan_senders(
                 &object,
                 super::groups_for_harness(self.mode, &binding.identity.harness),
-            )?,
+            )?
+            .into(),
             readers: delivery::plan_readers(&object)?,
             baseline,
             admission_send_id: send_id.clone(),
-            frozen,
+            frozen: frozen.into(),
             retention,
             last_activity: now,
             parked: false,

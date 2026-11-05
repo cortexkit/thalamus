@@ -27,9 +27,9 @@ pub struct Launch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
     #[serde(default)]
-    pub bootstrap: Bootstrap,
+    pub bootstrap: crate::runner::Shared<Bootstrap>,
     #[serde(default)]
-    pub selections: Vec<Selection>,
+    pub selections: crate::runner::Shared<Vec<Selection>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<SessionScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -339,13 +339,13 @@ fn open_params(launch: &Launch) -> OpenParams {
         model: launch.model.clone(),
         native_id: launch.native_id.clone(),
         scope: launch.scope.clone(),
-        native_tools: launch.selections.clone(),
+        native_tools: (*launch.selections).clone(),
         open_id: launch.open_id,
         bootstrap: Bootstrap {
             // Runner system text travels through the system transform, never an
             // instructions file.
             system: None,
-            ..launch.bootstrap.clone()
+            ..(*launch.bootstrap).clone()
         },
         model_variant: launch.variant.clone(),
         runner_session_ref: Some(launch.session_ref.clone()),
@@ -513,8 +513,9 @@ mod tests {
             bootstrap: Bootstrap {
                 system: Some("Plan text".into()),
                 ..Default::default()
-            },
-            selections: vec![],
+            }
+            .into(),
+            selections: Default::default(),
             scope: None,
             native_id: None,
             open_id: uuid::Uuid::new_v4(),

@@ -33,6 +33,10 @@ pub(crate) fn chains() -> Vec<(&'static str, &'static [Migration])> {
             crate::runner::store::display_rules::NAMESPACE,
             crate::runner::store::display_rules::MIGRATIONS,
         ),
+        (
+            crate::runner::store::session_parts::NAMESPACE,
+            crate::runner::store::session_parts::MIGRATIONS,
+        ),
         (ledger::HARNESS_LEDGER_NAMESPACE, ledger::MIGRATIONS),
         // Index the ledger's delivery table, so they follow the ledger.
         (

@@ -23,6 +23,7 @@ use super::{
     SessionRecord,
 };
 use crate::native_tools::{Registration, Selection};
+use crate::runner::Shared;
 use cortexkit_role_llm_runner::{
     baseline::{applied_by, Baseline, EffectiveBaseline, PendingChange, Rungs},
     delivery_order::PlanSender,
@@ -107,13 +108,13 @@ pub(crate) struct PendingPlan {
     /// rebuilt the history, and with it the prefix.
     pub accepted_lineage: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system: Option<String>,
-    pub selections: Vec<Selection>,
+    pub system: Option<Shared<String>>,
+    pub selections: Shared<Vec<Selection>>,
     /// Tool names per provider, in model-facing order, as the fetch answered them.
     pub tools: Vec<(String, Vec<String>)>,
     pub baseline: Baseline,
     #[serde(default)]
-    pub senders: Vec<PlanSender>,
+    pub senders: Shared<Vec<PlanSender>>,
     /// The new plan's readers (llm-runner `app_readers`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readers: Option<Vec<String>>,
@@ -142,7 +143,7 @@ pub(crate) struct PendingPlan {
     /// The new plan's tool definitions, kept only for a host that installs them itself
     /// (`Host::reinstalls_in_place`): it is handed them at its next run's start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_definitions: Option<Value>,
+    pub tool_definitions: Option<Shared<Value>>,
 }
 
 /// Where a session's record keeps the tool definitions its host installs itself.
@@ -276,7 +277,7 @@ fn changes(session: &SessionRecord, admitted: &plan::Admitted) -> (bool, bool) {
         Some(digest) => digest != &admitted.tools_digest,
         None => tool_digests(&session.baseline) != tool_digests(&admitted.baseline),
     };
-    let tools = session.launch.selections != admitted.selections
+    let tools = *session.launch.selections != admitted.selections
         || session.baseline.tool_names != admitted.baseline.tool_names
         || definitions;
     let system = session.launch.bootstrap.system != admitted.system;
@@ -419,11 +420,11 @@ impl Runner {
             policy: request.policy.clone(),
             plan_identity: identity.clone(),
             accepted_lineage: session.lineage.clone(),
-            system: admitted.system.clone(),
-            selections: admitted.selections.clone(),
+            system: admitted.system.clone().map(Shared::new),
+            selections: Shared::new(admitted.selections.clone()),
             tools: admitted.tools.clone(),
             baseline: admitted.baseline.clone(),
-            senders,
+            senders: Shared::new(senders),
             readers: spec.readers.clone(),
             step_items: spec.step_items.clone(),
             tools_changed,
@@ -438,7 +439,7 @@ impl Runner {
             tool_definitions: self
                 .host_for(&session)
                 .is_ok_and(|host| host.reinstalls_in_place())
-                .then(|| json!(admitted.tool_definitions)),
+                .then(|| Shared::new(json!(admitted.tool_definitions))),
         };
         let run_in_progress = !self.quiescent(&session_ref);
         let applies_from_next_run = ready(&session, &pending);
@@ -717,15 +718,16 @@ impl Runner {
         pending: &PendingPlan,
         restarted: bool,
     ) -> Result<(), crate::Error> {
-        let system_changed = session.launch.bootstrap.system != pending.system;
+        let system_changed = session.launch.bootstrap.system.as_deref()
+            != pending.system.as_deref().map(String::as_str);
         // A change that leaves the tools and system text as they were sends the model
         // the same prefix, so the frozen prefix stays and no ride reaches the
         // compaction provider; a flush still rebuilds the prefix.
         let surface_changed = pending.tools_changed || system_changed;
         let drop_prefix = surface_changed || session.change.flush_requested;
-        session.launch.bootstrap.system = pending.system.clone();
+        session.launch.bootstrap.make_mut().system = pending.system.as_deref().cloned();
         session.launch.selections = pending.selections.clone();
-        super::rich_ui::freeze(&mut session.frozen, pending.rich_ui.as_ref());
+        super::rich_ui::freeze(session.frozen.make_mut(), pending.rich_ui.as_ref());
         session.plan_identity = Some(pending.plan_identity.clone());
         session.senders = pending.senders.clone();
         session.readers = pending.readers.clone();
@@ -733,7 +735,8 @@ impl Runner {
         if let Some(definitions) = &pending.tool_definitions {
             session
                 .frozen
-                .insert(HOST_TOOLS.into(), definitions.clone());
+                .make_mut()
+                .insert(HOST_TOOLS.into(), (**definitions).clone());
         }
         // Later Setups describe the plan in effect.
         if let (Some(compaction), Some(composition)) = (
@@ -802,9 +805,12 @@ impl Runner {
             Some(pending) => {
                 let mut offer = session.clone();
                 offer.baseline.applied_generation = pending.generation;
-                offer.launch.bootstrap.system = pending.system.clone();
+                offer.launch.bootstrap.make_mut().system = pending.system.as_deref().cloned();
                 if let Some(definitions) = &pending.tool_definitions {
-                    offer.frozen.insert(HOST_TOOLS.into(), definitions.clone());
+                    offer
+                        .frozen
+                        .make_mut()
+                        .insert(HOST_TOOLS.into(), (**definitions).clone());
                 }
                 tracing::info!(target: "runner", session = %session_ref,
                     generation = pending.generation, "offered a plan change for install in place");
@@ -894,11 +900,12 @@ impl Runner {
             let applied = {
                 let mut applied = session.clone();
                 applied.baseline.applied_generation = pending.generation;
-                applied.launch.bootstrap.system = pending.system.clone();
+                applied.launch.bootstrap.make_mut().system = pending.system.as_deref().cloned();
                 if let Some(definitions) = &pending.tool_definitions {
                     applied
                         .frozen
-                        .insert(HOST_TOOLS.into(), definitions.clone());
+                        .make_mut()
+                        .insert(HOST_TOOLS.into(), (**definitions).clone());
                 }
                 surface(&applied)
             };
@@ -939,7 +946,7 @@ impl Runner {
         session.host = None;
         let mut launch = session.launch.clone();
         launch.selections = pending.selections.clone();
-        launch.bootstrap.system = pending.system.clone();
+        launch.bootstrap.make_mut().system = pending.system.as_deref().cloned();
         launch.open_id = restart_open_id(session_ref, session);
         session.launches += 1;
         let failure = match selected_host.launch(&session.key, &launch, None).await {

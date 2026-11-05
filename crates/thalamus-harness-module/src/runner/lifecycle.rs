@@ -141,11 +141,11 @@ impl Runner {
                         project_root: request.cwd.clone(),
                         model: Some(request.model.model.clone()),
                         variant: None,
-                        bootstrap: crate::management::Bootstrap {
+                        bootstrap: Shared::new(crate::management::Bootstrap {
                             system: admitted.system,
                             ..Default::default()
-                        },
-                        selections: admitted.selections,
+                        }),
+                        selections: admitted.selections.into(),
                         scope: Some(selected.scope),
                         native_id: Some(thalamus_harness::contract::NativeSessionId(
                             request.session_id.clone(),
@@ -170,11 +170,11 @@ impl Runner {
                     restore_recovery: false,
                     registrations: vec![],
                     plan_identity: Some(spec.identity),
-                    senders,
+                    senders: senders.into(),
                     readers: spec.readers.clone(),
                     baseline: admitted.baseline,
                     admission_send_id: String::new(),
-                    frozen,
+                    frozen: frozen.into(),
                     retention: None,
                     last_activity: self.now(),
                     launches: 1,
@@ -262,7 +262,7 @@ impl Runner {
         if record.frozen.get("model") == Some(&recorded) {
             return Ok(record);
         }
-        record.frozen.insert("model".into(), recorded);
+        record.frozen.make_mut().insert("model".into(), recorded);
         record.launch.model = Some(model.model.clone());
         record.host_model = Some(model.model.clone());
         self.store

@@ -39,6 +39,7 @@ pub(crate) mod records;
 
 /// A message a send delivered: `(message id, the send's sender, its template)`.
 pub(crate) type DeliveredMessage = (String, Option<String>, Option<String>);
+pub(crate) mod session_parts;
 pub(crate) mod session_usage;
 pub(crate) mod transcript;
 pub(crate) mod uploads;
@@ -124,7 +125,7 @@ pub(crate) struct Tx<'a> {
 pub(crate) struct Admission {
     pub scope: Option<crate::management::SessionScope>,
     pub owner: super::Owner,
-    pub senders: Vec<cortexkit_role_llm_runner::delivery_order::PlanSender>,
+    pub senders: session_parts::Shared<Vec<cortexkit_role_llm_runner::delivery_order::PlanSender>>,
     /// The plan's readers (llm-runner `app_readers`), when it names any.
     pub readers: Option<Vec<String>>,
     pub provider: Option<String>,
@@ -172,42 +173,53 @@ impl Tx<'_> {
     /// Read only the stored owner, senders, and provider for admission, without
     /// deserializing transcript history.
     pub fn admission(&self) -> rusqlite::Result<Option<Admission>> {
-        self.tx
+        type Row = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<bool>,
+        );
+        let row: Option<Row> = self
+            .tx
             .query_row(
                 "SELECT json_extract(record, '$.owner'),
                         json_extract(record, '$.senders'),
-                        json_extract(record, '$.compaction.provider'),
-                        json_extract(record, '$.awaiting_adopt'),
                         json_extract(record, '$.launch.scope'),
-                        json_extract(record, '$.readers')
+                        json_extract(record, '$.readers'),
+                        json_extract(record, '$.compaction.provider'),
+                        json_extract(record, '$.awaiting_adopt')
                  FROM harness_runner_session WHERE session_ref=?1",
                 [self.session_ref],
-                |row| {
-                    let owner: String = row.get(0)?;
-                    let senders: Option<String> = row.get(1)?;
-                    Ok(Admission {
-                        scope: row
-                            .get::<_, Option<String>>(4)?
-                            .as_deref()
-                            .map(decode)
-                            .transpose()?,
-                        owner: decode(&owner)?,
-                        senders: senders
-                            .as_deref()
-                            .map(decode)
-                            .transpose()?
-                            .unwrap_or_default(),
-                        readers: row
-                            .get::<_, Option<String>>(5)?
-                            .as_deref()
-                            .map(decode)
-                            .transpose()?,
-                        provider: row.get(2)?,
-                        awaiting_adopt: row.get::<_, Option<bool>>(3)?.unwrap_or(false),
-                    })
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
                 },
             )
-            .optional()
+            .optional()?;
+        let Some((owner, senders, scope, readers, provider, awaiting_adopt)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(Admission {
+            scope: scope.as_deref().map(decode).transpose()?,
+            owner: decode(&owner)?,
+            // The senders are a part of the record, which the row names by digest.
+            senders: senders
+                .as_deref()
+                .map(|text| self.decode_row(text))
+                .transpose()?
+                .unwrap_or_default(),
+            readers: readers.as_deref().map(decode).transpose()?,
+            provider,
+            awaiting_adopt: awaiting_adopt.unwrap_or(false),
+        }))
     }
 
     pub(crate) fn refreeze_system(
@@ -250,7 +262,7 @@ impl Tx<'_> {
                 entry.1 += record.len() as u64;
             }
         }
-        record.map(|t| decode(&t)).transpose()
+        record.map(|t| self.decode_row(&t)).transpose()
     }
     pub fn put_session<T: Serialize>(&self, record: &T, now: u64) -> rusqlite::Result<()> {
         self.put_session_kind(record, now, false)
@@ -262,7 +274,8 @@ impl Tx<'_> {
         now: u64,
         preserve_history: bool,
     ) -> rusqlite::Result<()> {
-        let mut next = serde_json::to_value(record)
+        // The record's large members go to the parts table; the row refers to them.
+        let (mut next, parts) = session_parts::as_parts(|| serde_json::to_value(record))
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         if next["expired_at"].is_null() {
             crate::runner::store::retention_fence::activate(self.tx, self.session_ref)?;
@@ -333,6 +346,7 @@ impl Tx<'_> {
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
             self.put_content_locator(&locator)?;
         }
+        self.store_parts(parts)?;
         self.tx.execute(
             "INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES (?1,?2,?3)
              ON CONFLICT(session_ref) DO UPDATE SET record=excluded.record, updated_at=excluded.updated_at",
@@ -733,7 +747,8 @@ impl Store {
         call_identity::enable(&store)?;
         output_refs::enable(&store)?;
         display_rules::enable(&store)?;
-        Ok(Self {
+        session_parts::enable(&store)?;
+        let opened = Self {
             db: store,
             content,
             high_water: None,
@@ -745,7 +760,9 @@ impl Store {
             write_transactions: Arc::default(),
             #[cfg(test)]
             write_sites: Arc::default(),
-        })
+        };
+        opened.drop_unnamed_parts()?;
+        Ok(opened)
     }
     pub fn with_high_water(mut self, handle: Arc<thalamus_high_water::HighWater>) -> Self {
         self.high_water = Some(handle);

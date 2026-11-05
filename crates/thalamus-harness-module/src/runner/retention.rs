@@ -117,7 +117,7 @@ pub(crate) fn retire_lifetime(
     // Configuration is not ID-only: selections, Setup and provider params can all
     // embed conversation text, just like the primary transcript.
     session.launch.bootstrap = Default::default();
-    session.launch.selections.clear();
+    session.launch.selections = Default::default();
     session.launch.scope = None;
     session.launch.model = None;
     session.launch.variant = None;
@@ -133,8 +133,8 @@ pub(crate) fn retire_lifetime(
     session.baseline.rungs = None;
     session.baseline.session_capabilities.clear();
     session.ended_reason = Some(reason.into());
-    session.senders.clear();
-    session.frozen.clear();
+    session.senders = Default::default();
+    session.frozen = Default::default();
     tx.put_session(session, now)?;
     let mut sends: Vec<SendRecord> = tx.sends()?;
     for send in &mut sends {

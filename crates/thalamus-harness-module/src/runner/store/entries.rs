@@ -525,17 +525,24 @@ impl Tx<'_> {
         {
             return Ok(known);
         }
-        // The record as JSON, so a record this build can't fully decode (one a newer
-        // writer left) still answers from the members that decide it.
-        let Some(session) = self.session::<serde_json::Value>()? else {
+        // Only the members that decide it, so a record this build can't fully decode (one
+        // a newer writer left) still answers.
+        #[derive(serde::Deserialize)]
+        struct Members {
+            #[serde(default)]
+            render_tags: bool,
+            #[serde(default)]
+            compaction: Option<serde::de::IgnoredAny>,
+            #[serde(default)]
+            frozen: crate::runner::Shared<serde_json::Map<String, serde_json::Value>>,
+        }
+        let Some(session) = self.session::<Members>()? else {
             return Ok(false);
         };
         let cleans = crate::runner::cleans_replies(
-            session["render_tags"].as_bool().unwrap_or(false),
-            !session["compaction"].is_null(),
-            session["frozen"]
-                .as_object()
-                .unwrap_or(&serde_json::Map::new()),
+            session.render_tags,
+            session.compaction.is_some(),
+            &session.frozen,
         );
         if let Some(sources) = self.content {
             sources.remember_cleans(self.session_ref, cleans);

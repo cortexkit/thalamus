@@ -131,7 +131,7 @@ pub(super) fn prepare(
     let groups = super::groups_for_harness(mode, binding.harness());
     let caller = sender(binding)?;
     let plan_senders = match session {
-        Some(session) => session.senders.clone(),
+        Some(session) => (*session.senders).clone(),
         None => request
             .plan
             .as_ref()

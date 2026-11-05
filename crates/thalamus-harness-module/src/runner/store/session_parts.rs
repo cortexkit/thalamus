@@ -1,0 +1,553 @@
+//! A session record holds a few large members that change only when its plan does: the
+//! tool definitions and system text it froze, its plan's senders and tool selections, and
+//! the same members of a plan change waiting to apply. For a head they are almost all of
+//! the record's bytes (about 400 of 450 KB), yet nearly every operation on the session
+//! reads its record, and many write it back.
+//!
+//! So each such member is a [`Shared`] value. In memory it is reference-counted, so a copy
+//! of a record copies pointers. In the store it is kept once, under the SHA-256 of its
+//! JSON, in `harness_runner_session_part`, and the record row holds `{"$part": "<sha256>"}`
+//! in its place. Decoded parts are kept in memory by digest, so reading a record parses
+//! only its small members. A record written by an older build holds these members inline;
+//! it reads as before, and its next write moves them out. A build without this change
+//! can't read a record that holds parts, so rolling back past it needs the store as it was
+//! before.
+use super::*;
+use serde::{
+    de::Error as _, ser::Error as _, ser::SerializeMap, Deserialize, Deserializer, Serializer,
+};
+use sha2::{Digest, Sha256};
+use std::any::{Any, TypeId};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Mutex, OnceLock};
+
+pub(crate) const NAMESPACE: &str = "runner_session_parts";
+pub(crate) const VERSION: u32 = 1;
+pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
+    version: VERSION,
+    statements: "CREATE TABLE harness_runner_session_part (
+    digest TEXT PRIMARY KEY CHECK (length(digest) = 64),
+    json TEXT NOT NULL
+) WITHOUT ROWID;",
+}];
+
+pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
+    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
+        return Err("runner session parts schema ahead".into());
+    }
+    Ok(())
+}
+
+/// The member a record row holds in place of a part.
+const PART_KEY: &str = "$part";
+
+/// A large member of a session record that changes rarely: shared in memory, and kept
+/// once by digest in the store (see the module comment).
+pub struct Shared<T>(Arc<Inner<T>>);
+
+struct Inner<T> {
+    value: T,
+    /// The SHA-256 of `value`'s JSON, once known: read from the record that named it, or
+    /// computed the first time the value was written.
+    digest: OnceLock<String>,
+}
+
+impl<T: Clone> Clone for Inner<T> {
+    fn clone(&self) -> Self {
+        Self {
+            value: self.value.clone(),
+            digest: self.digest.clone(),
+        }
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0.value
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for Shared<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.value.fmt(f)
+    }
+}
+
+impl<T: PartialEq> PartialEq for Shared<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0.value == other.0.value
+    }
+}
+impl<T: Eq> Eq for Shared<T> {}
+
+impl<T: Default> Default for Shared<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+impl<T> From<T> for Shared<T> {
+    fn from(value: T) -> Self {
+        Self::new(value)
+    }
+}
+
+impl<T> Shared<T> {
+    pub fn new(value: T) -> Self {
+        Self(Arc::new(Inner {
+            value,
+            digest: OnceLock::new(),
+        }))
+    }
+}
+
+impl<T: Clone> Shared<T> {
+    /// The value to change. A copy is made when another record shares it, and the
+    /// changed value is stored under its own digest when the record is next written.
+    pub fn make_mut(&mut self) -> &mut T {
+        let inner = Arc::make_mut(&mut self.0);
+        inner.digest = OnceLock::new();
+        &mut inner.value
+    }
+}
+
+impl<T: Serialize> Inner<T> {
+    fn json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(&self.value)
+    }
+
+    fn digest(&self) -> Result<String, serde_json::Error> {
+        if let Some(digest) = self.digest.get() {
+            return Ok(digest.clone());
+        }
+        let json = self.json()?;
+        let digest = format!("{:x}", Sha256::digest(json.as_bytes()));
+        Ok(self.digest.get_or_init(|| digest).clone())
+    }
+}
+
+/// A part a record write refers to, so the write can store it when the store lacks it.
+pub(crate) struct Pending {
+    pub digest: String,
+    source: Arc<dyn PartSource>,
+}
+
+trait PartSource: Send + Sync {
+    fn json(&self) -> Result<String, serde_json::Error>;
+    /// The decoded value, for the in-memory cache.
+    fn shared(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
+    fn type_id_of_value(&self) -> TypeId;
+}
+
+impl<T: Serialize + Send + Sync + 'static> PartSource for Inner<T> {
+    fn json(&self) -> Result<String, serde_json::Error> {
+        Inner::json(self)
+    }
+    fn shared(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+    fn type_id_of_value(&self) -> TypeId {
+        TypeId::of::<T>()
+    }
+}
+
+/// How a [`Shared`] value serializes on this thread: inline (its whole value, for anything
+/// but a stored record), or as a part reference, collecting the parts a record write
+/// needs when `Some`.
+enum Mode {
+    Inline,
+    Parts(Option<Vec<Pending>>),
+}
+
+thread_local! {
+    static MODE: RefCell<Mode> = const { RefCell::new(Mode::Inline) };
+    /// The parts a record being decoded on this thread names, read by [`Tx::session`]
+    /// before decoding so no decode needs the store.
+    static LOADED: RefCell<HashMap<String, Arc<str>>> = RefCell::new(HashMap::new());
+}
+
+impl<T: Serialize + Send + Sync + 'static> Serialize for Shared<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let as_part = MODE.with(|mode| matches!(*mode.borrow(), Mode::Parts(_)));
+        if !as_part {
+            return self.0.value.serialize(serializer);
+        }
+        let digest = self.0.digest().map_err(S::Error::custom)?;
+        MODE.with(|mode| {
+            if let Mode::Parts(Some(pending)) = &mut *mode.borrow_mut() {
+                pending.push(Pending {
+                    digest: digest.clone(),
+                    source: self.0.clone(),
+                });
+            }
+        });
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry(PART_KEY, &digest)?;
+        map.end()
+    }
+}
+
+impl<'de, T> Deserialize<'de> for Shared<T>
+where
+    T: serde::de::DeserializeOwned + Send + Sync + 'static,
+{
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        if let Some(digest) = part_digest(&value) {
+            return resolve(digest).map_err(D::Error::custom);
+        }
+        // A member stored inline: by an older build, or a value that never went through
+        // a record write (a plan arriving over the wire).
+        T::deserialize(value)
+            .map(Self::new)
+            .map_err(D::Error::custom)
+    }
+}
+
+fn part_digest(value: &Value) -> Option<&str> {
+    let object = value.as_object()?;
+    if object.len() != 1 {
+        return None;
+    }
+    object.get(PART_KEY)?.as_str()
+}
+
+/// Decoded parts by digest and type, and their JSON by digest, shared by every session
+/// (identical values share one copy). Both are rebuilt from the store when dropped.
+#[derive(Default)]
+struct Cache {
+    json: HashMap<String, Arc<str>>,
+    decoded: HashMap<(String, TypeId), Arc<dyn Any + Send + Sync>>,
+}
+
+/// Past this many parts held, the cache is emptied rather than grown: a session's parts
+/// change only with its plan, so the live set is a few per session.
+const CACHE_LIMIT: usize = 512;
+
+fn cache() -> &'static Mutex<Cache> {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+fn remember(digest: &str, source: Arc<dyn PartSource>) {
+    let mut cache = cache().lock().unwrap_or_else(|p| p.into_inner());
+    if cache.decoded.len() >= CACHE_LIMIT {
+        *cache = Cache::default();
+    }
+    let kind = source.type_id_of_value();
+    cache
+        .decoded
+        .insert((digest.to_owned(), kind), source.shared());
+}
+
+fn resolve<T>(digest: &str) -> Result<Shared<T>, String>
+where
+    T: serde::de::DeserializeOwned + Send + Sync + 'static,
+{
+    let key = (digest.to_owned(), TypeId::of::<T>());
+    let json = {
+        let cache = cache().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(found) = cache.decoded.get(&key) {
+            if let Ok(inner) = found.clone().downcast::<Inner<T>>() {
+                return Ok(Shared(inner));
+            }
+        }
+        cache.json.get(digest).cloned()
+    };
+    let json = json
+        .or_else(|| LOADED.with(|loaded| loaded.borrow().get(digest).cloned()))
+        .ok_or_else(|| format!("session record part {digest} is not stored"))?;
+    let value: T = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    let inner = Arc::new(Inner {
+        value,
+        digest: OnceLock::from(digest.to_owned()),
+    });
+    let mut cache = cache().lock().unwrap_or_else(|p| p.into_inner());
+    if cache.decoded.len() >= CACHE_LIMIT {
+        *cache = Cache::default();
+    }
+    cache.decoded.insert(key, inner.clone());
+    Ok(Shared(inner))
+}
+
+/// `serialize`'s result with every [`Shared`] value as a part reference, and the parts it
+/// refers to. A record write stores those parts beside the row.
+pub(crate) fn as_parts<R>(
+    serialize: impl FnOnce() -> Result<R, serde_json::Error>,
+) -> Result<(R, Vec<Pending>), serde_json::Error> {
+    let previous = MODE.with(|mode| mode.replace(Mode::Parts(Some(Vec::new()))));
+    let result = serialize();
+    let mode = MODE.with(|mode| mode.replace(previous));
+    let pending = match mode {
+        Mode::Parts(Some(pending)) => pending,
+        _ => Vec::new(),
+    };
+    result.map(|value| (value, pending))
+}
+
+/// `value` as a record row would hold it: [`Shared`] members as part references. Two
+/// records with the same members compare equal without serializing any part twice, as
+/// a part's digest is computed once and kept with it.
+pub(crate) fn row_bytes<T: Serialize>(value: &T) -> Option<Vec<u8>> {
+    let previous = MODE.with(|mode| mode.replace(Mode::Parts(None)));
+    let bytes = serde_json::to_vec(value).ok();
+    MODE.with(|mode| mode.replace(previous));
+    bytes
+}
+
+/// Each part digest a record row names.
+pub(crate) fn digests_in(row: &str) -> BTreeSet<String> {
+    let needle = format!("{{\"{PART_KEY}\":\"");
+    let mut found = BTreeSet::new();
+    let mut rest = row;
+    while let Some(at) = rest.find(&needle) {
+        rest = &rest[at + needle.len()..];
+        let digest = rest.get(..64).unwrap_or_default();
+        if digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            found.insert(digest.to_owned());
+        }
+    }
+    found
+}
+
+impl Tx<'_> {
+    /// Decode `row` as `T`, reading first any part it names that isn't in memory.
+    pub(crate) fn decode_row<T: DeserializeOwned>(&self, row: &str) -> rusqlite::Result<T> {
+        let mut loaded = HashMap::new();
+        for digest in digests_in(row) {
+            let known = cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .json
+                .contains_key(&digest);
+            if known {
+                continue;
+            }
+            let json: Option<String> = self
+                .tx
+                .query_row(
+                    "SELECT json FROM harness_runner_session_part WHERE digest=?1",
+                    [&digest],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(json) = json {
+                loaded.insert(digest, Arc::<str>::from(json));
+            }
+        }
+        LOADED.with(|cell| *cell.borrow_mut() = loaded);
+        let decoded = decode(row);
+        LOADED.with(|cell| cell.borrow_mut().clear());
+        decoded
+    }
+
+    /// Store each part a record write refers to that the store doesn't hold yet.
+    pub(crate) fn store_parts(&self, parts: Vec<Pending>) -> rusqlite::Result<()> {
+        for part in parts {
+            let stored: bool = self.tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_session_part WHERE digest=?1)",
+                [&part.digest],
+                |r| r.get(0),
+            )?;
+            if !stored {
+                let json = part
+                    .source
+                    .json()
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                self.tx.execute(
+                    "INSERT INTO harness_runner_session_part(digest, json) VALUES (?1, ?2)",
+                    params![part.digest, json],
+                )?;
+            }
+            remember(&part.digest, part.source);
+        }
+        Ok(())
+    }
+}
+
+impl Store {
+    /// Remove the parts no session record names any more (a plan replaced, a session
+    /// erased). At start, before anything reads or writes a record.
+    pub(crate) fn drop_unnamed_parts(&self) -> Result<usize, Error> {
+        Ok(self.db.with_conn(|c| {
+            let mut named = BTreeSet::new();
+            let mut rows = c.prepare("SELECT record FROM harness_runner_session")?;
+            for row in rows.query_map([], |r| r.get::<_, String>(0))? {
+                named.extend(digests_in(&row?));
+            }
+            let stored: Vec<String> = c
+                .prepare("SELECT digest FROM harness_runner_session_part")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut dropped = 0;
+            for digest in stored.iter().filter(|d| !named.contains(*d)) {
+                dropped += c.execute(
+                    "DELETE FROM harness_runner_session_part WHERE digest=?1",
+                    [digest],
+                )?;
+            }
+            Ok(dropped)
+        })?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    struct Record {
+        small: u64,
+        big: Shared<Vec<String>>,
+        #[serde(default)]
+        other: Option<Shared<String>>,
+    }
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+        (dir, Store::open(db).unwrap())
+    }
+
+    fn row(store: &Store, reference: &str) -> String {
+        store
+            .db
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT record FROM harness_runner_session WHERE session_ref=?1",
+                    [reference],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_record_row_holds_its_parts_by_digest_and_reads_back_whole() {
+        let (_dir, store) = store();
+        let big: Vec<String> = (0..2000).map(|n| format!("tool definition {n}")).collect();
+        let record = Record {
+            small: 1,
+            big: Shared::new(big.clone()),
+            other: Some(Shared::new("system text".into())),
+        };
+        store.write("s", |tx| tx.put_session(&record, 1)).unwrap();
+        let stored = row(&store, "s");
+        assert!(
+            stored.len() < 1_000,
+            "the row holds part references only: {stored}"
+        );
+        assert_eq!(digests_in(&stored).len(), 2);
+        let read: Record = store.read("s", |tx| tx.session()).unwrap().unwrap();
+        assert_eq!(*read.big, big);
+        assert_eq!(
+            read.other.as_deref().map(String::as_str),
+            Some("system text")
+        );
+        assert_eq!(read.small, 1);
+        // Inline everywhere else: what the record says over the wire is unchanged.
+        let wire = serde_json::to_value(&read).unwrap();
+        assert_eq!(wire["big"][1999], json!("tool definition 1999"));
+    }
+
+    #[test]
+    fn two_sessions_with_one_plan_store_it_once_and_a_replaced_part_is_dropped_at_start() {
+        let (_dir, store) = store();
+        let big = Shared::new(vec!["the same tools".to_owned(); 100]);
+        for reference in ["a", "b"] {
+            let record = Record {
+                small: 1,
+                big: big.clone(),
+                other: None,
+            };
+            store
+                .write(reference, |tx| tx.put_session(&record, 1))
+                .unwrap();
+        }
+        let count = || {
+            store
+                .db
+                .with_conn(|c| {
+                    c.query_row(
+                        "SELECT COUNT(*) FROM harness_runner_session_part",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                })
+                .unwrap()
+        };
+        assert_eq!(count(), 1);
+        let mut changed: Record = store.read("a", |tx| tx.session()).unwrap().unwrap();
+        changed.big.make_mut().push("one more tool".into());
+        store.write("a", |tx| tx.put_session(&changed, 2)).unwrap();
+        assert_eq!(count(), 2);
+        let mut b: Record = store.read("b", |tx| tx.session()).unwrap().unwrap();
+        b.big = changed.big.clone();
+        store.write("b", |tx| tx.put_session(&b, 3)).unwrap();
+        assert_eq!(store.drop_unnamed_parts().unwrap(), 1, "the replaced part");
+        assert_eq!(count(), 1);
+        let read: Record = store.read("b", |tx| tx.session()).unwrap().unwrap();
+        assert_eq!(read.big.last().map(String::as_str), Some("one more tool"));
+    }
+
+    #[test]
+    fn a_record_an_older_build_wrote_inline_reads_and_moves_its_parts_out_on_write() {
+        let (_dir, store) = store();
+        let inline = json!({"small": 7, "big": ["a", "b"], "other": "text"});
+        store
+            .db
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO harness_runner_session(session_ref, record, updated_at) VALUES ('old', ?1, 0)",
+                    [inline.to_string()],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let read: Record = store.read("old", |tx| tx.session()).unwrap().unwrap();
+        assert_eq!(*read.big, vec!["a".to_owned(), "b".to_owned()]);
+        store.write("old", |tx| tx.put_session(&read, 1)).unwrap();
+        assert_eq!(digests_in(&row(&store, "old")).len(), 2);
+    }
+
+    #[test]
+    fn a_write_rolled_back_after_its_part_was_digested_stores_the_part_next_time() {
+        let (_dir, store) = store();
+        let record = Record {
+            small: 1,
+            big: Shared::new(vec!["x".into()]),
+            other: None,
+        };
+        let failed: Result<(), _> = store.write("s", |tx| {
+            tx.put_session(&record, 1)?;
+            Err::<(), _>(rusqlite::Error::InvalidQuery)
+        });
+        assert!(failed.is_err());
+        // The same values, their digests now known, written again.
+        store.write("s", |tx| tx.put_session(&record, 2)).unwrap();
+        let read: Record = store.read("s", |tx| tx.session()).unwrap().unwrap();
+        assert_eq!(*read.big, vec!["x".to_owned()]);
+    }
+
+    #[test]
+    fn row_bytes_compare_records_by_their_parts_digests() {
+        let one = Record {
+            small: 1,
+            big: Shared::new(vec!["x".into()]),
+            other: None,
+        };
+        let mut two = one.clone();
+        assert_eq!(row_bytes(&one), row_bytes(&two));
+        two.big.make_mut().push("y".into());
+        assert_ne!(row_bytes(&one), row_bytes(&two));
+    }
+}
