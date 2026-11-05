@@ -39,7 +39,8 @@ use crate::neutral::Unreadable;
 pub const SESSION_BYTES: usize = 32 << 20;
 
 /// The most all sessions' kept windows together may take, by [`approximate_bytes`]. The
-/// module hosts about 15 heads, each with a window of a few megabytes.
+/// module serves about 15 long-lived sessions at once, each with a window of a few
+/// megabytes.
 pub const TOTAL_BYTES: usize = 160 << 20;
 
 /// The reading of a session's window that kept entries belong to: when any of it
@@ -154,7 +155,8 @@ pub struct MappedWindows {
     kept: Mutex<Kept>,
     /// The most one session's window, and all sessions' together, may take.
     limits: (usize, usize),
-    /// Set by tests that compare requests built with nothing kept against these.
+    /// Set by tests that compare requests built without kept entries with requests built
+    /// from kept entries.
     #[cfg(test)]
     fresh: std::sync::atomic::AtomicBool,
     /// How many rows were mapped, for tests that check what is reused.
