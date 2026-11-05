@@ -4,6 +4,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use cortexkit_role_llm_runner::{ops, output_refs as wire};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::{Mutex, Weak};
+use std::time::Duration;
 
 pub(crate) type Catalog = BTreeMap<String, Vec<wire::ReferenceSlot>>;
 
@@ -126,11 +128,16 @@ fn scan(
 
 /// Resolve in the transaction that first stores a completed message or a written call.
 /// Streaming text stays uncommitted; dispatched arguments already form an immutable set.
+/// An OpenCode 2 reply is only noted as owing its references here: they are resolved
+/// once its batch commits ([`Runner::record_opencode2_output_refs`]).
 pub(super) fn record(
     tx: &store::Tx<'_>,
     session: &SessionRecord,
     message: &Value,
 ) -> rusqlite::Result<()> {
+    if session.harness == crate::opencode2::HARNESS {
+        return owe_opencode2(tx, session, message);
+    }
     if message["info"]["role"] != "assistant" {
         return Ok(());
     }
@@ -193,6 +200,30 @@ pub(super) fn record(
 
 pub(super) fn unknown() -> Refusal {
     Refusal::new("unknown_ref", "unknown output reference", None)
+}
+
+/// Note, with the finished OpenCode 2 reply `message` in the transaction that stores it,
+/// that its references are owed, so the work outlives a failure to resolve them and a
+/// restart before they are.
+fn owe_opencode2(
+    tx: &store::Tx<'_>,
+    session: &SessionRecord,
+    message: &Value,
+) -> rusqlite::Result<()> {
+    if message["type"] != "assistant" || !message["time"]["completed"].is_number() {
+        return Ok(());
+    }
+    let Some(mid) = message["id"].as_str() else {
+        return Ok(());
+    };
+    tx.owe_output_refs(
+        mid,
+        &store::output_refs::Owed {
+            created: message["time"]["created"].as_u64(),
+            plan_id: session.plan_identity.clone().unwrap_or_default(),
+            writing: None,
+        },
+    )
 }
 
 /// What part `part` of an OpenCode 2 message offers a reference: a finished tool call's
@@ -299,99 +330,319 @@ fn opencode2_scan(
     sets
 }
 
+/// One reply's reference sets: each tool call's, by call key, and its reply text's.
+type Sets = Vec<(Option<String>, wire::Resolution)>;
+
+/// How long owed reference work waits before it is tried again, at first and at most:
+/// each failed try doubles the wait.
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MOST: Duration = Duration::from_secs(60);
+
+/// What one runner retries in the background: the sessions whose owed reference work a
+/// task is looking after, each with whether more work failed while that task was trying,
+/// and whether the runner has taken up the work an earlier process left owed.
+struct Retries {
+    runner: Weak<Runner>,
+    resumed: bool,
+    sessions: BTreeMap<String, bool>,
+}
+
+/// Every runner's [`Retries`], found by the runner's own reference. A runner that is gone
+/// has its entry dropped, so a later runner at the same address starts afresh.
+static RETRIES: Mutex<Vec<Retries>> = Mutex::new(Vec::new());
+
+fn retries<T>(runner: &Weak<Runner>, f: impl FnOnce(&mut Retries) -> T) -> T {
+    let mut all = RETRIES.lock().unwrap_or_else(|p| p.into_inner());
+    all.retain(|entry| entry.runner.strong_count() > 0);
+    let at = match all.iter().position(|entry| entry.runner.ptr_eq(runner)) {
+        Some(at) => at,
+        None => {
+            all.push(Retries {
+                runner: runner.clone(),
+                resumed: false,
+                sessions: BTreeMap::new(),
+            });
+            all.len() - 1
+        }
+    };
+    f(&mut all[at])
+}
+
+/// Write the sets each reply in `resolved` resolved to (none for a reply the host no
+/// longer has) and clear what it owed, and keep the writing request found for each reply
+/// in `kept`. A reply whose work a rewind removed since it was read owes nothing and gets
+/// no sets.
+fn store_resolved(
+    tx: &store::Tx<'_>,
+    resolved: &[(String, Option<Sets>)],
+    kept: &[(String, store::output_refs::Owed)],
+) -> rusqlite::Result<()> {
+    for (mid, sets) in resolved {
+        if !tx.owes_output_refs_for(mid)? {
+            continue;
+        }
+        for (call_key, resolution) in sets.iter().flatten() {
+            let mut descriptor =
+                wire::Descriptor::new(mint(), mid, "rich-ui/1", &resolution.records);
+            descriptor.call_key = call_key.clone();
+            tx.put_output_ref_set(&descriptor, resolution)?;
+        }
+        tx.finish_output_ref_request(mid)?;
+    }
+    for (mid, work) in kept {
+        tx.still_owe_output_refs(mid, work)?;
+    }
+    Ok(())
+}
+
 impl Runner {
-    /// Resolve and record the output references in `rows`, finished OpenCode 2 assistant
-    /// messages the runner just took in. A reference resolves only to a number the
-    /// request that wrote the reply showed the model, and to the part that number named
-    /// in that request (llm-runner `output_refs`); a session without a
-    /// compaction provider shows no numbers, so its references stay unresolved. A message
-    /// whose sets are recorded is left as it is: sets never change.
+    /// Resolve and record the output references the session's finished OpenCode 2
+    /// replies owe. Each reply is noted as owing them in the transaction that stores it,
+    /// and owes them until its sets are written. `rows` are the replies the runner just
+    /// took in, as the host gave them; any other reply that owes is read back from the
+    /// host. A reference resolves only to a number the request that wrote the reply
+    /// showed the model, and to the part that number named in that request (llm-runner
+    /// `output_refs`); a session without a compaction provider shows no numbers, so its
+    /// references stay unresolved. Work that fails is tried again in the background until
+    /// it is done, with no new message needed. The first call in a process also takes up
+    /// the work an earlier process left in every other session, idle heads included.
     pub(crate) async fn record_opencode2_output_refs(&self, session_ref: &str, rows: &[Value]) {
-        if let Err(refusal) = self.opencode2_output_refs(session_ref, rows).await {
-            tracing::warn!(target: "thalamus-harness.runner", session = %session_ref,
-                code = %refusal.code, message = %refusal.message,
-                "a new message's output references were not recorded");
+        if !retries(&self.self_ref, |retries| retries.resumed)
+            && self.resume_output_refs(Some(session_ref))
+        {
+            retries(&self.self_ref, |retries| retries.resumed = true);
+        }
+        match self.opencode2_output_refs(session_ref, rows).await {
+            Ok(true) => {}
+            Ok(false) => self.retry_output_refs(session_ref),
+            Err(refusal) => {
+                tracing::warn!(target: "thalamus-harness.runner", session = %session_ref,
+                    code = %refusal.code, message = %refusal.message,
+                    "output references were not recorded; they are tried again later");
+                self.retry_output_refs(session_ref);
+            }
         }
     }
 
+    /// Start a retry for every session but `except` that owes reference work: what a
+    /// start does for the work the process before it left. Answers whether the store
+    /// could say which sessions those are.
+    pub(crate) fn resume_output_refs(&self, except: Option<&str>) -> bool {
+        match self.store.output_ref_work_sessions() {
+            Ok(sessions) => {
+                for session_ref in sessions
+                    .iter()
+                    .filter(|session_ref| Some(session_ref.as_str()) != except)
+                {
+                    self.retry_output_refs(session_ref);
+                }
+                true
+            }
+            Err(error) => {
+                tracing::warn!(target: "thalamus-harness.runner", %error,
+                    "the sessions owing output references could not be listed");
+                false
+            }
+        }
+    }
+
+    /// Try `session_ref`'s owed reference work again in the background, waiting longer
+    /// after each failed try, until none is left. One task looks after a session at a
+    /// time; work that fails while it runs makes it try once more before it stops.
+    fn retry_output_refs(&self, session_ref: &str) {
+        let start = retries(&self.self_ref, |retries| {
+            match retries.sessions.get_mut(session_ref) {
+                Some(again) => {
+                    *again = true;
+                    false
+                }
+                None => {
+                    retries.sessions.insert(session_ref.to_owned(), false);
+                    true
+                }
+            }
+        });
+        if !start {
+            return;
+        }
+        let runner = self.self_ref.clone();
+        let session_ref = session_ref.to_owned();
+        tokio::spawn(async move {
+            let mut wait = RETRY_FIRST;
+            loop {
+                tokio::time::sleep(wait).await;
+                let Some(live) = runner.upgrade() else {
+                    return;
+                };
+                let done = match live.opencode2_output_refs(&session_ref, &[]).await {
+                    Ok(done) => done,
+                    Err(refusal) => {
+                        tracing::warn!(target: "thalamus-harness.runner", session = %session_ref,
+                            code = %refusal.code, message = %refusal.message,
+                            "output references were not recorded; they are tried again later");
+                        false
+                    }
+                };
+                if !done {
+                    wait = (wait * 2).min(RETRY_MOST);
+                    continue;
+                }
+                let again = retries(&runner, |retries| {
+                    match retries.sessions.get_mut(&session_ref) {
+                        Some(again) if *again => {
+                            *again = false;
+                            true
+                        }
+                        _ => {
+                            retries.sessions.remove(&session_ref);
+                            false
+                        }
+                    }
+                });
+                if !again {
+                    return;
+                }
+                wait = RETRY_FIRST;
+            }
+        });
+    }
+
+    /// Resolve the reference work `session_ref` owes and write what resolved in one
+    /// transaction, answering whether none is left owed. Each reply is resolved on its
+    /// own, so one that fails holds up no other; it stays owed, along with the request
+    /// that wrote it once that is found.
     async fn opencode2_output_refs(
         &self,
         session_ref: &str,
         rows: &[Value],
-    ) -> Result<(), Refusal> {
-        let Some(session) = self.session(session_ref)? else {
-            return Ok(());
-        };
-        let plan = session.plan_identity.clone().unwrap_or_default();
-        let catalog: Catalog = self
+    ) -> Result<bool, Refusal> {
+        // Most passes find nothing owed, and say so without decoding the session.
+        if !self
             .store
-            .snapshot(session_ref, |tx| tx.output_ref_catalog(&plan))?;
-        let compaction = self.compaction();
-        for row in rows.iter().filter(|row| row["type"] == "assistant") {
-            let Some(mid) = row["id"].as_str() else {
-                continue;
-            };
-            if !self
-                .store
-                .snapshot(session_ref, |tx| tx.output_ref_descriptors(mid))?
-                .is_empty()
-            {
-                continue;
+            .snapshot(session_ref, |tx| tx.owes_output_refs())?
+        {
+            return Ok(true);
+        }
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(true);
+        };
+        if session.harness != crate::opencode2::HARNESS {
+            return Ok(true);
+        }
+        let owed = self
+            .store
+            .snapshot(session_ref, |tx| tx.owed_output_refs())?;
+        let mut catalogs: BTreeMap<String, Catalog> = BTreeMap::new();
+        let mut resolved = Vec::new();
+        let mut kept = Vec::new();
+        let mut failed = false;
+        for (mid, mut work) in owed {
+            if !catalogs.contains_key(&work.plan_id) {
+                let catalog = self
+                    .store
+                    .snapshot(session_ref, |tx| tx.output_ref_catalog(&work.plan_id))?;
+                catalogs.insert(work.plan_id.clone(), catalog);
             }
-            let shown = match (&compaction, row["time"]["created"].as_u64()) {
-                (Some(compaction), Some(created)) => compaction
-                    .sessions
-                    .writing_request(session_ref, created)
-                    .await
-                    .map_err(|error| Refusal::transient(&error))?,
-                _ => None,
-            };
-            let mut targets = BTreeMap::new();
-            if let (Some((rendered_at, shown)), Some(compaction)) = (&shown, &compaction) {
-                let wanted: std::collections::BTreeSet<u64> =
-                    opencode2_scan(row, &catalog, &BTreeMap::new())
-                        .iter()
-                        .flat_map(|(_, resolution)| {
-                            resolution.records.iter().take(wire::MAX_REFERENCES)
-                        })
-                        .filter_map(|record| record.tag.as_deref()?.parse().ok())
-                        .filter(|number| shown.contains(*number))
-                        .collect();
-                for number in wanted {
-                    let Some((source_mid, part)) = compaction
-                        .sessions
-                        .numbered(session_ref, number, *rendered_at)
-                        .map_err(|error| Refusal::transient(&error))?
-                    else {
-                        continue;
-                    };
-                    let source = if source_mid == mid {
-                        Some(row.clone())
-                    } else {
-                        self.host_message(&session, &source_mid).await?
-                    };
-                    let Some(source) = source else {
-                        continue;
-                    };
-                    if let Some(target) = self.store.snapshot(session_ref, |tx| {
-                        opencode2_target(tx, &session, &source, &part)
-                    })? {
-                        targets.insert(number, target);
+            let given = rows.iter().find(|row| row["id"].as_str() == Some(&mid));
+            let found = work.writing.is_some();
+            match self
+                .opencode2_reply_refs(
+                    session_ref,
+                    &session,
+                    &catalogs[&work.plan_id],
+                    given,
+                    &mid,
+                    &mut work,
+                )
+                .await
+            {
+                Ok(sets) => resolved.push((mid, sets)),
+                Err(refusal) => {
+                    tracing::warn!(target: "thalamus-harness.runner", session = %session_ref,
+                        message_id = %mid, code = %refusal.code, message = %refusal.message,
+                        "a reply's output references were not resolved; they are tried again later");
+                    failed = true;
+                    if !found && work.writing.is_some() {
+                        kept.push((mid, work));
                     }
                 }
             }
-            let sets = opencode2_scan(row, &catalog, &targets);
-            self.store.write(session_ref, |tx| {
-                for (call_key, resolution) in &sets {
-                    let mut descriptor =
-                        wire::Descriptor::new(mint(), mid, "rich-ui/1", &resolution.records);
-                    descriptor.call_key = call_key.clone();
-                    tx.put_output_ref_set(&descriptor, resolution)?;
-                }
-                Ok(())
-            })?;
         }
-        Ok(())
+        if !resolved.is_empty() || !kept.is_empty() {
+            self.store
+                .write(session_ref, |tx| store_resolved(tx, &resolved, &kept))?;
+        }
+        Ok(!failed)
+    }
+
+    /// The reference sets of reply `mid`, which owes `work`, or `None` when the host no
+    /// longer has the reply. Its body is `given`, the row the caller was handed, or else
+    /// the host's copy. `work` gains the request that wrote the reply when this finds it.
+    async fn opencode2_reply_refs(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        catalog: &Catalog,
+        given: Option<&Value>,
+        mid: &str,
+        work: &mut store::output_refs::Owed,
+    ) -> Result<Option<Sets>, Refusal> {
+        let fetched;
+        let row = match given {
+            Some(row) => row,
+            None => match self.host_message(session, mid).await? {
+                Some(row) => {
+                    fetched = row;
+                    &fetched
+                }
+                None => return Ok(None),
+            },
+        };
+        let compaction = self.compaction();
+        if work.writing.is_none() {
+            if let (Some(compaction), Some(created)) = (&compaction, work.created) {
+                work.writing = compaction
+                    .sessions
+                    .writing_request(session_ref, created)
+                    .await
+                    .map_err(|error| Refusal::transient(&error))?;
+            }
+        }
+        let mut targets = BTreeMap::new();
+        if let (Some((rendered_at, shown)), Some(compaction)) = (&work.writing, &compaction) {
+            let wanted: std::collections::BTreeSet<u64> =
+                opencode2_scan(row, catalog, &BTreeMap::new())
+                    .iter()
+                    .flat_map(|(_, resolution)| {
+                        resolution.records.iter().take(wire::MAX_REFERENCES)
+                    })
+                    .filter_map(|record| record.tag.as_deref()?.parse().ok())
+                    .filter(|number| shown.contains(*number))
+                    .collect();
+            for number in wanted {
+                let Some((source_mid, part)) = compaction
+                    .sessions
+                    .numbered(session_ref, number, *rendered_at)
+                    .map_err(|error| Refusal::transient(&error))?
+                else {
+                    continue;
+                };
+                let source = if source_mid == mid {
+                    Some(row.clone())
+                } else {
+                    self.host_message(session, &source_mid).await?
+                };
+                let Some(source) = source else {
+                    continue;
+                };
+                if let Some(target) = self.store.snapshot(session_ref, |tx| {
+                    opencode2_target(tx, session, &source, &part)
+                })? {
+                    targets.insert(number, target);
+                }
+            }
+        }
+        Ok(Some(opencode2_scan(row, catalog, &targets)))
     }
 
     /// Message `mid` of `session` as its host holds it, or `None` when the host no longer
@@ -481,16 +732,19 @@ impl Runner {
                 .ok_or_else(unknown)?;
             let size = record.bytes.ok_or_else(unknown)?;
             request.check(size).map_err(Refusal::invalid)?;
+            let end = request.offset.saturating_add(request.length).min(size);
             let content = self
                 .store
                 .snapshot(&key, |tx| {
-                    tx.output_ref_content(record.sha256.as_deref().unwrap_or_default())
+                    tx.output_ref_content_range(
+                        record.sha256.as_deref().unwrap_or_default(),
+                        request.offset,
+                        end.saturating_sub(request.offset),
+                    )
                 })?
                 .ok_or_else(unknown)?;
-            let start = request.offset as usize;
-            let end = request.offset.saturating_add(request.length).min(size) as usize;
             let mut reply = wire::ReadReply::new(
-                STANDARD.encode(&content[start..end]),
+                STANDARD.encode(&content),
                 size,
                 record.format.unwrap_or_default(),
             );

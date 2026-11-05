@@ -77,7 +77,8 @@ Display history carries set descriptors, while default reads and stored bodies s
 unchanged. `session.output_refs` pages records and `session.output_ref_read` reads
 session-bound snapshots; neither resolves against current numbering. Records and
 SHA-256-deduplicated content live in the independent `runner_output_refs` v1
-namespace, survive cuts, and are erased with their message on rewind or their
+namespace, with an index from reference id to set in `runner_output_ref_index` v1,
+survive cuts, and are erased with their message on rewind or their
 session on retention.
 
 The surface is served only when the module hosts OpenCode 1, which means OpenCode 2 is
