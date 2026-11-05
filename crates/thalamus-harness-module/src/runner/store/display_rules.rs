@@ -4,6 +4,7 @@
 //! every live session's history version is raised once, at that build's first start,
 //! so apps drop the pages they cached and read the session again.
 use super::*;
+use std::collections::BTreeSet;
 
 pub(crate) const NAMESPACE: &str = "runner_display_rules";
 pub(crate) const VERSION: u32 = 1;
@@ -18,7 +19,19 @@ CREATE TABLE harness_runner_resealed_replies (session_ref TEXT PRIMARY KEY) WITH
 /// already-stored message is shown:
 /// 1. Model replies are shown without the tag the model echoed.
 /// 2. Read display facts carry each message's creation time (`created_at`).
-pub(crate) const DISPLAY_RULES: u64 = 2;
+/// 3. Apps no longer show the entries earlier builds stored for sends delivered with a
+///    tool result (`delivered_as.mode: "tool_result"`); the send's text rides inside the
+///    tool result instead. Only sessions holding such an entry change ([`raised_by`]).
+pub(crate) const DISPLAY_RULES: u64 = 3;
+
+/// Whether moving a store from display rules `applied` to this build's changes how
+/// `session_ref`'s stored messages are shown. `with_rides` lists the sessions holding an
+/// entry stored for a send delivered with a tool result.
+fn raised_by(applied: u64, session_ref: &str, with_rides: &BTreeSet<String>) -> bool {
+    // Rules 1 and 2 change how every session is shown; rule 3 only those with such an
+    // entry. A store behind rule 2 is raised everywhere anyway.
+    applied < 2 || with_rides.contains(session_ref)
+}
 
 pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
     if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
@@ -40,11 +53,24 @@ impl Store {
                 |r| r.get(0),
             )
         })?;
-        if u64::try_from(applied).unwrap_or(0) >= DISPLAY_RULES {
+        let applied = u64::try_from(applied).unwrap_or(0);
+        if applied >= DISPLAY_RULES {
             return Ok(0);
         }
+        let with_rides: BTreeSet<String> = self.db.with_read(|c| {
+            c.prepare(
+                "SELECT DISTINCT session_ref FROM harness_runner_entry
+                 WHERE delivered_as IS NOT NULL
+                   AND json_extract(delivered_as, '$.mode') = 'tool_result'",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect()
+        })?;
         let mut raised = 0;
         for reference in self.session_refs()? {
+            if !raised_by(applied, &reference, &with_rides) {
+                continue;
+            }
             if self.write(&reference, |tx| tx.raise_history_version(now))? {
                 raised += 1;
             }
@@ -152,6 +178,60 @@ mod tests {
             "the same rules raise nothing at the next start"
         );
         assert_eq!(version("live"), before + 1);
+    }
+
+    /// From rules 2 to 3, only a session holding an entry stored for a send delivered with
+    /// a tool result is raised: no other session's messages are shown differently.
+    #[test]
+    fn rule_three_raises_only_sessions_with_a_ride_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let store = Store::open(db).unwrap();
+        for reference in ["rides", "plain"] {
+            store
+                .write(reference, |tx| {
+                    tx.put_session(
+                        &json!({"lineage": format!("lin_{reference}"), "expired_at": null}),
+                        1,
+                    )
+                })
+                .unwrap();
+        }
+        store
+            .db
+            .with_conn(|c| {
+                c.execute("UPDATE harness_runner_display_rules SET applied=2", [])?;
+                c.execute(
+                    "INSERT INTO harness_runner_entry(session_ref, lineage, ordinal, mid, \
+                     written_at, role, origin, host_semantic_digest, entry_digest, \
+                     delivered_as, tag_rendered, raw_bytes, raw) VALUES ('rides', \
+                     'lin_rides', 1, 'm1', 1, 'user', 'runner', 'd', 'd', \
+                     '{\"mode\":\"tool_result\",\"call_key\":\"a/b\"}', 0, 2, '{}')",
+                    [],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let version = |reference: &str| {
+            store
+                .read(reference, |tx| tx.session::<Value>())
+                .unwrap()
+                .unwrap()["history_version"]
+                .as_u64()
+                .unwrap()
+        };
+        let before = (version("rides"), version("plain"));
+        assert_eq!(store.raise_history_for_display_rules(2).unwrap(), 1);
+        assert_eq!(
+            version("rides"),
+            before.0 + 1,
+            "a cached page still shows the ride"
+        );
+        assert_eq!(
+            version("plain"),
+            before.1,
+            "nothing changed in this session's pages"
+        );
     }
 }
 
