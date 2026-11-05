@@ -238,8 +238,8 @@ fn replace_read_output(version: u64, entries: &[Entry]) -> View {
 }
 
 /// Each round trip to the provider logs one line with the session and how long the
-/// provider took: a ride asked before a step that wouldn't fit, and a notice of a write,
-/// each saying whether it was answered.
+/// provider took: a ride (`compaction.ride`, asking the provider for a fresh view before a
+/// step that wouldn't fit), and a notice of a write, each saying whether it was answered.
 #[tokio::test]
 async fn each_ride_and_notice_round_trip_logs_one_line() {
     let (lines, _guard) = crate::logging::tests::Lines::of(&[
