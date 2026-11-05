@@ -2271,10 +2271,11 @@ async fn real_pi_head_renders_its_compaction_view_and_writes_a_marker() {
     }
 
     // A head moved in from another Pi: a second Pi starts from a copy of this session's
-    // history (Pi's own `--fork`), which holds Pi's compaction entry from before, and gets
-    // a moved first view cutting through its newest entry, as `install-moved-view` leaves
-    // it. Its first turn renders from that view: the compaction entry and everything
-    // before the cut stay out of the request.
+    // history (Pi's own `--fork`), which holds Pi's compaction entry from before. Its moved
+    // first view, cutting through its newest entry, waits as a file in the moved-views
+    // folder, where the module's `install-moved-view` command puts a moved session's view
+    // for the runner to install at the first step. Its first turn renders from that view:
+    // the compaction entry and everything before the cut stay out of the request.
     let original = session_file(pi.root.path());
     let mut moved = start_real_pi_with(&f, &["--fork".into(), original.clone().into()]).await;
     let forked = std::fs::read_to_string(session_file(moved.root.path())).unwrap();
