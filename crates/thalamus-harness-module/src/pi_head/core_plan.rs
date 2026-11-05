@@ -102,11 +102,18 @@ impl HeadPlanSource for CorePlanSource {
 #[derive(Deserialize)]
 struct AttachReply {
     plan: Map<String, Value>,
-    scope: Value,
+    scope: AttachScope,
 }
 
-/// Core's reply: the plan `session.adopt` will carry, and the head's scope as subc
-/// serializes a scope selector, plus the session's `workdir`.
+/// The head's scope in core's reply: `selector` is the scope a route opened for the head
+/// names, as subc serializes it; `workdir` is the session's folder, which the runner takes
+/// from the Pi session itself.
+#[derive(Deserialize)]
+struct AttachScope {
+    selector: Value,
+}
+
+/// Core's reply: the plan `session.adopt` will carry, and the head's scope.
 fn decode(reply: &[u8]) -> Result<HeadPlan, Refusal> {
     let value: Value =
         serde_json::from_slice(reply).map_err(|_| unavailable("core's reply is not JSON"))?;
@@ -114,12 +121,9 @@ fn decode(reply: &[u8]) -> Result<HeadPlan, Refusal> {
         .get("result")
         .cloned()
         .ok_or_else(|| unavailable("core's reply has no result"))?;
-    let AttachReply { plan, mut scope } = serde_json::from_value(result)
+    let AttachReply { plan, scope } = serde_json::from_value(result)
         .map_err(|_| unavailable("core's reply has no plan or scope"))?;
-    if let Some(scope) = scope.as_object_mut() {
-        scope.remove("workdir");
-    }
-    let selector: ScopeSelector = serde_json::from_value(scope)
+    let selector: ScopeSelector = serde_json::from_value(scope.selector)
         .map_err(|_| unavailable("core's reply names no usable scope"))?;
     let epoch = selector
         .scope_epoch
@@ -166,8 +170,8 @@ mod tests {
             "agent_id": "agent_1",
             "plan": {"composition": {"providers": []}},
             "plan_identity": "abc",
-            "scope": {"owner": {"kind": "reserved", "module_id": "prefrontal-core"},
-                "ref": "head-scope", "scope_epoch": 3, "workdir": "/project"},
+            "scope": {"selector": {"owner": {"kind": "reserved", "module_id": "prefrontal-core"},
+                "ref": "head-scope", "scope_epoch": 3}, "workdir": "/project"},
         }});
         let plan = decode(&serde_json::to_vec(&reply).unwrap()).unwrap();
         assert_eq!(plan.plan["composition"], json!({"providers": []}));
@@ -184,7 +188,7 @@ mod tests {
     #[test]
     fn a_scope_without_an_epoch_is_refused() {
         let reply = json!({"result": {"plan": {}, "scope":
-            {"owner": "reserved:prefrontal-core", "ref": "head-scope"}}});
+            {"selector": {"owner": "reserved:prefrontal-core", "ref": "head-scope"}, "workdir": "/p"}}});
         let Err(refusal) = decode(&serde_json::to_vec(&reply).unwrap()) else {
             panic!("a scope without an epoch was accepted");
         };
