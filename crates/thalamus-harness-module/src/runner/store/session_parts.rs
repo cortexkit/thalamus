@@ -1,8 +1,9 @@
 //! A session record holds a few large members that change only when its plan does: the
 //! tool definitions and system text it froze, its plan's senders and tool selections, and
-//! the same members of a plan change waiting to apply. For a head they are almost all of
-//! the record's bytes (about 400 of 450 KB), yet nearly every operation on the session
-//! reads its record, and many write it back.
+//! the same members of a plan change waiting to apply. For a long-running session with a
+//! full plan (an agent's main session) they are almost all of the record's bytes (about
+//! 400 of 450 KB), yet nearly every operation on the session reads its record, and many
+//! write it back.
 //!
 //! So each such member is a [`Shared`] value. In memory it is reference-counted, so a copy
 //! of a record copies pointers. In the store it is kept once, under the SHA-256 of its
