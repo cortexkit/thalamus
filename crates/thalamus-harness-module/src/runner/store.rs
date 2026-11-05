@@ -98,8 +98,9 @@ pub(crate) const EVENT_LINEAGE_MIGRATIONS: &[cortexkit_store::Migration] =
 /// Three indexes the window storage's first version gained after some stores had
 /// already applied it. A store never reruns a version it recorded, so such a store
 /// lacked them, and every query naming one failed with "no such index". They are
-/// created here under their own chain, which an older build ignores, so its rollback
-/// still opens the store; `IF NOT EXISTS` leaves a store that has them unchanged.
+/// created here by a migration namespace of their own, with its own version numbers.
+/// A build that doesn't know a namespace ignores it, so the previous build still opens
+/// the store; `IF NOT EXISTS` leaves a store that has them unchanged.
 pub(crate) const ENTRY_INDEXES_NAMESPACE: &str = "runner_entry_indexes";
 pub(crate) const ENTRY_INDEXES_VERSION: u32 = 1;
 pub(crate) const ENTRY_INDEXES_MIGRATIONS: &[cortexkit_store::Migration] =
