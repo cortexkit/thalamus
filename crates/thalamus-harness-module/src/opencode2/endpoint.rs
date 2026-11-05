@@ -165,6 +165,9 @@ impl Endpoint {
         match path {
             SURFACE => {
                 let step = value["step"] == true;
+                // Each phase of a model request's answer is timed and logged once, however
+                // the answer returns, so a slow step shows which phase it waited on.
+                let mut phases = crate::logging::StepPhases::new(session, step);
                 // OpenCode stores a turn's prompt before it asks for the model request, so
                 // the session's new messages are brought in first: the runner then knows
                 // the request's run, and reads made while the request is in flight serve
@@ -174,6 +177,7 @@ impl Endpoint {
                         .bring_in(session)
                         .await
                         .map_err(|_| "shim_unavailable")?;
+                    phases.mark("bring_in");
                 }
                 // A plan change applies only at a run boundary: a model request is offered
                 // a pending change only when it is its run's first (or its run isn't
@@ -191,6 +195,7 @@ impl Endpoint {
                 };
                 let mut surface = surface.map_err(|_| "shim_unavailable")?;
                 surface["managed"] = json!(true);
+                phases.mark("surface");
                 // Before a model request (`step: true`), the session's compaction runs
                 // first: the request renders from the plan it answers, or is refused.
                 if step {
@@ -203,6 +208,7 @@ impl Endpoint {
                             "a model step was refused: its tool-result sends could not be recorded");
                         return Ok(json!({"managed": true, "refused": "tool_result_unrecorded"}));
                     }
+                    phases.mark("rides");
                     let digest = crate::runner::store::transcript::digest(
                         &json!({"system": surface["system_text"], "tools": surface["tools"]}),
                     );
@@ -233,11 +239,13 @@ impl Endpoint {
                             return Ok(json!({"managed": true, "refused": refusal.code}));
                         }
                     }
+                    phases.mark("compaction");
                     if let Some(refused) =
                         self.step_limits(reference, session, &mut surface).await?
                     {
                         return Ok(json!({"managed": true, "refused": refused}));
                     }
+                    phases.mark("limits");
                     // A session with no plan still carries every send its history put on
                     // a tool result: the plugin renders them from a rides-only plan.
                     if surface.get("plan").is_none() {

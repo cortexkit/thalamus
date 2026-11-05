@@ -1178,12 +1178,14 @@ impl Runner {
             })
             .flatten()
             .and_then(|view| crate::neutral::views::cut_through(&view).cloned());
+        let window_started = std::time::Instant::now();
         let (entries, window) = if reads {
             self.compaction_entries_as(&session_ref, &session, Read::Window(cut.as_deref()))
                 .await?
         } else {
             (Vec::new(), None)
         };
+        let window_ms = crate::logging::elapsed_ms(window_started);
         let compaction = self
             .compaction()
             .expect("checked by implements_compaction_for");
@@ -1205,11 +1207,17 @@ impl Runner {
         {
             return Ok(answer);
         }
+        // The window couldn't answer, so the whole transcript is read from the host: by
+        // far the slowest way to answer, so each one is logged with what it cost.
+        let whole_started = std::time::Instant::now();
         let rows = self
             .host_rows(&session_ref, &session, None)
             .await?
             .unwrap_or_default();
         let entries = self.map_rows(&session_ref, &session, &rows, None).await?;
+        tracing::info!(target: "compaction", session = %session_ref, method, window_ms,
+            whole_ms = crate::logging::elapsed_ms(whole_started), rows = rows.len(),
+            "a compaction call read the whole transcript: the window couldn't answer it");
         compaction
             .sessions
             .serve(&session_ref, &facts, method, params, &entries, None)

@@ -230,7 +230,7 @@ impl Endpoint {
                     )
                     .await;
             }
-            shim_v4::PI_STEP => return self.step(reference, &value).await,
+            shim_v4::PI_STEP => return self.step(reference, session, &value).await,
             // The extension refused a model request: the run ends with its reason.
             shim_v4::PI_STEP_REFUSED => {
                 let reason = value["reason"].as_str().ok_or("invalid_request")?;
@@ -313,7 +313,16 @@ impl Endpoint {
     /// (`ride_plan`) instead, when its history carries any. `per_request` says whether
     /// the extension must ask before each request: while the session compacts, carries
     /// rides, or names senders that may send with a tool result.
-    async fn step(&self, reference: &str, value: &Value) -> Result<Value, &'static str> {
+    async fn step(
+        &self,
+        reference: &str,
+        session: &str,
+        value: &Value,
+    ) -> Result<Value, &'static str> {
+        // Each phase of the answer is timed and logged once, however it returns, under
+        // Pi's own session id as the render line is. Pi hands its new entries over
+        // before it asks, so there is no bring-in phase here.
+        let mut phases = crate::logging::StepPhases::new(session, true);
         // A landing that can't be recorded refuses the request, which never goes out
         // without it.
         if let Err(error) = self.runner.land_request_rides(reference).await {
@@ -321,10 +330,12 @@ impl Endpoint {
                 "a model step was refused: its tool-result sends could not be recorded");
             return Ok(json!({"refused": "tool_result_unrecorded"}));
         }
+        phases.mark("rides");
         let mut answer = match self.compaction_step(reference, value).await? {
             Ok(answer) => answer,
             Err(refused) => return Ok(refused),
         };
+        phases.mark("compaction");
         if answer.get("plan").is_none() {
             match self.runner.request_ride_plan(reference) {
                 Ok(Some(rides)) => {

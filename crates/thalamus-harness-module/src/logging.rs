@@ -101,6 +101,71 @@ pub(crate) fn elapsed_ms(started: std::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// The phases of the module's answer to one model request (bringing in the host's new
+/// messages, the request's surface, the tool-result sends that land on it, the
+/// compaction step, the step limits), logged once when the answer returns, whichever
+/// way it returns, in one fixed shape beside `step render`: `step answer session=<id>
+/// elapsed_ms=<n> bring_in_ms=<n> surface_ms=<n> rides_ms=<n> compaction_ms=<n>
+/// limits_ms=<n>`. Each phase's time is what passed since the phase before it, and a
+/// phase the answer didn't reach reads `-`. Nothing is logged for an answer that isn't
+/// a model request's.
+pub(crate) struct StepPhases {
+    session: String,
+    step: bool,
+    started: std::time::Instant,
+    last: std::time::Instant,
+    phases: [Option<u64>; PHASES.len()],
+}
+
+/// The phases [`StepPhases`] times, in the order an answer reaches them.
+const PHASES: [&str; 5] = ["bring_in", "surface", "rides", "compaction", "limits"];
+
+/// A phase's milliseconds, or `-` for a phase the answer didn't reach.
+struct Ms(Option<u64>);
+
+impl std::fmt::Display for Ms {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(ms) => write!(f, "{ms}"),
+            None => f.write_str("-"),
+        }
+    }
+}
+
+impl StepPhases {
+    pub(crate) fn new(session: &str, step: bool) -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            session: session.to_owned(),
+            step,
+            started: now,
+            last: now,
+            phases: [None; PHASES.len()],
+        }
+    }
+
+    /// End the phase called `name`, one of [`PHASES`], now.
+    pub(crate) fn mark(&mut self, name: &str) {
+        if let Some(index) = PHASES.iter().position(|phase| *phase == name) {
+            self.phases[index] = Some(elapsed_ms(self.last));
+        }
+        self.last = std::time::Instant::now();
+    }
+}
+
+impl Drop for StepPhases {
+    fn drop(&mut self) {
+        if !self.step {
+            return;
+        }
+        let [bring_in, surface, rides, compaction, limits] = self.phases;
+        tracing::info!(target: "step_render", session = %self.session,
+            elapsed_ms = elapsed_ms(self.started), bring_in_ms = %Ms(bring_in),
+            surface_ms = %Ms(surface), rides_ms = %Ms(rides),
+            compaction_ms = %Ms(compaction), limits_ms = %Ms(limits), "step answer");
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::BTreeMap;
@@ -203,5 +268,38 @@ pub(crate) mod tests {
         broken["wait_ms"] = serde_json::json!("soon");
         assert_eq!(super::step_render("ses_1", &broken), Err("invalid_request"));
         assert_eq!(lines.taken(), [], "a malformed report logs nothing");
+    }
+
+    /// A model request's answer logs its phases once when it returns, the phases it
+    /// didn't reach as `-`, and an answer that isn't a model request's logs nothing.
+    #[test]
+    fn a_step_answer_logs_its_phases_once_when_it_returns() {
+        let (lines, _guard) = Lines::of(&["step answer"]);
+        {
+            let mut phases = super::StepPhases::new("ses_1", true);
+            phases.mark("bring_in");
+            phases.mark("surface");
+            // The answer returns here, as a refused step does, before its later phases.
+        }
+        let logged = lines.taken();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert_eq!(logged[0].target, "step_render");
+        let fields = &logged[0].fields;
+        assert_eq!(fields["session"], "ses_1");
+        for reached in ["elapsed_ms", "bring_in_ms", "surface_ms"] {
+            assert!(
+                fields[reached].parse::<u64>().is_ok(),
+                "{reached}: {fields:?}"
+            );
+        }
+        for missed in ["rides_ms", "compaction_ms", "limits_ms"] {
+            assert_eq!(fields[missed], "-", "{missed}: {fields:?}");
+        }
+        drop(super::StepPhases::new("ses_1", false));
+        assert_eq!(
+            lines.taken(),
+            [],
+            "an answer that isn't a model request's logs nothing"
+        );
     }
 }

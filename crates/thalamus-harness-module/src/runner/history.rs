@@ -357,8 +357,10 @@ impl Runner {
             }
             _ => display::opencode_aisdk(&entry.message, limits),
         };
-        // A reply is already cleaned of the tag its model echoed where the session
-        // renders tags: the served body is (`harness_content::served_message`).
+        // In a session whose requests show the model a number before each message part,
+        // a model sometimes starts its reply by echoing one. The served body already has
+        // that number removed (`harness_content::served_message`), so the row needs no
+        // cleaning here.
         let mut row =
             projected.map_err(|_| Refusal::transient("host display projection unavailable"))?;
         if role == "user" {
@@ -373,7 +375,7 @@ impl Runner {
         if super::declares_group(&session.harness, groups::NOTICES) {
             row.notices = self.notices_on(reference, session, entry.ordinal, &entry.message)?;
         }
-        // Only the replies a run's model wrote carry that run's rich UI stamp.
+        // Only a run's own assistant replies carry that run's `rich_ui` value.
         if role == "assistant" {
             if let Some(run) = &entry.run {
                 row.rich_ui = self
