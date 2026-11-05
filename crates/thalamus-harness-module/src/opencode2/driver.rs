@@ -6,6 +6,10 @@
 //! pass. Events missed while the stream was down are covered by a pass over every session
 //! when it reconnects.
 //!
+//! Only an event that can change the rows the runner takes in starts a pass ([`effect`]):
+//! a reply's streamed text doesn't, since the reply is handed over only once its step
+//! ends. When passes run, and how a failing pass backs off, is [`schedule`]'s.
+//!
 //! The same stream carries a reply's text while the model writes it. The driver passes it
 //! on as live display frames under the reply's message id ([`live`]), so readers see the
 //! words before the message is stored; the stored message then replaces them.
@@ -14,10 +18,12 @@ use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
 use crate::runner::store::entry_codec::opencode2::model_role;
 use crate::runner::Runner;
 use http_body_util::BodyExt;
+use schedule::{Activity, Failure, Note, Schedule};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::Notify;
+
+mod schedule;
 
 /// Messages per page read from the server, and per batch handed to the runner.
 const PAGE: u32 = 100;
@@ -26,8 +32,11 @@ const PAGE: u32 = 100;
 /// few messages; a later page asks for [`PAGE`].
 const FIRST_PAGE: u32 = 8;
 const BATCH: usize = 500;
-/// How soon a session still running is looked at again.
-const BUSY_RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The reason a session's running turn ends with when the driver can't take in the
+/// session's messages: the one the runner already gives a transcript it can't read
+/// (`window_ingest`), so the run ends `error`, class `runner`, as a refused step does.
+pub(crate) const STUCK_REASON: &str = "transcript_unreadable";
 
 /// Per session, for tests: how many passes reported to the runner, and how many messages
 /// passes read from the server.
@@ -35,15 +44,25 @@ const BUSY_RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
 pub(crate) static PASS_COUNTS: std::sync::LazyLock<Mutex<HashMap<String, (u64, u64)>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Per session, for tests: how many passes the driver started by itself (an event or its
+/// schedule, not a caller), and the type of every event the stream delivered for it.
+#[cfg(test)]
+pub(crate) static DRIVER_PASSES: std::sync::LazyLock<Mutex<HashMap<String, u64>>> =
+    std::sync::LazyLock::new(Default::default);
+#[cfg(test)]
+pub(crate) static EVENT_TYPES: std::sync::LazyLock<
+    Mutex<HashMap<String, std::collections::BTreeMap<String, u64>>>,
+> = std::sync::LazyLock::new(Default::default);
+
 pub struct Driver {
     host: Arc<Opencode2Host>,
     runner: Weak<Runner>,
-    /// One wake-up per session; a wake-up while a pass runs makes exactly one more pass.
-    wakes: Mutex<HashMap<String, Arc<Notify>>>,
+    /// Each session's pass schedule: when the driver reads it next, and its failed passes.
+    schedules: Mutex<HashMap<String, Arc<Schedule>>>,
     /// One pass at a time per session, whether a wake-up or a caller started it.
     passes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Per session, the queue of live frames its task hands the runner in order.
-    live: Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<Value>>>,
+    /// Per session, the queue of live events its task turns into frames for the runner.
+    live: Mutex<HashMap<String, Arc<live::Queue>>>,
     /// Per session, the rows newer than the newest stored message that the last pass
     /// handed the runner, each with a hash of its contents. OpenCode keeps rows the
     /// runner never stores (an `idle` row, an agent or model switch), and they stay
@@ -58,7 +77,7 @@ impl Driver {
         let driver = Arc::new(Self {
             host,
             runner,
-            wakes: Mutex::new(HashMap::new()),
+            schedules: Mutex::new(HashMap::new()),
             passes: Mutex::new(HashMap::new()),
             handed: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
@@ -67,62 +86,109 @@ impl Driver {
         driver
     }
 
-    /// Schedule a pass over `native`'s messages.
-    pub fn wake(self: &Arc<Self>, native: &str) {
-        let mut wakes = self.wakes.lock().unwrap();
-        if let Some(notify) = wakes.get(native) {
-            notify.notify_one();
-            return;
-        }
-        let notify = Arc::new(Notify::new());
-        notify.notify_one();
-        wakes.insert(native.to_owned(), notify.clone());
-        let driver = Arc::downgrade(self);
-        let native = native.to_owned();
-        tokio::spawn(async move {
-            loop {
-                notify.notified().await;
-                let Some(driver) = driver.upgrade() else {
-                    return;
-                };
-                match driver.pass(&native, false).await {
-                    // While the session runs, look again shortly: the server reports a
-                    // session idle a little after its last event, and the run ends only
-                    // once it is idle.
-                    Ok(true) => {
-                        drop(driver);
-                        tokio::time::sleep(BUSY_RECHECK).await;
-                        notify.notify_one();
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::warn!(target: "opencode2", session = %native, %error, "reading a session's new messages failed; the next change retries");
-                    }
-                }
-            }
-        });
+    /// `native`'s schedule, made when the session first needs one.
+    fn schedule(&self, native: &str) -> Arc<Schedule> {
+        self.schedules
+            .lock()
+            .unwrap()
+            .entry(native.to_owned())
+            .or_default()
+            .clone()
     }
 
-    /// Pass `event`, one the server published for hosted session `native`, to that
-    /// session's live task, which turns the reply events among them into live frames.
-    fn live(self: &Arc<Self>, native: &str, event: &Value) {
-        if !live::relevant(event) {
+    /// Schedule a pass over `native`'s messages, starting the session's task the first
+    /// time.
+    pub fn wake(self: &Arc<Self>, native: &str) {
+        let schedule = self.schedule(native);
+        if !schedule.changed() {
             return;
         }
-        let mut queues = self.live.lock().unwrap();
-        if let Some(queue) = queues.get(native) {
-            if queue.send(event.clone()).is_ok() {
-                return;
+        let driver = Arc::downgrade(self);
+        let native = native.to_owned();
+        tokio::spawn(schedule::run(schedule, move || {
+            let driver = driver.clone();
+            let native = native.clone();
+            async move {
+                let driver = driver.upgrade()?;
+                #[cfg(test)]
+                {
+                    *DRIVER_PASSES
+                        .lock()
+                        .unwrap()
+                        .entry(native.clone())
+                        .or_default() += 1;
+                }
+                let outcome = driver.pass(&native, false).await;
+                driver.note(&native, &outcome);
+                Some(outcome)
             }
+        }));
+    }
+
+    /// Take `event`, one the server published for hosted session `native`: schedule a
+    /// pass when it can change what the runner holds, and pass the reply events among
+    /// them to the session's live task, which turns them into live frames.
+    fn event(self: &Arc<Self>, native: &str, event: &Value) {
+        let kind = event["type"].as_str().unwrap_or_default();
+        #[cfg(test)]
+        {
+            *EVENT_TYPES
+                .lock()
+                .unwrap()
+                .entry(native.to_owned())
+                .or_default()
+                .entry(kind.to_owned())
+                .or_default() += 1;
         }
-        let (queue, events) = tokio::sync::mpsc::unbounded_channel();
-        let _ = queue.send(event.clone());
-        queues.insert(native.to_owned(), queue);
-        tokio::spawn(live::follow(
-            Arc::downgrade(self),
-            native.to_owned(),
-            events,
-        ));
+        match kind {
+            "session.execution.succeeded"
+            | "session.execution.failed"
+            | "session.execution.interrupted" => self
+                .schedule(native)
+                .execution_ended(tokio::time::Instant::now()),
+            "session.execution.started" => self.schedule(native).execution_started(),
+            _ => {}
+        }
+        if effect::of(kind) == effect::Effect::Pass {
+            self.wake(native);
+        }
+        if live::relevant(event) {
+            self.live(native, event);
+        }
+    }
+
+    /// Queue `event` for `native`'s live task, starting the task with the session's first
+    /// live event.
+    fn live(self: &Arc<Self>, native: &str, event: &Value) {
+        let queue = {
+            let mut queues = self.live.lock().unwrap();
+            if let Some(queue) = queues.get(native) {
+                queue.clone()
+            } else {
+                let queue = Arc::new(live::Queue::default());
+                queues.insert(native.to_owned(), queue.clone());
+                tokio::spawn(live::follow(
+                    Arc::downgrade(self),
+                    native.to_owned(),
+                    queue.clone(),
+                ));
+                queue
+            }
+        };
+        queue.push(live::slim(event));
+    }
+
+    /// Drop everything the driver keeps for `native`, which is no longer hosted here: its
+    /// schedule and live task end, and what it remembered of the last pass goes.
+    pub(crate) fn forget(&self, native: &str) {
+        if let Some(schedule) = self.schedules.lock().unwrap().remove(native) {
+            schedule.close();
+        }
+        if let Some(queue) = self.live.lock().unwrap().remove(native) {
+            queue.close();
+        }
+        self.passes.lock().unwrap().remove(native);
+        self.handed.lock().unwrap().remove(native);
     }
 
     /// Bring `native`'s new finished messages in now, so what the runner stores is
@@ -130,14 +196,64 @@ impl Driver {
     /// doesn't hold, nothing else is done: the runner's own state is already current,
     /// and the driver's own passes look after a running session.
     pub(crate) async fn bring_in(&self, native: &str) -> Result<(), crate::Error> {
-        self.pass(native, true).await.map(|_| ())
+        // The pass is awaited here directly, not through another async layer: a caller's
+        // pass runs on the caller's stack, and each layer would keep its own copy of the
+        // pass's (large) future there in a debug build.
+        let outcome = self.pass(native, true).await;
+        self.note(native, &outcome);
+        outcome
+            .map(drop)
+            .map_err(|failure| failure.to_string().into())
+    }
+
+    /// Record a pass's `outcome` in the session's failures. A session whose passes keep
+    /// failing the same way at ingest is stuck: that is logged once, and its running turn
+    /// ends as one whose transcript the runner can't read ([`hold_up_run`]); a later pass
+    /// that succeeds lifts that again.
+    fn note(&self, native: &str, outcome: &Result<Activity, Failure>) {
+        let Some((_, reference)) = self.host.hosted(native) else {
+            return;
+        };
+        let note = self
+            .schedule(native)
+            .failures
+            .lock()
+            .unwrap()
+            .note(outcome, tokio::time::Instant::now());
+        let runner = self.runner.upgrade();
+        match (note, outcome) {
+            (Note::Recovered, _) => {
+                tracing::info!(target: "opencode2", session = %native, reference = %reference, "the session's messages are taken in again");
+                if let Some(runner) = runner {
+                    release_run(&runner, &reference);
+                }
+            }
+            (Note::Failed, Err(failure)) => {
+                tracing::warn!(target: "opencode2", session = %native, %failure, "reading a session's new messages failed; the next pass waits a moment");
+            }
+            (Note::Stuck { first }, Err(failure)) => {
+                if first {
+                    let at = match failure {
+                        Failure::Ingest { at, .. } => at.as_deref(),
+                        Failure::Read(_) => None,
+                    };
+                    tracing::error!(target: "opencode2", session = %native, reference = %reference,
+                        message = at.unwrap_or("none"), %failure,
+                        "the session's messages can't be taken in; its running turn ends, and the driver keeps retrying");
+                }
+                if let Some(runner) = runner {
+                    hold_up_run(&runner, &reference);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Bring `native`'s new finished messages in. Answers whether the session is still
     /// running. With `quiet`, a pass that finds nothing new and nothing removed stops
     /// there, without reporting to the runner or asking whether the session runs (and
-    /// answers `false`).
-    async fn pass(&self, native: &str, quiet: bool) -> Result<bool, crate::Error> {
+    /// answers [`Activity::Unknown`]).
+    async fn pass(&self, native: &str, quiet: bool) -> Result<Activity, Failure> {
         let lock = self
             .passes
             .lock()
@@ -147,20 +263,26 @@ impl Driver {
             .clone();
         let _pass = lock.lock().await;
         let Some(runner) = self.runner.upgrade() else {
-            return Ok(false);
+            return Ok(Activity::Idle);
         };
         let Some((_, reference)) = self.host.hosted(native) else {
-            return Ok(false);
+            return Ok(Activity::Idle);
         };
         let Some(client) = self.host.running_client().await else {
-            return Ok(false);
+            return Ok(Activity::Idle);
         };
+        let read = |error: thalamus_harness_opencode::runner::RunnerError| {
+            Failure::Read(error.to_string())
+        };
+        let stored = |detail: String| Failure::Ingest { detail, at: None };
         let record = runner
             .session(&reference)
-            .map_err(|refusal| format!("{refusal:?}"))?
-            .ok_or("session_missing")?;
+            .map_err(|refusal| stored(format!("{refusal:?}")))?
+            .ok_or_else(|| stored("session_missing".into()))?;
         // Newest first, back to the newest message the runner holds.
-        let newest_held = runner.newest_stored_mid(&reference)?;
+        let newest_held = runner
+            .newest_stored_mid(&reference)
+            .map_err(|error| stored(error.to_string()))?;
         let mut fresh = Vec::new();
         let mut survivor = None;
         let mut cursor: Option<String> = None;
@@ -169,7 +291,7 @@ impl Driver {
             let (rows, cursors) = client
                 .messages(native, "desc", cursor.as_deref(), size)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(read)?;
             #[cfg(test)]
             {
                 PASS_COUNTS
@@ -180,8 +302,13 @@ impl Driver {
                     .1 += rows.len() as u64;
             }
             for row in rows {
-                let id = row["id"].as_str().ok_or("message without an id")?;
-                if runner.message_stored(&reference, id)? {
+                let id = row["id"]
+                    .as_str()
+                    .ok_or_else(|| stored("message without an id".into()))?;
+                if runner
+                    .message_stored(&reference, id)
+                    .map_err(|error| stored(error.to_string()))?
+                {
                     survivor = Some(id.to_owned());
                     break 'pages;
                 }
@@ -193,14 +320,33 @@ impl Driver {
             }
         }
         fresh.reverse();
-        let removed = newest_held.is_some() && survivor != newest_held;
+        // OpenCode removes a session's newest messages when a person undoes turns, and
+        // then the first stored message met walking the server's list isn't the newest
+        // one the runner stored (or none is met at all). A message the runner stored in
+        // another order than the server lists it looks the same with nothing removed, so
+        // only the runner's newest message being gone from the server proves an undo.
+        let removed = match &newest_held {
+            Some(newest) if survivor.as_ref() != Some(newest) => {
+                let gone = client
+                    .message(native, newest)
+                    .await
+                    .map_err(read)?
+                    .is_none();
+                if !gone {
+                    tracing::info!(target: "opencode2", session = %native, newest = %newest, survivor = ?survivor,
+                        "the server lists the runner's messages in another order; nothing was removed");
+                }
+                gone
+            }
+            _ => false,
+        };
         let hashes: HashMap<String, u64> = fresh
             .iter()
             .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row_hash(row))))
             .collect();
         let unchanged = self.handed.lock().unwrap().get(native) == Some(&hashes);
         if quiet && unchanged && !removed {
-            return Ok(false);
+            return Ok(Activity::Unknown);
         }
         #[cfg(test)]
         {
@@ -212,9 +358,7 @@ impl Driver {
                 .0 += 1;
         }
         let mut lineage = record.lineage;
-        // OpenCode removes a session's newest messages when a person undoes turns. The
-        // newest message the server still has that the runner stored isn't the newest
-        // one the runner stored, or none survived: the runner keeps only the survivors.
+        // The runner keeps only the messages that survived the undo.
         if removed {
             let survivors: Vec<Value> = match &survivor {
                 Some(id) => {
@@ -222,11 +366,14 @@ impl Driver {
                         .host
                         .finished_messages(native)
                         .await
-                        .map_err(|error| format!("{error:?}"))?;
+                        .map_err(|error| Failure::Read(format!("{error:?}")))?;
                     let through = rows
                         .iter()
                         .position(|row| row["id"].as_str() == Some(id.as_str()))
-                        .ok_or("the surviving message is missing from the transcript")?;
+                        .ok_or_else(|| Failure::Ingest {
+                            detail: "the surviving message is missing from the transcript".into(),
+                            at: Some(id.clone()),
+                        })?;
                     rows.into_iter()
                         .take(through + 1)
                         .filter(|row| model_role(row).is_some())
@@ -235,18 +382,32 @@ impl Driver {
                 None => Vec::new(),
             };
             tracing::info!(target: "opencode2", session = %native, survivors = survivors.len(), "messages the runner held were removed; keeping the survivors on a new history line");
-            runner.keep_surviving_history(&reference, survivors).await?;
+            runner
+                .keep_surviving_history(&reference, survivors)
+                .await
+                .map_err(|error| Failure::Ingest {
+                    detail: error.to_string(),
+                    at: survivor.clone(),
+                })?;
             lineage = runner
                 .session(&reference)
-                .map_err(|refusal| format!("{refusal:?}"))?
-                .ok_or("session_missing")?
+                .map_err(|refusal| stored(format!("{refusal:?}")))?
+                .ok_or_else(|| stored("session_missing".into()))?
                 .lineage;
         }
+        let oldest = fresh
+            .first()
+            .and_then(|row| row["id"].as_str())
+            .map(str::to_owned);
         let host = self.host.clone();
         ingest(&runner, &reference, &lineage, fresh, |id, mid| {
             host.land(id, mid)
         })
-        .await?;
+        .await
+        .map_err(|error| Failure::Ingest {
+            detail: error.to_string(),
+            at: oldest,
+        })?;
         self.handed
             .lock()
             .unwrap()
@@ -255,7 +416,32 @@ impl Driver {
             // The provider hears of the removal even when nothing new was written.
             runner.compaction_wrote(&reference);
         }
-        Ok(client.active(native).await.unwrap_or(false))
+        Ok(match client.active(native).await {
+            Ok(true) => Activity::Busy,
+            Ok(false) => Activity::Idle,
+            Err(_) => Activity::Unknown,
+        })
+    }
+}
+
+/// End `reference`'s running turn as one whose transcript the runner can't read: its
+/// active run (or its newest pending one) ends `error`, class `runner`, with
+/// [`STUCK_REASON`], once the host stops without an answer, as a refused step does. A
+/// refusal already recorded for the session (a compaction refusal, say) is kept.
+pub(crate) fn hold_up_run(runner: &Runner, reference: &str) {
+    if runner.step_refusal(reference).is_none() {
+        runner.refuse_step(reference, STUCK_REASON);
+    }
+}
+
+/// Lift what [`hold_up_run`] recorded, once the session's messages are taken in again: a
+/// turn that goes on ends as its own messages say.
+pub(crate) fn release_run(runner: &Runner, reference: &str) {
+    if runner
+        .step_refusal(reference)
+        .is_some_and(|refusal| refusal.reason == STUCK_REASON)
+    {
+        runner.set_step_refusal(reference, None);
     }
 }
 
@@ -356,8 +542,9 @@ fn event_session(event: &Value) -> Option<&str> {
         .or_else(|| event["sessionID"].as_str())
 }
 
-/// Follow the running server's event stream for as long as the driver lives, waking the
-/// session each event names. On every (re)connect, every hosted session gets a pass.
+/// Follow the running server's event stream for as long as the driver lives, handing each
+/// event to the session it names. Once the stream connects (again), every hosted session
+/// gets a pass, which covers the events missed meanwhile.
 async fn follow(driver: Weak<Driver>) {
     loop {
         let Some(current) = driver.upgrade() else {
@@ -368,15 +555,15 @@ async fn follow(driver: Weak<Driver>) {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             continue;
         };
-        let stream = client.events().await;
+        let Ok(mut body) = client.events().await else {
+            drop(current);
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            continue;
+        };
         for (_, _, native) in current.host.hosted_sessions() {
             current.wake(&native);
         }
         drop(current);
-        let Ok(mut body) = stream else {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            continue;
-        };
         let mut pending = Vec::new();
         while let Some(Ok(frame)) = body.frame().await {
             let Some(bytes) = frame.data_ref() else {
@@ -398,8 +585,7 @@ async fn follow(driver: Weak<Driver>) {
                     return;
                 };
                 if current.host.hosted(session).is_some() {
-                    current.wake(session);
-                    current.live(session, &event);
+                    current.event(session, &event);
                 }
             }
         }
@@ -407,12 +593,220 @@ async fn follow(driver: Weak<Driver>) {
     }
 }
 
+/// Which of OpenCode 2's session events can change what the runner takes in, by type.
+/// Read from OpenCode 2.2.3's `@opencode/schema` (`session-event.ts` `Definitions` and
+/// `session-status-event.ts`) and from how its core stores each one
+/// (`session/message-updater.ts` and the session projector): an event that adds,
+/// completes, updates or removes a message row, changes the inbox, or ends an execution
+/// starts a pass. A type not listed here starts one too, so an event a later OpenCode adds
+/// costs a pass rather than a missed change; the real-server tests check that every type
+/// a turn publishes is listed.
+pub(crate) mod effect {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Effect {
+        /// A pass follows shortly.
+        Pass,
+        /// It streams or shapes the reply still being written, which a pass hands over only
+        /// once its step ends: it feeds the live lane alone.
+        Stream,
+        /// It changes nothing a pass reads (the session's title, its usage, its execution
+        /// starting).
+        Nothing,
+    }
+
+    /// Events about the reply being written. `session.step.started` adds the reply's row,
+    /// unfinished; when the step before it never ended, it also marks that one finished,
+    /// which the pass after the execution's end (or the safety pass) then hands over.
+    pub(crate) const STREAM: &[&str] = &[
+        "session.step.started",
+        "session.step.streamed",
+        "session.text.started",
+        "session.text.delta",
+        "session.text.ended",
+        "session.reasoning.started",
+        "session.reasoning.delta",
+        "session.reasoning.ended",
+        "session.tool.input.started",
+        "session.tool.input.delta",
+        "session.tool.input.ended",
+        "session.tool.called",
+        "session.tool.progress",
+        "session.retry.scheduled",
+        "session.compaction.delta",
+    ];
+
+    /// Events that touch no message row and no inbox item.
+    pub(crate) const NOTHING: &[&str] = &[
+        "session.created",
+        "session.viewed",
+        "session.archived",
+        "session.unarchived",
+        "session.renamed",
+        "session.metadata.updated",
+        "session.permissions",
+        "session.deleted",
+        "session.usage.recorded",
+        "session.usage.updated",
+        "session.execution.started",
+    ];
+
+    /// Events that change the rows the runner takes in, the inbox, or whether the session
+    /// runs.
+    pub(crate) const PASS: &[&str] = &[
+        "session.step.ended",
+        "session.step.failed",
+        "session.tool.success",
+        "session.tool.failed",
+        "session.message.content.updated",
+        "session.inbox.enqueued",
+        "session.inbox.delivered",
+        "session.inbox.cancelled",
+        "session.inbox.delivery.changed",
+        "session.execution.succeeded",
+        "session.execution.failed",
+        "session.execution.interrupted",
+        "session.revert.staged",
+        "session.revert.cleared",
+        "session.revert.committed",
+        "session.agent.selected",
+        "session.model.selected",
+        "session.moved",
+        "session.forked",
+        "session.instructions.updated",
+        "session.synthetic",
+        "session.skill.activated",
+        "session.shell.started",
+        "session.shell.ended",
+        "session.compaction.started",
+        "session.compaction.ended",
+        "session.compaction.failed",
+        "session.status",
+        "session.idle",
+    ];
+
+    pub(crate) fn of(kind: &str) -> Effect {
+        if STREAM.contains(&kind) {
+            Effect::Stream
+        } else if NOTHING.contains(&kind) {
+            Effect::Nothing
+        } else {
+            if !PASS.contains(&kind) {
+                tracing::debug!(target: "opencode2", kind, "an event type the driver doesn't list starts a pass");
+            }
+            Effect::Pass
+        }
+    }
+
+    /// Whether the driver lists `kind`.
+    #[cfg(test)]
+    pub(crate) fn known(kind: &str) -> bool {
+        [STREAM, NOTHING, PASS]
+            .iter()
+            .any(|list| list.contains(&kind))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Every session event OpenCode 2.2.3 defines is listed exactly once, and only
+        /// the reply's own streaming and bookkeeping events start no pass.
+        #[test]
+        fn every_opencode_2_2_3_session_event_is_listed_once() {
+            // `SessionEvent.Definitions`, its durable-only `usage.recorded` and
+            // `message.content.updated`, and `SessionStatusEvent.Definitions`.
+            let defined = [
+                "session.created",
+                "session.agent.selected",
+                "session.model.selected",
+                "session.moved",
+                "session.renamed",
+                "session.metadata.updated",
+                "session.permissions",
+                "session.viewed",
+                "session.archived",
+                "session.unarchived",
+                "session.usage.updated",
+                "session.deleted",
+                "session.forked",
+                "session.inbox.delivered",
+                "session.inbox.enqueued",
+                "session.inbox.cancelled",
+                "session.inbox.delivery.changed",
+                "session.execution.started",
+                "session.execution.succeeded",
+                "session.execution.failed",
+                "session.execution.interrupted",
+                "session.instructions.updated",
+                "session.synthetic",
+                "session.skill.activated",
+                "session.shell.started",
+                "session.shell.ended",
+                "session.step.started",
+                "session.step.streamed",
+                "session.step.ended",
+                "session.step.failed",
+                "session.text.started",
+                "session.text.delta",
+                "session.text.ended",
+                "session.reasoning.started",
+                "session.reasoning.delta",
+                "session.reasoning.ended",
+                "session.tool.input.started",
+                "session.tool.input.delta",
+                "session.tool.input.ended",
+                "session.tool.called",
+                "session.tool.progress",
+                "session.tool.success",
+                "session.tool.failed",
+                "session.retry.scheduled",
+                "session.compaction.started",
+                "session.compaction.delta",
+                "session.compaction.ended",
+                "session.compaction.failed",
+                "session.revert.staged",
+                "session.revert.cleared",
+                "session.revert.committed",
+                "session.usage.recorded",
+                "session.message.content.updated",
+                "session.status",
+                "session.idle",
+            ];
+            let listed: Vec<&str> = [STREAM, NOTHING, PASS].concat();
+            let mut sorted = listed.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(sorted.len(), listed.len(), "a type is listed twice");
+            let mut expected = defined.to_vec();
+            expected.sort_unstable();
+            assert_eq!(sorted, expected);
+            for kind in [
+                "session.text.delta",
+                "session.reasoning.delta",
+                "session.step.started",
+            ] {
+                assert_eq!(of(kind), Effect::Stream, "{kind}");
+            }
+            for kind in [
+                "session.step.ended",
+                "session.execution.succeeded",
+                "session.inbox.delivered",
+                "session.revert.committed",
+                "session.a.later.one",
+            ] {
+                assert_eq!(of(kind), Effect::Pass, "{kind}");
+            }
+        }
+    }
+}
+
 /// A reply's live text, from the server's event stream to the runner's live frames.
 mod live {
     use super::Driver;
     use serde_json::{json, Value};
-    use std::collections::HashMap;
-    use std::sync::Weak;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Arc, Mutex, Weak};
+    use tokio::sync::Notify;
 
     /// The event types that start a reply, add a content item to it or stream its text.
     const TYPES: &[&str] = &[
@@ -431,6 +825,91 @@ mod live {
             .is_some_and(|kind| TYPES.contains(&kind))
     }
 
+    /// The members of `event` the live lane reads. A content replacement carries the
+    /// reply's whole content, which the lane never needs.
+    pub(super) fn slim(event: &Value) -> Value {
+        let data = &event["data"];
+        let kept: serde_json::Map<String, Value> = ["assistantMessageID", "ordinal", "delta"]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), data.get(key)?.clone())))
+            .collect();
+        json!({"type": event["type"], "data": kept})
+    }
+
+    /// How many bytes of streamed text a session's queue holds while its task waits on
+    /// the runner.
+    pub(super) const QUEUE_BYTES: usize = 1 << 20;
+
+    /// One session's live events, waiting for its task. A reply's streamed fragments
+    /// queue up to [`QUEUE_BYTES`] of text; past that they are dropped, and the next
+    /// frames the runner takes carry a display gap, so readers know words are missing
+    /// until the stored message replaces them. The events that place fragments (a
+    /// reply's start, each content item's start, a content replacement) are never
+    /// dropped: they are a few per step, and without them later fragments would land in
+    /// the wrong part, and a reply's `message_started` would never go out.
+    #[derive(Default)]
+    pub(super) struct Queue {
+        waiting: Mutex<Waiting>,
+        ready: Notify,
+    }
+
+    #[derive(Default)]
+    struct Waiting {
+        events: VecDeque<Value>,
+        /// Bytes of streamed text in `events`.
+        bytes: usize,
+        /// Fragments were dropped since the task last took the queue.
+        gap: bool,
+        closed: bool,
+    }
+
+    impl Queue {
+        pub(super) fn push(&self, event: Value) {
+            let mut waiting = self.waiting.lock().unwrap();
+            if waiting.closed {
+                return;
+            }
+            if let Some(delta) = event["data"]["delta"].as_str() {
+                if waiting.bytes + delta.len() > QUEUE_BYTES {
+                    waiting.gap = true;
+                    return;
+                }
+                waiting.bytes += delta.len();
+            }
+            waiting.events.push_back(event);
+            drop(waiting);
+            self.ready.notify_one();
+        }
+
+        /// Everything queued, and whether fragments were dropped since the last take;
+        /// `None` once the queue is closed.
+        pub(super) async fn take(&self) -> Option<(Vec<Value>, bool)> {
+            loop {
+                {
+                    let mut waiting = self.waiting.lock().unwrap();
+                    if waiting.closed {
+                        return None;
+                    }
+                    if !waiting.events.is_empty() || waiting.gap {
+                        waiting.bytes = 0;
+                        let gap = std::mem::take(&mut waiting.gap);
+                        return Some((waiting.events.drain(..).collect(), gap));
+                    }
+                }
+                self.ready.notified().await;
+            }
+        }
+
+        /// End the queue: its task stops, and what it held goes.
+        pub(super) fn close(&self) {
+            let mut waiting = self.waiting.lock().unwrap();
+            waiting.closed = true;
+            waiting.events.clear();
+            drop(waiting);
+            self.ready.notify_one();
+        }
+    }
+
     /// Where a reply's streamed fragments sit in its content. OpenCode 2 adds one content
     /// item per text, reasoning or tool-input start, in the order they start, and numbers
     /// text and reasoning fragments each from 0 within the reply. A stored row's parts are
@@ -443,9 +922,10 @@ mod live {
         reasoning: HashMap<u64, u32>,
     }
 
-    /// The live frames `event` makes, given the replies whose start this stream saw. A
+    /// The live frames `event` makes, given the reply whose start this stream saw. A
     /// reply whose step started before the stream connected has no known positions, so
-    /// its text isn't streamed: readers get it once it's stored.
+    /// its text isn't streamed: readers get it once it's stored. A session writes one
+    /// reply at a time, so a reply's start forgets the ones before it.
     pub(super) fn frames(replies: &mut HashMap<String, Reply>, event: &Value) -> Vec<Value> {
         let data = &event["data"];
         let Some(mid) = data["assistantMessageID"].as_str() else {
@@ -454,6 +934,7 @@ mod live {
         let ordinal = data["ordinal"].as_u64();
         match event["type"].as_str().unwrap_or_default() {
             "session.step.started" => {
+                replies.clear();
                 replies.insert(mid.to_owned(), Reply::default());
                 vec![json!({"kind": "control", "role": "assistant",
                     "event": {"type": "message_started", "mid": mid, "unless_stored": true}})]
@@ -501,19 +982,15 @@ mod live {
     }
 
     /// Turn `native`'s events into live frames and hand them to the runner in order, as
-    /// many at once as have arrived.
-    pub(super) async fn follow(
-        driver: Weak<Driver>,
-        native: String,
-        mut events: tokio::sync::mpsc::UnboundedReceiver<Value>,
-    ) {
+    /// many at once as have arrived, with a display gap when streamed text was dropped.
+    pub(super) async fn follow(driver: Weak<Driver>, native: String, queue: Arc<Queue>) {
         let mut replies: HashMap<String, Reply> = HashMap::new();
-        while let Some(event) = events.recv().await {
-            let mut batch = frames(&mut replies, &event);
-            while let Ok(event) = events.try_recv() {
-                batch.extend(frames(&mut replies, &event));
-            }
-            if batch.is_empty() {
+        while let Some((events, gap)) = queue.take().await {
+            let batch: Vec<Value> = events
+                .iter()
+                .flat_map(|event| frames(&mut replies, event))
+                .collect();
+            if batch.is_empty() && !gap {
                 continue;
             }
             let Some(driver) = driver.upgrade() else {
@@ -525,7 +1002,7 @@ mod live {
                 continue;
             };
             drop(driver);
-            let batch = crate::bridge::shim_v4::EventBatch { batch, gap: false };
+            let batch = crate::bridge::shim_v4::EventBatch { batch, gap };
             if let Err(error) = runner.ingest_events(&reference, batch).await {
                 tracing::debug!(target: "opencode2", session = %native, error, "live frames were not taken");
             }
@@ -608,6 +1085,77 @@ mod live {
             );
             assert!(frames(&mut replies, &event("session.text.delta", delta)).is_empty());
         }
+
+        /// Streamed text past the queue's budget is dropped and the next take says so,
+        /// while the events that place fragments queue whatever the budget; a take empties
+        /// the budget again.
+        #[tokio::test]
+        async fn a_full_queue_drops_text_as_a_gap_and_keeps_every_placing_event() {
+            let queue = Queue::default();
+            let delta = |text: &str| {
+                slim(&event(
+                    "session.text.delta",
+                    json!({"assistantMessageID": "msg_c", "ordinal": 0, "delta": text}),
+                ))
+            };
+            queue.push(slim(&event(
+                "session.step.started",
+                json!({"assistantMessageID": "msg_c", "sessionID": "ses_c"}),
+            )));
+            let chunk = "x".repeat(QUEUE_BYTES / 4);
+            for _ in 0..4 {
+                queue.push(delta(&chunk));
+            }
+            queue.push(delta("lost"));
+            queue.push(slim(&event(
+                "session.text.started",
+                json!({"assistantMessageID": "msg_c", "ordinal": 1}),
+            )));
+            queue.push(slim(&event(
+                "session.message.content.updated",
+                json!({"assistantMessageID": "msg_c", "content": [{"type": "text", "text": chunk}]}),
+            )));
+            let (events, gap) = queue.take().await.unwrap();
+            assert!(gap, "the dropped text shows as a gap");
+            let kinds: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
+            assert_eq!(
+                kinds,
+                [
+                    "session.step.started",
+                    "session.text.delta",
+                    "session.text.delta",
+                    "session.text.delta",
+                    "session.text.delta",
+                    "session.text.started",
+                    "session.message.content.updated",
+                ]
+            );
+            assert!(
+                events.iter().all(|e| e["data"].get("content").is_none()),
+                "the queue keeps only what the live lane reads"
+            );
+            queue.push(delta("after"));
+            let (events, gap) = queue.take().await.unwrap();
+            assert!(!gap);
+            assert_eq!(events[0]["data"]["delta"], "after");
+            queue.close();
+            queue.push(delta("closed"));
+            assert!(queue.take().await.is_none());
+        }
+
+        /// The positions of a finished reply are dropped when the next one starts: the
+        /// lane keeps one reply's, not one per reply the session ever wrote.
+        #[test]
+        fn a_new_reply_forgets_the_positions_of_the_last() {
+            let mut replies = HashMap::new();
+            for mid in ["msg_1", "msg_2", "msg_3"] {
+                frames(
+                    &mut replies,
+                    &event("session.step.started", json!({"assistantMessageID": mid})),
+                );
+            }
+            assert_eq!(replies.keys().collect::<Vec<_>>(), ["msg_3"]);
+        }
     }
 }
 
@@ -617,4 +1165,57 @@ fn row_hash(row: &Value) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     row.to_string().hash(&mut hasher);
     hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A session that stops being hosted takes its schedule, live queue and handed rows
+    /// with it, and its tasks end.
+    #[tokio::test]
+    async fn forgetting_a_session_drops_its_state_and_ends_its_tasks() {
+        let root = crate::tests::scratch::scratch("opencode2-driver-forget");
+        let (_store, ledger) = crate::tests::open(&root.join("store.db"));
+        let host = Arc::new(Opencode2Host::new(
+            ledger,
+            super::super::Config {
+                executable: root.join("opencode"),
+                plugin: root.join("plugin"),
+                providers: json!({}),
+                hosts: Default::default(),
+            },
+            &root,
+        ));
+        let driver = Driver::start(host, Weak::new());
+        let native = "ses_forgotten";
+        driver.wake(native);
+        driver.live(
+            native,
+            &json!({"type": "session.step.started", "data": {"assistantMessageID": "msg_f"}}),
+        );
+        driver
+            .handed
+            .lock()
+            .unwrap()
+            .insert(native.into(), HashMap::from([("msg_idle".into(), 1)]));
+        let schedule = driver.schedules.lock().unwrap()[native].clone();
+        let queue = driver.live.lock().unwrap()[native].clone();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        driver.forget(native);
+        assert!(driver.schedules.lock().unwrap().is_empty());
+        assert!(driver.live.lock().unwrap().is_empty());
+        assert!(driver.handed.lock().unwrap().is_empty());
+        assert!(driver.passes.lock().unwrap().is_empty());
+        // Each task held its own handle; once they end, only the test's are left.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Arc::strong_count(&schedule) > 1 || Arc::strong_count(&queue) > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a forgotten session's task kept running"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
 }

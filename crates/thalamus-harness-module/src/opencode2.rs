@@ -242,8 +242,9 @@ pub struct Opencode2Host {
     attached: Mutex<BTreeMap<String, Attached>>,
     /// Each session's finished messages from the runner's window on, oldest first, read
     /// once from the server and then extended with the ones it adds, so a step reads only
-    /// what is new and holds only the window. Memory only; the server keeps the messages.
-    transcripts: tokio::sync::Mutex<BTreeMap<String, Held>>,
+    /// what is new and holds only the window. Memory only, within a byte budget; the
+    /// server keeps the messages.
+    transcripts: tokio::sync::Mutex<Transcripts>,
     /// The context window and output limit of each model the server offers, by
     /// (provider, model).
     limits: Mutex<BTreeMap<(String, String), (u64, u64)>>,
@@ -279,16 +280,136 @@ fn head_input(input: Option<&[String]>) -> Value {
 /// Messages per page when reading a session's transcript from the server.
 const TRANSCRIPT_PAGE: u32 = 200;
 
-/// The finished prefix of `rows`, the session's messages oldest first: everything before
-/// the first assistant message still being written, as the runner stores them.
+/// The most one session's kept transcript takes, in bytes of JSON as [`json_size`] counts
+/// them. A window larger than this keeps only its newest messages, and a read reaching
+/// further back reads the server again.
+const TRANSCRIPT_BYTES: usize = 32 << 20;
+/// The most every session's kept transcripts take together. Past it, the transcript read
+/// longest ago goes.
+const TRANSCRIPTS_BYTES: usize = 128 << 20;
+
 /// A session's finished messages the host keeps between reads, oldest first: the whole
 /// session (`whole`), or from the start of the runner's window on, so what a step reads
 /// stays bounded by the window.
 struct Held {
     rows: Vec<Value>,
+    /// Each row's size, as [`json_size`] counts it, and their sum.
+    sizes: Vec<usize>,
+    bytes: usize,
     whole: bool,
 }
 
+impl Held {
+    fn new(rows: Vec<Value>, whole: bool) -> Self {
+        let sizes: Vec<usize> = rows.iter().map(json_size).collect();
+        Self {
+            bytes: sizes.iter().sum(),
+            rows,
+            sizes,
+            whole,
+        }
+    }
+
+    fn extend(&mut self, rows: Vec<Value>) {
+        for row in rows {
+            let size = json_size(&row);
+            self.bytes += size;
+            self.sizes.push(size);
+            self.rows.push(row);
+        }
+    }
+
+    /// Drop the rows before `start`.
+    fn drop_front(&mut self, start: usize) {
+        if start == 0 {
+            return;
+        }
+        self.bytes -= self.sizes[..start].iter().sum::<usize>();
+        self.rows.drain(..start);
+        self.sizes.drain(..start);
+        self.whole = false;
+    }
+}
+
+/// About how many bytes `value` takes as JSON, counted without encoding it: what a kept
+/// transcript is budgeted by.
+fn json_size(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(_) => 5,
+        Value::Number(_) => 8,
+        Value::String(text) => text.len() + 2,
+        Value::Array(items) => items.iter().map(|item| json_size(item) + 1).sum::<usize>() + 2,
+        Value::Object(fields) => {
+            fields
+                .iter()
+                .map(|(key, value)| key.len() + 4 + json_size(value))
+                .sum::<usize>()
+                + 2
+        }
+    }
+}
+
+/// Every session's kept transcript, each within `per_session` bytes and all within
+/// `total` ([`TRANSCRIPT_BYTES`] and [`TRANSCRIPTS_BYTES`]).
+struct Transcripts {
+    /// Each session's transcript, with when it was last kept.
+    held: BTreeMap<String, (Held, u64)>,
+    bytes: usize,
+    clock: u64,
+    per_session: usize,
+    total: usize,
+}
+
+impl Default for Transcripts {
+    fn default() -> Self {
+        Self {
+            held: BTreeMap::new(),
+            bytes: 0,
+            clock: 0,
+            per_session: TRANSCRIPT_BYTES,
+            total: TRANSCRIPTS_BYTES,
+        }
+    }
+}
+
+impl Transcripts {
+    /// Take `native`'s kept transcript out, to read and keep again.
+    fn take(&mut self, native: &str) -> Option<Held> {
+        let (held, _) = self.held.remove(native)?;
+        self.bytes -= held.bytes;
+        Some(held)
+    }
+
+    /// Keep `held` as `native`'s transcript. One over its budget keeps its newest rows;
+    /// when all together are over theirs, the ones kept longest ago go.
+    fn keep(&mut self, native: &str, mut held: Held) {
+        self.take(native);
+        let mut start = 0;
+        let mut dropped = 0;
+        while held.bytes - dropped > self.per_session {
+            dropped += held.sizes[start];
+            start += 1;
+        }
+        held.drop_front(start);
+        while self.bytes + held.bytes > self.total {
+            let Some(oldest) = self
+                .held
+                .iter()
+                .min_by_key(|(_, (_, kept))| *kept)
+                .map(|(native, _)| native.clone())
+            else {
+                break;
+            };
+            self.take(&oldest);
+        }
+        self.clock += 1;
+        self.bytes += held.bytes;
+        self.held.insert(native.to_owned(), (held, self.clock));
+    }
+}
+
+/// The finished prefix of `rows`, the session's messages oldest first: everything before
+/// the first assistant message still being written, as the runner stores them.
 fn finished(rows: Vec<Value>) -> Vec<Value> {
     let end = rows
         .iter()
@@ -319,7 +440,7 @@ impl Opencode2Host {
             driver: OnceLock::new(),
             server: tokio::sync::Mutex::new(None),
             attached: Mutex::new(BTreeMap::new()),
-            transcripts: tokio::sync::Mutex::new(BTreeMap::new()),
+            transcripts: tokio::sync::Mutex::new(Transcripts::default()),
             limits: Mutex::new(BTreeMap::new()),
             inputs: Mutex::new(BTreeMap::new()),
             runner: OnceLock::new(),
@@ -408,9 +529,7 @@ impl Opencode2Host {
         native: &str,
         after: Option<&str>,
     ) -> Result<Option<Vec<Value>>, ReadError> {
-        let held = self.held_messages(native).await?;
-        let mut transcripts = self.transcripts.lock().await;
-        if let Some(held) = held {
+        if let Some(mut held) = self.held_messages(native).await? {
             let covers = match after {
                 None => held.whole,
                 Some(after) => held
@@ -428,15 +547,11 @@ impl Opencode2Host {
                             .position(|row| row["id"].as_str() == Some(after))
                     })
                     .unwrap_or(0);
-                let kept = Held {
-                    rows: held.rows[start..].to_vec(),
-                    whole: held.whole && start == 0,
-                };
-                transcripts.insert(native.to_owned(), kept);
+                held.drop_front(start);
+                self.transcripts.lock().await.keep(native, held);
                 return Ok(rows);
             }
         }
-        drop(transcripts);
         let client = self
             .client()
             .await
@@ -464,30 +579,21 @@ impl Opencode2Host {
             }
         }
         let held = match (after, found) {
-            (None, _) => Held {
-                rows: finished(fresh),
-                whole: true,
-            },
+            (None, _) => Held::new(finished(fresh), true),
             (Some(_), Some(row)) => {
                 fresh.reverse();
                 let mut rows = vec![row];
                 rows.extend(finished(fresh));
-                Held { rows, whole: false }
+                Held::new(rows, false)
             }
             // `after` isn't in the session any more: what was read is the whole session.
             (Some(_), None) => {
                 fresh.reverse();
-                Held {
-                    rows: finished(fresh),
-                    whole: true,
-                }
+                Held::new(finished(fresh), true)
             }
         };
         let rows = crate::runner::store::harness_content::rows_after(&held.rows, after);
-        self.transcripts
-            .lock()
-            .await
-            .insert(native.to_owned(), held);
+        self.transcripts.lock().await.keep(native, held);
         Ok(rows)
     }
 
@@ -495,8 +601,7 @@ impl Opencode2Host {
     /// one held. `None` when none are held, or the last one held is gone (a revert),
     /// which drops what was held.
     async fn held_messages(&self, native: &str) -> Result<Option<Held>, ReadError> {
-        let mut transcripts = self.transcripts.lock().await;
-        let Some(held) = transcripts.remove(native) else {
+        let Some(mut held) = self.transcripts.lock().await.take(native) else {
             return Ok(None);
         };
         let Some(last) = held
@@ -507,7 +612,6 @@ impl Opencode2Host {
         else {
             return Ok(None);
         };
-        drop(transcripts);
         let client = self
             .client()
             .await
@@ -536,12 +640,25 @@ impl Opencode2Host {
             return Ok(None);
         }
         fresh.reverse();
-        let mut rows = held.rows;
-        rows.extend(finished(fresh));
-        Ok(Some(Held {
-            rows,
-            whole: held.whole,
-        }))
+        held.extend(finished(fresh));
+        Ok(Some(held))
+    }
+
+    /// End the attachment `key` holds, and forget the session it held (`session` when it
+    /// held none).
+    async fn detach(&self, key: &str, session: &SessionId) {
+        let attached = self.attached.lock().unwrap().remove(key);
+        let native = attached.map_or_else(|| session.0.clone(), |attached| attached.session.0);
+        self.forget(&native).await;
+    }
+
+    /// Drop what the host and its driver keep in memory for `native`, which is no longer
+    /// attached here: its transcript, its pass schedule and its live queue.
+    async fn forget(&self, native: &str) {
+        self.transcripts.lock().await.take(native);
+        if let Some(driver) = self.driver.get().and_then(std::sync::Weak::upgrade) {
+            driver.forget(native);
+        }
     }
 
     pub fn ledger(&self) -> SharedLedger {
@@ -1355,17 +1472,103 @@ impl Host for Opencode2Host {
     }
 
     /// The shared server keeps running for its other sessions; only the session's
-    /// attachment ends here.
-    async fn stop(&self, key: &str, _session: &SessionId) -> Result<(), crate::Error> {
-        self.attached.lock().unwrap().remove(key);
+    /// attachment ends here, with what the host kept in memory for it.
+    async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
+        self.detach(key, session).await;
         Ok(())
     }
 
     async fn delete(&self, key: &str, session: &SessionId) -> bool {
-        self.attached.lock().unwrap().remove(key);
+        self.detach(key, session).await;
         match self.client().await {
             Ok(client) => client.remove(&session.0).await.is_ok(),
             Err(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, text: &str) -> Value {
+        json!({"id": id, "type": "user", "text": text})
+    }
+
+    /// A kept transcript over its own budget keeps only its newest rows, and when every
+    /// kept transcript together is over the total, the one kept longest ago goes.
+    #[test]
+    fn kept_transcripts_stay_within_their_budgets() {
+        let size = json_size(&row("msg_a00", &"x".repeat(80)));
+        let mut transcripts = Transcripts {
+            per_session: size * 4,
+            total: size * 10,
+            ..Transcripts::default()
+        };
+        let rows = |session: &str, count: usize| {
+            (0..count)
+                .map(|n| row(&format!("msg_{session}{n:02}"), &"x".repeat(80)))
+                .collect::<Vec<_>>()
+        };
+        transcripts.keep("ses_a", Held::new(rows("a", 6), true));
+        let held = transcripts.take("ses_a").unwrap();
+        let ids: Vec<&str> = held.rows.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(ids, ["msg_a02", "msg_a03", "msg_a04", "msg_a05"]);
+        assert!(
+            !held.whole,
+            "a cut transcript is no longer the whole session"
+        );
+        assert_eq!(held.bytes, size * 4);
+        transcripts.keep("ses_a", held);
+        transcripts.keep("ses_b", Held::new(rows("b", 4), false));
+        // Reading `ses_a` again makes `ses_b` the one kept longest ago.
+        let held = transcripts.take("ses_a").unwrap();
+        transcripts.keep("ses_a", held);
+        transcripts.keep("ses_c", Held::new(rows("c", 4), false));
+        assert!(transcripts.held.contains_key("ses_a"));
+        assert!(!transcripts.held.contains_key("ses_b"));
+        assert!(transcripts.held.contains_key("ses_c"));
+        assert_eq!(transcripts.bytes, size * 8);
+        assert!(transcripts.bytes <= transcripts.total);
+    }
+
+    /// Stopping or deleting a session drops the transcript the host kept for it.
+    #[tokio::test]
+    async fn a_stopped_or_deleted_session_leaves_no_kept_transcript() {
+        let root = crate::tests::scratch::scratch("opencode2-detach");
+        let (_store, ledger) = crate::tests::open(&root.join("store.db"));
+        let host = Opencode2Host::new(
+            ledger,
+            Config {
+                executable: root.join("opencode"),
+                plugin: root.join("plugin"),
+                providers: json!({}),
+                hosts: Default::default(),
+            },
+            &root,
+        );
+        for (key, native) in [("key_stop", "ses_stopped"), ("key_delete", "ses_deleted")] {
+            host.attached.lock().unwrap().insert(
+                key.into(),
+                Attached {
+                    session: SessionId(native.into()),
+                    reference: format!("ref-{native}"),
+                    directory: root.to_string_lossy().into_owned(),
+                },
+            );
+            host.transcripts
+                .lock()
+                .await
+                .keep(native, Held::new(vec![row("msg_1", "hello")], true));
+        }
+        Host::stop(&host, "key_stop", &SessionId("ses_stopped".into()))
+            .await
+            .unwrap();
+        // No server runs here, so the delete itself can't reach one; the host forgets
+        // the session all the same.
+        Host::delete(&host, "key_delete", &SessionId("ses_deleted".into())).await;
+        let transcripts = host.transcripts.lock().await;
+        assert!(transcripts.held.is_empty(), "{:?}", transcripts.held.keys());
+        assert_eq!(transcripts.bytes, 0);
     }
 }

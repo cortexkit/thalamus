@@ -183,6 +183,16 @@ class Mock(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 time.sleep(0.2)
                 payload = "data: " + json.dumps(end) + "\n\ndata: [DONE]\n\n"
+            if "SLOW_STREAM" in text and isinstance(choice["message"].get("content"), str):
+                # A text answer streamed a word at a time, 100 ms apart, so each word
+                # reaches the host as its own text event.
+                for word in range(40):
+                    piece = {**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": f"word{word} "},
+                                                   "finish_reason": None}]}
+                    self.wfile.write(("data: " + json.dumps(piece) + "\n\n").encode())
+                    self.wfile.flush()
+                    time.sleep(0.1)
+                payload = "data: " + json.dumps(end) + "\n\ndata: [DONE]\n\n"
         else:
             self.send_header("Content-Type", "application/json")
             self.end_headers()

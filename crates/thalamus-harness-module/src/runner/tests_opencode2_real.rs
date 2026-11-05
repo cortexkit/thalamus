@@ -4064,3 +4064,280 @@ async fn real_opencode2_worker_rows_wait_for_astrocyte_then_go() {
     );
     rig.running.shutdown().await;
 }
+
+/// The OpenCode 2 session id the runner chose for `binding`'s session.
+fn native_of(rig: &Rig, binding: &super::Binding) -> String {
+    rig.runner
+        .session(&binding.session_ref().unwrap())
+        .unwrap()
+        .unwrap()
+        .host
+        .unwrap()
+        .native_id
+        .0
+}
+
+/// The rig's OpenCode 2 store, which a test may change behind the server's back.
+fn server_store(rig: &Rig) -> rusqlite::Connection {
+    let database = rig.root.join("opencode2-server/data/opencode/opencode.db");
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.busy_timeout(std::time::Duration::from_secs(30)).unwrap();
+    db
+}
+
+/// Swap the places of messages `a` and `b` in the server's list of `session`'s messages.
+fn swap_listed_order(rig: &Rig, session: &str, a: &str, b: &str) {
+    let mut db = server_store(rig);
+    let tx = db.transaction().unwrap();
+    let seq = |id: &str| -> i64 {
+        tx.query_row(
+            "SELECT seq FROM session_message WHERE session_id=?1 AND id=?2",
+            [session, id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let (sa, sb) = (seq(a), seq(b));
+    for (id, seq) in [(a, -1), (b, sa), (a, sb)] {
+        tx.execute(
+            "UPDATE session_message SET seq=?1 WHERE session_id=?2 AND id=?3",
+            rusqlite::params![seq, session, id],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// The ids the server lists for `session`, newest first.
+fn listed(rig: &Rig, session: &str) -> Vec<String> {
+    let page = server_api(
+        rig,
+        "GET",
+        &format!("/api/session/{session}/message?order=desc&limit=50"),
+        None,
+    );
+    page["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"))
+        .iter()
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// A pass meets the stored messages in the server's list order. When the server lists
+/// the runner's newest message behind another one it stored, nothing was undone, and the
+/// runner's history stays as it is: the pass reads that message by id and finds it. A
+/// person's real undo removes it, and that is what moves the session to a new history
+/// line with the survivors, without any operation asking, once the server's revert
+/// events reach the driver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_an_undo_is_confirmed_by_id_before_history_is_rewritten() {
+    let rig = Rig::start("real-opencode2-undo").await;
+    let binding = rig.binding("ses_undo");
+    for (prompt, send) in [
+        ("First question.", "undo-1"),
+        ("Second question.", "undo-2"),
+    ] {
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt": prompt, "send_id": send, "model": model()}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let reference = binding.session_ref().unwrap();
+    let native = native_of(&rig, &binding);
+    let version = || {
+        rig.runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .history_version
+    };
+    let newest = || rig.runner.newest_stored_mid(&reference).unwrap().unwrap();
+    let before = version();
+    let second_reply = newest();
+    let rows = server_api(
+        &rig,
+        "GET",
+        &format!("/api/session/{native}/message?order=asc&limit=50"),
+        None,
+    );
+    let rows = rows["data"].as_array().unwrap().clone();
+    let users: Vec<&str> = rows
+        .iter()
+        .filter(|row| row["type"] == "user")
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    let replies: Vec<&str> = rows
+        .iter()
+        .filter(|row| row["type"] == "assistant")
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert_eq!((users.len(), replies.len()), (2, 2), "{rows:?}");
+    assert_eq!(replies[1], second_reply);
+
+    // The server lists the second prompt after its reply: the first stored message a
+    // pass meets is the prompt, not the runner's newest.
+    swap_listed_order(&rig, &native, users[1], replies[1]);
+    let order = listed(&rig, &native);
+    let at = |id: &str| order.iter().position(|listed| listed == id).unwrap();
+    assert!(at(users[1]) < at(replies[1]), "{order:?}");
+    let head = rig.call(&binding, "session.head", json!({})).await;
+    assert!(head.get("code").is_none(), "{head}");
+    assert_eq!(
+        version(),
+        before,
+        "history was rewritten with nothing undone"
+    );
+    assert_eq!(newest(), second_reply);
+    swap_listed_order(&rig, &native, users[1], replies[1]);
+
+    // A person undoes the second turn: the server removes its prompt and everything after.
+    server_api(
+        &rig,
+        "POST",
+        &format!("/api/session/{native}/revert/stage"),
+        Some(&json!({"messageID": users[1]})),
+    );
+    server_api(
+        &rig,
+        "POST",
+        &format!("/api/session/{native}/revert/commit"),
+        None,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while version() == before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the undo never reached the runner"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(newest(), replies[0]);
+    rig.running.shutdown().await;
+}
+
+/// A reply's streamed text feeds only the live lane: the driver starts its own passes for
+/// what can change the stored rows (a prompt delivered, a step ending, the session going
+/// idle), not for each word. Every event type the server published for the turn is one
+/// the driver lists, which pins its list to OpenCode 2.2.3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_streamed_text_starts_no_pass() {
+    let rig = Rig::start("real-opencode2-event-types").await;
+    let binding = rig.binding("ses_events");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "TOOL_TURN, then SLOW_STREAM the answer.", "send_id": "events-1",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // The driver's last passes settle once the server reports the session idle.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let native = native_of(&rig, &binding);
+    let types = crate::opencode2::driver::EVENT_TYPES
+        .lock()
+        .unwrap()
+        .get(&native)
+        .cloned()
+        .unwrap_or_default();
+    let passes = crate::opencode2::driver::DRIVER_PASSES
+        .lock()
+        .unwrap()
+        .get(&native)
+        .copied()
+        .unwrap_or_default();
+    eprintln!("event types for the turn: {types:?}; the driver's own passes: {passes}");
+    let unlisted: Vec<&String> = types
+        .keys()
+        .filter(|kind| !crate::opencode2::driver::effect::known(kind))
+        .collect();
+    assert!(
+        unlisted.is_empty(),
+        "event types the driver doesn't list: {unlisted:?}"
+    );
+    for kind in [
+        "session.inbox.delivered",
+        "session.step.started",
+        "session.step.ended",
+        "session.tool.success",
+        "session.execution.succeeded",
+    ] {
+        assert!(types.contains_key(kind), "no {kind}: {types:?}");
+    }
+    // OpenCode folds words that arrive close together into one event, so the stand-in's
+    // 40 words, sent 100 ms apart, arrive as fewer text events than words.
+    let words = types.get("session.text.delta").copied().unwrap_or(0);
+    assert!(
+        words >= 15,
+        "the answer didn't stream word by word: {types:?}"
+    );
+    assert!(
+        passes * 2 < words,
+        "{passes} passes for {words} streamed words: {types:?}"
+    );
+    rig.running.shutdown().await;
+}
+
+/// A session whose messages the driver can't take in is stuck: its running turn ends
+/// `error`, class `runner`, with the reason the runner gives a transcript it can't read,
+/// once the host stops without an answer, and `session.head` shows that ending. A
+/// refusal recorded for another reason is kept, and a recovery lifts only the driver's.
+#[tokio::test]
+async fn a_stuck_session_ends_its_turn_as_a_runner_error() {
+    use crate::opencode2::driver::{hold_up_run, release_run, STUCK_REASON};
+    let f = super::tests::fixture();
+    let key = owner().session_ref().unwrap();
+    let send = |text: &str, id: &str| json!({"prompt": text, "send_id": id, "model": {"provider": "anthropic", "model": "claude-opus-5"}});
+    let reply = f
+        .call(&owner(), "session.send", send("hello", "stuck-1"))
+        .await
+        .unwrap();
+    let run_id = reply["run_id"].as_str().unwrap().to_owned();
+    hold_up_run(&f.runner, &key);
+    let refusal = f.runner.step_refusal(&key).unwrap();
+    assert_eq!(
+        (refusal.run_id.as_str(), refusal.reason.as_str()),
+        (run_id.as_str(), STUCK_REASON)
+    );
+    // The host stops the turn without writing an answer.
+    let native = f.host.only();
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&native)
+        .unwrap()
+        .busy = false;
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(status["error"]["class"], "runner", "{status}");
+    assert_eq!(status["error"]["reason"], STUCK_REASON, "{status}");
+    let head = f.call(&owner(), "session.head", json!({})).await.unwrap();
+    assert_eq!(head["last_run_state"]["state"], "error", "{head}");
+    assert_eq!(head["last_run_error"]["class"], "runner", "{head}");
+
+    // The next turn is refused for another reason first: that refusal is kept, and a
+    // recovery doesn't lift it.
+    let reply = f
+        .call(&owner(), "session.send", send("again", "stuck-2"))
+        .await
+        .unwrap();
+    assert!(reply["run_id"].is_string(), "{reply}");
+    f.runner.refuse_step(&key, "plan_stale");
+    hold_up_run(&f.runner, &key);
+    release_run(&f.runner, &key);
+    assert_eq!(f.runner.step_refusal(&key).unwrap().reason, "plan_stale");
+    f.runner.set_step_refusal(&key, None);
+    hold_up_run(&f.runner, &key);
+    release_run(&f.runner, &key);
+    assert_eq!(f.runner.step_refusal(&key), None);
+}
