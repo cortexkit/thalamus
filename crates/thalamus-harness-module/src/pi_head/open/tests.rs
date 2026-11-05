@@ -1317,7 +1317,6 @@ async fn a_delivered_user_message_starts_once_its_landing_names_the_sender() {
                 messages: vec![Message {
                     mid: "entry-user".into(),
                     digest: crate::runner::store::transcript::digest(&entry),
-                    model_digest: None,
                     edit: None,
                     message: entry,
                     tags: vec![],

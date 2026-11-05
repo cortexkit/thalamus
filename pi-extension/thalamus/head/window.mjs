@@ -48,7 +48,7 @@ export function createWindow({ client, initial, persist = () => {}, queueOptions
   }
 
   const queue = createQueue({ ...queueOptions, client, messageID: (entry) => entry.id,
-    modelDigest: digest, parentMid, editOf: (entry) => edits.get(entry.id), acknowledge });
+    parentMid, editOf: (entry) => edits.get(entry.id), acknowledge });
   queue.configure(initial);
 
   function replay(acked) {

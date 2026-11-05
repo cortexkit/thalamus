@@ -210,7 +210,6 @@ impl Runner {
             messages.push(crate::bridge::shim_v4::Message {
                 mid: mid.into(),
                 digest: store::transcript::digest(&message),
-                model_digest: None,
                 edit: None,
                 message,
                 live: false,
@@ -414,7 +413,6 @@ impl Runner {
                 finished.push(Message {
                     mid,
                     digest: store::transcript::digest(&message),
-                    model_digest: None,
                     edit: None,
                     message,
                     tags: vec![],
@@ -594,6 +592,32 @@ impl Runner {
             }
             runner.resume_output_refs_at_start();
             runner.wake.notify_waiters();
+            // Rows earlier builds left in tables nothing reads. Deleting them is the
+            // last start-up job, in short transactions, so it holds up no session.
+            let reclaim = runner.clone();
+            match tokio::task::spawn_blocking(move || {
+                reclaim
+                    .store
+                    .reclaim_unread_rows(super::store::unread_rows::BATCH)
+            })
+            .await
+            {
+                Ok(Ok(reclaimed)) if reclaimed.rows > 0 => {
+                    tracing::info!(target: "runner", rows = reclaimed.rows,
+                        batches = reclaimed.batches,
+                        longest_batch_ms = reclaimed.longest_batch.as_millis() as u64,
+                        "deleted the rows of tables nothing reads");
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(target: "runner", %error,
+                        "the rows of tables nothing reads were not deleted; the next start tries again");
+                }
+                Err(error) => {
+                    tracing::warn!(target: "runner", %error,
+                        "the rows of tables nothing reads were not deleted; the next start tries again");
+                }
+            }
         }
     }
 

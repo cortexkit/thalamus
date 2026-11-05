@@ -298,7 +298,10 @@ impl Runner {
                 {
                     self.store.snapshot(reference, |tx| {
                         super::call_identity::display(tx, &entry.message, &mut row)?;
-                        super::output_refs::display(tx, &entry.mid, &mut row)
+                        let opencode2 = (profile
+                            == crate::compaction::OPENCODE2_SERIALIZER_PROFILE)
+                            .then_some(&entry.message);
+                        super::output_refs::display(tx, &entry.mid, opencode2, &mut row)
                     })?;
                 }
                 Ok::<_, Refusal>(row)

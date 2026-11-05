@@ -917,7 +917,6 @@ impl Tx<'_> {
         let count = start + inputs.len() as u64;
         self.tx.execute("UPDATE harness_runner_window SET row_count=row_count+?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,inputs.len()])?;
         self.project_decoded_appended(lineage, start, inputs, decoded)?;
-        self.fold_compaction_facts(lineage, start, inputs, decoded)?;
         self.tx.execute(
             "UPDATE harness_runner_lineage SET entry_count=?3, host_count=?4,
                 last_mid=?5, last_assistant_ordinal=?6, latest_attributed_run=?7,
@@ -1043,6 +1042,21 @@ impl Tx<'_> {
     pub(crate) fn entry_by_mid(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<Entry>> {
         self.tx.query_row(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3"),
             params![self.session_ref, lineage, mid], extract).optional().and_then(|e| self.hydrate_one(e))
+    }
+
+    /// The message id at `ordinal`, from the entry's index columns; no body is read.
+    pub(crate) fn entry_mid(
+        &self,
+        lineage: &str,
+        ordinal: u64,
+    ) -> rusqlite::Result<Option<String>> {
+        self.tx
+            .query_row(
+                "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+                params![self.session_ref, lineage, ordinal],
+                |r| r.get(0),
+            )
+            .optional()
     }
 
     /// The entries for `mids` on `lineage` that the store holds, with their bodies read

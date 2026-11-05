@@ -1,6 +1,5 @@
 //! OpenCode's existing entry and payload extraction rules.
 use super::{DecodedEntry, EntryCodec, NativePart};
-use crate::compaction::opencode::{message_facts, part_shapes};
 use crate::runner::descriptor::{self as media, Described, Payload};
 use crate::runner::media::{json_path, MediaPart, StoredPart};
 use crate::runner::store::transcript::digest;
@@ -57,8 +56,6 @@ impl EntryCodec for OpenCode {
                     .collect()
             }),
             run_facts: crate::runner::usage::facts(value),
-            compaction_facts: message_facts(value),
-            part_shapes: part_shapes(value),
             created: value["info"]["time"]["created"].as_u64().unwrap_or(0),
             native: value["info"]["thalamus_delivery"]["mode"] != "tool_result",
             settled: value["info"]["role"] != "assistant"

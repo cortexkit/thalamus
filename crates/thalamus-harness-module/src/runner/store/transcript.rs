@@ -29,7 +29,6 @@ pub(crate) struct NewEntry<'a> {
 }
 
 pub(crate) struct FullSnapshot {
-    pub seed: Option<Value>,
     pub cut: Option<super::window::WindowCut>,
     pub history: Vec<String>,
     pub written_at: Vec<u64>,
@@ -85,12 +84,6 @@ impl Tx<'_> {
         let page = self.full_entry_snapshot(lineage)?;
         Ok(FullSnapshot {
             cut: self.window_cut(lineage)?,
-            seed: self
-                .window_first(lineage)?
-                .checked_sub(1)
-                .map(|ordinal| self.export_window_fold_seed(lineage, ordinal))
-                .transpose()?
-                .flatten(),
             history: page.entries.iter().map(|e| e.raw.clone()).collect(),
             written_at: page.entries.iter().map(|e| e.written_at).collect(),
             entries: page.entries,
@@ -147,9 +140,6 @@ impl Tx<'_> {
             self.create_lineage(&session.lineage)?;
             if let Some(cut) = &snapshot.cut {
                 self.set_window_cut(&session.lineage, Some(cut))?;
-            }
-            if let Some(seed) = &snapshot.seed {
-                self.put_window_fold_seed(&session.lineage, seed)?;
             }
             self.tx.execute("UPDATE harness_runner_landing_intent SET record=json_set(record,'$.lineage',?3) WHERE session_ref=?1 AND json_extract(record,'$.lineage')=?2", params![self.session_ref,snapshot.lineage,session.lineage])?;
         }
@@ -381,7 +371,6 @@ impl Tx<'_> {
         self.tx.execute("INSERT INTO harness_runner_media SELECT session_ref,?3,sha256,mid,path,mime,size FROM harness_runner_media WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,old,new])?;
         self.tx.execute("INSERT INTO harness_runner_entry_part SELECT session_ref,?3,mid,wire_part,native_id,native_position,content_digest FROM harness_runner_entry_part WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,old,new])?;
         self.tx.execute("INSERT INTO harness_runner_run_summary SELECT session_ref,?3,run_id,state,start_ordinal,last_entry_ordinal,final_assistant_ordinal,final_finish,completed_steps,usage,projection_through FROM harness_runner_run_summary WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,old,new])?;
-        self.tx.execute("INSERT INTO harness_runner_entry_fact SELECT session_ref,?3,ordinal,mid,parts,chars_through,model_user,marker_user,path_entry,reading,overflow,turn_user,facts FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,old,new])?;
         self.tx.execute("INSERT INTO harness_runner_window SELECT session_ref,?3,first_ordinal,seed_required,cut,row_count FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,old,new])?;
         self.tx.execute("INSERT INTO harness_runner_window_tag SELECT session_ref,?3,mid,part_id,n FROM harness_runner_window_tag WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,old,new])?;
         Ok(())

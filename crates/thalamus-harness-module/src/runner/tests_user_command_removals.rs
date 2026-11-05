@@ -56,12 +56,10 @@ fn commands(store: &cortexkit_store::SqliteStore, key: &str) -> i64 {
         .unwrap()
 }
 
-/// The session's per-run summary rows, its run records' summary copies and its
-/// per-entry compaction fact rows: the projections status, result, page and
-/// compaction reads answer from.
+/// The session's per-run summary rows and its run records' summary copies: the
+/// projections status, result and page reads answer from.
 fn projections(conn: &rusqlite::Connection, key: &str) -> i64 {
     count(conn, "harness_runner_run_summary", key)
-        + count(conn, "harness_runner_entry_fact", key)
         + conn
             .query_row(
                 "SELECT count(*) FROM harness_runner_run WHERE session_ref=?1 AND summary IS NOT NULL",

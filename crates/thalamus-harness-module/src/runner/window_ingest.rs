@@ -111,11 +111,6 @@ impl Runner {
             }
             message.digest = store::transcript::digest(&value);
             message.message = value;
-            // The plugin sent a placeholder with no parts, so any model digest it
-            // reported describes that placeholder, not the message stored here. Kept,
-            // it would never match the host's copy at the next host start, and that
-            // check would open a new history line for an unchanged message.
-            message.model_digest = None;
         }
         // A restart can replay a persisted landing before the queued carrier batch
         // reached the module. Recover that one named message, never the host list.
@@ -154,7 +149,6 @@ impl Runner {
                 point_read: false,
                 mid,
                 digest: store::transcript::digest(&message),
-                model_digest: None,
                 edit: None,
                 message,
                 tags: vec![],
@@ -536,19 +530,6 @@ impl Runner {
                     }
                 }
                 let assigned = tx.ingest_decoded_window(&session, &inputs, &decoded, None)?;
-                // What the model saw of each message stored now, for the check at the
-                // next host start that none changed while the host was stopped. A
-                // message the runner already held keeps the digest it was stored with.
-                for (message, fresh) in batch.messages.iter().zip(&fresh) {
-                    if let Some(digest) = message.model_digest.as_deref() {
-                        if *fresh
-                            && store::model_digest::valid(digest)
-                            && assigned.iter().any(|entry| entry.mid == message.mid)
-                        {
-                            tx.put_model_digest(&message.mid, digest)?;
-                        }
-                    }
-                }
                 // Until the host is captured (a head, or any session since its relaunch),
                 // its plugin sends messages only after a step has captured OpenCode's array,
                 // so its first non-empty batch reports the history the host held. From then
@@ -906,7 +887,6 @@ fn pi_served(message: &mut crate::bridge::shim_v4::Message) -> Result<(), &'stat
     let served = pi_served_body(&message.message, applied).map_err(|_| "invalid_message")?;
     message.digest = store::transcript::digest(&served);
     message.message = served;
-    message.model_digest = None;
     Ok(())
 }
 
@@ -922,7 +902,6 @@ mod pi_served_tests {
             point_read: false,
             tag_rendered: None,
             digest: store::transcript::digest(&entry),
-            model_digest: None,
             edit,
             tags: vec![],
             message: entry,

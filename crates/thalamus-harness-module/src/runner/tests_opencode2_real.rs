@@ -1058,6 +1058,44 @@ async fn real_opencode2_reply_references_resolve_to_shown_outputs() {
         "REFERENCED_OUTPUT",
         "{read}"
     );
+    // Every other reply names no reference. Its display row carries its empty set,
+    // served under an id derived from the reply, and nothing is stored for it: the one
+    // stored set is the referencing reply's. The per-message tables nothing reads gain
+    // no row either.
+    let empty: Vec<Value> = display["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry["row"]["role"] == "assistant" && !entry["row"].to_string().contains("$$tc(")
+        })
+        .map(|entry| entry["row"]["output_refs"].clone())
+        .collect();
+    assert!(!empty.is_empty(), "no reply names nothing: {display}");
+    for descriptor in &empty {
+        let set = descriptor["set_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a reply has no reference set: {display}"));
+        assert!(set.starts_with("empty-reply:"), "{descriptor}");
+        assert_eq!(descriptor["count"], 0, "{descriptor}");
+        let records = rig
+            .call(&binding, "session.output_refs", json!({"set_id": set}))
+            .await;
+        assert_eq!(records, json!({"records": []}), "{set}");
+    }
+    let rows = |table: &str| -> i64 {
+        rig.store
+            .with_read(|c| c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)))
+            .unwrap()
+    };
+    assert_eq!(
+        [
+            rows("harness_runner_output_ref_set WHERE call_key=''"),
+            rows("harness_runner_entry_fact"),
+            rows("harness_runner_model_digest"),
+        ],
+        [1, 0, 0]
+    );
     rig.running.shutdown().await;
 }
 

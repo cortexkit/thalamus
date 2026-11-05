@@ -37,8 +37,6 @@ pub(crate) struct WindowCut {
     pub marker_written_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<CutHead>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fold_seed: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,9 +347,9 @@ impl Tx<'_> {
         Ok(assigned)
     }
 
-    /// Record the cut and reclaim its prefix in the same transaction. The lifetime
-    /// index is deliberately untouched. A predecessor fact row carries the run fold
-    /// through a window that begins in the middle of a tool call or a run.
+    /// Record the cut and reclaim its prefix in the same transaction. The lifetime message
+    /// index (`harness_runner_message_index`) is deliberately untouched, so a message cut
+    /// out of the window keeps its ordinal.
     pub(crate) fn advance_window(&self, lineage: &str, cut: &WindowCut) -> rusqlite::Result<()> {
         let head = self.window_head(lineage)?;
         if head.cut.as_ref() == Some(cut) {
@@ -372,7 +370,7 @@ impl Tx<'_> {
         }
         let encoded = serde_json::to_string(cut)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        self.tx.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal,seed_required,cut) VALUES (?1,?2,?3,1,?4) ON CONFLICT(session_ref,lineage) DO UPDATE SET first_ordinal=excluded.first_ordinal,seed_required=1,cut=excluded.cut", params![self.session_ref,lineage,cut.first_ordinal,encoded])?;
+        self.tx.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal,cut) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,lineage) DO UPDATE SET first_ordinal=excluded.first_ordinal,cut=excluded.cut", params![self.session_ref,lineage,cut.first_ordinal,encoded])?;
         self.tx.execute(
             "DELETE FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3",
             params![self.session_ref, lineage, cut.first_ordinal],
@@ -382,7 +380,6 @@ impl Tx<'_> {
         self.tx.execute("DELETE FROM harness_runner_media WHERE session_ref=?1 AND lineage=?2 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1 AND e.lineage=?2 AND e.mid=harness_runner_media.mid)", params![self.session_ref,lineage])?;
         self.tx.execute("DELETE FROM harness_runner_entry_part WHERE session_ref=?1 AND lineage=?2 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1 AND e.lineage=?2 AND e.mid=harness_runner_entry_part.mid)", params![self.session_ref,lineage])?;
         self.tx.execute("DELETE FROM harness_runner_window_tag WHERE session_ref=?1 AND lineage=?2 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1 AND e.lineage=?2 AND e.mid=harness_runner_window_tag.mid)", params![self.session_ref,lineage])?;
-        self.prune_window_facts(lineage)?;
         Ok(())
     }
 
@@ -402,12 +399,6 @@ impl Tx<'_> {
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
         })
         .transpose()
-    }
-
-    pub(super) fn prune_window_facts(&self, lineage: &str) -> rusqlite::Result<()> {
-        let first = self.window_first(lineage)?;
-        self.tx.execute("DELETE FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3 AND ordinal NOT IN (SELECT ordinal FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 UNION SELECT model_user FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 AND model_user IS NOT NULL UNION SELECT marker_user FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 AND marker_user IS NOT NULL UNION SELECT path_entry FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 AND path_entry IS NOT NULL UNION SELECT reading FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 AND reading IS NOT NULL UNION SELECT overflow FROM harness_runner_entry_fact WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3-1 AND overflow IS NOT NULL)", params![self.session_ref,lineage,first])?;
-        Ok(())
     }
 }
 
@@ -655,7 +646,6 @@ mod tests {
     fn cut(first_ordinal: u64) -> WindowCut {
         WindowCut {
             marker_written_at: None,
-            fold_seed: None,
             head: None,
             first_ordinal,
             mid: "marker".into(),
@@ -751,7 +741,6 @@ mod tests {
                         "harness_runner_session",
                         "harness_runner_lineage",
                         "harness_runner_entry",
-                        "harness_runner_entry_fact",
                         "harness_runner_entry_media",
                         "harness_runner_entry_part",
                         "harness_runner_run_summary",

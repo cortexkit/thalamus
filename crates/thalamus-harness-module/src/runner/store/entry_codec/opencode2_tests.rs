@@ -40,11 +40,6 @@ fn a_finished_step_reads_its_run_facts_and_usage() {
     assert_eq!(entry.run_facts.usage.input_tokens, Some(5));
     assert_eq!(entry.run_facts.usage.cached_input_tokens, Some(100));
     assert_eq!(entry.run_facts.usage.output_tokens, Some(10));
-    let assistant = entry.compaction_facts.assistant.unwrap();
-    assert!(
-        !assistant.ends_run && assistant.sends_tool_call,
-        "a step that asked for tools doesn't end its run"
-    );
     let ids: Vec<_> = entry
         .native_parts
         .unwrap()
@@ -61,7 +56,7 @@ fn a_finished_step_reads_its_run_facts_and_usage() {
 }
 
 #[test]
-fn an_unfinished_step_is_not_settled_and_an_error_ends_the_run() {
+fn an_unfinished_step_is_not_settled_and_an_error_is_no_completed_step() {
     let running = assistant(None, None, json!([]));
     let entry = OpenCode2.decode(&running);
     assert!(!entry.settled && !entry.run_facts.step);
@@ -69,7 +64,6 @@ fn an_unfinished_step_is_not_settled_and_an_error_ends_the_run() {
     failed["error"] = json!({"type": "provider.error", "message": "overloaded"});
     let entry = OpenCode2.decode(&failed);
     assert!(entry.run_facts.errored && !entry.run_facts.completed_step);
-    assert!(entry.compaction_facts.assistant.unwrap().ends_run);
 }
 
 #[test]
@@ -85,7 +79,6 @@ fn a_runner_delivery_is_marked_from_the_rows_metadata() {
         .delivered_as
         .as_deref()
         .is_some_and(|d| d.contains("idle_start")));
-    assert!(entry.compaction_facts.prompt);
     let typed = json!({"id": "msg_t", "type": "user", "text": "typed", "time": {"created": 6}});
     let typed = OpenCode2.decode(&typed);
     assert_eq!(typed.origin, "host");

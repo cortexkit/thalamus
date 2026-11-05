@@ -527,7 +527,6 @@ fn message(row: Value) -> Result<Message, crate::Error> {
         point_read: false,
         tag_rendered: None,
         digest: crate::runner::store::transcript::digest(&row),
-        model_digest: None,
         edit: None,
         tags: Vec::new(),
         message: row,

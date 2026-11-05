@@ -104,8 +104,6 @@ fn pi_usage_with_a_missing_count_is_unreported() {
         let mut row = usage_row();
         row["message"]["usage"].as_object_mut().unwrap().remove(key);
         let decoded = Pi.decode(&row);
-        assert!(decoded.compaction_facts.usage.is_none(), "missing {key}");
-        assert!(decoded.compaction_facts.reading.is_none(), "missing {key}");
         assert_eq!(
             decoded.run_facts.usage,
             StepUsage::unreported(),
@@ -119,8 +117,6 @@ fn pi_all_zero_usage_is_unreported() {
     let mut row = usage_row();
     row["message"]["usage"] = json!({"input":0,"cacheRead":0,"cacheWrite":0,"output":0});
     let decoded = Pi.decode(&row);
-    assert!(decoded.compaction_facts.usage.is_none());
-    assert!(decoded.compaction_facts.reading.is_none());
     assert_eq!(decoded.run_facts.usage, StepUsage::unreported());
 }
 
@@ -130,8 +126,6 @@ fn pi_complete_usage_reports_zero_cache_counts_and_model() {
     row["message"]["provider"] = json!("probe");
     row["message"]["model"] = json!("probe-model");
     let decoded = Pi.decode(&row);
-    assert_eq!(decoded.compaction_facts.usage, Some((11, 0, 0, 2)));
-    assert_eq!(decoded.compaction_facts.reading, Some(11));
     assert_eq!(decoded.run_facts.provider, "probe");
     assert_eq!(decoded.run_facts.model, "probe-model");
     assert_eq!(decoded.run_facts.usage.input_tokens, Some(11));
@@ -145,12 +139,12 @@ fn pi_complete_usage_reports_zero_cache_counts_and_model() {
 fn pi_stop_reasons_and_separate_tool_results_supply_run_facts() {
     // The run facts keep Pi's own reason; the normalized one comes from the contract's
     // `pi-ai` table, where a cancel (`aborted`) is `other`, not a provider error.
-    for (stop, normalized, errored, ends_run) in [
-        ("stop", "stop", false, true),
-        ("toolUse", "tool_calls", false, false),
-        ("length", "length", false, true),
-        ("error", "error", true, true),
-        ("aborted", "other", true, true),
+    for (stop, normalized, errored) in [
+        ("stop", "stop", false),
+        ("toolUse", "tool_calls", false),
+        ("length", "length", false),
+        ("error", "error", true),
+        ("aborted", "other", true),
     ] {
         let mut row = usage_row();
         row["message"]["stopReason"] = json!(stop);
@@ -170,9 +164,6 @@ fn pi_stop_reasons_and_separate_tool_results_supply_run_facts() {
         .unwrap()
         .unwrap();
         assert_eq!(serde_json::to_value(finish).unwrap(), normalized);
-        let assistant = decoded.compaction_facts.assistant.unwrap();
-        assert_eq!(assistant.ends_run, ends_run);
-        assert!(assistant.sends_tool_call);
     }
     let pending = row("assistant", json!([]));
     assert!(!Pi.decode(&pending).run_facts.step);
@@ -188,7 +179,6 @@ fn pi_stop_reasons_and_separate_tool_results_supply_run_facts() {
         assert!(!decoded.run_facts.completed_step);
         assert!(!decoded.run_facts.errored);
         assert!(decoded.run_facts.finish.is_none());
-        assert!(decoded.compaction_facts.assistant.is_none());
         assert_eq!(decoded.run_facts.usage, StepUsage::unreported());
     }
 }
@@ -258,7 +248,6 @@ async fn pi_bad_timestamp_is_refused_as_transcript_unreadable() {
                     point_read: false,
                     tag_rendered: Some(false),
                     digest: store::transcript::digest(&row),
-                    model_digest: None,
                     edit: None,
                     tags: vec![],
                     message: row,

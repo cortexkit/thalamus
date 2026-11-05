@@ -288,7 +288,6 @@ async fn revert_read_stays_window_sized() {
                         &inputs,
                         Some(&store::window::WindowCut {
                             marker_written_at: None,
-                            fold_seed: None,
                             first_ordinal: first as u64,
                             mid: "native-cut".into(),
                             summary_mid: "native-summary".into(),
@@ -297,10 +296,7 @@ async fn revert_read_stays_window_sized() {
                             head: None,
                         }),
                     )?;
-                    let mut cut = tx.window_cut(&session.lineage)?.unwrap();
-                    cut.fold_seed =
-                        tx.export_window_fold_seed(&session.lineage, (first - 1) as u64)?;
-                    tx.set_window_cut(&session.lineage, Some(&cut))
+                    Ok(())
                 })
                 .unwrap();
             let marker = json!({"info":{"id":"native-cut","role":"user"},"parts":[{"type":"compaction","tail_start_id":format!("seed-{first}")} ]});
@@ -415,7 +411,6 @@ async fn resync_batches_publish_only_the_complete_window() {
                         point_read: false,
                         tag_rendered: Some(false),
                         digest: store::transcript::digest(&value),
-                        model_digest: None,
                         edit: None,
                         tags: vec![],
                         message: value,

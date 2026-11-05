@@ -209,6 +209,9 @@ LOCAL_BENCHMARKS = {
 # rows exceed SQLite's single-value limit (prints time, peak RSS and database/WAL size).
 LOCAL_CAPACITY = {
     "thalamus-harness-module runner::store::entries::tests::stores_175000_entries_beyond_single_value_limit_and_pages",
+    # Deleting a million rows of tables nothing reads at module start, in short batches
+    # (prints the total time and the longest batch).
+    "thalamus-harness-module runner::store::unread_rows::tests::reclaims_a_million_unread_rows_in_short_batches",
 }
 
 

@@ -4,7 +4,6 @@ mod opencode;
 pub(crate) mod opencode2;
 pub(crate) mod pi;
 
-use crate::compaction::opencode::{MessageFacts, PartShapes};
 use crate::runner::descriptor::Described;
 use crate::runner::{media, usage::EntryFacts, SessionRecord};
 use serde_json::Value;
@@ -61,8 +60,6 @@ pub(crate) struct DecodedEntry<'a> {
     pub delivered_as: Option<String>,
     pub native_parts: Option<Vec<NativePart>>,
     pub(in crate::runner) run_facts: EntryFacts,
-    pub compaction_facts: MessageFacts,
-    pub part_shapes: PartShapes,
     pub created: u64,
     pub native: bool,
     pub settled: bool,

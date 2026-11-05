@@ -25,7 +25,6 @@ mod retention;
 pub(crate) mod retention_fence;
 // Entry storage is installed but does not replace the legacy session record yet.
 pub(crate) mod call_identity;
-pub(crate) mod compaction_facts;
 pub(crate) mod display_rules;
 #[allow(dead_code)]
 pub(crate) mod entries;
@@ -42,6 +41,7 @@ pub(crate) type DeliveredMessage = (String, Option<String>, Option<String>);
 pub(crate) mod session_parts;
 pub(crate) mod session_usage;
 pub(crate) mod transcript;
+pub(crate) mod unread_rows;
 pub(crate) mod uploads;
 pub(crate) mod window;
 
@@ -776,30 +776,6 @@ impl Store {
                     fresh: Default::default(),
                 }
                 .rebuild_projections(&lineage, count)
-            })?;
-        }
-        // Likewise, lineages whose entries were stored before the compaction facts
-        // existed get their fact rows once here, so a model step never meets an entry
-        // without one.
-        let unfolded: Vec<(String, String, u64)> = store.with_conn(|conn| {
-            let mut query = conn.prepare("SELECT session_ref, lineage, entry_count FROM harness_runner_lineage l WHERE entry_count>0 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry_fact f WHERE f.session_ref=l.session_ref AND f.lineage=l.lineage AND f.ordinal=l.entry_count-1) AND (EXISTS(SELECT 1 FROM harness_runner_window w WHERE w.session_ref=l.session_ref AND w.lineage=l.lineage) OR NOT EXISTS(SELECT 1 FROM harness_runner_session s WHERE s.session_ref=l.session_ref))")?;
-            let unfolded = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect();
-            unfolded
-        })?;
-        for (session_ref, lineage, count) in unfolded {
-            store.with_conn_fenced(|tx| {
-                Tx {
-                    tx,
-                    session_ref: &session_ref,
-                    events: Vec::new(),
-                    step_hints: None,
-                    finished_runs: Default::default(),
-                    high_water: None,
-                    lifetime_changed: Default::default(),
-                    content: Some(&content),
-                    fresh: Default::default(),
-                }
-                .rebuild_compaction_facts(&lineage, count)
             })?;
         }
         retention::enable(&store)?;

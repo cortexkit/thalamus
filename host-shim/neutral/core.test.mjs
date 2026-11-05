@@ -3,7 +3,7 @@ import test from "node:test";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { resolve } from "node:path";
-import { canonical, digest, frozenDigest } from "./digest.mjs";
+import { canonical, digest } from "./digest.mjs";
 import { failure, within } from "./deadline.mjs";
 import { createQueue, stampRender } from "./queue.mjs";
 import { createEvents } from "./events.mjs";
@@ -14,7 +14,6 @@ const hash = (text) => createHash("sha256").update(text).digest("hex");
 const entry = (id, text = "hello") => ({ id, message: { content: [{ type: "text", text }] } });
 const codec = {
   messageID: (value) => value.id,
-  modelDigest: (value) => digest(value, (value) => value.message),
 };
 
 test("neutral canonical JSON retains JSON value rules and sorts nested keys", () => {
@@ -22,20 +21,16 @@ test("neutral canonical JSON retains JSON value rules and sorts nested keys", ()
   assert.equal(canonical({ toJSON: () => ({ b: 1, a: 2 }) }), '{"a":2,"b":1}');
 });
 
-test("neutral digests use host projection and stored-part accessors, including id-less parts", () => {
+test("neutral digests hash the canonical form of the host's projection", () => {
   const value = entry("e1");
   const project = (value) => value.message;
   const expected = hash('{"content":[{"text":"hello","type":"text"}]}');
   assert.equal(digest(value, project), expected);
-  assert.equal(frozenDigest(value, { project, parts: (value) => value.message.content,
-    withParts: (value, content) => ({ ...value, message: { content } }), includePart: () => true }), expected);
-  value.message.content.push({ type: "text", text: "temporary", transient: true });
-  assert.equal(frozenDigest(value, { project, parts: (value) => value.message.content,
-    withParts: (value, content) => ({ ...value, message: { content } }), includePart: (part) => !part.transient }), expected);
+  value.message.content.push({ type: "text", text: "more" });
   assert.notEqual(digest(value, project), expected);
 });
 
-test("neutral queue defers encoding and uses host ids and model digests", async () => {
+test("neutral queue defers encoding, uses host ids and sends no model digest", async () => {
   const batches = [];
   let serializations = 0;
   const value = entry("e1");
@@ -52,7 +47,8 @@ test("neutral queue defers encoding and uses host ids and model digests", async 
     assert.equal(batches.length, 1);
     const item = batches[0].batch.messages[0];
     assert.equal(item.mid, "e1");
-    assert.equal(item.model_digest, hash('{"content":[{"text":"hello","type":"text"}]}'));
+    // Nothing reads what the model saw of a message, so the queue doesn't compute it.
+    assert.equal(Object.hasOwn(item, "model_digest"), false);
     assert.equal(item.digest, hash(JSON.stringify(entry("e1"))));
     assert.deepEqual(JSON.parse(batches[0].encoded[0]).message, entry("e1"));
     assert.deepEqual(queue.cursor, { mid: "e1", ordinal: 4 });
@@ -109,22 +105,6 @@ test("neutral queue carries optional parent_mid on enqueue and raw-entry resync"
       }
     } finally { queue.close(); }
   }
-});
-
-test("neutral queue does not digest live entries or point-read placeholders", async () => {
-  const batches = [];
-  const queue = createQueue({ messageID: codec.messageID, modelDigest: () => { throw new Error("no final parts"); },
-    client: { batch: async (batch) => {
-      batches.push(batch);
-      return { accepted: true, assigned: [{ mid: "point", ordinal: 0 }] };
-  } } });
-  try {
-    queue.configure({ lineage: "line" });
-    queue.enqueue({ messages: [{ message: entry("live"), live: true }, { message: entry("point"), point_read: true }], steps: [] });
-    await queue.idle();
-    assert.equal(batches.length, 1);
-    assert.ok(batches[0].messages.every((item) => !Object.hasOwn(item, "model_digest")));
-  } finally { queue.close(); }
 });
 
 const eventShape = {

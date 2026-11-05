@@ -22,10 +22,3 @@ export function canonical(value) {
 export function digest(message, project = (value) => value) {
   return createHash("sha256").update(canonical(project(message)), "utf8").digest("hex");
 }
-
-// A host may add transient parts only for a step. Its accessors and predicate
-// select the stored parts before applying the same model-visible projection.
-export function frozenDigest(message, { project, parts, withParts, includePart }) {
-  const value = parts(message);
-  return digest(withParts(message, Array.isArray(value) ? value.filter(includePart) : value), project);
-}

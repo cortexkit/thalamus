@@ -297,37 +297,106 @@ fn opencode2_target(
 
 /// The reference sets of a finished OpenCode 2 assistant message: one per tool call
 /// whose tool declares reference slots, scanning those arguments, and one for its reply
-/// text. `targets` holds what each number the message references resolves to.
+/// text when that names a reference. A reply that names none has an empty set, which is
+/// never stored: its descriptor is derived from the reply when it is read
+/// ([`empty_reply_set`]). `targets` holds what each number the message references
+/// resolves to.
 fn opencode2_scan(
     message: &Value,
     catalog: &Catalog,
     targets: &BTreeMap<u64, wire::Target>,
 ) -> Vec<(Option<String>, wire::Resolution)> {
-    let mut reply = wire::Resolution::new();
     let mut sets = Vec::new();
     for item in message["content"].as_array().into_iter().flatten() {
-        match item["type"].as_str() {
-            Some("text") => {
-                if let Some(text) = item["text"].as_str() {
-                    reply.reply(text, targets, &mut mint);
-                }
+        if item["type"] != "tool" {
+            continue;
+        }
+        let Some(key) = super::call_identity::opencode2_key(message, item) else {
+            continue;
+        };
+        let Some(slots) = item["name"].as_str().and_then(|name| catalog.get(name)) else {
+            continue;
+        };
+        let mut call = wire::Resolution::new();
+        call.call(&item["state"]["input"], slots, true, targets, &mut mint);
+        sets.push((Some(key), call));
+    }
+    let reply = opencode2_reply(message, targets);
+    if !reply.records.is_empty() {
+        sets.push((None, reply));
+    }
+    sets
+}
+
+/// The references the reply text of OpenCode 2 message `message` names, in the order
+/// its text items hold them, resolved through `targets`.
+fn opencode2_reply(message: &Value, targets: &BTreeMap<u64, wire::Target>) -> wire::Resolution {
+    let mut reply = wire::Resolution::new();
+    for item in message["content"].as_array().into_iter().flatten() {
+        if item["type"] == "text" {
+            if let Some(text) = item["text"].as_str() {
+                reply.reply(text, targets, &mut mint);
             }
-            Some("tool") => {
-                let Some(key) = super::call_identity::opencode2_key(message, item) else {
-                    continue;
-                };
-                let Some(slots) = item["name"].as_str().and_then(|name| catalog.get(name)) else {
-                    continue;
-                };
-                let mut call = wire::Resolution::new();
-                call.call(&item["state"]["input"], slots, true, targets, &mut mint);
-                sets.push((Some(key), call));
-            }
-            _ => {}
         }
     }
-    sets.push((None, reply));
-    sets
+    reply
+}
+
+/// What the set id of a reply that names no reference starts with, followed by the
+/// reply's id. Stored sets have random ids (UUIDs), which never start with it.
+const EMPTY_REPLY_SET: &str = "empty-reply:";
+
+/// The descriptor of the empty reference set of OpenCode 2 reply `mid`, whose served
+/// body is `message`, when that is the set it has and none is stored: it is a finished
+/// assistant message, its reference work is done (the empty set is the one that work
+/// found), no set of its reply text is stored (a reply stored before empty sets stopped
+/// being written keeps its own), and its text names no reference. Nothing is stored for
+/// an empty set, so its id and descriptor are a function of the reply's id, the same at
+/// every read. A descriptor over the contract's size limit (a very long message id) is
+/// not served.
+fn empty_reply_set(
+    tx: &store::Tx<'_>,
+    mid: &str,
+    message: &Value,
+) -> rusqlite::Result<Option<wire::Descriptor>> {
+    if message["type"] != "assistant"
+        || !message["time"]["completed"].is_number()
+        || !opencode2_reply(message, &BTreeMap::new())
+            .records
+            .is_empty()
+        || tx.owes_output_refs_for(mid)?
+        || tx
+            .output_ref_descriptors(mid)?
+            .iter()
+            .any(|descriptor| descriptor.call_key.is_none())
+    {
+        return Ok(None);
+    }
+    let descriptor =
+        wire::Descriptor::new(format!("{EMPTY_REPLY_SET}{mid}"), mid, "rich-ui/1", &[]);
+    Ok(descriptor.check(&[]).then_some(descriptor))
+}
+
+/// The records of the empty set `set_id` names in `session`: none, when the id is an
+/// empty reply set's and the session still holds that reply with an empty set. `None`
+/// for any other id, which is no set of this session.
+fn empty_reply_records(
+    tx: &store::Tx<'_>,
+    session: &SessionRecord,
+    set_id: &str,
+) -> rusqlite::Result<Option<Vec<wire::Record>>> {
+    let Some(mid) = set_id.strip_prefix(EMPTY_REPLY_SET) else {
+        return Ok(None);
+    };
+    if session.harness != crate::opencode2::HARNESS {
+        return Ok(None);
+    }
+    let Some(entry) = tx.entry_by_mid(&session.lineage, mid)? else {
+        return Ok(None);
+    };
+    let message: Value =
+        serde_json::from_str(&entry.raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    Ok(empty_reply_set(tx, mid, &message)?.map(|_| Vec::new()))
 }
 
 /// One reply's reference sets: each tool call's, by call key, and its reply text's.
@@ -684,9 +753,9 @@ impl Runner {
         params: &Value,
     ) -> Result<Value, Refusal> {
         let key = binding.session_ref()?;
-        if self.readable_snapshot(&key)?.is_none() {
+        let Some(session) = self.readable_snapshot(&key)? else {
             return Err(unknown());
-        }
+        };
         let allowed: &[&str] = if method == ops::SESSION_OUTPUT_REFS {
             &["set_id", "after"]
         } else {
@@ -714,7 +783,10 @@ impl Runner {
                 serde_json::from_value(params.clone()).map_err(|_| Refusal::invalid("set_id"))?;
             let records = self
                 .store
-                .snapshot(&key, |tx| tx.output_ref_records(&request.set_id))?
+                .snapshot(&key, |tx| match tx.output_ref_records(&request.set_id)? {
+                    Some(records) => Ok(Some(records)),
+                    None => empty_reply_records(tx, &session, &request.set_id),
+                })?
                 .ok_or_else(unknown)?;
             Ok(json!(wire::Page::from_records(
                 &records,
@@ -763,9 +835,14 @@ impl Runner {
     }
 }
 
+/// Put the reference set descriptors of message `mid` on its display row: each call
+/// set's on its call, and its reply text's on the row. `opencode2` is the message's
+/// served body when it is an OpenCode 2 row, whose reply that names no reference shows
+/// its derived empty set.
 pub(super) fn display(
     tx: &store::Tx<'_>,
     mid: &str,
+    opencode2: Option<&Value>,
     row: &mut cortexkit_role_llm_runner::display::DisplayRow,
 ) -> rusqlite::Result<()> {
     for descriptor in tx.output_ref_descriptors(mid)? {
@@ -779,6 +856,11 @@ pub(super) fn display(
             }
         } else {
             row.output_refs = Some(descriptor);
+        }
+    }
+    if let Some(message) = opencode2 {
+        if row.output_refs.is_none() {
+            row.output_refs = empty_reply_set(tx, mid, message)?;
         }
     }
     Ok(())

@@ -1,10 +1,7 @@
 //! Pi extraction consumes llm-runner's `served_body`: the journal row with its
 //! model-visible content already edited by the active path's context edits.
 use super::{DecodedEntry, EntryCodec, NativePart};
-use crate::compaction::{
-    opencode::{AssistantFacts, MessageFacts},
-    pi,
-};
+use crate::compaction::pi;
 use crate::runner::descriptor::{self as media, Described, Payload};
 use crate::runner::{
     media::{json_path, MediaPart, StoredPart},
@@ -106,26 +103,6 @@ impl EntryCodec for Pi {
                     })
                     .collect()
             }),
-            compaction_facts: MessageFacts {
-                prompt: role == Some("user"),
-                settled,
-                assistant: assistant.then(|| AssistantFacts {
-                    ends_run: stop.is_some_and(|stop| stop != "toolUse"),
-                    sends_tool_call: message["content"]
-                        .as_array()
-                        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "toolCall")),
-                }),
-                reading: usage.and_then(|(input, read, write, _)| {
-                    input
-                        .checked_add(read)?
-                        .checked_add(write)
-                        .filter(|n| *n > 0)
-                }),
-                usage,
-                chars: pi::chars(value),
-                ..MessageFacts::default()
-            },
-            part_shapes: pi::part_shapes(value),
             run_facts: EntryFacts {
                 assistant,
                 errored,

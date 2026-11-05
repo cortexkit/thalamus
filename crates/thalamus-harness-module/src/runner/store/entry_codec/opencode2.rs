@@ -7,7 +7,6 @@
 //! The runner's own deliveries are marked in the row's `metadata`, which OpenCode stores
 //! as sent on a prompt, under [`DELIVERY_KEY`].
 use super::{DecodedEntry, EntryCodec, NativePart};
-use crate::compaction::opencode::{AssistantFacts, MessageFacts};
 use crate::runner::descriptor::{self as media, Described, Payload};
 use crate::runner::media::{json_path, MediaPart, StoredPart};
 use crate::runner::usage::EntryFacts;
@@ -63,7 +62,6 @@ impl EntryCodec for OpenCode2 {
         >(delivery.clone())
         .ok()
         .and_then(|delivered| serde_json::to_string(&delivered).ok());
-        let counts = usage(value);
         let settled = !assistant || completed;
         DecodedEntry {
             codec: &OpenCode2,
@@ -95,27 +93,6 @@ impl EntryCodec for OpenCode2 {
                     })
                     .collect(),
             ),
-            compaction_facts: MessageFacts {
-                prompt: matches!(value["type"].as_str(), Some("user" | "synthetic")),
-                settled,
-                assistant: assistant.then(|| AssistantFacts {
-                    ends_run: error || finish.is_some_and(|finish| finish != "tool-calls"),
-                    sends_tool_call: content(value).iter().any(|item| item["type"] == "tool"),
-                }),
-                reading: counts.and_then(|(input, read, write, _)| {
-                    input
-                        .checked_add(read)?
-                        .checked_add(write)
-                        .filter(|total| *total > 0)
-                }),
-                usage: counts,
-                chars: chars(value),
-                ..MessageFacts::default()
-            },
-            part_shapes: parts(value)
-                .into_iter()
-                .map(|(_, part)| (part["type"] == "tool", part_chars(part)))
-                .collect(),
             run_facts: EntryFacts {
                 assistant,
                 errored: error,
@@ -222,40 +199,6 @@ fn parts(row: &Value) -> Vec<(String, &Value)> {
         .enumerate()
         .map(|(index, file)| (format!("file:{index}"), file))
         .collect()
-}
-
-fn part_chars(part: &Value) -> u64 {
-    let text = |value: &Value| value.as_str().map_or(0, |text| text.chars().count() as u64);
-    match part["type"].as_str() {
-        Some("tool") => part["state"]["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|block| text(&block["text"]))
-            .sum(),
-        _ => text(&part["text"]),
-    }
-}
-
-fn chars(row: &Value) -> u64 {
-    let own = row["text"]
-        .as_str()
-        .map_or(0, |text| text.chars().count() as u64);
-    own + parts(row)
-        .into_iter()
-        .map(|(_, part)| part_chars(part))
-        .sum::<u64>()
-}
-
-/// OpenCode 2 stores 0 for a count the provider didn't report, so all four at 0 is no
-/// reading at all.
-fn usage(row: &Value) -> Option<(u64, u64, u64, u64)> {
-    let tokens = &row["tokens"];
-    let input = tokens["input"].as_u64()?;
-    let read = tokens["cache"]["read"].as_u64()?;
-    let write = tokens["cache"]["write"].as_u64()?;
-    let output = tokens["output"].as_u64()? + tokens["reasoning"].as_u64().unwrap_or(0);
-    (input != 0 || read != 0 || write != 0 || output != 0).then_some((input, read, write, output))
 }
 
 /// Every payload location of `row`: inline file data and tool arguments, reasoning and

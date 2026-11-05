@@ -54,7 +54,6 @@ impl Setup {
                 point_read: false,
                 tag_rendered: None,
                 digest: String::new(),
-                model_digest: None,
                 edit: None,
                 tags: vec![],
                 message,

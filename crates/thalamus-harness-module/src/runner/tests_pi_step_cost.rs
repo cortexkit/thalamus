@@ -118,7 +118,6 @@ impl Rig {
                     &[],
                     Some(&store::window::WindowCut {
                         marker_written_at: None,
-                        fold_seed: None,
                         head: None,
                         first_ordinal,
                         mid: marker.into(),

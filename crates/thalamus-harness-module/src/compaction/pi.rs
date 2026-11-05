@@ -1,5 +1,5 @@
-//! What the runner needs to know about stored Pi journal rows: their role, their
-//! top-level parts as the llm-runner contract counts them, and their size.
+//! What the runner needs to know about stored Pi journal rows: their role and their
+//! top-level parts as the llm-runner contract counts them.
 use cortexkit_role_llm_runner::serializer_profile::{pi_projected_content, top_level_part_count};
 use serde_json::Value;
 
@@ -52,25 +52,6 @@ pub(crate) fn parts(row: &Value) -> Result<Vec<(String, Value)>, String> {
             (index.to_string(), part.clone())
         })
         .collect())
-}
-
-fn row_parts(row: &Value) -> Vec<(String, Value)> {
-    parts(row).unwrap_or_default()
-}
-
-/// For each part of a Pi row, in key order: whether it is a tool result's output (as
-/// opposed to text), and the characters the estimator counts for it.
-pub(crate) fn part_shapes(row: &Value) -> super::opencode::PartShapes {
-    let tool = role(row) == Some("toolResult");
-    row_parts(row)
-        .iter()
-        .map(|(_, part)| (tool, super::opencode::part_chars(part) as u64))
-        .collect()
-}
-
-/// The characters the estimator counts for a whole Pi row under an empty plan.
-pub(crate) fn chars(row: &Value) -> u64 {
-    part_shapes(row).iter().map(|(_, chars)| chars).sum()
 }
 
 /// Whether a stored row is a Pi journal entry rather than an OpenCode message: Pi rows

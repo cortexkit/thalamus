@@ -44,7 +44,6 @@ async fn batch_impl(f: &Fixture, messages: Vec<Value>, steps: Vec<Step>, point_r
             point_read,
             mid: message["info"]["id"].as_str().unwrap().into(),
             digest: store::transcript::digest(&message),
-            model_digest: None,
             edit: None,
             message,
             tags: vec![],
@@ -825,7 +824,7 @@ async fn history_work_on(size: usize, measured: Measured) -> Work {
         assert_eq!(raw.len(), size);
     }
     f.store.with_conn(|conn| {
-        for table in ["harness_runner_entry_media","harness_runner_entry_part","harness_runner_entry_fact","harness_runner_entry","harness_runner_window_tag","harness_runner_message_index","harness_runner_run_summary"] { conn.execute(&format!("DELETE FROM {table} WHERE session_ref=?1"),[key()])?; }
+        for table in ["harness_runner_entry_media","harness_runner_entry_part","harness_runner_entry","harness_runner_window_tag","harness_runner_message_index","harness_runner_run_summary"] { conn.execute(&format!("DELETE FROM {table} WHERE session_ref=?1"),[key()])?; }
         conn.execute("UPDATE harness_runner_lineage SET entry_count=0,host_count=0,last_mid=NULL,last_assistant_ordinal=NULL,latest_attributed_run=NULL,tagged_through=NULL,projection_through=NULL WHERE session_ref=?1",[key()])?;
         Ok(())
     }).unwrap();
@@ -1666,167 +1665,4 @@ async fn a_run_waiting_on_a_held_call_is_the_heads_active_run_while_the_window_i
         "session.head names an earlier run while the held turn runs: {head}"
     );
     assert_eq!(head["last_run_state"]["state"], "active", "{head}");
-}
-
-/// The plugin reports what the model saw of each message with each batch, and the
-/// runner keeps those digests, but an open never hands them back: no host reads them,
-/// and for a head with tens of thousands of messages the list made the open reply
-/// larger than the Pi extension accepts, so every reattach was refused.
-#[tokio::test]
-async fn an_open_carries_no_model_digests() {
-    let f = fixture();
-    let (_, parent) = active(&f).await;
-    let reply = tool_message(&parent, true);
-    f.host.push_raw(&reply.to_string());
-    let message = |model_digest: &str| Message {
-        live: false,
-        point_read: false,
-        mid: "tool-step".into(),
-        digest: store::transcript::digest(&reply),
-        model_digest: Some(model_digest.into()),
-        edit: None,
-        message: reply.clone(),
-        tags: vec![],
-        tag_rendered: Some(false),
-    };
-    let (first, second) = ("a".repeat(64), "b".repeat(64));
-    let lineage = f.runner.session(&key()).unwrap().unwrap().lineage;
-    f.runner
-        .batch(
-            &key(),
-            Batch {
-                lineage: lineage.clone(),
-                base: None,
-                messages: vec![message(&first)],
-                steps: vec![],
-                refusal: None,
-                resync: None,
-            },
-        )
-        .await
-        .unwrap();
-    let open = f.runner.open(&key()).await.unwrap();
-    assert!(
-        open.fields.get("frozen_digests").is_none(),
-        "{:?}",
-        open.fields
-    );
-    // A message the runner already holds keeps the digest it was stored with.
-    f.runner
-        .batch(
-            &key(),
-            Batch {
-                lineage: lineage.clone(),
-                base: None,
-                messages: vec![message(&second)],
-                steps: vec![],
-                refusal: None,
-                resync: None,
-            },
-        )
-        .await
-        .unwrap();
-    let open = f.runner.open(&key()).await.unwrap();
-    assert!(
-        open.fields.get("frozen_digests").is_none(),
-        "{:?}",
-        open.fields
-    );
-    // The tool result was edited while the host was stopped: the resync replaces the
-    // window and its digests.
-    let mut window: Vec<Value> = f.host.session(|s| {
-        s.rows
-            .iter()
-            .map(|row| serde_json::from_str(row).unwrap())
-            .collect()
-    });
-    for row in &mut window {
-        if row["info"]["id"] == "tool-step" {
-            row["parts"][0]["state"]["output"] = json!("edited while stopped");
-        }
-    }
-    let reported: Vec<Message> = window
-        .iter()
-        .map(|value| Message {
-            live: false,
-            point_read: false,
-            mid: value["info"]["id"].as_str().unwrap().into(),
-            digest: store::transcript::digest(value),
-            model_digest: Some(second.clone()),
-            edit: None,
-            message: value.clone(),
-            tags: vec![],
-            tag_rendered: Some(false),
-        })
-        .collect();
-    f.runner
-        .batch(
-            &key(),
-            Batch {
-                lineage: lineage.clone(),
-                base: None,
-                messages: reported,
-                steps: vec![],
-                refusal: None,
-                resync: Some(json!({"id": uuid::Uuid::new_v4().to_string(), "offset": 0,
-                    "final": true, "reason": "frozen_changed"})),
-            },
-        )
-        .await
-        .unwrap();
-    let after = f.runner.session(&key()).unwrap().unwrap().lineage;
-    assert_ne!(after, lineage, "a resync starts a new lineage");
-    let open = f.runner.open(&key()).await.unwrap();
-    assert!(
-        open.fields.get("frozen_digests").is_none(),
-        "{:?}",
-        open.fields
-    );
-}
-
-/// An answer that finishes after the last model step has no later message-list update
-/// to bring its parts, so the plugin sends its id with no parts and the runner reads
-/// the completed answer from the host (a point read). A model digest sent with that
-/// partless message describes it, not the answer the runner stores, so the runner
-/// keeps none, and the next host start never compares the host's copy against it.
-#[tokio::test]
-async fn a_point_read_message_keeps_no_model_digest_from_its_placeholder() {
-    let f = fixture();
-    let (_, parent) = active(&f).await;
-    let reply = tool_message(&parent, true);
-    f.host.push_raw(&reply.to_string());
-    let placeholder = json!({"info": reply["info"], "parts": []});
-    let lineage = f.runner.session(&key()).unwrap().unwrap().lineage;
-    f.runner
-        .batch(
-            &key(),
-            Batch {
-                lineage,
-                base: None,
-                messages: vec![Message {
-                    live: false,
-                    point_read: true,
-                    mid: "tool-step".into(),
-                    digest: store::transcript::digest(&placeholder),
-                    model_digest: Some("c".repeat(64)),
-                    edit: None,
-                    message: placeholder,
-                    tags: vec![],
-                    tag_rendered: Some(false),
-                }],
-                steps: vec![],
-                refusal: None,
-                resync: None,
-            },
-        )
-        .await
-        .unwrap();
-    let open = f.runner.open(&key()).await.unwrap();
-    assert!(
-        open.fields
-            .get("frozen_digests")
-            .is_none_or(|digests| digests.get("tool-step").is_none()),
-        "a point-read message kept its placeholder's digest: {:?}",
-        open.fields.get("frozen_digests")
-    );
 }

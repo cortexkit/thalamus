@@ -795,37 +795,6 @@ fn an_append_after_lost_summaries_rebuilds_them_first() {
     );
 }
 
-/// Entries with each compaction fact: a user naming its model, an assistant with a
-/// measured request, a provider overflow refusal and plain text.
-fn fact_rows() -> Vec<(String, String)> {
-    let rows = [
-        serde_json::json!({"info": {"id": "u", "role": "user", "agent": "build", "model": {"providerID": "p", "modelID": "m"}}, "parts": [{"type": "text", "text": "héllo"}]}),
-        serde_json::json!({"info": {"id": "a", "role": "assistant", "finish": "stop", "path": {"cwd": "/"}, "tokens": {"input": 9, "output": 2, "reasoning": 0, "cache": {"read": 1, "write": 0}}}, "parts": [{"type": "text", "text": "abc"}]}),
-        serde_json::json!({"info": {"id": "o", "role": "assistant", "error": {"name": "ContextOverflowError", "data": {"message": "300 tokens > 200 maximum"}}}, "parts": []}),
-        serde_json::json!({"info": {"id": "t", "role": "assistant", "finish": "tool-calls"}, "parts": [{"type": "text", "text": "z"}]}),
-    ];
-    rows.iter()
-        .map(|row| {
-            (
-                row["info"]["id"].as_str().unwrap().to_owned(),
-                row.to_string(),
-            )
-        })
-        .collect()
-}
-
-fn append_fact_rows(store: &Store) {
-    let rows = fact_rows();
-    store
-        .write("session", |tx| {
-            for (mid, raw) in &rows {
-                tx.append_entries("lineage", &[input(mid, raw)], SourceCheckpoint::default())?;
-            }
-            Ok(())
-        })
-        .unwrap();
-}
-
 /// The stored descriptor record of `lineage`'s entry at `ordinal`, as JSON for comparison.
 fn record(store: &Store, lineage: &str, ordinal: u64) -> Option<serde_json::Value> {
     store
