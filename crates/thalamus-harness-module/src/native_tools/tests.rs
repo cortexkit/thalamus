@@ -837,12 +837,12 @@ async fn native_named_module_selection_registers_that_module() {
     );
 }
 
-/// A session's tool route to its own compaction provider binds exactly the identity its
-/// compaction route does, the session's harness and session; a route to any other module
-/// keeps the tool harness and the host's session id. A module serving both roles keys one
-/// session's state by that identity, so a different one would show it an empty session.
+/// Every tool route of a session binds the session's own identity, its harness and
+/// session, which its compaction route binds too: a module serving both roles sees one
+/// session, and a tool module never sees a moved head as the old host's session of the
+/// same id.
 #[tokio::test]
-async fn the_compaction_providers_tool_route_binds_the_compaction_routes_identity() {
+async fn every_tool_route_binds_the_sessions_own_identity() {
     let (_root, ledger) = freeze_ledger();
     let provider = FakeAft::new(1000);
     let mut memory = catalog(1000);
@@ -858,19 +858,12 @@ async fn the_compaction_providers_tool_route_binds_the_compaction_routes_identit
         {"module_id": "magic-context"}
     ]))
     .unwrap();
-    let compaction = CompactionBind {
-        provider: "magic-context".into(),
+    let bind = SessionBind {
         identity: subc_protocol::BindIdentity::new("opencode2", "ses_head"),
     };
-    let lane = Lane::freeze(
-        provider.clone(),
-        ledger,
-        scope(),
-        &selections,
-        Some(compaction),
-    )
-    .await
-    .unwrap();
+    let lane = Lane::freeze(provider.clone(), ledger, scope(), &selections, Some(bind))
+        .await
+        .unwrap();
     provider.opens.lock().unwrap().clear();
     let session = SessionHandle {
         id: SessionId("ses_head".into()),
@@ -896,7 +889,7 @@ async fn the_compaction_providers_tool_route_binds_the_compaction_routes_identit
     assert_eq!(
         bound,
         vec![
-            ("aft".into(), TOOL_HARNESS.into(), "ses_head".into()),
+            ("aft".into(), "opencode2".into(), "ses_head".into()),
             (
                 "magic-context".into(),
                 "opencode2".into(),

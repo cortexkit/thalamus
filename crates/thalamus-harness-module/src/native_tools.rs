@@ -175,32 +175,32 @@ pub trait Provider: Send + Sync {
     ) -> Result<OpenedRoute, Outcome>;
 }
 
-/// The harness name a session's tool routes bind with, to every module but the session's
-/// own compaction provider. Tool modules namespace per-session state by it (AFT keeps
-/// tasks and undo history under it), so it stays what they have always seen.
+/// The harness name a tool route binds with when the session's own identity isn't known
+/// (a route opened outside a hosted session).
 pub(crate) const TOOL_HARNESS: &str = "opencode";
 
-/// A session's compaction provider and the identity its compaction route binds with.
+/// The identity a session's routes bind with: its harness and its session id, as its
+/// compaction route binds too.
 #[derive(Clone, Debug)]
-pub struct CompactionBind {
-    pub provider: String,
+pub struct SessionBind {
     pub identity: subc_protocol::BindIdentity,
 }
 
-/// The identity a tool route to `module_id` binds with for a session whose host knows it
-/// as `host_session`. A route to the session's own compaction provider binds exactly the
-/// identity the session's compaction route does: a module serving both roles keys one
-/// session's state by that identity, so another one would show it a second, empty session
-/// (its `ctx_note` and `ctx_expand` would find nothing). Every other module gets
-/// [`TOOL_HARNESS`] and the host's session id, as before.
+/// The identity a session's tool and command routes bind with, to every module: the
+/// session's own harness and session id. A module keys a session's state by it (AFT its
+/// background tasks and undo history, Magic Context its notes), and one module serving
+/// several roles sees one session under one identity. A head moved from another host
+/// keeps its session id but not its harness, so its routes never look like the old
+/// host's session, which may still run (a background task's completion must reach the
+/// moved head, not wake the old copy). Without a known session identity the route binds
+/// [`TOOL_HARNESS`] and the host's session id.
 pub(crate) fn tool_bind(
-    module_id: &str,
     host_session: &str,
-    compaction: Option<&CompactionBind>,
+    bind: Option<&SessionBind>,
 ) -> subc_protocol::BindIdentity {
-    match compaction {
-        Some(compaction) if compaction.provider == module_id => compaction.identity.clone(),
-        _ => subc_protocol::BindIdentity::new(TOOL_HARNESS, host_session),
+    match bind {
+        Some(bind) => bind.identity.clone(),
+        None => subc_protocol::BindIdentity::new(TOOL_HARNESS, host_session),
     }
 }
 
@@ -537,7 +537,7 @@ struct OwnerContext {
     provider: Arc<dyn Provider>,
     ledger: SharedLedger,
     scope: crate::management::SessionScope,
-    compaction: Option<CompactionBind>,
+    bind: Option<SessionBind>,
     calls: Arc<Mutex<std::collections::HashMap<String, oneshot::Sender<()>>>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -573,9 +573,8 @@ struct OwnerLane {
     calls: Arc<Mutex<std::collections::HashMap<String, oneshot::Sender<()>>>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
     scope: crate::management::SessionScope,
-    /// The session's compaction provider and its compaction route's identity, which
-    /// decide the identity this module's routes bind with ([`tool_bind`]).
-    compaction: Option<CompactionBind>,
+    /// The session's own identity, which this module's routes bind with ([`tool_bind`]).
+    bind: Option<SessionBind>,
 }
 impl Lane {
     /// Keep the frozen catalog, but retire every old-epoch route and notice subscription.
@@ -600,22 +599,21 @@ impl Lane {
                         calls: calls.clone(),
                         closed: closed.clone(),
                         scope: scope.clone(),
-                        compaction: entry.compaction.clone(),
+                        bind: entry.bind.clone(),
                     })
                 })
                 .collect(),
             registrations: self.registrations.clone(),
         })
     }
-    /// Freeze a session's tools from `selections`. `compaction` names the session's
-    /// compaction provider and its compaction route's identity, which that module's tool
-    /// routes then bind with too ([`tool_bind`]).
+    /// Freeze a session's tools from `selections`. `bind` is the session's own identity,
+    /// which every module's tool routes bind with ([`tool_bind`]).
     pub async fn freeze(
         provider: Arc<dyn Provider>,
         ledger: SharedLedger,
         scope: crate::management::SessionScope,
         selections: &[Selection],
-        compaction: Option<CompactionBind>,
+        bind: Option<SessionBind>,
     ) -> Result<Arc<Self>, OpenSessionError> {
         let mut entries = Vec::new();
         let mut registrations = Vec::new();
@@ -627,7 +625,7 @@ impl Lane {
             provider: provider.clone(),
             ledger: ledger.clone(),
             scope: scope.clone(),
-            compaction,
+            bind,
             calls: calls.clone(),
             closed: closed.clone(),
         };
@@ -956,17 +954,13 @@ impl OwnerLane {
             calls: context.calls,
             closed: context.closed,
             scope: context.scope,
-            compaction: context.compaction,
+            bind: context.bind,
         }))
     }
 
     /// Open a route to this module for `session`, bound as [`tool_bind`] says.
     async fn open_for(&self, session: &SessionHandle) -> Result<OpenedRoute, Outcome> {
-        let bind = tool_bind(
-            &self.module_id,
-            &session.native_id.0,
-            self.compaction.as_ref(),
-        );
+        let bind = tool_bind(&session.native_id.0, self.bind.as_ref());
         self.provider
             .open(&self.module_id, Some(&bind), Some(&self.scope))
             .await

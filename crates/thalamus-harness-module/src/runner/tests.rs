@@ -2478,10 +2478,10 @@ mod media_reads;
 #[path = "tests_output_refs.rs"]
 mod output_references;
 
-/// A session's compaction bind names its compaction provider and the exact harness and
-/// session its compaction route binds with; a session with no compaction item has none.
+/// A session's routes bind its own harness and session, the identity its compaction route
+/// binds, whether or not its plan names a compaction provider.
 #[tokio::test]
-async fn a_sessions_compaction_bind_is_its_compaction_routes_identity() {
+async fn a_sessions_bind_is_its_own_harness_and_session() {
     let f = fixture();
     f.call(
         &owner(),
@@ -2490,17 +2490,12 @@ async fn a_sessions_compaction_bind_is_its_compaction_routes_identity() {
     )
     .await
     .unwrap();
-    let mut session = f
+    let session = f
         .runner
         .session(&owner().session_ref().unwrap())
         .unwrap()
         .unwrap();
-    assert!(session.compaction_bind().is_none());
-    session.compaction = Some(
-        serde_json::from_value(json!({"provider": "magic-context", "preset": "head"})).unwrap(),
-    );
-    let bind = session.compaction_bind().unwrap();
-    assert_eq!(bind.provider, "magic-context");
+    let bind = session.session_bind();
     assert_eq!(
         (
             bind.identity.harness.as_str(),

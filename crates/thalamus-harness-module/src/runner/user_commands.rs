@@ -180,14 +180,14 @@ impl Invocation {
 struct CommandRoute {
     session: String,
     scope: Option<crate::management::SessionScope>,
-    compaction: Option<crate::native_tools::CompactionBind>,
+    bind: crate::native_tools::SessionBind,
 }
 impl From<&SessionRecord> for CommandRoute {
     fn from(session: &SessionRecord) -> Self {
         Self {
             session: session.session.clone(),
             scope: session.launch.scope.clone(),
-            compaction: session.compaction_bind(),
+            bind: session.session_bind(),
         }
     }
 }
@@ -683,9 +683,8 @@ impl Runner {
             provider.open(
                 module,
                 Some(&crate::native_tools::tool_bind(
-                    module,
                     &session.session,
-                    session.compaction.as_ref(),
+                    Some(&session.bind),
                 )),
                 session.scope.as_ref(),
             ),

@@ -56,7 +56,7 @@ impl HeadTools {
             self.ledger.clone(),
             scope,
             &record.launch.selections,
-            record.compaction_bind(),
+            Some(record.session_bind()),
         )
         .await
         .map_err(|_| "tool_catalog_unavailable")?;

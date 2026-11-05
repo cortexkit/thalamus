@@ -1205,16 +1205,13 @@ pub(crate) fn cleans_replies(
 }
 
 impl SessionRecord {
-    /// The session's compaction provider and the identity its compaction route binds
-    /// with, which that module's tool and command routes for the session bind with too
-    /// ([`crate::native_tools::tool_bind`]). `None` for a session with no compaction item.
-    pub(crate) fn compaction_bind(&self) -> Option<crate::native_tools::CompactionBind> {
-        self.compaction
-            .as_ref()
-            .map(|item| crate::native_tools::CompactionBind {
-                provider: item.provider.clone(),
-                identity: subc_protocol::BindIdentity::new(&self.harness, &self.session),
-            })
+    /// The identity the session's tool and command routes bind with, to every module:
+    /// its harness and session id, as its compaction route binds
+    /// ([`crate::native_tools::tool_bind`]).
+    pub(crate) fn session_bind(&self) -> crate::native_tools::SessionBind {
+        crate::native_tools::SessionBind {
+            identity: subc_protocol::BindIdentity::new(&self.harness, &self.session),
+        }
     }
 
     /// Whether this session's model replies are served cleaned of the tag notation the
