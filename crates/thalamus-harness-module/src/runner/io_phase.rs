@@ -1,6 +1,21 @@
 use super::{session_lock::SessionGuard, Runner};
 use serde_json::{json, Value};
 
+/// The members of a session record the check below compares. Decoding only these lets
+/// serde skip the rest of the record (a head's record holds its whole plan, hundreds of
+/// kilobytes) without building it, and this check runs around every call to a host.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct IoMembers {
+    lineage: Value,
+    lineage_no: Value,
+    host: Value,
+    parked: Value,
+    expired_at: Value,
+    ended_reason: Value,
+    render_tags: Value,
+}
+
 #[derive(Debug, PartialEq)]
 struct Version {
     session: Value,
@@ -31,18 +46,18 @@ pub(super) fn stale(error: &crate::Error) -> bool {
 impl Runner {
     fn io_version(&self, reference: &str) -> Result<Version, crate::Error> {
         let (session, transport, entries, _) = self.store.snapshot(reference, |tx| {
-            let row = tx.session::<Value>()?.unwrap_or(Value::Null);
-            let retired = !row["expired_at"].is_null();
+            let row = tx.session::<IoMembers>()?.unwrap_or_default();
+            let retired = !row.expired_at.is_null();
             // A retained tombstone names the erased lineage until fresh admission.
             // Its content catalog and compaction state no longer belong to a window.
-            let entries = match row["lineage"].as_str() {
+            let entries = match row.lineage.as_str() {
                 Some(lineage) if !retired => tx.entry_catalog(lineage)?.end,
                 _ => 0,
             };
-            let session = json!({"lineage":row["lineage"],"lineage_no":row["lineage_no"],
-                "host":row["host"],"parked":row["parked"],"expired_at":row["expired_at"],
-                "ended_reason":row["ended_reason"],
-                "render_tags":row["render_tags"]});
+            let session = json!({"lineage":row.lineage,"lineage_no":row.lineage_no,
+                "host":row.host,"parked":row.parked,"expired_at":row.expired_at,
+                "ended_reason":row.ended_reason,
+                "render_tags":row.render_tags});
             Ok((session, tx.transport()?.0, entries, retired))
         })?;
         Ok(Version {

@@ -68,6 +68,18 @@ fn typed_store_error(changed: Option<String>, error: cortexkit_store::StoreError
     }
 }
 
+/// Per session, for tests: calls that read message bodies from the harness.
+#[cfg(test)]
+pub(crate) static HOST_BODY_READS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Per session, for tests: whole session records decoded, and their bytes.
+#[cfg(test)]
+pub(crate) static RECORD_DECODES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (u64, u64)>>,
+> = std::sync::LazyLock::new(Default::default);
+
 #[derive(Clone)]
 pub(crate) struct Store {
     db: Arc<SqliteStore>,
@@ -84,6 +96,10 @@ pub(crate) struct Store {
     event_reads: Arc<AtomicU64>,
     #[cfg(test)]
     write_transactions: Arc<AtomicU64>,
+    /// Write transactions by the source line that opened each, for tests that find
+    /// which code writes.
+    #[cfg(test)]
+    write_sites: Arc<Mutex<std::collections::BTreeMap<String, u64>>>,
 }
 
 pub(crate) struct Tx<'a> {
@@ -217,15 +233,24 @@ impl Tx<'_> {
         Ok(())
     }
     pub fn session<T: DeserializeOwned>(&self) -> rusqlite::Result<Option<T>> {
-        self.tx
+        let record = self
+            .tx
             .query_row(
                 "SELECT record FROM harness_runner_session WHERE session_ref=?1",
                 [self.session_ref],
                 |r| r.get::<_, String>(0),
             )
-            .optional()?
-            .map(|t| decode(&t))
-            .transpose()
+            .optional()?;
+        #[cfg(test)]
+        if let Some(record) = &record {
+            if std::any::type_name::<T>().ends_with("SessionRecord") {
+                let mut counts = RECORD_DECODES.lock().unwrap_or_else(|p| p.into_inner());
+                let entry = counts.entry(self.session_ref.to_owned()).or_default();
+                entry.0 += 1;
+                entry.1 += record.len() as u64;
+            }
+        }
+        record.map(|t| decode(&t)).transpose()
     }
     pub fn put_session<T: Serialize>(&self, record: &T, now: u64) -> rusqlite::Result<()> {
         self.put_session_kind(record, now, false)
@@ -718,6 +743,8 @@ impl Store {
             event_reads: Arc::default(),
             #[cfg(test)]
             write_transactions: Arc::default(),
+            #[cfg(test)]
+            write_sites: Arc::default(),
         })
     }
     pub fn with_high_water(mut self, handle: Arc<thalamus_high_water::HighWater>) -> Self {
@@ -760,13 +787,37 @@ impl Store {
     pub fn event_reads(&self) -> u64 {
         self.event_reads.load(Ordering::SeqCst)
     }
+    /// Write transactions so far by the source line that opened each (reads through
+    /// [`Store::read`] are not counted).
+    #[cfg(test)]
+    pub fn write_sites(&self) -> std::collections::BTreeMap<String, u64> {
+        self.write_sites.lock().unwrap().clone()
+    }
     #[cfg(test)]
     pub fn write_transactions(&self) -> u64 {
         self.write_transactions.load(Ordering::SeqCst)
     }
     /// Run `f` in one immediate transaction on `session_ref`'s records. The events it
     /// queues are appended before the commit.
+    #[track_caller]
     pub fn write<T>(
+        &self,
+        session_ref: &str,
+        f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, Error> {
+        #[cfg(test)]
+        {
+            let at = std::panic::Location::caller();
+            *self
+                .write_sites
+                .lock()
+                .unwrap()
+                .entry(format!("{}:{}", at.file(), at.line()))
+                .or_default() += 1;
+        }
+        self.transact(session_ref, f)
+    }
+    fn transact<T>(
         &self,
         session_ref: &str,
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
@@ -895,7 +946,7 @@ impl Store {
         session_ref: &str,
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
-        self.write(session_ref, f)
+        self.transact(session_ref, f)
     }
     /// Read a consistent snapshot without reserving a write lock or publishing events.
     pub fn snapshot<T>(

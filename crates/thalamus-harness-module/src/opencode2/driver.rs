@@ -21,9 +21,19 @@ use tokio::sync::Notify;
 
 /// Messages per page read from the server, and per batch handed to the runner.
 const PAGE: u32 = 100;
+/// The first page of a pass, newest first. Most passes find the newest message already
+/// stored, and an operation starts one on every call, so the first read asks for only a
+/// few messages; a later page asks for [`PAGE`].
+const FIRST_PAGE: u32 = 8;
 const BATCH: usize = 500;
 /// How soon a session still running is looked at again.
 const BUSY_RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Per session, for tests: how many passes reported to the runner, and how many messages
+/// passes read from the server.
+#[cfg(test)]
+pub(crate) static PASS_COUNTS: std::sync::LazyLock<Mutex<HashMap<String, (u64, u64)>>> =
+    std::sync::LazyLock::new(Default::default);
 
 pub struct Driver {
     host: Arc<Opencode2Host>,
@@ -34,6 +44,13 @@ pub struct Driver {
     passes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Per session, the queue of live frames its task hands the runner in order.
     live: Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<Value>>>,
+    /// Per session, the rows newer than the newest stored message that the last pass
+    /// handed the runner, each with a hash of its contents. OpenCode keeps rows the
+    /// runner never stores (an `idle` row, an agent or model switch), and they stay
+    /// newer than every stored message, so without this every pass would hand them
+    /// over again. A row whose contents changed since (an answer still being written)
+    /// is handed again.
+    handed: Mutex<HashMap<String, HashMap<String, u64>>>,
 }
 
 impl Driver {
@@ -43,6 +60,7 @@ impl Driver {
             runner,
             wakes: Mutex::new(HashMap::new()),
             passes: Mutex::new(HashMap::new()),
+            handed: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
         });
         tokio::spawn(follow(Arc::downgrade(&driver)));
@@ -67,7 +85,7 @@ impl Driver {
                 let Some(driver) = driver.upgrade() else {
                     return;
                 };
-                match driver.pass(&native).await {
+                match driver.pass(&native, false).await {
                     // While the session runs, look again shortly: the server reports a
                     // session idle a little after its last event, and the run ends only
                     // once it is idle.
@@ -108,14 +126,18 @@ impl Driver {
     }
 
     /// Bring `native`'s new finished messages in now, so what the runner stores is
-    /// current before a caller counts on it.
+    /// current before a caller counts on it. When the server has nothing the runner
+    /// doesn't hold, nothing else is done: the runner's own state is already current,
+    /// and the driver's own passes look after a running session.
     pub(crate) async fn bring_in(&self, native: &str) -> Result<(), crate::Error> {
-        self.pass(native).await.map(|_| ())
+        self.pass(native, true).await.map(|_| ())
     }
 
     /// Bring `native`'s new finished messages in. Answers whether the session is still
-    /// running.
-    async fn pass(&self, native: &str) -> Result<bool, crate::Error> {
+    /// running. With `quiet`, a pass that finds nothing new and nothing removed stops
+    /// there, without reporting to the runner or asking whether the session runs (and
+    /// answers `false`).
+    async fn pass(&self, native: &str, quiet: bool) -> Result<bool, crate::Error> {
         let lock = self
             .passes
             .lock()
@@ -143,10 +165,20 @@ impl Driver {
         let mut survivor = None;
         let mut cursor: Option<String> = None;
         'pages: loop {
+            let size = if cursor.is_none() { FIRST_PAGE } else { PAGE };
             let (rows, cursors) = client
-                .messages(native, "desc", cursor.as_deref(), PAGE)
+                .messages(native, "desc", cursor.as_deref(), size)
                 .await
                 .map_err(|error| error.to_string())?;
+            #[cfg(test)]
+            {
+                PASS_COUNTS
+                    .lock()
+                    .unwrap()
+                    .entry(native.to_owned())
+                    .or_default()
+                    .1 += rows.len() as u64;
+            }
             for row in rows {
                 let id = row["id"].as_str().ok_or("message without an id")?;
                 if runner.message_stored(&reference, id)? {
@@ -161,11 +193,29 @@ impl Driver {
             }
         }
         fresh.reverse();
+        let removed = newest_held.is_some() && survivor != newest_held;
+        let hashes: HashMap<String, u64> = fresh
+            .iter()
+            .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row_hash(row))))
+            .collect();
+        let unchanged = self.handed.lock().unwrap().get(native) == Some(&hashes);
+        if quiet && unchanged && !removed {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        {
+            PASS_COUNTS
+                .lock()
+                .unwrap()
+                .entry(native.to_owned())
+                .or_default()
+                .0 += 1;
+        }
         let mut lineage = record.lineage;
         // OpenCode removes a session's newest messages when a person undoes turns. The
         // newest message the server still has that the runner stored isn't the newest
         // one the runner stored, or none survived: the runner keeps only the survivors.
-        if newest_held.is_some() && survivor != newest_held {
+        if removed {
             let survivors: Vec<Value> = match &survivor {
                 Some(id) => {
                     let rows = self
@@ -197,7 +247,11 @@ impl Driver {
             host.land(id, mid)
         })
         .await?;
-        if newest_held.is_some() && survivor != newest_held {
+        self.handed
+            .lock()
+            .unwrap()
+            .insert(native.to_owned(), hashes);
+        if removed {
             // The provider hears of the removal even when nothing new was written.
             runner.compaction_wrote(&reference);
         }
@@ -555,4 +609,12 @@ mod live {
             assert!(frames(&mut replies, &event("session.text.delta", delta)).is_empty());
         }
     }
+}
+
+/// A hash of a row's contents, to tell whether a row was already handed over as it is.
+fn row_hash(row: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    row.to_string().hash(&mut hasher);
+    hasher.finish()
 }

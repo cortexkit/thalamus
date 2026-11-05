@@ -273,6 +273,14 @@ impl Tx<'_> {
         let reader = self.content_reader()?;
         let cleans = self.cleans_replies()?;
         let mids: Vec<&str> = wanted.iter().map(|&i| entries[i].mid.as_str()).collect();
+        #[cfg(test)]
+        {
+            *super::HOST_BODY_READS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entry(self.session_ref.to_owned())
+                .or_default() += 1;
+        }
         let mut found = reader
             .messages(&mids)
             .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
@@ -988,6 +996,27 @@ impl Tx<'_> {
     pub(crate) fn entry_by_mid(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<Entry>> {
         self.tx.query_row(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3"),
             params![self.session_ref, lineage, mid], extract).optional().and_then(|e| self.hydrate_one(e))
+    }
+
+    /// The entries for `mids` on `lineage` that the store holds, with their bodies read
+    /// from the harness in one call. A mid the store doesn't hold is left out.
+    pub(crate) fn entries_by_mid(
+        &self,
+        lineage: &str,
+        mids: &[&str],
+    ) -> rusqlite::Result<Vec<Entry>> {
+        let mut query = self.tx.prepare(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3"))?;
+        let mut found = Vec::new();
+        for mid in mids {
+            if let Some(entry) = query
+                .query_row(params![self.session_ref, lineage, mid], extract)
+                .optional()?
+            {
+                found.push(entry);
+            }
+        }
+        drop(query);
+        self.hydrate(found)
     }
 
     pub(crate) fn newest_entry(&self, lineage: &str) -> rusqlite::Result<Option<Entry>> {

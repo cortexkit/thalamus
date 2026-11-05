@@ -3,6 +3,7 @@ use super::events::RECOVERY_WAIT;
 use super::*;
 use cortexkit_role_llm_runner::display::Limits;
 use cortexkit_role_llm_runner::subscribe::{kinds, SubscribeFrom};
+use std::collections::HashMap;
 
 const SUBSCRIBE_BATCH: usize = 256;
 
@@ -166,8 +167,9 @@ impl Runner {
             return Err("subscription source changed; reattach".into());
         }
         let session = self.store.snapshot(&subscription.session_ref, |tx| {
-            tx.session::<SessionRecord>()
+            tx.session::<SessionGlance>()
         })?;
+        let session_harness = session.as_ref().map(|session| session.harness.clone());
         // A subscription opened before the session was written follows its first
         // lineage; any later change of lineage invalidates it as usual.
         if let Some(session) = session.as_ref() {
@@ -189,6 +191,12 @@ impl Runner {
             subscription.after.clone(),
             SUBSCRIBE_BATCH,
         )?;
+        // The page's stored tool calls, read in one call to the harness rather than one
+        // per event: a replay from the start walks every call the session ever made.
+        let harness = session_harness.unwrap_or_default();
+        let tools = self.store.snapshot(&subscription.session_ref, |tx| {
+            hydrate_tools(tx, &subscription.lineage, &harness, &events)
+        })?;
         let mut result = Vec::new();
         let replaying = subscription.replay_through.as_ref().is_some_and(|through| {
             subscription
@@ -240,9 +248,16 @@ impl Runner {
                 if event["event"]["type"] == "tool_started"
                     || event["event"].get("call_key").is_none()
                 {
-                    tool_source = self.store.snapshot(&subscription.session_ref, |tx| {
-                        hydrate_tool(tx, &subscription.lineage, &event["event"])
-                    })?;
+                    tool_source = tools
+                        .get(&(
+                            event["event"]["mid"].as_str().unwrap_or("").to_owned(),
+                            event["event"]["tool_call_id"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_owned(),
+                        ))
+                        .cloned()
+                        .flatten();
                 }
                 if event["event"].get("call_key").is_none() {
                     if let Some((_, _, Some(key))) = &tool_source {
@@ -807,30 +822,76 @@ pub(super) fn record_stored_opencode2(
     Ok(())
 }
 
-fn hydrate_tool(
+/// The members of a session record a subscription page needs. Decoding only these lets
+/// serde skip the rest of the record (a head's record holds its whole plan, hundreds of
+/// kilobytes) without building it, and a page is read on every change to the session.
+#[derive(serde::Deserialize)]
+struct SessionGlance {
+    lineage: String,
+    #[serde(default)]
+    expired_at: Option<u64>,
+    #[serde(default)]
+    harness: String,
+}
+
+/// Each tool event's name, input and call key, by `(mid, tool_call_id)`, for the tool
+/// events in `events` a subscriber needs them for. Stored calls are read from their
+/// messages, all in one call to the harness; calls not yet stored, from the live record.
+/// `None` for a call whose message no longer holds it.
+type ToolSource = Option<(String, Value, Option<String>)>;
+fn hydrate_tools(
     tx: &store::Tx<'_>,
     lineage: &str,
-    event: &Value,
-) -> rusqlite::Result<Option<(String, Value, Option<String>)>> {
-    let (Some(mid), Some(call)) = (event["mid"].as_str(), event["tool_call_id"].as_str()) else {
-        return Ok(None);
-    };
-    if tx.message_assignment(mid)?.is_some() {
-        let Some(entry) = tx.entry_by_mid(lineage, mid)? else {
-            return Ok(None);
-        };
-        let message: Value = serde_json::from_str(&entry.raw)
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        let session = tx
-            .session::<SessionRecord>()?
-            .ok_or(rusqlite::Error::InvalidQuery)?;
-        return Ok(store::entry_codec::for_session(&session)?
-            .tool_call(&message, call)
-            .map(|found| (found.name, found.input, found.call_key)));
+    harness: &str,
+    events: &[(Cursor, Value)],
+) -> rusqlite::Result<HashMap<(String, String), ToolSource>> {
+    let wanted: Vec<(&str, &str)> = events
+        .iter()
+        .map(|(_, event)| &event["event"])
+        .filter(|event| {
+            event["type"] == "tool_started"
+                || (event["type"] == "tool_finished" && event.get("call_key").is_none())
+        })
+        .filter_map(|event| Some((event["mid"].as_str()?, event["tool_call_id"].as_str()?)))
+        .collect();
+    let mut found = HashMap::new();
+    if wanted.is_empty() {
+        return Ok(found);
     }
-    Ok(tx
-        .live_tool(mid, call)?
-        .map(|call| (call.name, call.args, call.call_key)))
+    let mut stored = Vec::new();
+    for &(mid, call) in &wanted {
+        if tx.message_assignment(mid)?.is_some() {
+            if !stored.contains(&mid) {
+                stored.push(mid);
+            }
+        } else {
+            let live = tx
+                .live_tool(mid, call)?
+                .map(|call| (call.name, call.args, call.call_key));
+            found.insert((mid.to_owned(), call.to_owned()), live);
+        }
+    }
+    if !stored.is_empty() {
+        let codec = store::entry_codec::for_harness(harness)?;
+        let messages: HashMap<String, Value> = tx
+            .entries_by_mid(lineage, &stored)?
+            .into_iter()
+            .map(|entry| {
+                serde_json::from_str(&entry.raw)
+                    .map(|message| (entry.mid, message))
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+            })
+            .collect::<rusqlite::Result<_>>()?;
+        for &(mid, call) in &wanted {
+            if let Some(message) = messages.get(mid) {
+                let source = codec
+                    .tool_call(message, call)
+                    .map(|found| (found.name, found.input, found.call_key));
+                found.insert((mid.to_owned(), call.to_owned()), source);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Record one canonical control frame (`{kind: "control", event}`) from a host extension
@@ -994,7 +1055,7 @@ fn sender_settled(tx: &mut store::Tx<'_>, mid: &str) -> rusqlite::Result<bool> {
 /// that arrived meanwhile. Runs after the runner stores entries and after a delivery is
 /// bound to its message. A start held while a handed delivery never lands stays held
 /// until that delivery settles.
-pub(super) fn release_held_starts(tx: &mut store::Tx<'_>) -> rusqlite::Result<()> {
+pub(super) fn release_held_starts(tx: &mut store::Tx<'_>) -> rusqlite::Result<bool> {
     let (_, mut state) = tx.transport()?;
     let held: Vec<String> = state["canonical_controls"]
         .as_object()
@@ -1026,7 +1087,7 @@ pub(super) fn release_held_starts(tx: &mut store::Tx<'_>) -> rusqlite::Result<()
     if changed {
         tx.put_transport(&state)?;
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// A canonical `message_started`'s `live_id`, when it names a well-formed one.
@@ -1435,11 +1496,28 @@ impl Runner {
     /// Send the user-message starts held for their sender once a delivery is bound to
     /// the message it wrote (runner contract `message_senders`).
     pub(crate) fn settle_held_starts(&self, session: &str) {
-        if let Err(error) = self.store.write(session, release_held_starts) {
-            tracing::warn!(target: "thalamus-harness.events", session, %error,
-                "held user-message starts couldn't be released; the next stored entry retries");
+        // Most passes hold no start, so this reads first and opens a write only to
+        // release one; subscribers are woken only when one went out.
+        let held = self.store.snapshot(session, |tx| {
+            Ok(tx.transport()?.1["canonical_controls"]
+                .as_object()
+                .is_some_and(|controls| {
+                    controls
+                        .values()
+                        .any(|recorded| recorded["held"].is_object())
+                }))
+        });
+        if matches!(held, Ok(false)) {
+            return;
         }
-        self.store.window_changed(session);
+        match self.store.write(session, release_held_starts) {
+            Ok(true) => self.store.window_changed(session),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(target: "thalamus-harness.events", session, %error,
+                "held user-message starts couldn't be released; the next stored entry retries")
+            }
+        }
     }
 
     /// Drop the live text readers were shown for `mids`, messages the runner has now

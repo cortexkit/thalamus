@@ -123,6 +123,13 @@ class Mock(BaseHTTPRequestHandler):
         elif last.get("role") == "user" and "TAG_ECHO" in json.dumps(last.get("content")):
             # A reply that echoes the tag notation its request showed, as models do.
             answer["choices"][0]["message"]["content"] = "\u00a735\u00a7 ok"
+        elif "EACH_TOOL" in asked:
+            # One `bash` call in every turn that asks for it; TOOL_TURN asks only in a
+            # session's first turn with a call.
+            answer["choices"][0]["message"] = {"role": "assistant", "content": None,
+                "tool_calls": [{"id": "call_each", "type": "function", "function": {
+                    "name": "bash", "arguments": '{"command":"printf EACH_TOOL","description":"Print a probe marker"}'}}]}
+            answer["choices"][0]["finish_reason"] = "tool_calls"
         elif last.get("role") == "user" and "ABSENT_TOOL_PROBE" in json.dumps(last.get("content")):
             # A call to a tool the session does not offer; OpenCode must answer it with an
             # error result instead of failing the run.

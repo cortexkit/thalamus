@@ -1488,7 +1488,17 @@ async fn held_call_completes(rig_name: &str, session: &str, hold_secs: u64) {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     };
     // Held, the run waits: no request after the call goes out yet.
+    let writes = rig.runner.store.write_sites();
     tokio::time::sleep(std::time::Duration::from_secs(hold_secs)).await;
+    let wrote: Vec<_> = rig
+        .runner
+        .store
+        .write_sites()
+        .into_iter()
+        .filter(|(site, n)| writes.get(site) != Some(n))
+        .map(|(site, n)| (site.clone(), n - writes.get(&site).copied().unwrap_or(0)))
+        .collect();
+    eprintln!("writes while the call was held for {hold_secs} s: {wrote:?}");
     let status = rig
         .call(&binding, "run.status", json!({"run_id": run_id}))
         .await;
@@ -1672,6 +1682,162 @@ async fn real_opencode2_session_survives_a_module_restart() {
         .flat_map(offered)
         .collect::<Vec<_>>();
     assert!(offered.iter().any(|name| name == "bash"), "{offered:?}");
+    rig.running.shutdown().await;
+}
+
+/// Every operation on a session first reads the server's newest messages, so it never
+/// serves one a person already undid. On an idle session whose newest message is
+/// already stored, that read is a few messages and nothing more: no report to the
+/// runner, and no page of a hundred messages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_reads_on_an_idle_session_cost_a_few_messages() {
+    let rig = Rig::start("real-opencode2-idle-reads").await;
+    let binding = rig.binding("ses_idlereads000001");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "TOOL_TURN, then answer.", "send_id": "idle-1",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    // The driver's own passes settle once the server reports the session idle.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    // The driver counts by OpenCode's own session id, which the runner chose at launch.
+    let native = rig
+        .runner
+        .session(&binding.session_ref().unwrap())
+        .unwrap()
+        .unwrap()
+        .host
+        .unwrap()
+        .native_id
+        .0;
+    let counts = || {
+        crate::opencode2::driver::PASS_COUNTS
+            .lock()
+            .unwrap()
+            .get(&native)
+            .copied()
+            .unwrap_or_default()
+    };
+    let before = counts();
+    assert!(
+        before.0 > 0 && before.1 > 0,
+        "the turn's own passes were counted: {before:?}"
+    );
+    let writes = rig.runner.store.write_sites();
+    for _ in 0..20 {
+        let head = rig.call(&binding, "session.head", json!({})).await;
+        assert!(head.get("code").is_none(), "{head}");
+    }
+    let after = counts();
+    let wrote: Vec<_> = rig
+        .runner
+        .store
+        .write_sites()
+        .into_iter()
+        .filter(|(site, n)| writes.get(site) != Some(n))
+        .map(|(site, n)| (site.clone(), n - writes.get(&site).copied().unwrap_or(0)))
+        .collect();
+    assert!(
+        wrote.is_empty(),
+        "reads of an idle session wrote: {wrote:?}"
+    );
+    assert_eq!(
+        after.0, before.0,
+        "an unchanged session's reads reported to the runner"
+    );
+    assert!(
+        after.1 - before.1 <= 20 * 8,
+        "20 reads took {} messages from the server",
+        after.1 - before.1
+    );
+    rig.running.shutdown().await;
+}
+
+/// A subscriber that follows a session from the start (core does, each time it
+/// reconnects) replays every tool call the session made. Its pages read the calls'
+/// messages from OpenCode in one call per page and never decode the whole session
+/// record, which holds the plan: a moved head replays tens of thousands of calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_replay_reads_tool_calls_by_page() {
+    let rig = Rig::start("real-opencode2-replay-reads").await;
+    let binding = rig.binding("ses_replayreads00001");
+    for turn in 0..4 {
+        let mut send = json!({"prompt": format!("EACH_TOOL {turn}, then answer."),
+            "send_id": format!("replay-{turn}")});
+        if turn == 0 {
+            send["model"] = model();
+            send["plan"] = plan(&["aft", "prefrontal-core"]);
+        }
+        let done = rig.turn(&binding, send).await;
+        assert_eq!(done["state"], "completed", "{done}");
+    }
+    let reference = binding.session_ref().unwrap();
+    let counts = || {
+        let decodes = super::store::RECORD_DECODES
+            .lock()
+            .unwrap()
+            .get(&reference)
+            .copied()
+            .unwrap_or_default();
+        let reads = super::store::HOST_BODY_READS
+            .lock()
+            .unwrap()
+            .get(&reference)
+            .copied()
+            .unwrap_or_default();
+        (decodes.0, reads)
+    };
+    let mut replay = rig
+        .runner
+        .subscribe(&binding, &json!({"from": "start"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    let before = counts();
+    let mut started = Vec::new();
+    let mut kinds = Vec::new();
+    let mut pages = 0;
+    loop {
+        let frames = rig.runner.poll(&mut replay).unwrap();
+        if frames.is_empty() {
+            break;
+        }
+        pages += 1;
+        kinds.extend(
+            frames
+                .iter()
+                .map(|frame| frame["event"]["type"].as_str().unwrap_or("?").to_owned()),
+        );
+        started.extend(
+            frames
+                .into_iter()
+                .filter(|frame| frame["event"]["type"] == "tool_started"),
+        );
+    }
+    let after = counts();
+    assert_eq!(started.len(), 4, "{kinds:?}");
+    for frame in &started {
+        assert_eq!(frame["event"]["name"], "bash", "{frame}");
+        assert!(
+            frame["event"]["arguments"]
+                .as_str()
+                .is_some_and(|a| !a.is_empty()),
+            "{frame}"
+        );
+    }
+    assert_eq!(
+        after.0, before.0,
+        "the replay decoded the whole session record"
+    );
+    assert!(
+        after.1 - before.1 <= pages,
+        "{pages} pages read message bodies {} times",
+        after.1 - before.1
+    );
     rig.running.shutdown().await;
 }
 

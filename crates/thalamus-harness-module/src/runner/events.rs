@@ -2223,22 +2223,31 @@ impl Runner {
         }
         #[cfg(feature = "runner-crash-hooks")]
         let terminal_written = events.iter().any(|e| e["event"] == "run_ended");
-        self.store.write(session_ref, |tx| {
-            if let Some(stored) = tx.session::<SessionRecord>()? {
-                carry_concurrent_writes(&original, &stored, &mut session);
-            }
-            tx.put_session(&session, now)?;
-            for index in &changed_sends {
-                tx.put_send(&sends[*index].send_id, &sends[*index])?;
-            }
-            for run in runs.iter().filter(|r| changed_runs.contains(&r.run_id)) {
-                tx.put_run_state(&run.run_id, run)?;
-            }
-            for event in events {
-                tx.event(event);
-            }
-            Ok(())
-        })?;
+        // Most observations change nothing (every read of a session observes it first), and
+        // a head's record holds its whole plan, hundreds of kilobytes: write only what
+        // changed, and nothing when nothing did.
+        let changed = !changed_sends.is_empty()
+            || !changed_runs.is_empty()
+            || !events.is_empty()
+            || serde_json::to_vec(&session).ok() != serde_json::to_vec(&*original).ok();
+        if changed {
+            self.store.write(session_ref, |tx| {
+                if let Some(stored) = tx.session::<SessionRecord>()? {
+                    carry_concurrent_writes(&original, &stored, &mut session);
+                }
+                tx.put_session(&session, now)?;
+                for index in &changed_sends {
+                    tx.put_send(&sends[*index].send_id, &sends[*index])?;
+                }
+                for run in runs.iter().filter(|r| changed_runs.contains(&r.run_id)) {
+                    tx.put_run_state(&run.run_id, run)?;
+                }
+                for event in events {
+                    tx.event(event);
+                }
+                Ok(())
+            })?;
+        }
         let stop_host = idle_abandoned && !session.head;
         if stop_host {
             self.session_io(
