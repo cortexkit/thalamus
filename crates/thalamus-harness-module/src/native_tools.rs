@@ -542,12 +542,93 @@ struct OwnerContext {
     calls: Arc<Mutex<std::collections::HashMap<String, oneshot::Sender<()>>>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
 }
-#[derive(Default, Serialize, Deserialize)]
-struct HeldInbox {
-    cursor: Option<cortexkit_role_tool_provider::late_results::Cursor>,
-    seen: std::collections::BTreeSet<[String; 4]>,
-    results: std::collections::BTreeMap<String, Value>,
-    mixed: bool,
+
+/// Readers of one provider's late-results feed take turns, so two never move its cursor
+/// at once.
+fn late_reader(provider: &str) -> Arc<Mutex<()>> {
+    static READERS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+        std::sync::OnceLock::new();
+    READERS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(provider.to_owned())
+        .or_default()
+        .clone()
+}
+
+/// Read one page of `provider`'s late-results feed for this module, store every entry in
+/// the ledger with the cursor after it, and then acknowledge the page, so the provider
+/// can erase it. The feed holds every session's late results (and people's command
+/// results), so this reads it from the module's one cursor for the provider and keeps
+/// each entry until the call or command it belongs to takes it: acknowledging never
+/// erases an entry another session still waits for. `request` sends one tool call to the
+/// provider. `Ok(true)` when the feed has more to read now.
+pub(crate) async fn pull_late<F, Fut>(
+    ledger: &SharedLedger,
+    provider: &str,
+    request: F,
+) -> Result<bool, Outcome>
+where
+    F: Fn(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, Outcome>>,
+{
+    use cortexkit_role_tool_provider::late_results::{Cursor, LateResultsRequest};
+    let reader = late_reader(provider);
+    let _turn = reader.lock().await;
+    let cursor: Option<Cursor> = ledger
+        .lock()
+        .map_err(|_| Outcome::Cancelled)?
+        .late_cursor(provider)
+        .map_err(|_| Outcome::Cancelled)?
+        .and_then(|cursor| serde_json::from_str(&cursor).ok());
+    let mut ask = LateResultsRequest::new().with_limit(100);
+    ask.since = cursor;
+    let wire = match request(json!({"name": "late_results", "arguments": ask})).await {
+        Ok(wire) => wire,
+        // The provider's feed started over (it lost its state): read it from the start.
+        Err(Outcome::ProviderError { code, .. }) if code == "cursor_incarnation_changed" => {
+            let mut ledger = ledger.lock().map_err(|_| Outcome::Cancelled)?;
+            ledger
+                .store_late_page(provider, &[], "null", crate::now().0)
+                .map_err(|_| Outcome::Cancelled)?;
+            return Ok(true);
+        }
+        Err(outcome) => return Err(outcome),
+    };
+    let wire = wire.get("result").unwrap_or(&wire);
+    // Entries are stored as the provider wrote them; whoever takes one decodes it. One
+    // that names no event or call can't be taken by anyone and is passed over.
+    let entries: Vec<(String, String, String)> = wire["entries"]
+        .as_array()
+        .ok_or(Outcome::Cancelled)?
+        .iter()
+        .filter_map(|entry| {
+            Some((
+                entry["event_id"].as_str()?.to_owned(),
+                entry["call_key"].as_str()?.to_owned(),
+                entry.to_string(),
+            ))
+        })
+        .collect();
+    let next = wire
+        .get("cursor")
+        .filter(|c| !c.is_null())
+        .ok_or(Outcome::Cancelled)?;
+    let cursor = next.to_string();
+    ledger
+        .lock()
+        .map_err(|_| Outcome::Cancelled)?
+        .store_late_page(provider, &entries, &cursor, crate::now().0)
+        .map_err(|_| Outcome::Cancelled)?;
+    // Stored, so the provider may erase them. A lost acknowledgement only means they are
+    // read once more, and stored entries are kept as they were.
+    let _ = request(json!({
+        "name": "late_results.ack",
+        "arguments": {"through": next},
+    }))
+    .await;
+    Ok(wire["more"].as_bool().unwrap_or(false))
 }
 
 fn held_result(entry: &cortexkit_role_tool_provider::late_results::LateEntry) -> Option<Value> {
@@ -561,7 +642,6 @@ fn held_result(entry: &cortexkit_role_tool_provider::late_results::LateEntry) ->
 }
 
 struct OwnerLane {
-    intake: Mutex<()>,
     held: std::sync::Mutex<
         std::collections::BTreeMap<String, cortexkit_role_llm_runner::run::HeldCall>,
     >,
@@ -589,7 +669,6 @@ impl Lane {
                 .iter()
                 .map(|entry| {
                     Arc::new(OwnerLane {
-                        intake: Mutex::new(()),
                         held: Default::default(),
                         tools: entry.tools.clone(),
                         module_id: entry.module_id.clone(),
@@ -798,112 +877,54 @@ impl OwnerLane {
         session: &SessionHandle,
         call_id: &str,
     ) -> Value {
-        use cortexkit_role_tool_provider::late_results::{
-            AckRequest, LateResultsReply, LateResultsRequest,
+        let budget = Duration::from_secs(5);
+        let owner = match &self.scope.owner {
+            subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
+            _ => String::new(),
         };
-        let checkpoint = format!(
-            "native-held:{}:{}",
-            self.module_id,
-            self.scope.ledger_id().0
-        );
         loop {
-            let guard = self.intake.lock().await;
-            let mut inbox = self
+            // The call's result may already be stored, read by any session's reader.
+            let stored = self
                 .ledger
                 .lock()
                 .ok()
-                .and_then(|ledger| {
-                    ledger
-                        .adapter_checkpoint::<HeldInbox>(&checkpoint, &session.id)
-                        .ok()
-                })
-                .flatten()
+                .and_then(|ledger| ledger.late_entries(&self.module_id, call_id).ok())
                 .unwrap_or_default();
-            if let Some(result) = inbox.results.get(call_id) {
+            let result = stored
+                .iter()
+                .filter_map(|entry| {
+                    serde_json::from_str::<cortexkit_role_tool_provider::late_results::LateEntry>(
+                        entry,
+                    )
+                    .ok()
+                })
+                // Only this call's own result: from this module's custody, under the
+                // session's owner and scope, and not a person's command.
+                .filter(|entry| {
+                    entry.custodian == format!("reserved:{}", crate::MODULE_ID)
+                        && entry.owner == owner
+                        && entry.scope_ref == self.scope.scope_ref
+                        && entry.scope_epoch == self.scope.epoch
+                        && entry.invocation_id.is_none()
+                })
+                .find_map(|entry| held_result(&entry));
+            if let Some(result) = result {
+                if let Ok(mut ledger) = self.ledger.lock() {
+                    let _ = ledger.forget_late(&self.module_id, call_id);
+                }
                 self.held
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(call_id);
-                return result.clone();
+                return result;
             }
-            let budget = Duration::from_secs(5);
-            let mut request = LateResultsRequest::new().with_limit(100);
-            request.since = inbox.cursor.clone();
-            let answer = self
-                .held_request(
-                    route,
-                    session,
-                    json!({"name":"late_results","arguments":request}),
-                    budget,
-                )
-                .await;
-            match answer {
-                Ok(wire) => {
-                    let wire = wire.get("result").unwrap_or(&wire);
-                    if let Ok(reply) = serde_json::from_value::<LateResultsReply>(wire.clone()) {
-                        for entry in &reply.entries {
-                            let known = self.calls.lock().await.contains_key(&entry.call_key)
-                                || inbox.results.contains_key(&entry.call_key);
-                            let owner = match &self.scope.owner {
-                                subc_protocol::Principal::Reserved { module_id } => {
-                                    format!("reserved:{module_id}")
-                                }
-                                _ => String::new(),
-                            };
-                            if !known
-                                || entry.custodian != format!("reserved:{}", crate::MODULE_ID)
-                                || entry.owner != owner
-                                || entry.scope_ref != self.scope.scope_ref
-                                || entry.scope_epoch != self.scope.epoch
-                                || entry.invocation_id.is_some()
-                            {
-                                // A page can also contain person-command results. Leave its
-                                // acknowledgement to that consumer rather than erasing it.
-                                inbox.mixed = true;
-                                continue;
-                            }
-                            let key = [
-                                self.module_id.clone(),
-                                entry.custodian.clone(),
-                                entry.call_key.clone(),
-                                entry.event_id.clone(),
-                            ];
-                            if inbox.seen.insert(key) {
-                                if let Some(result) = held_result(entry) {
-                                    inbox
-                                        .results
-                                        .entry(entry.call_key.clone())
-                                        .or_insert(result);
-                                }
-                            }
-                        }
-                        inbox.cursor = Some(reply.cursor.clone());
-                        let saved = self.ledger.lock().ok().is_some_and(|mut ledger| {
-                            ledger
-                                .save_adapter_checkpoint(&checkpoint, &session.id, &inbox)
-                                .is_ok()
-                        });
-                        if saved && !inbox.mixed {
-                            let _ = self.held_request(route, session, json!({"name":"late_results.ack","arguments":AckRequest { through:reply.cursor }}), budget).await;
-                        }
-                        if saved && (reply.more || inbox.results.contains_key(call_id)) {
-                            continue;
-                        }
-                    }
-                }
-                Err(Outcome::ProviderError { code, .. })
-                    if code == "cursor_incarnation_changed" =>
-                {
-                    inbox.cursor = None;
-                    if let Ok(mut ledger) = self.ledger.lock() {
-                        let _ = ledger.save_adapter_checkpoint(&checkpoint, &session.id, &inbox);
-                    }
-                    continue;
-                }
-                _ => {}
+            let more = pull_late(&self.ledger, &self.module_id, |body| {
+                self.held_request(route, session, body, budget)
+            })
+            .await;
+            if !matches!(more, Ok(true)) {
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            drop(guard);
-            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
     async fn freeze(
@@ -945,7 +966,6 @@ impl OwnerLane {
         }
         Ok(Arc::new(Self {
             tools,
-            intake: Mutex::new(()),
             held: Default::default(),
             module_id,
             preset: selection.preset.clone(),

@@ -35,6 +35,28 @@ pub const DELIVERY_HANDED_MIGRATIONS: &[Migration] = &[Migration {
     statements: "CREATE INDEX harness_delivery_handed \
         ON harness_delivery(state) WHERE state = 'handed_to_host';",
 }];
+/// The late results tool providers report to this module (`harness_late_results`). A
+/// provider keeps one feed of late results for each module that calls it, across every
+/// session, and erases what the module acknowledges. So the module reads each provider's
+/// feed with one cursor, stores every entry here before acknowledging, and each waiting
+/// call or command reads its own entries from here. Its own namespace, so a build without
+/// it still opens the store.
+pub const LATE_RESULTS_NAMESPACE: &str = "harness_late_results";
+pub const LATE_RESULTS_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements:
+        "CREATE TABLE harness_late_result (provider TEXT NOT NULL, event_id TEXT NOT NULL, \
+            call_key TEXT NOT NULL, entry TEXT NOT NULL, stored_at INTEGER NOT NULL, \
+            PRIMARY KEY(provider, event_id));
+        CREATE INDEX harness_late_result_call ON harness_late_result(provider, call_key);
+        CREATE TABLE harness_late_cursor (provider TEXT PRIMARY KEY, cursor TEXT NOT NULL);",
+}];
+/// How long a stored late result waits for the call or command it belongs to: an hour,
+/// the longest either waits (a person's command is cut off after an hour, and no tool
+/// declares a longer reply limit). One nobody took in that time is dropped. Stored entries
+/// aren't tied to a session, so this also bounds how long a late result outlives an
+/// erased session.
+pub const LATE_RESULT_KEPT_MS: u64 = 60 * 60 * 1000;
 pub const MIGRATION_VERSION: u32 = 5;
 pub const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
@@ -335,6 +357,7 @@ impl Ledger {
             (HARNESS_LEDGER_NAMESPACE, MIGRATIONS),
             (DELIVERY_MESSAGE_NAMESPACE, DELIVERY_MESSAGE_MIGRATIONS),
             (DELIVERY_HANDED_NAMESPACE, DELIVERY_HANDED_MIGRATIONS),
+            (LATE_RESULTS_NAMESPACE, LATE_RESULTS_MIGRATIONS),
         ] {
             let outcome = store.migrate(namespace, migrations)?;
             if outcome.store_ahead() {
@@ -598,6 +621,77 @@ impl Ledger {
             )?;
             let rows = query.query_map([&session.0], |r| r.get::<_, String>(0))?;
             rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+        })
+    }
+
+    /// Where this module last read `provider`'s late-results feed (its opaque cursor, as
+    /// JSON), or `None` before the first read.
+    pub fn late_cursor(&self, provider: &str) -> Result<Option<String>> {
+        self.read(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT cursor FROM harness_late_cursor WHERE provider = ?1",
+                    [provider],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Store one page of `provider`'s late-results feed and the cursor after it, in one
+    /// transaction, so the page can then be acknowledged: every entry is kept until the
+    /// call or command it belongs to reads it. `entries` are `(event_id, call_key, entry
+    /// JSON)`; an entry already stored is kept as it was. Entries stored longer than
+    /// [`LATE_RESULT_KEPT_MS`] before `now_ms` are dropped.
+    pub fn store_late_page(
+        &mut self,
+        provider: &str,
+        entries: &[(String, String, String)],
+        cursor: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.fenced(|tx| {
+            for (event, call_key, entry) in entries {
+                tx.execute(
+                    "INSERT OR IGNORE INTO harness_late_result VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![provider, event, call_key, entry, now_ms as i64],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO harness_late_cursor VALUES (?1, ?2) \
+                 ON CONFLICT(provider) DO UPDATE SET cursor = excluded.cursor",
+                params![provider, cursor],
+            )?;
+            tx.execute(
+                "DELETE FROM harness_late_result WHERE provider = ?1 AND stored_at < ?2",
+                params![provider, now_ms.saturating_sub(LATE_RESULT_KEPT_MS) as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The stored late-results entries for `call_key` from `provider`, as JSON, in the
+    /// order they were stored.
+    pub fn late_entries(&self, provider: &str, call_key: &str) -> Result<Vec<String>> {
+        self.read(|connection| {
+            let mut query = connection.prepare(
+                "SELECT entry FROM harness_late_result WHERE provider = ?1 AND call_key = ?2 \
+                 ORDER BY rowid",
+            )?;
+            let rows = query.query_map([provider, call_key], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
+    /// Drop `provider`'s stored entries for `call_key`, once its call or command has
+    /// taken what it needs.
+    pub fn forget_late(&mut self, provider: &str, call_key: &str) -> Result<()> {
+        self.fenced(|tx| {
+            tx.execute(
+                "DELETE FROM harness_late_result WHERE provider = ?1 AND call_key = ?2",
+                params![provider, call_key],
+            )?;
+            Ok(())
         })
     }
 

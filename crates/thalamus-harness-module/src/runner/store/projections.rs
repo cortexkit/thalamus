@@ -467,6 +467,10 @@ mod tests {
                 ledger::DELIVERY_HANDED_MIGRATIONS,
             ),
             (
+                ledger::LATE_RESULTS_NAMESPACE,
+                ledger::LATE_RESULTS_MIGRATIONS,
+            ),
+            (
                 ledger::llm_runner::NAMESPACE,
                 ledger::llm_runner::MIGRATIONS,
             ),

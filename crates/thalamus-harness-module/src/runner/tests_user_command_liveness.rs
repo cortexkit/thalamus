@@ -168,6 +168,9 @@ async fn user_command_pull_releases_model_step_lock_and_sweep_other_sessions() {
     drain_pulls(f).await;
 }
 
+/// At most four commands pull at once, and a sweep starts no more while they do. Their
+/// reads of one provider's late-results feed take turns, since the module reads each
+/// feed through one cursor: one request reaches the provider at a time.
 #[tokio::test]
 async fn user_command_pulls_have_a_global_non_queuing_concurrency_bound() {
     let f = fixture();
@@ -191,9 +194,13 @@ async fn user_command_pulls_have_a_global_non_queuing_concurrency_bound() {
     f.clock.fetch_add(5000, Ordering::SeqCst);
     f.runner.sweep().await;
     assert_eq!(f.runner.command_tasks.active_pulls(), 4);
-    received(&f, "magic-context", "late_results", 4).await;
+    received(&f, "magic-context", "late_results", 1).await;
     f.runner.sweep().await;
-    assert_eq!(count(&f, "magic-context", "late_results"), 4);
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(f.runner.command_tasks.active_pulls(), 4);
+    assert_eq!(count(&f, "magic-context", "late_results"), 1);
     gate.add_permits(1);
     drain_pulls(&f).await;
     f.runner.sweep().await;

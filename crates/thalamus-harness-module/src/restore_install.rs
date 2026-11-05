@@ -44,6 +44,10 @@ pub(crate) fn chains() -> Vec<(&'static str, &'static [Migration])> {
             ledger::DELIVERY_HANDED_MIGRATIONS,
         ),
         (
+            ledger::LATE_RESULTS_NAMESPACE,
+            ledger::LATE_RESULTS_MIGRATIONS,
+        ),
+        (
             crate::bridge::shim::NAMESPACE,
             crate::bridge::shim::MIGRATIONS,
         ),

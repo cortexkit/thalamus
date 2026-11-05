@@ -32,6 +32,10 @@ pub(super) struct Invocation {
     progress: Vec<String>,
     #[serde(deserialize_with = "bounded_seen")]
     seen: VecDeque<String>,
+    /// No longer read: the module reads each provider's late results through one shared
+    /// cursor (`native_tools::pull_late`). Kept, always null, so an older build can still
+    /// read a record this one wrote.
+    #[serde(default)]
     cursor: Value,
     started_ms: u64,
     next_pull_ms: u64,
@@ -129,8 +133,8 @@ impl Invocation {
         true
     }
     fn remember(&mut self, event: &str) -> bool {
-        // The cursor is the primary position. A bounded fingerprint window also
-        // suppresses overlapping pages without retaining arbitrarily large IDs.
+        // A command reads its stored entries again on every pull, so each is applied once,
+        // by a bounded window of event-id fingerprints.
         let fingerprint = format!("{:x}", Sha256::digest(event.as_bytes()));
         if self.seen.contains(&fingerprint) {
             return false;
@@ -141,11 +145,10 @@ impl Invocation {
         }
         true
     }
-    fn apply_late(&mut self, wire: Value, now: u64) {
-        let Some(entries) = wire["entries"].as_array() else {
-            return;
-        };
-        for entry in entries.iter().take(100) {
+    /// Apply the command's late-results entries, each once (by event id), in the order
+    /// the provider wrote them.
+    fn apply_late(&mut self, entries: &[Value], now: u64) {
+        for entry in entries {
             if entry["call_key"] != self.call_key || !self.active() {
                 continue;
             }
@@ -173,7 +176,6 @@ impl Invocation {
                 _ => {},
             }
         }
-        self.cursor = wire["cursor"].clone();
     }
 }
 
@@ -331,8 +333,27 @@ impl Runner {
             }
             (record, CommandRoute::from(&session))
         };
-        let body = json!({"name":"late_results","arguments":{"since":record.cursor,"limit":100}});
-        let answer = self.command_request(&route, &record.provider, body).await;
+        // The provider's feed holds every session's late results; the module reads it
+        // through one cursor and stores each entry, and the command takes its own.
+        let pulled = crate::native_tools::pull_late(&self.ledger, &record.provider, |body| async {
+            self.command_request(&route, &record.provider, body)
+                .await
+                .map_err(|refusal| crate::native_tools::Outcome::ProviderError {
+                    code: refusal.code,
+                    message: refusal.message,
+                    detail: refusal.detail.unwrap_or(Value::Null),
+                })
+        })
+        .await;
+        let stored: Vec<Value> = self
+            .ledger
+            .lock()
+            .ok()
+            .and_then(|ledger| ledger.late_entries(&record.provider, &record.call_key).ok())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|entry| serde_json::from_str(entry).ok())
+            .collect();
         let received = self.now();
         let _guard = self.lock(session_ref).await;
         let Some(session) = self.session(session_ref)? else {
@@ -354,18 +375,19 @@ impl Runner {
         if received.saturating_sub(latest.started_ms) >= HOUR_MS {
             latest.cutoff(received);
         } else {
-            match answer {
-                Ok(wire) => latest.apply_late(wire, received),
-                Err(error) if error.code == "cursor_incarnation_changed" => {
-                    latest.cursor = Value::Null
-                }
-                _ => {}
-            }
+            latest.apply_late(&stored, received);
         }
         if latest != before {
             self.store
                 .write(session_ref, |tx| tx.put_user_command(&latest))?;
         }
+        // A finished command's stored entries are no longer needed.
+        if !latest.active() {
+            if let Ok(mut ledger) = self.ledger.lock() {
+                let _ = ledger.forget_late(&latest.provider, &latest.call_key);
+            }
+        }
+        let _ = pulled;
         Ok(latest.active())
     }
 

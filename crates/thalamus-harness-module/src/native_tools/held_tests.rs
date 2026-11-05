@@ -85,6 +85,115 @@ async fn applying_each_late_kind_drops_the_held_call() {
     }
 }
 
+/// A provider's late-results feed shared by two sessions' calls: the first read returns
+/// one page holding both calls' results, every later read an empty page. It records the
+/// cursor each acknowledgement names.
+struct SharedFeed {
+    reads: std::sync::Mutex<u32>,
+    acks: std::sync::Mutex<Vec<u64>>,
+}
+#[async_trait]
+impl Route for SharedFeed {
+    async fn request(&self, body: Value, _: Duration) -> Result<Value, Outcome> {
+        if body["name"] == "late_results.ack" {
+            self.acks
+                .lock()
+                .unwrap()
+                .push(body["arguments"]["through"]["seq"].as_u64().unwrap());
+            return Ok(json!({}));
+        }
+        let mut reads = self.reads.lock().unwrap();
+        *reads += 1;
+        let entry = |call: &str, event: &str, text: &str| {
+            LateEntry::new(
+                "result",
+                "reserved:prefrontal-core",
+                "agent-scope",
+                9,
+                "reserved:thalamus-harness",
+                call,
+                event,
+                100,
+            )
+            .with_result(json!({"content":[{"type":"text","text":text}]}))
+        };
+        let entries = if *reads == 1 {
+            vec![
+                entry("other-call", "event-1", "the other session's answer"),
+                entry("held-call", "event-2", "this session's answer"),
+            ]
+        } else {
+            Vec::new()
+        };
+        Ok(json!(LateResultsReply {
+            entries,
+            cursor: Cursor {
+                provider_incarnation: "first".into(),
+                seq: 2
+            },
+            more: false
+        }))
+    }
+    async fn close(&self) {}
+}
+
+/// One session's reader acknowledges a page that also holds another session's late
+/// result, and that result is not lost: every entry is stored before the page is
+/// acknowledged, and the other session's call takes its result from the store.
+#[tokio::test]
+async fn a_page_holding_another_sessions_result_is_stored_and_then_acknowledged() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let lane = Lane::freeze(
+        tests::FakeAft::new(1000),
+        ledger.clone(),
+        tests::scope(),
+        &tests::selections(),
+        None,
+    )
+    .await
+    .unwrap();
+    let entry = &lane.entries[0];
+    let session = |id: &str| SessionHandle {
+        id: SessionId(id.into()),
+        native_id: NativeSessionId(id.into()),
+        host: HostHandle {
+            id: HostId("h".into()),
+            harness: HarnessIdentity::Opencode2,
+        },
+    };
+    let feed = Arc::new(SharedFeed {
+        reads: Default::default(),
+        acks: Default::default(),
+    });
+    let route: Arc<dyn Route> = feed.clone();
+    let result = entry.await_held(&route, &session("s1"), "held-call").await;
+    assert_eq!(result["content"][0]["text"], "this session's answer");
+    assert_eq!(
+        *feed.acks.lock().unwrap(),
+        vec![2],
+        "the page was acknowledged"
+    );
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap()
+            .late_entries("aft", "other-call")
+            .unwrap()
+            .len(),
+        1,
+        "the other session's result is kept for it"
+    );
+    // The other session's call finds its result without the feed sending it again.
+    let other = entry.await_held(&route, &session("s2"), "other-call").await;
+    assert_eq!(other["content"][0]["text"], "the other session's answer");
+    assert!(ledger
+        .lock()
+        .unwrap()
+        .late_entries("aft", "other-call")
+        .unwrap()
+        .is_empty());
+}
+
 fn tool_with_format(result_format: Option<&str>) -> CatalogTool {
     let mut tool = tests::catalog(1000)["tools"][0].clone();
     if let Some(format) = result_format {
