@@ -839,8 +839,8 @@ async fn native_named_module_selection_registers_that_module() {
 
 /// Every tool route of a session binds the session's own identity, its harness and
 /// session, which its compaction route binds too: a module serving both roles sees one
-/// session, and a tool module never sees a moved head as the old host's session of the
-/// same id.
+/// session, and a tool module never mistakes a session moved here from another host
+/// for that host's copy of the same session id.
 #[tokio::test]
 async fn every_tool_route_binds_the_sessions_own_identity() {
     let (_root, ledger) = freeze_ledger();
