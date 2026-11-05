@@ -597,3 +597,27 @@ async fn a_change_accepted_during_an_observation_pass_survives_its_write() {
         "the pending change was lost"
     );
 }
+
+/// The same for the session's model selection. An observation pass writes back the
+/// record it read before releasing the session lock, carrying forward the members others
+/// changed meanwhile (`carry_concurrent_writes`). A plan change that selected a new model
+/// while the pass waited keeps that model, and the pass keeps its own change.
+#[tokio::test]
+async fn a_model_selected_during_an_observation_pass_survives_its_write() {
+    let (f, reference) = idle_session().await;
+    let original = f.runner.session(&reference).unwrap().unwrap();
+    // What an accepted refresh naming a new `plan.model` stored meanwhile.
+    let mut stored = original.clone();
+    let model =
+        serde_json::from_value(json!({"provider": "anthropic", "model": "claude-new"})).unwrap();
+    assert!(stored.head_selection.plan_accepted(Some(model), 1));
+    // The pass's own copy, with a change of its own.
+    let mut pass = original.clone();
+    pass.last_activity += 1;
+    super::events::carry_concurrent_writes(&original, &stored, &mut pass);
+    assert_eq!(
+        pass.head_selection, stored.head_selection,
+        "the observation pass wrote back the selection from before the change"
+    );
+    assert_eq!(pass.last_activity, original.last_activity + 1);
+}

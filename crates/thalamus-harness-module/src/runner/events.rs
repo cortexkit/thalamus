@@ -2733,7 +2733,7 @@ fn same_registrations(
 /// differently from what the pass read was changed meanwhile, and the stored value
 /// wins, so the pass's write never puts back what another operation replaced. Fields
 /// the pass alone changed keep its value.
-fn carry_concurrent_writes(
+pub(crate) fn carry_concurrent_writes(
     original: &SessionRecord,
     stored: &SessionRecord,
     session: &mut SessionRecord,
@@ -2769,6 +2769,8 @@ fn carry_concurrent_writes(
     carry!(launches);
     carry!(relaunch_failure);
     carry!(tool_result_step);
+    carry!(head_selection);
+    carry!(retention);
     if let (Some(into), Some(from), Some(read)) = (
         session.compaction.as_mut(),
         stored.compaction.as_ref(),
