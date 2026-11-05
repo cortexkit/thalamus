@@ -21,12 +21,16 @@
 //! the module's process group. These shutdown findings are recorded in
 //! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.1 and
 //! `.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`.
+//!
+//! [`start_head`] runs a person's own Pi session the same way, without a terminal: the
+//! same stdin ownership, record, sweep and stop ladder, but Pi reads the head's own agent
+//! folder and the person's session file instead of a private launch directory.
 
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -48,6 +52,8 @@ use tokio::sync::watch;
 
 pub use identity::ProcessIdentity;
 use thalamus_harness::process_identity as identity;
+
+use crate::session_file::read_header as read_session_header;
 
 /// The one Pi release the adapter runs: its RPC, session, process and extension behaviour were
 /// measured (`.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`). The harness module
@@ -76,8 +82,9 @@ const MODULE: &str = "thalamus-harness-pi";
 const RECORD_PREFIX: &str = "pi-host-";
 const STDERR_LOG_FILE: &str = "pi.stderr";
 const STDERR_LOG_LIMIT: usize = 1024 * 1024;
-/// Pi reads at most this much of a session file looking for its header line.
-const SESSION_HEADER_SCAN_BYTES: u64 = 1024 * 1024;
+/// Where a hosted head's previous stderr is kept when it starts again, so the output of
+/// the run that just ended survives one restart.
+const PREVIOUS_STDERR_LOG_FILE: &str = "pi.stderr.previous";
 
 /// Spawns by this module (Pi and its version check) are serialized with token pipe
 /// creation, so one launch's token pipe is never inherited by a concurrent launch's child.
@@ -559,11 +566,223 @@ async fn start_with_policy(
     // discarded result stops the child instead of leaving an unobserved one.
     tokio::time::timeout_at(
         deadline,
-        tokio::task::spawn_blocking(move || spawn(prepared, version)),
+        tokio::task::spawn_blocking(move || spawn(prepared, Some(version))),
     )
     .await
     .map_err(|_| HostError::StartupTimeout)?
     .map_err(|e| HostError::Worker(e.to_string()))?
+}
+
+/// Variables a hosted head's environment sets itself, which [`HeadLaunch::env`] may not
+/// replace.
+pub const HEAD_FIXED_ENV: &[&str] = &["PATH", "HOME", "PI_CODING_AGENT_DIR"];
+/// Prefixes [`HeadLaunch::env`] may not use. The Thalamus extension reads a variable with
+/// either prefix as a launch descriptor and takes its module-launched path instead of
+/// attaching as a head (`pi-extension/thalamus/index.mjs`).
+pub const HEAD_REFUSED_ENV_PREFIXES: &[&str] = &["THALAMUS_BRIDGE_", "THALAMUS_PI_"];
+
+/// A person's own Pi session, run without a terminal as a long-lived head.
+///
+/// It differs from a module launch in what Pi reads, not in how the child is owned:
+/// Pi resumes the person's session file with the head's own agent folder
+/// (`<head_dir>/agent`, made with the person's Pi settings) and loads exactly the
+/// extensions named here after `--no-extensions`. Nothing is written into the agent
+/// folder, and no bridge token is passed: the Thalamus extension finds the module through
+/// the head discovery file named in `env`, as it does in a person's terminal. The child
+/// is still owned through its stdin pipe, recorded in `inventory_dir` before
+/// [`start_head`] returns, and stopped by the same ladder.
+#[derive(Clone, Debug)]
+pub struct HeadLaunch {
+    /// Pi's executable, such as a release's `node_modules/.bin/pi`.
+    pub executable: PathBuf,
+    /// The folder holding the Node binary: the first `PATH` entry, so Pi's
+    /// `#!/usr/bin/env node` and its shell tools find this Node.
+    pub node_dir: PathBuf,
+    /// The person's home folder, `HOME` for Pi and the tools it runs.
+    pub home: PathBuf,
+    /// The head's own folder. Its `agent` folder is Pi's `PI_CODING_AGENT_DIR`, and Pi's
+    /// stderr is kept beside it.
+    pub head_dir: PathBuf,
+    /// The session file Pi resumes. It must already exist: Pi is its only writer, and
+    /// nothing here creates it. Pi runs in the working directory its header records.
+    pub session_file: PathBuf,
+    /// Extension entries loaded after `--no-extensions`, in order.
+    pub extensions: Vec<PathBuf>,
+    /// Further variables, set after [`HEAD_FIXED_ENV`].
+    pub env: Vec<(String, OsString)>,
+    /// Where the child's process record is kept, as for every launch.
+    pub inventory_dir: PathBuf,
+}
+
+/// Starts a hosted head's Pi. Sweeps records left by dead owners first, and refuses a
+/// session file that is missing or isn't a Pi session file rather than letting Pi create
+/// one. The returned record is already durable; stdin, stdout and the exit future go to
+/// the caller, which must keep reading stdout (Pi waits for its stdout to drain) and
+/// keep stdin open for as long as the head should run.
+pub async fn start_head(launch: HeadLaunch) -> Result<(PiHost, PiStdio), HostError> {
+    let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
+    validate_head(&launch)?;
+    let prepared = tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || prepare_head(launch)),
+    )
+    .await
+    .map_err(|_| HostError::StartupTimeout)?
+    .map_err(|e| HostError::Worker(e.to_string()))??;
+    tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || spawn(prepared, None)),
+    )
+    .await
+    .map_err(|_| HostError::StartupTimeout)?
+    .map_err(|e| HostError::Worker(e.to_string()))?
+}
+
+fn validate_head(launch: &HeadLaunch) -> Result<(), HostError> {
+    let invalid = |what: String| Err(HostError::InvalidLaunch(what));
+    for path in [
+        &launch.executable,
+        &launch.node_dir,
+        &launch.home,
+        &launch.head_dir,
+        &launch.session_file,
+        &launch.inventory_dir,
+    ]
+    .into_iter()
+    .chain(&launch.extensions)
+    {
+        if !path.is_absolute() {
+            return invalid("launch paths must be absolute".into());
+        }
+    }
+    for (name, _) in &launch.env {
+        if name.is_empty() || name.contains(['=', '\0']) {
+            return invalid(format!("{name:?} is not a variable name"));
+        }
+        if HEAD_FIXED_ENV.contains(&name.as_str()) {
+            return invalid(format!("{name} is set by the launch itself"));
+        }
+        if HEAD_REFUSED_ENV_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            return invalid(format!(
+                "{name} would make the Thalamus extension take its module-launched path"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Canonical paths, the session header, argv and environment for a hosted head, resolved
+/// once so the spawn uses exactly what was checked.
+fn prepare_head(launch: HeadLaunch) -> Result<Prepared, HostError> {
+    let owner = read_identity(std::process::id())?.ok_or_else(|| {
+        HostError::Worker("the module's own process identity is unreadable".into())
+    })?;
+    private_dir(&launch.inventory_dir)?;
+    sweep_sync(&launch.inventory_dir)?;
+    let inventory_dir = fs::canonicalize(&launch.inventory_dir)?;
+    let executable = fs::canonicalize(&launch.executable)?;
+    if !fs::metadata(&executable)?.is_file() {
+        return Err(HostError::InvalidLaunch(
+            "Pi executable is not a file".into(),
+        ));
+    }
+    let node_dir = fs::canonicalize(&launch.node_dir)?;
+    if !fs::metadata(&node_dir)?.is_dir() {
+        return Err(HostError::InvalidLaunch(
+            "the Node folder is not a directory".into(),
+        ));
+    }
+    let gone = || HostError::SessionGone(launch.session_file.display().to_string());
+    let session_file = fs::canonicalize(&launch.session_file).map_err(|_| gone())?;
+    if !fs::metadata(&session_file).map_err(|_| gone())?.is_file() {
+        return Err(gone());
+    }
+    let header = read_session_header(&session_file)
+        .ok_or_else(|| HostError::InvalidLaunch("not a Pi session file".into()))?;
+    let session_id = header["id"].as_str().unwrap_or_default().to_owned();
+    if !valid_session_id(&session_id) {
+        return Err(HostError::InvalidLaunch(
+            "the session header's id is not one Pi accepts".into(),
+        ));
+    }
+    // Pi takes the session's working directory from the header, and its project
+    // settings from its own working directory, so the two are made the same.
+    let project_dir = header["cwd"]
+        .as_str()
+        .and_then(|cwd| fs::canonicalize(cwd).ok())
+        .filter(|cwd| cwd.is_dir())
+        .ok_or_else(|| {
+            HostError::InvalidLaunch("the session's working directory is missing".into())
+        })?;
+    let session_dir = session_file
+        .parent()
+        .ok_or_else(|| HostError::InvalidLaunch("session file has no folder".into()))?
+        .to_path_buf();
+    private_dir(&launch.head_dir)?;
+    let launch_dir = fs::canonicalize(&launch.head_dir)?;
+    let agent_dir = launch_dir.join("agent");
+    if !fs::symlink_metadata(&agent_dir).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err(HostError::InvalidLaunch(
+            "the head has no agent folder".into(),
+        ));
+    }
+    let utf8 = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| HostError::InvalidLaunch("launch paths must be UTF-8".into()))
+    };
+    let mut arguments: Vec<String> = ["--mode", "rpc", "--session"].map(str::to_owned).to_vec();
+    arguments.push(utf8(&session_file)?);
+    arguments.push("--no-extensions".into());
+    for extension in &launch.extensions {
+        arguments.push("-e".into());
+        arguments.push(utf8(&fs::canonicalize(extension)?)?);
+    }
+    let mut path = node_dir.as_os_str().to_owned();
+    if path.to_string_lossy().contains(':') {
+        return Err(HostError::InvalidLaunch(
+            "Node directory must not contain ':'".into(),
+        ));
+    }
+    path.push(":/usr/bin:/bin");
+    let mut env: Vec<(OsString, OsString)> = vec![
+        ("PATH".into(), path),
+        ("HOME".into(), launch.home.into_os_string()),
+        (
+            "PI_CODING_AGENT_DIR".into(),
+            agent_dir.clone().into_os_string(),
+        ),
+    ];
+    env.extend(
+        launch
+            .env
+            .into_iter()
+            .map(|(name, value)| (OsString::from(name), value)),
+    );
+    let log = launch_dir.join(STDERR_LOG_FILE);
+    match fs::rename(&log, launch_dir.join(PREVIOUS_STDERR_LOG_FILE)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Prepared {
+        owner,
+        executable,
+        inventory_dir,
+        project_dir,
+        launch_dir,
+        agent_dir,
+        session_dir,
+        session_id,
+        arguments,
+        env,
+        bridge: None,
+        node_binary: None,
+        ownership: None,
+    })
 }
 
 fn validate(
@@ -632,8 +851,9 @@ struct Prepared {
     session_dir: PathBuf,
     session_id: String,
     arguments: Vec<String>,
-    env: Vec<(&'static str, OsString)>,
-    bridge: BridgeLaunch,
+    env: Vec<(OsString, OsString)>,
+    /// A module launch's bridge; a hosted head has none.
+    bridge: Option<BridgeLaunch>,
     node_binary: Option<PathBuf>,
     ownership: Option<ManagedOwnership>,
 }
@@ -781,8 +1001,11 @@ fn prepare_with_policy(
         session_dir,
         session_id,
         arguments,
-        env,
-        bridge,
+        env: env
+            .into_iter()
+            .map(|(name, value)| (OsString::from(name), value))
+            .collect(),
+        bridge: Some(bridge),
         node_binary,
         ownership,
     })
@@ -938,7 +1161,10 @@ async fn check_version(
     Ok(version)
 }
 
-fn spawn(prepared: Prepared, version: String) -> Result<(PiHost, PiStdio), HostError> {
+/// Spawns the prepared child. `version` is the checked Pi release a module launch tells
+/// its bridge extension; a hosted head has neither a bridge nor a version variable, since
+/// either would make the Thalamus extension take its module-launched path.
+fn spawn(prepared: Prepared, version: Option<String>) -> Result<(PiHost, PiStdio), HostError> {
     // The waiter and stderr threads exist before the child does, so a failed thread start
     // can never leave a child whose exit nobody reports. The waiter only observes the exit;
     // the stop ladder reaps the child after its last group signal.
@@ -969,11 +1195,17 @@ fn spawn(prepared: Prepared, version: String) -> Result<(PiHost, PiStdio), HostE
         })?;
 
     let spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let token_read = token_pipe(prepared.bridge.token.as_bytes())?;
+    let token_read = match &prepared.bridge {
+        Some(bridge) => Some(token_pipe(bridge.token.as_bytes())?),
+        None => None,
+    };
     #[cfg(all(test, target_os = "linux"))]
-    let token_pipe_id = fd_identity(token_read.as_raw_fd())?;
-    let token_fd = token_read.as_raw_fd();
-    if token_fd <= 2 {
+    let token_pipe_id = match &token_read {
+        Some(read) => fd_identity(read.as_raw_fd())?,
+        None => (0, 0),
+    };
+    let token_fd = token_read.as_ref().map(AsRawFd::as_raw_fd);
+    if token_fd.is_some_and(|fd| fd <= 2) {
         // The child's stdio is installed on descriptors 0-2 before the token descriptor is
         // released, so a token descriptor there would be overwritten.
         return Err(HostError::InvalidLaunch(
@@ -994,27 +1226,34 @@ fn spawn(prepared: Prepared, version: String) -> Result<(PiHost, PiStdio), HostE
         .current_dir(&prepared.project_dir)
         .env_clear()
         .envs(prepared.env.iter().map(|(k, v)| (k, v)))
-        .env("THALAMUS_BRIDGE_URL", &prepared.bridge.url)
-        // Only the descriptor number: the token itself would reach every shell the model runs.
-        .env(BRIDGE_TOKEN_FD_ENV, token_fd.to_string())
-        .env("THALAMUS_PI_VERSION", &version)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // SAFETY: runs in the forked child before exec and only calls fcntl, which is
-    // async-signal-safe. The module's own descriptor stays close-on-exec, so no other child
-    // inherits it; only this child's copy is released across exec.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::fcntl(token_fd, libc::F_SETFD, 0) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    if let (Some(bridge), Some(token_fd)) = (&prepared.bridge, token_fd) {
+        command
+            .env("THALAMUS_BRIDGE_URL", &bridge.url)
+            // Only the descriptor number: the token itself would reach every shell the model
+            // runs.
+            .env(BRIDGE_TOKEN_FD_ENV, token_fd.to_string());
+        // SAFETY: runs in the forked child before exec and only calls fcntl, which is
+        // async-signal-safe. The module's own descriptor stays close-on-exec, so no other
+        // child inherits it; only this child's copy is released across exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(token_fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
+    if let Some(version) = &version {
+        command.env("THALAMUS_PI_VERSION", version);
+    }
+    let inherited: Vec<i32> = token_fd.into_iter().collect();
     let spawned = identity::OwnedChild::spawn_watched_with(
         &mut command,
-        &[token_fd],
+        &inherited,
         identity::HostEnvironment::Clear,
     );
     // The child has its own copy now. Keeping none here means the extension's read reaches
@@ -1346,27 +1585,6 @@ pub fn delete_session_history(session_dir: &Path, session_id: &str) -> Result<bo
     Ok(deleted)
 }
 
-fn read_session_header(path: &Path) -> Option<serde_json::Value> {
-    let file = fs::File::open(path).ok()?;
-    let mut reader = io::BufReader::new(file.take(SESSION_HEADER_SCAN_BYTES));
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        if reader.read_until(b'\n', &mut line).ok()? == 0 {
-            return None;
-        }
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let Ok(entry) = serde_json::from_slice::<serde_json::Value>(&line) else {
-            continue;
-        };
-        let is_header = entry.get("type").and_then(|v| v.as_str()) == Some("session")
-            && entry.get("id").is_some_and(serde_json::Value::is_string);
-        return is_header.then_some(entry);
-    }
-}
-
 fn random_hex(bytes: usize) -> String {
     let mut buffer = vec![0u8; bytes];
     rand::rngs::OsRng.fill_bytes(&mut buffer);
@@ -1451,6 +1669,29 @@ pub async fn sweep(inventory_dir: PathBuf) -> Result<SweepReport, HostError> {
 
 fn is_our_record(path: &Path, record: &HostRecord) -> bool {
     let session_dir = record.session_dir.to_str();
+    let in_session_dir =
+        |file: &String| Path::new(file).parent() == Some(record.session_dir.as_path());
+    // A module launch names its session directory, then the session by id or file.
+    let launched = session_dir.is_some()
+        && record.arguments.iter().map(String::as_str).take(4).eq([
+            "--mode",
+            "rpc",
+            "--session-dir",
+            session_dir.unwrap_or_default(),
+        ])
+        && (record.arguments.get(4).map(String::as_str) == Some("--session-id")
+            && record.arguments.get(5) == Some(&record.session_id)
+            || record.arguments.get(4).map(String::as_str) == Some("--session")
+                && record.arguments.get(5).is_some_and(in_session_dir));
+    // A hosted head names only its session file.
+    let head =
+        record
+            .arguments
+            .iter()
+            .map(String::as_str)
+            .take(3)
+            .eq(["--mode", "rpc", "--session"])
+            && record.arguments.get(3).is_some_and(in_session_dir);
     record.module == MODULE
         && record.schema == 1
         && record.launch.len() == 64
@@ -1467,19 +1708,7 @@ fn is_our_record(path: &Path, record: &HostRecord) -> bool {
         && record.agent_dir == record.launch_dir.join("agent")
         && record.session_dir.is_absolute()
         && valid_session_id(&record.session_id)
-        && session_dir.is_some()
-        && record.arguments.iter().map(String::as_str).take(4).eq([
-            "--mode",
-            "rpc",
-            "--session-dir",
-            session_dir.unwrap_or_default(),
-        ])
-        && (record.arguments.get(4).map(String::as_str) == Some("--session-id")
-            && record.arguments.get(5) == Some(&record.session_id)
-            || record.arguments.get(4).map(String::as_str) == Some("--session")
-                && record.arguments.get(5).is_some_and(|file| {
-                    Path::new(file).parent() == Some(record.session_dir.as_path())
-                }))
+        && (launched || head)
 }
 
 fn sweep_sync(inventory_dir: &Path) -> Result<SweepReport, HostError> {

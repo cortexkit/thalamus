@@ -193,6 +193,9 @@ all zeros with `armed` above zero means no reduction was requested; all zeros wi
 | `ck-thalamus-harness --migration-chains` | Print the applied store migration namespaces and versions as JSON and exit. |
 | `ck-thalamus-harness --help`, `-h` | Print usage and exit. |
 | `ck-thalamus-harness restore-install <restored-db> [--into <dir>]` | Place a store Engram restored over the stopped module's store; see [the module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store). |
+| `ck-thalamus-harness pi-head add --data <thalamus-pi folder> --name <head> --session-file <file>` | List a Pi head for `thalamus-pi` to run headless; see [Hosted Pi heads](#hosted-pi-heads). |
+| `ck-thalamus-harness pi-head remove --data <thalamus-pi folder> --name <head>` | Stop and unlist a hosted Pi head. |
+| `ck-thalamus-harness pi-head list --data <thalamus-pi folder>` | Print each listed head as one JSON line. |
 
 Exactly one command is accepted. An unknown argument is refused before the launch
 nonce, the connection file or the daemon is touched. Proven by
@@ -212,10 +215,14 @@ selects the mode. The default data directory is
 | Resource | Path relative to the Pi data directory |
 |---|---|
 | Store supplied in HELLO_ACK | `store.db` |
-| Operator config (optional; currently only `{}` is accepted) | `config.json` |
+| Operator config (optional; `{}` or a `hosted_heads` section, see below) | `config.json` |
 | Executable pin directory | `host-supervisor/` |
 | Fleet diagnostics | `logs/` |
 | Engram catalog | `engram-catalog.json` |
+| Hosted head list, one owner-only record per head | `hosted-heads/<name>.json` |
+| A hosted head's Pi agent folder, and its Pi's stderr (`pi.stderr`, the previous run's in `pi.stderr.previous`) | `heads/<name>/agent/`, `heads/<name>/` |
+| Process records of running hosted heads | `hosted-heads-processes/` |
+| The Pi extension placed for a deployed build | `pi-extension-<first 9 hex digits of its commit>/` |
 
 Pi mode ignores `THALAMUS_HARNESS_CONFIG` and all OpenCode launch settings. It
 validates the store's module id and directory before opening it, and pins only
@@ -233,6 +240,81 @@ list of withheld head groups and their enabling slices is
 `PI_GROUP_OMISSIONS` in `crates/thalamus-harness-module/src/runner.rs`.
 It claims none of the OpenCode module's reserved capabilities, app-reader surface
 or routing declarations. The OpenCode describe and backup catalog are unchanged.
+
+#### Hosted Pi heads
+
+A Pi head attaches to `thalamus-pi` from inside Pi: the Thalamus extension reads the
+head discovery file and opens the session there. A person can run such a Pi in a
+terminal. A head listed with `pi-head add` is run by `thalamus-pi` itself instead, with
+no terminal, and is kept running. Attach, adoption and sends are the same either way.
+
+`pi-head add` checks that the session file is a Pi session file, and that the head's
+agent folder `heads/<name>/agent/` exists (as `pi-head.sh init <name>` makes it), turns
+Pi's compaction and cache warming off in its `settings.json`, and holds only
+anthropic-auth's vault placeholder in its `auth.json`. It refuses a head otherwise,
+naming the file and setting, and also refuses a name already listed or a session file
+another head runs. A name is `^[a-z0-9][a-z0-9_-]{0,39}$`. The command works whether
+the module is running or not; a running module reads the list every two seconds,
+starts added heads and stops removed ones with the Pi launcher's stop ladder (stdin
+closed, then SIGTERM, then SIGKILL).
+
+For each listed head, `thalamus-pi` starts
+
+```
+<pi> --mode rpc --session <session file> --no-extensions -e <data>/pi-extension-<commit>/index.mjs -e <anthropic-auth>
+```
+
+in the working directory the session file's header records. `<commit>` is the first nine
+hex digits of the running build's own commit. A build that names none (a dirty build), or
+a build with no extension folder placed for it, starts no head and logs a warning naming
+the folder. `<anthropic-auth>` is the single string entry ending in
+`@cortexkit/pi-anthropic-auth` in the `packages` of the person's
+`~/.pi/agent/settings.json`, resolved from that folder and read again at every start;
+none, or more than one, starts no head and logs a warning saying so. The
+environment is built from nothing: `PATH` (the configured Node folder, then
+`/usr/bin:/bin`), `HOME` (the module's own `HOME`), `PI_CODING_AGENT_DIR` (the head's
+agent folder), `THALAMUS_HEAD_DISCOVERY_FILE` (the file the module published),
+`PI_ANTHROPIC_AUTH_FILE` (`~/.pi/agent/anthropic-auth.json`), and the configured `env`.
+A head whose Pi exits is started again after a delay of one second, doubling with each
+start that fails or exits within a minute, at most a minute. Every start, exit and
+stop is logged under the `pi_hosted` target with the head's name and the exit status.
+Pi's stdout is read for as long as it runs: extension notices and errors are logged
+with the head's name, and an extension question (choice, confirmation, text, editor)
+is answered as cancelled, since no person is there to answer it. Pi is the only
+writer of its session file. Hosted heads need the Pi launcher's process control, which
+runs on Linux and macOS.
+
+The heads start only with a `hosted_heads` section in `config.json`; without one,
+`thalamus-pi` starts none and logs that once at start:
+
+```json
+{
+  "hosted_heads": {
+    "pi": "/Users/<person>/.local/share/pi/releases/1.5.0/node_modules/.bin/pi",
+    "node": "/Users/<person>/.local/share/pi/node/v24.21.0/bin",
+    "env": {
+      "CLAUSTRUM_SUBC_CONNECTION": "/Users/<person>/.local/share/cortexkit/run/subc-connection.json"
+    }
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `pi` | The Pi executable, an absolute path. |
+| `node` | The folder holding the Node binary Pi runs on, an absolute path; the first `PATH` entry. |
+| `env` | Further variables for the extensions Pi loads, as `opencode2.hosts.env` gives them to the OpenCode 2 server's plugins. It may not set `PATH`, `HOME`, `PI_CODING_AGENT_DIR`, `THALAMUS_HEAD_DISCOVERY_FILE` or `PI_ANTHROPIC_AUTH_FILE`, nor any `THALAMUS_BRIDGE_*` or `THALAMUS_PI_*` name, which would make the extension take its module-launched path instead of attaching. |
+
+anthropic-auth reaches the vault through Claustrum's connection file, named by
+`PI_ANTHROPIC_AUTH_CLAUSTRUM_CONNECTION_FILE` or, failing that, `CLAUSTRUM_SUBC_CONNECTION`;
+without either it looks for `subc-connection.json` under `XDG_RUNTIME_DIR` (not set for
+a hosted head) and then `~/.local/share/cortexkit/run/`. Its Pi enrollment file is
+named by `PI_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE`, or found under
+`$XDG_STATE_HOME/cortexkit/anthropic-auth/` (`~/.local/state/...` without it). Set in
+`env` whichever of these isn't at its default place. `PI_SKIP_VERSION_CHECK` and
+`PI_TELEMETRY` can be set there too, since nothing else gives them to a hosted head.
+Refusals name the field: a relative `pi` or `node`, an unknown field, or an `env` name
+above.
 
 ### 3.2 Configuration
 

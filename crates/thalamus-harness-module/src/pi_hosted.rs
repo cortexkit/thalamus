@@ -1,0 +1,425 @@
+//! Pi heads that thalamus-pi runs itself, with no terminal.
+//!
+//! A person can run a Pi head in a terminal with the Thalamus extension loaded; the
+//! extension attaches the session to this module through the head discovery file. A head
+//! listed here is run the same way by the module instead, and kept running: thalamus-pi
+//! starts `pi --mode rpc --session <file> --no-extensions -e <extension> -e <anthropic-auth>`
+//! for it, and the extension inside that Pi attaches exactly as it does in a terminal, so
+//! attach, adoption and sends take the paths they always do.
+//!
+//! The list is a folder of owner-only records in the module's data folder, one per head,
+//! managed by `ck-thalamus-harness pi-head add|remove|list --data <thalamus-pi folder>`.
+//! The command works whether the module runs or not; a running module reads the folder
+//! every few seconds, starts heads that were added and stops heads that were removed.
+//! Each head has its own Pi agent folder, `<data>/heads/<name>/agent`, whose settings
+//! turn Pi's compaction and cache warming off and whose `auth.json` holds only
+//! anthropic-auth's vault placeholder; `add` refuses a head whose folder doesn't.
+//!
+//! Pi is the only writer of a head's session file: nothing here creates or writes it.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[cfg(unix)]
+mod supervise;
+#[cfg(unix)]
+pub use supervise::{start, Hosted};
+
+pub const SUBCOMMAND: &str = "pi-head";
+
+/// The folder of hosted-head records, under the module's data folder.
+pub fn folder(data: &Path) -> PathBuf {
+    data.join("hosted-heads")
+}
+
+/// Where the Pi launcher keeps a record of each running head's process, so the next
+/// start finds a child a crashed module left behind.
+pub fn inventory(data: &Path) -> PathBuf {
+    data.join("hosted-heads-processes")
+}
+
+/// A head's own Pi agent folder.
+pub fn agent_folder(data: &Path, name: &str) -> PathBuf {
+    data.join("heads").join(name).join("agent")
+}
+
+/// One listed head.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeadRecord {
+    pub name: String,
+    /// The session file Pi resumes, canonical.
+    pub session_file: PathBuf,
+    /// The head's Pi agent folder, canonical.
+    pub agent_dir: PathBuf,
+}
+
+/// A head name, as `pi-head.sh` takes one: it is also a folder and a file name.
+pub fn valid_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 40
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+}
+
+fn record_path(folder: &Path, name: &str) -> Result<PathBuf, String> {
+    if !valid_name(name) {
+        return Err(format!(
+            "{name:?} isn't a head name: lowercase letters, digits, - and _, starting with a letter or digit, at most 40"
+        ));
+    }
+    Ok(folder.join(format!("{name}.json")))
+}
+
+/// anthropic-auth's vault placeholder in a Pi `auth.json`: an API-key entry whose key is
+/// the placeholder anthropic-auth replaces with a vault credential on each request. It
+/// is not a credential itself.
+fn is_auth_placeholder(entry: &Value) -> bool {
+    entry["type"] == "api_key"
+        && entry["key"]
+            .as_str()
+            .is_some_and(|key| key.starts_with("common-auth-placeholder"))
+}
+
+fn read_json(path: &Path) -> Result<Value, String> {
+    let bytes =
+        std::fs::read(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("{} isn't JSON: {error}", path.display()))
+}
+
+/// The head's agent folder must keep Pi from compacting or warming its cache (the
+/// session's compaction belongs to its provider, and the extension refuses to attach
+/// otherwise) and must hold no credential of its own.
+fn check_agent(agent: &Path) -> Result<(), String> {
+    let settings_path = agent.join("settings.json");
+    let settings = read_json(&settings_path)?;
+    if settings["compaction"]["enabled"] != false {
+        return Err(format!(
+            "{} must turn compaction off (\"compaction\": {{\"enabled\": false}})",
+            settings_path.display()
+        ));
+    }
+    if settings["cacheWarming"] != "off" {
+        return Err(format!(
+            "{} must turn cache warming off (\"cacheWarming\": \"off\")",
+            settings_path.display()
+        ));
+    }
+    let auth_path = agent.join("auth.json");
+    let auth = read_json(&auth_path)?;
+    let Some(entries) = auth.as_object() else {
+        return Err(format!("{} must be a JSON object", auth_path.display()));
+    };
+    let others: Vec<&str> = entries
+        .keys()
+        .map(String::as_str)
+        .filter(|key| *key != "anthropic")
+        .collect();
+    if !others.is_empty() {
+        return Err(format!(
+            "{} must hold only the anthropic placeholder; it also holds {}",
+            auth_path.display(),
+            others.join(", ")
+        ));
+    }
+    if !entries.get("anthropic").is_some_and(is_auth_placeholder) {
+        return Err(format!(
+            "{} must hold anthropic-auth's vault placeholder as its anthropic entry",
+            auth_path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Everything `pi-head add` checks before it lists a head: the name, that the session
+/// file is a Pi session file, and the head's agent folder. Only reads.
+pub fn check(data: &Path, name: &str, session_file: &Path) -> Result<HeadRecord, String> {
+    record_path(&folder(data), name)?;
+    let file = std::fs::canonicalize(session_file)
+        .map_err(|error| format!("no session file at {}: {error}", session_file.display()))?;
+    if !std::fs::metadata(&file).is_ok_and(|metadata| metadata.is_file()) {
+        return Err(format!("{} isn't a file", file.display()));
+    }
+    let header = thalamus_harness_pi::session_file::read_header(&file).ok_or_else(|| {
+        format!(
+            "{} isn't a Pi session file: it has no session header",
+            file.display()
+        )
+    })?;
+    if !header["cwd"].is_string() {
+        return Err(format!(
+            "{}'s session header names no working directory",
+            file.display()
+        ));
+    }
+    let agent = agent_folder(data, name);
+    if !agent.is_dir() {
+        return Err(format!(
+            "no agent folder at {}; make the head's agent folder first (pi-head.sh init {name})",
+            agent.display()
+        ));
+    }
+    let agent = std::fs::canonicalize(&agent)
+        .map_err(|error| format!("reading {}: {error}", agent.display()))?;
+    check_agent(&agent)?;
+    Ok(HeadRecord {
+        name: name.to_owned(),
+        session_file: file,
+        agent_dir: agent,
+    })
+}
+
+/// Every listed head by name, and a description of each record that couldn't be read.
+pub fn read_records(folder: &Path) -> (BTreeMap<String, HeadRecord>, Vec<String>) {
+    let mut records = BTreeMap::new();
+    let mut problems = Vec::new();
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (records, problems),
+        Err(error) => {
+            problems.push(format!("reading {}: {error}", folder.display()));
+            return (records, problems);
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let Some(name) = file_name
+            .to_str()
+            .and_then(|file| file.strip_suffix(".json"))
+            .filter(|name| !name.starts_with('.'))
+        else {
+            continue;
+        };
+        let record = read_json(&path).and_then(|value| {
+            serde_json::from_value::<HeadRecord>(value)
+                .map_err(|error| format!("{} isn't a head record: {error}", path.display()))
+        });
+        match record {
+            Ok(record) if record.name == name && valid_name(name) => {
+                records.insert(record.name.clone(), record);
+            }
+            Ok(_) => problems.push(format!(
+                "{} names another head than its file name",
+                path.display()
+            )),
+            Err(problem) => problems.push(problem),
+        }
+    }
+    (records, problems)
+}
+
+/// Write `record` owner-only, replacing nothing: a head already listed under the name,
+/// or another head on the same session file, is refused, since two Pis on one session
+/// file would both write it.
+fn put(folder: &Path, record: &HeadRecord) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let path = record_path(folder, &record.name)?;
+    std::fs::create_dir_all(folder)
+        .map_err(|error| format!("creating {}: {error}", folder.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| error.to_string())?;
+    }
+    if path.exists() {
+        return Err(format!(
+            "{} is already listed; remove it first to change it",
+            record.name
+        ));
+    }
+    let (listed, _) = read_records(folder);
+    if let Some(other) = listed
+        .values()
+        .find(|other| other.session_file == record.session_file)
+    {
+        return Err(format!(
+            "{} already runs {}",
+            other.name,
+            record.session_file.display()
+        ));
+    }
+    let bytes = serde_json::to_vec_pretty(record).map_err(|error| error.to_string())?;
+    let staged = folder.join(format!(".{}.json.{}", record.name, std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options
+        .open(&staged)
+        .and_then(|mut out| out.write_all(&bytes).and_then(|()| out.sync_all()))
+        .and_then(|()| std::fs::rename(&staged, &path));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("writing {}: {error}", path.display()));
+    }
+    Ok(path)
+}
+
+fn remove(folder: &Path, name: &str) -> Result<(), String> {
+    let path = record_path(folder, name)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("{name} isn't listed"))
+        }
+        Err(error) => Err(format!("removing {}: {error}", path.display())),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Add {
+        data: PathBuf,
+        name: String,
+        session_file: PathBuf,
+    },
+    Remove {
+        data: PathBuf,
+        name: String,
+    },
+    List {
+        data: PathBuf,
+    },
+}
+
+const USAGE: &str = "pi-head add --data <thalamus-pi folder> --name <head> --session-file <file> | remove --data <folder> --name <head> | list --data <folder>";
+
+fn parse(args: Vec<OsString>) -> Result<Action, String> {
+    let mut args = args.into_iter();
+    let action = args.next().ok_or(USAGE)?;
+    let (mut data, mut name, mut session_file) = (None, None, None);
+    while let Some(arg) = args.next() {
+        let mut value = |flag: &str| {
+            args.next()
+                .filter(|v| !v.is_empty())
+                .ok_or(format!("{flag} requires a value"))
+        };
+        match arg.to_str() {
+            Some("--data") if data.is_none() => data = Some(PathBuf::from(value("--data")?)),
+            Some("--name") if name.is_none() => {
+                name = Some(
+                    value("--name")?
+                        .into_string()
+                        .map_err(|_| "--name must be text")?,
+                )
+            }
+            Some("--session-file") if session_file.is_none() => {
+                session_file = Some(PathBuf::from(value("--session-file")?))
+            }
+            _ => return Err(format!("unknown argument: {}", arg.to_string_lossy())),
+        }
+    }
+    let data = data.ok_or("--data <thalamus-pi folder> is required")?;
+    match action.to_str() {
+        Some("add") => Ok(Action::Add {
+            data,
+            name: name.ok_or("--name <head> is required")?,
+            session_file: session_file.ok_or("--session-file <file> is required")?,
+        }),
+        Some("remove") if session_file.is_none() => Ok(Action::Remove {
+            data,
+            name: name.ok_or("--name <head> is required")?,
+        }),
+        Some("list") if name.is_none() && session_file.is_none() => Ok(Action::List { data }),
+        Some("remove" | "list") => Err(format!(
+            "{} takes only the flags in: {USAGE}",
+            action.to_string_lossy()
+        )),
+        _ => Err(format!(
+            "unknown action {}: {USAGE}",
+            action.to_string_lossy()
+        )),
+    }
+}
+
+/// Run the subcommand; answers the process exit code.
+pub fn run(args: Vec<OsString>) -> i32 {
+    let result = parse(args).and_then(|action| match action {
+        Action::Add {
+            data,
+            name,
+            session_file,
+        } => {
+            let record = check(&data, &name, &session_file)?;
+            let path = put(&folder(&data), &record)?;
+            Ok(format!(
+                "listed {name} in {}: Pi resumes {} with {}; a running thalamus-pi starts it within a few seconds",
+                path.display(),
+                record.session_file.display(),
+                record.agent_dir.display()
+            ))
+        }
+        Action::Remove { data, name } => {
+            remove(&folder(&data), &name)?;
+            Ok(format!(
+                "removed {name}; a running thalamus-pi stops it within a few seconds"
+            ))
+        }
+        Action::List { data } => {
+            let (records, problems) = read_records(&folder(&data));
+            for problem in problems {
+                eprintln!("pi-head: {problem}");
+            }
+            Ok(records
+                .values()
+                .map(|record| serde_json::to_string(record).unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+    });
+    match result {
+        Ok(out) => {
+            if !out.is_empty() {
+                println!("{out}");
+            }
+            0
+        }
+        Err(error) => {
+            eprintln!("pi-head: {error}");
+            2
+        }
+    }
+}
+
+/// Hosted heads need the Pi launcher's process control, which exists on Linux and macOS
+/// only; elsewhere the listed heads are reported and none is started.
+#[cfg(not(unix))]
+pub struct Hosted;
+
+#[cfg(not(unix))]
+impl Hosted {
+    pub async fn shutdown(self) {}
+}
+
+#[cfg(not(unix))]
+pub fn start(
+    data: PathBuf,
+    _discovery: PathBuf,
+    config: Option<crate::config::HostedHeadsConfig>,
+) -> Hosted {
+    let (records, _) = read_records(&folder(&data));
+    if config.is_some() || !records.is_empty() {
+        tracing::warn!(
+            target: "pi_hosted",
+            listed = records.len(),
+            "hosted Pi heads need the Pi launcher, which runs on Linux and macOS only; none is started"
+        );
+    }
+    Hosted
+}
+
+#[cfg(test)]
+mod tests;

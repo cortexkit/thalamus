@@ -18,6 +18,8 @@ pub enum Command {
     SessionRows(Vec<OsString>),
     /// `install-moved-view` and the arguments after it, which its own parser reads.
     InstallMovedView(Vec<OsString>),
+    /// `pi-head` and the arguments after it, which its own parser reads.
+    PiHead(Vec<OsString>),
 }
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error> {
@@ -42,6 +44,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
     {
         args.next();
         return Ok(Command::InstallMovedView(args.collect()));
+    }
+    if args
+        .peek()
+        .is_some_and(|arg| arg == crate::pi_hosted::SUBCOMMAND)
+    {
+        args.next();
+        return Ok(Command::PiHead(args.collect()));
     }
     let mut command = None;
     let mut pi_heads = false;
@@ -285,6 +294,11 @@ mod tests {
             Command::RestoreInstall(vec!["copy.db".into(), "--bad".into()])
         );
         assert!(parse(["--version", "restore-install"].map(OsString::from)).is_err());
+        assert_eq!(
+            parse(["pi-head", "list", "--data", "/d"].map(OsString::from)).unwrap(),
+            Command::PiHead(vec!["list".into(), "--data".into(), "/d".into()])
+        );
+        assert!(parse(["--version", "pi-head"].map(OsString::from)).is_err());
     }
     #[test]
     fn provenance_and_migration_probes_are_honest() {

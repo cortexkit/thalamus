@@ -32,7 +32,7 @@ fn note_template() -> cortexkit_role_llm_runner::delivery_order::Template {
 /// and rendering tags when asked to. With `senders` it also names `stopper`, a sender
 /// allowed to interrupt as an app's Stop is, and `notifier`, a sender allowed to start
 /// a run with the `note` template.
-fn head_plan(compaction: bool, render_tags: bool, senders: bool) -> Value {
+pub(crate) fn head_plan(compaction: bool, render_tags: bool, senders: bool) -> Value {
     let mut plan: Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/fetch-plan-v1/broca-worker.json"
     ))
@@ -82,15 +82,15 @@ impl HeadPlanSource for Source {
         })
     }
 }
-struct Fixture {
+pub(crate) struct Fixture {
     _dir: tempfile::TempDir,
     store: Arc<cortexkit_store::SqliteStore>,
-    endpoint: Arc<Endpoint>,
+    pub(crate) endpoint: Arc<Endpoint>,
     provider: Arc<fakes::FakeProvider>,
     source: Arc<Source>,
     health: Arc<crate::health::Health>,
 }
-fn fixture() -> Fixture {
+pub(crate) fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let host = Arc::new(PiHeadHost::new(ledger.clone()).unwrap());
@@ -130,6 +130,14 @@ fn fixture() -> Fixture {
         source,
         health,
     }
+}
+/// The runner behind `f`'s endpoint, for tests outside this module that send to a head.
+pub(crate) fn runner(f: &Fixture) -> Arc<Runner> {
+    f.endpoint.runner.clone()
+}
+/// Whether a Pi has attached `session` to `f`'s endpoint.
+pub(crate) fn attached(f: &Fixture, session: &str) -> bool {
+    f.endpoint.sessions.lock().unwrap().contains_key(session)
 }
 fn payload(session: &str) -> Value {
     json!({"protocol_version":4,"request_id":uuid::Uuid::new_v4(),"session_id":session,
@@ -496,7 +504,7 @@ impl Drop for RealPi {
 }
 
 /// The model requests the stand-in service has captured, oldest first.
-fn captures(port: u16) -> Vec<Value> {
+pub(crate) fn captures(port: u16) -> Vec<Value> {
     let body = std::process::Command::new("curl")
         .args(["-s", &format!("http://127.0.0.1:{port}/")])
         .output()
@@ -1402,7 +1410,7 @@ fn session_file(root: &Path) -> std::path::PathBuf {
     found.remove(0)
 }
 
-fn head_binding(session: &str, module: &str) -> crate::runner::Binding {
+pub(crate) fn head_binding(session: &str, module: &str) -> crate::runner::Binding {
     crate::runner::Binding {
         identity: subc_protocol::BindIdentity::new("pi", session),
         principal: Some(subc_protocol::Principal::Reserved {
@@ -1420,7 +1428,7 @@ fn head_binding(session: &str, module: &str) -> crate::runner::Binding {
     }
 }
 
-async fn call_as(
+pub(crate) async fn call_as(
     runner: &crate::runner::Runner,
     binding: &crate::runner::Binding,
     method: &str,
@@ -1572,7 +1580,7 @@ async fn a_plan_named_sender_stops_a_running_pi_turn() {
 /// Sends `params` as `binding` and re-sends the same send until it has gone out. A
 /// send waiting for its boundary answers `pending`; once it goes out, a re-send answers
 /// how, naming its run.
-async fn went_out(
+pub(crate) async fn went_out(
     runner: &crate::runner::Runner,
     binding: &crate::runner::Binding,
     params: &Value,
@@ -1594,7 +1602,7 @@ async fn went_out(
 }
 
 /// Follows run `run_id` as `binding` until it leaves `pending` and `active`.
-async fn run_end(
+pub(crate) async fn run_end(
     runner: &crate::runner::Runner,
     binding: &crate::runner::Binding,
     run_id: &Value,

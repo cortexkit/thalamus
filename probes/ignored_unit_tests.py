@@ -74,6 +74,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::real_pi_head_passes_typed_and_sent_prompts_through_pre_user",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_renders_its_compaction_view_and_writes_a_marker",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_sends_a_reminder_with_the_next_tool_result",
+    # PI_BIN (Pi 1.3.0, 1.4.0 or 1.5.0), Node on PATH, python3 (loopback model) and a clean
+    # build (the extension folder is named by its commit): thalamus-pi starts a listed head's
+    # Pi headless, the head attaches and completes a runner send, a killed Pi is started and
+    # attached again, and `pi-head remove` stops it with no Pi left.
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_restarts_and_stops",
     # THALAMUS_OPENCODE2_BIN (2.2.3) and python3 (loopback model): the module starts the
     # shared OpenCode 2 server, creates sessions, runs turns with each session's own plan
     # tools, and reads them back.

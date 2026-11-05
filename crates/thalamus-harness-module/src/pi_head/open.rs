@@ -650,4 +650,4 @@ fn known_limits(model: &Value) -> Result<(), &'static str> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

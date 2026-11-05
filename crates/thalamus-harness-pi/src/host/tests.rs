@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 use super::*;
 use std::collections::BTreeMap;
+use std::io::BufRead;
 use std::os::unix::fs::PermissionsExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -1508,4 +1509,203 @@ fn permanent_history_delete_never_follows_journal_symlinks() {
     std::os::unix::fs::symlink(&journal, root.path().join("linked.jsonl")).unwrap();
     assert!(delete_session_history(root.path(), "own").is_err());
     assert!(journal.exists());
+}
+
+impl Fixture {
+    /// A hosted head over this fixture: its folder with an empty agent folder, a session
+    /// file whose header names the fixture's project folder, the fixture's bridge file and
+    /// a package folder as its two extensions, and two variables of its own.
+    fn head(&self) -> HeadLaunch {
+        let head_dir = self.root.join("heads/demo");
+        fs::create_dir_all(head_dir.join("agent")).unwrap();
+        let package = self.root.join("auth-package");
+        fs::create_dir_all(&package).unwrap();
+        HeadLaunch {
+            executable: self.config.executable.clone(),
+            node_dir: self.root.join("node"),
+            home: self.root.join("person"),
+            head_dir,
+            session_file: self.write_session(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+                &self.config.project_dir,
+            ),
+            extensions: vec![self.bridge.extension.clone(), package],
+            env: vec![
+                (
+                    "THALAMUS_HEAD_DISCOVERY_FILE".into(),
+                    self.root.join("run/heads.json").into(),
+                ),
+                (
+                    "CLAUSTRUM_SUBC_CONNECTION".into(),
+                    "/vault/connection".into(),
+                ),
+            ],
+            inventory_dir: self.config.inventory_dir.clone(),
+        }
+    }
+
+    async fn start_head(&self, launch: HeadLaunch) -> Result<(TestHost, PiStdio), HostError> {
+        start_head(launch)
+            .await
+            .map(|(host, stdio)| (TestHost(host), stdio))
+    }
+}
+
+/// A hosted head resumes the person's session file in the session's own working directory,
+/// loads exactly the named extensions, and gets an environment built from nothing: no
+/// bridge variable or Pi version, either of which would make the Thalamus extension take
+/// its module-launched path instead of attaching as a head. Its record is one the startup
+/// sweep recognises, and nothing writes the session file or the agent folder.
+#[tokio::test]
+async fn a_hosted_head_resumes_its_session_file_with_a_private_environment() {
+    let fixture = Fixture::new(serde_json::json!({}));
+    let launch = fixture.head();
+    let session_bytes = fs::read(&launch.session_file).unwrap();
+    let (mut host, _stdio) = fixture.start_head(launch.clone()).await.unwrap();
+    let pid = host.record().process.pid;
+    let captured = fixture.captured(pid).await;
+    let file = launch.session_file.display().to_string();
+    let bridge = fixture.bridge.extension.display().to_string();
+    let package = fixture.root.join("auth-package").display().to_string();
+    assert_eq!(
+        captured["argv"],
+        serde_json::json!([
+            "--mode",
+            "rpc",
+            "--session",
+            file,
+            "--no-extensions",
+            "-e",
+            bridge,
+            "-e",
+            package
+        ])
+    );
+    assert_eq!(
+        captured["cwd"],
+        fixture.config.project_dir.display().to_string()
+    );
+    assert_eq!(captured["token_fd"], serde_json::Value::Null);
+    let env = fixture.env_of(pid).await;
+    let expected: BTreeMap<String, String> = [
+        (
+            "PATH",
+            format!("{}:/usr/bin:/bin", fixture.root.join("node").display()),
+        ),
+        ("HOME", fixture.root.join("person").display().to_string()),
+        (
+            "PI_CODING_AGENT_DIR",
+            launch.head_dir.join("agent").display().to_string(),
+        ),
+        (
+            "THALAMUS_HEAD_DISCOVERY_FILE",
+            fixture.root.join("run/heads.json").display().to_string(),
+        ),
+        ("CLAUSTRUM_SUBC_CONNECTION", "/vault/connection".into()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect();
+    assert_eq!(
+        env, expected,
+        "Pi inherited or lost an environment variable"
+    );
+
+    let path = host.record_path().to_path_buf();
+    let persisted: HostRecord = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(
+        is_our_record(&path, &persisted),
+        "the sweep must recognise a hosted head's record: {persisted:?}"
+    );
+    assert_eq!(persisted.launch_dir, launch.head_dir);
+    assert_eq!(persisted.agent_dir, launch.head_dir.join("agent"));
+    assert_eq!(persisted.working_dir, fixture.config.project_dir);
+    assert_eq!(persisted.session_id, "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b");
+    assert!(sweep(fixture.config.inventory_dir.clone())
+        .await
+        .unwrap()
+        .refused
+        .is_empty());
+
+    let report = host.shutdown().await.unwrap();
+    assert_eq!(report.step, StopStep::StdinClosed, "{SKIPPED_STEP}");
+    assert!(!path.exists(), "record must go once the child is gone");
+    assert_eq!(fs::read(&launch.session_file).unwrap(), session_bytes);
+    assert_eq!(
+        fs::read_dir(launch.head_dir.join("agent")).unwrap().count(),
+        0,
+        "nothing may be written into the head's agent folder"
+    );
+}
+
+/// The stderr of the run that just ended is kept, once, when the head starts again.
+#[tokio::test]
+async fn a_hosted_head_keeps_the_previous_runs_stderr() {
+    let fixture = Fixture::new(serde_json::json!({}));
+    let launch = fixture.head();
+    let (mut first, _stdio) = fixture.start_head(launch.clone()).await.unwrap();
+    let log = first.stderr_log_path();
+    assert_eq!(log, launch.head_dir.join(STDERR_LOG_FILE));
+    first.shutdown().await.unwrap();
+    fs::write(&log, "first run\n").unwrap();
+    let (mut second, _stdio) = fixture.start_head(launch.clone()).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(launch.head_dir.join(PREVIOUS_STDERR_LOG_FILE)).unwrap(),
+        "first run\n"
+    );
+    assert!(log.exists());
+    second.shutdown().await.unwrap();
+}
+
+/// A missing session file is refused rather than letting Pi create one, a file that isn't
+/// a Pi session is refused, and a variable the launch sets itself or one that would turn
+/// the extension's launch path on is refused before anything is created.
+#[tokio::test]
+async fn a_hosted_head_refuses_what_it_must_not_start() {
+    let fixture = Fixture::new(serde_json::json!({}));
+    let mut missing = fixture.head();
+    missing.session_file = fixture.root.join("sessions/missing.jsonl");
+    assert!(matches!(
+        fixture.start_head(missing.clone()).await,
+        Err(HostError::SessionGone(_))
+    ));
+    assert!(
+        !missing.session_file.exists(),
+        "the session file was created"
+    );
+
+    let mut foreign = fixture.head();
+    foreign.session_file = fixture.root.join("sessions/notes.jsonl");
+    fs::write(&foreign.session_file, "{\"type\":\"message\"}\n").unwrap();
+    assert!(matches!(
+        fixture.start_head(foreign).await,
+        Err(HostError::InvalidLaunch(_))
+    ));
+
+    let mut no_agent = fixture.head();
+    no_agent.head_dir = fixture.root.join("heads/other");
+    fs::create_dir_all(&no_agent.head_dir).unwrap();
+    assert!(matches!(
+        fixture.start_head(no_agent).await,
+        Err(HostError::InvalidLaunch(_))
+    ));
+    assert_eq!(fixture.launched_children(), 0);
+
+    let fresh = Fixture::new(serde_json::json!({}));
+    for name in ["PATH", "THALAMUS_BRIDGE_URL", "THALAMUS_PI_VERSION", "A=B"] {
+        let mut launch = fresh.head();
+        launch.env.push((name.into(), "x".into()));
+        assert!(
+            matches!(
+                fresh.start_head(launch).await,
+                Err(HostError::InvalidLaunch(_))
+            ),
+            "{name} was accepted"
+        );
+    }
+    assert!(
+        !fresh.config.inventory_dir.exists(),
+        "a refused launch created its inventory"
+    );
+    assert_eq!(fresh.launched_children(), 0);
 }

@@ -470,13 +470,7 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
         tokio::task::spawn_blocking(move || open_ledger_for(&ack, mode)).await??;
     let paths = mode.paths(root.parent().ok_or("Pi data path has no parent")?);
     // This mode never reads OpenCode's environment-selected configuration.
-    if paths.config.exists() {
-        let config: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_slice(&std::fs::read(&paths.config)?)?;
-        if !config.is_empty() {
-            return Err("Pi heads config has unknown fields".into());
-        }
-    }
+    let config = crate::config::PiHeadsConfig::read(&paths.config)?;
     thalamus_host_supervisor::pin_self_executable(&paths.pin, &crate::supervisor_build_identity())?;
     let health = Arc::new(Health::default());
     health.connected(true);
@@ -534,8 +528,11 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
         )),
         Arc::new(crate::pi_head::open::HealthLiveness(health.clone())),
     );
-    let listener =
-        crate::pi_head::open::listen(endpoint, crate::pi_head::open::discovery_path()?).await?;
+    let discovery = crate::pi_head::open::discovery_path()?;
+    let listener = crate::pi_head::open::listen(endpoint, discovery.clone()).await?;
+    // Heads listed with `pi-head add` start once the endpoint they attach to listens,
+    // and stop before it goes away.
+    let hosted = crate::pi_hosted::start(root.clone(), discovery, config.hosted_heads);
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
     let mut writer_task = tokio::spawn(async move {
@@ -549,6 +546,7 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
         result = &mut writer_task => match result { Ok(result) => result, Err(error) => Err(error.into()) },
     };
     writer_task.abort();
+    hosted.shutdown().await;
     drop(listener);
     shutdown_with_hosts(Some(&runner), async {}).await;
     health.connected(false);

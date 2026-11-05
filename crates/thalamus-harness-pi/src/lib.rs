@@ -8,13 +8,16 @@
 //!
 //! Host-facing parts are kept in separate modules:
 //! `host` owns one private Pi RPC child per session (agent directory, environment,
-//! version check, process identity and the stop ladder), `rpc` is the JSONL client over
-//! that child's stdio, and `supervised` supplies host lifecycle control for the generic runner.
+//! version check, process identity and the stop ladder) and starts hosted heads on a
+//! person's own session file, `rpc` is the JSONL client over that child's stdio,
+//! `session_file` reads a session file's header without writing it, and `supervised`
+//! supplies host lifecycle control for the generic runner.
 
 pub mod content;
 pub mod history;
 #[cfg(unix)]
 pub mod host;
 pub mod rpc;
+pub mod session_file;
 #[cfg(unix)]
 pub mod supervised;

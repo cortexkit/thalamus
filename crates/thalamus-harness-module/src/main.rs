@@ -21,7 +21,10 @@ fn main() -> Result<(), Error> {
              ck-thalamus-harness restore-install <restored-db> [--into <dir>]\n\
              ck-thalamus-harness session-rows --attach <attach-file> --session <id> [--head]\n\
              ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]\n\
-             ck-thalamus-harness install-moved-view --data <module data folder> --session <id> --from <file>"
+             ck-thalamus-harness install-moved-view --data <module data folder> --session <id> --from <file>\n\
+             ck-thalamus-harness pi-head add --data <thalamus-pi folder> --name <head> --session-file <file>\n\
+             ck-thalamus-harness pi-head remove --data <thalamus-pi folder> --name <head>\n\
+             ck-thalamus-harness pi-head list --data <thalamus-pi folder>"
         ),
         Command::RestoreInstall(args) => {
             std::process::exit(thalamus_harness_module::restore_install::run(args))
@@ -32,6 +35,7 @@ fn main() -> Result<(), Error> {
         Command::InstallMovedView(args) => {
             std::process::exit(thalamus_harness_module::moved_view::run(args))
         }
+        Command::PiHead(args) => std::process::exit(thalamus_harness_module::pi_hosted::run(args)),
         command @ (Command::Run(_) | Command::RunPiHeads(_)) => {
             let (mode, path) = match command {
                 Command::Run(path) => (thalamus_harness_module::config::ModuleMode::OpenCode, path),
