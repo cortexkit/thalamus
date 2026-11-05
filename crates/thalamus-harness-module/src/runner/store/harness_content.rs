@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Where one session's messages live in its harness's store.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,8 +346,8 @@ pub(crate) fn pi_journal(file: &std::path::Path, session: &str) -> Arc<dyn Harne
 }
 
 /// OpenCode 2: messages as the module's shared server serves them over HTTP, which decodes
-/// its tables (rows, parts and stored media) the way its own readers do. Reads run on a
-/// short-lived thread with its own runtime, because a store read can run on any thread.
+/// its tables (rows, parts and stored media) the way its own readers do. Reads run on
+/// one long-lived runtime over one client per server ([`read_shared`]).
 struct Opencode2 {
     session: String,
     server: String,
@@ -366,11 +366,15 @@ async fn read_messages(
     mids: &[String],
 ) -> Result<HashMap<String, Value>, String> {
     use futures_util::StreamExt;
-    let found: Vec<_> =
-        futures_util::stream::iter(mids.iter().map(|mid| client.message(session, mid)))
-            .buffered(READS_AT_ONCE)
-            .collect()
-            .await;
+    // Each read owns its id, so the whole read can run on another runtime's task.
+    let found: Vec<_> = futures_util::stream::iter(
+        mids.to_vec()
+            .into_iter()
+            .map(|mid| async move { client.message(session, &mid).await }),
+    )
+    .buffered(READS_AT_ONCE)
+    .collect()
+    .await;
     let mut out = HashMap::with_capacity(mids.len());
     for (mid, found) in mids.iter().zip(found) {
         match found {
@@ -395,25 +399,69 @@ impl HarnessContent for Opencode2 {
         }
         let endpoint = crate::opencode2::server_endpoint(&self.server)
             .ok_or("harness store unreadable: the OpenCode 2 server isn't running")?;
-        let session = self.session.clone();
         let mids: Vec<String> = mids.iter().map(|mid| (*mid).to_owned()).collect();
-        std::thread::scope(|scope| {
-            scope
-                .spawn(move || {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|error| error.to_string())?;
-                    runtime.block_on(async move {
-                        let client = thalamus_harness_opencode::v2::Client::new(endpoint)
-                            .map_err(|error| error.to_string())?;
-                        read_messages(&client, &session, &mids).await
-                    })
-                })
-                .join()
-                .map_err(|_| "harness store unreadable: the read thread failed".to_owned())?
-        })
+        read_shared(&self.server, endpoint, &self.session, mids)
     }
+}
+
+/// The runtime every OpenCode 2 read runs on, kept for the module's life so the
+/// connections its clients open outlive a read. A store read can run on any thread,
+/// including one already driving a runtime, so it hands the read to this one and waits.
+fn reader_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("opencode2-reads")
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| format!("harness store unreadable: {error}"))
+}
+
+/// `mids` of `session` from the OpenCode 2 server whose state folder is `server`, over
+/// the one client every read of that server shares. A client per read would close its
+/// connections after each read, and each closed connection holds a local port for a
+/// while afterwards (TIME_WAIT), so many reads in a row, such as a restart catching up
+/// every session, could use up the machine's ports. The client is replaced when the
+/// server's address changes (a new server after a restart).
+fn read_shared(
+    server: &str,
+    endpoint: thalamus_harness_opencode::runner::ServerEndpoint,
+    session: &str,
+    mids: Vec<String>,
+) -> Result<HashMap<String, Value>, String> {
+    type Shared = HashMap<String, (String, Arc<thalamus_harness_opencode::v2::Client>)>;
+    static CLIENTS: OnceLock<Mutex<Shared>> = OnceLock::new();
+    let address = format!("{}#{}", endpoint.base_url, endpoint.password);
+    let client = {
+        let mut clients = CLIENTS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match clients.get(server) {
+            Some((known, client)) if *known == address => client.clone(),
+            _ => {
+                let client = Arc::new(
+                    thalamus_harness_opencode::v2::Client::new(endpoint)
+                        .map_err(|error| error.to_string())?,
+                );
+                clients.insert(server.to_owned(), (address, client.clone()));
+                client
+            }
+        }
+    };
+    let session = session.to_owned();
+    let (sent, received) = std::sync::mpsc::channel();
+    reader_runtime()?.spawn(async move {
+        let _ = sent.send(read_messages(&client, &session, &mids).await);
+    });
+    received
+        .recv()
+        .map_err(|_| "harness store unreadable: the read stopped".to_owned())?
 }
 
 impl HarnessContent for PiJournal {
@@ -537,15 +585,56 @@ mod tests {
     /// instead of opening one per message.
     #[tokio::test]
     async fn an_opencode2_read_reuses_a_few_connections() {
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let port = counting_server(accepted.clone()).await;
+        let client = thalamus_harness_opencode::v2::Client::new(
+            thalamus_harness_opencode::runner::ServerEndpoint {
+                base_url: format!("http://127.0.0.1:{port}/"),
+                password: "secret".into(),
+            },
+        )
+        .unwrap();
+        let mids: Vec<String> = (0..64).map(|n| format!("msg_{n}")).collect();
+        let found = read_messages(&client, "ses", &mids).await.unwrap();
+        assert_eq!(found.len(), 64);
+        let opened = accepted.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(opened <= READS_AT_ONCE, "{opened} connections for 64 reads");
+    }
+
+    /// Reads one after another of the same server share their connections: the second
+    /// read opens none of its own.
+    #[test]
+    fn opencode2_reads_one_after_another_share_their_connections() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let port = runtime.block_on(counting_server(accepted.clone()));
+        let endpoint = || thalamus_harness_opencode::runner::ServerEndpoint {
+            base_url: format!("http://127.0.0.1:{port}/"),
+            password: "secret".into(),
+        };
+        let mids: Vec<String> = (0..16).map(|n| format!("msg_{n}")).collect();
+        let server = format!("shared-reads-{port}");
+        for _ in 0..2 {
+            let found = read_shared(&server, endpoint(), "ses", mids.clone()).unwrap();
+            assert_eq!(found.len(), 16);
+        }
+        let opened = accepted.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            opened <= READS_AT_ONCE,
+            "{opened} connections for two reads"
+        );
+    }
+
+    /// A stand-in OpenCode 2 server on loopback that answers every request with one
+    /// message and counts the connections it accepts. Answers its port.
+    async fn counting_server(accepted: Arc<std::sync::atomic::AtomicUsize>) -> u16 {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = accepted.clone();
         tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 tokio::spawn(async move {
                     let mut pending = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -571,18 +660,7 @@ mod tests {
                 });
             }
         });
-        let client = thalamus_harness_opencode::v2::Client::new(
-            thalamus_harness_opencode::runner::ServerEndpoint {
-                base_url: format!("http://127.0.0.1:{port}/"),
-                password: "secret".into(),
-            },
-        )
-        .unwrap();
-        let mids: Vec<String> = (0..64).map(|n| format!("msg_{n}")).collect();
-        let found = read_messages(&client, "ses", &mids).await.unwrap();
-        assert_eq!(found.len(), 64);
-        let opened = accepted.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(opened <= READS_AT_ONCE, "{opened} connections for 64 reads");
+        port
     }
 
     #[test]
