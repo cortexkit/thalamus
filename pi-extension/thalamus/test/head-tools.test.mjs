@@ -19,6 +19,7 @@ function rig({ surface, confirm, override } = {}) {
   pi.getAllTools = () => [...definitions.values()].map(({ name, description, parameters }) => ({ name, description, parameters }));
   const confirmed = [];
   const diverged = [];
+  const refused = [];
   const notices = [];
   let aborted = 0;
   const connection = {
@@ -33,9 +34,10 @@ function rig({ surface, confirm, override } = {}) {
     surface: async () => surface(),
     surfaceDiverged: async (request) => { diverged.push(request); return { accepted: true }; },
     confirmSurface: async (request) => { confirmed.push(request); return confirm(request); },
+    stepRefused: async (request) => { refused.push(request); return {}; },
   };
   const initial = { surface_generation: 0, system_text: "OLD SYSTEM", tools: [tool("read"), tool("knowhow")] };
-  registerPlanTools(pi, { session: (id) => (id === "s" ? { connection, initial } : undefined) });
+  registerPlanTools(pi, { session: (id) => (id === "s" ? { connection, initial } : undefined), confirmRetryMs: 0 });
   let systemPrompt;
   const ctx = {
     sessionManager: { getSessionId: () => "s" },
@@ -46,7 +48,7 @@ function rig({ surface, confirm, override } = {}) {
   return {
     connection, definitions, ctx,
     active: () => active,
-    confirmed, diverged, notices, aborted: () => aborted,
+    confirmed, diverged, refused, notices, aborted: () => aborted,
     // One model request's `context_with_system`, its system messages declaring `tools`.
     async request(tools) {
       const messages = [{ role: "system", content: "x", toolsAdded: tools.map((t) => ({ name: t.name, description: t.description, parameters: t.input_schema })) },
@@ -94,6 +96,52 @@ test("a_failed_required_change_stops_the_run_before_its_first_request", async ()
   await r.run();
   assert.equal(r.aborted(), 1);
   assert.match(r.notices[0], /host_relaunch_failed/);
+});
+
+test("a_confirmation_whose_answer_was_lost_is_asked_again", async () => {
+  let answers = 0;
+  const r = rig({ surface: () => changed, confirm: () => {
+    answers += 1;
+    if (answers === 1) throw new Error("confirmation link lost");
+    return { ...changed, install: undefined };
+  } });
+  await r.start();
+  assert.equal(await r.run(), "NEW SYSTEM");
+  assert.deepEqual(r.confirmed, [{ generation: 1, verified: true }, { generation: 1, verified: true }],
+    "the same report is sent again");
+  assert.equal(r.aborted(), 0);
+  await r.request(changed.tools);
+  assert.equal(r.aborted(), 0, "the confirmed run's request goes on");
+});
+
+test("a_run_whose_install_is_never_confirmed_stops_and_the_install_stays_pending", async () => {
+  let reachable = false;
+  let offer = () => changed;
+  const r = rig({ surface: () => offer(), confirm: () => {
+    if (!reachable) throw new Error("confirmation link lost");
+    return { ...changed, install: undefined };
+  } });
+  await r.start();
+  await r.run();
+  assert.equal(r.confirmed.length, 3, "the report is sent again before the run is stopped");
+  assert.equal(r.aborted(), 1, "the run stops before its first request");
+  assert.deepEqual(r.refused, [{ reason: "surface_unconfirmed", detail: "confirmation link lost" }]);
+  assert.match(r.notices[0], /surface_unconfirmed/);
+  // A request the run still makes doesn't go out on a surface the module never confirmed,
+  // even one declaring exactly that surface's tools.
+  await r.request(changed.tools);
+  assert.equal(r.aborted(), 2);
+  assert.equal(r.diverged.length, 0);
+  // The next run reports the install again, even when the module's run-start surface
+  // can't be read, and goes on once the module answers.
+  offer = () => { throw new Error("down"); };
+  reachable = true;
+  assert.equal(await r.run(), "NEW SYSTEM");
+  assert.equal(r.confirmed.length, 4);
+  assert.deepEqual(r.confirmed.at(-1), { generation: 1, verified: true });
+  assert.equal(r.aborted(), 2);
+  await r.request(changed.tools);
+  assert.equal(r.aborted(), 2, "the confirmed run's request goes on");
 });
 
 test("an_unreachable_module_keeps_the_surface_in_effect", async () => {

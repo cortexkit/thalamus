@@ -143,12 +143,22 @@ export function createThalamus({
   clean = libraryClean,
   onError = (error) => process.stderr.write(`thalamus: ${error?.message ?? error}\n`),
 }) {
-  // Each registered tool's definition, so a changed one is registered again. OpenCode
-  // keeps one definition per name for the whole server.
+  // Each tool's definition as the server offers it, so a changed one is registered
+  // again. OpenCode keeps one definition per name for the whole server. A definition is
+  // recorded here only once the registration carrying it was added and reloaded: one that
+  // failed part way is still missing, and the next request registers it again.
   const registered = new Map();
   // Per session, the plan tool names its newest surface offered.
   const allowed = new Map();
+  // The registration the server offers `registered` from.
   let registration;
+  // Registrations to remove once a later one is in place: the one it replaces, and any
+  // that failed part way and so may or may not be installed. The later one carries every
+  // tool in `registered`, so removing these leaves the server offering exactly that.
+  const superseded = [];
+  // Registrations run one at a time. Each one carries every tool registered so far plus
+  // its own changes, so two at once would each leave out the other's changes.
+  let registering = Promise.resolve();
 
   function definition(tool) {
     return JSON.stringify([tool.description ?? "", inputSchema(tool), tool.reply ?? null]);
@@ -198,25 +208,51 @@ export function createThalamus({
 
   // Register any tool the surface names that isn't registered with this definition yet,
   // then reload so the server offers it from this request on.
-  async function ensure(ctx, tools) {
+  function ensure(ctx, tools) {
+    const attempt = registering.then(() => register(ctx, tools));
+    registering = attempt.catch(() => {});
+    return attempt;
+  }
+
+  async function register(ctx, tools) {
+    const next = new Map(registered);
     let changed = false;
     for (const tool of tools) {
       const value = definition(tool);
-      if (registered.get(tool.name)?.value === value) continue;
-      registered.set(tool.name, { value, tool });
+      if (next.get(tool.name)?.value === value) continue;
+      next.set(tool.name, { value, tool });
       changed = true;
     }
     if (!changed) return;
-    const all = [...registered.values()].map(({ tool }) => executable(tool));
-    const previous = registration;
-    registration = await ctx.tool.transform((editor) => {
+    const all = [...next.values()].map(({ tool }) => executable(tool));
+    const added = await ctx.tool.transform((editor) => {
       for (const tool of all) {
         if (editor.get(tool.name)) editor.remove(tool.name);
         editor.add({ ...tool, input: structuredClone(tool.input) });
       }
     });
-    await previous?.dispose?.();
-    await ctx.tool.reload();
+    try {
+      await ctx.tool.reload();
+    } catch (error) {
+      superseded.push(added);
+      throw error;
+    }
+    // Only now is the new registration known to be offered. The one it replaces was
+    // kept until here, so a failure above left the server offering what it did before.
+    if (registration) superseded.push(registration);
+    registration = added;
+    for (const [name, entry] of next) registered.set(name, entry);
+    // A registration that can't be removed now is tried again after the next one; until
+    // then the new one decides, as OpenCode applies registrations in the order they were
+    // added.
+    for (const old of superseded.splice(0)) {
+      try {
+        await old?.dispose?.();
+      } catch (error) {
+        superseded.push(old);
+        onError(error);
+      }
+    }
   }
 
   // The session's surface: its plan's system text and tools. A session the module

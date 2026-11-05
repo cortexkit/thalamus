@@ -68,6 +68,91 @@ test("a prompt registers the plan's tools once, top level", async () => {
   assert.equal(ctx.reloads, 1);
 });
 
+// A tool registry that works as OpenCode 2.2.3's does: each registration is a callback
+// the server applies, in the order they were added, whenever it builds its tool list,
+// until the registration is disposed. `fail(step)` makes the next `transform` or
+// `reload` throw once.
+function layered() {
+  const ctx = context();
+  const layers = new Set();
+  const failing = new Set();
+  let transforms = 0;
+  let reloads = 0;
+  ctx.tool.transform = async (callback) => {
+    transforms += 1;
+    // OpenCode answers a moment later, so registrations started together overlap.
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    if (failing.delete("transform")) throw new Error("transient transform failure");
+    const layer = { callback };
+    layers.add(layer);
+    return { layer, dispose: async () => { layers.delete(layer); } };
+  };
+  ctx.tool.reload = async () => {
+    reloads += 1;
+    if (failing.delete("reload")) throw new Error("transient reload failure");
+  };
+  ctx.layers = layers;
+  ctx.fail = (step) => failing.add(step);
+  // The tools the server offers now, by name.
+  ctx.offered = () => {
+    const tools = new Map();
+    const editor = { get: (name) => tools.get(name), remove: (name) => tools.delete(name), add: (tool) => tools.set(tool.name, tool) };
+    for (const { callback } of layers) callback(editor);
+    return tools;
+  };
+  return Object.defineProperties(ctx, {
+    transforms: { get: () => transforms },
+    reloads: { get: () => reloads },
+  });
+}
+
+const delivered = (sessionID = "ses_1") =>
+  ({ sessionID, prompt: { text: "hi" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } });
+
+test("a registration that failed is tried again by the next prompt, and its run's request goes on", async () => {
+  const ctx = layered();
+  const thalamus = createThalamus({ call: module({ "/oc2/surface": plan, "/oc2/step/refused": {} }).call });
+  ctx.fail("transform");
+  await assert.rejects(thalamus.prompt(ctx, delivered()), /transient transform failure/);
+  assert.equal(ctx.offered().size, 0);
+  await thalamus.prompt(ctx, delivered());
+  assert.equal(ctx.transforms, 2, "the same tools are registered again");
+  assert.equal(ctx.reloads, 1);
+  assert.ok(ctx.offered().has("board"));
+  await thalamus.context(ctx, { sessionID: "ses_1", tools: Object.fromEntries(ctx.offered()) });
+});
+
+test("a replacement that fails part way keeps the registration in effect until one is in place", async () => {
+  const ctx = layered();
+  let surface = plan;
+  const thalamus = createThalamus({ call: module({ "/oc2/surface": () => surface }).call });
+  await thalamus.prompt(ctx, delivered());
+  const [first] = ctx.layers;
+  surface = { ...plan, tools: [{ ...plan.tools[0], description: "The new board." }] };
+  ctx.fail("reload");
+  await assert.rejects(thalamus.prompt(ctx, delivered()), /transient reload failure/);
+  assert.ok(ctx.layers.has(first), "the registration in effect was removed before its replacement was in place");
+  await thalamus.prompt(ctx, delivered());
+  assert.equal(ctx.transforms, 3, "the changed tool is registered again");
+  assert.equal(ctx.layers.size, 1, "the replaced and the failed registrations are removed");
+  assert.ok(!ctx.layers.has(first));
+  assert.equal(ctx.offered().get("board").description, "The new board.");
+  await thalamus.prompt(ctx, delivered());
+  assert.equal(ctx.transforms, 3, "once in place, the same tools aren't registered again");
+});
+
+test("two sessions' prompts at once each leave the other's tools registered", async () => {
+  const ctx = layered();
+  const surfaces = {
+    ses_1: plan,
+    ses_2: { ...plan, tools: [{ name: "wiki", description: "The wiki.", input_schema: schema }] },
+  };
+  const thalamus = createThalamus({ call: module({ "/oc2/surface": (body) => surfaces[body.session_id] }).call });
+  await Promise.all([thalamus.prompt(ctx, delivered("ses_1")), thalamus.prompt(ctx, delivered("ses_2"))]);
+  assert.deepEqual([...ctx.offered().keys()].sort(), ["board", "wiki"]);
+  assert.equal(ctx.layers.size, 1);
+});
+
 test("each request carries exactly the plan's system text and its own tool definitions", async () => {
   const thalamus = createThalamus({ call: module({ "/oc2/surface": plan }).call });
   const event = {

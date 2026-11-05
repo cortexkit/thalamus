@@ -12,6 +12,11 @@ const REPLY_MARGIN_MS = 30_000;
 // the runtime's own fetch limit (Node gives up after 300 s without a reply) however long
 // a call is held.
 const TOOL_REQUEST_MS = 120_000;
+// A run's start reports an offered install this many times before it stops the run, this
+// long apart. Asking again is safe: the module answers a change it already put in effect
+// with that surface, and one it never heard about as a first report.
+const CONFIRM_ATTEMPTS = 3;
+const CONFIRM_RETRY_MS = 500;
 
 function deadline(tool, args) {
   const reply = tool.reply;
@@ -100,7 +105,7 @@ function readSurface(value) {
 // and confirmed. The module puts it in effect only once it is verified, and its
 // per-call gate refuses any tool the plan in effect doesn't offer, whatever Pi has
 // active.
-export function registerPlanTools(pi, { session, onError = () => {} }) {
+export function registerPlanTools(pi, { session, onError = () => {}, confirmRetryMs = CONFIRM_RETRY_MS }) {
   // Each registered tool's definition, so a changed one is registered again (Pi keeps
   // one definition per name for this extension).
   const registered = new Map();
@@ -212,6 +217,13 @@ export function registerPlanTools(pi, { session, onError = () => {} }) {
     const attached = session(id);
     const surface = surfaces.get(id);
     if (!attached || !surface || !Array.isArray(event?.messages)) return undefined;
+    // A run whose install the module never answered was stopped at its start (below): its
+    // surface may not be the one in effect, so a request it still makes doesn't go out.
+    if (surface.install) {
+      ctx.ui?.notify?.("Thalamus stopped this run (surface_unconfirmed); nothing was sent to the model.", "error");
+      ctx.abort();
+      return undefined;
+    }
     if (declares(declaredTools(event.messages), surface)) return undefined;
     try {
       await attached.connection.surfaceDiverged({ generation: surface.generation });
@@ -226,21 +238,36 @@ export function registerPlanTools(pi, { session, onError = () => {} }) {
   // The run's options are set now and no model request has gone out: read an offered
   // install back and confirm it. A failed one is put back to the surface in effect; a
   // failed required one stops the run before its first request.
+  //
+  // With no answer from the module, the extension can't tell whether the change is in
+  // effect: the report may have been lost before the module saw it, or the answer after
+  // it committed. So the run stops before its first request, and the install stays
+  // pending: the next run's start asks the module again.
   pi.on("agent_start", async (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
     const attached = session(id);
     const surface = surfaces.get(id);
     if (!attached || !surface?.install) return;
-    surface.install = false;
     const verified = installed(pi, ctx, surface);
+    const report = { generation: surface.generation, verified, ...(verified ? {} : { reason: "install_not_verified" }) };
     let answer;
-    try {
-      answer = await attached.connection.confirmSurface({ generation: surface.generation, verified,
-        ...(verified ? {} : { reason: "install_not_verified" }) });
-    } catch (error) {
-      onError(error);
-      return;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        answer = await attached.connection.confirmSurface(report);
+        break;
+      } catch (error) {
+        onError(error);
+        if (attempt >= CONFIRM_ATTEMPTS) {
+          const detail = typeof error?.message === "string" ? error.message.slice(0, 300) : undefined;
+          await attached.connection.stepRefused({ reason: "surface_unconfirmed", detail }).catch(() => {});
+          ctx.ui?.notify?.("Thalamus stopped this run (surface_unconfirmed); nothing was sent to the model.", "error");
+          ctx.abort();
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, confirmRetryMs));
+      }
     }
+    surface.install = false;
     if (typeof answer?.abort === "string") {
       ctx.ui?.notify?.(`Thalamus stopped this run (${answer.abort}); nothing was sent to the model.`, "error");
       ctx.abort();
