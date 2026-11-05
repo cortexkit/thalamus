@@ -1155,6 +1155,7 @@ pub fn notice_request(
             scope: scope.clone(),
         },
         hold_limit: None,
+        model: None,
     })
 }
 

@@ -100,7 +100,7 @@ pub mod open;
 pub enum Push {
     Deliver {
         id: DeliveryId,
-        request: DeliveryRequest,
+        request: Box<DeliveryRequest>,
     },
     Interrupt {
         id: String,
@@ -595,7 +595,7 @@ impl Host for PiHeadHost {
                 &attached.get(key).unwrap().reference,
                 Push::Deliver {
                     id: request.delivery_id.clone(),
-                    request,
+                    request: Box::new(request),
                 },
             )
             .map_err(|_| DeliverError::TransportUnavailable)?;

@@ -12,6 +12,7 @@ fn request(id: &str) -> DeliveryRequest {
         template: None,
         caller: DeliveryCaller::Core,
         hold_limit: None,
+        model: None,
     }
 }
 fn landed() -> ReceiptState {

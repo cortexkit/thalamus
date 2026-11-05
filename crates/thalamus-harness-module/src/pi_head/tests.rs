@@ -49,6 +49,7 @@ fn request(session: &SessionId, id: &str) -> DeliveryRequest {
         template: None,
         caller: DeliveryCaller::Core,
         hold_limit: None,
+        model: None,
     }
 }
 fn pushes(host: &PiHeadHost, session: &SessionId) -> Vec<Push> {
@@ -108,7 +109,7 @@ async fn a_push_is_durable_before_it_is_offered() {
         pushes(&f.host, &f.session)[0],
         Push::Deliver {
             id: DeliveryId("delivery-one".into()),
-            request: request(&f.session, "delivery-one")
+            request: Box::new(request(&f.session, "delivery-one"))
         }
     );
 }

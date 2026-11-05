@@ -97,6 +97,22 @@ pub struct DeliveryRequest {
     pub template: Option<String>,
     pub caller: DeliveryCaller,
     pub hold_limit: Option<HoldLimit>,
+    /// The model the run this delivery starts runs under, for a host that keeps a model
+    /// on the session itself: it switches the session to this model before it posts the
+    /// text, and a switch to the model already in effect changes nothing. `None` for a
+    /// delivery that starts no run, and on a host that takes the model elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<RunModel>,
+}
+
+/// A model a run runs under: a provider's model, with the variant the provider offers
+/// it in, if one was chosen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunModel {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "evidence", rename_all = "snake_case")]

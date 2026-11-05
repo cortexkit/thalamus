@@ -520,6 +520,7 @@ impl Runner {
                 .and_then(|order| order.template.clone()),
             caller: DeliveryCaller::Core,
             hold_limit: Some(HoldLimit(QUEUE_HOLD_MS)),
+            model: None,
         })
     }
 

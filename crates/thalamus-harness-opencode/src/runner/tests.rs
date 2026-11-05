@@ -439,6 +439,7 @@ impl Fixture {
             template: None,
             caller: DeliveryCaller::Core,
             hold_limit: None,
+            model: None,
         }
     }
     async fn send(&self, id: &str, class: DeliveryClass) -> Receipt {

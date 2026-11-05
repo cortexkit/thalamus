@@ -117,11 +117,13 @@ impl Relay {
                 .await
                 {
                     Ok(Ok(_)) => None,
-                    // Routing's refusal code, or `unavailable` when the call never reached it.
-                    Ok(Err(refusal)) => {
-                        Some(refusal["code"].as_str().unwrap_or("unavailable").to_owned())
-                    }
-                    Err(_) => Some("timeout".to_owned()),
+                    // Routing's refusal code and the member it refused, or `unavailable`
+                    // when the call never reached it.
+                    Ok(Err(refusal)) => Some((
+                        refusal["code"].as_str().unwrap_or("unavailable").to_owned(),
+                        refusal["detail"]["field"].as_str().map(str::to_owned),
+                    )),
+                    Err(_) => Some(("timeout".to_owned(), None)),
                 };
                 match failure {
                     None => {
@@ -130,12 +132,12 @@ impl Relay {
                             .sent
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    Some(reason) => {
+                    Some((reason, field)) => {
                         worker_counters
                             .observations
                             .failed
                             .fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(target: "routing", %module, %kind, %reason, "account observation failed; not retried");
+                        tracing::warn!(target: "routing", %module, %kind, %reason, field = field.as_deref().unwrap_or(""), "account observation failed; not retried");
                     }
                 }
             }
@@ -225,9 +227,12 @@ impl Relay {
     ) -> Selection {
         let counters = &self.counters.account_for;
         counters.total.fetch_add(1, Ordering::Relaxed);
-        // An origin must describe the API actually served, not a URL supplied by a plugin.
+        // Where an attempt's headers came from, in routing's own words: `upstream` is a
+        // response the provider itself sent. Routing takes only its named origins (a URL
+        // refuses the whole observation), and it is claimed only for the provider whose
+        // auth plugin is known to report the provider's own response headers.
         let origin = match provider {
-            "anthropic" => Some("https://api.anthropic.com".to_owned()),
+            "anthropic" => Some("upstream".to_owned()),
             _ => None,
         };
         let id = uuid::Uuid::new_v4().to_string();

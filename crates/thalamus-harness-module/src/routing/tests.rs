@@ -205,10 +205,8 @@ async fn served_maps_both_observations_preserves_headers_and_repeat_event_ids() 
     assert_eq!(observations[0]["kind"], "admission_started");
     assert_eq!(observations[0]["run_id"], "r");
     assert_eq!(observations[1]["kind"], "attempt");
-    assert_eq!(
-        observations[1]["upstream_origin"],
-        "https://api.anthropic.com"
-    );
+    // Routing takes only its own named origins; a URL here refuses the whole observation.
+    assert_eq!(observations[1]["upstream_origin"], "upstream");
     assert_eq!(
         observations[1]["headers"],
         json!({"anthropic-ratelimit-future":"  raw ","x-unknown":"UNCHANGED"})

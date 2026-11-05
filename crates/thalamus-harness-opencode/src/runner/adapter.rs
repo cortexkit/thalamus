@@ -310,6 +310,7 @@ impl Adapter for Runner {
                     origin,
                     caller: DeliveryCaller::Core,
                     hold_limit: None,
+                    model: None,
                 },
             )
             .await

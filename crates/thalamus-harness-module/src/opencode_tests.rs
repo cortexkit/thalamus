@@ -261,6 +261,7 @@ fn request(
         template: None,
         caller: DeliveryCaller::Core,
         hold_limit: None,
+        model: None,
     }
 }
 /// Open a host for `caller` with no project root, model or native tools, as the oldest
@@ -1087,6 +1088,7 @@ async fn real_opencode_native_tools_off_and_on_provider_envelope() {
                         template: None,
                         caller: DeliveryCaller::Core,
                         hold_limit: None,
+                        model: None,
                     },
                 )
                 .await

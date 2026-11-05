@@ -2274,6 +2274,7 @@ fn ledger_request(
         template: None,
         caller,
         hold_limit: None,
+        model: None,
     }
 }
 
