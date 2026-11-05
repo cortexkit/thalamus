@@ -2574,6 +2574,172 @@ async fn real_pi_head_sends_a_reminder_with_the_next_tool_result() {
     core_turn(&runner, &core, &mut again, "reattached", "REATTACHED_TURN").await;
 }
 
+/// The time Pi wrote journal entry `entry`, in Unix milliseconds.
+fn pi_written_at(entry: &Value) -> u64 {
+    let stamp = entry["timestamp"].as_str().unwrap();
+    let at = async_nats::datetime::parse_rfc3339(stamp).unwrap();
+    u64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap()
+}
+
+/// Real Pi: each tool call is served with its key, `<reply entry id>/<call id>`, the
+/// schema pin it ran under, and its two times, when Pi stored the reply making the call
+/// and when it stored the call's result, on read display facts, display rows and live
+/// tool events. A send that rode the call's result is served as a notice on the result
+/// entry that carried it, under the same key, and announced live when it landed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_serves_call_keys_times_and_ride_notices() {
+    let f = fixture();
+    f.source.senders.store(true, Ordering::SeqCst);
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    let mut pi = start_real_pi(&f).await;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let notifier = head_binding(&session, "notifier");
+    let plan = head_plan(false, false, true);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    let ride = json!({"send_id": "ride-1", "prompt": "RIDE_REMINDER", "delivery": ["tool_result"]});
+    call_as(&runner, &notifier, "session.send", ride.clone())
+        .await
+        .unwrap_or_else(|refusal| panic!("the reminder was refused: {refusal:?}"));
+    core_turn(&runner, &core, &mut pi, "tool", "TOOL_TURN go").await;
+
+    let facts = call_as(
+        &runner,
+        &core,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.read refused: {refusal:?}"));
+    let entries = facts["messages"].as_array().unwrap();
+    let reply = entries
+        .iter()
+        .find(|entry| !entry["tool_times"].is_null())
+        .unwrap_or_else(|| panic!("no reply made a call: {facts}"));
+    let call = reply["message"]["message"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|block| block["type"] == "toolCall")
+        .unwrap();
+    let call_id = call["id"].as_str().unwrap();
+    let key = format!("{}/{call_id}", reply["mid"].as_str().unwrap());
+    let result = entries
+        .iter()
+        .find(|entry| entry["message"]["message"]["toolCallId"] == call_id)
+        .unwrap_or_else(|| panic!("no result entry for {call_id}: {facts}"));
+    let time = &reply["tool_times"][0];
+    assert_eq!(time["tool_call_id"], call_id, "{reply}");
+    assert_eq!(time["call_key"], key, "{reply}");
+    assert_eq!(
+        time["started_at"],
+        pi_written_at(&reply["message"]),
+        "{reply}"
+    );
+    assert_eq!(
+        time["finished_at"],
+        pi_written_at(&result["message"]),
+        "{reply}"
+    );
+    assert!(
+        time["schema_pin"]
+            .as_str()
+            .is_some_and(|pin| !pin.is_empty()),
+        "the call ran in the module under a recorded pin: {reply}"
+    );
+    assert_eq!(reply["tool_calls"][0]["call_key"], key, "{reply}");
+    // The ride is a notice on the result entry that carried it, and nowhere else.
+    let notice = json!([{"part": 0, "call_key": key, "send_id": "ride-1", "sender": "notifier",
+        "text": "RIDE_REMINDER", "delivered_as": "tool_result"}]);
+    assert_eq!(result["notices"], notice, "{result}");
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.get("notices").is_some())
+            .count(),
+        1,
+        "{facts}"
+    );
+    let receipt = call_as(&runner, &notifier, "session.send", ride)
+        .await
+        .unwrap_or_else(|refusal| panic!("the reminder's status was refused: {refusal:?}"));
+    assert_eq!(receipt["delivered"]["call_key"], key, "{receipt}");
+
+    let display = call_as(
+        &runner,
+        &core,
+        "session.history",
+        json!({"limit": 50, "form": "display"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.history refused: {refusal:?}"));
+    let row = |mid: &Value| {
+        display["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["mid"] == *mid)
+            .unwrap()["row"]
+            .clone()
+    };
+    let shown = row(&reply["mid"]);
+    let part = shown["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["type"] == "tool_call")
+        .unwrap();
+    assert_eq!(part["call_key"], key, "{shown}");
+    assert_eq!(part["schema_pin"], time["schema_pin"], "{shown}");
+    assert_eq!(part["started_at"], time["started_at"], "{shown}");
+    assert_eq!(part["finished_at"], time["finished_at"], "{shown}");
+    assert_eq!(row(&result["mid"])["notices"], notice);
+
+    let mut live = runner
+        .subscribe(&core, &json!({"from": "start"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    let events: Vec<Value> = runner
+        .poll(&mut live)
+        .unwrap()
+        .into_iter()
+        .map(|frame| frame["event"].clone())
+        .filter(|event| event["type"].is_string())
+        .collect();
+    for kind in ["tool_started", "tool_finished"] {
+        let event = events
+            .iter()
+            .find(|event| event["type"] == kind && event["tool_call_id"] == call_id)
+            .unwrap_or_else(|| panic!("no {kind}: {events:?}"));
+        assert_eq!(event["call_key"], key, "{event}");
+    }
+    let delivered: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "notice_delivered")
+        .collect();
+    assert_eq!(
+        delivered,
+        [
+            &json!({"type": "notice_delivered", "mid": result["mid"], "part": 0, "call_key": key,
+            "send_id": "ride-1", "sender": "notifier", "text": "RIDE_REMINDER"})
+        ],
+        "{events:?}"
+    );
+}
+
 /// Process CPU time used so far, every thread, user and system, in microseconds.
 fn process_cpu_us() -> u64 {
     let at = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);

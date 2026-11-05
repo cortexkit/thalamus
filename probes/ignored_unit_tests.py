@@ -74,6 +74,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::real_pi_head_passes_typed_and_sent_prompts_through_pre_user",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_renders_its_compaction_view_and_writes_a_marker",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_sends_a_reminder_with_the_next_tool_result",
+    # The same Pi: each tool call is served with its key and the times Pi stored its reply
+    # and its result, and a ride is a notice on the result entry that carried it.
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_serves_call_keys_times_and_ride_notices",
     # PI_BIN (Pi 1.3.0, 1.4.0 or 1.5.0), Node on PATH, python3 (loopback model) and a clean
     # build (the extension folder is named by its commit): thalamus-pi starts a listed head's
     # Pi headless, the head attaches and completes a runner send, a killed Pi is started and
@@ -100,6 +103,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_survives_a_module_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_honours_run_limits",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tool_result_send_rides_the_next_tool_result",
+    # The same server: rides are served as notices on their carrying message and
+    # announced live, and a send's display marks are kept, served and refused before any
+    # write.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_ride_is_a_notice_on_its_carrying_message",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_marks_are_served_and_refused_before_any_write",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_display_rows_name_each_messages_sender",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reply_references_resolve_to_shown_outputs",

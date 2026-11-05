@@ -1415,6 +1415,308 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
     rig.running.shutdown().await;
 }
 
+/// Sends that rode a tool result are served as notices (llm-runner `notices`) on the
+/// message holding the carrying tool item, at that item's index, under the call's key,
+/// with who sent them and, for the owner's, the agent whose words they carry. A
+/// `notice_delivered` event says so when each lands, and neither the landing nor the
+/// facts move the history version. The ride receipt names the same call key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_ride_is_a_notice_on_its_carrying_message() {
+    let rig = Rig::start("real-opencode2-notices").await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("ses_noticesridden01");
+    let mut named = plan(&["aft", "prefrontal-core"]);
+    named["senders"] = json!([{"module": "magic-context"}]);
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN with notices.", "send_id": "notices-1",
+                "model": model(), "plan": named}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "aft" && body["name"] == "bash")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tool call never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let before = rig.call(&binding, "session.head", json!({})).await;
+    let mut provider = binding.clone();
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let reminder = json!({"prompt": "REMINDER_TEXT", "send_id": "reminder-1",
+        "delivery": ["tool_result"]});
+    let accepted = rig.call(&provider, "session.send", reminder.clone()).await;
+    assert!(accepted.get("code").is_none(), "{accepted}");
+    // The owner relays an agent's words the same way.
+    let relayed = json!({"prompt": "RELAYED_TEXT", "send_id": "relayed-1",
+        "delivery": ["tool_result"], "speaks_for": {"agent_id": "agent-a"}});
+    let accepted = rig.call(&binding, "session.send", relayed.clone()).await;
+    assert!(accepted.get("code").is_none(), "{accepted}");
+    gate.add_permits(1);
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+
+    let receipt = rig.call(&provider, "session.send", reminder).await;
+    let call_key = receipt["delivered"]["call_key"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the ride receipt names no call key: {receipt}"))
+        .to_owned();
+    let facts = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+        )
+        .await;
+    let entries = facts["messages"].as_array().unwrap();
+    let carrying: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry.get("notices").is_some())
+        .collect();
+    assert_eq!(carrying.len(), 1, "{facts}");
+    let carrying = carrying[0];
+    let mid = carrying["mid"].as_str().unwrap().to_owned();
+    // The fact sits at the stored index of the tool item that made the call.
+    let part = carrying["message"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|item| {
+            item["type"] == "tool" && format!("{mid}/{}", item["id"].as_str().unwrap()) == call_key
+        })
+        .unwrap_or_else(|| panic!("no tool item is keyed {call_key}: {carrying}"));
+    let expected = json!([
+        {"part": part, "call_key": call_key, "send_id": "reminder-1", "sender": "magic-context",
+            "text": "REMINDER_TEXT", "delivered_as": "tool_result"},
+        {"part": part, "call_key": call_key, "send_id": "relayed-1", "sender": "prefrontal-core",
+            "text": "RELAYED_TEXT", "delivered_as": "tool_result", "speaks_for": {"agent_id": "agent-a"}},
+    ]);
+    assert_eq!(carrying["notices"], expected, "{carrying}");
+    // The stored message is untouched: neither ride is inside it.
+    assert!(!carrying["message"].to_string().contains("REMINDER_TEXT"));
+    let plain = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await;
+    assert!(
+        plain["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry.get("notices").is_none()),
+        "{plain}"
+    );
+    let display = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"limit": 50, "form": "display"}),
+        )
+        .await;
+    let row = display["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == mid)
+        .unwrap();
+    assert_eq!(row["row"]["notices"], expected, "{row}");
+    let after = rig.call(&binding, "session.head", json!({})).await;
+    assert_eq!(after["history_version"], before["history_version"]);
+    assert_eq!(facts["history_version"], before["history_version"]);
+    // Each landing was announced on the stream.
+    let mut live = rig
+        .runner
+        .subscribe(&binding, &json!({"from": "start"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    let mut events = Vec::new();
+    typed_events(&rig.runner, &mut live, &mut events);
+    let delivered: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "notice_delivered")
+        .collect();
+    assert_eq!(
+        delivered,
+        [
+            &json!({"type": "notice_delivered", "mid": mid, "part": part, "call_key": call_key,
+                "send_id": "reminder-1", "sender": "magic-context", "text": "REMINDER_TEXT"}),
+            &json!({"type": "notice_delivered", "mid": mid, "part": part, "call_key": call_key,
+                "send_id": "relayed-1", "sender": "prefrontal-core", "text": "RELAYED_TEXT",
+                "speaks_for": {"agent_id": "agent-a"}}),
+        ],
+        "{events:?}"
+    );
+    rig.running.shutdown().await;
+}
+
+/// A send's display marks (llm-runner `message_marks`) are kept with the send and
+/// served beside its sender on opted-in reads, raw history and display rows, never in
+/// the stored message or a default read. Both marks at once, or `speaks_for` from a
+/// sender that doesn't own the session's scope, are refused naming the member, before
+/// anything is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_marks_are_served_and_refused_before_any_write() {
+    let rig = Rig::start("real-opencode2-marks").await;
+    let binding = rig.binding("ses_marksservedone1");
+    let mut named = plan(&["prefrontal-core"]);
+    named["senders"] = json!([{"module": "occipital", "idle_start": true}]);
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Relayed words.", "send_id": "marks-1", "model": model(),
+                "plan": named, "speaks_for": {"agent_id": "agent-a"}}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let second = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Automatic words.", "send_id": "marks-2", "notice": true}),
+        )
+        .await;
+    assert_eq!(second["state"], "completed", "{second}");
+    let user = |page: &Value, text: &str| -> Value {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| {
+                let shown = if entry["row"].is_object() {
+                    &entry["row"]
+                } else {
+                    &entry["message"]
+                };
+                shown.to_string().contains(text)
+                    && entry["row"]["role"] != "assistant"
+                    && entry["role"] != "assistant"
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("no entry for {text}: {page}"))
+    };
+    let facts = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+        )
+        .await;
+    let history = rig
+        .call(&binding, "session.history", json!({"limit": 50}))
+        .await;
+    let display = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"limit": 50, "form": "display"}),
+        )
+        .await;
+    let plain = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await;
+    for (text, speaks_for, notice) in [
+        (
+            "Relayed words.",
+            json!({"agent_id": "agent-a"}),
+            Value::Null,
+        ),
+        ("Automatic words.", Value::Null, json!(true)),
+    ] {
+        for surface in [
+            user(&facts, text),
+            user(&history, text),
+            user(&display, text)["row"].clone(),
+        ] {
+            assert_eq!(surface["sender"], "prefrontal-core", "{surface}");
+            assert_eq!(surface["speaks_for"], speaks_for, "{surface}");
+            assert_eq!(surface["notice"], notice, "{surface}");
+        }
+        let default = user(&plain, text);
+        assert!(default.get("speaks_for").is_none() && default.get("notice").is_none());
+        assert!(!default["message"].to_string().contains("agent-a"));
+    }
+    // Refusals write nothing: the session's pages, head and baseline stay as they were.
+    let before = written(&rig, &binding).await;
+    let refusal = |send: Value, as_binding: &super::Binding| {
+        let body = json!({"method": "session.send", "params": send}).to_string();
+        let runner = rig.runner.clone();
+        let as_binding = as_binding.clone();
+        async move {
+            runner
+                .dispatch(&as_binding, body.as_bytes())
+                .await
+                .unwrap_err()
+        }
+    };
+    let both = refusal(
+        json!({"prompt": "Both.", "send_id": "marks-3",
+            "speaks_for": {"agent_id": "agent-a"}, "notice": true}),
+        &binding,
+    )
+    .await;
+    assert_eq!(both.code, "invalid_params");
+    assert_eq!(both.detail.unwrap()["field"], "notice");
+    let mut phone = binding.clone();
+    phone.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "occipital".into(),
+    });
+    let carried = refusal(
+        json!({"prompt": "Not mine to carry.", "send_id": "phone-1",
+            "delivery": ["idle_start"], "speaks_for": {"agent_id": "agent-a"}}),
+        &phone,
+    )
+    .await;
+    assert_eq!(carried.code, "invalid_params");
+    assert_eq!(carried.detail.unwrap()["field"], "speaks_for");
+    assert_eq!(
+        written(&rig, &binding).await,
+        before,
+        "a refused send wrote something"
+    );
+    rig.running.shutdown().await;
+}
+
+/// What a send could have written to a session: its pages, its head and its baseline.
+async fn written(rig: &Rig, binding: &super::Binding) -> (Value, Value, Value) {
+    (
+        rig.call(
+            binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await,
+        rig.call(binding, "session.head", json!({})).await,
+        rig.call(binding, "session.baseline", json!({})).await,
+    )
+}
+
 /// A tool call its provider holds, as Basal's codemode holds a call until a person
 /// consents, completes on OpenCode 2 once the provider settles it: the module keeps the
 /// call open, collects the provider's late result, and the model's next request carries

@@ -153,6 +153,19 @@ pub fn observations(state: &State, session: &str) -> Vec<ModelRequestObservation
             texts(&request["system"], &mut rendered);
             texts(&request["messages"], &mut rendered);
             let mut observation = ModelRequestObservation::new(tools).with_rendered(rendered);
+            // The texts the request carried with system authority: Anthropic's `system`,
+            // and system or developer messages on the OpenAI-compatible protocol.
+            let mut system = Vec::new();
+            texts(&request["system"], &mut system);
+            for message in request["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|message| matches!(message["role"].as_str(), Some("system" | "developer")))
+            {
+                texts(&message["content"], &mut system);
+            }
+            observation.system_text = Some(system);
             // The submit_result tool's input schema as the request sent it, in either the
             // OpenAI-compatible (`function.parameters`) or Anthropic (`input_schema`) shape.
             if let Some(schema) =
