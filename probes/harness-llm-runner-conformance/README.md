@@ -42,6 +42,15 @@ OpenCode itself would do to a session (type a turn, undo history, list the comma
 menu), the adapter calls the shared server directly, with the address and password
 from the module's owner-only `opencode2-attach.json` (`tests/support/native.rs`).
 
+`conformance-tools` keeps one late-results feed for the harness module, its one
+custodian, as tool-provider CONTRACT §7 has it: person commands' progress and results
+(and held calls' answers) go into it in publication order, and a read through any
+session's route reads it from the cursor it names. For the system-text default cases
+the provider declares, through a `catalog.update`, exactly the module capabilities the
+case names, answers the plan's preset-less `system_text` item, and reports each catalog
+request; the case's durable-state observation is the session's rows in the module's
+store.
+
 ## Capabilities and crash cuts
 
 The kit's capabilities are derived from `GROUPS_OPENCODE2`, the groups the module's
