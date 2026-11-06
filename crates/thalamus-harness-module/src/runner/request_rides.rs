@@ -297,8 +297,7 @@ impl Runner {
             })
             .filter_map(|(index, send)| {
                 let ordered = send.ordered.as_ref()?;
-                if ordered.withdraw_requested || ordered.expires_at_ms.is_some_and(|at| now >= at)
-                {
+                if ordered.withdraw_requested || ordered.expires_at_ms.is_some_and(|at| now >= at) {
                     return None;
                 }
                 let note = notes_supported
@@ -369,8 +368,7 @@ impl Runner {
                 part,
                 call_key: call_key.clone(),
                 rendered: format!("{SEPARATOR}{text}"),
-                entry: entry(&session.harness, &entry_mid, &call_key, &text, now, mode)
-                    .to_string(),
+                entry: entry(&session.harness, &entry_mid, &call_key, &text, now, mode).to_string(),
                 entry_mid,
                 at: now,
                 forms: Some(ride_forms(&ordered.modes)),

@@ -27,7 +27,7 @@ tests pin them.
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix` |
 | capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `call_identity`, `attachments`, `media_only_send`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `head_selection`, `notices`, `message_marks` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `finish_reason`, `live_events`, `live_ids`, `message_senders`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `notices`, `message_marks`, `head_selection` |
-| `delivery_order_modes` | `tool_result`, `steer`, `idle_start` | the same |
+| `delivery_order_modes` | `tool_result`, `turn_system`, `steer`, `idle_start` | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
 | `session_capabilities_from` | `admission` | the same |
 | `retention` | `max_seconds` 31,536,000 (one year), `delete_within_ms` 300,000 | not declared |
@@ -108,7 +108,13 @@ starting run `error` with `host_relaunch_failed`.
   none is running. On OpenCode 2, `interrupt` stops the running turn and starts the
   message. A delivery list may put `tool_result` first: the send then rides the next tool
   result a model request carries and is served as a notice on the message holding that
-  result, with no transcript entry of its own.
+  result, with no transcript entry of its own. A list may put `turn_system` first: at
+  that same request, a send rendered from a plan template goes out as a turn note, a
+  turn-scoped system message the session's Anthropic auth plugin places after that
+  tool result, once the plugin has reported that the request's model takes notes;
+  otherwise the list falls through to its next mode. A note is also served as a notice
+  on that message, with `delivered_as: "turn_system"`, and the plugins list every live
+  note through the routing accessor's `turn_notes()`.
 - **Hooks.** The plan's `pre_user` hooks run in plan order on every prompt the runner
   writes, and on every message a person types into the host, before it is stored.
 - **Receipts.** Each send is a delivery in the module's ledger (see the

@@ -216,8 +216,10 @@ impl Rig {
     }
 
     async fn supported(&self, model: &str, supported: bool) {
-        self.report(json!({"kind": "turn_notes_supported", "model": model, "supported": supported}))
-            .await;
+        self.report(
+            json!({"kind": "turn_notes_supported", "model": model, "supported": supported}),
+        )
+        .await;
     }
 
     /// One model request to `model`: its waiting sends land, and its answer is built as
@@ -270,20 +272,133 @@ async fn a_send_goes_out_as_a_note_only_on_a_model_reported_to_take_notes() {
     let limit = "n".repeat(turn_notes::MAX_TEXT_BYTES);
     let over = format!("{limit}n");
     // (case, reports, request model, list, template, text, how it went out)
-    let cases: Vec<(&str, Vec<(&str, bool)>, Option<&str>, Vec<&str>, bool, &str, Option<Mode>)> = vec![
-        ("supported", vec![(MODEL, true)], Some(MODEL), vec!["turn_system", "tool_result"], true, "note", Some(Mode::TurnSystem)),
-        ("only turn_system, supported", vec![(MODEL, true)], Some(MODEL), vec!["turn_system"], true, "note", Some(Mode::TurnSystem)),
-        ("unknown model", vec![], Some(MODEL), vec!["turn_system", "tool_result"], true, "note", Some(Mode::ToolResult)),
-        ("unsupported model", vec![(MODEL, false)], Some(MODEL), vec!["turn_system", "tool_result"], true, "note", Some(Mode::ToolResult)),
-        ("supported, then not", vec![(MODEL, true), (MODEL, false)], Some(MODEL), vec!["turn_system", "tool_result"], true, "note", Some(Mode::ToolResult)),
-        ("another model supported", vec![("claude-sonnet-5-5", true)], Some(MODEL), vec!["turn_system", "tool_result"], true, "note", Some(Mode::ToolResult)),
-        ("no model named", vec![(MODEL, true)], None, vec!["turn_system", "tool_result"], true, "note", Some(Mode::ToolResult)),
-        ("plain prompt", vec![(MODEL, true)], Some(MODEL), vec!["turn_system", "tool_result"], false, "note", Some(Mode::ToolResult)),
-        ("at the size limit", vec![(MODEL, true)], Some(MODEL), vec!["turn_system", "tool_result"], true, &limit, Some(Mode::TurnSystem)),
-        ("over the size limit", vec![(MODEL, true)], Some(MODEL), vec!["turn_system", "tool_result"], true, &over, Some(Mode::ToolResult)),
-        ("only turn_system, unknown model", vec![], Some(MODEL), vec!["turn_system"], true, "note", None),
-        ("only turn_system, plain prompt", vec![(MODEL, true)], Some(MODEL), vec!["turn_system"], false, "note", None),
-        ("then steer, unsupported", vec![(MODEL, false)], Some(MODEL), vec!["turn_system", "steer"], true, "note", None),
+    type Case<'a> = (
+        &'a str,
+        Vec<(&'a str, bool)>,
+        Option<&'a str>,
+        Vec<&'a str>,
+        bool,
+        &'a str,
+        Option<Mode>,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "supported",
+            vec![(MODEL, true)],
+            Some(MODEL),
+            vec!["turn_system", "tool_result"],
+            true,
+            "note",
+            Some(Mode::TurnSystem),
+        ),
+        (
+            "only turn_system, supported",
+            vec![(MODEL, true)],
+            Some(MODEL),
+            vec!["turn_system"],
+            true,
+            "note",
+            Some(Mode::TurnSystem),
+        ),
+        (
+            "unknown model",
+            vec![],
+            Some(MODEL),
+            vec!["turn_system", "tool_result"],
+            true,
+            "note",
+            Some(Mode::ToolResult),
+        ),
+        (
+            "unsupported model",
+            vec![(MODEL, false)],
+            Some(MODEL),
+            vec!["turn_system", "tool_result"],
+            true,
+            "note",
+            Some(Mode::ToolResult),
+        ),
+        (
+            "supported, then not",
+            vec![(MODEL, true), (MODEL, false)],
+            Some(MODEL),
+            vec!["turn_system", "tool_result"],
+            true,
+            "note",
+            Some(Mode::ToolResult),
+        ),
+        (
+            "another model supported",
+            vec![("claude-sonnet-5-5", true)],
+            Some(MODEL),
+            vec!["turn_system", "tool_result"],
+            true,
+            "note",
+            Some(Mode::ToolResult),
+        ),
+        (
+            "no model named",
+            vec![(MODEL, true)],
+            None,
+            vec!["turn_system", "tool_result"],
+            true,
+            "note",
+            Some(Mode::ToolResult),
+        ),
+        (
+            "plain prompt",
+            vec![(MODEL, true)],
+            Some(MODEL),
+            vec!["turn_system", "tool_result"],
+            false,
+            "note",
+            Some(Mode::ToolResult),
+        ),
+        (
+            "at the size limit",
+            vec![(MODEL, true)],
+            Some(MODEL),
+            vec!["turn_system", "tool_result"],
+            true,
+            &limit,
+            Some(Mode::TurnSystem),
+        ),
+        (
+            "over the size limit",
+            vec![(MODEL, true)],
+            Some(MODEL),
+            vec!["turn_system", "tool_result"],
+            true,
+            &over,
+            Some(Mode::ToolResult),
+        ),
+        (
+            "only turn_system, unknown model",
+            vec![],
+            Some(MODEL),
+            vec!["turn_system"],
+            true,
+            "note",
+            None,
+        ),
+        (
+            "only turn_system, plain prompt",
+            vec![(MODEL, true)],
+            Some(MODEL),
+            vec!["turn_system"],
+            false,
+            "note",
+            None,
+        ),
+        (
+            "then steer, unsupported",
+            vec![(MODEL, false)],
+            Some(MODEL),
+            vec!["turn_system", "steer"],
+            true,
+            "note",
+            None,
+        ),
     ];
     for (case, reports, model, modes, template, text, expected) in cases {
         let rig = Rig::new().await;
@@ -310,8 +425,10 @@ async fn a_send_goes_out_as_a_note_only_on_a_model_reported_to_take_notes() {
 #[test]
 fn the_boundary_choice_takes_turn_system_only_where_a_note_is_possible() {
     let ordered = |modes: Value| -> delivery::OrderedSend {
-        serde_json::from_value(json!({"modes": modes, "sender": "notifier", "dedupe_key": null,
-            "expires_at_ms": null, "landed_as": null, "template": "reminder"}))
+        serde_json::from_value(
+            json!({"modes": modes, "sender": "notifier", "dedupe_key": null,
+            "expires_at_ms": null, "landed_as": null, "template": "reminder"}),
+        )
         .unwrap()
     };
     let mode = crate::config::ModuleMode::OpenCode;
@@ -332,8 +449,14 @@ fn the_boundary_choice_takes_turn_system_only_where_a_note_is_possible() {
         "no tool result is due"
     );
     let only = ordered(json!(["turn_system"]));
-    assert_eq!(delivery::choose(&only, false, false, true, mode, harness), None);
-    assert_eq!(delivery::choose(&only, true, true, false, mode, harness), None);
+    assert_eq!(
+        delivery::choose(&only, false, false, true, mode, harness),
+        None
+    );
+    assert_eq!(
+        delivery::choose(&only, true, true, false, mode, harness),
+        None
+    );
     // A runner that doesn't declare `turn_system` (the OpenCode 1 runner) never chooses it.
     assert_eq!(
         delivery::choose(&list, true, true, true, mode, "opencode"),
@@ -350,25 +473,42 @@ async fn a_note_lands_once_and_every_later_request_lists_every_note_in_order() {
     let mut rig = Rig::new().await;
     rig.supported(MODEL, true).await;
     let head_before = rig.call("session.head", json!({})).await;
-    rig.wait("note-1", &["turn_system", "tool_result"], true, "First note.");
+    rig.wait(
+        "note-1",
+        &["turn_system", "tool_result"],
+        true,
+        "First note.",
+    );
     let first = rig.request(Some(MODEL)).await;
     let listed = json!([{"after_tool_use_id": "toolu_1", "text": "First note."}]);
     assert_eq!(first["turn_notes"], listed);
-    assert!(rides(&first).is_empty(), "a note is never appended: {first}");
+    assert!(
+        rides(&first).is_empty(),
+        "a note is never appended: {first}"
+    );
     let landed = rig.send("note-1");
     assert_eq!(landed.delivery, "turn_system");
     let delivered = landed.delivered.clone().unwrap();
     assert_eq!(
-        (delivered.r#as.as_str(), delivered.r#ref.as_deref(), delivered.call_key.as_deref()),
+        (
+            delivered.r#as.as_str(),
+            delivered.r#ref.as_deref(),
+            delivered.call_key.as_deref()
+        ),
         ("step", Some("toolu_1"), Some("e1/toolu_1"))
     );
-    assert!(landed.prompt.is_none(), "the text lives in the note's record alone");
+    assert!(
+        landed.prompt.is_none(),
+        "the text lives in the note's record alone"
+    );
     let record = serde_json::to_string(&landed).unwrap();
     // The same request again (a retry) lands nothing new and lists the same note.
     assert_eq!(rig.request(Some(MODEL)).await["turn_notes"], listed);
     assert_eq!(serde_json::to_string(&rig.send("note-1")).unwrap(), record);
     // No transcript entry: the session holds only the host's rows.
-    let page = rig.call("session.read", json!({"from_ordinal": 1, "limit": 50})).await;
+    let page = rig
+        .call("session.read", json!({"from_ordinal": 1, "limit": 50}))
+        .await;
     let mids: Vec<&str> = page["messages"]
         .as_array()
         .unwrap()
@@ -377,11 +517,19 @@ async fn a_note_lands_once_and_every_later_request_lists_every_note_in_order() {
         .collect();
     assert_eq!(mids, ["e0", "e1", "e2"]);
     let head_after = rig.call("session.head", json!({})).await;
-    assert_eq!(head_after["history_version"], head_before["history_version"]);
+    assert_eq!(
+        head_after["history_version"],
+        head_before["history_version"]
+    );
 
     // A later step carries a second note and a ride, landed together.
     rig.tool_step("e3", "toolu_2", "e4");
-    rig.wait("note-2", &["turn_system", "tool_result"], true, "Second note.");
+    rig.wait(
+        "note-2",
+        &["turn_system", "tool_result"],
+        true,
+        "Second note.",
+    );
     rig.wait("ride-1", &["tool_result"], false, "A ride.");
     let second = rig.request(Some(MODEL)).await;
     assert_eq!(
@@ -397,7 +545,11 @@ async fn a_note_lands_once_and_every_later_request_lists_every_note_in_order() {
     rig.tool_step("e5", "toolu_3", "e6");
     let third = rig.request(Some("gpt-5")).await;
     assert_eq!(third["turn_notes"], second["turn_notes"]);
-    assert_eq!(serde_json::to_string(&rig.send("note-1")).unwrap(), record, "a note's record never changes");
+    assert_eq!(
+        serde_json::to_string(&rig.send("note-1")).unwrap(),
+        record,
+        "a note's record never changes"
+    );
 }
 
 /// The auth plugin's skip report ends the note placed after that call: it is recorded on
@@ -408,10 +560,20 @@ async fn a_note_lands_once_and_every_later_request_lists_every_note_in_order() {
 async fn a_skip_report_ends_a_note_and_leaves_its_record_as_it_was() {
     let mut rig = Rig::new().await;
     rig.supported(MODEL, true).await;
-    rig.wait("note-1", &["turn_system", "tool_result"], true, "First note.");
+    rig.wait(
+        "note-1",
+        &["turn_system", "tool_result"],
+        true,
+        "First note.",
+    );
     rig.request(Some(MODEL)).await;
     rig.tool_step("e3", "toolu_2", "e4");
-    rig.wait("note-2", &["turn_system", "tool_result"], true, "Second note.");
+    rig.wait(
+        "note-2",
+        &["turn_system", "tool_result"],
+        true,
+        "Second note.",
+    );
     rig.request(Some(MODEL)).await;
     let landing = |rig: &Rig, id: &str| {
         let ordered = rig.send(id).ordered.unwrap();
@@ -428,22 +590,40 @@ async fn a_skip_report_ends_a_note_and_leaves_its_record_as_it_was() {
     ] {
         rig.report(ignored).await;
     }
-    assert_eq!(rig.runner.store.write_sites(), writes, "an ignored report wrote");
-    rig.report(json!({"kind": "turn_note_skipped", "after_tool_use_id": "toolu_1",
-        "reason": "a_reason_from_a_later_release"}))
-        .await;
-    let skipped = rig.send("note-1").ordered.unwrap().turn_note_skipped.unwrap();
+    assert_eq!(
+        rig.runner.store.write_sites(),
+        writes,
+        "an ignored report wrote"
+    );
+    rig.report(
+        json!({"kind": "turn_note_skipped", "after_tool_use_id": "toolu_1",
+        "reason": "a_reason_from_a_later_release"}),
+    )
+    .await;
+    let skipped = rig
+        .send("note-1")
+        .ordered
+        .unwrap()
+        .turn_note_skipped
+        .unwrap();
     assert_eq!(skipped.reason, "a_reason_from_a_later_release");
     assert_eq!(landing(&rig, "note-1"), before, "the note's record changed");
     assert_eq!(
         rig.request(Some(MODEL)).await["turn_notes"],
         json!([{"after_tool_use_id": "toolu_2", "text": "Second note."}])
     );
-    rig.report(json!({"kind": "turn_note_skipped", "after_tool_use_id": "toolu_1",
-        "reason": "before_user_message"}))
-        .await;
+    rig.report(
+        json!({"kind": "turn_note_skipped", "after_tool_use_id": "toolu_1",
+        "reason": "before_user_message"}),
+    )
+    .await;
     assert_eq!(
-        rig.send("note-1").ordered.unwrap().turn_note_skipped.unwrap().reason,
+        rig.send("note-1")
+            .ordered
+            .unwrap()
+            .turn_note_skipped
+            .unwrap()
+            .reason,
         "a_reason_from_a_later_release",
         "the first skip stands"
     );
@@ -461,7 +641,11 @@ async fn a_models_answer_survives_a_restart_and_the_same_answer_writes_nothing()
     rig.supported(MODEL, true).await;
     let writes = rig.runner.store.write_sites();
     rig.supported(MODEL, true).await;
-    assert_eq!(rig.runner.store.write_sites(), writes, "the same answer was written again");
+    assert_eq!(
+        rig.runner.store.write_sites(),
+        writes,
+        "the same answer was written again"
+    );
     let restarted = Runner::with_mode_and_clock(
         rig._f.store.clone(),
         crate::high_water::test_handle(&rig._f.store),
@@ -484,9 +668,18 @@ async fn a_models_answer_survives_a_restart_and_the_same_answer_writes_nothing()
 async fn a_note_is_a_notice_on_the_result_entry_of_its_call() {
     let rig = Rig::new().await;
     rig.supported(MODEL, true).await;
-    rig.wait("note-1", &["turn_system", "tool_result"], true, "First note.");
+    rig.wait(
+        "note-1",
+        &["turn_system", "tool_result"],
+        true,
+        "First note.",
+    );
     rig.request(Some(MODEL)).await;
-    let plan = rig.runner.request_ride_plan(&rig.reference).unwrap().unwrap();
+    let plan = rig
+        .runner
+        .request_ride_plan(&rig.reference)
+        .unwrap()
+        .unwrap();
     let delivered = serde_json::to_value(&plan).unwrap()["items"][0]["parts"][0]["rides"].clone();
     assert_eq!(delivered[0]["send_id"], "note-1");
     assert_eq!(delivered[0]["forms"], json!(["turn_system", "tool_result"]));

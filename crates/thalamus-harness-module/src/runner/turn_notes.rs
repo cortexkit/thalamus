@@ -248,7 +248,10 @@ impl Runner {
                         "a malformed turn_notes_supported report was dropped");
                     return true;
                 };
-                if let Err(error) = self.record_turn_note_support(session_ref, model, supported).await {
+                if let Err(error) = self
+                    .record_turn_note_support(session_ref, model, supported)
+                    .await
+                {
                     tracing::warn!(target: "runner", session = %session_ref, %model, %error,
                         "a turn_notes_supported report could not be recorded");
                 }
@@ -256,14 +259,19 @@ impl Runner {
             }
             Some(kinds::SKIPPED) => {
                 let (Some(anchor), Some(reason)) = (
-                    report["after_tool_use_id"].as_str().filter(|id| !id.is_empty()),
+                    report["after_tool_use_id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty()),
                     report["reason"].as_str(),
                 ) else {
                     tracing::debug!(target: "runner", session = %session_ref,
                         "a malformed turn_note_skipped report was dropped");
                     return true;
                 };
-                if let Err(error) = self.record_turn_note_skip(session_ref, anchor, reason).await {
+                if let Err(error) = self
+                    .record_turn_note_skip(session_ref, anchor, reason)
+                    .await
+                {
                     tracing::warn!(target: "runner", session = %session_ref, after_tool_use_id = %anchor,
                         %error, "a turn_note_skipped report could not be recorded");
                 }
@@ -288,7 +296,10 @@ impl Runner {
         if session.turn_notes.models.get(model) == Some(&supported) {
             return Ok(());
         }
-        session.turn_notes.models.insert(model.to_owned(), supported);
+        session
+            .turn_notes
+            .models
+            .insert(model.to_owned(), supported);
         let now = self.now();
         self.store
             .write(session_ref, |tx| tx.put_session(&session, now))?;
@@ -360,7 +371,10 @@ mod tests {
 
     #[test]
     fn a_notes_anchor_is_the_providers_call_id_on_both_hosts() {
-        assert_eq!(tool_use_id(&landing("msg_a", "msg_a/toolu_1", "x", 1)), "toolu_1");
+        assert_eq!(
+            tool_use_id(&landing("msg_a", "msg_a/toolu_1", "x", 1)),
+            "toolu_1"
+        );
         assert_eq!(tool_use_id(&landing("e1", "toolu_2", "x", 1)), "toolu_2");
     }
 

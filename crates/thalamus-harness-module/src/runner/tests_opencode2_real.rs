@@ -59,6 +59,15 @@ impl Rig {
 
     /// A rig whose sessions' compaction provider is the scripted `mc`.
     async fn start_with(label: &str, mc: Option<Arc<super::test_providers::Mc>>) -> Self {
+        Self::start_hosting(label, mc, Default::default()).await
+    }
+
+    /// A rig whose server also loads `hosts`' plugins, with their variables.
+    async fn start_hosting(
+        label: &str,
+        mc: Option<Arc<super::test_providers::Mc>>,
+        hosts: crate::opencode::Hosts,
+    ) -> Self {
         // The module's warnings, such as a failed read of the session, print with the
         // test output; `THALAMUS_TEST_LOG_LEVEL` (for example `info`) prints more.
         let level = std::env::var("THALAMUS_TEST_LOG_LEVEL")
@@ -98,7 +107,7 @@ impl Rig {
                     },
                 }},
             }),
-            hosts: Default::default(),
+            hosts,
         };
         let provider = FakeProvider::with_modules(&["aft", "prefrontal-core"]);
         provider
@@ -1252,7 +1261,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
     }
     assert_eq!(
         value["delivery_order_modes"],
-        json!(["tool_result", "steer", "idle_start"])
+        json!(["tool_result", "turn_system", "steer", "idle_start"])
     );
     assert_eq!(value["extensions"], json!([super::HOST_START_EXTENSION]));
 }
@@ -3062,7 +3071,7 @@ async fn real_opencode2_records_the_pages_apps_read() {
     // The owner is granted only the delivery modes OpenCode 2 sessions take.
     assert_eq!(
         head["sender"]["modes"],
-        json!(["tool_result", "steer", "idle_start"]),
+        json!(["tool_result", "turn_system", "steer", "idle_start"]),
         "{head}"
     );
 
@@ -5270,4 +5279,228 @@ async fn store_contention_never_ends_a_running_turn() {
     driver.pass_succeeded();
     assert_eq!(f.runner.step_refusal(&key), None);
     assert_eq!(status().await["state"], "completed");
+}
+
+/// Turn notes reach the Anthropic auth plugin, played here by a stand-in loaded into the
+/// shared server (`tests/fixtures/turn-notes-auth-opencode2`): it reports whether the
+/// request's model takes notes and places each note `turn_notes()` lists as a system
+/// message right after its call's result. While the stand-in reports the model
+/// unsupported, a template reminder listing `turn_system` first rides its tool result
+/// instead. Once it reports the model supported, the next one lands as a note on the
+/// call whose result that request sends first, and every later request of the session
+/// lists it with the same anchor and text and carries it at the same place, never
+/// appended to the result. A plain-prompt reminder with the same list still rides, and the
+/// note shows to readers as a notice on its call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request() {
+    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let folder = crate::tests::scratch::scratch("real-opencode2-turn-notes-auth");
+    let hosts = crate::opencode::Hosts {
+        plugins: vec![repo.join("tests/fixtures/turn-notes-auth-opencode2")],
+        env: std::collections::BTreeMap::from([(
+            "THALAMUS_TEST_TURN_NOTES".to_owned(),
+            folder.to_string_lossy().into_owned(),
+        )]),
+        ..Default::default()
+    };
+    let rig = Rig::start_hosting("real-opencode2-turn-notes", None, hosts).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("ses_turnnotesauth01");
+    let reference = binding.session_ref().unwrap();
+    let template: cortexkit_role_llm_runner::delivery_order::Template =
+        serde_json::from_value(json!({"id": "note", "text": "NOTE {n}",
+            "slots": {"n": {"type": "integer", "min": 1, "max": 9}}}))
+        .unwrap();
+    let digest = cortexkit_role_llm_runner::delivery_order::template_digest(&template);
+    let mut named = plan(&["aft", "prefrontal-core"]);
+    named["senders"] = json!([{"module": "magic-context", "templates": [template]}]);
+    let mut mc = binding.clone();
+    mc.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let note = |n: u64| {
+        json!({"send_id": format!("note-{n}"), "delivery": ["turn_system", "tool_result"],
+            "template": {"id": "note", "digest": digest, "slots": {"n": n}}})
+    };
+    let bash_calls = || {
+        rig.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(module, body)| module == "aft" && body["name"] == "bash")
+            .count()
+    };
+    let held = |count: usize| async move {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while bash_calls() < count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the tool call never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let support = || {
+        rig.runner
+            .session(&reference)
+            .unwrap()
+            .and_then(|session| session.turn_notes.models.get("probe").copied())
+    };
+    let reported = |expected: bool| async move {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while support() != Some(expected) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stand-in's report never arrived: {:?}",
+                support()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+
+    // The model is not known to take notes: the reminder rides its tool result.
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN with turn notes.", "send_id": "turn-1",
+                "model": model(), "plan": named}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    held(1).await;
+    reported(false).await;
+    let accepted = rig.call(&mc, "session.send", note(1)).await;
+    assert!(accepted.get("code").is_none(), "{accepted}");
+    gate.add_permits(1);
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let messages = |capture: &Value| capture["body"]["messages"].clone();
+    assert!(
+        rig.captures().iter().any(|capture| messages(capture)
+            .to_string()
+            .contains("PROBE_TOOL\\n\\nNOTE 1")),
+        "the reminder did not ride its tool result while the model took no notes"
+    );
+
+    // The stand-in now reports the model as taking notes, on the turn's first request.
+    std::fs::write(folder.join("supported.json"), r#"{"probe": true}"#).unwrap();
+    let second = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "EACH_TOOL with turn notes.", "send_id": "turn-2"}),
+        )
+        .await;
+    held(2).await;
+    reported(true).await;
+    let accepted = rig.call(&mc, "session.send", note(2)).await;
+    assert!(accepted.get("code").is_none(), "{accepted}");
+    // Free text never takes system authority: the same list falls through to a ride.
+    let plain = json!({"prompt": "PLAIN_REMINDER", "send_id": "plain-1",
+        "delivery": ["turn_system", "tool_result"]});
+    let accepted = rig.call(&mc, "session.send", plain).await;
+    assert!(accepted.get("code").is_none(), "{accepted}");
+    gate.add_permits(1);
+    let second_run = match second["run_id"].clone() {
+        Value::Null => panic!("the second turn started no run: {second}"),
+        run => run,
+    };
+    let status = settle(&rig.runner, &binding, &second_run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // A later turn sends the note's history again.
+    let third = rig
+        .turn(
+            &binding,
+            json!({"prompt": "A later question.", "send_id": "turn-3"}),
+        )
+        .await;
+    assert_eq!(third["state"], "completed", "{third}");
+
+    // What the stand-in was given: from the request that landed the note on, every
+    // request lists exactly that note, with the same anchor and text.
+    let seen: Vec<Value> = std::fs::read_to_string(folder.join("seen.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let first = seen
+        .iter()
+        .position(|line| {
+            line["notes"]
+                .as_array()
+                .is_some_and(|notes| !notes.is_empty())
+        })
+        .unwrap_or_else(|| panic!("no request listed a note: {seen:?}"));
+    let listed = json!([{"after_tool_use_id": "call_each", "text": "NOTE 2"}]);
+    assert!(seen.len() >= first + 2, "no later request: {seen:?}");
+    for line in &seen[first..] {
+        assert_eq!(line["notes"], listed, "{seen:?}");
+        assert_eq!(line["placed"], json!(["call_each"]), "{seen:?}");
+    }
+    // What the model received: each of those requests carries the note right after the
+    // result of `call_each`, once, and never inside a tool result.
+    let carrying: Vec<Vec<Value>> = rig
+        .captures()
+        .iter()
+        .map(|capture| messages(capture).as_array().cloned().unwrap_or_default())
+        .filter(|list| {
+            list.iter()
+                .any(|m| m["role"] == "system" && m["content"] == "NOTE 2")
+        })
+        .collect();
+    assert_eq!(carrying.len(), seen.len() - first, "{carrying:?}");
+    for list in &carrying {
+        let at = list
+            .iter()
+            .position(|m| m["role"] == "tool" && m["tool_call_id"] == "call_each")
+            .unwrap_or_else(|| panic!("no result of call_each: {list:?}"));
+        assert_eq!(
+            list[at + 1],
+            json!({"role": "system", "content": "NOTE 2"}),
+            "{list:?}"
+        );
+        let text = Value::Array(list.clone()).to_string();
+        assert_eq!(text.matches("NOTE 2").count(), 1, "{text}");
+        assert!(text.contains("PROBE_TOOL\\n\\nPLAIN_REMINDER"), "{text}");
+    }
+    // The note's receipt names its call, and readers see it as a notice there.
+    let receipt = rig.call(&mc, "session.send", note(2)).await;
+    assert_eq!(receipt["delivered"]["as"], "step", "{receipt}");
+    let call_key = receipt["delivered"]["call_key"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no call key: {receipt}"))
+        .to_owned();
+    assert!(call_key.ends_with("/call_each"), "{receipt}");
+    let facts = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+        )
+        .await;
+    let notices: Vec<Value> = facts["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| entry["notices"].as_array().cloned().unwrap_or_default())
+        .filter(|notice| notice["send_id"] == "note-2")
+        .collect();
+    assert_eq!(notices.len(), 1, "{facts}");
+    assert_eq!(notices[0]["call_key"], call_key.as_str(), "{facts}");
+    assert_eq!(notices[0]["delivered_as"], "turn_system", "{facts}");
+    assert_eq!(notices[0]["text"], "NOTE 2", "{facts}");
+    assert!(
+        !facts.to_string().contains("\"mode\":\"turn_system\""),
+        "the note became a message of its own: {facts}"
+    );
+    rig.running.shutdown().await;
 }

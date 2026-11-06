@@ -2010,12 +2010,15 @@ async fn a_plan_named_sender_delivers_ordered_and_template_sends() {
     .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
     let send = |params: Value| call_as(&runner, &notifier, "session.send", params);
 
-    // Pi doesn't take turn-scoped system text.
-    let refusal =
+    // Pi takes turn-scoped system text as a turn note, which the Anthropic auth plugin
+    // places only once it reports that the session's model takes notes. Pi's stand-in
+    // model reported nothing, so a list naming only `turn_system` is accepted and waits,
+    // queued, never refused for the route.
+    let waiting =
         send(json!({"send_id": "system-only", "prompt": "x", "delivery": ["turn_system"]}))
             .await
-            .unwrap_err();
-    assert_eq!(refusal.code, "delivery_unsupported", "{refusal:?}");
+            .unwrap_or_else(|refusal| panic!("a turn_system send was refused: {refusal:?}"));
+    assert_eq!(waiting["state"], "pending", "{waiting}");
 
     // A template send that may start a run starts one.
     let digest = cortexkit_role_llm_runner::delivery_order::template_digest(&note_template());
@@ -2926,6 +2929,191 @@ async fn real_pi_head_sends_a_reminder_with_the_next_tool_result() {
     let _ = pi.child.kill().await;
     let mut again = start_real_pi_with(&f, &["--session".into(), original.into()]).await;
     core_turn(&runner, &core, &mut again, "reattached", "REATTACHED_TURN").await;
+}
+
+/// Real Pi with a stand-in for the Anthropic auth plugin loaded beside the extension
+/// (`tests/fixtures/turn-notes-auth-pi.mjs`), which reports whether the request's model
+/// takes turn notes and places each note the routing accessor's `turn_notes()` lists as a
+/// system message right after its call's result. While the stand-in reports the model
+/// unsupported, a template reminder listing `turn_system` first rides its tool result.
+/// Once it reports the model supported, the next one lands as a note on the call whose
+/// result the next request sends first, anchored by Pi's `toolCallId`, and every later
+/// request lists it with the same anchor and text and carries it at the same place, never
+/// appended to the result. A plain-prompt reminder with the same list still rides, and
+/// the note shows to readers as a notice on its call's result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() {
+    let f = fixture();
+    f.source.senders.store(true, Ordering::SeqCst);
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    let stand_in =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/turn-notes-auth-pi.mjs");
+    let mut pi = start_real_pi_with(&f, &["--extension".into(), stand_in.into()]).await;
+    let port = pi.port;
+    let session = pi.session.clone();
+    let work = pi.root.path().join("work");
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let notifier = head_binding(&session, "notifier");
+    let reference = core.session_ref().unwrap();
+    let plan = head_plan(false, false, true);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    let digest = cortexkit_role_llm_runner::delivery_order::template_digest(&note_template());
+    let note = |n: u64| {
+        json!({"send_id": format!("note-{n}"), "delivery": ["turn_system", "tool_result"],
+            "template": {"id": "note", "digest": digest, "slots": {"n": n}}})
+    };
+    let send = |params: Value| {
+        let runner = runner.clone();
+        let notifier = notifier.clone();
+        async move {
+            call_as(&runner, &notifier, "session.send", params)
+                .await
+                .unwrap_or_else(|refusal| panic!("the reminder was refused: {refusal:?}"))
+        }
+    };
+    let support = || {
+        runner
+            .session(&reference)
+            .unwrap()
+            .and_then(|session| session.turn_notes.models.get("probe").copied())
+    };
+    // The stand-in's reports go out without waiting, so they are polled for.
+    let reported = |expected: bool| async move {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while support() != Some(expected) {
+            assert!(
+                Instant::now() < deadline,
+                "the stand-in's report never arrived: {:?}",
+                support()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+
+    // The model is not known to take notes: the reminder rides its tool result.
+    assert_eq!(send(note(1)).await["state"], "pending");
+    core_turn(&runner, &core, &mut pi, "tool-1", "TOOL_TURN one").await;
+    reported(false).await;
+    assert!(
+        captures(port)
+            .iter()
+            .any(|capture| capture["body"]["messages"]
+                .to_string()
+                .contains("PROBE_TOOL\\n\\nNOTE 1")),
+        "the reminder did not ride its tool result while the model took no notes"
+    );
+
+    // The stand-in reports the model as taking notes on the next request it sees.
+    std::fs::write(work.join("supported.json"), r#"{"probe": true}"#).unwrap();
+    core_turn(&runner, &core, &mut pi, "switch", "SWITCH_TURN").await;
+    reported(true).await;
+    assert_eq!(send(note(2)).await["state"], "pending");
+    // Free text never takes system authority: the same list falls through to a ride.
+    let plain = json!({"send_id": "plain-1", "prompt": "PLAIN_REMINDER",
+        "delivery": ["turn_system", "tool_result"]});
+    assert_eq!(send(plain).await["state"], "pending");
+    core_turn(&runner, &core, &mut pi, "tool-2", "TOOL_TURN two").await;
+    core_turn(&runner, &core, &mut pi, "after", "AFTER_TURN").await;
+
+    // What the stand-in was given: from the request that landed the note on, every
+    // request lists exactly that note, with the same anchor and text.
+    let seen: Vec<Value> = std::fs::read_to_string(work.join("seen.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let first = seen
+        .iter()
+        .position(|line| {
+            line["notes"]
+                .as_array()
+                .is_some_and(|notes| !notes.is_empty())
+        })
+        .unwrap_or_else(|| panic!("no request listed a note: {seen:?}"));
+    let anchor = seen[first]["notes"][0]["after_tool_use_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(anchor.starts_with("call_probe_"), "{seen:?}");
+    assert!(seen.len() >= first + 2, "no later request: {seen:?}");
+    for line in &seen[first..] {
+        assert_eq!(
+            line["notes"],
+            json!([{"after_tool_use_id": anchor, "text": "NOTE 2"}]),
+            "{seen:?}"
+        );
+        assert_eq!(line["placed"], json!([anchor]), "{seen:?}");
+    }
+    // What the model received: each of those requests carries the note right after the
+    // result of its call, once, and never inside a tool result.
+    let carrying: Vec<Vec<Value>> = captures(port)
+        .iter()
+        .map(|capture| {
+            capture["body"]["messages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|list| {
+            list.iter()
+                .any(|m| m["role"] == "system" && m["content"] == "NOTE 2")
+        })
+        .collect();
+    assert_eq!(carrying.len(), seen.len() - first, "{carrying:?}");
+    for list in &carrying {
+        let at = list
+            .iter()
+            .position(|m| m["role"] == "tool" && m["tool_call_id"] == anchor.as_str())
+            .unwrap_or_else(|| panic!("no result of {anchor}: {list:?}"));
+        assert_eq!(
+            list[at + 1],
+            json!({"role": "system", "content": "NOTE 2"}),
+            "{list:?}"
+        );
+        let text = Value::Array(list.clone()).to_string();
+        assert_eq!(text.matches("NOTE 2").count(), 1, "{text}");
+        assert!(text.contains("PLAIN_REMINDER"), "{text}");
+    }
+    // The note's receipt names its call, and readers see it as a notice on its result.
+    let receipt = send(note(2)).await;
+    assert_eq!(receipt["delivered"]["as"], "step", "{receipt}");
+    assert_eq!(receipt["delivered"]["ref"], anchor.as_str(), "{receipt}");
+    let facts = call_as(
+        &runner,
+        &core,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.read refused: {refusal:?}"));
+    let notices: Vec<Value> = facts["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["message"]["message"]["toolCallId"] == anchor.as_str())
+        .flat_map(|entry| entry["notices"].as_array().cloned().unwrap_or_default())
+        .filter(|notice| notice["send_id"] == "note-2")
+        .collect();
+    assert_eq!(notices.len(), 1, "{facts}");
+    assert_eq!(notices[0]["delivered_as"], "turn_system", "{facts}");
+    assert_eq!(notices[0]["text"], "NOTE 2", "{facts}");
+    assert!(
+        !facts.to_string().contains("\"mode\":\"turn_system\""),
+        "the note became a message of its own: {facts}"
+    );
 }
 
 /// The time Pi wrote journal entry `entry`, in Unix milliseconds.

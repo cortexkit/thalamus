@@ -77,6 +77,10 @@ LOCAL_HOST_BINARY = {
     # The same Pi: each tool call is served with its key and the times Pi stored its reply
     # and its result, and a ride is a notice on the result entry that carried it.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_serves_call_keys_times_and_ride_notices",
+    # The same Pi, beside a stand-in for the Anthropic auth plugin: a template reminder
+    # listing turn_system first rides its tool result while the model takes no turn notes,
+    # then lands as a note listed with the same anchor and text on every later request.
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request",
     # The same Pi: a plan tool call Pi would run on a coerced copy of its arguments (a
     # null for a required string) never reaches the provider and the model reads why; a
     # valid call reaches it exactly as the model wrote it.
@@ -121,6 +125,10 @@ LOCAL_HOST_BINARY = {
     # announced live, and a send's display marks are kept, served and refused before any
     # write.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_ride_is_a_notice_on_its_carrying_message",
+    # The same server with a stand-in for the Anthropic auth plugin: turn notes fall
+    # through to a ride while the model takes none, and once it does, a note is listed
+    # with the same anchor and text on every later request of the session.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_marks_are_served_and_refused_before_any_write",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_view_dropping_a_ride_sends_its_result_without_it",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_display_rows_name_each_messages_sender",
