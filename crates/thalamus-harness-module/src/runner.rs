@@ -84,6 +84,7 @@ mod user_commands;
 mod window;
 mod window_ingest;
 
+pub(crate) use lineage::{Undo, UndoWitness};
 pub(crate) use retention::{backfill_removals, replay_removal};
 pub use subscribe::Subscription;
 

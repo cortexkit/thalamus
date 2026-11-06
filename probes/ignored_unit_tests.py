@@ -148,6 +148,7 @@ LOCAL_HOST_BINARY = {
     # before history is rewritten, and a reply's streamed text starts no driver pass while
     # every event type a turn publishes is one the driver lists.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_an_undo_is_confirmed_by_id_before_history_is_rewritten",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_an_undo_on_a_long_session_is_cut_in_place_and_the_next_turn_follows",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_streamed_text_starts_no_pass",
     # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.318, staged by probes/claude-code-linux/
     # fetch.sh) and python3 (probes/claude-code-linux/standin.py as the model): the module

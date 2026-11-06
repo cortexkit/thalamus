@@ -656,7 +656,9 @@ impl crate::runner::host::Host for WindowHost {
         ),
         thalamus_harness::read_surface::ReadError,
     > {
-        unimplemented!("compaction reads no host state")
+        // Asked only after a session's history changed (an undo), to see whether it runs:
+        // a window host's session never does.
+        Ok((crate::runner::host::HostState::Idle, None))
     }
     async fn delete(&self, _key: &str, _session: &thalamus_harness::contract::SessionId) -> bool {
         unimplemented!("a window host deletes nothing")

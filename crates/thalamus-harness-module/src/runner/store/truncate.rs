@@ -1,0 +1,466 @@
+//! An undo applied in place: a person removed a session's newest messages on the host,
+//! and the runner drops the same entries from the end of the session's current history
+//! line, with everything stored only about them, in one write. The line keeps its id;
+//! the session's history version rises in place.
+//!
+//! The catalog row of a line is both the line's read bound and the next ordinal to hand
+//! out, a full read of the line expects its rows to run contiguously up to that end, and
+//! the store's open check compares the catalog with the rows it counts. So the removed
+//! rows are deleted, never kept behind a lowered end, and the catalog is moved back to
+//! describe the rows that remain. A build that predates this sees an ordinary shorter
+//! line and needs nothing to roll back.
+//!
+//! The work is proportional to what is removed: each statement reads or deletes rows by
+//! a key that starts at the removed entries (their ordinals, or their message ids), never
+//! by walking the rows that remain. A few things scale with something else, all small:
+//! the media index rows of the line (that table has no index by message id), the
+//! session's pending landing intents, the surviving entries of a run that the undo cut
+//! through the middle of, which are read again to recount that run's summary, and, only
+//! when none of the entries just before the cut belongs to a run, the line's run
+//! summaries, to find the run of the newest entry that does.
+//!
+//! What stays, and why:
+//! - send records, run records and a run's recorded tool calls: they say what a caller
+//!   asked for and what a run did, and callers hold their ids. A send delivered as a
+//!   removed message stays delivered: the person removed it on purpose, and delivering it
+//!   again would undo that.
+//! - session usage, and the per-message marks that keep a step from being counted twice:
+//!   usage is spend, which never decreases on a revert (llm-runner §4.3).
+//! - which run each message belongs to (`harness_runner_mid_owner`), recorded from send
+//!   receipts as well as from entries: it is read only when a message is stored, so it
+//!   matters only if the host brings a removed message back, and then that message is
+//!   stored under its own run again.
+//! - person-only command invocations: their own retention ends them.
+//! - the compaction service's own state (its views, window base, part numbers and reply
+//!   views, kept by `crate::neutral`): a compaction step finds a base or view edit that
+//!   names a removed message by itself and reads the whole transcript instead, and part
+//!   numbers keep every part they were given by design, since a revert can give a removed
+//!   part's number to a new part.
+use super::*;
+use crate::runner::SessionRecord;
+
+/// Where an undo cuts a history line, as planned from a read of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LineCut {
+    pub lineage: String,
+    /// The line's end when the cut was planned: the ordinal its next entry would take.
+    pub end: u64,
+    /// The line's end after the cut: entries from this ordinal on are removed.
+    pub keep_end: u64,
+}
+
+/// One stored entry, as the cut reads it from the line's index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LineEntry {
+    pub ordinal: u64,
+    pub mid: String,
+    /// Whether the host stores this message too; the runner writes some entries itself.
+    pub host: bool,
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CutOutcome {
+    /// The entries are gone; their message ids, oldest first.
+    Cut(Vec<String>),
+    /// The line changed after the cut was planned (another write appended to it, or the
+    /// session moved to another line): plan again from a fresh read.
+    Moved,
+    /// The line can't be cut in place, for the reason named: the caller keeps the
+    /// survivors by copying them to a new line instead.
+    Unfit(&'static str),
+}
+
+/// Work the cut did, for the tests that check it stays proportional to what it removes:
+/// rows its queries returned, rows its statements changed, and SQLite virtual-machine
+/// steps, which grow with every row a statement visits, matched or not.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CutCost {
+    pub rows_read: u64,
+    pub rows_written: u64,
+    pub vm_steps: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CUT_COST: std::cell::Cell<CutCost> = const { std::cell::Cell::new(CutCost {
+        rows_read: 0, rows_written: 0, vm_steps: 0,
+    }) };
+}
+
+/// The work counted since the last call, on this thread.
+#[cfg(test)]
+pub(crate) fn take_cut_cost() -> CutCost {
+    CUT_COST.replace(CutCost::default())
+}
+
+#[cfg(test)]
+fn count(read: usize, written: usize, statement: &rusqlite::Statement<'_>) {
+    let steps = statement.get_status(rusqlite::StatementStatus::VmStep);
+    CUT_COST.with(|cell| {
+        let mut cost = cell.get();
+        cost.rows_read += read as u64;
+        cost.rows_written += written as u64;
+        cost.vm_steps += u64::try_from(steps).unwrap_or(0);
+        cell.set(cost);
+    });
+}
+
+impl Tx<'_> {
+    /// Run one statement of the cut, counting its work for the tests.
+    fn cut_execute(&self, sql: &str, params: impl rusqlite::Params) -> rusqlite::Result<usize> {
+        let mut statement = self.tx.prepare(sql)?;
+        let changed = statement.execute(params)?;
+        #[cfg(test)]
+        count(0, changed, &statement);
+        Ok(changed)
+    }
+
+    /// Run one query of the cut, counting its work for the tests.
+    fn cut_query<T>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+        row: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<Vec<T>> {
+        let mut statement = self.tx.prepare(sql)?;
+        let rows = statement
+            .query_map(params, row)?
+            .collect::<rusqlite::Result<Vec<T>>>()?;
+        #[cfg(test)]
+        count(rows.len(), 0, &statement);
+        Ok(rows)
+    }
+
+    /// The ordinal of message `mid` on `lineage`, if the line holds it.
+    pub(crate) fn line_ordinal(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<u64>> {
+        Ok(self
+            .cut_query(
+                "SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
+                params![self.session_ref, lineage, mid],
+                |r| r.get(0),
+            )?
+            .pop())
+    }
+
+    /// The entries of `lineage` from ordinal `from` on, oldest first, from the index
+    /// alone.
+    pub(crate) fn line_entries_from(
+        &self,
+        lineage: &str,
+        from: u64,
+    ) -> rusqlite::Result<Vec<LineEntry>> {
+        self.cut_query(
+            "SELECT ordinal, mid, origin, run_id FROM harness_runner_entry
+             WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal",
+            params![self.session_ref, lineage, from],
+            |r| {
+                Ok(LineEntry {
+                    ordinal: r.get(0)?,
+                    mid: r.get(1)?,
+                    host: r.get::<_, String>(2)? == "host",
+                    run_id: r.get(3)?,
+                })
+            },
+        )
+    }
+
+    /// The host messages of `lineage` numbered from `from` up to, not including,
+    /// `before`, newest first and at most `limit` of them.
+    pub(crate) fn host_entries_between(
+        &self,
+        lineage: &str,
+        from: u64,
+        before: u64,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<LineEntry>> {
+        self.cut_query(
+            "SELECT ordinal, mid, run_id FROM harness_runner_entry
+             WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 AND ordinal<?4 AND origin='host'
+             ORDER BY ordinal DESC LIMIT ?5",
+            params![
+                self.session_ref,
+                lineage,
+                from,
+                before,
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |r| {
+                Ok(LineEntry {
+                    ordinal: r.get(0)?,
+                    mid: r.get(1)?,
+                    host: true,
+                    run_id: r.get(2)?,
+                })
+            },
+        )
+    }
+
+    /// Why `lineage` can't keep only its entries before `keep_end` in place, if it can't:
+    /// a compaction cut whose first kept entry, or whose head, would be removed (its
+    /// pruned prefix can't be rebuilt in place), or an entry the runner wrote itself
+    /// before the cut, which only a copy of the survivors treats the way the runner always
+    /// has.
+    pub(crate) fn line_cut_unfit(
+        &self,
+        lineage: &str,
+        keep_end: u64,
+    ) -> rusqlite::Result<Option<&'static str>> {
+        if keep_end < self.window_first(lineage)? {
+            return Ok(Some("cut_below_window"));
+        }
+        if let Some(cut) = self.window_cut(lineage)? {
+            if keep_end <= cut.first_ordinal {
+                return Ok(Some("compaction_cut_removed"));
+            }
+            if cut
+                .head
+                .as_ref()
+                .is_some_and(|head| head.through_ordinal >= keep_end)
+            {
+                return Ok(Some("compaction_head_removed"));
+            }
+        }
+        let runner_written = self.cut_query(
+            "SELECT 1 FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
+             AND origin='runner' AND ordinal<?3 LIMIT 1",
+            params![self.session_ref, lineage, keep_end],
+            |_| Ok(()),
+        )?;
+        Ok((!runner_written.is_empty()).then_some("runner_written_entries"))
+    }
+
+    /// Cut the session's current line back to `cut.keep_end`, if the line is still as
+    /// `cut` planned it. See the module notes for what goes with the removed entries and
+    /// what stays.
+    pub(crate) fn truncate_line(
+        &mut self,
+        cut: &LineCut,
+        now: u64,
+    ) -> rusqlite::Result<CutOutcome> {
+        let Some(mut session) = self.session::<SessionRecord>()? else {
+            return Ok(CutOutcome::Moved);
+        };
+        if session.expired_at.is_some() || session.lineage != cut.lineage {
+            return Ok(CutOutcome::Moved);
+        }
+        let lineage = cut.lineage.as_str();
+        let catalog = self.entry_catalog(lineage)?;
+        if catalog.end != cut.end {
+            return Ok(CutOutcome::Moved);
+        }
+        if cut.keep_end >= cut.end {
+            return Ok(CutOutcome::Unfit("nothing_to_cut"));
+        }
+        if let Some(reason) = self.line_cut_unfit(lineage, cut.keep_end)? {
+            return Ok(CutOutcome::Unfit(reason));
+        }
+        let removed = self.line_entries_from(lineage, cut.keep_end)?;
+        // The catalog end is one past the newest row, and rows are contiguous up to it.
+        if removed.len() as u64 != cut.end - cut.keep_end {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let keep_end = cut.keep_end;
+        let base = params![self.session_ref, lineage, keep_end];
+        // The rows numbered from the cut on, by their ordinal keys.
+        for table in [
+            "harness_runner_entry",
+            "harness_runner_entry_media",
+            "harness_runner_entry_fact",
+        ] {
+            self.cut_execute(
+                &format!("DELETE FROM {table} WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3"),
+                base,
+            )?;
+        }
+        // What is keyed by the removed messages' ids. The lifetime message index loses
+        // their numbers: a removed entry's number is unknown until a new entry takes it,
+        // which the raised history version allows (llm-runner §4.2, §4.5).
+        for entry in &removed {
+            let mid = entry.mid.as_str();
+            let at_mid = params![self.session_ref, lineage, mid];
+            self.cut_execute("DELETE FROM harness_runner_entry_part WHERE session_ref=?1 AND lineage=?2 AND mid=?3", at_mid)?;
+            self.cut_execute("DELETE FROM harness_runner_window_tag WHERE session_ref=?1 AND lineage=?2 AND mid=?3", at_mid)?;
+            self.cut_execute(
+                "DELETE FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2 AND ordinal=?3",
+                params![self.session_ref, mid, entry.ordinal],
+            )?;
+            let of_mid = params![self.session_ref, mid];
+            for sql in [
+                "DELETE FROM harness_runner_crash_edit WHERE session_ref=?1 AND native_mid=?2",
+                "DELETE FROM harness_runner_live_call WHERE session_ref=?1 AND native_mid=?2",
+                "DELETE FROM harness_runner_native_pending WHERE session_ref=?1 AND mid=?2",
+                "DELETE FROM harness_runner_model_digest WHERE session_ref=?1 AND mid=?2",
+                "DELETE FROM harness_runner_output_ref_set WHERE session_ref=?1 AND mid=?2",
+                "DELETE FROM harness_runner_output_ref_request WHERE session_ref=?1 AND mid=?2",
+                // A call's dispatched definition, under its key `<message id>/<call id>`:
+                // the keys from `<mid>/` up to, not including, `<mid>0` ('0' follows '/').
+                "DELETE FROM harness_runner_call_dispatch WHERE session_ref=?1 AND call_key>=?2||'/' AND call_key<?2||'0'",
+            ] {
+                self.cut_execute(sql, of_mid)?;
+            }
+        }
+        let mids: Vec<&str> = removed.iter().map(|entry| entry.mid.as_str()).collect();
+        let listed = serde_json::to_string(&mids)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        // The media index has no index by message id: this reads the line's media rows.
+        self.cut_execute(
+            "DELETE FROM harness_runner_media WHERE session_ref=?1 AND lineage=?2
+             AND mid IN (SELECT value FROM json_each(?3))",
+            params![self.session_ref, lineage, listed],
+        )?;
+        // A tool-result landing recorded but not yet applied, on a removed carrier: the
+        // send is still waiting, and its retry lands it on a message that remains.
+        self.cut_execute(
+            "DELETE FROM harness_runner_landing_intent WHERE session_ref=?1
+             AND json_extract(record,'$.landing.mid') IN (SELECT value FROM json_each(?2))",
+            params![self.session_ref, listed],
+        )?;
+        // The reference template captured for the next reply, as a copy to a new line
+        // drops it.
+        self.finish_output_ref_request("")?;
+        // The view the line's plugin was served may name removed messages; the next one
+        // is rendered afresh. The frozen system prefix is frozen again at the next
+        // request, as it is when a session moves to a new line.
+        self.cut_execute(
+            "DELETE FROM harness_runner_window_view WHERE session_ref=?1 AND lineage=?2",
+            params![self.session_ref, lineage],
+        )?;
+        self.drop_system_prefix()?;
+        // Each run that lost entries is summarised again from those it keeps.
+        let runs: std::collections::BTreeSet<&str> = removed
+            .iter()
+            .filter_map(|entry| entry.run_id.as_deref())
+            .collect();
+        self.reproject_runs(lineage, runs.iter().copied())?;
+        self.move_catalog_back(&catalog, keep_end, &removed, !runs.is_empty())?;
+        // A tool result's carrier that is gone carries nothing more: new results can
+        // carry the sends still waiting.
+        if session
+            .tool_result_step
+            .as_deref()
+            .is_some_and(|mid| mids.contains(&mid))
+        {
+            session.tool_result_step = None;
+            self.put_session(&session, now)?;
+        }
+        self.raise_history_version(now)?;
+        // The line's boundary in the event log: a subscription `from: "start"` begins
+        // here, so no event of a removed message replays to it, and a cursor from before
+        // the undo is no longer held (as when a session moves to a new line).
+        self.event(serde_json::json!({"event":"lineage_changed","lineage_id":lineage}));
+        Ok(CutOutcome::Cut(
+            mids.into_iter().map(str::to_owned).collect(),
+        ))
+    }
+
+    /// Point `catalog`'s line at its entries before `keep_end`, after `removed` (the
+    /// entries from `keep_end` on) were deleted. Each column is recomputed only when a
+    /// removed entry could have set it, by a lookup that starts at the cut.
+    fn move_catalog_back(
+        &self,
+        catalog: &entries::Catalog,
+        keep_end: u64,
+        removed: &[LineEntry],
+        runs_changed: bool,
+    ) -> rusqlite::Result<()> {
+        let lineage = catalog.lineage.as_str();
+        let host_removed = removed.iter().filter(|entry| entry.host).count() as u64;
+        let last_mid: Option<String> = match keep_end.checked_sub(1) {
+            Some(last) if last >= catalog.first_ordinal => self
+                .cut_query(
+                    "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+                    params![self.session_ref, lineage, last],
+                    |r| r.get(0),
+                )?
+                .pop(),
+            _ => None,
+        };
+        let last_assistant = match catalog.last_assistant_ordinal {
+            Some(ordinal) if ordinal >= keep_end => self
+                .cut_query(
+                    "SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
+                     AND role='assistant' AND ordinal<?3 ORDER BY ordinal DESC LIMIT 1",
+                    params![self.session_ref, lineage, keep_end],
+                    |r| r.get::<_, u64>(0),
+                )?
+                .pop(),
+            kept => kept,
+        };
+        // The summaries described exactly the line's entries before the cut, so after
+        // the runs that lost entries were summarised again they describe the entries that
+        // remain. Summaries that were already behind stay marked as such, and the next
+        // append rebuilds them, as it would have.
+        let summaries_current = catalog.projection_through == Some(catalog.end);
+        let latest_run = if !runs_changed {
+            catalog.latest_attributed_run.clone()
+        } else {
+            self.latest_run_before(lineage, keep_end, summaries_current)?
+        };
+        let projection_through = summaries_current.then_some(keep_end);
+        // Nothing records a source checkpoint for an earlier position, so the cut line has
+        // none; the next append records its own.
+        self.cut_execute(
+            "UPDATE harness_runner_lineage SET entry_count=?3, host_count=?4, last_mid=?5,
+                last_assistant_ordinal=?6, latest_attributed_run=?7, source_epoch=NULL,
+                source_revision=NULL, source_cursor=NULL,
+                tagged_through=CASE WHEN tagged_through>?3 THEN ?3 ELSE tagged_through END,
+                projection_through=?8
+             WHERE session_ref=?1 AND lineage=?2",
+            params![
+                self.session_ref,
+                lineage,
+                keep_end,
+                catalog.host_count.saturating_sub(host_removed),
+                last_mid,
+                last_assistant,
+                latest_run,
+                projection_through
+            ],
+        )?;
+        self.cut_execute(
+            "UPDATE harness_runner_window SET row_count=row_count-?3 WHERE session_ref=?1 AND lineage=?2",
+            params![self.session_ref, lineage, removed.len() as u64],
+        )?;
+        Ok(())
+    }
+
+    /// The run of `lineage`'s newest attributed entry before `keep_end`. The entries just
+    /// before the cut are looked at first, a bounded number of them; only when none of
+    /// those belongs to a run is a wider lookup made: through the run summaries, one row
+    /// per run, when they describe the line (`summaries_current`), else through the
+    /// entries.
+    fn latest_run_before(
+        &self,
+        lineage: &str,
+        keep_end: u64,
+        summaries_current: bool,
+    ) -> rusqlite::Result<Option<String>> {
+        const NEAR: u64 = 256;
+        let near = self
+            .cut_query(
+                "SELECT run_id FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
+                 AND ordinal>=?3 AND ordinal<?4 AND run_id IS NOT NULL ORDER BY ordinal DESC LIMIT 1",
+                params![self.session_ref, lineage, keep_end.saturating_sub(NEAR), keep_end],
+                |r| r.get(0),
+            )?
+            .pop();
+        if near.is_some() || keep_end <= NEAR {
+            return Ok(near);
+        }
+        let sql = if summaries_current {
+            "SELECT run_id FROM harness_runner_run_summary WHERE session_ref=?1 AND lineage=?2
+             AND last_entry_ordinal IS NOT NULL AND last_entry_ordinal<?3
+             ORDER BY last_entry_ordinal DESC LIMIT 1"
+        } else {
+            "SELECT run_id FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
+             AND ordinal<?3 AND run_id IS NOT NULL ORDER BY ordinal DESC LIMIT 1"
+        };
+        Ok(self
+            .cut_query(sql, params![self.session_ref, lineage, keep_end], |r| {
+                r.get(0)
+            })?
+            .pop())
+    }
+}

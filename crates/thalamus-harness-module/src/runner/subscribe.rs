@@ -29,6 +29,10 @@ pub struct Subscription {
     seq: u64,
     limits: Option<Limits>,
     lineage: String,
+    /// The session's history version when the subscription opened. An undo cuts the
+    /// removed entries off the end of the session's history line and raises this version
+    /// without a new line, and ends the subscription as a move to a new line does.
+    history_version: u64,
     invalidated: bool,
     /// Whether the subscriber asked for live text of messages not stored yet, keyed by
     /// `live_id` (runner contract `live_ids`).
@@ -97,10 +101,10 @@ impl Runner {
         // an empty page (llm-runner §4.2), its subscription is accepted and waits: it
         // follows the first lineage once a send creates it. A cursor, which such a
         // session can't have handed out, is one this runner doesn't hold.
-        let lineage = match self.session(&session_ref)? {
-            Some(session) => session.lineage,
+        let (lineage, history_version) = match self.session(&session_ref)? {
+            Some(session) => (session.lineage, session.history_version),
             None if resume.is_some() => return Err(cursor_expired()),
-            None => String::new(),
+            None => (String::new(), 0),
         };
         let first = self.store.lineage_cursor(&session_ref, &lineage)?;
         let before_first = first.as_ref().map(|first| Cursor {
@@ -165,6 +169,7 @@ impl Runner {
             seq: 0,
             limits,
             lineage,
+            history_version,
             invalidated: false,
             live_ids,
             attach_order,
@@ -255,10 +260,13 @@ impl Runner {
         if let Some(session) = session.as_ref() {
             if subscription.lineage.is_empty() && session.expired_at.is_none() {
                 subscription.lineage = session.lineage.clone();
+                subscription.history_version = session.history_version;
             }
         }
         if session.is_some_and(|session| {
-            session.lineage != subscription.lineage || session.expired_at.is_some()
+            session.lineage != subscription.lineage
+                || session.history_version != subscription.history_version
+                || session.expired_at.is_some()
         }) {
             subscription.invalidated = true;
             subscription.seq += 1;
@@ -929,6 +937,8 @@ pub(super) fn record_stored_opencode2(
 #[derive(serde::Deserialize)]
 struct SessionGlance {
     lineage: String,
+    #[serde(default)]
+    history_version: u64,
     #[serde(default)]
     expired_at: Option<u64>,
     #[serde(default)]

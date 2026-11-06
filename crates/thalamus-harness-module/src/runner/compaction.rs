@@ -1484,6 +1484,8 @@ mod cost_tests;
 mod reuse_tests;
 #[cfg(test)]
 mod rig;
+#[cfg(test)]
+mod undo_tests;
 
 /// The part numbers a request shows, by message id and part id.
 struct ShownParts(BTreeMap<(String, String), u64>);

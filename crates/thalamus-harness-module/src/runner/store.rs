@@ -41,6 +41,7 @@ pub(crate) type DeliveredMessage = (String, Option<String>, Option<String>);
 pub(crate) mod session_parts;
 pub(crate) mod session_usage;
 pub(crate) mod transcript;
+pub(crate) mod truncate;
 pub(crate) mod unread_rows;
 pub(crate) mod uploads;
 pub(crate) mod window;
