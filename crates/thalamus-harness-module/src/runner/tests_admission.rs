@@ -88,6 +88,36 @@ async fn refused_reads(f: &Fixture, binding: &Binding, run_id: &Value) {
     }
 }
 
+/// A route a flow or run carries acts for that flow or run, never as the scope's owner,
+/// even when it attests the owner's own principal: it may neither read nor act on the
+/// owner's session, and nothing is observed or written for it. The same principal on a
+/// plain route is still the owner.
+#[tokio::test]
+async fn the_owners_principal_on_a_flow_or_run_route_is_not_the_owner() {
+    let h = compaction_tests::hosted();
+    let reply = h.admit().await;
+    for (flow_id, run_id) in [(Some("flow-1"), None), (None, Some("run-1"))] {
+        let mut carried = owner();
+        let attributes = &mut carried.stamp.as_mut().unwrap().attributes;
+        attributes.flow_id = flow_id.map(str::to_owned);
+        attributes.run_id = run_id.map(str::to_owned);
+        refused_reads(&h.f, &carried, &reply["run_id"]).await;
+        for (method, params) in [
+            (
+                "session.send",
+                json!({"send_id": "carried", "prompt": "hi"}),
+            ),
+            ("run.cancel", json!({"run_id": reply["run_id"]})),
+            ("session.refresh", json!({})),
+        ] {
+            refused_without_effects(&h.f, &carried, method, params).await;
+        }
+    }
+    h.f.call(&owner(), "session.head", json!({}))
+        .await
+        .expect("the owner on a plain route reads its session");
+}
+
 #[tokio::test]
 async fn stranger_session_reads_are_refused_before_observation() {
     let h = compaction_tests::hosted();

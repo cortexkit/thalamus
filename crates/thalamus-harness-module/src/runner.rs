@@ -887,6 +887,14 @@ impl Binding {
             .as_ref()
             .filter(|p| matches!(p, Principal::Reserved { .. }))
     }
+
+    /// Whether the route's scope stamp names a flow or a run, so the route acts for that
+    /// flow or run rather than for the scope's owner.
+    fn carried_by_flow_or_run(&self) -> bool {
+        self.stamp.as_ref().is_some_and(|stamp| {
+            stamp.attributes.flow_id.is_some() || stamp.attributes.run_id.is_some()
+        })
+    }
 }
 
 /// The project root as the daemon spells it on every route bind (`cortexkit-paths`'s
@@ -915,7 +923,10 @@ pub fn canonical_root(root: &std::path::Path) -> Result<String, Refusal> {
 }
 
 /// A session's owner principals: the attested principal of the route that admitted it,
-/// and the owner of that route's scope stamp. Either is admitted on any route.
+/// and the owner of that route's scope stamp. Either is admitted as the owner, but only on
+/// a route outside any flow or run: a route a flow or run carries acts for that flow or
+/// run, never as the scope's owner, whoever's principal it attests. Such a route gets
+/// only what the plan grants it by name, as a reader or sender.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Owner {
     pub principal: Principal,
@@ -924,9 +935,10 @@ pub struct Owner {
 }
 impl Owner {
     fn admits(&self, binding: &Binding) -> bool {
-        binding
-            .attested()
-            .is_some_and(|p| *p == self.principal || Some(p) == self.scope_owner.as_ref())
+        !binding.carried_by_flow_or_run()
+            && binding
+                .attested()
+                .is_some_and(|p| *p == self.principal || Some(p) == self.scope_owner.as_ref())
     }
 }
 
