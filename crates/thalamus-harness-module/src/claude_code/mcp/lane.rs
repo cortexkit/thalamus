@@ -71,8 +71,8 @@ impl PlanTools for SessionLane {
     }
 
     async fn step(&self, step: CallStep, call: &Value) -> Result<Value, &'static str> {
-        // A provider's notices go to the session by its host key, which a relaunch on a new
-        // lineage changes, so it is read for each call.
+        // A provider's notices reach the session through its host key, which can change when
+        // the session is relaunched, so the key is read for each call.
         let key = self
             .lane
             .runner

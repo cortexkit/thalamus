@@ -790,8 +790,9 @@ fn a_lane_reply_becomes_the_tool_result_the_model_reads() {
 
 /// A session the module hosts, with its plan's tools served by the fake provider the
 /// runner tests use. No Claude Code host exists yet to open one, so the session is opened
-/// as a Pi head's: what the server serves (the record's plan tools, the lane its calls run
-/// in) is the same for every host that serves the plan's tools from the module.
+/// the way a person's own Pi process attaches to the module (a "Pi head",
+/// `Runner::open_pi_head`): what the server serves (the record's plan tools, the lane its
+/// calls run in) is the same for every host that serves the plan's tools from the module.
 pub(super) struct Hosted {
     _dir: tempfile::TempDir,
     pub(super) runner: Arc<crate::runner::Runner>,

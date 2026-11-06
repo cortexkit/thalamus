@@ -53,7 +53,7 @@ pub const ENVIRONMENT: &[(&str, &str)] = &[("CLAUDE_CODE_MAX_MCP_DESCRIPTION_LEN
 
 /// The MCP revisions the server speaks, newest first. Claude Code 2.1.318 offers the newest
 /// of these; it first asks for a later revision with `server/discover`, which the server
-/// does not answer, and Claude Code then falls back to `initialize`.
+/// refuses as a method it doesn't know, and Claude Code then falls back to `initialize`.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
 /// Claude Code persists a tool result longer than this many characters to a file and

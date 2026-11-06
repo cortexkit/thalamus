@@ -498,7 +498,7 @@ async fn real_claude_code_waits_out_a_held_call_and_reads_its_whole_result() {
             &session,
             "[[script:thalamus-held]] ask the person",
             &config_for(&served.listener.url, &token),
-            &[name.clone()],
+            std::slice::from_ref(&name),
             &[("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "3000")],
         )
         .await;

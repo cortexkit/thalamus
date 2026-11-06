@@ -19,7 +19,8 @@ function hooks() {
 const unreached = () => assert.fail("Claude Code's own behaviour ran");
 const failing = () => { throw new Error("next failed"); };
 
-// The attachments a 2.1.318 session injects, as the spike's probe recorded them.
+// The attachments a Claude Code 2.1.318 session injects, as recorded from a real session
+// run against a stand-in model service.
 const INJECTED = [
   ["environment", "# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /work"],
   ["model", "You are powered by the model named Haiku 5.5. The exact model ID is claude-haiku-5-5."],
