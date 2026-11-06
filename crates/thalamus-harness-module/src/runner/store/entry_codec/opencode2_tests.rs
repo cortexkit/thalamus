@@ -142,8 +142,9 @@ const PNG: &str =
 /// OpenCode 2.2.3 stores an image a tool answered with as a `file` block of the tool
 /// item's `state.content` whose `uri` is the base64 `data:` URL; a person's attached
 /// image is a `files` entry with base64 `data`. Both are media: a descriptors read
-/// serves each as a `media_ref` over the decoded bytes, in place, with no part key of its
-/// own, and the media index records where each sits.
+/// serves each as a `media_ref` over the decoded bytes, in place. The tool's image sits
+/// inside a message part (the tool item), so its ref carries no `part` member of its
+/// own. The media index records where each sits.
 #[test]
 fn tool_result_and_attached_images_are_described_as_media_over_their_decoded_bytes() {
     use base64::Engine;
