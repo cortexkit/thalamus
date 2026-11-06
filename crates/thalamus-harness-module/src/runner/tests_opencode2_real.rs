@@ -1876,9 +1876,9 @@ async fn real_opencode2_a_send_listing_tool_result_first_rides_the_held_calls_re
         "delivery": ["tool_result", "steer", "idle_start"]});
     let accepted = rig.call(&provider, "session.send", reminder.clone()).await;
     assert!(accepted.get("code").is_none(), "{accepted}");
-    // Hold the call for a while. The runner rechecks the session's host about twice a
-    // second and decides again, each time, how the waiting send goes out; a steer
-    // would be chosen at the first of those checks.
+    // Hold the call for a while. About twice a second, the runner asks the OpenCode 2
+    // server whether the session is still running and decides again how the waiting
+    // send goes out; a steer would be chosen at the first of those checks.
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     gate.add_permits(1);
     let status = settle(&rig.runner, &binding, &run_id, 120).await;
