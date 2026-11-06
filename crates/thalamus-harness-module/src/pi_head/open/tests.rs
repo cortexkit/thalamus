@@ -773,6 +773,9 @@ async fn start_real_pi_with(f: &Fixture, extra: &[std::ffi::OsString]) -> RealPi
             "baseUrl": format!("http://127.0.0.1:{port}/v1"), "api": "openai-completions",
             "apiKey": "probe-key",
             "models": [{"id": "probe", "name": "probe", "contextWindow": 32768, "maxTokens": 1024,
+                "input": ["text"], "reasoning": false},
+                // A second model, so a test can start a run on another route.
+                {"id": "probe-b", "name": "probe-b", "contextWindow": 32768, "maxTokens": 1024,
                 "input": ["text"], "reasoning": false}],
         }}})
         .to_string(),
@@ -2731,6 +2734,128 @@ async fn real_pi_head_applies_a_plan_change_at_the_next_run() {
         baseline["baseline"].get("pending").is_none(),
         "the change still reads pending: {baseline}"
     );
+}
+
+/// Real Pi under core's plan, changed mid-session under a deferred policy
+/// (`on_prefix_rebuild`). A run on the same model keeps the old system text and tools,
+/// so the provider's cache holds; the run after the person switches Pi to another model
+/// has no cache to keep, and applies the change at its start (llm-runner `plan_notes`'
+/// reconcile point, which every deferred policy waits for).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_applies_a_deferred_plan_change_when_the_model_changes() {
+    let f = fixture();
+    let mut pi = start_real_pi(&f).await;
+    let port = pi.port;
+    let session = pi.session.clone();
+    let core = crate::runner::Binding {
+        identity: subc_protocol::BindIdentity::new("pi", &session),
+        principal: Some(subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        }),
+        stamp: Some(subc_protocol::scope::ScopeStamp::new(
+            subc_protocol::Principal::Reserved {
+                module_id: "core".into(),
+            },
+            "pi-head-test",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        )),
+        role_versions: None,
+    };
+    let call = |method: &'static str, params: Value| {
+        let runner = f.endpoint.runner.clone();
+        let core = core.clone();
+        async move {
+            call_as(&runner, &core, method, params)
+                .await
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"))
+        }
+    };
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call(
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan.clone()}),
+    )
+    .await;
+    let turn = |pi: &mut RealPi, label: &'static str, mark: usize| {
+        let RealPi { rx, events, .. } = pi;
+        wait(events, rx, |e| e["type"] == "agent_settled", label, mark);
+        let errors: Vec<_> = events[mark..]
+            .iter()
+            .filter(|e| e["type"] == "extension_error")
+            .collect();
+        assert!(errors.is_empty(), "extension errors: {errors:?}");
+    };
+    let mark = pi.events.len();
+    call(
+        "session.send",
+        json!({"send_id": "first", "prompt": "FIRST_TURN"}),
+    )
+    .await;
+    turn(&mut pi, "the first turn", mark);
+    let first = captures(port).last().cloned().unwrap();
+    assert!(first["body"].to_string().contains("Frozen Pi system"), "{first}");
+
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "Changed Pi system".into());
+    let accepted = call(
+        "session.refresh",
+        json!({"plan": changed_plan(plan), "policy": "on_prefix_rebuild", "generation": 1}),
+    )
+    .await;
+    assert_eq!(accepted["applies_from_next_run"], false, "{accepted}");
+
+    // The same model: the change waits, and the request keeps the old surface.
+    let mark = pi.events.len();
+    call(
+        "session.send",
+        json!({"send_id": "second", "prompt": "SECOND_TURN"}),
+    )
+    .await;
+    turn(&mut pi, "the second turn", mark);
+    let second = captures(port).last().cloned().unwrap();
+    assert_eq!(second["body"]["model"], "probe", "{second}");
+    assert!(
+        second["body"].to_string().contains("Frozen Pi system")
+            && second["body"]["tools"].to_string().contains("knowhow"),
+        "the change applied on the same model: {second}"
+    );
+    assert_eq!(
+        second["body"]["tools"], first["body"]["tools"],
+        "the tool list changed"
+    );
+    let baseline = call("session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 0, "{baseline}");
+
+    // The person switches Pi to another model: the next run applies the change.
+    pi.rpc
+        .call(
+            json!({"type": "set_model", "provider": "probe", "modelId": "probe-b"}),
+            crate::pi_hosted::rpc::COMMAND_DEADLINE,
+        )
+        .await
+        .unwrap();
+    let mark = pi.events.len();
+    call(
+        "session.send",
+        json!({"send_id": "third", "prompt": "THIRD_TURN"}),
+    )
+    .await;
+    turn(&mut pi, "the third turn", mark);
+    let third = captures(port).last().cloned().unwrap();
+    assert_eq!(third["body"]["model"], "probe-b", "{third}");
+    assert!(
+        third["body"].to_string().contains("Changed Pi system")
+            && !third["body"]["tools"].to_string().contains("knowhow"),
+        "the change didn't apply with the new model: {third}"
+    );
+    let baseline = call("session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
 }
 
 /// Real Pi under a plan subscribing Magic Context's `pre_user` hook. A message the person

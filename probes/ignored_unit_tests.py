@@ -71,6 +71,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::a_plan_named_sender_delivers_ordered_and_template_sends",
     "thalamus-harness-module pi_head::open::tests::a_plan_named_sender_stops_a_running_pi_turn",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_plan_change_at_the_next_run",
+    # The same Pi: a deferred plan change keeps the old surface on the same model and
+    # applies at the run after the person switches Pi to another model.
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_deferred_plan_change_when_the_model_changes",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_passes_typed_and_sent_prompts_through_pre_user",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_renders_its_compaction_view_and_writes_a_marker",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_sends_a_reminder_with_the_next_tool_result",
@@ -111,6 +114,14 @@ LOCAL_HOST_BINARY = {
     # history is still being taken in, and the history then arrives whole and in order.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_adopt_answers_while_a_long_history_is_taken_in",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_plan_change_applies_at_the_next_run",
+    # The same server, with the stand-in also answering Anthropic Messages under Claude ids:
+    # a plan change waiting as a note keeps each request's system text and tools byte for
+    # byte, across runs and a module restart, until a flush applies it; a route without a
+    # note form applies a system-text change at once and holds a tools-only one; a model
+    # change applies a waiting change.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_holds_tools",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_model_change_applies_a_waiting_plan_change",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_the_pages_apps_read",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_run_endings",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_messages",
