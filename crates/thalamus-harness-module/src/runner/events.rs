@@ -32,6 +32,36 @@ fn interrupted_reason(recovering: bool, state: host::HostState, fallback: &str) 
     }
 }
 
+/// Put the end of every run that was already running ahead of the first event about a run
+/// this pass started. One pass can see a held prompt land and the previous turn end; it
+/// handles delivery receipts first, so without this the next run's `delivered` and
+/// `run_started` are logged before the previous run's `run_ended`. A subscriber that
+/// tracks one busy flag would then end up idle while the new run works. The moved events
+/// keep their order, and so does everything else.
+fn ends_before_starts(events: &mut Vec<Value>) {
+    let started: BTreeSet<String> = events
+        .iter()
+        .filter(|event| event["event"] == "run_started")
+        .filter_map(|event| event["run_id"].as_str().map(str::to_owned))
+        .collect();
+    let about_started = |event: &Value| {
+        [&event["run_id"], &event["ref"]]
+            .into_iter()
+            .any(|id| id.as_str().is_some_and(|id| started.contains(id)))
+    };
+    let Some(first) = events.iter().position(about_started) else {
+        return;
+    };
+    let earlier_end = |event: &Value| event["event"] == "run_ended" && !about_started(event);
+    if !events[first..].iter().any(earlier_end) {
+        return;
+    }
+    let tail = events.split_off(first);
+    let (ends, rest): (Vec<Value>, Vec<Value>) = tail.into_iter().partition(earlier_end);
+    events.extend(ends);
+    events.extend(rest);
+}
+
 #[derive(Default)]
 pub(super) struct Recovery {
     scan_needed: bool,
@@ -2404,6 +2434,7 @@ impl Runner {
                 events.push(json!({"event":"delivered","send_id":send.send_id,"as":"unknown"}));
             }
         }
+        ends_before_starts(&mut events);
         #[cfg(feature = "runner-crash-hooks")]
         let terminal_written = events.iter().any(|e| e["event"] == "run_ended");
         // Most observations change nothing (every read of a session observes it first), and
