@@ -959,7 +959,7 @@ impl Host for PiHeadHost {
 
     /// The extension has Pi write the marker as its own compaction entry, which names
     /// the marker in `details.thalamus_marker`.
-    fn written_markers(&self, rows: &[Value]) -> Vec<String> {
+    fn written_markers(&self, rows: &[crate::runner::store::harness_content::Row]) -> Vec<String> {
         rows.iter()
             .filter(|row| row["type"] == "compaction")
             .filter_map(|row| row["details"][MARKER_DETAIL].as_str().map(str::to_owned))

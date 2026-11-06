@@ -21,6 +21,7 @@ use crate::neutral::session::mapped::PartSizes;
 use crate::neutral::session::timing::span;
 use crate::neutral::session::{Facts, StepPlan, SurfaceCounts};
 use crate::neutral::views::WindowBase;
+use crate::runner::store::harness_content::Row;
 
 /// The text of a compaction marker the runner asks its host for. The model never reads
 /// it: requests render from the view, which leaves the marker out.
@@ -170,7 +171,7 @@ impl Runner {
         &self,
         session_ref: &str,
         session: &SessionRecord,
-    ) -> Result<(Vec<Value>, Vec<Entry>, Option<WindowBase>), Refusal> {
+    ) -> Result<(Vec<Row>, Vec<Entry>, Option<WindowBase>), Refusal> {
         self.compaction_transcript_as(session_ref, session, Read::Window(None))
             .await
     }
@@ -181,7 +182,7 @@ impl Runner {
         session_ref: &str,
         session: &SessionRecord,
         read: Read<'_>,
-    ) -> Result<(Vec<Value>, Vec<Entry>, Option<WindowBase>), Refusal> {
+    ) -> Result<(Vec<Row>, Vec<Entry>, Option<WindowBase>), Refusal> {
         // Boxed here and in `compaction_entries_sized`, so a caller's future doesn't hold
         // the read's, which is large in a debug build, where some callers already run
         // deep in a test's stack.
@@ -341,7 +342,7 @@ impl Runner {
         &self,
         session_ref: &str,
         session: &SessionRecord,
-    ) -> Result<(Vec<Value>, Vec<Entry>, Option<WindowBase>), Refusal> {
+    ) -> Result<(Vec<Row>, Vec<Entry>, Option<WindowBase>), Refusal> {
         let rows = self
             .host_rows(session_ref, session, None)
             .await?
@@ -363,7 +364,7 @@ impl Runner {
         session_ref: &str,
         session: &SessionRecord,
         through: &str,
-    ) -> Result<Option<(Vec<Value>, Vec<Entry>, WindowBase)>, Refusal> {
+    ) -> Result<Option<(Vec<Row>, Vec<Entry>, WindowBase)>, Refusal> {
         let Some(compaction) = self.compaction() else {
             return Ok(None);
         };
@@ -436,7 +437,7 @@ impl Runner {
         session_ref: &str,
         session: &SessionRecord,
         after: Option<&str>,
-    ) -> Result<Option<Vec<Value>>, Refusal> {
+    ) -> Result<Option<Vec<Row>>, Refusal> {
         let host = self.host_for(session)?;
         let handle = session
             .host
@@ -474,7 +475,7 @@ impl Runner {
         &self,
         session_ref: &str,
         session: &SessionRecord,
-        rows: &[Value],
+        rows: &[Row],
         window: Option<&WindowBase>,
     ) -> Result<Vec<Entry>, Refusal> {
         let known = {
@@ -521,7 +522,7 @@ impl Runner {
         &self,
         session_ref: &str,
         session: &SessionRecord,
-        rows: &[Value],
+        rows: &[Row],
         base: &WindowBase,
         view: Option<cortexkit_role_compaction::view::AppliedView>,
     ) -> Result<(Vec<Entry>, Option<PartSizes>), Refusal> {
@@ -591,12 +592,13 @@ impl Runner {
     /// user messages a module's send delivered (a notice: a sender other than the
     /// session's owner, or a template send), and which view each reply was produced
     /// under. The owner's own prompts are the session's turns, not notices.
-    pub(super) async fn compaction_known(
+    pub(super) async fn compaction_known<R: std::borrow::Borrow<Value>>(
         &self,
         session_ref: &str,
         session: &SessionRecord,
-        rows: &[Value],
+        rows: &[R],
     ) -> Result<crate::neutral::Known, Refusal> {
+        let rows: Vec<&Value> = rows.iter().map(std::borrow::Borrow::borrow).collect();
         let mut known = crate::neutral::Known::default();
         let owner = match &session.owner.principal {
             Principal::Reserved { module_id } => Some(module_id.as_str()),
@@ -907,7 +909,10 @@ impl Runner {
                 .map_or(0, |at| at + 1),
             None => 0,
         };
-        Ok(rows[start..end].to_vec())
+        Ok(rows[start..end]
+            .iter()
+            .map(|row| Value::clone(row))
+            .collect())
     }
 
     /// Whether host message `marker` was written no later than message `through`, by the
@@ -1556,7 +1561,7 @@ enum Read<'a> {
 /// where the window starts (`None` for the whole transcript), and the size of each
 /// entry's parts when the entries come from the session's kept window.
 struct TranscriptRead {
-    rows: Vec<Value>,
+    rows: Vec<Row>,
     entries: Vec<Entry>,
     window: Option<WindowBase>,
     sizes: Option<PartSizes>,

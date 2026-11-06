@@ -9,6 +9,7 @@
 //! endpoint, which serves the per-request render, the plan's tools and the pre-user hook.
 //! The server's own config switches off project config, external skills and every built-in
 //! tool, so a session sees only its plan.
+use crate::runner::store::harness_content::{kept_row_heap, Row, KEPT_WINDOWS_HEAP_BYTES};
 use crate::{
     management::{OpenModel, SharedLedger},
     runner::{
@@ -290,22 +291,21 @@ const TRANSCRIPT_PAGE: u32 = 200;
 /// them. A window larger than this keeps only its newest messages, and a read reaching
 /// further back reads the server again.
 const TRANSCRIPT_BYTES: usize = 32 << 20;
-/// The most memory every session's kept transcripts take together, as [`heap_size`]
-/// estimates it. Messages take about 2.4 times their JSON's size once parsed (each small
-/// object of a tool call costs more than its text), so this holds 100 sessions each with
-/// 4 MiB of window JSON. Past it, the transcript read longest ago goes. That costs memory
-/// and time, never correctness: the session it belonged to reads its window from the
-/// server once, at its next read, as after a module restart.
-const TRANSCRIPTS_HEAP_BYTES: usize = 1 << 30;
+/// The most memory every session's kept transcripts take together, as [`kept_row_heap`]
+/// estimates it ([`KEPT_WINDOWS_HEAP_BYTES`]). Past it, the transcript read longest ago
+/// goes. That costs memory and time, never correctness: the session it belonged to reads
+/// its window from the server once, at its next read, as after a module restart.
+const TRANSCRIPTS_HEAP_BYTES: usize = KEPT_WINDOWS_HEAP_BYTES;
 
 /// A session's finished messages the host keeps, oldest first: the whole session
 /// (`whole`), or from the start of the runner's window on, so what a step reads stays
 /// bounded by the window. Read from the server once, then kept current by the driver
 /// ([`Opencode2Host::passed`]).
 struct Held {
-    rows: Vec<Value>,
-    /// Each row's size, as [`json_size`] counts its JSON and as [`heap_size`] estimates
-    /// its memory, and their sums.
+    /// Shared with the reads that answered from them ([`Row`]).
+    rows: Vec<Row>,
+    /// Each row's size, as [`json_size`] counts its JSON and as [`kept_row_heap`]
+    /// estimates its memory, and their sums.
     sizes: Vec<(usize, usize)>,
     bytes: usize,
     heap: usize,
@@ -330,15 +330,11 @@ impl Held {
 
     fn extend(&mut self, rows: Vec<Value>) {
         for row in rows {
-            // The row's own `Value` sits in `rows`.
-            let size = (
-                json_size(&row),
-                heap_size(&row) + std::mem::size_of::<Value>(),
-            );
+            let size = (json_size(&row), kept_row_heap(&row));
             self.bytes += size.0;
             self.heap += size.1;
             self.sizes.push(size);
-            self.rows.push(row);
+            self.rows.push(Row::new(row));
         }
     }
 
@@ -394,54 +390,12 @@ impl Held {
         let Some(row) = row.filter(|row| !writing(row)) else {
             return false;
         };
-        let size = (
-            json_size(row),
-            heap_size(row) + std::mem::size_of::<Value>(),
-        );
+        let size = (json_size(row), kept_row_heap(row));
         let (bytes, heap) = std::mem::replace(&mut self.sizes[at], size);
         self.bytes = self.bytes - bytes + size.0;
         self.heap = self.heap - heap + size.1;
-        self.rows[at] = row.clone();
+        self.rows[at] = Row::new(row.clone());
         true
-    }
-}
-
-/// About how much memory `value` takes once parsed, beyond the `Value` itself, which its
-/// parent holds: each string's and array's allocation as the allocator rounds it, and
-/// each object's B-tree nodes (serde_json keeps an object as a `BTreeMap`, each of whose
-/// nodes has room for eleven entries however few it holds). A parsed message takes about
-/// 2.4 times its JSON's size, mostly in those nodes.
-fn heap_size(value: &Value) -> usize {
-    /// What an allocation of `bytes` takes: a header, rounded up to 16 bytes.
-    fn allocation(bytes: usize) -> usize {
-        if bytes == 0 {
-            0
-        } else {
-            (bytes + 8).next_multiple_of(16).max(32)
-        }
-    }
-    const VALUE: usize = std::mem::size_of::<Value>();
-    // A B-tree node: its parent link, two lengths, and eleven keys and values.
-    const NODE: usize = 16 + 11 * (std::mem::size_of::<String>() + VALUE);
-    match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
-        Value::String(text) => allocation(text.len()),
-        Value::Array(items) => {
-            allocation(items.len() * VALUE) + items.iter().map(heap_size).sum::<usize>()
-        }
-        Value::Object(fields) => {
-            // A tree of more than one node fills each about two thirds, with a node above.
-            let nodes = match fields.len() {
-                0 => 0,
-                1..=11 => 1,
-                many => many.div_ceil(8) + 1,
-            };
-            nodes * allocation(NODE)
-                + fields
-                    .iter()
-                    .map(|(key, value)| allocation(key.len()) + heap_size(value))
-                    .sum::<usize>()
-        }
     }
 }
 
@@ -468,7 +422,7 @@ fn json_size(value: &Value) -> usize {
 struct Transcripts {
     /// Each session's transcript, with when it was last kept.
     held: BTreeMap<String, (Held, u64)>,
-    /// The memory they take together, by [`heap_size`].
+    /// The memory they take together, by [`kept_row_heap`].
     heap: usize,
     clock: u64,
     per_session: usize,
@@ -654,7 +608,10 @@ impl Opencode2Host {
         Ok(self
             .finished_messages_after(native, None)
             .await?
-            .unwrap_or_default())
+            .unwrap_or_default()
+            .into_iter()
+            .map(Row::unwrap_or_clone)
+            .collect())
     }
 
     /// `native`'s finished messages after message `after`, oldest first (all of them when
@@ -672,7 +629,7 @@ impl Opencode2Host {
         &self,
         native: &str,
         after: Option<&str>,
-    ) -> Result<Option<Vec<Value>>, ReadError> {
+    ) -> Result<Option<Vec<Row>>, ReadError> {
         let reading = self.transcripts.lock().await.reading(native);
         let _reading = reading.lock().await;
         let (kept, epoch) = {
@@ -776,7 +733,7 @@ impl Opencode2Host {
         &self,
         native: &str,
         after: Option<&str>,
-    ) -> Result<Option<Vec<Value>>, ReadError> {
+    ) -> Result<Option<Vec<Row>>, ReadError> {
         let (held, _) = self.read_from_server(native, after).await?;
         Ok(crate::runner::store::harness_content::rows_after(
             &held.rows, after,
@@ -1201,7 +1158,7 @@ impl Host for Opencode2Host {
 
     /// OpenCode stores a marker first as `running` and fills in its text and checkpoint
     /// when it completes; one that failed is asked for again later.
-    fn written_markers(&self, rows: &[Value]) -> Vec<String> {
+    fn written_markers(&self, rows: &[Row]) -> Vec<String> {
         rows.iter()
             .filter(|row| row["type"] == "compaction" && row["status"] == "completed")
             .filter_map(|row| row["id"].as_str().map(str::to_owned))
@@ -1237,7 +1194,7 @@ impl Host for Opencode2Host {
         key: &str,
         session: &SessionId,
         after: Option<&str>,
-    ) -> Result<Option<Vec<Value>>, ReadError> {
+    ) -> Result<Option<Vec<Row>>, ReadError> {
         self.session(key)
             .filter(|attached| attached == session)
             .ok_or(ReadError::SessionGone)?;
@@ -1774,7 +1731,7 @@ mod tests {
     fn kept_transcripts_stay_within_their_budgets() {
         let one = row("msg_a00", &"x".repeat(80));
         let size = json_size(&one);
-        let heap = heap_size(&one) + std::mem::size_of::<Value>();
+        let heap = kept_row_heap(&one);
         let mut transcripts = Transcripts {
             per_session: size * 4,
             total: heap * 10,
@@ -1830,12 +1787,11 @@ mod tests {
         };
         let sums_hold = |held: &Held| {
             assert_eq!(held.sizes.len(), held.rows.len());
-            assert_eq!(held.bytes, held.rows.iter().map(json_size).sum::<usize>());
-            let heap: usize = held
-                .rows
-                .iter()
-                .map(|row| heap_size(row) + std::mem::size_of::<Value>())
-                .sum();
+            assert_eq!(
+                held.bytes,
+                held.rows.iter().map(|row| json_size(row)).sum::<usize>()
+            );
+            let heap: usize = held.rows.iter().map(|row| kept_row_heap(row)).sum();
             assert_eq!(held.heap, heap);
         };
         let idle = json!({"id": "msg_3", "type": "idle", "outcome": "done"});
@@ -1847,7 +1803,7 @@ mod tests {
             ids(&held),
             ["msg_0", "msg_1", "msg_2", "msg_3", "msg_4", "msg_5"]
         );
-        assert_eq!(held.rows[3], idle);
+        assert_eq!(*held.rows[3], idle);
         sums_hold(&held);
         // An undo removed the newest two; the survivor is the oldest of them and the next
         // turn's prompt follows it.
@@ -1869,7 +1825,7 @@ mod tests {
         // be; one not held needs nothing.
         let mut held = kept();
         assert!(held.rewrite("msg_1", Some(&row("msg_1", "a longer rewritten text"))));
-        assert_eq!(held.rows[1], row("msg_1", "a longer rewritten text"));
+        assert_eq!(*held.rows[1], row("msg_1", "a longer rewritten text"));
         sums_hold(&held);
         assert!(held.rewrite("msg_9", None));
         assert!(!held.rewrite("msg_2", None));
@@ -1909,7 +1865,7 @@ mod tests {
         host.passed("ses_a", Some("msg_3"), &[], Some(&rewritten))
             .await;
         assert_eq!(
-            host.transcripts.lock().await.held["ses_a"].0.rows[1],
+            *host.transcripts.lock().await.held["ses_a"].0.rows[1],
             row("msg_1", "rewritten")
         );
         // One that couldn't be read drops what is kept.
@@ -2047,7 +2003,7 @@ mod tests {
     }
 
     /// How much memory a kept transcript really takes, per byte of its JSON and against
-    /// [`heap_size`]'s estimate: a session's window, parsed as a page from the server is,
+    /// [`kept_row_heap`]'s estimate: a session's window, parsed as a page from the server is,
     /// held 16 times over, against the process's resident memory before and after. Two
     /// windows: a coding session's, and one of short messages, whose small objects weigh
     /// more against their text. Run alone (Linux, release mode, `--nocapture`): it starts

@@ -33,6 +33,7 @@ use serde_json::Value;
 
 use crate::neutral::views::WindowBase;
 use crate::neutral::Unreadable;
+use crate::runner::store::harness_content::Row;
 
 /// The most a session's kept window may take, by [`approximate_bytes`]: a larger window
 /// is mapped afresh at every request rather than kept.
@@ -123,8 +124,9 @@ pub fn tool_parts(entry: Option<&Entry>) -> impl Iterator<Item = (&str, &str)> {
 
 /// One message as it was mapped.
 struct Mapped {
-    /// The message as the host served it.
-    row: Value,
+    /// The message as the host served it, shared with the host's own copy when it keeps
+    /// one.
+    row: Row,
     inputs: Inputs,
     /// Its entry, numbered from one above `from`; `None` for a message that is no entry.
     entry: Option<Entry>,
@@ -192,6 +194,10 @@ pub struct MappedWindows {
     /// How many rows were mapped, for tests that check what is reused.
     #[cfg(test)]
     maps: std::sync::atomic::AtomicUsize,
+    /// How many kept rows were compared whole with a row read now, for tests that check
+    /// that a shared row is known by its pointer.
+    #[cfg(test)]
+    compares: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for MappedWindows {
@@ -210,6 +216,8 @@ impl MappedWindows {
             fresh: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             maps: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            compares: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -249,7 +257,7 @@ impl MappedWindows {
         &self,
         session_ref: &str,
         scope: &Scope,
-        rows: &[Value],
+        rows: &[Row],
         first_ordinal: u64,
         checkpoint: u64,
         inputs: impl Fn(&str, Option<&Entry>) -> InputsRef<'a>,
@@ -273,7 +281,7 @@ impl MappedWindows {
         &self,
         session_ref: &str,
         scope: &Scope,
-        rows: &[Value],
+        rows: &[Row],
         first_ordinal: u64,
         checkpoint: u64,
         inputs: impl Fn(&str, Option<&Entry>) -> InputsRef<'a>,
@@ -298,28 +306,43 @@ impl MappedWindows {
                 .zip(previous.as_ref())
                 .and_then(|(id, window)| window.by_mid.get(id))
                 .filter(|mapped| {
-                    mapped.row == *row
+                    // The same shared row is the same message, without comparing it
+                    // whole; a row read afresh is compared whole.
+                    (Row::ptr_eq(&mapped.row, row) || self.compared(&mapped.row, row))
                         && mapped
                             .inputs
                             .matches(&inputs(id.unwrap_or_default(), mapped.entry.as_ref()))
                 });
             let mapped = match kept {
-                // Kept, and numbered as it would be now.
-                Some(mapped) if mapped.from == next || numbered(mapped.entry.as_ref()) == 0 => {
+                // Kept, numbered as it would be now, and from the same shared row.
+                Some(mapped)
+                    if (mapped.from == next || numbered(mapped.entry.as_ref()) == 0)
+                        && Row::ptr_eq(&mapped.row, row) =>
+                {
                     mapped.clone()
                 }
-                // Kept, but its numbers start elsewhere now: numbered again, and its
-                // parts' sizes counted again, since a number is part of its part.
+                // Kept, but its numbers start elsewhere now, or the row was read afresh
+                // (the host's copy was dropped and read again). Numbered again when its
+                // numbers moved, with its parts' sizes counted again, since a number is
+                // part of its part; and it holds the row as read now, so the next read of
+                // the same copy finds it by pointer.
                 Some(mapped) => {
+                    let renumbered = mapped.from != next && numbered(mapped.entry.as_ref()) != 0;
                     let mut entry = mapped.entry.clone();
-                    number(next, entry.as_mut());
+                    if renumbered {
+                        number(next, entry.as_mut());
+                    }
                     Arc::new(Mapped {
-                        row: mapped.row.clone(),
+                        row: row.clone(),
                         inputs: mapped.inputs.clone(),
                         entry,
-                        from: next,
+                        from: if renumbered { next } else { mapped.from },
                         bytes: mapped.bytes,
-                        part_bytes: OnceLock::new(),
+                        part_bytes: if renumbered {
+                            OnceLock::new()
+                        } else {
+                            mapped.part_bytes.clone()
+                        },
                     })
                 }
                 None => {
@@ -398,6 +421,20 @@ impl MappedWindows {
                 kept.bytes -= window.bytes;
             }
         }
+    }
+
+    /// Whether kept row `kept` is the row `now` read now, compared whole.
+    fn compared(&self, kept: &Value, now: &Value) -> bool {
+        #[cfg(test)]
+        self.compares
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        kept == now
+    }
+
+    /// How many kept rows were compared whole since the module started.
+    #[cfg(test)]
+    pub fn compares(&self) -> usize {
+        self.compares.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// How many rows were mapped since the module started, kept or not.

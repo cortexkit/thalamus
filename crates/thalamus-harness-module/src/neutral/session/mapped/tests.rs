@@ -61,6 +61,11 @@ fn afresh(rows: &[Value], known: &Known) -> Vec<Entry> {
     entries
 }
 
+/// `rows` as the shared rows a host hands out.
+fn shared(rows: &[Value]) -> Vec<crate::runner::store::harness_content::Row> {
+    rows.iter().cloned().map(std::sync::Arc::new).collect()
+}
+
 /// The window's entries through `kept`, and how many rows were mapped.
 fn through(
     kept: &MappedWindows,
@@ -73,7 +78,7 @@ fn through(
         .entries(
             "s1",
             scope,
-            rows,
+            &shared(rows),
             8,
             20,
             |mid, entry| opencode2::inputs(mid, entry, known),
@@ -169,7 +174,7 @@ fn part_sizes_are_the_sizes_of_the_parts_as_numbered_now() {
             .entries_sized(
                 "s1",
                 &scope(),
-                rows,
+                &shared(rows),
                 8,
                 6,
                 |mid, entry| opencode2::inputs(mid, entry, &known),
@@ -243,7 +248,7 @@ fn kept_windows_stay_within_their_bounds() {
         kept.entries(
             session,
             &scope(),
-            &rows,
+            &shared(&rows),
             8,
             20,
             |mid, entry| opencode2::inputs(mid, entry, &known),
@@ -291,7 +296,7 @@ fn a_pi_call_is_mapped_again_when_its_result_arrives() {
             .entries(
                 "s1",
                 &scope(),
-                rows,
+                &shared(rows),
                 8,
                 20,
                 |mid, entry| pi::inputs(mid, entry, &known, &results),

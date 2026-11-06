@@ -16,6 +16,9 @@ struct Pair {
     afresh: Rig,
     system: String,
     tools: String,
+    /// How many kept rows the last step compared whole with the rows it read, rather than
+    /// knowing them by their shared pointer.
+    compared: usize,
 }
 
 impl Pair {
@@ -29,6 +32,7 @@ impl Pair {
             afresh,
             system,
             tools,
+            compared: 0,
         }
     }
 
@@ -52,8 +56,10 @@ impl Pair {
     /// many rows the session that keeps entries mapped for the step.
     async fn step(&mut self, label: &str) -> usize {
         let mapped = self.kept.compaction().sessions.mapped().maps();
+        let compared = self.kept.compaction().sessions.mapped().compares();
         let kept = self.kept.step(&self.system, &self.tools).await;
         let mapped = self.kept.compaction().sessions.mapped().maps() - mapped;
+        self.compared = self.kept.compaction().sessions.mapped().compares() - compared;
         let afresh = self.afresh.step(&self.system, &self.tools).await;
         assert_eq!(
             serde_json::to_string(&kept.plan).unwrap(),
@@ -248,6 +254,10 @@ async fn long_sessions_build_the_requests_built_afresh(shape: Shape) {
         pair.each(|rig| rig.prompt());
         for step in 0..3 {
             pair.step(&format!("turn {turn} step {step}")).await;
+            // Rows the host hands out again unchanged are known by their pointer.
+            if turn > 0 && step > 0 {
+                assert_eq!(pair.compared, 0, "turn {turn} step {step}");
+            }
             pair.each(|rig| rig.reply());
         }
         let label = |what: &str| format!("turn {turn}: {what}");

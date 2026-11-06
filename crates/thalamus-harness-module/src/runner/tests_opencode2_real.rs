@@ -4664,14 +4664,17 @@ async fn opencode2_turn_cost_by_turns_taken() {
 }
 
 /// Where two transcripts differ, briefly: their lengths and the first message that differs.
-fn first_difference(a: &[Value], b: &[Value]) -> String {
+fn first_difference(
+    a: &[crate::runner::store::harness_content::Row],
+    b: &[crate::runner::store::harness_content::Row],
+) -> String {
     let at = a.iter().zip(b).position(|(a, b)| a != b);
     format!(
         "{} vs {} messages, first differing at {at:?}: {} vs {}",
         a.len(),
         b.len(),
-        at.map_or(Value::Null, |at| a[at].clone()),
-        at.map_or(Value::Null, |at| b[at].clone())
+        at.map_or(Value::Null, |at| Value::clone(&a[at])),
+        at.map_or(Value::Null, |at| Value::clone(&b[at]))
     )
 }
 
