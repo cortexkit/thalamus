@@ -1,41 +1,84 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DELIVERY_KEY, createThalamus, setupWith, toolResult } from "../index.mjs";
-import { installRouting } from "../routing.mjs";
+import type {
+  HostContext,
+  PermissionEvaluation,
+  SessionContext,
+  SessionPrompt,
+  ToolCallEvent,
+  ToolResultPart,
+} from "../host.ts";
+import { DELIVERY_KEY, createThalamus, setupWith, toolResult } from "../index.ts";
+import type { RoutingAccessor } from "../routing.ts";
+import { installRouting } from "../routing.ts";
+import type { ModuleCall } from "../wire.ts";
+import { fake } from "./fakes.ts";
+import type { Recorded } from "./fakes.ts";
 
-// A stand-in module endpoint: answers each route from `routes`, recording every call.
-function module(routes) {
-  const calls = [];
+// A stand-in module endpoint: answers each route from `routes`, recording every call. A
+// route's answer is a value, or a function of the call's body.
+function module(routes: Record<string, unknown>) {
+  const calls: Recorded[] = [];
   return {
     calls,
-    async call(path, body) {
+    call: fake<ModuleCall>(async function call(path: string, body: Record<string, unknown>) {
       calls.push({ path, body });
       const answer = routes[path];
-      return typeof answer === "function" ? answer(body) : answer;
-    },
+      return typeof answer === "function" ? (answer as (body: Record<string, unknown>) => unknown)(body) : answer;
+    }),
   };
 }
 
+// A plan tool as the plugin registers it with OpenCode.
+type Registered = {
+  name: string;
+  description: string;
+  input: unknown;
+  options: { codemode: boolean };
+  execute(input: unknown, context: unknown): Promise<unknown>;
+};
+type Editor = { get(name: string): Registered | undefined; remove(name: string): void; add(tool: Registered): void };
+type Hook = (event: unknown) => unknown;
+type Layer = { callback: (editor: Editor) => void };
+// The stand-in context, with what the tests read back from it.
+type TestContext = HostContext & {
+  registered: Map<string, Registered>;
+  hooks: Map<string, Hook>;
+  readonly reloads: number;
+  rows: unknown[];
+};
+type LayeredContext = TestContext & {
+  layers: Set<Layer>;
+  fail(step: "transform" | "reload"): void;
+  offered(): Map<string, Registered>;
+  readonly transforms: number;
+};
+
+// A model request's `context` event and a prompt's `prompt` event, with only the fields
+// a test sets.
+const request = (event: object) => fake<SessionContext>(event);
+const prompted = (event: object) => fake<SessionPrompt>(event);
+
 // A stand-in for one folder's plugin context: its tool registry and its hooks.
-function context() {
-  const registered = new Map();
-  const hooks = new Map();
+function context(): TestContext {
+  const registered = new Map<string, Registered>();
+  const hooks = new Map<string, Hook>();
   let reloads = 0;
   const ctx = {
     registered,
     hooks,
     get reloads() { return reloads; },
-    rows: [],
+    rows: [] as unknown[],
     session: {
-      async hook(name, callback) { hooks.set(name, callback); return { dispose: async () => {} }; },
+      async hook(name: string, callback: Hook) { hooks.set(name, callback); return { dispose: async () => {} }; },
       async context() { return ctx.rows; },
     },
     permission: {
-      async hook(name, callback) { hooks.set(`permission.${name}`, callback); return { dispose: async () => {} }; },
+      async hook(name: string, callback: Hook) { hooks.set(`permission.${name}`, callback); return { dispose: async () => {} }; },
     },
     tool: {
-      async hook(name, callback) { hooks.set(`tool.${name}`, callback); return { dispose: async () => {} }; },
-      async transform(callback) {
+      async hook(name: string, callback: Hook) { hooks.set(`tool.${name}`, callback); return { dispose: async () => {} }; },
+      async transform(callback: (editor: Editor) => void) {
         callback({
           get: (name) => registered.get(name),
           remove: (name) => registered.delete(name),
@@ -46,7 +89,7 @@ function context() {
       async reload() { reloads += 1; },
     },
   };
-  return ctx;
+  return fake<TestContext>(ctx);
 }
 
 const schema = { type: "object", properties: { path: { type: "string" } } };
@@ -60,10 +103,10 @@ const plan = {
 test("a prompt registers the plan's tools once, top level", async () => {
   const ctx = context();
   const thalamus = createThalamus({ call: module({ "/oc2/surface": plan }).call });
-  const delivered = { sessionID: "ses_1", prompt: { text: "hi" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } };
+  const delivered = prompted({ sessionID: "ses_1", prompt: { text: "hi" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } });
   await thalamus.prompt(ctx, delivered);
   assert.ok(ctx.registered.has("board"));
-  assert.equal(ctx.registered.get("board").options.codemode, false);
+  assert.equal(ctx.registered.get("board")!.options.codemode, false);
   assert.equal(ctx.reloads, 1);
   await thalamus.prompt(ctx, delivered);
   assert.equal(ctx.reloads, 1);
@@ -73,42 +116,45 @@ test("a prompt registers the plan's tools once, top level", async () => {
 // the server applies, in the order they were added, whenever it builds its tool list,
 // until the registration is disposed. `fail(step)` makes the next `transform` or
 // `reload` throw once.
-function layered() {
+function layered(): LayeredContext {
   const ctx = context();
-  const layers = new Set();
-  const failing = new Set();
+  const layers = new Set<Layer>();
+  const failing = new Set<string>();
   let transforms = 0;
   let reloads = 0;
-  ctx.tool.transform = async (callback) => {
-    transforms += 1;
-    // OpenCode answers a moment later, so registrations started together overlap.
-    await new Promise((resolve) => setTimeout(resolve, 1));
-    if (failing.delete("transform")) throw new Error("transient transform failure");
-    const layer = { callback };
-    layers.add(layer);
-    return { layer, dispose: async () => { layers.delete(layer); } };
-  };
-  ctx.tool.reload = async () => {
-    reloads += 1;
-    if (failing.delete("reload")) throw new Error("transient reload failure");
-  };
-  ctx.layers = layers;
-  ctx.fail = (step) => failing.add(step);
+  Object.assign(ctx.tool, {
+    transform: async (callback: Layer["callback"]) => {
+      transforms += 1;
+      // OpenCode answers a moment later, so registrations started together overlap.
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      if (failing.delete("transform")) throw new Error("transient transform failure");
+      const layer = { callback };
+      layers.add(layer);
+      return { layer, dispose: async () => { layers.delete(layer); } };
+    },
+    reload: async () => {
+      reloads += 1;
+      if (failing.delete("reload")) throw new Error("transient reload failure");
+    },
+  });
+  const extra = ctx as LayeredContext;
+  extra.layers = layers;
+  extra.fail = (step) => failing.add(step);
   // The tools the server offers now, by name.
-  ctx.offered = () => {
-    const tools = new Map();
-    const editor = { get: (name) => tools.get(name), remove: (name) => tools.delete(name), add: (tool) => tools.set(tool.name, tool) };
+  extra.offered = () => {
+    const tools = new Map<string, Registered>();
+    const editor: Editor = { get: (name) => tools.get(name), remove: (name) => tools.delete(name), add: (tool) => tools.set(tool.name, tool) };
     for (const { callback } of layers) callback(editor);
     return tools;
   };
-  return Object.defineProperties(ctx, {
+  return Object.defineProperties(extra, {
     transforms: { get: () => transforms },
     reloads: { get: () => reloads },
   });
 }
 
 const delivered = (sessionID = "ses_1") =>
-  ({ sessionID, prompt: { text: "hi" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } });
+  prompted({ sessionID, prompt: { text: "hi" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } });
 
 test("a registration that failed is tried again by the next prompt, and its run's request goes on", async () => {
   const ctx = layered();
@@ -120,7 +166,7 @@ test("a registration that failed is tried again by the next prompt, and its run'
   assert.equal(ctx.transforms, 2, "the same tools are registered again");
   assert.equal(ctx.reloads, 1);
   assert.ok(ctx.offered().has("board"));
-  await thalamus.context(ctx, { sessionID: "ses_1", tools: Object.fromEntries(ctx.offered()) });
+  await thalamus.context(ctx, request({ sessionID: "ses_1", tools: Object.fromEntries(ctx.offered()) }));
 });
 
 test("a replacement that fails part way keeps the registration in effect until one is in place", async () => {
@@ -129,26 +175,26 @@ test("a replacement that fails part way keeps the registration in effect until o
   const thalamus = createThalamus({ call: module({ "/oc2/surface": () => surface }).call });
   await thalamus.prompt(ctx, delivered());
   const [first] = ctx.layers;
-  surface = { ...plan, tools: [{ ...plan.tools[0], description: "The new board." }] };
+  surface = { ...plan, tools: [{ ...plan.tools[0]!, description: "The new board." }] };
   ctx.fail("reload");
   await assert.rejects(thalamus.prompt(ctx, delivered()), /transient reload failure/);
-  assert.ok(ctx.layers.has(first), "the registration in effect was removed before its replacement was in place");
+  assert.ok(ctx.layers.has(first!), "the registration in effect was removed before its replacement was in place");
   await thalamus.prompt(ctx, delivered());
   assert.equal(ctx.transforms, 3, "the changed tool is registered again");
   assert.equal(ctx.layers.size, 1, "the replaced and the failed registrations are removed");
-  assert.ok(!ctx.layers.has(first));
-  assert.equal(ctx.offered().get("board").description, "The new board.");
+  assert.ok(!ctx.layers.has(first!));
+  assert.equal(ctx.offered().get("board")!.description, "The new board.");
   await thalamus.prompt(ctx, delivered());
   assert.equal(ctx.transforms, 3, "once in place, the same tools aren't registered again");
 });
 
 test("two sessions' prompts at once each leave the other's tools registered", async () => {
   const ctx = layered();
-  const surfaces = {
+  const surfaces: Record<string, unknown> = {
     ses_1: plan,
     ses_2: { ...plan, tools: [{ name: "wiki", description: "The wiki.", input_schema: schema }] },
   };
-  const thalamus = createThalamus({ call: module({ "/oc2/surface": (body) => surfaces[body.session_id] }).call });
+  const thalamus = createThalamus({ call: module({ "/oc2/surface": (body: Record<string, unknown>) => surfaces[body.session_id as string] }).call });
   await Promise.all([thalamus.prompt(ctx, delivered("ses_1")), thalamus.prompt(ctx, delivered("ses_2"))]);
   assert.deepEqual([...ctx.offered().keys()].sort(), ["board", "wiki"]);
   assert.equal(ctx.layers.size, 1);
@@ -156,11 +202,11 @@ test("two sessions' prompts at once each leave the other's tools registered", as
 
 test("each request carries exactly the plan's system text and its own tool definitions", async () => {
   const thalamus = createThalamus({ call: module({ "/oc2/surface": plan }).call });
-  const event = {
+  const event = request({
     sessionID: "ses_1",
     system: [{ type: "text", text: "OpenCode's own prompt" }],
     tools: { board: { description: "another session's board", input: {} }, execute: {}, shell: {} },
-  };
+  });
   await thalamus.context(context(), event);
   assert.deepEqual(event.system, [{ type: "text", text: plan.system_text }]);
   assert.deepEqual(event.tools, { board: { description: "The board.", input: schema } });
@@ -169,11 +215,11 @@ test("each request carries exactly the plan's system text and its own tool defin
 test("a plan without system text sends none, never OpenCode's own prompt", async () => {
   const bare = { ...plan, system_text: null };
   const thalamus = createThalamus({ call: module({ "/oc2/surface": bare }).call });
-  const event = {
+  const event = request({
     sessionID: "ses_1",
     system: [{ type: "text", text: "OpenCode's own prompt" }, { type: "text", text: "# Your Model" }],
     tools: { board: {} },
-  };
+  });
   await thalamus.context(context(), event);
   assert.deepEqual(event.system, []);
 });
@@ -181,7 +227,7 @@ test("a plan without system text sends none, never OpenCode's own prompt", async
 test("a request missing a plan tool is refused, and the tool is registered for the next", async () => {
   const ctx = context();
   const thalamus = createThalamus({ call: module({ "/oc2/surface": plan }).call });
-  await assert.rejects(thalamus.context(ctx, { sessionID: "ses_1", tools: { execute: {} } }),
+  await assert.rejects(thalamus.context(ctx, request({ sessionID: "ses_1", tools: { execute: {} } })),
     { code: "thalamus_plan_tools_unregistered" });
   assert.ok(ctx.registered.has("board"));
 });
@@ -189,7 +235,7 @@ test("a request missing a plan tool is refused, and the tool is registered for t
 test("a request the plugin refuses is reported to the module with its reason", async () => {
   const endpoint = module({ "/oc2/surface": plan, "/oc2/step/refused": {} });
   const thalamus = createThalamus({ call: endpoint.call });
-  await assert.rejects(thalamus.context(context(), { sessionID: "ses_1", tools: { execute: {} } }),
+  await assert.rejects(thalamus.context(context(), request({ sessionID: "ses_1", tools: { execute: {} } })),
     { code: "thalamus_plan_tools_unregistered" });
   assert.deepEqual(endpoint.calls.filter((c) => c.path === "/oc2/step/refused").map((c) => c.body),
     [{ session_id: "ses_1", reason: "thalamus_plan_tools_unregistered", detail: "thalamus_plan_tools_unregistered" }]);
@@ -200,20 +246,20 @@ test("a refusal the module made itself isn't reported back", async () => {
     "/oc2/surface": () => { throw Object.assign(new Error("x"), { code: "compaction_unavailable" }); },
   });
   const thalamus = createThalamus({ call: endpoint.call });
-  await assert.rejects(thalamus.context(context(), { sessionID: "ses_1", tools: {} }),
+  await assert.rejects(thalamus.context(context(), request({ sessionID: "ses_1", tools: {} })),
     { code: "compaction_unavailable" });
   assert.ok(!endpoint.calls.some((c) => c.path === "/oc2/step/refused"));
 });
 
 test("a session the module doesn't host is refused", async () => {
   const thalamus = createThalamus({ call: module({ "/oc2/surface": { managed: false } }).call });
-  await assert.rejects(thalamus.context(context(), { sessionID: "ses_x", tools: {} }),
+  await assert.rejects(thalamus.context(context(), request({ sessionID: "ses_x", tools: {} })),
     { code: "thalamus_session_not_hosted" });
 });
 
 test("only the plan's tools run", async () => {
   const thalamus = createThalamus({ call: module({ "/oc2/surface": plan }).call });
-  await thalamus.context(context(), { sessionID: "ses_1", tools: { board: {} } });
+  await thalamus.context(context(), request({ sessionID: "ses_1", tools: { board: {} } }));
   thalamus.gate({ sessionID: "ses_1", tool: "board" });
   assert.throws(() => thalamus.gate({ sessionID: "ses_1", tool: "shell" }), { code: "tool_not_selected" });
   assert.throws(() => thalamus.gate({ sessionID: "ses_2", tool: "board" }), { code: "tool_not_selected" });
@@ -225,7 +271,7 @@ test("an offered plan change is confirmed once applied", async () => {
     "/oc2/surface/confirm": { generation: 2 },
   });
   const thalamus = createThalamus({ call: endpoint.call });
-  await thalamus.context(context(), { sessionID: "ses_1", tools: { board: {} } });
+  await thalamus.context(context(), request({ sessionID: "ses_1", tools: { board: {} } }));
   assert.deepEqual(endpoint.calls.at(-1),
     { path: "/oc2/surface/confirm", body: { session_id: "ses_1", generation: 2, verified: true } });
 });
@@ -238,7 +284,7 @@ test("a plan change that can't be installed is reported, and a required one stop
     "/oc2/surface/confirm": { generation: 2, abort: "host_relaunch_failed" },
   });
   const thalamus = createThalamus({ call: endpoint.call });
-  await assert.rejects(thalamus.context(context(), { sessionID: "ses_1", tools: { execute: {} } }),
+  await assert.rejects(thalamus.context(context(), request({ sessionID: "ses_1", tools: { execute: {} } })),
     { code: "host_relaunch_failed" });
   assert.deepEqual(endpoint.calls.at(-1), {
     path: "/oc2/surface/confirm",
@@ -249,10 +295,10 @@ test("a plan change that can't be installed is reported, and a required one stop
 test("typed text passes the pre-user hooks; the runner's deliveries don't", async () => {
   const endpoint = module({ "/oc2/surface": plan, "/oc2/pre_user": { blocks: ["[12:00] hello"] } });
   const thalamus = createThalamus({ call: endpoint.call });
-  const typed = { sessionID: "ses_1", prompt: { text: "hello" } };
+  const typed = prompted({ sessionID: "ses_1", prompt: { text: "hello" } });
   await thalamus.prompt(context(), typed);
   assert.equal(typed.prompt.text, "[12:00] hello");
-  const delivered = { sessionID: "ses_1", prompt: { text: "hi" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } };
+  const delivered = prompted({ sessionID: "ses_1", prompt: { text: "hi" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } });
   await thalamus.prompt(context(), delivered);
   assert.equal(delivered.prompt.text, "hi");
   assert.equal(endpoint.calls.filter((call) => call.path === "/oc2/pre_user").length, 1);
@@ -262,7 +308,7 @@ test("a hook planned to refuse refuses the typed message", async () => {
   const thalamus = createThalamus({
     call: module({ "/oc2/surface": plan, "/oc2/pre_user": { refused: "pre_user_unavailable" } }).call,
   });
-  await assert.rejects(thalamus.prompt(context(), { sessionID: "ses_1", prompt: { text: "x" } }),
+  await assert.rejects(thalamus.prompt(context(), prompted({ sessionID: "ses_1", prompt: { text: "x" } })),
     { code: "pre_user_unavailable" });
 });
 
@@ -270,14 +316,14 @@ test("typed text is refused when the module can't be asked for its pre-user hook
   const timedOut = Object.assign(new Error("The operation timed out."), { name: "TimeoutError" });
   const refusedByHttp = Object.assign(new Error("module_http_502"), { code: "module_http_502" });
   for (const cause of [timedOut, refusedByHttp]) {
-    const errors = [];
+    const errors: unknown[] = [];
     const endpoint = module({ "/oc2/surface": plan, "/oc2/pre_user": () => { throw cause; } });
     const thalamus = createThalamus({ call: endpoint.call, onError: (error) => errors.push(error) });
-    await assert.rejects(thalamus.prompt(context(), { sessionID: "ses_1", prompt: { text: "typed" } }),
+    await assert.rejects(thalamus.prompt(context(), prompted({ sessionID: "ses_1", prompt: { text: "typed" } })),
       { code: "pre_user_unavailable" });
     assert.deepEqual(errors, [cause], "the transport failure is reported");
     // The runner's own deliveries passed the hooks when written, so they never ask.
-    const delivered = { sessionID: "ses_1", prompt: { text: "sent" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } };
+    const delivered = prompted({ sessionID: "ses_1", prompt: { text: "sent" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } });
     await thalamus.prompt(context(), delivered);
     assert.equal(endpoint.calls.filter((call) => call.path === "/oc2/pre_user").length, 1);
   }
@@ -287,8 +333,8 @@ test("a folder whose plugin can't reach the module refuses every request", async
   const ctx = context();
   await Promise.all(setupWith(ctx, () => { throw Object.assign(new Error("x"), { code: "invalid_launch_settings" }); }));
   for (const name of ["context", "prompt", "title", "generate"]) assert.ok(ctx.hooks.has(name), name);
-  assert.throws(() => ctx.hooks.get("context")({ sessionID: "ses_1", tools: {} }), { code: "invalid_launch_settings" });
-  assert.throws(() => ctx.hooks.get("tool.execute.before")({ sessionID: "ses_1", tool: "board" }),
+  assert.throws(() => ctx.hooks.get("context")!({ sessionID: "ses_1", tools: {} }), { code: "invalid_launch_settings" });
+  assert.throws(() => ctx.hooks.get("tool.execute.before")!({ sessionID: "ses_1", tool: "board" } satisfies ToolCallEvent),
     { code: "invalid_launch_settings" });
 });
 
@@ -301,13 +347,13 @@ test("a permission prompt is answered no, with a reason, never left waiting", as
     await Promise.all(setupWith(ctx, connect));
     const evaluate = ctx.hooks.get("permission.evaluate");
     assert.ok(evaluate, "no permission rule registered");
-    const asked = { sessionID: "ses_1", action: "doom_loop", resources: ["bash_watch"], effect: "ask" };
+    const asked = fake<PermissionEvaluation>({ sessionID: "ses_1", action: "doom_loop", resources: ["bash_watch"], effect: "ask" });
     evaluate(asked);
     assert.equal(asked.effect, "deny", `a prompt would wait unseen (module ${broken ? "unreachable" : "reachable"})`);
-    assert.match(asked.message, /doom_loop needs approval/);
+    assert.match(asked.message!, /doom_loop needs approval/);
     // A decision OpenCode already made stands.
     for (const effect of ["allow", "deny"]) {
-      const decided = { sessionID: "ses_1", action: "edit", resources: ["a"], effect };
+      const decided = fake<PermissionEvaluation>({ sessionID: "ses_1", action: "edit", resources: ["a"], effect });
       evaluate(decided);
       assert.equal(decided.effect, effect);
       assert.equal(decided.message, undefined);
@@ -342,7 +388,7 @@ test("a request carries the module's rides after their calls' results", async ()
   const endpoint = module({ "/oc2/surface": surface });
   const thalamus = createThalamus({ call: endpoint.call });
   const result = { type: "text", value: "file contents" };
-  const event = {
+  const event = request({
     sessionID: "ses_1",
     tools: { board: {} },
     messages: [
@@ -350,29 +396,31 @@ test("a request carries the module's rides after their calls' results", async ()
       { role: "assistant", content: [{ type: "tool-call", id: "call_1" }] },
       { role: "tool", content: [{ type: "tool-result", id: "call_1", result }] },
     ],
-  };
+  });
   await thalamus.context(ctx, event);
-  assert.deepEqual(event.messages[2].content[0].result, { type: "text", value: "file contents\n\nRemember to reduce." });
+  assert.deepEqual((event.messages[2]!.content[0] as ToolResultPart).result, { type: "text", value: "file contents\n\nRemember to reduce." });
   assert.deepEqual(result, { type: "text", value: "file contents" }, "OpenCode's own result object is never changed");
-  assert.equal(endpoint.calls.find((c) => c.path === "/oc2/surface").body.step, true);
+  assert.equal(endpoint.calls.find((c) => c.path === "/oc2/surface")!.body.step, true);
 });
 
 test("a request names its model, and the module's turn notes reach the routing accessor", async () => {
-  installRouting(async () => ({}));
+  installRouting(fake<ModuleCall>(async () => ({})));
   const notes = [{ after_tool_use_id: "toolu_1", text: "Reduce your context." }];
-  let answer = { ...plan, turn_notes: notes };
+  let answer: unknown = { ...plan, turn_notes: notes };
   const endpoint = module({ "/oc2/surface": () => answer });
   const thalamus = createThalamus({ call: endpoint.call });
-  const event = { sessionID: "ses_notes", tools: { board: {} }, model: { providerID: "anthropic", id: "claude-opus-5-5" },
+  const fields = { sessionID: "ses_notes", tools: { board: {} }, model: { providerID: "anthropic", id: "claude-opus-5-5" },
     messages: [{ role: "user", content: "go" }] };
+  const event = request(fields);
   await thalamus.context(context(), event);
-  assert.equal(endpoint.calls.find((c) => c.path === "/oc2/surface").body.model, "claude-opus-5-5");
-  const handle = globalThis[Symbol.for("cortexkit.routing")]("ses_notes");
+  assert.equal(endpoint.calls.find((c) => c.path === "/oc2/surface")!.body.model, "claude-opus-5-5");
+  const accessor = (globalThis as { [key: symbol]: unknown })[Symbol.for("cortexkit.routing")] as RoutingAccessor;
+  const handle = accessor("ses_notes")!;
   assert.deepEqual(handle.turn_notes(), notes);
   assert.equal(event.messages.length, 1, "a note is never a message the plugin adds");
   // The next request's answer lists the session's notes afresh: none, here.
   answer = plan;
-  await thalamus.context(context(), { ...event, tools: { board: {} } });
+  await thalamus.context(context(), request({ ...event, tools: { board: {} } }));
   assert.deepEqual(handle.turn_notes(), []);
 });
 
@@ -380,20 +428,20 @@ test("each rendered request reports its timing once, after the hook returns and 
   let clock = 1_000;
   const endpoint = module({
     // The module's answer takes 30 ms, a wait on the compaction provider included.
-    "/oc2/surface": (body) => { if (body.step) clock += 30; return { ...plan, view_version: 4 }; },
+    "/oc2/surface": (body: Record<string, unknown>) => { if (body.step) clock += 30; return { ...plan, view_version: 4 }; },
     // A report the module never answers.
     "/oc2/step/rendered": () => new Promise(() => {}),
     "/oc2/step/refused": {},
   });
   const thalamus = createThalamus({ call: endpoint.call, now: () => clock });
-  const event = { sessionID: "ses_1", tools: { board: {} }, messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "yes" }] };
+  const event = request({ sessionID: "ses_1", tools: { board: {} }, messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "yes" }] });
   await thalamus.context(context(), event);
   const reports = () => endpoint.calls.filter((c) => c.path === "/oc2/step/rendered").map((c) => c.body);
   assert.deepEqual(reports(), [], "the report goes out after the hook has returned");
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.deepEqual(reports(), [{ session_id: "ses_1", elapsed_ms: 30, wait_ms: 30, entries: 2, view_version: 4, cached: false }]);
   // A request the plugin refuses isn't a rendered request: it reports no timing.
-  await assert.rejects(thalamus.context(context(), { sessionID: "ses_1", tools: {} }));
+  await assert.rejects(thalamus.context(context(), request({ sessionID: "ses_1", tools: {} })));
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(reports().length, 1);
 });
@@ -410,8 +458,8 @@ test("a tool call still running in the module is asked for again until it settle
     "/oc2/tools/cancel": () => { stopped = true; return { accepted: true }; },
   });
   const thalamus = createThalamus({ call: endpoint.call });
-  await thalamus.prompt(ctx, { sessionID: "ses_1", prompt: { text: "hi" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } });
-  const board = ctx.registered.get("board");
+  await thalamus.prompt(ctx, prompted({ sessionID: "ses_1", prompt: { text: "hi" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } }));
+  const board = ctx.registered.get("board")!;
   const result = await board.execute({ path: "a" }, { sessionID: "ses_1", id: "call_1", messageID: "msg_1" });
   assert.deepEqual(JSON.stringify(result).includes("consented"), true);
   const asked = endpoint.calls.filter((c) => c.path.startsWith("/oc2/tools/"));
@@ -420,8 +468,7 @@ test("a tool call still running in the module is asked for again until it settle
   for (const c of asked) assert.equal(c.body.call_key, "msg_1/call_1");
 
   // A stop names the call by its key, which is how the module knows a running call.
-  const signal = new EventTarget();
-  signal.aborted = false;
+  const signal = Object.assign(new EventTarget(), { aborted: false });
   endpoint.calls.length = 0;
   // This call stays pending, each answer taking a moment as the module's would.
   let stopped = false;

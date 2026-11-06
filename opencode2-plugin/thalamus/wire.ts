@@ -1,0 +1,184 @@
+// The JSON the module and this plugin exchange over the module's plugin endpoint
+// (crates/thalamus-harness-module/src/opencode2/endpoint.rs, `Endpoint::request`). Each
+// route's body and answer is declared here, beside the Rust it mirrors, so a change on one
+// side shows which declaration to follow. Most answers are built with `json!` rather than
+// a serde type; for those the comment names the function that builds them.
+//
+// Every answer arrives over the network, so the plugin still checks each field it relies
+// on before using it: these types say what the module sends, not what has been verified.
+import type { StoredRow } from "./host.ts";
+
+// A session the module doesn't host gets `{managed: false}` from every route
+// (`Endpoint::exchange`), and a route the module refuses answers `{accepted: false,
+// reason}`.
+export type NotHosted = { managed: false };
+export type Refused = { accepted: false; reason: string };
+
+// One plan tool as the provider catalog defines it: the catalog's tool definition,
+// serialized as it is (runner/plan.rs, `tool_definitions`).
+export type PlanTool = {
+  name: string;
+  description?: string;
+  input_schema?: Record<string, unknown>;
+  // How long the module may hold a call before it answers (the provider's declared
+  // reply limit), and the argument a call names its own wait in.
+  reply?: {
+    max_ms?: number;
+    hold_argument?: { name: string; default_ms: number; grace_ms: number };
+  };
+};
+
+// `cortexkit_compaction_view::render::PlanItem` parts: one contract part a kept entry
+// keeps, with how the view renders it.
+export type PlanPart = {
+  id: string;
+  // The part's number, shown as a `§N§ ` prefix when `prefix` is set.
+  tag?: number | null;
+  prefix?: boolean;
+  // Fields the view replaces: `text`, `output`, `attachments` (the kept attachment
+  // positions), `delivered`, or `input.<name>`.
+  replace?: { field: string; value: string | string[] }[];
+  // The text a result with no text of its own is numbered on.
+  empty_result_label?: string;
+  // The sends the module delivered with this tool part's result, in delivery order.
+  rides?: Ride[];
+};
+
+// One send riding a tool result (`cortexkit_compaction_view` plan ride).
+export type Ride = {
+  index: number;
+  sender: string;
+  text: string;
+  text_bytes: number;
+  send_id?: string;
+  forms?: string[];
+};
+
+// `PlanItem::Entry`: a kept entry and its parts, in render order.
+export type PlanEntry = { item: "entry"; mid: string; ordinal?: number; parts: PlanPart[] };
+// `PlanItem::Insert`: a message the view inserts, such as a summary of what came before.
+export type PlanInsert = { item: "insert"; id: string; role: "user" | "assistant"; texts: string[] };
+export type PlanItem = PlanEntry | PlanInsert;
+
+// `neutral::plan::HostPlan`: the render plan a model request renders from.
+export type HostPlan = {
+  items: PlanItem[];
+  drop: Record<string, string[]>;
+  through?: string;
+  last_tag: number;
+};
+
+// `runner::request_rides::RidePlan`: the rides a session without a compaction plan still
+// renders after its tool results.
+export type RidePlan = { items: PlanItem[] };
+
+// `runner::turn_notes::TurnNote`: a note the auth plugin places after a tool call's
+// result.
+export type TurnNote = { after_tool_use_id: string; text: string };
+
+// POST /oc2/surface. A plain call answers the session's surface (`session_change::surface`
+// with `managed: true`); a model request's (`step: true`) adds its render plan, limits
+// and turn notes, or refuses the request.
+export type SurfaceBody = { session_id: string; step?: true; at_ms?: number; model?: string };
+export type Surface = {
+  managed: true;
+  // The step's refusal code, such as `compaction_unavailable` or `tool_result_unrecorded`.
+  refused?: string;
+  generation?: number;
+  system_text?: string | null;
+  tools?: PlanTool[];
+  // A plan change offered for install on this request, which the plugin confirms.
+  install?: boolean;
+  plan?: HostPlan;
+  view_version?: number;
+  ride_plan?: RidePlan;
+  // `limits.max_output_tokens` is the run's output cap (`Endpoint::step_limits`).
+  limits?: { max_output_tokens?: number | null; final_step?: boolean };
+  turn_notes?: TurnNote[];
+};
+
+// POST /oc2/surface/confirm (`Runner::confirm_surface`): the surface after the
+// confirmation. `abort` names why the run must stop before any model request, such as
+// `host_relaunch_failed`, when a required change wasn't installed.
+export type ConfirmBody = { session_id: string; generation: number | undefined; verified: boolean; reason?: string };
+export type ConfirmAnswer = { abort?: string };
+
+// POST /oc2/tools/execute, /oc2/tools/wait and /oc2/tools/cancel (head_tools.rs). The
+// call is keyed by `call_key` when OpenCode gives the assistant message id.
+export type ToolCallKey = { session_id: string | undefined; call_id: string | undefined; call_key: string | undefined };
+export type ToolExecuteBody = ToolCallKey & { tool: string; args: unknown };
+// `native_tools::Outcome`, tagged by `outcome`.
+export type ToolOutcome =
+  | { outcome: "completed"; result: unknown }
+  | { outcome: "provider_unavailable"; provider: string; message: string }
+  | { outcome: "provider_error"; code: string; message: string; detail: unknown }
+  | { outcome: "deadline_exceeded" }
+  | { outcome: "cancelled" }
+  | { outcome: "outcome_unknown"; code: string }
+  | { outcome: "session_scope_missing" };
+export type ToolReply = { pending?: boolean; accepted?: boolean; reason?: string; result?: ToolOutcome };
+
+// POST /oc2/pre_user (bridge::shim_v4, the pre-user route): the person's text through
+// the session's pre-user hooks.
+export type PreUserBody = { session_id: string; blocks: string[]; deadline_ms: number };
+export type PreUserAnswer = { managed?: boolean; blocks?: string[]; refused?: string };
+
+// POST /oc2/marker (`Runner::compaction_marker`): the marker the module asked OpenCode to
+// write, or `{}` when it asked for none.
+export type MarkerAnswer = {
+  id?: string;
+  summary?: string;
+  checkpoint?: { checkpoint: number; through: string; session: string };
+};
+
+// POST /oc2/rows (`Runner::compaction_rows_below`): the stored rows the view keeps below
+// compaction marker `marker`, as OpenCode's HTTP API served them to the module.
+export type RowsBody = { session_id: string; marker: string };
+
+// POST /oc2/step/refused: a model request the plugin refused, and why. Answers `{}`.
+export type StepRefusedBody = { session_id: string; reason: string; detail?: string };
+// POST /oc2/step/rendered (logging::step_render): how a model request's render went.
+export type StepRenderedBody = {
+  session_id: string;
+  elapsed_ms: number;
+  wait_ms: number;
+  entries: number;
+  view_version: number | null;
+  cached: boolean;
+};
+
+// POST /oc2/routing (`Runner::route_account`): an auth plugin's account question or
+// report, relayed for its session. `choice` is the routing relay's answer, or null.
+export type RoutingBody =
+  | { session_id: string; op: "account_for"; provider: unknown; model: unknown; hold_wait_max_s?: unknown }
+  | { session_id: string; op: "report"; sequence: number; report: unknown };
+export type RoutingChoice = {
+  account_id: string;
+  credential_id?: string;
+  hold?: { retry_after_ms: number };
+};
+export type RoutingAnswer = { choice?: RoutingChoice | null };
+
+// Each route's body and answer, so `ModuleCall` types both from the path.
+export type Routes = {
+  "/oc2/surface": { body: SurfaceBody; answer: Surface | NotHosted };
+  "/oc2/surface/confirm": { body: ConfirmBody; answer: ConfirmAnswer };
+  "/oc2/tools/execute": { body: ToolExecuteBody; answer: ToolReply };
+  "/oc2/tools/wait": { body: ToolCallKey; answer: ToolReply };
+  "/oc2/tools/cancel": { body: ToolCallKey; answer: ToolReply };
+  "/oc2/pre_user": { body: PreUserBody; answer: PreUserAnswer };
+  "/oc2/marker": { body: { session_id: string }; answer: MarkerAnswer };
+  "/oc2/rows": { body: RowsBody; answer: { rows?: StoredRow[] } };
+  "/oc2/step/refused": { body: StepRefusedBody; answer: unknown };
+  "/oc2/step/rendered": { body: StepRenderedBody; answer: unknown };
+  "/oc2/routing": { body: RoutingBody; answer: RoutingAnswer };
+};
+export type Route = keyof Routes;
+
+// Posts `body` to route `path` of the module's endpoint and answers its JSON reply,
+// giving up after `ms`.
+export type ModuleCall = <Path extends Route>(
+  path: Path,
+  body: Routes[Path]["body"],
+  ms?: number,
+) => Promise<Routes[Path]["answer"]>;
