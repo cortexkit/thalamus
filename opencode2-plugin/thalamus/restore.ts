@@ -186,6 +186,10 @@ export function restoreRow(row: StoredRow, model: ModelRef, media: Media = hostM
       providerExecuted: part.executed,
       providerMetadata: (part.executed === true ? sameProvider : reuse) ? providerMetadata(native) : undefined,
       result:
+        // A failed call's result is `{error, content}` beside `resultType: "error"`, which
+        // is not the `{type: "error", value: {error, content}}` OpenCode 2.2.3 builds for
+        // the same call: a known gap, kept because rows already rendered this way are in
+        // heads' cached requests (see render.ts `RestoredErrorResult`).
         state.status === "error"
           ? { error: state.error, content: toolContent }
           : single?.type === "text"

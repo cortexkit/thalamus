@@ -39,6 +39,15 @@ type ToolTextContent = Extract<Extract<ToolResultValue, { type: "content" }>["va
 
 // A failed call's result in the shape restore.ts gives rows it rebuilds below a
 // compaction marker: `{error, content}`, with no `type`.
+//
+// Known gap: OpenCode 2.2.3 builds its own failed results in another shape,
+// `{type: "error", value: {error, content}}` (to-llm-message.ts passes `{error, content}`
+// with `resultType: "error"` to `ToolResultPart.make`, whose `ToolResultValue.make` in
+// packages/ai/src/schema/messages.ts wraps it). That shape is the `type: "error"` member
+// of `ToolResultValue`, and the rendering below handles it as it always has: an output
+// replacement turns it into a text result, it takes no number prefix, and the sends
+// riding it are dropped. Handling it changes the bytes of requests heads have already
+// sent, so it waits for a new render-plan version rather than riding a type change.
 export type RestoredErrorResult = { readonly type?: undefined; readonly error: unknown; readonly content?: unknown };
 export type ResultValue = ToolResultValue | RestoredErrorResult;
 // restore.ts also marks a restored failed call's result part `resultType: "error"`.
@@ -209,13 +218,16 @@ export function trace(messages: readonly Message[], rows: readonly StoredRow[]):
   });
 }
 
-// Whether `result` is a failed call's result as restore.ts rebuilds it.
+// Whether `result` is a failed call's result as restore.ts rebuilds it. OpenCode's own
+// failed result (`{type: "error", value}`) is not one; see `RestoredErrorResult`.
 const isRestoredError = (result: ResultValue | undefined): result is RestoredErrorResult => "error" in (result ?? {});
 
 // A tool result with `instruction` applied: the replaced output, the kept attachments,
 // then the number prefix in front of the result text. The instruction is the tool part's
 // whole one, so a replaced input field (`input.<name>`) is applied to the call in the
-// assistant message instead, and is skipped here.
+// assistant message instead, and is skipped here. OpenCode's own failed result is the
+// known gap described at `RestoredErrorResult`: a replaced output makes it a text result,
+// and it takes no prefix.
 function renderResult(part: ResultPart, instruction: PlanPart): ResultPart {
   let result: ResultValue = part.result;
   for (const { field, value } of instruction.replace ?? []) {
@@ -293,7 +305,9 @@ function inserted(item: PlanInsert): Message {
 // A tool result with `text` after it: the text follows the result's own text, its error
 // text, or its content's last text item (a new text item when the content ends in
 // another kind, such as an image). A result of another shape can't carry it and is left
-// as it is.
+// as it is: a JSON result, and OpenCode's own failed result (`{type: "error", value}`),
+// the known gap described at `RestoredErrorResult`. Only restore.ts's `{error, content}`
+// carries error text here.
 function appendTo(result: ResultValue, text: string): ResultValue {
   if (result && "error" in result) return { ...result, error: String(result.error ?? "") + text };
   if (result?.type === "text") return { ...result, value: result.value + text };
