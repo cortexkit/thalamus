@@ -3623,7 +3623,6 @@ async fn real_opencode2_a_photo_below_a_marker_survives_a_server_restart() {
     );
     let accepted = provider_call("session.apply_view", json!({"view": view})).await;
     assert_eq!(accepted["answer"], "accepted", "{accepted}");
-    drop(provider_call);
 
     // This turn renders from the view, and the marker is written after it.
     let status = rig
