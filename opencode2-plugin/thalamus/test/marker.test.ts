@@ -69,7 +69,7 @@ test("an assistant row keeps provider state for its own model and pairs its tool
 });
 
 test("a failed tool call restores its result as OpenCode's error value", () => {
-  const row = {
+  const row = fake<StoredRow>({
     id: "msg_b",
     type: "assistant",
     model: { providerID: "anthropic", id: "claude-opus-5-5" },
@@ -78,7 +78,7 @@ test("a failed tool call restores its result as OpenCode's error value", () => {
         state: { status: "error", input: { command: "ls" }, error: "tool_not_selected",
           content: [{ type: "text", text: "partial" }] } },
     ],
-  };
+  });
   const [, tool] = restoreRow(row, model);
   // What OpenCode 2.2.3's `ToolResultPart.make` gives for the same call
   // (to-llm-message.ts `toolResult`, then messages.ts `ToolResultValue.make`).
