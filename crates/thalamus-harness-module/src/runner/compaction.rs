@@ -85,7 +85,10 @@ fn unavailable(message: impl Into<String>) -> Refusal {
 impl Runner {
     /// The session's provider, preset, model and the model's limits, or `None` when its
     /// plan names no compaction provider.
-    async fn compaction_facts(&self, session: &SessionRecord) -> Result<Option<Facts>, Refusal> {
+    pub(super) async fn compaction_facts(
+        &self,
+        session: &SessionRecord,
+    ) -> Result<Option<Facts>, Refusal> {
         let Some(item) = &session.compaction else {
             return Ok(None);
         };
@@ -294,7 +297,10 @@ impl Runner {
             .any(|((_, mapped), stored)| stored.is_some_and(|stored| stored != *mapped)))
     }
 
-    async fn whole_transcript(
+    /// Every message of the session, mapped and numbered from its first: what a read the
+    /// window can't answer, and that can't be answered from the entries it needs before
+    /// the window ([`before`]), is answered from.
+    pub(super) async fn whole_transcript(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -1268,11 +1274,13 @@ impl Runner {
             .flatten()
             .and_then(|view| crate::neutral::views::cut_through(&view).cloned());
         let window_started = std::time::Instant::now();
-        let (entries, window) = if reads {
-            self.compaction_entries_as(&session_ref, &session, Read::Window(cut.as_deref()))
+        // The window's messages are kept beside its entries: a read reaching back before
+        // the window takes what the cut's entry needs from them ([`before`]).
+        let (window_rows, entries, window) = if reads {
+            self.compaction_transcript_as(&session_ref, &session, Read::Window(cut.as_deref()))
                 .await?
         } else {
-            (Vec::new(), None)
+            (Vec::new(), Vec::new(), None)
         };
         let window_ms = crate::logging::elapsed_ms(window_started);
         let compaction = self
@@ -1296,15 +1304,68 @@ impl Runner {
         {
             return Ok(answer);
         }
-        // The window couldn't answer, so the whole transcript is read from the host: by
-        // far the slowest way to answer, so each one is logged with what it cost.
+        // The window couldn't answer. A read naming entries before the window is answered
+        // from just those entries, read from the host one by one ([`before`]), and the
+        // window's; each is logged with what it read.
+        let selection = crate::neutral::serve::selection(method, &params);
+        let mut reason = "only a read can name what it needs before the window";
+        if let Some(base) = window
+            .as_ref()
+            .filter(|_| method == cortexkit_role_compaction::ops::SESSION_ENTRIES)
+        {
+            let before_started = std::time::Instant::now();
+            let beside = before::Window {
+                entries: &entries,
+                rows: &window_rows,
+                base,
+            };
+            match self
+                .read_before_window(&session_ref, &session, &params, &beside)
+                .await
+            {
+                Ok(read) => {
+                    if let Some(answer) = compaction
+                        .sessions
+                        .serve(
+                            &session_ref,
+                            &facts,
+                            method,
+                            params.clone(),
+                            &read.entries,
+                            None,
+                        )
+                        .await
+                        .map_err(wire)?
+                    {
+                        tracing::info!(target: "compaction", session = %session_ref, method,
+                            select = selection.kind, named = selection.named,
+                            after_ordinal = selection.after_ordinal, limit = selection.limit,
+                            base_ordinal = base.ordinal, base_checkpoint = base.checkpoint,
+                            window_ms, before_ms = crate::logging::elapsed_ms(before_started),
+                            messages = read.messages,
+                            "a compaction call read only the messages it needs before the window");
+                        return Ok(answer);
+                    }
+                    reason = "the entries read before the window didn't answer it";
+                }
+                Err(why) => reason = why,
+            }
+        }
+        // Otherwise the whole transcript is read from the host: by far the slowest way to
+        // answer, so each one is logged with what it cost, what the call selected and why
+        // reading only that couldn't answer it.
+        drop(window_rows);
         let whole_started = std::time::Instant::now();
         let rows = self
             .host_rows(&session_ref, &session, None)
             .await?
             .unwrap_or_default();
         let entries = self.map_rows(&session_ref, &session, &rows, None).await?;
-        tracing::info!(target: "compaction", session = %session_ref, method, window_ms,
+        tracing::info!(target: "compaction", session = %session_ref, method,
+            select = selection.kind, named = selection.named,
+            after_ordinal = selection.after_ordinal, limit = selection.limit,
+            base_ordinal = window.as_ref().map(|base| base.ordinal),
+            base_checkpoint = window.as_ref().map(|base| base.checkpoint), reason, window_ms,
             whole_ms = crate::logging::elapsed_ms(whole_started), rows = rows.len(),
             "a compaction call read the whole transcript: the window couldn't answer it");
         compaction
@@ -1414,6 +1475,9 @@ mod notice_tests {
     }
 }
 
+mod before;
+#[cfg(test)]
+mod before_tests;
 #[cfg(test)]
 mod cost_tests;
 #[cfg(test)]

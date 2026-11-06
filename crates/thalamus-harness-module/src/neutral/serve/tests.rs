@@ -1,10 +1,10 @@
-use cortexkit_role_compaction::read::Entry;
+use cortexkit_role_compaction::read::{Detail, Entry, ReadRequest, Select};
 use cortexkit_role_compaction::setup::ModelRef;
 use cortexkit_role_compaction::view::{Edit, EditOp, View};
 use cortexkit_role_compaction::wire::codes;
 use serde_json::json;
 
-use super::{serve, Served};
+use super::{before_window, page_ends_within, selection, serve, Before, Selection, Served};
 use crate::neutral::setup::rules;
 use crate::neutral::store::Stored;
 use crate::neutral::views::WindowBase;
@@ -193,4 +193,118 @@ fn bad_requests_and_unknown_methods_are_refused_by_name() {
     )
     .unwrap_err();
     assert_eq!(unknown.code, codes::UNKNOWN_METHOD);
+}
+
+fn read_of(select: Select) -> ReadRequest {
+    ReadRequest::new(select, Detail::Full)
+}
+
+/// A read the window can't answer needs from before the cut only what the window lacks:
+/// the messages it doesn't hold, the numbers at or below the cut's checkpoint, or the
+/// entries from a page's first on.
+#[test]
+fn a_read_needs_from_before_the_window_only_what_the_window_lacks() {
+    let all = entries();
+    let window = &all[1..];
+    let base = WindowBase {
+        through: "u1".into(),
+        ordinal: 1,
+        checkpoint: all[0].parts[0].tag.unwrap(),
+    };
+    let mids = read_of(Select::Mids {
+        mids: vec!["u1".into(), "a1".into(), "u1".into(), "gone".into()],
+    });
+    assert_eq!(
+        before_window(&mids, window, &base),
+        Some(Before::Mids(vec!["u1".into(), "gone".into()]))
+    );
+    let tags = read_of(Select::Tags {
+        tags: vec![base.checkpoint + 1, base.checkpoint, base.checkpoint],
+    });
+    assert_eq!(
+        before_window(&tags, window, &base),
+        Some(Before::Tags(vec![base.checkpoint]))
+    );
+    let page = |after_ordinal, limit| {
+        read_of(Select::After {
+            after_ordinal,
+            limit,
+        })
+    };
+    assert_eq!(
+        before_window(&page(None, Some(3)), window, &base),
+        Some(Before::From(1))
+    );
+    assert_eq!(
+        before_window(&page(Some(0), None).with_max_bytes(10_000), window, &base),
+        Some(Before::From(1))
+    );
+    assert_eq!(
+        before_window(&page(None, None), window, &base),
+        Some(Before::From(1)),
+        "a read with nothing to stop at needs everything up to the cut"
+    );
+    assert_eq!(
+        before_window(&page(Some(base.ordinal - 1), None), window, &base),
+        Some(Before::From(base.ordinal)),
+        "a read of the cut's entry and the window after it needs that one entry"
+    );
+}
+
+/// A page is known once the entries read fill it before their last; until then, the
+/// entries after them could still join it.
+#[test]
+fn a_page_ends_within_the_entries_read_only_once_it_is_full_before_their_last() {
+    let all = entries();
+    let one = read_of(Select::After {
+        after_ordinal: None,
+        limit: Some(1),
+    });
+    assert!(page_ends_within(&one, &all));
+    assert!(
+        !page_ends_within(&one, &all[..1]),
+        "a page of one, with nothing read after it, may yet say where to continue"
+    );
+    let two = read_of(Select::After {
+        after_ordinal: None,
+        limit: Some(2),
+    });
+    assert!(!page_ends_within(&two, &all));
+}
+
+/// A log line names a call's selector and its size, never what it names.
+#[test]
+fn a_selection_names_the_selector_and_its_size() {
+    let read = |select: serde_json::Value| {
+        selection(
+            "session.entries",
+            &json!({"select": select, "detail": "full"}),
+        )
+    };
+    assert_eq!(
+        read(json!({"by": "mids", "mids": ["u1", "a1"]})),
+        Selection {
+            kind: "mids",
+            named: Some(2),
+            after_ordinal: None,
+            limit: None
+        }
+    );
+    assert_eq!(
+        read(json!({"by": "after", "after_ordinal": 4, "limit": 10})),
+        Selection {
+            kind: "after",
+            named: None,
+            after_ordinal: Some(4),
+            limit: Some(10)
+        }
+    );
+    let tags = serde_json::to_value(read_of(Select::Tags {
+        tags: vec![1, 2, 3],
+    }))
+    .unwrap();
+    assert_eq!(selection("session.entries", &tags).kind, "tags");
+    assert_eq!(selection("session.entries", &tags).named, Some(3));
+    assert_eq!(selection("session.apply_view", &json!({})).kind, "view");
+    assert_eq!(selection("session.entries", &json!({})).kind, "other");
 }

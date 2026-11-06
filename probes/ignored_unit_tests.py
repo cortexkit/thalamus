@@ -122,6 +122,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_display_rows_name_each_messages_sender",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reply_references_resolve_to_shown_outputs",
+    # The same server: a compaction provider's read of entries before its view's window
+    # (the message its cut names, a page from that message on, other named messages, or
+    # the numbers the runner showed the model for parts of those messages) is answered
+    # from those messages read one at a time, with the whole transcript's bytes.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_before_the_window_answer_as_the_whole_transcript",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_worker_rows_wait_for_astrocyte_then_go",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_slow_server_is_kept",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_model_switch_starts_no_run",
@@ -233,6 +238,10 @@ LOCAL_BENCHMARKS = {
     # 500-message window of OpenCode 2 and Pi rows on an in-memory host, in release mode
     # with --nocapture.
     "thalamus-harness-module runner::compaction::cost_tests::a_steps_compaction_time_split_by_phase_on_a_500_message_window",
+    # What a compaction provider's reads of entries before the window cost on a
+    # 6,000-message session of OpenCode 2 and Pi rows on an in-memory host, against the
+    # whole-transcript read each replaces, in release mode with --nocapture.
+    "thalamus-harness-module runner::compaction::before_tests::reads_before_the_window_on_a_6000_message_session",
 }
 
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic

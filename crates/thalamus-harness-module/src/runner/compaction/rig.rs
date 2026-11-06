@@ -3,7 +3,7 @@
 //! stores a coding session in, and the provider's views keep the newest of them.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -384,12 +384,134 @@ impl Rig {
             .write(&self.key, |tx| tx.put_session(&session, 1_000_000))
             .unwrap();
     }
+
+    /// Take the host's messages that are entries into the runner's index, each under the
+    /// ordinal the session's mapping gives it, as the runner's intake does for a real
+    /// host; messages already taken in are left as they are. Bodies stay with the host:
+    /// the index holds a stand-in body no compaction read uses. The first call moves the
+    /// session to a history line of its own, which then holds only these messages.
+    pub fn index(&self) {
+        use crate::runner::store::entries::{EntryInput, SourceCheckpoint};
+        const LINE: u64 = 100;
+        if self
+            .runner
+            .session(&self.key)
+            .unwrap()
+            .unwrap()
+            .lineage_generation
+            != LINE
+        {
+            let key = self.key.clone();
+            self.rewrite(|session| {
+                session.lineage_generation = LINE;
+                session.lineage = crate::runner::lineage::lineage_id(&key, LINE);
+            });
+        }
+        let rows = self.host.rows.lock().unwrap().clone();
+        let known = crate::neutral::Known::default();
+        let entries = match self.shape {
+            Shape::Opencode2 => crate::neutral::opencode2::entries(&rows, 1, &known),
+            Shape::Pi => crate::neutral::pi::entries(&rows, 1, &known),
+        }
+        .unwrap();
+        let lineage = self.runner.session(&self.key).unwrap().unwrap().lineage;
+        self.runner
+            .store
+            .write(&self.key, |tx| {
+                tx.create_lineage(&lineage)?;
+                let end = tx.entry_catalog(&lineage)?.end;
+                let new: Vec<_> = entries
+                    .iter()
+                    .filter(|entry| entry.ordinal >= end)
+                    .collect();
+                let raws: Vec<String> = new
+                    .iter()
+                    .map(|entry| {
+                        json!({"info": {"id": entry.mid, "role": "user",
+                            "time": {"created": entry.written_at}}, "parts": []})
+                        .to_string()
+                    })
+                    .collect();
+                let inputs: Vec<EntryInput<'_>> = new
+                    .iter()
+                    .zip(&raws)
+                    .map(|(entry, raw)| EntryInput {
+                        mid: &entry.mid,
+                        raw,
+                        written_at: entry.written_at,
+                        role: "user",
+                        parent_mid: None,
+                        origin: "host",
+                        host_semantic_digest: "rig",
+                        entry_digest: "rig",
+                        run_id: None,
+                        delivered_as: None,
+                        anchor_mid: None,
+                        tag_rendered: false,
+                    })
+                    .collect();
+                tx.append_entries(&lineage, &inputs, SourceCheckpoint::default())?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Record that module `sender`'s send delivered row `n`, a user message: the session
+    /// shows it as that module's notice.
+    pub fn deliver_notice(&self, sender: &str, n: usize) {
+        let delivery = format!("delivery_notice_{n}");
+        let receipt = json!({"state": {"state": "landed"},
+            "host_metadata": {"message_id": mid(n)}});
+        self._fixture
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO harness_delivery(id,session,state,receipt,caller_namespace,caller_id) \
+                     VALUES (?1,?2,'landed',?3,'rig',?1)",
+                    rusqlite::params![delivery, self.key, receipt.to_string()],
+                )
+                .map(drop)
+            })
+            .unwrap();
+        let session = self.runner.session(&self.key).unwrap().unwrap();
+        let send = json!({
+            "send_id": format!("notice_{n}"), "lineage": session.lineage, "fields": {},
+            "delivery": "prompt",
+            "ordered": {"modes": [], "sender": sender, "dedupe_key": null,
+                "expires_at_ms": null, "landed_as": null, "tool_result": null},
+            "run_id": "run", "delivery_id": delivery,
+            "state": "accepted", "first": false, "accepted_at": self.at_ms,
+        });
+        self.runner
+            .store
+            .write(&self.key, |tx| tx.put_send(&format!("notice_{n}"), &send))
+            .unwrap();
+    }
 }
 
-/// A host that renders compaction and lists the session's rows, oldest first.
+/// A host that renders compaction and lists the session's rows, oldest first, counting
+/// what each read takes from it.
 #[derive(Default)]
 pub(super) struct WindowHost {
     pub rows: Mutex<Vec<Value>>,
+    /// Reads of the whole transcript (listed from its first row).
+    pub whole_reads: AtomicUsize,
+    /// Rows every transcript read listed, together.
+    pub listed: AtomicUsize,
+    /// Messages read one at a time.
+    pub messages: AtomicUsize,
+}
+
+impl WindowHost {
+    /// What reads have taken so far: whole-transcript reads, rows listed and messages
+    /// read one at a time.
+    pub fn reads(&self) -> (usize, usize, usize) {
+        (
+            self.whole_reads.load(Ordering::Relaxed),
+            self.listed.load(Ordering::Relaxed),
+            self.messages.load(Ordering::Relaxed),
+        )
+    }
 }
 
 #[async_trait::async_trait]
@@ -403,10 +525,14 @@ impl crate::runner::host::Host for WindowHost {
         _session: &thalamus_harness::contract::SessionId,
         after: Option<&str>,
     ) -> Result<Option<Vec<Value>>, thalamus_harness::read_surface::ReadError> {
-        Ok(crate::runner::store::harness_content::rows_after(
-            &self.rows.lock().unwrap(),
-            after,
-        ))
+        let rows =
+            crate::runner::store::harness_content::rows_after(&self.rows.lock().unwrap(), after);
+        if after.is_none() {
+            self.whole_reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.listed
+            .fetch_add(rows.as_ref().map_or(0, Vec::len), Ordering::Relaxed);
+        Ok(rows)
     }
     async fn model_limits(
         &self,
@@ -449,10 +575,17 @@ impl crate::runner::host::Host for WindowHost {
         &self,
         _key: &str,
         _session: &thalamus_harness::contract::SessionId,
-        _mid: &str,
+        mid: &str,
     ) -> Result<Option<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
     {
-        unimplemented!("compaction lists the transcript instead")
+        self.messages.fetch_add(1, Ordering::Relaxed);
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == mid)
+            .map(|row| serde_json::value::to_raw_value(row).unwrap()))
     }
     async fn newest(
         &self,
