@@ -2190,7 +2190,10 @@ impl Runner {
                     deliveries.push(DeliveryId(send.delivery_id));
                 }
             }
-            if deliveries.is_empty() {
+            let latest_user = latest_users.get(&run.run_id).map(String::as_str);
+            // A run a person started on a head has no send and so no delivery; a host that
+            // tells a turn's end by the run's newest prompt is still asked about it.
+            if deliveries.is_empty() && latest_user.is_none() {
                 continue;
             }
             let ending = self
@@ -2201,7 +2204,7 @@ impl Runner {
                         &session.key,
                         &host.id,
                         &deliveries,
-                        latest_users.get(&run.run_id).map(String::as_str),
+                        latest_user,
                     ),
                 )
                 .await?;

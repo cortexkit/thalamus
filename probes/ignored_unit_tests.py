@@ -124,8 +124,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_replay_reads_tool_calls_by_page",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_refused_step_ends_its_run_without_a_model_call",
     # A turn OpenCode itself fails after a model step, with a send queued behind it, ends
-    # `error` with OpenCode's message within seconds, and the queued run completes.
+    # `error` with OpenCode's message within seconds, and the queued run completes; so
+    # does a person's turn on a head, which has no send behind it.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_turn_opencode_failed_ends_its_run_with_the_error",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_persons_turn_opencode_failed_ends_its_run_with_the_error",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_subscription_carries_typed_run_message_and_tool_events",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_survives_a_module_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_honours_run_limits",

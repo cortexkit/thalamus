@@ -4351,6 +4351,103 @@ async fn real_opencode2_a_turn_opencode_failed_ends_its_run_with_the_error() {
     rig.running.shutdown().await;
 }
 
+/// The same failure in a turn a person started on a head, by a prompt typed in an attached
+/// terminal: the run the head gives that turn has no send behind it, and it still ends
+/// `error` with OpenCode's message within seconds, not at the idle backstop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_persons_turn_opencode_failed_ends_its_run_with_the_error() {
+    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let hosts = crate::opencode::Hosts {
+        plugins: vec![repo.join("tests/fixtures/trailing-history-opencode2")],
+        ..Default::default()
+    };
+    let rig = Rig::start_hosting("real-opencode2-failed-person-turn", None, hosts).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    // Started as a head, which keeps the session id its owner chose, so OpenCode's API
+    // finds it under that id: only a head's rows can start a person's run.
+    let id = "ses_failed_person_turn";
+    let binding = rig.binding(id);
+    let head_plan = plan(&["aft", "prefrontal-core"]);
+    let started = rig
+        .call(
+            &binding,
+            "harness.host_start",
+            json!({"send_id": "start", "plan": head_plan, "model": model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    rig.call(
+        &binding,
+        "session.adopt",
+        json!({"send_id": "adopt", "plan": head_plan}),
+    )
+    .await;
+    // As a terminal does: the person's prompt goes in through OpenCode's own route.
+    let posted = std::time::Instant::now();
+    server_api(
+        &rig,
+        "POST",
+        &format!("/api/session/{id}/prompt"),
+        Some(&json!({"id": crate::opencode2::message_id(),
+            "text": "TOOL_TURN then REFUSE_AFTER_TOOL, typed by the person.",
+            "delivery": "queue"})),
+    );
+    let deadline = posted + std::time::Duration::from_secs(60);
+    let head = loop {
+        let head = rig.call(&binding, "session.head", json!({})).await;
+        let state = &head["last_run_state"]["state"];
+        if state.is_string() && state != "active" && state != "pending" {
+            break head;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the person's run never ended: {head}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    let ended_after = posted.elapsed();
+    eprintln!(
+        "failed person turn: {} / {} after {ended_after:?}",
+        head["last_run_state"], head["last_run_error"]
+    );
+    assert_eq!(head["last_run_state"]["state"], "error", "{head}");
+    assert_eq!(head["last_run_error"]["class"], "permanent", "{head}");
+    // The head names only the error's class; the run carries OpenCode's message.
+    let status = rig
+        .call(
+            &binding,
+            "run.status",
+            json!({"run_id": head["last_run_state"]["run_id"]}),
+        )
+        .await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert!(
+        status["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("the history ends on an assistant turn")),
+        "{status}"
+    );
+    // The tool call ran before the refused step: the turn failed after a model step.
+    assert!(
+        rig.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(module, body)| module == "aft" && body["name"] == "bash"),
+        "the person's turn never called its tool"
+    );
+    assert!(
+        ended_after < std::time::Duration::from_secs(30),
+        "the failed run took {ended_after:?} to end"
+    );
+    rig.running.shutdown().await;
+}
+
 /// The test process's CPU time, in microseconds: the module's work, since OpenCode and
 /// the stand-in model run in their own processes.
 fn process_cpu_us() -> u64 {
