@@ -107,6 +107,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sessions_each_get_their_own_plan_tools",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_renders_its_compaction_view",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_head_starts_without_a_turn_and_takes_its_first_send",
+    # A head moved in with a long history is adopted within a few seconds while its
+    # history is still being taken in, and the history then arrives whole and in order.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_adopt_answers_while_a_long_history_is_taken_in",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_plan_change_applies_at_the_next_run",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_the_pages_apps_read",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_run_endings",
