@@ -100,8 +100,9 @@ impl Vault {
         }
     }
 
-    /// The vault the module reaches over its subc connection, as `module_id`. The vault
-    /// decides which credentials that module may list and read.
+    /// The vault reached through the daemon whose connection file is `connection_file`,
+    /// as the module `module_id`. The vault decides which credentials that module may
+    /// list and read.
     pub fn claustrum(connection_file: std::path::PathBuf, module_id: &str) -> Self {
         Self::new(Arc::new(
             cortexkit_claustrum_client::ClaustrumCredentialResolver::new(
