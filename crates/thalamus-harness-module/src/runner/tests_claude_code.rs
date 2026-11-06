@@ -298,7 +298,10 @@ async fn a_rewritten_newest_message_keeps_what_came_before() {
 /// A host whose stored messages don't say how a step ended, and which reports the end
 /// of each turn itself: the test lands each delivery it was handed and says when the
 /// turns end, for every run (`ended`) or for the run whose newest prompt is a given
-/// message (`by_prompt`), and whether the host is busy.
+/// message (`by_prompt`), and whether the host is busy. With `local` set it answers from
+/// memory (`Host::turn_endings_local`), as OpenCode 2 does, else as a host whose answer
+/// needs I/O; each time it is asked, it notes which way and whether the session's lock
+/// was held then (`asked_how`, once `watching` names the runner and the session).
 struct ReportingHost {
     ledger: crate::management::SharedLedger,
     handed: std::sync::Mutex<Vec<thalamus_harness::contract::DeliveryId>>,
@@ -306,6 +309,10 @@ struct ReportingHost {
     by_prompt: std::sync::Mutex<BTreeMap<String, host::TurnEnding>>,
     busy: std::sync::atomic::AtomicBool,
     asked: std::sync::Mutex<Vec<Vec<thalamus_harness::contract::DeliveryId>>>,
+    local: std::sync::atomic::AtomicBool,
+    watching: std::sync::OnceLock<(std::sync::Weak<Runner>, String)>,
+    /// `(asked locally, the session's lock was held)`, one per question.
+    asked_how: std::sync::Mutex<Vec<(bool, bool)>>,
 }
 
 impl ReportingHost {
@@ -317,7 +324,29 @@ impl ReportingHost {
             by_prompt: std::sync::Mutex::new(BTreeMap::new()),
             busy: std::sync::atomic::AtomicBool::new(false),
             asked: std::sync::Mutex::new(Vec::new()),
+            local: std::sync::atomic::AtomicBool::new(false),
+            watching: std::sync::OnceLock::new(),
+            asked_how: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// The answer to a question about the run whose deliveries are `deliveries` and whose
+    /// newest prompt is `latest_user`, noting how it was asked.
+    fn answer(
+        &self,
+        local: bool,
+        deliveries: &[thalamus_harness::contract::DeliveryId],
+        latest_user: Option<&str>,
+    ) -> Option<host::TurnEnding> {
+        if let Some((runner, reference)) = self.watching.get() {
+            if let Some(runner) = runner.upgrade() {
+                let held = runner.try_lock(reference).is_none();
+                self.asked_how.lock().unwrap().push((local, held));
+            }
+        }
+        self.asked.lock().unwrap().push(deliveries.to_vec());
+        let reported = latest_user.and_then(|mid| self.by_prompt.lock().unwrap().get(mid).cloned());
+        reported.or_else(|| self.ended.lock().unwrap().clone())
     }
 }
 
@@ -332,6 +361,18 @@ impl host::Host for ReportingHost {
     fn reports_turn_endings(&self) -> bool {
         true
     }
+    fn turn_endings_local(&self) -> bool {
+        self.local.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn local_turn_ending(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        deliveries: &[thalamus_harness::contract::DeliveryId],
+        latest_user: Option<&str>,
+    ) -> Option<host::TurnEnding> {
+        self.answer(true, deliveries, latest_user)
+    }
     async fn turn_ending(
         &self,
         _key: &str,
@@ -339,9 +380,7 @@ impl host::Host for ReportingHost {
         deliveries: &[thalamus_harness::contract::DeliveryId],
         latest_user: Option<&str>,
     ) -> Option<host::TurnEnding> {
-        self.asked.lock().unwrap().push(deliveries.to_vec());
-        let reported = latest_user.and_then(|mid| self.by_prompt.lock().unwrap().get(mid).cloned());
-        reported.or_else(|| self.ended.lock().unwrap().clone())
+        self.answer(false, deliveries, latest_user)
     }
     async fn launch(
         &self,
@@ -793,4 +832,108 @@ async fn a_failed_turn_the_host_reports_beats_a_later_start_and_the_idle_backsto
     let status = call("run.status", json!({"run_id": fourth})).await;
     assert_eq!(status["state"], "error", "{status}");
     assert_eq!(status["error"]["provider_code"], "step_refused", "{status}");
+}
+
+/// A host that answers how a turn ended from memory (as OpenCode 2 does) is asked while
+/// the observation pass holds the session's lock: the pass doesn't release the lock for
+/// the question, so it makes no wait on the host and no recheck of the session for it. A
+/// host whose answer needs I/O (Claude Code) is still asked with the lock released: one
+/// wait more per active run. The answer from memory ends the run as the host reports.
+#[tokio::test]
+async fn a_host_answering_turn_endings_from_memory_is_asked_under_the_session_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let reporting = Arc::new(ReportingHost::new(ledger.clone()));
+    let runner = Runner::with_hosts(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger.clone(),
+        BTreeMap::from([(
+            crate::claude_code::HARNESS.into(),
+            reporting.clone() as Arc<dyn host::Host>,
+        )]),
+        None,
+    )
+    .unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut binding = tests::owner();
+    binding.identity =
+        subc_protocol::BindIdentity::new(crate::claude_code::HARNESS, "reporting-locally");
+    binding.set_folder(&project);
+    let reference = binding.session_ref().unwrap();
+    assert!(reporting
+        .watching
+        .set((Arc::downgrade(&runner), reference.clone()))
+        .is_ok());
+    let call = |method: &'static str, params: Value| {
+        let runner = runner.clone();
+        let binding = binding.clone();
+        async move {
+            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+            let reply = runner
+                .dispatch(&binding, &body)
+                .await
+                .unwrap_or_else(|refusal| panic!("{method}: {refusal:?}"));
+            serde_json::from_str::<Value>(&reply).unwrap()
+        }
+    };
+    call(
+        "session.send",
+        json!({"prompt": "first", "send_id": "first",
+            "model": {"provider": "anthropic", "model": "claude-haiku-5-5"}}),
+    )
+    .await;
+    let status = call("session.send_status", json!({"send_id": "first"})).await;
+    let run = status["run_id"].as_str().unwrap().to_owned();
+    start_reported_turn(&runner, &reporting, &reference, 0, "m-1", &run).await;
+    // A pass with nothing new first, so that the two passes measured below do the same
+    // work apart from how the host is asked.
+    runner.observe(&reference).await;
+    let mut waits = Vec::new();
+    for local in [true, false] {
+        reporting
+            .local
+            .store(local, std::sync::atomic::Ordering::SeqCst);
+        let before = super::io_phase::io_waits(&reference);
+        runner.observe(&reference).await;
+        waits.push(super::io_phase::io_waits(&reference) - before);
+        assert_eq!(
+            reported_run_state(&runner, &reference, &run).as_deref(),
+            Some("active")
+        );
+    }
+    assert_eq!(
+        waits[1],
+        waits[0] + 1,
+        "asking the host from memory must release the session's lock once less than asking \
+         it by I/O; releases (from memory, by I/O): {waits:?}"
+    );
+    let how = reporting.asked_how.lock().unwrap().clone();
+    assert!(how.len() >= 2, "{how:?}");
+    assert_eq!(
+        how[how.len() - 2..],
+        [(true, true), (false, false)],
+        "(asked from memory, the session's lock held) for the last two passes: {how:?}"
+    );
+    // The answer from memory ends the run.
+    reporting
+        .local
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    reporting.by_prompt.lock().unwrap().insert(
+        "m-1".into(),
+        host::TurnEnding::Failed(Box::new(cortexkit_role_llm_runner::run::RunError::new(
+            "permanent",
+            "the turn failed",
+            "unknown",
+        ))),
+    );
+    runner.observe(&reference).await;
+    let status = call("run.status", json!({"run_id": run})).await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(status["error"]["message"], "the turn failed", "{status}");
+    assert_eq!(
+        reporting.asked_how.lock().unwrap().last(),
+        Some(&(true, true))
+    );
 }

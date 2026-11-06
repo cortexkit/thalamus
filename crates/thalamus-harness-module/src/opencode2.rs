@@ -1295,9 +1295,14 @@ impl Host for Opencode2Host {
 
     /// A run whose newest prompt opened a turn OpenCode failed itself ended with that
     /// turn's error, as OpenCode 2 errors read everywhere ([`crate::runner::read::host_error`]).
-    /// Answered from what the driver's passes kept, without asking the server. `None`
-    /// for every other turn: its stored messages tell how it ended.
-    async fn turn_ending(
+    /// Answered from what the driver's passes kept, without asking the server, so the
+    /// runner asks it under the session's lock. `None` for every other turn: its stored
+    /// messages tell how it ended.
+    fn turn_endings_local(&self) -> bool {
+        true
+    }
+
+    fn local_turn_ending(
         &self,
         key: &str,
         session: &SessionId,
@@ -1315,6 +1320,17 @@ impl Host for Opencode2Host {
         Some(crate::runner::host::TurnEnding::Failed(Box::new(
             crate::runner::read::host_error(&crate::runner::read::opencode2_error(&turn.error)),
         )))
+    }
+
+    /// The same answer as [`Host::local_turn_ending`], for a caller that asks this way.
+    async fn turn_ending(
+        &self,
+        key: &str,
+        session: &SessionId,
+        deliveries: &[DeliveryId],
+        latest_user: Option<&str>,
+    ) -> Option<crate::runner::host::TurnEnding> {
+        self.local_turn_ending(key, session, deliveries, latest_user)
     }
 
     /// OpenCode 2 parks a handed prompt in the session's inbox, under the message id the
@@ -2039,10 +2055,12 @@ mod tests {
             },
         );
         let session = SessionId("ses_a".into());
+        // The answer comes from memory, so the runner asks it under the session's lock.
+        assert!(Host::turn_endings_local(&host));
         let ending = |latest: &'static str| {
             let host = &host;
             let session = session.clone();
-            async move { Host::turn_ending(host, "key", &session, &[], Some(latest)).await }
+            async move { Host::local_turn_ending(host, "key", &session, &[], Some(latest)) }
         };
         let error = json!({"type": "unknown", "message": "Cannot send this request"});
         host.turns_ended(
@@ -2060,6 +2078,12 @@ mod tests {
         assert_eq!(failed.provider_code, "unknown");
         // The runner may read a switch written during the turn as its newest prompt.
         assert!(ending("msg_switch").await.is_some());
+        // Asked the other way, the host answers the same.
+        assert!(
+            Host::turn_ending(&host, "key", &session, &[], Some("msg_prompt"))
+                .await
+                .is_some()
+        );
         assert_eq!(ending("msg_next").await, None);
         assert_eq!(
             Host::turn_ending(

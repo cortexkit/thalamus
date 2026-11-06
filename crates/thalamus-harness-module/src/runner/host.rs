@@ -172,6 +172,26 @@ pub trait Host: Send + Sync {
     ) -> Option<TurnEnding> {
         None
     }
+    /// Whether this host answers how a turn ended from what it keeps in memory, with no
+    /// I/O ([`Host::local_turn_ending`]). The runner then asks it while holding the
+    /// session's lock, with no wait on the host and nothing to check again afterwards. A
+    /// host whose answer needs I/O is asked through [`Host::turn_ending`] with the lock
+    /// released, which costs a lock round trip and a recheck of the session per run on
+    /// every observation pass.
+    fn turn_endings_local(&self) -> bool {
+        false
+    }
+    /// [`Host::turn_ending`]'s answer, from a host whose [`Host::turn_endings_local`] is
+    /// true. It must not block: the session's lock is held while it runs.
+    fn local_turn_ending(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _deliveries: &[DeliveryId],
+        _latest_user: Option<&str>,
+    ) -> Option<TurnEnding> {
+        None
+    }
     /// Bring the runner up to date with what the host stored for the session since its
     /// last look, before an operation reads or writes it: new messages, and messages a
     /// person removed. A host that reports every change itself as it happens needs nothing

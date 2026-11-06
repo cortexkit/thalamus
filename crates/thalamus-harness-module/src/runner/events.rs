@@ -2162,12 +2162,14 @@ impl Runner {
         // messages don't say how a step ended but which reports each turn's end itself
         // (`Host::turn_ending`). Asked with every delivery the run's sends handed over:
         // the send that started it and its steers, read from their records, since a send
-        // once delivered is no longer among the live ones. Asking waits on the host
-        // without the session's lock, while this pass already holds the events it is
-        // about to write, so the wait checks everything another pass could have written
-        // meanwhile (`session_io`, not the host-only check): another pass may have
-        // recorded the same delivery and started the same run, and this pass's copy must
-        // then be discarded, never written a second time.
+        // once delivered is no longer among the live ones. A host that answers from memory
+        // (`Host::turn_endings_local`) is asked here, under the session's lock, and nothing
+        // can change meanwhile. Any other host is waited on without the session's lock,
+        // while this pass already holds the events it is about to write, so the wait
+        // checks everything another pass could have written meanwhile (`session_io`, not
+        // the host-only check): another pass may have recorded the same delivery and
+        // started the same run, and this pass's copy must then be discarded, never
+        // written a second time.
         let mut host_endings = BTreeMap::new();
         // The host is looked up only when a run is active, as before this question was
         // asked, so a pass with no active run never needs the session's host.
@@ -2196,18 +2198,17 @@ impl Runner {
             if deliveries.is_empty() && latest_user.is_none() {
                 continue;
             }
-            let ending = self
-                .session_io(
+            let asked = self.host_for(&session)?.clone();
+            let ending = if asked.turn_endings_local() {
+                asked.local_turn_ending(&session.key, &host.id, &deliveries, latest_user)
+            } else {
+                self.session_io(
                     session_ref,
                     guard,
-                    self.host_for(&session)?.turn_ending(
-                        &session.key,
-                        &host.id,
-                        &deliveries,
-                        latest_user,
-                    ),
+                    asked.turn_ending(&session.key, &host.id, &deliveries, latest_user),
                 )
-                .await?;
+                .await?
+            };
             if let Some(ending) = ending {
                 host_endings.insert(run.run_id.clone(), ending);
             }
