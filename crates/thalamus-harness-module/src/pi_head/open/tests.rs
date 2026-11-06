@@ -96,6 +96,13 @@ pub(crate) struct Fixture {
 const TEST_LAUNCH: &str = "test-launch-token";
 const TEST_SESSION_FILE: &str = "/must-not-be-opened/pi.jsonl";
 pub(crate) fn fixture() -> Fixture {
+    fixture_with(|handle| Arc::new(handle))
+}
+/// [`fixture`], with the module reaching tool providers through what `serve` makes of the
+/// fake provider's handle, so a test can change what a provider answers.
+fn fixture_with(
+    serve: impl FnOnce(fakes::ProviderHandle) -> Arc<dyn crate::native_tools::Provider>,
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let host = Arc::new(PiHeadHost::new(ledger.clone()).unwrap());
@@ -112,7 +119,7 @@ pub(crate) fn fixture() -> Fixture {
         crate::high_water::test_handle(&store),
         ledger,
         host.clone(),
-        Some(Arc::new(fakes::ProviderHandle(provider.clone()))),
+        Some(serve(fakes::ProviderHandle(provider.clone()))),
     )
     .unwrap();
     let source = Arc::new(Source {
@@ -190,7 +197,7 @@ pub(crate) fn attached_to(endpoint: &Endpoint, session: &str) -> bool {
 }
 fn payload(session: &str) -> Value {
     json!({"protocol_version":4,"request_id":uuid::Uuid::new_v4(),"session_id":session,
-        "session_file":TEST_SESSION_FILE,"cwd":"/project","pi_version":"1.4.0",
+        "session_file":TEST_SESSION_FILE,"cwd":"/project","pi_version":"1.5.0",
         "launch":TEST_LAUNCH,
         "model":{"provider":"test","id":"pi-model","context_window":1000,"max_output_tokens":200}})
 }
@@ -639,7 +646,7 @@ use std::time::{Duration, Instant};
 /// endpoint and talking to a loopback stand-in for the model service
 /// (probes/pi/mock_provider.py). The test holds Pi's RPC pipe as the hosted-heads
 /// supervisor does for a Pi it starts, and gives Pi a launch token the same way.
-/// `PI_BIN` names the `pi` binary (1.3.0, 1.4.0 or 1.5.0).
+/// `PI_BIN` names the `pi` binary (Pi 1.5.0, the only release a head attaches from).
 struct RealPi {
     child: tokio::process::Child,
     mock: std::process::Child,
@@ -849,7 +856,7 @@ async fn start_real_pi_with(f: &Fixture, extra: &[std::ffi::OsString]) -> RealPi
 /// endpoint and a loopback stand-in for the model service (probes/pi/mock_provider.py).
 /// A person-started Pi attaches, gets the plan's system text and tools in place of its
 /// own, runs a plan tool through the module, and takes a message the module delivers.
-/// Set `PI_BIN` to the `pi` binary (1.3.0, 1.4.0 or 1.5.0).
+/// Set `PI_BIN` to the `pi` binary (Pi 1.5.0).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
@@ -1320,6 +1327,187 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     }
 }
 
+/// Tool providers as the fake serves them, except that the catalog entry of tool `tool`
+/// declares `schema` as its input schema. The fake gives every tool an empty schema, and
+/// a test of how a tool call's arguments are checked needs one with required arguments.
+struct WithSchema {
+    inner: fakes::ProviderHandle,
+    tool: &'static str,
+    schema: Value,
+}
+
+#[async_trait]
+impl crate::native_tools::Provider for WithSchema {
+    async fn modules(&self) -> Result<Vec<String>, crate::native_tools::Outcome> {
+        crate::native_tools::Provider::modules(&self.inner).await
+    }
+    async fn system_text_default_modules(
+        &self,
+    ) -> Result<Vec<String>, crate::native_tools::Outcome> {
+        crate::native_tools::Provider::system_text_default_modules(&self.inner).await
+    }
+    async fn open(
+        &self,
+        module_id: &str,
+        bind: Option<&subc_protocol::BindIdentity>,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<crate::native_tools::OpenedRoute, crate::native_tools::Outcome> {
+        let opened =
+            crate::native_tools::Provider::open(&self.inner, module_id, bind, scope).await?;
+        Ok(crate::native_tools::OpenedRoute {
+            route: Arc::new(SchemaRoute {
+                inner: opened.route,
+                tool: self.tool,
+                schema: self.schema.clone(),
+            }),
+            pushes: opened.pushes,
+        })
+    }
+}
+
+/// A route of [`WithSchema`]: every answer that lists tools gives `tool` its `schema`.
+struct SchemaRoute {
+    inner: Arc<dyn crate::native_tools::Route>,
+    tool: &'static str,
+    schema: Value,
+}
+
+#[async_trait]
+impl crate::native_tools::Route for SchemaRoute {
+    async fn request(
+        &self,
+        body: Value,
+        timeout: Duration,
+    ) -> Result<Value, crate::native_tools::Outcome> {
+        let mut answer = self.inner.request(body, timeout).await?;
+        if let Some(tools) = answer.get_mut("tools").and_then(Value::as_array_mut) {
+            for tool in tools.iter_mut().filter(|tool| tool["name"] == self.tool) {
+                tool["input_schema"] = self.schema.clone();
+            }
+        }
+        Ok(answer)
+    }
+    async fn close(&self) {
+        self.inner.close().await
+    }
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+}
+
+/// Prompts Pi with `message` over its RPC pipe and waits for the turn it starts to settle,
+/// with no extension error on the way.
+async fn rpc_turn(pi: &mut RealPi, message: &str) {
+    let mark = pi.events.len();
+    pi.rpc
+        .call(
+            json!({"type": "prompt", "message": message}),
+            crate::pi_hosted::rpc::COMMAND_DEADLINE,
+        )
+        .await
+        .unwrap();
+    let RealPi { rx, events, .. } = pi;
+    wait(events, rx, |e| e["type"] == "agent_settled", message, mark);
+    let errors: Vec<_> = events[mark..]
+        .iter()
+        .filter(|e| e["type"] == "extension_error")
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "extension errors in {message}: {errors:?}"
+    );
+}
+
+/// The text of the last tool result in the newest model request the stand-in model
+/// service captured: what the model read as that call's result.
+fn last_tool_result(port: u16) -> String {
+    let requests = captures(port);
+    let messages = requests.last().expect("Pi called the model")["body"]["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let content = messages
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "tool")
+        .unwrap_or_else(|| panic!("no tool result reached the model: {messages:?}"))["content"]
+        .clone();
+    match content {
+        Value::String(text) => text,
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
+        other => other.to_string(),
+    }
+}
+
+/// Real Pi validates a tool call against a coerced copy of its arguments and runs the
+/// tool on that copy: a `null` the model sends for a required string would reach the
+/// provider as the string "null". The extension checks a plan tool's arguments as the
+/// model wrote them first, as OpenCode 2 does. A call with `null` for the plan's `bash`
+/// tool's required `command` never reaches the provider, the model reads Pi's validation
+/// failure as the call's result, and the next turn runs as usual: its valid call reaches
+/// the provider with exactly the arguments the model wrote, the optional `timeout` it
+/// left out still absent.
+/// Set `PI_BIN` to the `pi` binary (Pi 1.5.0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_runs_plan_tools_only_on_the_arguments_the_model_wrote() {
+    let schema = json!({"type": "object", "required": ["command"], "properties": {
+        "command": {"type": "string"}, "timeout": {"type": "integer"}}});
+    let f = fixture_with(move |handle| {
+        Arc::new(WithSchema {
+            inner: handle,
+            tool: "bash",
+            schema,
+        })
+    });
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    let bash_calls = || -> Vec<Value> {
+        f.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(module, body)| module == "aft" && body["name"] == "bash")
+            .map(|(_, body)| body["arguments"].clone())
+            .collect()
+    };
+    let mut pi = start_real_pi(&f).await;
+
+    // The stand-in model calls `bash` with `{"command": null}`.
+    rpc_turn(&mut pi, "TOOL_TURN NULL_ARG").await;
+    assert_eq!(
+        bash_calls(),
+        Vec::<Value>::new(),
+        "the provider ran a call whose arguments Pi coerced"
+    );
+    let refused = last_tool_result(pi.port);
+    assert!(
+        refused.contains(
+            "Validation failed for tool \"bash\":\n  - command: expected string, got null\n\n\
+             Received arguments:\n{\n  \"command\": null\n}"
+        ),
+        "the model didn't read why its call failed: {refused}"
+    );
+
+    // The next turn's call is valid, and runs on exactly what the model wrote.
+    rpc_turn(&mut pi, "TOOL_TURN").await;
+    assert_eq!(
+        bash_calls(),
+        vec![json!({"command": "printf PROBE_TOOL"})],
+        "the provider didn't get the model's arguments as written"
+    );
+    let result = last_tool_result(pi.port);
+    assert!(
+        result.contains("PROBE_TOOL"),
+        "the provider's result didn't reach the model: {result}"
+    );
+}
 /// An auth plugin in Pi reaches routing through `/pi/routing`, bound to the attached
 /// session. With no run active there is nothing to admit an account for, so the answer
 /// is a null choice and routing is never asked: the plugin keeps its own choice.
