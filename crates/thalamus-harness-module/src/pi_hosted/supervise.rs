@@ -1,7 +1,10 @@
 //! Starting and keeping listed heads running. Each head has its own task, which starts
-//! its Pi with the Pi launcher (`thalamus_harness_pi::host::start_head`), drains Pi's
-//! stdout, starts Pi again after it exits, and stops it with the launcher's stop ladder
-//! when the head is removed or the module stops.
+//! its Pi with the Pi launcher (`thalamus_harness_pi::host::start_head`), hands Pi's
+//! stdio to the head's RPC pipe ([`PiRpc`]), and waits for the extension inside Pi to
+//! attach. A Pi whose attach is refused, or hasn't come within [`ATTACH_WITHIN`], is
+//! stopped: the launcher's stop ladder first closes Pi's stdin, which is Pi's orderly
+//! shutdown. The task starts Pi again after it exits, with a backoff, and stops it the
+//! same way when the head is removed or the module stops.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -9,13 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{json, Value};
-use thalamus_harness_pi::host::{self, HeadLaunch, PiStdin, PiStdio};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt};
+use serde_json::Value;
+use thalamus_harness_pi::host::{self, HeadLaunch, PiStdio};
 use tokio::sync::watch;
 
-use super::{folder, inventory, read_records, HeadRecord};
+use super::rpc::PiRpc;
+use super::{folder, inventory, read_records, HeadRecord, LAUNCH_ENV};
 use crate::config::HostedHeadsConfig;
+use crate::pi_head::{AttachState, PiHeadHost};
 
 /// How often a running module reads the list for heads added or removed.
 pub(crate) const POLL: Duration = Duration::from_secs(2);
@@ -23,12 +27,11 @@ pub(crate) const POLL: Duration = Duration::from_secs(2);
 pub(crate) const STABLE_RUN: Duration = Duration::from_secs(60);
 /// The longest wait before starting a head again.
 pub(crate) const MAX_RESTART_DELAY: Duration = Duration::from_secs(60);
+/// How long a started Pi has for its extension's attach. A Pi that hasn't attached by
+/// then runs with nothing in control of it, so it is stopped.
+pub(crate) const ATTACH_WITHIN: Duration = Duration::from_secs(30);
 /// The package entry in the person's Pi settings that names anthropic-auth.
 const AUTH_PACKAGE_SUFFIX: &str = "@cortexkit/pi-anthropic-auth";
-/// Pi's stdout records longer than this are read and dropped unparsed: the ones the
-/// module acts on (extension notices and questions) are short, and a long one is a
-/// message or tool output it has no use for.
-const MAX_RECORD_BYTES: usize = 256 * 1024;
 
 /// Everything a head's start resolves against.
 pub(crate) struct Settings {
@@ -43,6 +46,11 @@ pub(crate) struct Settings {
     /// the staging script placed for it; `None` for a build that names no commit.
     pub commit: Option<String>,
     pub poll: Duration,
+    /// The Pi host the heads' extensions attach to, which drives each Pi over its RPC
+    /// pipe once attached.
+    pub host: Arc<PiHeadHost>,
+    /// [`ATTACH_WITHIN`], shorter in tests.
+    pub attach_within: Duration,
 }
 
 /// The running supervisor; [`Hosted::shutdown`] stops every head it started.
@@ -93,8 +101,14 @@ pub(crate) fn commit_of(revision: &str, state: &str) -> Option<String> {
 
 /// Start the heads listed in `data`'s hosted-head folder, and keep them running until
 /// [`Hosted::shutdown`]. Only the thalamus-pi module runs hosted heads; without a
-/// `hosted_heads` section in its configuration none starts, which is logged once.
-pub fn start(data: PathBuf, discovery: PathBuf, config: Option<HostedHeadsConfig>) -> Hosted {
+/// `hosted_heads` section in its configuration none starts, which is logged once. Each
+/// head's extension attaches to `host`, which controls the head's Pi once it has.
+pub fn start(
+    data: PathBuf,
+    discovery: PathBuf,
+    config: Option<HostedHeadsConfig>,
+    host: Arc<PiHeadHost>,
+) -> Hosted {
     if crate::config::ModuleMode::running() != crate::config::ModuleMode::PiHeads {
         tracing::warn!(target: "pi_hosted", "hosted Pi heads run only in the thalamus-pi module; none is started");
         return Hosted::idle();
@@ -122,6 +136,8 @@ pub fn start(data: PathBuf, discovery: PathBuf, config: Option<HostedHeadsConfig
             env!("CK_THALAMUS_HARNESS_BUILD_TREE_STATE"),
         ),
         poll: POLL,
+        host,
+        attach_within: ATTACH_WITHIN,
     })
 }
 
@@ -211,9 +227,23 @@ pub(crate) fn anthropic_auth_package(home: &Path) -> Result<PathBuf, String> {
     Ok(package)
 }
 
+/// A new launch token: 32 bytes from the operating system's generator, as 64 lowercase
+/// hex characters. A token names one start of one head's Pi.
+fn launch_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Everything one start of `record` needs, resolved now: the extension placed for this
-/// build, anthropic-auth from the person's settings, and the environment.
-pub(crate) fn launch_for(record: &HeadRecord, settings: &Settings) -> Result<HeadLaunch, String> {
+/// build, anthropic-auth from the person's settings, and the environment, which gives
+/// Pi `token`, the launch token its extension attaches with.
+pub(crate) fn launch_for(
+    record: &HeadRecord,
+    settings: &Settings,
+    token: &str,
+) -> Result<HeadLaunch, String> {
     let commit = settings.commit.as_deref().ok_or(
         "this build names no commit (it isn't a clean build), so no extension folder belongs to it",
     )?;
@@ -236,6 +266,7 @@ pub(crate) fn launch_for(record: &HeadRecord, settings: &Settings) -> Result<Hea
             "THALAMUS_HEAD_DISCOVERY_FILE".into(),
             settings.discovery.clone().into(),
         ),
+        (LAUNCH_ENV.into(), token.into()),
         (
             "PI_ANTHROPIC_AUTH_FILE".into(),
             settings.home.join(".pi/agent/anthropic-auth.json").into(),
@@ -323,7 +354,55 @@ async fn supervise(settings: Arc<Settings>, mut stopped: watch::Receiver<bool>) 
     futures_util::future::join_all(running.into_values().map(Running::stop)).await;
 }
 
-/// One head's life: start, wait for its exit or a stop, start again after a backoff.
+/// How one run of a head's Pi ended, as its task saw it.
+enum RunEnd {
+    Exited(host::HostExit),
+    /// The head was removed or the module is stopping.
+    Stop,
+    /// The attach was refused, or didn't come in time, for this reason.
+    Unmanaged(String),
+}
+
+/// Waits for the first of Pi's exit, a stop, and an attach that is refused or doesn't
+/// come within `attach_within`. A refusal after the attach counts too.
+async fn watch_run(
+    exit: &mut host::ExitFuture,
+    stop: &mut watch::Receiver<bool>,
+    attach: &mut watch::Receiver<AttachState>,
+    attach_within: Duration,
+) -> RunEnd {
+    let deadline = tokio::time::Instant::now() + attach_within;
+    let mut attached = false;
+    let mut watching = true;
+    loop {
+        tokio::select! {
+            exit = &mut *exit => return RunEnd::Exited(exit),
+            _ = stop.changed() => return RunEnd::Stop,
+            _ = tokio::time::sleep_until(deadline), if !attached => {
+                return RunEnd::Unmanaged(format!(
+                    "its extension didn't attach within {} s",
+                    attach_within.as_secs()
+                ));
+            }
+            changed = attach.changed(), if watching => {
+                if changed.is_err() {
+                    watching = false;
+                    continue;
+                }
+                match attach.borrow_and_update().clone() {
+                    AttachState::Waiting => {}
+                    AttachState::Attached => attached = true,
+                    AttachState::Refused(reason) => {
+                        return RunEnd::Unmanaged(format!("the module refused its attach ({reason})"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One head's life: start, wait for its exit, a stop, or a failed attach, start again
+/// after a backoff.
 async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::Receiver<bool>) {
     let name = record.name.clone();
     let mut failures = 0u32;
@@ -331,7 +410,8 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
         if *stop.borrow() {
             return;
         }
-        let started = match launch_for(&record, &settings) {
+        let token = launch_token();
+        let started = match launch_for(&record, &settings, &token) {
             Ok(launch) => host::start_head(launch)
                 .await
                 .map_err(|error| error.to_string()),
@@ -349,11 +429,20 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 let PiStdio {
                     stdin,
                     stdout,
-                    exit,
+                    mut exit,
                 } = stdio;
-                let drain = tokio::spawn(drain(name.clone(), stdout, stdin));
-                tokio::select! {
-                    exit = exit => {
+                // Holds Pi's stdin from here on: only the stop ladder, or the end of this
+                // run once Pi is gone, closes it.
+                let rpc = PiRpc::spawn(name.clone(), stdout, stdin);
+                let mut attach =
+                    settings
+                        .host
+                        .host_pi(&token, record.session_file.clone(), rpc.clone());
+                let end =
+                    watch_run(&mut exit, &mut stop, &mut attach, settings.attach_within).await;
+                settings.host.release_pi(&token);
+                match end {
+                    RunEnd::Exited(exit) => {
                         tracing::warn!(
                             target: "pi_hosted",
                             head = %name,
@@ -368,10 +457,9 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                         if let Err(error) = pi.shutdown().await {
                             tracing::warn!(target: "pi_hosted", head = %name, pid, %error, "the exited Pi head's process group could not be cleaned up");
                         }
-                        drain.abort();
                         failures = failures_after(failures, began.elapsed());
                     }
-                    _ = stop.changed() => {
+                    RunEnd::Stop => {
                         match pi.shutdown().await {
                             Ok(report) => tracing::info!(
                                 target: "pi_hosted",
@@ -382,10 +470,24 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                                 signal = ?report.exit.and_then(|exit| exit.signal),
                                 "hosted Pi head stopped"
                             ),
-                            Err(error) => tracing::warn!(target: "pi_hosted", head = %name, pid, %error, "hosted Pi head did not stop"),
+                            Err(error) => {
+                                tracing::warn!(target: "pi_hosted", head = %name, pid, %error, "hosted Pi head did not stop")
+                            }
                         }
-                        drain.abort();
                         return;
+                    }
+                    RunEnd::Unmanaged(reason) => {
+                        // The stop ladder closes Pi's stdin first, Pi's orderly shutdown.
+                        let report = pi.shutdown().await;
+                        tracing::warn!(
+                            target: "pi_hosted",
+                            head = %name,
+                            pid,
+                            %reason,
+                            step = ?report.as_ref().ok().map(|report| report.step),
+                            "hosted Pi head stopped: nothing would control it"
+                        );
+                        failures = failures.saturating_add(1);
                     }
                 }
             }
@@ -397,92 +499,4 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
             _ = stop.changed() => return,
         }
     }
-}
-
-/// Reads one LF-terminated record into `line`, keeping at most `limit` bytes; the rest of
-/// a longer record is read and dropped so the pipe keeps draining. Answers `None` at end
-/// of file and otherwise whether the record fit.
-async fn next_record(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    line: &mut Vec<u8>,
-    limit: usize,
-) -> std::io::Result<Option<bool>> {
-    line.clear();
-    let mut fits = true;
-    loop {
-        let buffer = reader.fill_buf().await?;
-        if buffer.is_empty() {
-            return Ok((!line.is_empty() || !fits).then_some(fits));
-        }
-        let end = buffer.iter().position(|byte| *byte == b'\n');
-        let chunk = &buffer[..end.unwrap_or(buffer.len())];
-        let room = limit.saturating_sub(line.len());
-        if chunk.len() > room {
-            fits = false;
-        }
-        line.extend_from_slice(&chunk[..chunk.len().min(room)]);
-        let used = chunk.len() + usize::from(end.is_some());
-        reader.consume(used);
-        if end.is_some() {
-            return Ok(Some(fits));
-        }
-    }
-}
-
-/// Reads Pi's stdout for as long as Pi runs. Pi waits for its stdout to drain, so it
-/// must always be read. Extension notices and errors are logged with the head's name.
-/// An extension question (a choice, confirmation, text or editor) is answered as
-/// cancelled, since no person is there to answer it and Pi would otherwise wait for one.
-/// Holds Pi's stdin until the head's task ends this reader, so only the stop ladder, or
-/// the end of the task once Pi has exited, ever closes it.
-async fn drain(name: String, stdout: tokio::process::ChildStdout, mut stdin: PiStdin) {
-    let mut reader = tokio::io::BufReader::new(stdout);
-    let mut line = Vec::new();
-    while let Ok(Some(fits)) = next_record(&mut reader, &mut line, MAX_RECORD_BYTES).await {
-        if !fits {
-            continue;
-        }
-        let Ok(event) = serde_json::from_slice::<Value>(&line) else {
-            continue;
-        };
-        match (event["type"].as_str(), event["method"].as_str()) {
-            (Some("extension_ui_request"), Some("notify")) => {
-                let message = event["message"].as_str().unwrap_or_default();
-                if event["notifyType"] == "info" {
-                    tracing::info!(target: "pi_hosted", head = %name, %message, "hosted Pi head notice");
-                } else {
-                    tracing::warn!(target: "pi_hosted", head = %name, %message, kind = ?event["notifyType"].as_str(), "hosted Pi head notice");
-                }
-            }
-            (
-                Some("extension_ui_request"),
-                Some(method @ ("select" | "confirm" | "input" | "editor")),
-            ) => {
-                tracing::warn!(target: "pi_hosted", head = %name, method, title = ?event["title"].as_str(), "an extension asked the hosted Pi head a question; answered cancelled");
-                let mut answer =
-                    json!({"type": "extension_ui_response", "id": event["id"], "cancelled": true})
-                        .to_string();
-                answer.push('\n');
-                if stdin.write_all(answer.as_bytes()).await.is_err() || stdin.flush().await.is_err()
-                {
-                    break;
-                }
-            }
-            (Some("extension_error"), _) => {
-                tracing::warn!(
-                    target: "pi_hosted",
-                    head = %name,
-                    extension = ?event["extensionPath"].as_str(),
-                    event = ?event["event"].as_str(),
-                    error = ?event["error"].as_str(),
-                    "hosted Pi head extension error"
-                );
-            }
-            _ => {}
-        }
-    }
-    // Stdout ending doesn't decide anything: closing stdin would ask Pi to stop, and that
-    // is for the head's task to do. The task ends this reader once Pi's exit is observed.
-    let _stdin = stdin;
-    std::future::pending::<()>().await;
 }

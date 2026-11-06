@@ -20,7 +20,7 @@ function connector({ claim = "handed", opened = {}, toolReply, eventsDelayMs = 0
       if (waiter) waiter(reply); else replies.push(reply);
     },
     connection: {
-      open: async () => ({ lineage: "line", first_ordinal: 0, seq: 0, ...opened }),
+      open: async () => ({ lineage: "line", first_ordinal: 0, seq: 0, run_control: "rpc", ...opened }),
       tool: async (payload, deadline) => { calls.tool.push({ payload, deadline }); return toolReply(payload); },
       cancelTool: async () => ({}),
       batch: async (request) => {
@@ -37,6 +37,8 @@ function connector({ claim = "handed", opened = {}, toolReply, eventsDelayMs = 0
       watch: () => replies.length ? Promise.resolve(replies.shift()) : new Promise((resolve) => waiters.push(resolve)),
       claim: async (payload) => { calls.claim.push(payload.id); return { claim }; },
       landed: async (payload) => { calls.landed.push(payload); return {}; },
+      // No longer called: whether Pi runs a turn is the module's to read over Pi's RPC
+      // pipe. Kept so a report would show up here rather than as a missing method.
       state: async (payload) => { calls.state.push(payload.state); return {}; },
       events: async (payload) => {
         await new Promise((resolve) => setTimeout(resolve, eventsDelayMs));
@@ -66,30 +68,31 @@ async function managedPi(t, { module = connector(), loadHelpers = async () => he
   const notices = [];
   const registered = [];
   let active = null;
+  let shutdowns = 0;
   Object.assign(host.pi, { getSettings: () => ({ compaction: { enabled: false }, cacheWarming: "off" }),
     getAllTools: () => [], getCommands: () => [],
     registerTool: (tool) => registered.push(tool), setActiveTools: (names) => { active = names; } });
   Object.assign(host.ctx, { cwd: "/project", model: { provider: "test", id: "model", api: "test", contextWindow: 100_000, maxTokens: 8_000 },
-    ui: { notify: (message, level) => notices.push({ message, level }) } });
+    ui: { notify: (message, level) => notices.push({ message, level }) }, shutdown: () => { shutdowns++; } });
   host.manager.getSessionFile = () => "/project/session.jsonl";
   host.manager.sessionID = SESSION;
   const errors = [];
   registerManagedHead(host.pi, { loadHelpers, onError: (error) => errors.push(error), retryMs: 5,
-    headOptions: { readVersion: async () => "1.4.0", connect: () => module.connection } });
+    headOptions: { launch: "ab".repeat(32), readVersion: async () => "1.4.0", connect: () => module.connection } });
   await host.pi.emit("session_start", {}, host.ctx);
   t.after(() => host.pi.emit("session_shutdown", {}, host.ctx));
-  return { ...host, module, notices, errors, registered, get active() { return active; } };
+  return { ...host, module, notices, errors, registered, get active() { return active; }, get shutdowns() { return shutdowns; } };
 }
 
-test("a person's turn reaches the module and Pi's loop state is reported in order", async (t) => {
+test("a turn's entries reach the module, and its run state is left to Pi's RPC pipe", async (t) => {
   const pi = await managedPi(t);
   pi.start("hello");
   await pi.idle();
   await until(() => pi.module.calls.batch.flatMap((batch) => batch.messages).length >= 2, "both entries batched");
   const reported = pi.module.calls.batch.flatMap((batch) => batch.messages).map((envelope) => envelope.message.id);
   assert.deepEqual(reported, ["entry-1", "entry-2"]);
-  await until(() => pi.module.calls.state.length === 2, "both loop states");
-  assert.deepEqual(pi.module.calls.state, ["busy", "idle"]);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(pi.module.calls.state, [], "the extension reported Pi's loop state");
   assert.deepEqual(pi.errors, []);
 });
 
@@ -168,10 +171,12 @@ test("the plan's tools run in the module and its system text replaces Pi's promp
   await assert.rejects(search.execute("call-2", {}, undefined, undefined, pi.ctx), /no_results/);
 });
 
-test("a session whose Pi helpers can't load stays unmanaged", async (t) => {
+test("a session whose Pi helpers can't load hands nothing over, and Pi is asked to shut down", async (t) => {
   const pi = await managedPi(t, { loadHelpers: async () => { throw new Error("pi_host_package_unresolved"); } });
   assert.equal(pi.notices.length, 1);
-  assert.match(pi.notices[0].message, /running unmanaged/);
+  assert.match(pi.notices[0].message, /helpers could not be loaded; Pi shuts down/);
+  assert.equal(pi.notices[0].level, "error");
+  assert.equal(pi.shutdowns, 1);
   pi.start("hello");
   await pi.idle();
   await new Promise((resolve) => setTimeout(resolve, 20));

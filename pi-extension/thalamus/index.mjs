@@ -3,13 +3,14 @@ import { takeLaunchSettings } from "./launch.mjs";
 import { registerLifecycle } from "./lifecycle.mjs";
 import { registerManagedHead } from "./head/compose.mjs";
 
-// A person-started Pi has no launch descriptor. Any launch variables still select
-// the managed path, where malformed settings keep the existing bridge fences.
-// `compose` passes test seams to the head composition, such as its renderer loader.
+// A Pi head, which the Pi heads module starts, has no launch descriptor. Any launch
+// variables still select the managed path, where malformed settings keep the existing
+// bridge fences. `compose` passes test seams to the head composition, such as its
+// renderer loader.
 export default function thalamus(pi, { env = process.env, headOptions, compose = {} } = {}) {
   const launched = Object.keys(env).some((key) => key.startsWith("THALAMUS_BRIDGE_")
     || key === "THALAMUS_PI_VERSION" || key === "THALAMUS_PI_LIFECYCLE_GENERATION");
-  if (!launched) return registerManagedHead(pi, { ...compose, headOptions });
+  if (!launched) return registerManagedHead(pi, { ...compose, headOptions: { env, ...headOptions } });
   const { settings } = takeLaunchSettings(env);
   if (settings?.lifecycle) {
     registerLifecycle(pi, settings);

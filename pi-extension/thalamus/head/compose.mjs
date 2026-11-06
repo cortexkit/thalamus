@@ -7,10 +7,11 @@ import { installRouting } from "./routing.mjs";
 import { createStep, loadPiHelpers } from "./step.mjs";
 import { registerPlanTools } from "./tools.mjs";
 
-// Composes the head-mode adapters for a person-started Pi: attach, the window with
-// its step renderer and deliveries, the module's watch, compaction markers, and Pi's
-// loop state. Each adapter acts only on sessions the bootstrap attached; every other
-// session is untouched.
+// Composes the head-mode adapters for a Pi the Pi heads module started: attach, the
+// window with its step renderer and deliveries, the module's watch, compaction markers,
+// and the plan's tools and system text. Whether Pi runs a turn, stopping a turn and the
+// model a run uses are the module's, over Pi's RPC pipe. Each adapter acts only on
+// sessions the bootstrap attached; every other session is untouched.
 //
 // A session counts as attached here only once Pi's own entry conversion has loaded too,
 // so no hook can hand a model request to a window that cannot render the module's plan.
@@ -37,7 +38,6 @@ export function registerManagedHead(pi, {
   const helpers = new Map();
   const windows = new Map();
   const markers = new Map();
-  const states = new Map();
   const managed = {
     session(id) {
       return helpers.has(id) ? head.session(id) : undefined;
@@ -54,7 +54,10 @@ export function registerManagedHead(pi, {
       helpers.set(id, await loadHelpers());
     } catch (error) {
       onError(error);
-      ctx.ui.notify("Thalamus did not attach; Pi is running unmanaged. Pi's own helpers could not be loaded.", "warning");
+      // The module has attached the session and controls its Pi, but this Pi couldn't
+      // render a request, so it is asked to shut down and the module starts it again.
+      ctx.ui.notify("Thalamus could not finish attaching this Pi: Pi's own helpers could not be loaded; Pi shuts down.", "error");
+      ctx.shutdown();
     }
   });
 
@@ -83,7 +86,6 @@ export function registerManagedHead(pi, {
       },
       handoff: async ({ id }) => (await connection.claim({ id })).claim,
       confirmPush: ({ id, entry_id }) => connection.landed({ id, entry_id }),
-      confirmInterrupt: ({ id }) => connection.claim({ id }),
     });
     windows.set(sessionID, window);
     markers.set(sessionID, marker);
@@ -143,24 +145,11 @@ export function registerManagedHead(pi, {
   // OpenCode bridge plugin exposes.
   installRouting({ session: (id) => managed.session(id) });
 
-  // Pi has no status API the module can read, so the extension reports when its
-  // loop starts and settles. Reports for one session go out in order.
-  function report(ctx, state) {
-    const id = ctx.sessionManager.getSessionId();
-    const session = managed.session(id);
-    if (!session) return;
-    const previous = states.get(id) ?? Promise.resolve();
-    states.set(id, previous.then(() => session.connection.state({ state })).catch(onError));
-  }
-  pi.on("agent_start", (_event, ctx) => report(ctx, "busy"));
-  pi.on("agent_settled", (_event, ctx) => report(ctx, "idle"));
-
   pi.on("session_shutdown", (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
     helpers.delete(id);
     windows.delete(id);
     markers.delete(id);
-    states.delete(id);
   });
   return managed;
 }

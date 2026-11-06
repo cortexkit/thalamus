@@ -82,6 +82,16 @@ LOCAL_HOST_BINARY = {
     # Pi headless, the head attaches and completes a runner send, a killed Pi is started and
     # attached again, and `pi-head remove` stops it with no Pi left.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_restarts_and_stops",
+    # The same setup, with the module controlling the hosted Pi over Pi's RPC mode: a turn's
+    # busy and idle come from Pi's own events, Stop ends the turn cancelled and clears a
+    # queued steer as not delivered, a module restart mid-turn reads the new Pi's state
+    # with get_state, a send's own model is switched to before its prompt, and a Pi whose
+    # attach is refused is stopped within seconds.
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_heads_busy_and_idle_come_from_rpc",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_stop_cancels_the_turn_and_drops_a_queued_steer",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_switches_to_a_sends_model_before_its_prompt",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_whose_attach_is_refused_is_stopped",
     # THALAMUS_OPENCODE2_BIN (2.2.3) and python3 (loopback model): the module starts the
     # shared OpenCode 2 server, creates sessions, runs turns with each session's own plan
     # tools, and reads them back.

@@ -13,6 +13,11 @@ use std::path::{Path, PathBuf};
 /// before it attaches (`SUPPORTED_VERSIONS` in pi-extension/thalamus/head/bootstrap.mjs),
 /// and a test keeps the two lists equal.
 pub(crate) const SUPPORTED_PI_VERSIONS: &[&str] = &["1.3.0", "1.4.0", "1.5.0"];
+/// How the module controls an attached Pi's turns, named in the attach reply. The
+/// extension attaches only when the reply names it (`RUN_CONTROL` in
+/// pi-extension/thalamus/head/bootstrap.mjs), so an extension and a module that split
+/// the work differently never run one head together.
+pub(crate) const RUN_CONTROL: &str = "rpc";
 
 pub trait Liveness: Send + Sync {
     fn attached(&self, session: &str);
@@ -72,6 +77,16 @@ impl Endpoint {
         let transport = Arc::new(Transport::default());
         transport.set_ingest(runner.clone());
         host.set_liveness(liveness.clone());
+        // A change of Pi's run state makes the runner look again, as a stored entry does:
+        // runs start, end and are cancelled from what it sees.
+        let weak = Arc::downgrade(&runner);
+        host.set_state_listener(Arc::new(move |reference: &str| {
+            let Some(runner) = weak.upgrade() else {
+                return;
+            };
+            let reference = reference.to_owned();
+            tokio::spawn(async move { runner.host_reported(&reference).await });
+        }));
         let tools =
             crate::head_tools::HeadTools::new(runner.clone(), transport.clone(), host.ledger());
         Arc::new(Self {
@@ -171,10 +186,10 @@ impl Endpoint {
     ) -> Result<Value, &'static str> {
         match path {
             shim_v4::PI_PUSH_CLAIM => return self.push(reference, session, path, &value),
-            // Pi has no event stream the runner follows, so the reports that can start or
-            // end a run make it look again, as a state report does: a landed delivery,
-            // and each batch of stored entries (a prompt's entry starts its run, a final
-            // answer's entry ends it).
+            // Pi's run state comes from Pi's own RPC events, but a stored entry can start
+            // or end a run too, so the reports that bring entries make the runner look
+            // again: a landed delivery, and each batch of stored entries (a prompt's entry
+            // starts its run, a final answer's entry ends it).
             shim_v4::PI_PUSH_LANDED => {
                 let landed = self.push(reference, session, path, &value)?;
                 self.runner.host_reported(reference).await;
@@ -183,14 +198,12 @@ impl Endpoint {
                 self.runner.settle_held_starts(reference);
                 return Ok(landed);
             }
-            shim_v4::PI_STATE => return self.state(reference, session, &value).await,
             // The same relay the OpenCode bridge serves: the account routing chose for
             // the session's active run, or null for the plugin's own choice.
             shim_v4::PI_ROUTING => {
                 let choice = self.runner.route_account(reference, &value).await;
                 return Ok(json!({"choice": choice}));
             }
-            shim_v4::PI_MODEL => return self.model(reference, &value).await,
             shim_v4::PI_SURFACE => {
                 return self
                     .runner
@@ -403,52 +416,8 @@ impl Endpoint {
         }
     }
 
-    /// Pi's agent loop started or settled. The runner reads this as the host's state
-    /// when it ends runs and offers queued deliveries.
-    async fn state(
-        &self,
-        reference: &str,
-        session: &str,
-        value: &Value,
-    ) -> Result<Value, &'static str> {
-        let state = match value["state"].as_str() {
-            Some("busy") => HostState::Busy,
-            Some("idle") => HostState::Idle,
-            _ => return Err("invalid_request"),
-        };
-        let record = self
-            .runner
-            .session(reference)
-            .map_err(|_| "shim_unavailable")?
-            .ok_or("session_missing")?;
-        self.host
-            .report_state(&record.key, &SessionId(session.into()), state, None, None)
-            .map_err(|_| "not_admitted")?;
-        self.runner.host_reported(reference).await;
-        Ok(json!({}))
-    }
-
-    async fn model(&self, reference: &str, value: &Value) -> Result<Value, &'static str> {
-        known_limits(&value["model"])?;
-        let model: crate::pi_head::Model =
-            serde_json::from_value(value["model"].clone()).map_err(|_| "invalid_request")?;
-        self.runner
-            .pi_model_selected(reference, &model)
-            .await
-            .map_err(|_| "shim_unavailable")?;
-        let record = self
-            .runner
-            .session(reference)
-            .map_err(|_| "shim_unavailable")?
-            .ok_or("session_missing")?;
-        self.host
-            .set_model(&record.key, model)
-            .map_err(|_| "not_admitted")?;
-        Ok(json!({}))
-    }
-
-    /// The extension's claim on a pushed delivery or interrupt, and its report of the
-    /// entry Pi stored a claimed delivery as.
+    /// The extension's claim on a pushed delivery, and its report of the entry Pi stored
+    /// a claimed delivery as.
     fn push(
         &self,
         reference: &str,
@@ -483,7 +452,40 @@ impl Endpoint {
         Ok(json!({}))
     }
 
+    /// An attach is taken only from a Pi the module started and controls over RPC: it
+    /// names the launch token that Pi was given, on the session file it was started on.
+    /// Every refusal of such an attach is passed to the Pi's supervisor, which stops
+    /// that Pi, so a Pi whose attach failed never runs as an unmanaged head.
     async fn open(&self, value: Value) -> Result<Value, &'static str> {
+        let session_file = value["session_file"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let Some(launch) = value["launch"].as_str().map(str::to_owned) else {
+            // An extension that predates launch tokens can't be controlled here.
+            self.host
+                .refuse_unnamed_launch(&session_file, "pi_head_not_hosted");
+            return Err("pi_head_not_hosted");
+        };
+        if let Err(reason) = self.host.check_launch(&launch, &session_file) {
+            self.host.refuse_launch(&launch, reason);
+            return Err(reason);
+        }
+        let opened = self.open_launched(&launch, value).await;
+        let refusal = match &opened {
+            Ok(reply) if reply["accepted"] == false => {
+                Some(reply["reason"].as_str().unwrap_or("refused").to_owned())
+            }
+            Ok(_) => None,
+            Err(reason) => Some((*reason).to_owned()),
+        };
+        if let Some(reason) = refusal {
+            self.host.refuse_launch(&launch, &reason);
+        }
+        opened
+    }
+
+    async fn open_launched(&self, launch: &str, value: Value) -> Result<Value, &'static str> {
         known_limits(&value["model"])?;
         let request: OpenRequest = serde_json::from_value(value).map_err(|_| "invalid_request")?;
         if !SUPPORTED_PI_VERSIONS.contains(&request.pi_version.as_str())
@@ -502,14 +504,27 @@ impl Endpoint {
         {
             Ok(admitted) => admitted,
             Err(error) => {
-                // The extension shows the person only the code; the detail (for a plan
-                // refusal, which provider failed and why) is logged here.
+                // The extension reports only the code; the detail (for a plan refusal,
+                // which provider failed and why) is logged here.
                 tracing::warn!(target: "pi_head", session = %request.session_id, code = %error.code,
                     message = %error.message, detail = ?error.detail,
                     "a Pi head's attach was refused");
                 return Ok(json!({"accepted":false,"reason":error.code,"detail":error.detail}));
             }
         };
+        let record = self
+            .runner
+            .session(&reference)
+            .map_err(|_| "shim_unavailable")?
+            .ok_or("session_missing")?;
+        self.host
+            .bind_launch(
+                launch,
+                &record.key,
+                &SessionId(request.session_id.clone()),
+                &request.cwd,
+            )
+            .map_err(|_| "pi_head_not_hosted")?;
         let mut reply = self
             .transport
             .request(&reference, shim_v4::OPEN, json!({}))
@@ -517,6 +532,9 @@ impl Endpoint {
         reply["system_text"] = surface["system_text"].clone();
         reply["tools"] = surface["tools"].clone();
         reply["surface_generation"] = surface["generation"].clone();
+        // The module controls this Pi's turns over RPC; an extension that doesn't find
+        // this would report and stop turns itself, so it refuses to attach instead.
+        reply["run_control"] = json!(RUN_CONTROL);
         let credential = self
             .sessions
             .lock()

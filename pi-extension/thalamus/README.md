@@ -31,7 +31,7 @@ exceptions included, into an abort. The extension registers:
 | File | Role |
 |---|---|
 | `index.mjs` | Pi entry: selects head mode without launch variables, otherwise lifecycle or bridge. |
-| `head/bootstrap.mjs` | Person-started Pi safety checks and session attachment, without persona selection. |
+| `head/bootstrap.mjs` | Pi head safety checks and session attachment, without persona selection. |
 | `head/connect.mjs` | Private discovery and session-bound `pi/open` connector interface. |
 | `launch.mjs` | Token descriptor read and environment scrub. |
 | `bridge.mjs` | Admission, model/tool fences, observe queue and notice command. |
@@ -52,25 +52,46 @@ node pi-extension/thalamus/check.mjs
 node --test pi-extension/thalamus/test/head-bootstrap.test.mjs pi-extension/thalamus/test/head-connect.test.mjs pi-extension/thalamus/test/unit.test.mjs pi-extension/thalamus/test/mc-ui.test.mjs pi-extension/thalamus/test/lifecycle.test.mjs pi-extension/mc-ui/grammar.test.mjs
 ```
 
-## Person-started Pi heads
+## Pi heads
+
+A Pi head runs only as a hosted head: the Pi heads module starts
+`pi --mode rpc --session <file> --no-extensions -e <this extension> -e <anthropic-auth>` and
+holds Pi's RPC pipe. The module reads from Pi's own RPC events whether a turn runs
+(`agent_start`, `agent_settled`, and `get_state` at attach), stops a turn (`clear_queue`, then
+`abort`), and sets each run's model (`set_model`, `set_thinking_level`). This extension carries
+everything about messages: deliveries of both kinds (plain prompts, and template sends Pi stores
+as its own extension messages), each request's render from the compaction plan, the plan's tools
+and system text, and the attach.
+
+The module gives the Pi it starts a launch token in `THALAMUS_HEAD_LAUNCH`. Bootstrap takes it
+once at load, removes it from the environment so Pi's tools don't inherit it, and names it in
+the attach, which ties the session to that Pi's RPC pipe. A Pi without a token doesn't attach.
+The attach reply must say `run_control: "rpc"`; from a module that doesn't, the extension
+refuses to attach and asks Pi to shut down, since that module would expect the extension to
+report and stop turns. A Pi whose attach the module refuses, or that hasn't attached 30 s after
+it started, is stopped by the module. A stop clears Pi's queue first; the watch row then names
+the deliveries it cleared (`cleared`), which Pi never stored, so the deliveries after them go
+out.
 
 With no managed-launch variables, the entry selects head mode. A malformed launch descriptor
 still selects the fail-closed bridge path; it never falls back to head discovery. Lifecycle and
-bridge admission are unchanged. Head mode accepts Pi **1.3.0 and 1.4.0** only, reads Pi's effective
-settings at `session_start`, and requires `compaction.enabled: false` and `cacheWarming: "off"`.
+bridge admission are unchanged. Head mode accepts Pi **1.3.0, 1.4.0 and 1.5.0** only, reads Pi's
+effective settings at `session_start`, and requires `compaction.enabled: false` and
+`cacheWarming: "off"`.
 Pi exposes no public version getter, so bootstrap reads the executing npm CLI's package metadata
 (the source of Pi's `VERSION`), resolving launcher symlinks first. Unknown layouts, including
-bundled executables without that metadata, stay unmanaged rather than guessing a version.
+bundled executables without that metadata, don't attach rather than guessing a version.
 It never registers a `--persona` flag: the CortexKit core orchestrator selects the agent, persona
 and plan by the session's project (or supplies generic assistant instructions and tools).
 
 Before opening, it refuses standalone Magic Context's `ctx_reduce`, `ctx_expand`, `ctx_search`,
 `ctx_memory` and `ctx_note` tools, `/ctx-*` commands, and Magic Context source paths. It also
 conservatively refuses Magic Context paths in settings' `extensions` and `packages`, including
-configured-but-disabled or failed-to-load plugins. This false positive is intentional: running
-unmanaged is safer than allowing two compactors on one session. The warning names the detected
-tool, command or path so the person can remove or disable it. Safety and discovery failures leave
-Pi unmanaged with one warning per session, without aborting turns or installing bridge fences.
+configured-but-disabled or failed-to-load plugins. This false positive is intentional: no attach
+is safer than allowing two compactors on one session. The warning names the detected
+tool, command or path so it can be removed or disabled. Safety and discovery failures leave the
+session unattached with one warning, without aborting turns or installing bridge fences; the
+module then stops that Pi.
 
 The check runs at `session_start`, not at extension load. In both supported releases the default
 SDK awaits resource loading before building the session ([sdk.js:78–81](https://unpkg.com/@earendil-works/pi-coding-agent@1.3.0/dist/core/sdk.js));
@@ -95,10 +116,11 @@ binding. Same-user shell tools can read the discovery file; the token is not a p
 proof. Authentication stays inside the connector so a stronger bind proof can replace it later.
 Only numeric IPv4/IPv6 loopback origins are accepted; redirects, oversized replies and waits over
 five seconds are refused. `POST /pi/open` uses bearer authentication, a protocol-4 envelope
-(`protocol_version`, `request_id`, `session_id`) plus `session_file`, `cwd`, `pi_version` and
-`model` (Pi's `{provider, id, api}`, or null). No persona is sent. Its correlated response carries
-the harness runner's initial state (lineage, first ordinal, acknowledged cursor, bounds, frozen
-system text and tool definitions). Bootstrap retains that response for subsequent head features.
+(`protocol_version`, `request_id`, `session_id`) plus `session_file`, `cwd`, `pi_version`,
+`launch` (the launch token) and `model` (Pi's `{provider, id, api}`, or null). No persona is
+sent. Its correlated response carries the harness runner's initial state (lineage, first
+ordinal, acknowledged cursor, bounds, frozen system text and tool definitions) and
+`run_control`. Bootstrap retains that response for subsequent head features.
 
 For a session whose plan names a compaction provider, each model request first asks the module
 (`POST /pi/step`), which runs the session's compaction and answers the request's render plan; the

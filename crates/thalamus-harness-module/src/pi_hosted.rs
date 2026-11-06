@@ -1,11 +1,14 @@
 //! Pi heads that thalamus-pi runs itself, with no terminal.
 //!
-//! A person can run a Pi head in a terminal with the Thalamus extension loaded; the
-//! extension attaches the session to this module through the head discovery file. A head
-//! listed here is run the same way by the module instead, and kept running: thalamus-pi
-//! starts `pi --mode rpc --session <file> --no-extensions -e <extension> -e <anthropic-auth>`
-//! for it, and the extension inside that Pi attaches exactly as it does in a terminal, so
-//! attach, adoption and sends take the paths they always do.
+//! For each listed head, thalamus-pi starts `pi --mode rpc --session <file>
+//! --no-extensions -e <extension> -e <anthropic-auth>` and keeps it running. The module
+//! controls that Pi over Pi's RPC mode ([`rpc`]): it reads from Pi's own events whether
+//! a turn runs, stops turns, and has Pi run each run's model. The Thalamus extension
+//! inside Pi attaches the session through the head discovery file and carries
+//! everything about messages: deliveries, each request's render, and the plan's tools
+//! and system text. An attach names the launch token its Pi was started with
+//! ([`LAUNCH_ENV`]), which ties the session to that Pi's RPC pipe; a Pi whose attach is
+//! refused, or doesn't come, is stopped, so no head runs without the module in control.
 //!
 //! The list is a folder of owner-only records in the module's data folder, one per head,
 //! managed by `ck-thalamus-harness pi-head add|remove|list --data <thalamus-pi folder>`.
@@ -24,12 +27,19 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod rpc;
 #[cfg(unix)]
 mod supervise;
 #[cfg(unix)]
 pub use supervise::{start, Hosted};
 
 pub const SUBCOMMAND: &str = "pi-head";
+
+/// The variable a started Pi finds its launch token in. The extension reads it once and
+/// removes it, so the tools Pi runs don't inherit it, and names the token when it
+/// attaches (pi-extension/thalamus/head/bootstrap.mjs). It isn't a credential: it ties
+/// an attach to the RPC pipe of the Pi that was started with it.
+pub const LAUNCH_ENV: &str = "THALAMUS_HEAD_LAUNCH";
 
 /// The folder of hosted-head records, under the module's data folder.
 pub fn folder(data: &Path) -> PathBuf {
@@ -58,7 +68,7 @@ pub struct HeadRecord {
     pub agent_dir: PathBuf,
 }
 
-/// A head name, as `pi-head.sh` takes one: it is also a folder and a file name.
+/// A head name: it is also a folder and a file name.
 pub fn valid_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty()
@@ -163,7 +173,7 @@ pub fn check(data: &Path, name: &str, session_file: &Path) -> Result<HeadRecord,
     let agent = agent_folder(data, name);
     if !agent.is_dir() {
         return Err(format!(
-            "no agent folder at {}; make the head's agent folder first (pi-head.sh init {name})",
+            "no agent folder at {}; make the head's agent folder first: a settings.json turning compaction and cache warming off, and an auth.json holding only anthropic-auth's vault placeholder",
             agent.display()
         ));
     }
@@ -409,6 +419,7 @@ pub fn start(
     data: PathBuf,
     _discovery: PathBuf,
     config: Option<crate::config::HostedHeadsConfig>,
+    _host: std::sync::Arc<crate::pi_head::PiHeadHost>,
 ) -> Hosted {
     let (records, _) = read_records(&folder(&data));
     if config.is_some() || !records.is_empty() {

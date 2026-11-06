@@ -621,3 +621,35 @@ async fn a_model_selected_during_an_observation_pass_survives_its_write() {
     );
     assert_eq!(pass.last_activity, original.last_activity + 1);
 }
+
+/// The same for a head's adoption. `session.adopt` records the head's owner while an
+/// observation pass waits on the host (one starts as soon as the head's Pi reports its
+/// state at attach); the pass's write must not put back the owner from before, which
+/// would refuse the adopter's every send as not the owner's.
+#[tokio::test]
+async fn an_adoption_during_an_observation_pass_survives_its_write() {
+    let (f, reference) = idle_session().await;
+    let mut original = f.runner.session(&reference).unwrap().unwrap();
+    // A head waiting for its adoption, as the pass read it.
+    original.awaiting_adopt = true;
+    let mut stored = original.clone();
+    stored.awaiting_adopt = false;
+    stored.owner = Owner {
+        principal: subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        },
+        scope_owner: None,
+    };
+    let mut pass = original.clone();
+    pass.last_activity += 1;
+    super::events::carry_concurrent_writes(&original, &stored, &mut pass);
+    assert_eq!(
+        pass.owner, stored.owner,
+        "the observation pass wrote back the owner from before the adoption"
+    );
+    assert!(
+        !pass.awaiting_adopt,
+        "the adopted head waits for adoption again"
+    );
+    assert_eq!(pass.last_activity, original.last_activity + 1);
+}

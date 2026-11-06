@@ -2755,15 +2755,66 @@ fn same_registrations(
 /// and writes the record back at its end. Other operations can commit to the record in
 /// that window: a plan change accepted or applied (`session.refresh`, an in-place
 /// install), a host restarted on a new plan, the model or session file a Pi head
-/// reported. Each field such an operation writes that the stored record now holds
-/// differently from what the pass read was changed meanwhile, and the stored value
-/// wins, so the pass's write never puts back what another operation replaced. Fields
-/// the pass alone changed keep its value.
+/// reported, a head's adoption. Each field such an operation writes that the stored
+/// record now holds differently from what the pass read was changed meanwhile, and the
+/// stored value wins, so the pass's write never puts back what another operation
+/// replaced. Fields the pass alone changed keep its value.
 pub(crate) fn carry_concurrent_writes(
     original: &SessionRecord,
     stored: &SessionRecord,
     session: &mut SessionRecord,
 ) {
+    // Every member of the record, by name: a member added later doesn't compile until
+    // it is put in one of these groups.
+    let SessionRecord {
+        // Written by other operations while the pass waits on its host: carried below.
+        change: _,
+        baseline: _,
+        plan_identity: _,
+        senders: _,
+        readers: _,
+        step_items: _,
+        launch: _,
+        frozen: _,
+        registrations: _,
+        host: _,
+        content: _,
+        host_model: _,
+        launches: _,
+        relaunch_failure: _,
+        tool_result_step: _,
+        head_selection: _,
+        retention: _,
+        compaction: _,
+        // `session.adopt` of a head records its owner.
+        owner: _,
+        awaiting_adopt: _,
+        // Startup recovery clears these once it has done what they ask.
+        parked_recovery: _,
+        restore_recovery: _,
+        // A change to any of these makes the pass's host I/O stale (`io_phase`), so the
+        // pass never writes over one; it may set `parked` itself.
+        lineage: _,
+        lineage_no: _,
+        key: _,
+        lineage_generation: _,
+        parked: _,
+        expired_at: _,
+        ended_reason: _,
+        render_tags: _,
+        // The pass's own.
+        last_activity: _,
+        // Set when the record is made, and never changed after.
+        harness: _,
+        project_root: _,
+        session: _,
+        admission_send_id: _,
+        incarnation: _,
+        head: _,
+        hosted_since: _,
+        // Kept by the store's session transaction, whatever a writer's copy holds.
+        history_version: _,
+    } = stored;
     macro_rules! carry {
         ($($field:ident).+) => {
             if stored.$($field).+ != original.$($field).+ {
@@ -2797,6 +2848,10 @@ pub(crate) fn carry_concurrent_writes(
     carry!(tool_result_step);
     carry!(head_selection);
     carry!(retention);
+    carry!(owner);
+    carry!(awaiting_adopt);
+    carry!(parked_recovery);
+    carry!(restore_recovery);
     if let (Some(into), Some(from), Some(read)) = (
         session.compaction.as_mut(),
         stored.compaction.as_ref(),

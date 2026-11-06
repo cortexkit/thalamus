@@ -6,6 +6,16 @@ import { createHeadConnector } from "./connect.mjs";
 // and exported helpers this extension has been proven against on real Pi. The module
 // keeps the same list (`SUPPORTED_PI_VERSIONS`), and a module test keeps the two equal.
 export const SUPPORTED_VERSIONS = new Set(["1.3.0", "1.4.0", "1.5.0"]);
+// The variable the Pi heads module gives a Pi it starts its launch token in
+// (`pi_hosted::LAUNCH_ENV`). The attach names the token, which ties the session to the
+// RPC pipe of that Pi: the module reads from it whether a turn runs, stops turns and
+// sets each run's model, so this extension does none of those.
+export const LAUNCH_ENV = "THALAMUS_HEAD_LAUNCH";
+// How the module must say it controls this Pi's turns in its attach reply
+// (`RUN_CONTROL` in the module's pi_head/open.rs). A module that doesn't would expect
+// this extension to report and stop turns, which it no longer does, so it doesn't
+// attach to one.
+export const RUN_CONTROL = "rpc";
 const MC_TOOLS = new Set(["ctx_reduce", "ctx_expand", "ctx_search", "ctx_memory", "ctx_note"]);
 const MC_PATH = /(?:^|[/\\@])(?:magic-context(?:-pi)?|pi-magic-context)(?:[/\\@.]|$)/i;
 
@@ -69,10 +79,20 @@ function reportedModel(model) {
   } : null;
 }
 
-export function registerHead(pi, { readVersion = readPiVersion, connect = createHeadConnector } = {}) {
+// Takes the launch token once, at extension load, and removes it from the process
+// environment, so the tools Pi runs don't inherit it. Answers undefined when there is
+// none, or it isn't a token the module makes (64 lowercase hex characters).
+export function takeLaunchToken(env = process.env) {
+  const token = env[LAUNCH_ENV];
+  delete env[LAUNCH_ENV];
+  return typeof token === "string" && /^[0-9a-f]{64}$/.test(token) ? token : undefined;
+}
+
+export function registerHead(pi, { readVersion = readPiVersion, connect = createHeadConnector, env = process.env,
+  launch = takeLaunchToken(env) } = {}) {
   const sessions = new Map();
   function warn(ctx, message) {
-    ctx.ui.notify(`Thalamus did not attach; Pi is running unmanaged. ${message}`, "warning");
+    ctx.ui.notify(`Thalamus did not attach this Pi. ${message}`, "warning");
   }
 
   // session_start is emitted after Pi has loaded every extension, so standalone
@@ -87,6 +107,12 @@ export function registerHead(pi, { readVersion = readPiVersion, connect = create
     session.opening = (async () => {
       let connection;
       try {
+        // A Pi the module didn't start has no RPC pipe the module holds, so nothing
+        // could tell the module whether its turns run or stop them.
+        if (!launch) {
+          warn(ctx, "Only a Pi head that thalamus-pi starts attaches; this Pi has no launch token from it.");
+          return;
+        }
         const version = await readVersion();
         if (!SUPPORTED_VERSIONS.has(version)) {
           warn(ctx, `Unsupported Pi version ${typeof version === "string" ? version : "unknown"}; use Pi 1.3.0, 1.4.0 or 1.5.0.`);
@@ -110,19 +136,25 @@ export function registerHead(pi, { readVersion = readPiVersion, connect = create
         connection = connect();
         const initial = await connection.open({
           session_id: id, session_file: file, cwd: ctx.cwd, pi_version: version,
-          model: reportedModel(ctx.model),
-          // Pi's loop state now: the module learns it otherwise only when the loop
-          // next starts or settles.
-          loop_state: ctx.isIdle() ? "idle" : "busy",
+          model: reportedModel(ctx.model), launch,
         });
         if (sessions.get(id) !== session) { connection.close(); return; }
+        if (initial?.run_control !== RUN_CONTROL) {
+          // The module expects an extension that reports and stops turns itself. Half
+          // the work done twice and half not at all is worse than no head: Pi is asked
+          // to shut down.
+          connection.close();
+          ctx.ui.notify("Thalamus did not attach this Pi: the Pi heads module doesn't control Pi's turns as this extension needs; Pi shuts down.", "error");
+          ctx.shutdown();
+          return;
+        }
         session.connection = connection;
         session.initial = initial;
       } catch (error) {
         connection?.close();
         // Never surface a transport error's text, which can contain URLs or credentials.
         // Our refusal codes and Node's system error codes (ECONNREFUSED) are fixed names,
-        // so the person learns which step failed.
+        // so the log says which step failed.
         // A JavaScript fault names only its kind, such as TypeError.
         const named = typeof error?.code === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(error.code) ? error.code
           : ["TypeError", "RangeError", "ReferenceError", "SyntaxError"].includes(error?.name) ? error.name : "";
@@ -131,24 +163,6 @@ export function registerHead(pi, { readVersion = readPiVersion, connect = create
       }
     })();
     return session.opening;
-  });
-  // Pi, not the runner, chooses the model a head runs on. The module records the
-  // person's pick, so core's next send can name it and `session.head` reports it.
-  // A failed report surfaces on the next send as a refused model, never silently.
-  pi.on("model_select", async (event, ctx) => {
-    let id;
-    try { id = ctx.sessionManager.getSessionId(); } catch { return; }
-    const session = sessions.get(id);
-    if (!session) return;
-    await session.opening;
-    const model = reportedModel(event.model);
-    if (!session.connection || !model) return;
-    try {
-      await session.connection.model({ model });
-    } catch (error) {
-      const code = typeof error?.code === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(error.code) ? ` (${error.code})` : "";
-      ctx.ui.notify(`Thalamus could not record the model change${code}; sends naming the new model will be refused until Pi reattaches.`, "warning");
-    }
   });
   pi.on("session_shutdown", (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();

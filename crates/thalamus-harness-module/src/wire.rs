@@ -525,7 +525,7 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
     health.runner(&runner);
     let endpoint = crate::pi_head::open::Endpoint::new(
         runner.clone(),
-        pi_host,
+        pi_host.clone(),
         Arc::new(crate::pi_head::core_plan::CorePlanSource::new(
             connection_file_path.clone(),
             nonce.as_ref(),
@@ -536,7 +536,7 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
     let listener = crate::pi_head::open::listen(endpoint, discovery.clone()).await?;
     // Heads listed with `pi-head add` start once the endpoint they attach to listens,
     // and stop before it goes away.
-    let hosted = crate::pi_hosted::start(root.clone(), discovery, config.hosted_heads);
+    let hosted = crate::pi_hosted::start(root.clone(), discovery, config.hosted_heads, pi_host);
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
     let mut writer_task = tokio::spawn(async move {

@@ -165,15 +165,40 @@ async fn stored(file: &Path, text: &str, stderr: &Path) {
     .await;
 }
 
-/// The whole life of a hosted head on real Pi: a session file made by Pi, `pi-head add`,
-/// the module starting Pi headless with this build's extension and anthropic-auth, the
-/// head attaching and completing a runner send that Pi stores in its session file, Pi
-/// started again and attached again after it is killed, and `pi-head remove` stopping it
-/// with no Pi left. `PI_BIN` names the `pi` binary (1.3.0, 1.4.0 or 1.5.0); the build
-/// must be clean, since the extension folder is named by the build's commit.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
-async fn real_hosted_pi_head_runs_restarts_and_stops() {
+/// A hosted head ready to start: a session file made by Pi, the head's agent folder and
+/// the person's home, this build's extension placed as the staging script places it, and
+/// the head listed with `pi-head add`. Nothing runs Pi yet.
+struct Rig {
+    f: open_tests::Fixture,
+    _dir: tempfile::TempDir,
+    data: PathBuf,
+    discovery: PathBuf,
+    listener: Option<crate::pi_head::open::Listener>,
+    mock: Mock,
+    pi: PathBuf,
+    node: PathBuf,
+    home: PathBuf,
+    commit: String,
+    session_file: PathBuf,
+    /// Pi's own session id.
+    session: String,
+    stderr: PathBuf,
+    probe: PathBuf,
+}
+
+/// The models the stand-in model service serves, as Pi's `models.json` lists them.
+fn probe_models(port: u16) -> Value {
+    let model = |id: &str| {
+        json!({"id": id, "name": id, "contextWindow": 32768, "maxTokens": 1024,
+            "input": ["text"], "reasoning": false})
+    };
+    json!({"providers": {"probe": {
+        "baseUrl": format!("http://127.0.0.1:{port}/v1"), "api": "openai-completions",
+        "apiKey": "probe-key", "models": [model("probe"), model("probe-alt")],
+    }}})
+}
+
+async fn rig() -> Rig {
     let pi = std::fs::canonicalize(std::env::var("PI_BIN").expect("PI_BIN names the pi binary"))
         .unwrap();
     let commit = commit_of(
@@ -190,11 +215,11 @@ async fn real_hosted_pi_head_runs_restarts_and_stops() {
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
     let discovery = root.join("run/thalamus-pi-heads.json");
-    let _listener = listen(f.endpoint.clone(), discovery.clone()).await.unwrap();
+    let listener = listen(f.endpoint.clone(), discovery.clone()).await.unwrap();
     let mock = Mock::start(&repo);
     let node = node_dir();
 
-    // The head's agent folder as `pi-head.sh init` makes it, plus the stand-in model.
+    // The head's agent folder as a head needs it, plus the stand-in model.
     let data = root.join("thalamus-pi");
     let agent = agent_folder(&data, "demo");
     std::fs::create_dir_all(&agent).unwrap();
@@ -211,17 +236,7 @@ async fn real_hosted_pi_head_runs_restarts_and_stops() {
         json!({"anthropic": {"type": "api_key", "key": PLACEHOLDER}}).to_string(),
     )
     .unwrap();
-    std::fs::write(
-        agent.join("models.json"),
-        json!({"providers": {"probe": {
-            "baseUrl": format!("http://127.0.0.1:{}/v1", mock.1), "api": "openai-completions",
-            "apiKey": "probe-key",
-            "models": [{"id": "probe", "name": "probe", "contextWindow": 32768, "maxTokens": 1024,
-                "input": ["text"], "reasoning": false}],
-        }}})
-        .to_string(),
-    )
-    .unwrap();
+    std::fs::write(agent.join("models.json"), probe_models(mock.1).to_string()).unwrap();
 
     // The person's home: shared Pi settings naming a stand-in anthropic-auth package,
     // which records the environment it loaded in.
@@ -244,7 +259,8 @@ export default function anthropicAuthStandIn() {
     auth_file: process.env.PI_ANTHROPIC_AUTH_FILE ?? null,
     vault: process.env.CLAUSTRUM_SUBC_CONNECTION ?? null,
     discovery: process.env.THALAMUS_HEAD_DISCOVERY_FILE ?? null,
-    launch: Object.keys(process.env).filter((key) => key.startsWith("THALAMUS_BRIDGE_") || key.startsWith("THALAMUS_PI_")),
+    launch: Object.keys(process.env).filter((key) => key.startsWith("THALAMUS_BRIDGE_") || key.startsWith("THALAMUS_PI_")
+      || key === "THALAMUS_HEAD_LAUNCH"),
   }));
 }
 "#,
@@ -268,12 +284,11 @@ export default function anthropicAuthStandIn() {
         data.join(format!("pi-extension-{commit}")),
     )
     .unwrap();
-    let data_arg = data.to_str().unwrap();
     assert_eq!(
         run(args(&[
             "add",
             "--data",
-            data_arg,
+            data.to_str().unwrap(),
             "--name",
             "demo",
             "--session-file",
@@ -281,98 +296,494 @@ export default function anthropicAuthStandIn() {
         ])),
         0
     );
-
-    let probe = root.join("auth-probe");
-    let hosted = start_with(Settings {
-        data: data.clone(),
-        discovery: discovery.clone(),
-        hosted: HostedHeadsConfig {
-            pi: pi.clone(),
-            node: node.clone(),
-            env: [
-                (
-                    "CLAUSTRUM_SUBC_CONNECTION",
-                    "/vault/claustrum.json".to_owned(),
-                ),
-                ("HOSTED_TEST_PROBE", probe.display().to_string()),
-                ("PI_OFFLINE", "1".to_owned()),
-                ("PI_SKIP_VERSION_CHECK", "1".to_owned()),
-                ("PI_TELEMETRY", "0".to_owned()),
-            ]
-            .into_iter()
-            .map(|(name, value)| (name.to_owned(), value))
-            .collect(),
-        },
-        home: home.clone(),
-        commit: Some(commit),
-        poll: Duration::from_millis(200),
-    });
     let stderr = data.join("heads/demo/pi.stderr");
+    let probe = root.join("auth-probe");
+    Rig {
+        f,
+        _dir: dir,
+        data,
+        discovery,
+        listener: Some(listener),
+        mock,
+        pi,
+        node,
+        home,
+        commit,
+        session_file,
+        session,
+        stderr,
+        probe,
+    }
+}
 
-    until("the hosted head to attach", 60, &stderr, || {
-        open_tests::attached(&f, &session)
-    })
-    .await;
-    let first = running_pid(&data).expect("the head's Pi has a process record");
+impl Rig {
+    /// The supervisor's settings, with its heads attaching to `host`.
+    fn settings(&self, host: std::sync::Arc<crate::pi_head::PiHeadHost>) -> Settings {
+        Settings {
+            data: self.data.clone(),
+            discovery: self.discovery.clone(),
+            hosted: HostedHeadsConfig {
+                pi: self.pi.clone(),
+                node: self.node.clone(),
+                env: [
+                    (
+                        "CLAUSTRUM_SUBC_CONNECTION",
+                        "/vault/claustrum.json".to_owned(),
+                    ),
+                    ("HOSTED_TEST_PROBE", self.probe.display().to_string()),
+                    ("PI_OFFLINE", "1".to_owned()),
+                    ("PI_SKIP_VERSION_CHECK", "1".to_owned()),
+                    ("PI_TELEMETRY", "0".to_owned()),
+                ]
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect(),
+            },
+            home: self.home.clone(),
+            commit: Some(self.commit.clone()),
+            poll: Duration::from_millis(200),
+            host,
+            attach_within: ATTACH_WITHIN,
+        }
+    }
+
+    /// Starts the head and waits until its Pi has attached.
+    async fn start(&self) -> Hosted {
+        let hosted = start_with(self.settings(open_tests::host(&self.f)));
+        until("the hosted head to attach", 60, &self.stderr, || {
+            open_tests::attached(&self.f, &self.session)
+        })
+        .await;
+        hosted
+    }
+
+    fn reference(&self) -> String {
+        cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+            runner: "thalamus-pi",
+            harness: "pi",
+            session: &self.session,
+        })
+    }
+
+    fn core(&self) -> crate::runner::Binding {
+        open_tests::head_binding(&self.session, "prefrontal-core")
+    }
+
+    /// Core adopts the head with its plan; `senders` names the plan's senders, among
+    /// them `stopper`, which may stop a turn.
+    async fn adopt(&self, runner: &crate::runner::Runner, senders: bool) {
+        let plan = open_tests::head_plan(false, false, senders);
+        let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+        open_tests::call_as(
+            runner,
+            &self.core(),
+            "session.adopt",
+            json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+        )
+        .await
+        .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    }
+
+    /// Waits until the stand-in model service has a request holding `text`.
+    async fn requested(&self, text: &str) {
+        let port = self.mock.1;
+        until(
+            &format!("a model request with {text}"),
+            30,
+            &self.stderr,
+            || {
+                open_tests::captures(port)
+                    .iter()
+                    .any(|capture| capture["body"].to_string().contains(text))
+            },
+        )
+        .await;
+    }
+
+    /// The model each request holding `text` named, oldest first.
+    fn models_asked_for(&self, text: &str) -> Vec<Value> {
+        open_tests::captures(self.mock.1)
+            .iter()
+            .filter(|capture| capture["body"]["messages"].to_string().contains(text))
+            .map(|capture| capture["body"]["model"].clone())
+            .collect()
+    }
+}
+
+/// A run's status, once it is no longer active, read through `runner`.
+async fn ended(
+    runner: &crate::runner::Runner,
+    core: &crate::runner::Binding,
+    run_id: &Value,
+    seconds: u64,
+) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        let status = open_tests::call_as(runner, core, "run.status", json!({"run_id": run_id}))
+            .await
+            .unwrap();
+        if !matches!(status["state"].as_str(), Some("active" | "pending")) {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "the run never ended: {status}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The whole life of a hosted head on real Pi: a session file made by Pi, `pi-head add`,
+/// the module starting Pi headless with this build's extension and anthropic-auth, the
+/// head attaching and completing a runner send that Pi stores in its session file, Pi
+/// started again and attached again after it is killed, and `pi-head remove` stopping it
+/// with no Pi left. `PI_BIN` names the `pi` binary (1.3.0, 1.4.0 or 1.5.0); the build
+/// must be clean, since the extension folder is named by the build's commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_runs_restarts_and_stops() {
+    let rig = rig().await;
+    let hosted = rig.start().await;
+    let first = running_pid(&rig.data).expect("the head's Pi has a process record");
     let seen: Value = serde_json::from_slice(
-        &std::fs::read(format!("{}.{first}", probe.display())).expect("anthropic-auth loaded"),
+        &std::fs::read(format!("{}.{first}", rig.probe.display())).expect("anthropic-auth loaded"),
     )
     .unwrap();
     assert_eq!(
         seen,
-        json!({"auth_file": home.join(".pi/agent/anthropic-auth.json"),
-            "vault": "/vault/claustrum.json", "discovery": discovery, "launch": []}),
+        json!({"auth_file": rig.home.join(".pi/agent/anthropic-auth.json"),
+            "vault": "/vault/claustrum.json", "discovery": rig.discovery, "launch": []}),
         "anthropic-auth saw another environment"
     );
 
     // A runner send completes a turn, and Pi stores it in its own session file.
-    let runner = open_tests::runner(&f);
-    let core = open_tests::head_binding(&session, "prefrontal-core");
-    let plan = open_tests::head_plan(false, false, false);
-    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
-    open_tests::call_as(
-        &runner,
-        &core,
-        "session.adopt",
-        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
-    )
-    .await
-    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
     let send = |id: &str, prompt: &str| json!({"send_id": id, "prompt": prompt, "model": {"provider": "probe", "model": "probe"}});
     let turn = open_tests::went_out(&runner, &core, &send("hosted-1", "HOSTED_FIRST")).await;
     let status = open_tests::run_end(&runner, &core, &turn["run_id"]).await;
     assert_eq!(status["state"], "completed", "{status}");
-    assert!(open_tests::captures(mock.1)
+    assert!(open_tests::captures(rig.mock.1)
         .iter()
         .any(|capture| capture["body"].to_string().contains("HOSTED_FIRST")));
-    stored(&session_file, "HOSTED_FIRST", &stderr).await;
+    stored(&rig.session_file, "HOSTED_FIRST", &rig.stderr).await;
 
     // Killed, the head's Pi is started again and attaches again: the next send reaches
     // the new Pi and completes there.
     kill_hard(first);
-    until("the head's Pi to start again", 30, &stderr, || {
-        running_pid(&data).is_some_and(|pid| pid != first)
+    until("the head's Pi to start again", 30, &rig.stderr, || {
+        running_pid(&rig.data).is_some_and(|pid| pid != first)
     })
     .await;
-    let second = running_pid(&data).unwrap();
+    let second = running_pid(&rig.data).unwrap();
     let turn = open_tests::went_out(&runner, &core, &send("hosted-2", "HOSTED_SECOND")).await;
     let status = open_tests::run_end(&runner, &core, &turn["run_id"]).await;
     assert_eq!(status["state"], "completed", "{status}");
-    stored(&session_file, "HOSTED_SECOND", &stderr).await;
+    stored(&rig.session_file, "HOSTED_SECOND", &rig.stderr).await;
     assert!(
-        std::path::Path::new(&format!("{}.{second}", probe.display())).exists(),
+        std::path::Path::new(&format!("{}.{second}", rig.probe.display())).exists(),
         "the restarted Pi didn't load anthropic-auth"
     );
 
     // Removed, the head stops by the stop ladder, and no Pi is left on its session file.
     assert_eq!(
-        run(args(&["remove", "--data", data_arg, "--name", "demo"])),
+        run(args(&[
+            "remove",
+            "--data",
+            rig.data.to_str().unwrap(),
+            "--name",
+            "demo"
+        ])),
         0
     );
-    until("the removed head to stop", 30, &stderr, || {
-        read_identity(second).unwrap().is_none() && running_pid(&data).is_none()
+    until("the removed head to stop", 30, &rig.stderr, || {
+        read_identity(second).unwrap().is_none() && running_pid(&rig.data).is_none()
     })
     .await;
-    assert_eq!(processes_naming(&session_file), Vec::<String>::new());
+    assert_eq!(processes_naming(&rig.session_file), Vec::<String>::new());
+    hosted.shutdown().await;
+}
+
+/// Whether a hosted head's Pi runs a turn comes from Pi's own RPC events: the module
+/// sees it busy while a turn streams and idle once it settles, with no report from the
+/// extension, and the run ends on that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_heads_busy_and_idle_come_from_rpc() {
+    let rig = rig().await;
+    let hosted = rig.start().await;
+    let (runner, host) = (open_tests::runner(&rig.f), open_tests::host(&rig.f));
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let key = runner.session(&rig.reference()).unwrap().unwrap().key;
+    let native = thalamus_harness::contract::SessionId(rig.session.clone());
+    let state = || {
+        let (host, key, native) = (host.clone(), key.clone(), native.clone());
+        async move {
+            use crate::runner::host::Host;
+            host.state(&key, &native).await.unwrap().0
+        }
+    };
+    // Read from Pi with `get_state` at attach, before any turn.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state().await != crate::runner::host::HostState::Idle {
+        assert!(Instant::now() < deadline, "Pi's state was never read");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "slow", "prompt": "SLOW_TURN BUSY_PROBE"}),
+    )
+    .await;
+    // The reply takes about a second to stream: Pi is busy for all of it.
+    let mut busy = false;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !busy {
+        busy = state().await == crate::runner::host::HostState::Busy;
+        assert!(Instant::now() < deadline, "Pi never read as busy");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = open_tests::run_end(&runner, &core, &turn["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(state().await, crate::runner::host::HostState::Idle);
+    hosted.shutdown().await;
+}
+
+/// Stop ends a running turn `cancelled` over RPC, once Pi is idle, and a steer Pi had
+/// queued for that turn is cleared from Pi's queue first: it is recorded as not
+/// delivered, and never reaches the model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_stop_cancels_the_turn_and_drops_a_queued_steer() {
+    use thalamus_harness::ledger::{NotSentReason, ReceiptState};
+    let rig = rig().await;
+    open_tests::name_senders(&rig.f);
+    let hosted = rig.start().await;
+    let (runner, host) = (open_tests::runner(&rig.f), open_tests::host(&rig.f));
+    let core = rig.core();
+    rig.adopt(&runner, true).await;
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "stalled", "prompt": "STOP_ME STALL_TURN"}),
+    )
+    .await;
+    rig.requested("STOP_ME").await;
+    open_tests::call_as(
+        &runner,
+        &core,
+        "session.send",
+        json!({"send_id": "queued-steer", "prompt": "QUEUED_STEER", "delivery": "steer"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("the steer was refused: {refusal:?}"));
+    let steer = || {
+        host.ledger()
+            .lock()
+            .unwrap()
+            .session_receipts(&thalamus_harness::contract::SessionId(rig.session.clone()))
+            .unwrap()
+            .into_iter()
+            .find(|receipt| receipt.request.text.contains("QUEUED_STEER"))
+    };
+    // The extension has claimed it and handed it to Pi, which queues it for the turn.
+    until("the steer to be handed to Pi", 20, &rig.stderr, || {
+        steer().is_some_and(|receipt| receipt.state == ReceiptState::HandedToHost)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let stopped_at = Instant::now();
+    let cancelled = open_tests::call_as(
+        &runner,
+        &open_tests::head_binding(&rig.session, "stopper"),
+        "run.cancel",
+        json!({"run_id": turn["run_id"]}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("run.cancel refused: {refusal:?}"));
+    assert_eq!(cancelled, "ack");
+    let status = ended(&runner, &core, &turn["run_id"], 20).await;
+    assert_eq!(status["state"], "cancelled", "{status}");
+    assert!(
+        stopped_at.elapsed() < Duration::from_secs(20),
+        "the turn ran on to its stalled reply"
+    );
+    assert_eq!(
+        steer().unwrap().state,
+        ReceiptState::NotSent {
+            reason: NotSentReason::WithdrawnByInterrupt
+        }
+    );
+    // Pi doesn't run the cleared steer after the stop, nor with the next turn, which
+    // would take a steer still in Pi's queue.
+    let next = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "after-stop", "prompt": "AFTER_STOP"}),
+    )
+    .await;
+    let status = open_tests::run_end(&runner, &core, &next["run_id"]).await;
+    assert!(
+        rig.models_asked_for("QUEUED_STEER").is_empty(),
+        "the cleared steer reached the model"
+    );
+    // The send after the stop completes as usual.
+    assert_eq!(status["state"], "completed", "{status}");
+    hosted.shutdown().await;
+}
+
+/// A module restart in the middle of a turn: the hosted Pi stops with the module, the
+/// restarted module starts it again, and at attach reads Pi's state with `get_state`
+/// (idle), so the turn the restart cut off ends instead of waiting on a Pi whose state
+/// is unknown, and the next send completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back() {
+    let mut rig = rig().await;
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "cut-off", "prompt": "CUT_OFF STALL_TURN"}),
+    )
+    .await;
+    rig.requested("CUT_OFF").await;
+    let first = running_pid(&rig.data).unwrap();
+
+    // The module stops: its head's Pi with it, and its endpoint.
+    hosted.shutdown().await;
+    drop(rig.listener.take());
+    assert!(read_identity(first).unwrap().is_none());
+
+    // The restarted module: new memory on the same store, the same discovery file, and
+    // the recovery a module runs as it starts.
+    let restarted = open_tests::restarted(&rig.f);
+    let (runner, host) = open_tests::parts(&restarted);
+    let _listener = listen(restarted.clone(), rig.discovery.clone())
+        .await
+        .unwrap();
+    tokio::spawn(runner.background_recovery());
+    let hosted = start_with(rig.settings(host.clone()));
+    until(
+        "the head to attach to the restarted module",
+        60,
+        &rig.stderr,
+        || open_tests::attached_to(&restarted, &rig.session),
+    )
+    .await;
+    // The new Pi's state, read with `get_state` at attach, before any turn.
+    let key = runner.session(&rig.reference()).unwrap().unwrap().key;
+    let native = thalamus_harness::contract::SessionId(rig.session.clone());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        use crate::runner::host::Host;
+        let state = host.state(&key, &native).await.unwrap().0;
+        if state == crate::runner::host::HostState::Idle {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the new Pi's state was never read: {state:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = ended(&runner, &core, &turn["run_id"], 30).await;
+    assert_eq!(status["state"], "interrupted", "{status}");
+    let next = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "after-restart", "prompt": "AFTER_RESTART"}),
+    )
+    .await;
+    let status = open_tests::run_end(&runner, &core, &next["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    hosted.shutdown().await;
+}
+
+/// A send naming another model than the session's selection has Pi switch to it over
+/// RPC before its prompt goes out, for that run only: the model call names the send's
+/// model, and a later send naming none runs under the selection again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_switches_to_a_sends_model_before_its_prompt() {
+    let rig = rig().await;
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let alternate = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "alternate", "prompt": "ALTERNATE_MODEL",
+            "model": {"provider": "probe", "model": "probe-alt"}}),
+    )
+    .await;
+    let status = open_tests::run_end(&runner, &core, &alternate["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(
+        rig.models_asked_for("ALTERNATE_MODEL"),
+        [json!("probe-alt")]
+    );
+    // A model no head here lists is refused when the send is.
+    let refused = open_tests::call_as(
+        &runner,
+        &core,
+        "session.send",
+        json!({"send_id": "unknown-model", "prompt": "UNKNOWN_MODEL",
+            "model": {"provider": "probe", "model": "no-such-model"}}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "invalid_params", "{refused:?}");
+
+    let selected = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "selected", "prompt": "SELECTED_MODEL"}),
+    )
+    .await;
+    let status = open_tests::run_end(&runner, &core, &selected["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(rig.models_asked_for("SELECTED_MODEL"), [json!("probe")]);
+    hosted.shutdown().await;
+}
+
+/// A hosted Pi whose attach the module refuses is stopped within seconds, long before
+/// its attach deadline, and started again with the backoff; it never calls the model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_whose_attach_is_refused_is_stopped() {
+    let rig = rig().await;
+    // Only the turn that made the session file has called the model so far.
+    let calls = open_tests::captures(rig.mock.1).len();
+    open_tests::refuse_plans(&rig.f);
+    let hosted = start_with(rig.settings(open_tests::host(&rig.f)));
+    until("the head's Pi to start", 30, &rig.stderr, || {
+        running_pid(&rig.data).is_some()
+    })
+    .await;
+    let first = running_pid(&rig.data).unwrap();
+    let started = Instant::now();
+    until("the refused Pi to stop", 15, &rig.stderr, || {
+        read_identity(first).unwrap().is_none()
+    })
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "the refused Pi ran on until its attach deadline"
+    );
+    assert!(!open_tests::attached(&rig.f, &rig.session));
+    until("the head's Pi to start again", 30, &rig.stderr, || {
+        running_pid(&rig.data).is_some_and(|pid| pid != first)
+    })
+    .await;
+    assert_eq!(
+        open_tests::captures(rig.mock.1).len(),
+        calls,
+        "a Pi whose attach was refused called the model"
+    );
     hosted.shutdown().await;
 }

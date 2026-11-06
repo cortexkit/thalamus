@@ -299,8 +299,9 @@ pub const GROUPS_PI: &[&str] = &[
     // A steer joins the running turn: Pi takes it as a delivery its extension claims
     // and hands to Pi's model loop as a steer.
     groups::STEER,
-    // A run is cancelled by pushing an interrupt the extension applies by aborting Pi's
-    // turn, by its owner or by a sender the plan names with `interrupt` (an app's Stop).
+    // A run is cancelled by stopping Pi's turn over Pi's RPC pipe (`clear_queue`, then
+    // `abort`), by its owner or by a sender the plan names with `interrupt` (an app's
+    // Stop).
     groups::RUN_CANCEL,
     groups::RUN_CANCEL_BY_INTERRUPT,
     // Plan-named senders, plan templates and ordered delivery lists, narrowed to
@@ -331,6 +332,13 @@ pub const GROUPS_PI: &[&str] = &[
     // A send may say whose words it carries (`speaks_for`) or that it is the module's own
     // automatic message (`notice`); the marks are kept with the send's record.
     groups::MESSAGE_MARKS,
+    // A send may name its run's model, and a plan's `model` selects the model of later
+    // runs; until one does, the selection is the model Pi reported at attach. Before a
+    // run's first prompt goes out, the module has Pi switch to the run's model over RPC
+    // (`set_model`, and `set_thinking_level` for a variant) while Pi is idle, as OpenCode
+    // 2 switches its session's model (`runner::head_selection`). Only the standard tier
+    // is taken: no `service_tier`.
+    groups::HEAD_SELECTION,
 ];
 /// The delivery list modes Pi heads take (runner contract `delivery_order_modes`).
 const PI_DELIVERY_MODES: &[&str] = &["tool_result", "steer", "idle_start"];
