@@ -52,6 +52,36 @@ fn attached(id: &str, send_id: &str) -> Value {
     params["content"] = json!([{"type":"upload","upload_id":id}]);
     params
 }
+/// A send whose delivery list (`delivery: ["steer", ...]`) puts `steer` first, sent
+/// while a run is going, joins that run under a new delivery id. The host reads the send's files by that delivery, so its
+/// uploads must be found under it, or a photo sent mid-turn is posted as an empty message.
+#[tokio::test]
+async fn an_ordered_send_that_joins_the_running_run_keeps_its_uploads() {
+    let f = fixture();
+    admit(&f, &owner()).await;
+    let bytes = b"photo bytes";
+    let id = upload(&f, bytes).await;
+    let params = json!({"send_id":"photo", "prompt":"look at this", "delivery":["steer", "idle_start"],
+        "content":[{"type":"upload","upload_id":id}]});
+    f.call(&owner(), "session.send", params).await.unwrap();
+    f.runner.observe(&owner().session_ref().unwrap()).await;
+    let delivery: String = f
+        .store
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT json_extract(record,'$.delivery_id') FROM harness_runner_send WHERE send_id LIKE '%\"photo\"%'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert!(delivery.ends_with(":join"), "{delivery}");
+    assert_eq!(
+        f.runner.delivery_uploads(&delivery).unwrap(),
+        vec![("image/png".to_owned(), bytes.to_vec())]
+    );
+}
+
 /// Rows in the upload, upload-send, upload-chunk, upload-digest and media-index tables.
 fn upload_rows(f: &Fixture) -> u64 {
     f.store.with_conn(|c|c.query_row("SELECT (SELECT count(*) FROM harness_runner_upload) + (SELECT count(*) FROM harness_runner_upload_send) + (SELECT count(*) FROM harness_runner_upload_chunk) + (SELECT count(*) FROM harness_runner_upload_digest) + (SELECT count(*) FROM harness_runner_media)", [], |r|r.get(0))).unwrap()

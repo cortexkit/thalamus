@@ -1364,6 +1364,7 @@ impl Runner {
                     "queue"
                 }
                 .into();
+                let chosen_from = send.delivery_id.clone();
                 if let Some(active) = active.filter(|_| send.delivery == "steer") {
                     send.run_id = active.run_id.clone();
                     if let Some(base) = send.delivery_id.strip_suffix(":start") {
@@ -1404,8 +1405,14 @@ impl Runner {
                 }
                 // Freeze the chosen mode and run before handing anything to the host.
                 // Recovery must repeat this handoff, not choose a different boundary.
+                // A send that joins the running run is handed over under its `:join`
+                // delivery, so the uploads it named under `:start` go with it; without
+                // them the host would post the send without its files.
                 self.store.write(session_ref, |tx| {
                     tx.put_send(&send.send_id, send)?;
+                    if send.delivery_id != chosen_from {
+                        tx.copy_send_uploads(&chosen_from, &send.delivery_id)?;
+                    }
                     for run in runs.iter().filter(|r| changed_runs.contains(&r.run_id)) {
                         tx.put_run_state(&run.run_id, run)?;
                     }
