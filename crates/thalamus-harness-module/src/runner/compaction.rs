@@ -1354,6 +1354,7 @@ impl Runner {
         // Otherwise the whole transcript is read from the host: by far the slowest way to
         // answer, so each one is logged with what it cost, what the call selected and why
         // reading only that couldn't answer it.
+        drop(window_rows);
         let whole_started = std::time::Instant::now();
         let rows = self
             .host_rows(&session_ref, &session, None)
