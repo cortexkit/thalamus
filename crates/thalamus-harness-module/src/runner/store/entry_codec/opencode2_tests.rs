@@ -134,3 +134,61 @@ fn switch_rows_are_no_turn_and_prompts_are() {
         assert!(!decoded.turn, "{name}: a switch is no turn");
     }
 }
+
+/// A 1×1 PNG, base64-encoded.
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+/// OpenCode 2.2.3 stores an image a tool answered with as a `file` block of the tool
+/// item's `state.content` whose `uri` is the base64 `data:` URL; a person's attached
+/// image is a `files` entry with base64 `data`. Both are media: a descriptors read
+/// serves each as a `media_ref` over the decoded bytes, in place, with no part key of its
+/// own, and the media index records where each sits.
+#[test]
+fn tool_result_and_attached_images_are_described_as_media_over_their_decoded_bytes() {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(PNG)
+        .unwrap();
+    let sha256 = cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes);
+    let row = assistant(
+        Some(20),
+        Some("tool-calls"),
+        json!([{"type": "tool", "id": "call_probe", "name": "bash", "executed": false,
+        "state": {"status": "completed", "input": {"command": "x"}, "metadata": {"truncated": false},
+            "content": [
+                {"type": "text", "text": "before-media"},
+                {"type": "file", "mime": "image/png", "uri": format!("data:image/png;base64,{PNG}")},
+                {"type": "text", "text": "after-media"},
+            ]}}]),
+    );
+    let (described, _, media) = OpenCode2.describe(&row, false).unwrap();
+    let block = &described.serve(0).unwrap()["content"][0]["state"]["content"][1];
+    assert_eq!(block["type"], "file");
+    assert_eq!(block["mime"], "image/png");
+    let reference = &block["uri"];
+    assert_eq!(reference["type"], "media_ref", "{block}");
+    assert_eq!(reference["sha256"], sha256);
+    assert_eq!(reference["byte_size"], bytes.len());
+    assert!(
+        reference.get("part").is_none(),
+        "a nested ref has no part key"
+    );
+    assert_eq!(
+        media,
+        [MediaPart {
+            path: "$.content[0].state.content[1].uri".into(),
+            mime: "image/png".into(),
+            size: bytes.len() as u64,
+            sha256: sha256.clone(),
+        }]
+    );
+
+    let user = json!({"id": "msg_u", "type": "user", "text": "Look at this.", "time": {"created": 5},
+        "files": [{"data": PNG, "mime": "image/png", "source": {"type": "inline"}}]});
+    let (described, _, media) = OpenCode2.describe(&user, false).unwrap();
+    let reference = &described.serve(0).unwrap()["files"][0]["data"];
+    assert_eq!(reference["type"], "media_ref");
+    assert_eq!(reference["sha256"], sha256);
+    assert_eq!(media[0].path, "$.files[0].data");
+}

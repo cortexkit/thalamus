@@ -215,8 +215,13 @@ fn payloads(row: &Value) -> Vec<Payload> {
     }
     for (index, file) in row["files"].as_array().into_iter().flatten().enumerate() {
         let at = media::pointer("/files", &index.to_string());
-        file_data(file, &at, &mut out);
-        media::strings(file, &at, &|key| key == "data", &mut out);
+        let held = file_data(file, &at, &mut out);
+        media::strings(
+            file,
+            &at,
+            &|key| key == "data" || Some(key) == held,
+            &mut out,
+        );
     }
     for (index, item) in content(row).iter().enumerate() {
         let at = media::pointer("/content", &index.to_string());
@@ -246,8 +251,13 @@ fn payloads(row: &Value) -> Vec<Payload> {
                         &media::pointer(&state_at, "content"),
                         &block_index.to_string(),
                     );
-                    file_data(block, &block_at, &mut out);
-                    media::strings(block, &block_at, &|key| key == "data", &mut out);
+                    let held = file_data(block, &block_at, &mut out);
+                    media::strings(
+                        block,
+                        &block_at,
+                        &|key| key == "data" || Some(key) == held,
+                        &mut out,
+                    );
                 }
                 media::strings(
                     item,
@@ -269,16 +279,32 @@ fn payloads(row: &Value) -> Vec<Payload> {
 }
 
 /// The media payload of an OpenCode 2 file or media block at `at`, when it carries its
-/// bytes inline as base64 `data`. A file stored by reference stays as it is.
-fn file_data(file: &Value, at: &str, out: &mut Vec<Payload>) {
-    let Some(bytes) = file["data"].as_str().and_then(media::base64_bytes) else {
-        return;
-    };
-    let mime = file["mime"]
-        .as_str()
-        .or_else(|| file["mediaType"].as_str())
-        .unwrap_or("application/octet-stream");
-    out.push(media::media(media::pointer(at, "data"), None, mime, &bytes));
+/// bytes inline ([`inline_media`]). Returns the member that holds them, which is then
+/// not described again as text. A file stored by reference stays as it is.
+fn file_data(file: &Value, at: &str, out: &mut Vec<Payload>) -> Option<&'static str> {
+    let (member, mime, bytes) = inline_media(file)?;
+    out.push(media::media(
+        media::pointer(at, member),
+        None,
+        &mime,
+        &bytes,
+    ));
+    Some(member)
+}
+
+/// The bytes an OpenCode 2 file or media block carries inline, with the member holding
+/// them and the media's MIME type. OpenCode 2.2.3 keeps a user row's attached file as
+/// base64 `data`, and a tool result's file block as the base64 `data:` URL the tool
+/// answered with, in `uri`. Any other `uri` names a file stored elsewhere and carries no
+/// bytes. The MIME type is the block's own, else the data URL's.
+pub(crate) fn inline_media(file: &Value) -> Option<(&'static str, String, Vec<u8>)> {
+    let declared = file["mime"].as_str().or_else(|| file["mediaType"].as_str());
+    if let Some(bytes) = file["data"].as_str().and_then(media::base64_bytes) {
+        let mime = declared.unwrap_or("application/octet-stream");
+        return Some(("data", mime.to_owned(), bytes));
+    }
+    let (url_mime, bytes) = file["uri"].as_str().and_then(media::data_url)?;
+    Some(("uri", declared.unwrap_or(url_mime).to_owned(), bytes))
 }
 
 #[cfg(test)]

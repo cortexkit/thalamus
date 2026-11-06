@@ -1059,7 +1059,7 @@ impl Runner {
             // Entries are served as the host stored them; inline reads put attachments
             // in place.
             let rendered = if media == MediaMode::Inline {
-                super::attachments::inline(&message)
+                super::attachments::inline(&message, &session.harness)
             } else {
                 None
             };

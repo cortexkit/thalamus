@@ -416,6 +416,11 @@ fn file(file: &Value) -> Option<(String, Vec<u8>)> {
     Some((file["mime"].as_str().unwrap_or(mime).to_owned(), bytes))
 }
 pub(super) fn has_media_refs(message: &Value) -> bool {
+    let opencode2_ref =
+        |block: &Value| block["data"]["type"] == "media_ref" || block["uri"]["type"] == "media_ref";
+    fn items(value: &Value) -> &[Value] {
+        value.as_array().map_or(&[], Vec::as_slice)
+    }
     message["parts"]
         .as_array()
         .into_iter()
@@ -428,6 +433,11 @@ pub(super) fn has_media_refs(message: &Value) -> bool {
                         .into_iter()
                         .flatten()
                         .any(|file| file["url"]["type"] == "media_ref"))
+        })
+        // An OpenCode 2 row keeps media in a user row's files and in tool result blocks.
+        || items(&message["files"]).iter().any(opencode2_ref)
+        || items(&message["content"]).iter().any(|item| {
+            item["type"] == "tool" && items(&item["state"]["content"]).iter().any(opencode2_ref)
         })
 }
 
@@ -444,7 +454,12 @@ fn marker(attachment: &Value) -> Option<String> {
 
 /// Preserve the host's legacy message shape, replacing byte-backed files with
 /// text rather than adding block kinds to readers that did not request media.
-pub(super) fn inline(message: &Value) -> Option<Value> {
+/// `harness` is the session's: an OpenCode 2 row keeps its media elsewhere than an
+/// OpenCode 1 message ([`inline_opencode2`]).
+pub(super) fn inline(message: &Value, harness: &str) -> Option<Value> {
+    if harness == crate::opencode2::HARNESS {
+        return inline_opencode2(message);
+    }
     let mut result = message.clone();
     let mut changed = false;
     for part in result["parts"].as_array_mut().into_iter().flatten() {
@@ -488,6 +503,58 @@ pub(super) fn inline(message: &Value) -> Option<Value> {
                 changed = true;
             }
         }
+    }
+    changed.then_some(result)
+}
+
+/// [`inline`] for an OpenCode 2 row. A user row's attached file that carries its bytes
+/// becomes a text item holding its marker, in its place among the row's `files`. A tool
+/// result with a byte-backed block becomes the one text block a text-only result is
+/// stored as: its text blocks and its media blocks' markers, in stored order, joined.
+/// The bytes are found where the OpenCode 2 entry codec finds them for descriptors.
+fn inline_opencode2(message: &Value) -> Option<Value> {
+    let marker = |block: &Value| {
+        let (_, mime, bytes) = super::store::entry_codec::opencode2::inline_media(block)?;
+        Some(wire::marker(
+            crate::runner::descriptor::media_kind(&mime),
+            &mime,
+            bytes.len() as u64,
+            &cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes),
+            "not_requested",
+        ))
+    };
+    let mut result = message.clone();
+    let mut changed = false;
+    for file in result["files"].as_array_mut().into_iter().flatten() {
+        if let Some(text) = marker(file) {
+            *file = json!({"type":"text","text":text});
+            changed = true;
+        }
+    }
+    for item in result["content"].as_array_mut().into_iter().flatten() {
+        if item["type"] != "tool" {
+            continue;
+        }
+        let Some(blocks) = item["state"]["content"].as_array() else {
+            continue;
+        };
+        let markers: Vec<Option<String>> = blocks.iter().map(marker).collect();
+        if markers.iter().all(Option::is_none) {
+            continue;
+        }
+        let texts: Vec<String> = blocks
+            .iter()
+            .zip(markers)
+            .filter_map(|(block, marker)| {
+                marker.or_else(|| {
+                    (block["type"] == "text")
+                        .then(|| block["text"].as_str().map(str::to_owned))
+                        .flatten()
+                })
+            })
+            .collect();
+        item["state"]["content"] = json!([{"type":"text","text":wire::join_tool_result(&texts)}]);
+        changed = true;
     }
     changed.then_some(result)
 }
