@@ -190,7 +190,7 @@ pub trait Host: Send + Sync {
     /// The ids of the compaction markers this host wrote at the runner's request, among
     /// `rows`, the session's transcript as [`Self::transcript`] (or the harness's store)
     /// gives it: a marker counts once it is there and finished.
-    fn written_markers(&self, _rows: &[Value]) -> Vec<String> {
+    fn written_markers(&self, _rows: &[crate::runner::store::harness_content::Row]) -> Vec<String> {
         Vec::new()
     }
     /// A new id for a compaction marker the runner asks this host for, in the form the
@@ -211,11 +211,12 @@ pub trait Host: Send + Sync {
         key: &str,
         session: &SessionId,
         after: Option<&str>,
-    ) -> Result<Option<Vec<Value>>, ReadError> {
+    ) -> Result<Option<Vec<crate::runner::store::harness_content::Row>>, ReadError> {
         let rows = self.transcript(key, session).await?;
-        Ok(crate::runner::store::harness_content::rows_after(
-            &rows, after,
-        ))
+        Ok(
+            crate::runner::store::harness_content::rows_after(&rows, after)
+                .map(|rows| rows.into_iter().map(std::sync::Arc::new).collect()),
+        )
     }
     async fn model_input(
         &self,

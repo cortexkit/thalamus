@@ -31,8 +31,8 @@ use crate::compaction::pi as journal;
 /// Map `rows`, a session's served rows on Pi's active path in order, to entries. The
 /// first entry takes ordinal `first_ordinal`. Parts carry no numbers yet (see
 /// [`super::number`]).
-pub fn entries(
-    rows: &[Value],
+pub fn entries<R: std::borrow::Borrow<Value>>(
+    rows: &[R],
     first_ordinal: u64,
     known: &Known,
 ) -> Result<Vec<Entry>, Unreadable> {
@@ -41,7 +41,7 @@ pub fn entries(
     for (index, row) in rows.iter().enumerate() {
         if let Some(entry) = entry(
             index,
-            row,
+            row.borrow(),
             first_ordinal + out.len() as u64,
             known,
             &results,
@@ -54,9 +54,10 @@ pub fn entries(
 
 /// The `toolResult` rows of `rows`, by the id of the call each answers: where a call's
 /// tool part takes its result from.
-pub fn results(rows: &[Value]) -> HashMap<&str, &Value> {
+pub fn results<R: std::borrow::Borrow<Value>>(rows: &[R]) -> HashMap<&str, &Value> {
     rows.iter()
-        .filter(|row| journal::role(row) == Some("toolResult"))
+        .map(std::borrow::Borrow::borrow)
+        .filter(|row: &&Value| journal::role(row) == Some("toolResult"))
         .filter_map(|row| Some((row["message"]["toolCallId"].as_str()?, &row["message"])))
         .collect()
 }

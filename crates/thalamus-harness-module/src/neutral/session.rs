@@ -730,6 +730,23 @@ impl Compaction {
         entries: &[Entry],
         window: Option<&WindowBase>,
     ) -> Result<StepPlan, String> {
+        self.before_step_sized(session_ref, facts, route, before, entries, window, None)
+            .await
+    }
+
+    /// [`Self::before_step`], its estimate counting each part's size from `sizes`, the
+    /// sizes kept with `entries` when they were mapped ([`mapped::PartSizes`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn before_step_sized(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        route: &dyn Route,
+        before: &Before<'_>,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+        sizes: Option<&mapped::PartSizes>,
+    ) -> Result<StepPlan, String> {
         let rules = facts.rules();
         // A pending view that still fits applies first: the request renders from it, so
         // whether the request fits is judged under it.
@@ -775,9 +792,9 @@ impl Compaction {
         // whole, so it is the same under every plan version (`plan::rendered_tokens`).
         let planned = super::plan::host_plan(entries, applied_view.as_ref(), plan_version, window);
         let estimate = surface.saturating_add(match &planned {
-            Ok(plan) => super::plan::plan_tokens(entries, plan),
+            Ok(plan) => super::plan::plan_tokens_sized(entries, plan, sizes),
             // As `rendered_tokens` estimates a view that doesn't fit: without it.
-            Err(_) => super::plan::rendered_tokens(entries, None, window),
+            Err(_) => super::plan::rendered_tokens_sized(entries, None, window, sizes),
         });
         let mut before = before.clone();
         before.request_tokens = measured_estimate(entries, &requests, estimate);
@@ -891,10 +908,11 @@ impl Compaction {
             estimate
         } else {
             let _span = span("estimate");
-            surface.saturating_add(super::plan::rendered_tokens(
+            surface.saturating_add(super::plan::rendered_tokens_sized(
                 entries,
                 stored.views.applied.as_ref(),
                 window,
+                sizes,
             ))
         };
         let saving = span("step_state");

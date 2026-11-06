@@ -59,7 +59,7 @@ pub(super) struct Window<'a> {
     /// Its entries, numbered.
     pub entries: &'a [Entry],
     /// The host's messages they were mapped from, as the host served them.
-    pub rows: &'a [Value],
+    pub rows: &'a [crate::runner::store::harness_content::Row],
     /// Its cut.
     pub base: &'a WindowBase,
 }
@@ -73,7 +73,7 @@ impl Window<'_> {
             .find(|entry| entry.ordinal == ordinal)?
             .mid;
         let row = self.rows.iter().find(|row| row["id"] == mid.as_str())?;
-        Some((mid.clone(), row.clone()))
+        Some((mid.clone(), Value::clone(row)))
     }
 }
 

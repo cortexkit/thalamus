@@ -44,14 +44,14 @@ const LOCATION_PREFIX: &str = "The working directory has been changed to ";
 /// Map `rows`, a session's rows in `seq` order, to entries. The first entry takes ordinal
 /// `first_ordinal`. Parts carry no numbers yet: numbering needs the latest marker's cut
 /// ([`super::number`]).
-pub fn entries(
-    rows: &[Value],
+pub fn entries<R: std::borrow::Borrow<Value>>(
+    rows: &[R],
     first_ordinal: u64,
     known: &Known,
 ) -> Result<Vec<Entry>, Unreadable> {
     let mut out = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
-        if let Some(entry) = entry(index, row, first_ordinal + out.len() as u64, known)? {
+        if let Some(entry) = entry(index, row.borrow(), first_ordinal + out.len() as u64, known)? {
             out.push(entry);
         }
     }

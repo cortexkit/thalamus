@@ -544,6 +544,11 @@ impl Rig {
 #[derive(Default)]
 pub(super) struct WindowHost {
     pub rows: Mutex<Vec<Value>>,
+    /// The rows the last read handed out. A row unchanged since is handed out again as
+    /// the same shared row, as a host that keeps its rows does (the OpenCode 2 host's
+    /// kept transcript, the Pi journal reader's served rows); a changed or new one as a
+    /// new one.
+    shared: Mutex<std::collections::HashMap<String, crate::runner::store::harness_content::Row>>,
     /// Reads of the whole transcript (listed from its first row).
     pub whole_reads: AtomicUsize,
     /// Rows every transcript read listed, together.
@@ -574,7 +579,10 @@ impl crate::runner::host::Host for WindowHost {
         _key: &str,
         _session: &thalamus_harness::contract::SessionId,
         after: Option<&str>,
-    ) -> Result<Option<Vec<Value>>, thalamus_harness::read_surface::ReadError> {
+    ) -> Result<
+        Option<Vec<crate::runner::store::harness_content::Row>>,
+        thalamus_harness::read_surface::ReadError,
+    > {
         let rows =
             crate::runner::store::harness_content::rows_after(&self.rows.lock().unwrap(), after);
         if after.is_none() {
@@ -582,7 +590,22 @@ impl crate::runner::host::Host for WindowHost {
         }
         self.listed
             .fetch_add(rows.as_ref().map_or(0, Vec::len), Ordering::Relaxed);
-        Ok(rows)
+        let mut shared = self.shared.lock().unwrap();
+        Ok(rows.map(|rows| {
+            rows.into_iter()
+                .map(|row| {
+                    let id = row["id"].as_str().unwrap_or_default().to_owned();
+                    match shared.get(&id) {
+                        Some(kept) if **kept == row => kept.clone(),
+                        _ => {
+                            let row = std::sync::Arc::new(row);
+                            shared.insert(id, row.clone());
+                            row
+                        }
+                    }
+                })
+                .collect()
+        }))
     }
     async fn model_limits(
         &self,
