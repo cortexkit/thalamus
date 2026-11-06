@@ -101,11 +101,11 @@ pub fn ending(result: &Value) -> TurnEnding {
         .filter(|text| !text.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("Claude Code ended the turn: {subtype} ({reason})"));
-    TurnEnding::Failed(cortexkit_role_llm_runner::run::RunError::new(
+    TurnEnding::Failed(Box::new(cortexkit_role_llm_runner::run::RunError::new(
         "provider",
         message,
         if code.is_empty() { "error" } else { code },
-    ))
+    )))
 }
 
 #[cfg(test)]

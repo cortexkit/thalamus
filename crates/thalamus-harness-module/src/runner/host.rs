@@ -107,7 +107,7 @@ pub enum TurnEnding {
     /// going away mid-turn.
     Interrupted,
     /// The turn ended with an error the host reported.
-    Failed(cortexkit_role_llm_runner::run::RunError),
+    Failed(Box<cortexkit_role_llm_runner::run::RunError>),
 }
 
 #[async_trait]

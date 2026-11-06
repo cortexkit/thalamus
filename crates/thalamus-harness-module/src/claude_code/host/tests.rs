@@ -105,7 +105,6 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
         id,
         project: dir.to_path_buf(),
         model: "claude-haiku-5-5".into(),
-        system: String::new(),
         folder: dir.join("s"),
         file: dir.join("s.jsonl"),
         state: Mutex::new(State {

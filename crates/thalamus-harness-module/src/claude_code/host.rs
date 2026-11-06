@@ -68,12 +68,13 @@ const SETTLE: Duration = Duration::from_secs(4);
 const UNREADABLE: &str = "transcript_unreadable";
 
 /// What a Claude Code session needs from the module's MCP server (the head wires it in).
+/// The server serves each session the tool definitions the runner froze for it (the
+/// session's surface, `Runner::surface_in_effect`), which the host also allows Claude
+/// Code to call.
 pub trait SessionTools: Send + Sync {
     /// The `--mcp-config` value naming the one MCP server, [`super::tool_names::SERVER`],
     /// that serves session `session_ref` its plan's tools.
     fn mcp_config(&self, session_ref: &str) -> Result<Value, String>;
-    /// The plan's tool names as the model sees them, which Claude Code may call unasked.
-    fn tool_names(&self, session_ref: &str) -> Vec<String>;
 }
 
 /// The stdin `uuid` of a delivery: derived from the delivery's id, so the conversation row
@@ -126,7 +127,6 @@ struct Session {
     id: uuid::Uuid,
     project: PathBuf,
     model: String,
-    system: String,
     folder: PathBuf,
     file: PathBuf,
     state: Mutex<State>,
@@ -209,6 +209,23 @@ impl ClaudeCodeHost {
             .map(|session| session.reference.clone())
     }
 
+    /// Stop every session's process and forget the sessions, as the module does when it
+    /// stops: each session resumes from its file when the next module relaunches it.
+    pub async fn shutdown(&self) {
+        let sessions: Vec<Arc<Session>> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain()
+            .map(|(_, session)| session)
+            .collect();
+        for session in sessions {
+            session.closed.store(true, Ordering::SeqCst);
+            session.wake.notify_one();
+            Self::stop_process(&session).await;
+        }
+    }
+
     fn runner(&self) -> Option<Arc<Runner>> {
         self.runner.get().and_then(Weak::upgrade)
     }
@@ -257,6 +274,12 @@ impl ClaudeCodeHost {
             .clone()
             .ok_or("the MCP server isn't running")?;
         self.checked_version().await?;
+        // The plan's system text and tools, as the runner froze them for the session.
+        let surface = self
+            .runner()
+            .ok_or("the runner isn't attached")?
+            .surface_on_record(&session.reference)
+            .map_err(|refusal| refusal.message)?;
         let spec = Spec {
             executable: self.config.executable.clone(),
             folder: session.folder.clone(),
@@ -264,12 +287,17 @@ impl ClaudeCodeHost {
             session: session.id,
             resume: session.file.exists(),
             model: session.model.clone(),
-            system: session.system.clone(),
+            system: surface["system_text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
             mcp_config: tools.mcp_config(&session.reference)?,
-            allowed_tools: tools
-                .tool_names(&session.reference)
-                .iter()
-                .map(|name| super::tool_names::claude_name(name))
+            allowed_tools: surface["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| tool["name"].as_str())
+                .map(super::tool_names::claude_name)
                 .collect(),
             plugin: self.config.plugin.clone(),
             gateway,
@@ -594,6 +622,7 @@ async fn read_events(session: Weak<Session>, stdout: tokio::process::ChildStdout
         let Some(event) = stream::event(&line) else {
             continue;
         };
+        tracing::debug!(target: "claude_code", session = %session.reference, ?event, "Claude Code event");
         session.mark(|state| apply(state, generation, event));
     }
 }
@@ -711,6 +740,14 @@ impl Host for ClaudeCodeHost {
         true
     }
 
+    /// The plan's tools are served by the module's own MCP server, from the definitions
+    /// the runner freezes for the session at admission (no second fetch), and its system
+    /// text and tools reach Claude Code when the session's process starts. Mid-session
+    /// plan changes are not served yet (their groups aren't declared).
+    fn reinstalls_in_place(&self) -> bool {
+        true
+    }
+
     /// Model requests go to Anthropic, through the module's gateway.
     fn serves_provider(&self, provider: &str) -> bool {
         provider == "anthropic"
@@ -791,7 +828,6 @@ impl Host for ClaudeCodeHost {
             id,
             project,
             model,
-            system: launch.bootstrap.system.clone().unwrap_or_default(),
             folder,
             file: file.clone(),
             state: Mutex::new(State::default()),
@@ -910,9 +946,11 @@ impl Host for ClaudeCodeHost {
             state.alive && state.busy
         };
         if !running {
+            tracing::info!(target: "claude_code", session = %found.reference, "no turn runs; nothing to interrupt");
             return Ok(());
         }
         let request = format!("interrupt-{}", uuid::Uuid::new_v4());
+        tracing::info!(target: "claude_code", session = %found.reference, %request, "interrupting the running turn");
         self.write(&found, &stream::interrupt_line(&request))
             .await
             .map_err(|_| InterruptError::TransportUnavailable)

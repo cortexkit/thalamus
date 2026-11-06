@@ -112,7 +112,7 @@ impl Rig {
         session.host = Some(launched.session.clone());
         session.lineage_generation = 1;
         session.lineage = crate::runner::lineage::lineage_id(&reference, 1);
-        session.launch = launch.into();
+        session.launch = launch;
         f.runner
             .store
             .write(&reference, |tx| {

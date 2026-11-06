@@ -2152,7 +2152,7 @@ impl Runner {
                                 host::TurnEnding::Completed => ("completed".to_owned(), None),
                                 host::TurnEnding::Interrupted => ("interrupted".to_owned(), None),
                                 host::TurnEnding::Failed(error) => {
-                                    ("error".to_owned(), Some(error.clone()))
+                                    ("error".to_owned(), Some(error.as_ref().clone()))
                                 }
                             })
                         }
