@@ -286,6 +286,7 @@ pub(crate) fn fill_bodies(
             .unwrap_or_else(|p| p.into_inner())
             .entry(read.session_ref.clone())
             .or_default() += 1;
+        super::count_held_body_read();
     }
     let mut found = read
         .reader

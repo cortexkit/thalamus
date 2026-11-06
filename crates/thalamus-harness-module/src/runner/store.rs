@@ -75,6 +75,99 @@ pub(crate) static HOST_BODY_READS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, u64>>,
 > = std::sync::LazyLock::new(Default::default);
 
+/// For tests: calls that read message bodies from the harness, by the store connection
+/// the reading thread held while it waited for the harness's answer. Counted per thread,
+/// since every session test uses the same session reference: a test on a one-thread
+/// runtime reads its own counts.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HeldReads {
+    /// With the store's single writer held: every session's store work waited meanwhile.
+    pub writer: u64,
+    /// With one of the store's few pooled read connections held.
+    pub pool: u64,
+    /// With no store connection held.
+    pub free: u64,
+}
+
+#[cfg(test)]
+impl std::ops::Sub for HeldReads {
+    type Output = Self;
+    fn sub(self, before: Self) -> Self {
+        Self {
+            writer: self.writer - before.writer,
+            pool: self.pool - before.pool,
+            free: self.free - before.free,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many writer and pooled store connections the calling thread holds open.
+    static HOLDING: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    static HELD_BODY_READS: std::cell::Cell<HeldReads> = const {
+        std::cell::Cell::new(HeldReads { writer: 0, pool: 0, free: 0 })
+    };
+}
+
+/// For tests: the calling thread's body reads so far ([`HeldReads`]).
+#[cfg(test)]
+pub(crate) fn held_body_reads() -> HeldReads {
+    HELD_BODY_READS.with(std::cell::Cell::get)
+}
+
+/// For tests: marks the calling thread as holding a store connection until dropped, so
+/// [`held_body_reads`] can tell which body reads wait on the harness with one held.
+#[cfg(test)]
+pub(crate) struct Holding {
+    writer: bool,
+}
+
+#[cfg(test)]
+impl Holding {
+    pub(crate) fn writer() -> Self {
+        HOLDING.with(|held| held.set((held.get().0 + 1, held.get().1)));
+        Self { writer: true }
+    }
+    pub(crate) fn pool() -> Self {
+        HOLDING.with(|held| held.set((held.get().0, held.get().1 + 1)));
+        Self { writer: false }
+    }
+}
+
+#[cfg(test)]
+impl Drop for Holding {
+    fn drop(&mut self) {
+        HOLDING.with(|held| {
+            let (writer, pool) = held.get();
+            held.set(if self.writer {
+                (writer - 1, pool)
+            } else {
+                (writer, pool - 1)
+            })
+        });
+    }
+}
+
+/// For tests: count one read of bodies from the harness in [`held_body_reads`], by the
+/// connection the calling thread holds.
+#[cfg(test)]
+pub(crate) fn count_held_body_read() {
+    let (writer, pool) = HOLDING.with(|held| held.get());
+    HELD_BODY_READS.with(|reads| {
+        let mut counted = reads.get();
+        if writer > 0 {
+            counted.writer += 1;
+        } else if pool > 0 {
+            counted.pool += 1;
+        } else {
+            counted.free += 1;
+        }
+        reads.set(counted);
+    });
+}
+
 /// Per session, for tests: whole session records decoded, and their bytes.
 #[cfg(test)]
 pub(crate) static RECORD_DECODES: std::sync::LazyLock<
@@ -908,6 +1001,8 @@ impl Store {
         let (value, appended, finished, hints, turns) = self
             .db
             .with_conn_fenced(|tx| {
+                #[cfg(test)]
+                let _holding = Holding::writer();
                 let mut handle = Tx {
                     tx,
                     session_ref,
@@ -977,6 +1072,8 @@ impl Store {
         let mut out = None;
         self.db
             .remove(kind, ids, |tx, _| {
+                #[cfg(test)]
+                let _holding = Holding::writer();
                 let mut handle = Tx {
                     tx,
                     session_ref,
@@ -1057,6 +1154,8 @@ impl Store {
         let changed = std::cell::RefCell::new(None);
         self.db
             .with_read(|connection| {
+                #[cfg(test)]
+                let _holding = Holding::pool();
                 // `with_read` runs this inside a read transaction it opened, but a `Tx`
                 // is built over a `rusqlite::Transaction`, which only opening one yields.
                 // Its transaction has read nothing yet, so it is ended and this one is
@@ -1088,6 +1187,8 @@ impl Store {
         let changed = std::cell::RefCell::new(None);
         self.db
             .with_conn(|connection| {
+                #[cfg(test)]
+                let _holding = Holding::writer();
                 let tx = connection.unchecked_transaction()?;
                 served_change(&changed, f(&self.reading(&tx, session_ref)))
             })

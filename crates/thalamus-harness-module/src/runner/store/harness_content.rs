@@ -593,29 +593,35 @@ pub(crate) fn test_database(
     conn.execute("INSERT INTO session VALUES (?1)", [session])
         .unwrap();
     for message in messages {
-        let mut info = message["info"].clone();
-        let id = info["id"].as_str().unwrap().to_owned();
-        info.as_object_mut().unwrap().remove("id");
-        info.as_object_mut().unwrap().remove("sessionID");
-        conn.execute(
-            "INSERT INTO message VALUES (?1,?2,1,?3)",
-            rusqlite::params![id, session, info.to_string()],
-        )
-        .unwrap();
-        for part in message["parts"].as_array().unwrap() {
-            let mut data = part.clone();
-            let part_id = data["id"].as_str().unwrap().to_owned();
-            for key in ["id", "sessionID", "messageID"] {
-                data.as_object_mut().unwrap().remove(key);
-            }
-            conn.execute(
-                "INSERT INTO part VALUES (?1,?2,?3,?4)",
-                rusqlite::params![part_id, id, session, data.to_string()],
-            )
-            .unwrap();
-        }
+        put_test_message(&conn, session, message);
     }
     (path, conn)
+}
+
+#[cfg(test)]
+/// Store `message` of native session `session` in a [`test_database`], as the host does.
+pub(crate) fn put_test_message(conn: &rusqlite::Connection, session: &str, message: &Value) {
+    let mut info = message["info"].clone();
+    let id = info["id"].as_str().unwrap().to_owned();
+    info.as_object_mut().unwrap().remove("id");
+    info.as_object_mut().unwrap().remove("sessionID");
+    conn.execute(
+        "INSERT INTO message VALUES (?1,?2,1,?3)",
+        rusqlite::params![id, session, info.to_string()],
+    )
+    .unwrap();
+    for part in message["parts"].as_array().unwrap() {
+        let mut data = part.clone();
+        let part_id = data["id"].as_str().unwrap().to_owned();
+        for key in ["id", "sessionID", "messageID"] {
+            data.as_object_mut().unwrap().remove(key);
+        }
+        conn.execute(
+            "INSERT INTO part VALUES (?1,?2,?3,?4)",
+            rusqlite::params![part_id, id, session, data.to_string()],
+        )
+        .unwrap();
+    }
 }
 
 #[cfg(test)]
