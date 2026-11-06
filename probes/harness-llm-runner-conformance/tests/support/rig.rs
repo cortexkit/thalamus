@@ -200,6 +200,12 @@ pub struct Subject {
 /// The OpenCode provider that reaches the loopback model over the Anthropic Messages
 /// protocol, for sessions whose script needs it (`model::uses_anthropic_protocol`).
 const ANTHROPIC_PROVIDER: &str = "conformance-anthropic";
+/// The plan-note fixture's replacement system text, its owner's short note about it, and
+/// the tool its plan offers in place of `conformance_echo`.
+const PLAN_NOTES_SYSTEM_TEXT: &str =
+    "Conformance plan-notes system text: review every change before it lands, and report each finding.";
+const PLAN_NOTES_NOTE: &str = "Review changes before they land.";
+const PLAN_NOTES_KEPT_TOOL: &str = "conformance_kept";
 
 /// The plan that admits a user-command session.
 ///
@@ -386,10 +392,19 @@ impl Subject {
                 (format!("script-{n}{suffix}"), model)
             })
         }).collect();
+        // The Anthropic-protocol provider also lists each script under a Claude 5 id, which
+        // the plan-note cases run on (`model::model_id`).
+        let mut anthropic_models = models.clone();
+        for n in 0..1024 {
+            anthropic_models.insert(
+                model::claude_id(n),
+                json!({"name":format!("Claude script {n}"),"limit":{"context":1048576,"output":32768}}),
+            );
+        }
         let harness_config = root.join("harness.json");
         json_file(
             &harness_config,
-            &json!({"opencode2":{"executable":self.opencode,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models}}}}}),
+            &json!({"opencode2":{"executable":self.opencode,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":anthropic_models}}}}}),
         )?;
         let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json")),"CONFORMANCE_WORKDIR":root.join("project")});
         json_file(
@@ -833,6 +848,26 @@ impl LlmRunnerSubject for Subject {
     /// A head's plan is the plan a first send carries. The alternate plan asks the tool
     /// provider for its tools with other params, which makes it a different plan from
     /// the default one.
+    /// The plan-note cases' refresh: `conformance_echo`, which every session's first plan
+    /// offers, is gone (the provider serves `conformance_kept` in its place), and the plan
+    /// gains a system text the tools provider answers verbatim from the item's params.
+    fn plan_notes_fixture(&self) -> Option<cortexkit_role_llm_runner_conformance::PlanNotesFixture> {
+        let mut plan = self.plan();
+        plan["tool_items"][0]["params"]["tool_names"] = json!([PLAN_NOTES_KEPT_TOOL]);
+        plan["composition"]["providers"][0]["tools"] =
+            json!([{"name": PLAN_NOTES_KEPT_TOOL, "capabilities": []}]);
+        plan["composition_digest"] = json!(
+            cortexkit_role_tool_provider::catalog::composition_digest(&plan["composition"]).ok()?
+        );
+        plan["system_text_items"] = json!([{"provider": self.tool_provider_module(),
+            "preset": "conformance", "params": {"plan_notes_text": PLAN_NOTES_SYSTEM_TEXT}}]);
+        Some(cortexkit_role_llm_runner_conformance::PlanNotesFixture::new(
+            plan.as_object()?.clone(),
+            PLAN_NOTES_NOTE,
+            PLAN_NOTES_SYSTEM_TEXT,
+            "conformance_echo",
+        ))
+    }
     fn host_plan(&self, _session: &str, alternate: bool) -> Option<Map<String, Value>> {
         let mut plan = self.plan();
         if alternate {
@@ -926,13 +961,14 @@ impl LlmRunnerSubject for Subject {
             // turn, runs on the Anthropic-protocol provider; see
             // `model::uses_anthropic_protocol`.
             let model = self.model(session);
-            let provider = if self
-                .model
-                .shared
-                .0
-                .lock()
-                .unwrap()
-                .uses_anthropic_protocol(&model)
+            let provider = if model.starts_with("claude-")
+                || self
+                    .model
+                    .shared
+                    .0
+                    .lock()
+                    .unwrap()
+                    .uses_anthropic_protocol(&model)
             {
                 ANTHROPIC_PROVIDER
             } else {
