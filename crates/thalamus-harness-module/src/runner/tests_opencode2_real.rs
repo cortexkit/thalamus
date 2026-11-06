@@ -5250,7 +5250,7 @@ async fn store_contention_never_ends_a_running_turn() {
     .await;
     release.send(()).unwrap();
     holder.join().unwrap();
-    let refusal = refused.err().expect("the held writer refuses the batch");
+    let refusal = refused.expect_err("the held writer refuses the batch");
     assert_eq!(refusal, STORE_BUSY);
 
     let driver = TestDriver::hosting(&f.runner, &key);

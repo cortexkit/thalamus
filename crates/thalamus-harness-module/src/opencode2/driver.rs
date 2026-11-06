@@ -1268,14 +1268,15 @@ impl TestDriver {
         }
     }
 
-    /// A pass whose batch the runner refused with `refusal`, recorded as a pass that
-    /// handed the session's messages over records it.
+    /// Report a pass that failed because the runner refused its batch with `refusal`. The
+    /// refusal is classified as a real pass classifies it, and the driver then records
+    /// the failure and acts on it as it does after a real pass.
     pub(crate) fn batch_refused(&self, refusal: &str) {
         let failure = handing_failure(refusal.to_owned(), Some("msg_oldest".into()));
         self.driver.note(&self.native, &Err(failure));
     }
 
-    /// A pass that took the session's messages in, while the session still runs.
+    /// Report a pass that took the session's messages in while the session still runs.
     pub(crate) fn pass_succeeded(&self) {
         self.driver.note(&self.native, &Ok(Activity::Busy));
     }
