@@ -68,6 +68,26 @@ test("an assistant row keeps provider state for its own model and pairs its tool
   assert.equal((other.content[0] as { providerMetadata?: unknown }).providerMetadata, undefined);
 });
 
+test("a failed tool call restores its result as OpenCode's error value", () => {
+  const row = {
+    id: "msg_b",
+    type: "assistant",
+    model: { providerID: "anthropic", id: "claude-opus-5-5" },
+    content: [
+      { type: "tool", id: "call_2", name: "bash", executed: false,
+        state: { status: "error", input: { command: "ls" }, error: "tool_not_selected",
+          content: [{ type: "text", text: "partial" }] } },
+    ],
+  };
+  const [, tool] = restoreRow(row, model);
+  // What OpenCode 2.2.3's `ToolResultPart.make` gives for the same call
+  // (to-llm-message.ts `toolResult`, then messages.ts `ToolResultValue.make`).
+  assert.deepEqual(tool, { role: "tool", content: [{
+    type: "tool-result", id: "call_2", name: "bash", providerExecuted: false, providerMetadata: undefined,
+    result: { type: "error", value: { error: "tool_not_selected", content: [{ type: "text", text: "partial" }] } },
+  }] });
+});
+
 test("an image with no host media object becomes a fixed note", () => {
   const row = fake<StoredRow>({ id: "msg_u", type: "user", text: "See.", files: [{ mime: "image/png", data: "AAAA", name: "a.png", source: { type: "inline" } }] });
   const media: Media = { asset: () => "none", unavailable: () => {} };

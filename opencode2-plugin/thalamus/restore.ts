@@ -185,18 +185,16 @@ export function restoreRow(row: StoredRow, model: ModelRef, media: Media = hostM
       name: part.name,
       providerExecuted: part.executed,
       providerMetadata: (part.executed === true ? sameProvider : reuse) ? providerMetadata(native) : undefined,
+      // A failed call's result in the form OpenCode's `ToolResultPart.make` gives it:
+      // OpenCode passes `{error, content}` with `resultType: "error"`, which `make`
+      // wraps as `{type: "error", value}`. OpenCode checks every message of a request
+      // against its schema, so a result left unwrapped fails the whole request.
       result:
-        // A failed call's result is `{error, content}` beside `resultType: "error"`, which
-        // is not the `{type: "error", value: {error, content}}` OpenCode 2.2.3 builds for
-        // the same call: a known gap, kept because requests already sent to the model
-        // carry rows rendered this way, and changing them would break their prompt cache
-        // (see render.ts `RestoredErrorResult`).
         state.status === "error"
-          ? { error: state.error, content: toolContent }
+          ? { type: "error", value: { error: state.error, content: toolContent } }
           : single?.type === "text"
             ? { type: "text", value: single.text }
             : { type: "content", value: toolContent as ResultContent },
-      ...(state.status === "error" ? { resultType: "error" } : {}),
     };
     // A provider-executed result stays in the assistant message; any other goes in its
     // own `tool` message after it.

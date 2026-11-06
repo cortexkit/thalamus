@@ -3536,7 +3536,7 @@ async fn real_opencode2_records_run_endings() {
 /// T3), and the next notice reports it. From then on OpenCode builds requests only from
 /// the marker on, and the plugin rebuilds the kept messages below it from their stored
 /// rows: the next request starts with exactly the messages the last one before the
-/// marker had, tool call and result included.
+/// marker had, tool calls and results included, a failed call's too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_messages() {
@@ -3547,10 +3547,18 @@ async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_message
     let binding = rig.binding("ses_markercut");
     let mut managed = plan(&["aft", "prefrontal-core"]);
     managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
-    for (index, (prompt, send)) in [
-        ("First turn.", json!({"model": model(), "plan": managed})),
-        ("TOOL_TURN in the second turn.", json!({})),
-        ("Third turn.", json!({})),
+    for (index, (prompt, send, ends)) in [
+        ("First turn.", json!({"model": model(), "plan": managed}), "completed"),
+        ("TOOL_TURN in the second turn.", json!({}), "completed"),
+        // A run limited to one step: its tool call is refused before it runs, so OpenCode
+        // stores the call as failed. The plugin rebuilds that row below the marker too,
+        // and OpenCode refuses a whole request whose failed result isn't in its own form.
+        (
+            "TOOL_TURN in a turn of one step.",
+            json!({"stop_when": {"max_steps": 1}}),
+            "max_steps",
+        ),
+        ("Third turn.", json!({}), "completed"),
     ]
     .into_iter()
     .enumerate()
@@ -3559,7 +3567,7 @@ async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_message
         send["prompt"] = json!(prompt);
         send["send_id"] = json!(format!("marker-{index}"));
         let status = rig.turn(&binding, send).await;
-        assert_eq!(status["state"], "completed", "{prompt}: {status}");
+        assert_eq!(status["state"], ends, "{prompt}: {status}");
     }
 
     // The provider cuts the first turn and puts a summary at the start.

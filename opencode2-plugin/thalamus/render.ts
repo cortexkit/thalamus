@@ -37,8 +37,10 @@ import type { HostPlan, PlanInsert, PlanItem, PlanPart, Ride } from "./wire.ts";
 // A text item of a tool result's content.
 type ToolTextContent = Extract<Extract<ToolResultValue, { type: "content" }>["value"][number], { type: "text" }>;
 
-// A failed call's result in the shape restore.ts gives rows it rebuilds below a
-// compaction marker: `{error, content}`, with no `type`.
+// A failed call's result as `{error, content}`, with no `type`. restore.ts used to
+// rebuild failed calls below a compaction marker in this shape, but OpenCode refuses a
+// request carrying it, so restore.ts now gives OpenCode's own form. The branches below
+// that read this shape stay until the gap that follows is fixed, which rewrites them.
 //
 // Known gap: OpenCode 2.2.3 builds its own failed results in another shape,
 // `{type: "error", value: {error, content}}` (to-llm-message.ts passes `{error, content}`
