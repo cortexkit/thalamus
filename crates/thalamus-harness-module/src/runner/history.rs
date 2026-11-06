@@ -105,6 +105,10 @@ impl Runner {
             ],
         )?;
         request.mode().map_err(Refusal::invalid)?;
+        super::read::check_media_refs(
+            request.media,
+            super::groups_for_harness(self.mode, binding.harness()),
+        )?;
         let reference = binding.session_ref()?;
         let mut guard = Some(self.lock(&reference).await);
         for attempt in 0..=HISTORY_RETRIES {

@@ -156,6 +156,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_view_dropping_a_ride_sends_its_result_without_it",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_display_rows_name_each_messages_sender",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back",
+    # A stored photo reads back with media: "media_refs" as the descriptors media_ref, on
+    # session.read and raw session.history, and its bytes by that ref's digest.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_stored_photo_reads_as_a_media_ref_whose_bytes_media_read_serves",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reply_references_resolve_to_shown_outputs",
     # The same server: a compaction provider's read of entries before its view's window
     # (the message its cut names, a page from that message on, other named messages, or

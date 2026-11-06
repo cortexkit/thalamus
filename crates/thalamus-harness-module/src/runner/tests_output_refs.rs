@@ -150,7 +150,7 @@ async fn published_output_ref_records_and_descriptor_are_served_unchanged() {
     assert_eq!(json!(row)["output_refs"], vector["descriptor"]);
 }
 
-fn key() -> String {
+pub(super) fn key() -> String {
     owner().session_ref().unwrap()
 }
 
@@ -179,7 +179,7 @@ fn opencode2_runner(f: &Fixture) -> Arc<Runner> {
 }
 
 /// The fixture's session, rehomed on OpenCode 2 under a runner that hosts it.
-async fn opencode2_setup() -> (Fixture, Arc<Runner>, SessionRecord) {
+pub(super) async fn opencode2_setup() -> (Fixture, Arc<Runner>, SessionRecord) {
     let (f, mut session) = setup().await;
     let runner = opencode2_runner(&f);
     session.harness = crate::opencode2::HARNESS.to_owned();
@@ -199,7 +199,7 @@ fn reply(mid: &str, created: u64, text: &str) -> Value {
 }
 
 /// Give the session's host `rows`, so it serves them when the runner reads them back.
-fn hold(f: &Fixture, session: &SessionRecord, rows: &[&Value]) {
+pub(super) fn hold(f: &Fixture, session: &SessionRecord, rows: &[&Value]) {
     let host = session.host.as_ref().unwrap();
     f.host
         .sessions
@@ -438,7 +438,7 @@ fn prompt(mid: &str, created: u64, text: &str) -> Value {
 
 /// Hand `rows` to the runner as the OpenCode 2 driver does after it reads the server:
 /// they are stored, and the replies' reference work is done.
-async fn ingest(runner: &Arc<Runner>, session: &SessionRecord, rows: Vec<Value>) {
+pub(super) async fn ingest(runner: &Arc<Runner>, session: &SessionRecord, rows: Vec<Value>) {
     crate::opencode2::driver::ingest(runner, &key(), &session.lineage, rows, |_, _| Ok(()))
         .await
         .unwrap();

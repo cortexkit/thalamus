@@ -2605,6 +2605,8 @@ mod projection_cost;
 
 #[path = "tests_media.rs"]
 mod media_reads;
+#[path = "tests_media_refs.rs"]
+mod media_refs_reads;
 #[path = "tests_output_refs.rs"]
 mod output_references;
 

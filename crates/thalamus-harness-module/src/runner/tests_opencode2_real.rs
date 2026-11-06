@@ -1274,6 +1274,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "call_identity",
         "attachments",
         "media_only_send",
+        "media_refs",
         "output_refs",
         "notices",
         "message_marks",
@@ -2126,6 +2127,119 @@ async fn real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back() {
         .await
         .expect_err("a model that takes no images was sent one");
     assert_eq!(refused.code, "media_unsupported", "{refused:?}");
+    rig.running.shutdown().await;
+}
+
+/// A photo stored by a real OpenCode 2.2.3 server reads back with `media: "media_refs"`
+/// as the `media_ref` a descriptors read serves for it, in place of the base64 the
+/// server keeps in the message's `files`, on `session.read` and raw `session.history`
+/// alike; the message's text is served as stored. Its bytes then come back through
+/// `session.media_read` under the digest the ref names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_stored_photo_reads_as_a_media_ref_whose_bytes_media_read_serves() {
+    use base64::Engine;
+    let rig = Rig::start("real-opencode2-media-refs").await;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(PNG)
+        .unwrap();
+    let sha256 = cortexkit_role_llm_runner::content_digest::sha256_hex(&png);
+    let binding = rig.binding("ses_mediarefsphoto1");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First.", "send_id": "media-refs-1",
+                "model": model(), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let id = upload(&rig, &binding, &png).await;
+    let photo = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Look at this photo.", "send_id": "media-refs-2",
+                "content": [{"type": "upload", "upload_id": id}]}),
+        )
+        .await;
+    assert_eq!(photo["state"], "completed", "{photo}");
+
+    // The stored photo message, as each read mode serves it.
+    let photo_entry = |page: &Value| -> Value {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["message"]["text"] == "Look at this photo.")
+            .cloned()
+            .unwrap_or_else(|| panic!("no photo message: {page}"))
+    };
+    let read = |media: &'static str| {
+        let rig = &rig;
+        let binding = &binding;
+        async move {
+            photo_entry(
+                &rig.call(
+                    binding,
+                    "session.read",
+                    json!({"from_ordinal": 1, "media": media}),
+                )
+                .await,
+            )
+        }
+    };
+    let referenced = read("media_refs").await;
+    let described = read("descriptors").await;
+    let stored = read("blocks").await;
+    let inline = read("inline").await;
+    let files = referenced["message"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{referenced}");
+    let reference = &files[0]["data"];
+    assert_eq!(
+        *reference,
+        json!({"type": "media_ref", "kind": "image", "mime": "image/png",
+            "byte_size": png.len(), "sha256": sha256, "width": 1, "height": 1}),
+        "{referenced}"
+    );
+    assert_eq!(
+        *reference, described["message"]["files"][0]["data"],
+        "the ref differs from the one descriptors serve"
+    );
+    // Put the stored base64 back where the ref stands: the rest is the stored message.
+    let mut restored = referenced["message"].clone();
+    restored["files"][0]["data"] = json!(PNG);
+    assert_eq!(restored, stored["message"]);
+    assert!(referenced.get("digest").is_none(), "{referenced}");
+    assert!(
+        inline["message"]["files"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("[media not shown: kind=image mime=image/png")),
+        "{inline}"
+    );
+
+    let history = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"from_ordinal": referenced["ordinal"], "limit": 1, "media": "media_refs"}),
+        )
+        .await;
+    assert_eq!(
+        history["messages"][0]["message"], referenced["message"],
+        "{history}"
+    );
+
+    let bytes = rig
+        .call(
+            &binding,
+            "session.media_read",
+            json!({"sha256": reference["sha256"], "offset": 0, "length": reference["byte_size"]}),
+        )
+        .await;
+    assert_eq!(
+        bytes,
+        json!({"size": png.len(), "mime": "image/png", "data": PNG}),
+        "{bytes}"
+    );
     rig.running.shutdown().await;
 }
 
