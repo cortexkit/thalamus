@@ -3552,7 +3552,8 @@ async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_message
         ("TOOL_TURN in the second turn.", json!({})),
         // The model calls a tool the session doesn't offer, so OpenCode stores the call as
         // failed. The plugin rebuilds that row below the marker too, and OpenCode refuses a
-        // whole request whose failed result isn't in its own form.
+        // whole request whose failed result isn't `{type: "error", value}`, the form its
+        // own conversion gives a failed call.
         ("ABSENT_TOOL_PROBE in a turn of its own.", json!({})),
         ("Third turn.", json!({})),
     ]
