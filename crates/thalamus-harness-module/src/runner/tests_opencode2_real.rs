@@ -5257,12 +5257,16 @@ async fn store_contention_never_ends_a_running_turn() {
     for _ in 0..10 {
         driver.batch_refused(refusal);
     }
-    assert_eq!(f.runner.step_refusal(&key), None);
+    let held_up = f.runner.step_refusal(&key);
     assert_eq!(status().await["state"], "active");
     // The host answers the turn while the driver still can't hand anything over.
     f.host.answer(&f.host.only(), "the answer", None);
     let ended = status().await;
-    assert_eq!(ended["state"], "completed", "{ended}");
+    assert_eq!(
+        (held_up, ended["state"].clone()),
+        (None, json!("completed")),
+        "{ended}"
+    );
     driver.pass_succeeded();
     assert_eq!(f.runner.step_refusal(&key), None);
     assert_eq!(status().await["state"], "completed");
