@@ -19,10 +19,13 @@
 //! - a tool call whose result the host stores in a message of its own after the call
 //!   (Pi does) takes its result from that later message: one of the window's messages,
 //!   already read, when the call is the cut's, otherwise read too;
-//! - its part numbers are the ones requests showed it under, which the runner recorded
-//!   when it rendered them: the numbers the whole-transcript read gives it too, since
-//!   both number every part of the session in order. A message whose recorded numbers
-//!   no longer fit its parts isn't served this way.
+//! - its part numbers are the ones the whole-transcript read gives it, which numbers
+//!   every part of the session in order ([`Numbering`]). The window's base records the
+//!   highest number up to the cut, so the messages that end at the cut take the numbers
+//!   just below it, one after another. Any other message takes the numbers requests
+//!   showed it under, which the runner recorded when it rendered them. A message whose
+//!   recorded numbers don't fit its parts, or disagree with the base, isn't served this
+//!   way.
 //!
 //! The window itself doesn't change: model requests still render from the messages
 //! after the cut. Only the read's answer holds the entries before it.
@@ -87,6 +90,145 @@ pub(super) struct ReadBefore {
 /// Why a read couldn't be answered from the entries it needs before the window alone.
 type Why = &'static str;
 
+/// The lowest and highest part numbers requests recorded for a message, if any did.
+type Recorded = Option<(u64, u64)>;
+
+/// How the whole-transcript read numbers the parts of the messages up to a window's cut,
+/// as far as the window's base and the session's move tell without reading them all.
+///
+/// The whole transcript numbers every part one above the part before it, from 1. A
+/// session moved here from another host is the exception
+/// ([`crate::neutral::number_session`]): its moved history, up to the move's own cut,
+/// keeps those positional numbers, and the parts after that cut are numbered from one
+/// above the checkpoint its provider gave. The window's base records the highest number
+/// up to its cut, so the parts after the move's cut (every part, on a session that didn't
+/// move) end at the base's checkpoint, one after another: a run of messages ending at
+/// the cut takes the numbers just below it. A moved history's positional numbers count
+/// every part before them, which only the whole transcript holds, so a message there
+/// takes the numbers requests recorded for it.
+struct Numbering {
+    /// The ordinal of the window's cut, and the highest number up to it.
+    cut: u64,
+    checkpoint: u64,
+    /// On a session that moved here: the ordinal of the move's cut, at or before the
+    /// window's, and the checkpoint its provider gave.
+    moved: Option<(u64, u64)>,
+}
+
+impl Numbering {
+    /// Whether the entry at `ordinal` is numbered up to the base's checkpoint, rather
+    /// than by position in a moved history.
+    fn below_checkpoint(&self, ordinal: u64) -> bool {
+        self.moved.is_none_or(|(through, _)| ordinal > through)
+    }
+
+    /// `entry`, read on its own, numbered: the cut's own entry ends at the base's
+    /// checkpoint, unless it ends a moved history; any other takes the numbers recorded
+    /// for it. An entry with no part to number needs none.
+    fn one(&self, entry: Entry, recorded: Recorded) -> Result<Entry, Why> {
+        let mut entry = entry;
+        crate::neutral::number(0, std::slice::from_mut(&mut entry));
+        let Some((_, count)) = tagged(&entry) else {
+            return Ok(entry);
+        };
+        let below = if entry.ordinal == self.cut && self.below_checkpoint(entry.ordinal) {
+            self.checkpoint
+                .checked_sub(count)
+                .ok_or("the window's checkpoint is below the cut message's own numbers")?
+        } else {
+            match recorded {
+                Some((low, _)) => low - 1,
+                None if self.below_checkpoint(entry.ordinal) => {
+                    return Err("no request recorded the numbers of a message before the window")
+                }
+                None => {
+                    return Err(
+                        "no request recorded the numbers of a moved history's message before the window",
+                    )
+                }
+            }
+        };
+        crate::neutral::number(below, std::slice::from_mut(&mut entry));
+        self.check(&entry, recorded)?;
+        Ok(entry)
+    }
+
+    /// [`Self::one`] for each of `read`.
+    fn each(&self, read: Vec<(Entry, Recorded)>) -> Result<Vec<Entry>, Why> {
+        read.into_iter()
+            .map(|(entry, recorded)| self.one(entry, recorded))
+            .collect()
+    }
+
+    /// The entries of `read`, every one from some ordinal up to the cut's, oldest first,
+    /// numbered: those after the move's cut (all of them, on a session that didn't move)
+    /// take the numbers just below the base's checkpoint, one after another; a moved
+    /// history's take the numbers recorded for them, which follow one another too.
+    fn through_cut(&self, read: Vec<(Entry, Recorded)>) -> Result<Vec<Entry>, Why> {
+        let (mut entries, recorded): (Vec<Entry>, Vec<Recorded>) = read.into_iter().unzip();
+        let split = entries.partition_point(|entry| !self.below_checkpoint(entry.ordinal));
+        let after = &mut entries[split..];
+        crate::neutral::number(0, after);
+        let count = after
+            .iter()
+            .filter_map(tagged)
+            .map(|(_, high)| high)
+            .max()
+            .unwrap_or(0);
+        let below = self
+            .checkpoint
+            .checked_sub(count)
+            .ok_or("the window's checkpoint is below the numbers of the messages before it")?;
+        crate::neutral::number(below, after);
+        // A run reaching back past the move's cut holds every part after that cut, so its
+        // numbers start just above the provider's checkpoint.
+        if let Some((_, provided)) = self.moved.filter(|_| split > 0 && !after.is_empty()) {
+            if below != provided {
+                return Err(
+                    "the numbers after a move's cut don't start above its provider's checkpoint",
+                );
+            }
+        }
+        for (entry, recorded) in entries[split..].iter().zip(&recorded[split..]) {
+            self.check(entry, *recorded)?;
+        }
+        let mut last = None;
+        for (entry, recorded) in entries[..split].iter_mut().zip(&recorded[..split]) {
+            *entry = self.one(entry.clone(), *recorded)?;
+            if let Some((low, high)) = tagged(entry) {
+                if last.is_some_and(|last: u64| low != last + 1) {
+                    return Err("the recorded numbers of a moved history's messages don't follow one another");
+                }
+                last = Some(high);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Whether numbered `entry` carries the numbers recorded for it, when any were, and
+    /// numbers the base leaves to the messages up to its cut: no higher than its
+    /// checkpoint and, after a move's cut, above the provider's.
+    fn check(&self, entry: &Entry, recorded: Recorded) -> Result<(), Why> {
+        let Some((low, high)) = tagged(entry) else {
+            return Ok(());
+        };
+        if recorded.is_some_and(|recorded| recorded != (low, high)) {
+            return Err(
+                "a message's recorded numbers don't fit its parts or the window's checkpoint",
+            );
+        }
+        if self.below_checkpoint(entry.ordinal) {
+            let floor = self.moved.map_or(0, |(_, provided)| provided);
+            if low <= floor || high > self.checkpoint {
+                return Err(
+                    "a message's numbers lie outside those the window's base leaves before its cut",
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Runner {
     /// The entries `params`, a `session.entries` read that `window` couldn't answer,
     /// needs from before the window's cut, read from the host, followed by the window's
@@ -116,20 +258,38 @@ impl Runner {
         if cut != Some(base.ordinal) {
             return Err("the runner's index doesn't number the cut as the window does");
         }
+        let numbering = self.numbering(session_ref, session, base)?;
         let mut messages = 0;
         let mut before = match wanted {
             Before::Mids(mids) => {
                 let at = self.indexed(session_ref, session, &mids, base)?;
-                self.entries_at(session_ref, session, &at, window, &mut messages)
-                    .await?
+                numbering.each(
+                    self.entries_at(session_ref, session, &at, window, &mut messages)
+                        .await?,
+                )?
             }
             Before::Tags(tags) => {
-                self.tagged_before(session_ref, session, &tags, window, &mut messages)
-                    .await?
+                self.tagged_before(
+                    session_ref,
+                    session,
+                    &tags,
+                    window,
+                    &numbering,
+                    &mut messages,
+                )
+                .await?
             }
             Before::From(from) => {
-                self.range_before(session_ref, session, &request, from, window, &mut messages)
-                    .await?
+                self.range_before(
+                    session_ref,
+                    session,
+                    &request,
+                    from,
+                    window,
+                    &numbering,
+                    &mut messages,
+                )
+                .await?
             }
         };
         // A page names the session's newest entry. The window's newest is it; a window
@@ -137,8 +297,10 @@ impl Runner {
         if window.entries.is_empty() && !before.iter().any(|entry| entry.ordinal == base.ordinal) {
             let at = [(base.ordinal, base.through.clone())];
             before.extend(
-                self.entries_at(session_ref, session, &at, window, &mut messages)
-                    .await?,
+                numbering.each(
+                    self.entries_at(session_ref, session, &at, window, &mut messages)
+                        .await?,
+                )?,
             );
         }
         before.sort_by_key(|entry| entry.ordinal);
@@ -147,6 +309,45 @@ impl Runner {
         Ok(ReadBefore {
             entries: before,
             messages,
+        })
+    }
+
+    /// How the parts of the messages up to `base`'s cut are numbered ([`Numbering`]).
+    /// `Err` for a moved session whose move's cut the runner's index doesn't hold at or
+    /// before the window's cut: a revert removed it, or a later view cut further back,
+    /// and its numbering then isn't one this read derives.
+    fn numbering(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        base: &WindowBase,
+    ) -> Result<Numbering, Why> {
+        let compaction = self
+            .compaction()
+            .ok_or("this module holds no compaction state")?;
+        let moved = compaction
+            .sessions
+            .moved(session_ref)
+            .map_err(|_| "the session's compaction state is unreadable")?;
+        let moved = match moved {
+            None => None,
+            Some(moved) if moved.through == base.through => Some((base.ordinal, moved.checkpoint)),
+            Some(moved) => {
+                let lineage = session.lineage.clone();
+                let through = moved.through.clone();
+                let at = self
+                    .store
+                    .read(session_ref, |tx| tx.entry_ordinal(&lineage, &through))
+                    .map_err(|_| "the runner's index is unreadable")?
+                    .filter(|at| *at <= base.ordinal)
+                    .ok_or("a moved session's own cut isn't at or before the window's")?;
+                Some((at, moved.checkpoint))
+            }
+        };
+        Ok(Numbering {
+            cut: base.ordinal,
+            checkpoint: base.checkpoint,
+            moved,
         })
     }
 
@@ -190,6 +391,7 @@ impl Runner {
         session: &SessionRecord,
         tags: &[u64],
         window: &Window<'_>,
+        numbering: &Numbering,
         messages: &mut usize,
     ) -> Result<Vec<Entry>, Why> {
         let compaction = self
@@ -218,9 +420,10 @@ impl Runner {
         }
         let mids: Vec<String> = mids.into_iter().collect();
         let at = self.indexed(session_ref, session, &mids, window.base)?;
-        let entries = self
-            .entries_at(session_ref, session, &at, window, messages)
-            .await?;
+        let entries = numbering.each(
+            self.entries_at(session_ref, session, &at, window, messages)
+                .await?,
+        )?;
         let carried = |tag: u64| {
             entries
                 .iter()
@@ -234,7 +437,11 @@ impl Runner {
 
     /// The entries from ordinal `from` on, before the window, read a page at a time until
     /// the `after` read `request` fills its page inside them, or the cut is reached. A
-    /// read from the cut's own entry on reads that one message.
+    /// read from the cut's own entry on reads that one message. While every entry read
+    /// can be numbered on its own ([`Numbering::one`]), the page may end before the cut;
+    /// otherwise every entry up to the cut is read, and numbered from the cut down
+    /// ([`Numbering::through_cut`]).
+    #[allow(clippy::too_many_arguments)]
     async fn range_before(
         &self,
         session_ref: &str,
@@ -242,6 +449,7 @@ impl Runner {
         request: &ReadRequest,
         from: u64,
         window: &Window<'_>,
+        numbering: &Numbering,
         messages: &mut usize,
     ) -> Result<Vec<Entry>, Why> {
         let base = window.base;
@@ -257,10 +465,13 @@ impl Runner {
         }
         let page = limit.map_or(PAGE, |limit| limit.saturating_add(1).clamp(1, PAGE));
         let lineage = session.lineage.clone();
-        let mut entries: Vec<Entry> = Vec::new();
+        // Every entry read, oldest first, with the numbers recorded for it; and the same
+        // entries each numbered on its own, while every one of them can be.
+        let mut read: Vec<(Entry, Recorded)> = Vec::new();
+        let mut alone: Option<Vec<Entry>> = Some(Vec::new());
         let mut next = from;
         loop {
-            if entries.len() >= MOST {
+            if read.len() >= MOST {
                 return Err("the read takes more entries before the window than one read of the whole transcript costs");
             }
             let last = next.saturating_add(page - 1).min(base.ordinal);
@@ -277,35 +488,34 @@ impl Runner {
                 .map(|(ordinal, mid)| mid.map(|mid| (ordinal, mid)))
                 .collect::<Option<Vec<_>>>()
                 .ok_or("the runner's index misses an entry before the cut")?;
-            entries.extend(
-                self.entries_at(session_ref, session, &at, window, messages)
-                    .await?,
-            );
-            if page_ends_within(request, &entries) {
-                return Ok(entries);
+            let page = self
+                .entries_at(session_ref, session, &at, window, messages)
+                .await?;
+            alone = alone.and_then(|mut numbered| {
+                numbered.extend(numbering.each(page.clone()).ok()?);
+                Some(numbered)
+            });
+            read.extend(page);
+            if alone
+                .as_ref()
+                .is_some_and(|numbered| page_ends_within(request, numbered))
+            {
+                return Ok(alone.unwrap_or_default());
             }
             if last == base.ordinal {
                 break;
             }
             next = last + 1;
         }
-        // Every entry up to the cut was read: the numbers they carry end where the
-        // window's start, as both number every part of the session in order.
-        let highest = entries
-            .iter()
-            .filter_map(tagged)
-            .map(|(_, high)| high)
-            .max();
-        if highest.is_some_and(|highest| highest != base.checkpoint) {
-            return Err("the numbers before the cut don't end at the window's checkpoint");
-        }
-        Ok(entries)
+        // Every entry from `from` up to the cut was read.
+        numbering.through_cut(read)
     }
 
     /// The entries of the messages `at`, each an ordinal and message id from the runner's
-    /// index, all before `window`, oldest first: read from the host, with what each one's
-    /// mapping reads beside it, mapped and numbered as the whole-transcript read maps and
-    /// numbers them.
+    /// index, all before `window`, oldest first, each with the numbers requests recorded
+    /// for it: read from the host, with what each one's mapping reads beside it, and
+    /// mapped as the whole-transcript read maps them. Their parts aren't numbered yet
+    /// ([`Numbering`]).
     async fn entries_at(
         &self,
         session_ref: &str,
@@ -313,7 +523,7 @@ impl Runner {
         at: &[(u64, String)],
         window: &Window<'_>,
         messages: &mut usize,
-    ) -> Result<Vec<Entry>, Why> {
+    ) -> Result<Vec<(Entry, Recorded)>, Why> {
         let mids: Vec<String> = at.iter().map(|(_, mid)| mid.clone()).collect();
         let mut rows = self.host_messages(session_ref, session, &mids).await?;
         *messages += mids.len();
@@ -371,40 +581,21 @@ impl Runner {
             .await
             .map_err(|_| "the runner's facts about the messages are unreadable")?;
         let results = crate::neutral::pi::results(&read);
+        let compaction = self
+            .compaction()
+            .ok_or("this module holds no compaction state")?;
         let mut entries = Vec::with_capacity(at.len());
         for (ordinal, mid) in at {
             let entry = map_one(&session.harness, &rows[mid], *ordinal, &known, &results)?
                 .ok_or("the index holds a message that is no entry")?;
-            entries.push(self.numbered_as_shown(session_ref, entry)?);
+            let recorded = compaction
+                .sessions
+                .shown_numbers(session_ref, mid)
+                .map_err(|_| "the recorded part numbers are unreadable")?
+                .filter(|(low, _)| *low > 0);
+            entries.push((entry, recorded));
         }
         Ok(entries)
-    }
-
-    /// `entry` numbered as the requests that showed it numbered it: from one below the
-    /// lowest number recorded for it. An entry with no part to number needs none. `Err`
-    /// when no request recorded numbers for it, or the recorded ones don't fit its parts
-    /// now: only the whole transcript can number it then.
-    fn numbered_as_shown(&self, session_ref: &str, entry: Entry) -> Result<Entry, Why> {
-        let mut probe = entry.clone();
-        crate::neutral::number(0, std::slice::from_mut(&mut probe));
-        if tagged(&probe).is_none() {
-            return Ok(probe);
-        }
-        let compaction = self
-            .compaction()
-            .ok_or("this module holds no compaction state")?;
-        let (low, high) = compaction
-            .sessions
-            .shown_numbers(session_ref, &entry.mid)
-            .map_err(|_| "the recorded part numbers are unreadable")?
-            .filter(|(low, _)| *low > 0)
-            .ok_or("no request recorded the numbers of a message before the window")?;
-        let mut entry = entry;
-        crate::neutral::number(low - 1, std::slice::from_mut(&mut entry));
-        if tagged(&entry) != Some((low, high)) {
-            return Err("a message's recorded numbers don't fit its parts");
-        }
-        Ok(entry)
     }
 
     /// Messages `mids` of the session, by id, each as [`Self::host_rows`] gives it: from

@@ -782,12 +782,13 @@ async fn real_opencode2_session_renders_its_compaction_view() {
 /// those messages, each read from the server on its own, with the bytes reading the
 /// whole transcript gives: the server serves one message as its listing does, the
 /// runner's index numbers the session's messages as the mapping does, and the part
-/// numbers the turns' requests recorded are the ones the whole transcript gives.
+/// numbers the turns' requests recorded are the ones the whole transcript gives. On a
+/// session moved in from another host, the move's cut keeps the positional numbers its
+/// first request here recorded, below its provider's checkpoint.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_reads_before_the_window_answer_as_the_whole_transcript() {
     use cortexkit_role_compaction::view::{Edit, EditOp, View};
-    use std::sync::atomic::Ordering;
     let mc = Arc::new(super::test_providers::Mc::default());
     let rig = Rig::start_with("real-opencode2-before-window", Some(mc.clone())).await;
     let binding = rig.binding("ses_beforewindow0001");
@@ -906,49 +907,236 @@ async fn real_opencode2_reads_before_the_window_answer_as_the_whole_transcript()
         ),
     ];
     for (label, params) in calls {
-        let reads = rig.runner.transcript_reads.load(Ordering::Relaxed);
-        let answer = rig.call(&provider, "session.entries", params.clone()).await;
-        assert_eq!(
-            rig.runner.transcript_reads.load(Ordering::Relaxed) - reads,
+        read_as_the_whole_transcript(&rig, &provider, label, params).await;
+    }
+
+    // A head moved in from another host: this session's messages, imported as a new
+    // session whose first turn here renders its whole history numbered by position, and
+    // records those numbers. Then its provider's first view arrives, cutting through the
+    // moved history's newest reply with a numbering checkpoint far above its positional
+    // numbers, as on a production head. The provider's setup reads at that cut answer as
+    // the whole transcript does, beside the window's own read.
+    let native = rig
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .host
+        .unwrap()
+        .native_id
+        .0;
+    let listed = server_api(
+        &rig,
+        "GET",
+        &format!("/api/session/{native}/message?order=asc&limit=100"),
+        None,
+    );
+    // The server's own compaction marker stays behind, so the moved session's first turn
+    // renders its whole history.
+    let rows: Vec<Value> = listed["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{listed}"))
+        .iter()
+        .filter(|row| row["type"] != "compaction")
+        .cloned()
+        .collect();
+    let moved_id = "ses_beforewindowmoved";
+    let mut copied = Value::Array(rows.clone());
+    replace_strings(&mut copied, &native, moved_id);
+    // Message ids are unique across the server: the copies get their own, of the same
+    // length.
+    for row in &rows {
+        let old = row["id"].as_str().unwrap();
+        replace_strings(&mut copied, old, &format!("{}MV", &old[..old.len() - 2]));
+    }
+    let mut info = server_api(
+        &rig,
+        "POST",
+        "/api/session",
+        Some(&json!({"location": {"directory": rig.root.join(format!("project-{moved_id}"))}})),
+    )["data"]
+        .clone();
+    info["id"] = json!(moved_id);
+    let imported = server_api(
+        &rig,
+        "POST",
+        "/api/experimental/session/import",
+        Some(&json!({"info": info, "messages": copied})),
+    );
+    assert_eq!(imported["data"]["id"], json!(moved_id), "{imported}");
+    let moved = rig.binding(moved_id);
+    let started = rig
+        .call(
+            &moved,
+            "harness.host_start",
+            json!({"send_id": "moved-start", "plan": managed, "model": model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    rig.call(
+        &moved,
+        "session.adopt",
+        json!({"send_id": "moved-adopt", "plan": managed}),
+    )
+    .await;
+    let status = rig
+        .turn(
+            &moved,
+            json!({"prompt": "First turn here.", "send_id": "moved-1"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let mut moved_provider = moved.clone();
+    moved_provider.role_versions = provider.role_versions.clone();
+    moved_provider.principal = provider.principal.clone();
+    let page = rig
+        .call(
+            &moved_provider,
+            "session.entries",
+            json!({"select": {"by": "after"}, "detail": "full"}),
+        )
+        .await;
+    let newest_moved = page["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"))
+        .iter()
+        .rfind(|entry| {
+            entry["role"] == "assistant" && entry["mid"].as_str().unwrap().ends_with("MV")
+        })
+        .unwrap_or_else(|| panic!("no moved reply: {page}"))
+        .clone();
+    let moved_through = newest_moved["mid"].as_str().unwrap().to_owned();
+    let positional = highest_tag(&newest_moved);
+    let checkpoint = positional + 10_000;
+    let moved_view = View::seal(
+        1,
+        vec![Edit::new(
             1,
-            "{label}: read more than the window's transcript"
-        );
-        let session = rig.runner.session(&reference).unwrap().unwrap();
-        let facts = rig
-            .runner
-            .compaction_facts(&session)
-            .await
+            EditOp::Cut {
+                through: moved_through.clone(),
+            },
+        )],
+    );
+    let folder = rig.root.join("moved-views");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join(format!("{moved_id}.json")),
+        serde_json::to_vec(&json!({"view": moved_view, "tag_checkpoint": checkpoint})).unwrap(),
+    )
+    .unwrap();
+    super::test_providers::attach_with_moved_views(&rig.runner, &rig.store, &mc, Some(folder));
+    let status = rig
+        .turn(
+            &moved,
+            json!({"prompt": "Second turn here.", "send_id": "moved-2"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let base = rig
+        .runner
+        .compaction()
+        .unwrap()
+        .sessions
+        .window_base(&moved.session_ref().unwrap())
+        .unwrap()
+        .expect("the moved view's cut starts a window");
+    assert_eq!(base.through, moved_through, "{base:?}");
+    assert_eq!(base.checkpoint, checkpoint, "{base:?}");
+    let calls = [
+        (
+            "the move's cut, as a provider's setup reads it",
+            json!({"select": {"by": "mids", "mids": [moved_through]}, "detail": "compact"}),
+        ),
+        (
+            "a page from the move's cut on, as a provider's setup reads it",
+            json!({"select": {"by": "after", "after_ordinal": base.ordinal - 1},
+                "detail": "compact", "max_bytes": 512 << 10}),
+        ),
+    ];
+    for (label, params) in calls {
+        let answer = read_as_the_whole_transcript(&rig, &moved_provider, label, params).await;
+        let cut = answer["entries"]
+            .as_array()
             .unwrap()
-            .unwrap();
-        let (_, entries, _) = rig
-            .runner
-            .whole_transcript(&reference, &session)
-            .await
-            .unwrap();
-        let whole = compaction
-            .sessions
-            .serve(
-                &reference,
-                &facts,
-                "session.entries",
-                params,
-                &entries,
-                None,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            answer["entries"].as_array().is_some_and(|e| !e.is_empty()),
-            "{label}: {answer}"
-        );
+            .iter()
+            .find(|entry| entry["mid"] == moved_through.as_str())
+            .unwrap_or_else(|| panic!("{label}: {answer}"));
         assert_eq!(
-            serde_json::to_string(&answer).unwrap(),
-            serde_json::to_string(&whole).unwrap(),
-            "{label}: the answer isn't the whole transcript's"
+            highest_tag(cut),
+            positional,
+            "{label}: the move's cut keeps its positional numbers"
         );
     }
     rig.running.shutdown().await;
+}
+
+/// The highest part number entry `entry` carries, as a read serves it.
+fn highest_tag(entry: &Value) -> u64 {
+    entry["parts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{entry}"))
+        .iter()
+        .filter_map(|part| part["tag"].as_u64())
+        .max()
+        .unwrap_or_else(|| panic!("no numbered part: {entry}"))
+}
+
+/// The answer `provider`'s read `params` gets: from one read of its session's window
+/// transcript and nothing more of the transcript, with the bytes reading the whole
+/// transcript gives.
+async fn read_as_the_whole_transcript(
+    rig: &Rig,
+    provider: &super::Binding,
+    label: &str,
+    params: Value,
+) -> Value {
+    use std::sync::atomic::Ordering;
+    let reference = provider.session_ref().unwrap();
+    let reads = rig.runner.transcript_reads.load(Ordering::Relaxed);
+    let answer = rig.call(provider, "session.entries", params.clone()).await;
+    assert_eq!(
+        rig.runner.transcript_reads.load(Ordering::Relaxed) - reads,
+        1,
+        "{label}: read more than the window's transcript"
+    );
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let facts = rig
+        .runner
+        .compaction_facts(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, entries, _) = rig
+        .runner
+        .whole_transcript(&reference, &session)
+        .await
+        .unwrap();
+    let whole = rig
+        .runner
+        .compaction()
+        .unwrap()
+        .sessions
+        .serve(
+            &reference,
+            &facts,
+            "session.entries",
+            params,
+            &entries,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        answer["entries"].as_array().is_some_and(|e| !e.is_empty()),
+        "{label}: {answer}"
+    );
+    assert_eq!(
+        serde_json::to_string(&answer).unwrap(),
+        serde_json::to_string(&whole).unwrap(),
+        "{label}: the answer isn't the whole transcript's"
+    );
+    answer
 }
 
 /// How core starts a fresh head: `harness.host_start` applies the plan under the session

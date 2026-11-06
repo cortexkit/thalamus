@@ -168,6 +168,10 @@ pub(super) struct Rig {
     pub version: u64,
     /// The host's clock for the next request rendered.
     pub at_ms: u64,
+    /// Whether a step records the part numbers its request shows, as the runner does when
+    /// its host says when the request was rendered. Off, a step renders as a build that
+    /// recorded no numbers did.
+    pub records: bool,
     /// Keeps the store's folder for the rig's life.
     _fixture: Fixture,
 }
@@ -241,6 +245,7 @@ impl Rig {
             provider,
             version: 0,
             at_ms: 10_000_000,
+            records: true,
             _fixture: f,
         }
     }
@@ -293,11 +298,56 @@ impl Rig {
         self.at_ms += 1_000;
         let surface =
             crate::runner::store::transcript::digest(&json!({"system": system, "tools": tools}));
+        let rendered_at = self.records.then_some(self.at_ms);
         self.runner
-            .compaction_step(&self.key, &surface, Some((system, tools)), Some(self.at_ms))
+            .compaction_step(&self.key, &surface, Some((system, tools)), rendered_at)
             .await
             .unwrap()
             .expect("the session's plan names a compaction provider")
+    }
+
+    /// Leave the provider's first view of a session moved here from another host where
+    /// the module's `install-moved-view` command leaves it: a summary at the start and a
+    /// cut through row `through`, with the numbering `checkpoint` the provider gave the
+    /// moved history. The next step installs it.
+    pub fn move_in(&mut self, through: usize, checkpoint: u64) {
+        use cortexkit_role_compaction::read::Role;
+        use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+        self.version += 1;
+        let view = View::seal(
+            self.version,
+            vec![
+                Edit::new(
+                    1,
+                    EditOp::Insert {
+                        at: InsertAt::Start,
+                        message: InsertedMessage::new("head", Role::User, vec!["summary".into()]),
+                    },
+                ),
+                Edit::new(
+                    self.version,
+                    EditOp::Cut {
+                        through: mid(through),
+                    },
+                ),
+            ],
+        );
+        let folder = self._fixture._dir.path().join("moved-views");
+        std::fs::create_dir_all(&folder).unwrap();
+        let session = self.runner.session(&self.key).unwrap().unwrap().session;
+        std::fs::write(
+            folder.join(format!("{session}.json")),
+            json!({"view": view, "tag_checkpoint": checkpoint}).to_string(),
+        )
+        .unwrap();
+        let mc = Arc::new(Mc::default());
+        mc.unrecorded.store(true, Ordering::Relaxed);
+        super::super::test_providers::attach_with_moved_views(
+            &self.runner,
+            &self._fixture.store,
+            &mc,
+            Some(folder),
+        );
     }
 
     /// Add a prompt to the host's transcript, written after the latest request.
