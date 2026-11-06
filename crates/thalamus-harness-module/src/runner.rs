@@ -133,25 +133,6 @@ pub const HOST_START_EXTENSION: &str = "harness.host_start";
 /// most adoptions still answer with the whole history; a head moved in with tens of
 /// thousands of messages takes minutes to take in, and core gives a head call 120 s.
 const ADOPT_CATCH_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-/// The `session.head` member that says the runner is still taking in history its host
-/// already held: [`HISTORY_INTAKE_RUNNING`] while a moved head's first history intake runs
-/// ([`Runner::intake_running`]), absent otherwise. While it is present, the head's
-/// `last_ordinal` is not final: reads serve a prefix of the history that only grows, under
-/// an unchanged `history_version`, and a send is accepted at once but its run starts only
-/// once the whole history is stored. Proposed for llm-runner 0.8.15; every use goes
-/// through this constant.
-pub(crate) const HISTORY_INTAKE_MEMBER: &str = "history_intake";
-/// [`HISTORY_INTAKE_MEMBER`]'s only value.
-pub(crate) const HISTORY_INTAKE_RUNNING: &str = "running";
-/// The describe group that promises [`HISTORY_INTAKE_MEMBER`]'s meaning, llm-runner
-/// 0.8.15's `history_intake`. The pinned contract crate (0.8.13) doesn't know it yet, and a
-/// describe naming a group it doesn't know may fail its check, so it is declared only once
-/// [`DECLARE_HISTORY_INTAKE`] is on; then this constant gives way to the crate's.
-const HISTORY_INTAKE_GROUP: &str = "history_intake";
-/// Whether OpenCode 2's `role.describe` declares [`HISTORY_INTAKE_GROUP`]. Off until the
-/// contract crate that defines the group is pinned. The head member is served either way:
-/// readers ignore a reply member they don't know.
-const DECLARE_HISTORY_INTAKE: bool = false;
 
 use cortexkit_role_llm_runner::run::interrupt_reasons::{
     HOST_EXITED, RUNNER_CRASH, RUNNER_SHUTDOWN,
@@ -487,6 +468,11 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // A send may say whose words it carries (`speaks_for`) or that it is the module's own
     // automatic message (`notice`); the marks are kept with the send's record.
     groups::MESSAGE_MARKS,
+    // While a moved head's first history intake runs (the first adoption's report of the
+    // history its host already held), `session.head` carries `history_intake: "running"`:
+    // reads serve the stored prefix, and a send is accepted at once but its run starts
+    // once the whole history is stored (`Runner::intakes`).
+    groups::HISTORY_INTAKE,
 ];
 pub const OPS_OPENCODE2: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -619,14 +605,7 @@ fn describe_opencode2_contract() -> cortexkit_role_llm_runner::describe::RoleDes
         )],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(
-        GROUPS_OPENCODE2
-            .iter()
-            .copied()
-            .chain(DECLARE_HISTORY_INTAKE.then_some(HISTORY_INTAKE_GROUP))
-            .map(str::to_owned)
-            .collect(),
-    )
+    .with_capabilities(GROUPS_OPENCODE2.iter().map(|g| (*g).to_owned()).collect())
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(

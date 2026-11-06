@@ -7,9 +7,7 @@
 //! host's report.
 use super::tests::fakes::{FakeHost, FakeProvider, ProviderHandle};
 use super::tests::{owner, worker_plan};
-use super::{
-    host, Refusal, Runner, HISTORY_INTAKE_MEMBER, HISTORY_INTAKE_RUNNING, HOST_START_EXTENSION,
-};
+use super::{host, Refusal, Runner, HOST_START_EXTENSION};
 use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
 use crate::management::OpenModel;
 use serde_json::{json, value::RawValue, Value};
@@ -493,6 +491,13 @@ fn mids(page: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The head's `history_intake`, as the contract's `HeadMeta` decodes it.
+fn intake_state(head: &Value) -> Option<String> {
+    serde_json::from_value::<cortexkit_role_llm_runner::read::HeadMeta>(head.clone())
+        .unwrap_or_else(|error| panic!("not a head ({error}): {head}"))
+        .history_intake
+}
+
 /// The ids of the history's messages `messages`.
 fn moved_ids(messages: std::ops::Range<usize>) -> Vec<String> {
     messages.map(|n| format!("msg_moved{n:06}")).collect()
@@ -519,10 +524,7 @@ async fn reads_and_sends_answer_while_the_history_is_still_being_taken_in() {
     let head = within("session.head", rig.call("session.head", json!({})))
         .await
         .unwrap();
-    assert_eq!(
-        head[HISTORY_INTAKE_MEMBER], HISTORY_INTAKE_RUNNING,
-        "{head}"
-    );
+    assert_eq!(intake_state(&head).as_deref(), Some("running"), "{head}");
     assert_eq!(head["last_ordinal"], json!(BATCH), "{head}");
     let read = within(
         "session.read",
@@ -591,7 +593,7 @@ async fn reads_and_sends_answer_while_the_history_is_still_being_taken_in() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let head = rig.call("session.head", json!({})).await.unwrap();
-    assert!(head.get(HISTORY_INTAKE_MEMBER).is_none(), "{head}");
+    assert_eq!(intake_state(&head), None, "{head}");
     rig.holds(HISTORY + 1).await;
     assert_eq!(rig.held()[..HISTORY], moved_ids(0..HISTORY));
     let prompt = rig
@@ -681,7 +683,7 @@ async fn an_ordinary_sessions_reads_still_wait_for_the_hosts_report() {
         .unwrap()
         .unwrap();
     assert_eq!(head["last_ordinal"], json!(whole), "{head}");
-    assert!(head.get(HISTORY_INTAKE_MEMBER).is_none(), "{head}");
+    assert_eq!(intake_state(&head), None, "{head}");
     let read = tokio::time::timeout(Duration::from_secs(30), read)
         .await
         .unwrap()

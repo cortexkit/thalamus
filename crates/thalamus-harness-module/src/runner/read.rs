@@ -1841,13 +1841,12 @@ impl Runner {
         if let Some(sender) = head_sender(binding, &session, &declared) {
             meta = meta.with_sender(sender);
         }
-        let mut head = serde_json::to_value(meta).expect("head is JSON");
         // While a moved head's first history intake runs, `last_ordinal` names only what is
-        // stored so far.
+        // stored so far (`history_intake`).
         if intake {
-            head[super::HISTORY_INTAKE_MEMBER] = json!(super::HISTORY_INTAKE_RUNNING);
+            meta = meta.with_history_intake_running();
         }
-        Ok(head)
+        Ok(serde_json::to_value(meta).expect("head is JSON"))
     }
 
     /// The model the session's next turn uses (`session.head.model`). On a harness with
