@@ -115,7 +115,10 @@ mod tests {
         assert_eq!(calls.count("s1"), 1);
         calls.cancelled("s1", "m1/c2");
         assert!(!calls.any("s1"));
-        assert!(calls.sessions().get("s1").is_none(), "an empty session stays");
+        assert!(
+            calls.sessions().get("s1").is_none(),
+            "an empty session stays"
+        );
         assert!(calls.any("s2"));
         calls.forget("s2");
         assert!(!calls.any("s2"));

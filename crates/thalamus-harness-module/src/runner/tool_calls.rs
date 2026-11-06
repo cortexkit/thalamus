@@ -1,9 +1,9 @@
 //! Neutral tool-call pages backed by the runner's ingested host records.
+use super::store::entry_codec::{CallState, EntryCodec, StoredCall};
 use super::*;
 use cortexkit_role_llm_runner::tool_calls::{
     outcomes, RunToolCall, ToolCallsPage, ToolCallsRequest,
 };
-use super::store::entry_codec::{CallState, EntryCodec, StoredCall};
 
 /// The module a tool call went to: the session's native-tool registration that serves
 /// the call's tool name. The module's native-tool lane routes every call of a
@@ -324,8 +324,22 @@ mod tests {
         assert_eq!(
             summary,
             [
-                ("call_1", "succeeded", Some(0), Some("msg_a/call_1"), Some("aft"), Some(7)),
-                ("call_2", "failed", Some(1), Some("msg_a/call_2"), None, Some(7)),
+                (
+                    "call_1",
+                    "succeeded",
+                    Some(0),
+                    Some("msg_a/call_1"),
+                    Some("aft"),
+                    Some(7)
+                ),
+                (
+                    "call_2",
+                    "failed",
+                    Some(1),
+                    Some("msg_a/call_2"),
+                    None,
+                    Some(7)
+                ),
             ]
         );
         assert_eq!(

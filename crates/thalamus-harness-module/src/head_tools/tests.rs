@@ -168,7 +168,11 @@ async fn a_call_cancelled_mid_flight_leaves_no_call_out() {
         })
         .await
         .expect("the call reached its provider");
-        assert_eq!(runner.plan_calls_out(&hosted.reference), 1, "a running call is out");
+        assert_eq!(
+            runner.plan_calls_out(&hosted.reference),
+            1,
+            "a running call is out"
+        );
         let cancelled = hosted
             .tools
             .call(

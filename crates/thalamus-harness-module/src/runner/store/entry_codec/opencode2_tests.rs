@@ -84,10 +84,26 @@ fn a_replys_tool_items_are_its_calls_with_what_became_of_each() {
     assert_eq!(
         states(&live),
         [
-            ("call-1".into(), CallState::Completed, Some("msg_a/call-1".into())),
-            ("call-2".into(), CallState::Failed, Some("msg_a/call-2".into())),
-            ("call-3".into(), CallState::NotExecuted, Some("msg_a/call-3".into())),
-            ("call-4".into(), CallState::Running, Some("msg_a/call-4".into())),
+            (
+                "call-1".into(),
+                CallState::Completed,
+                Some("msg_a/call-1".into())
+            ),
+            (
+                "call-2".into(),
+                CallState::Failed,
+                Some("msg_a/call-2".into())
+            ),
+            (
+                "call-3".into(),
+                CallState::NotExecuted,
+                Some("msg_a/call-3".into())
+            ),
+            (
+                "call-4".into(),
+                CallState::Running,
+                Some("msg_a/call-4".into())
+            ),
             ("call-5".into(), CallState::Writing, None),
         ]
     );

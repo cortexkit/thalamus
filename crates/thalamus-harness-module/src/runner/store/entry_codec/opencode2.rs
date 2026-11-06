@@ -151,7 +151,9 @@ impl EntryCodec for OpenCode2 {
                     Some("completed") => (CallState::Completed, state.get("content")),
                     Some("error")
                         if crate::runner::read::opencode2_unanswered(item)
-                            == Some(cortexkit_role_llm_runner::tool_calls::outcomes::NOT_EXECUTED) =>
+                            == Some(
+                                cortexkit_role_llm_runner::tool_calls::outcomes::NOT_EXECUTED,
+                            ) =>
                     {
                         (CallState::NotExecuted, state.get("error"))
                     }

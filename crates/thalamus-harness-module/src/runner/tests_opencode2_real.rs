@@ -1909,7 +1909,10 @@ async fn real_opencode2_a_send_listing_tool_result_first_rides_the_held_calls_re
         .map(|request| request["body"]["messages"].to_string())
         .filter(|messages| messages.contains("PROBE_TOOL"))
         .collect();
-    assert!(!with_result.is_empty(), "no request carried the tool result");
+    assert!(
+        !with_result.is_empty(),
+        "no request carried the tool result"
+    );
     for messages in &with_result {
         assert!(
             messages.contains("PROBE_TOOL\\n\\nLISTED_REMINDER"),
@@ -1958,7 +1961,10 @@ async fn real_opencode2_a_runs_tool_calls_are_listed() {
     let call = &listed[0];
     assert_eq!(call["name"], "bash", "{call}");
     assert_eq!(call["outcome"], "succeeded", "{call}");
-    assert!(call["result_bytes"].as_u64().is_some_and(|n| n > 0), "{call}");
+    assert!(
+        call["result_bytes"].as_u64().is_some_and(|n| n > 0),
+        "{call}"
+    );
     let key = call["call_key"].as_str().unwrap_or_default();
     let tool_call_id = call["tool_call_id"].as_str().unwrap_or_default();
     assert!(
