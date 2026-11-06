@@ -95,6 +95,15 @@ pub(crate) enum First {
 }
 
 impl First {
+    /// Whether it names a first item. A host that settles a run's surface before the
+    /// run's prompt is stored (Pi) can see a history with nothing in it yet.
+    pub(crate) fn known(&self) -> bool {
+        match self {
+            First::Plan { item } => item.is_some(),
+            First::Transcript { mid } => mid.is_some(),
+        }
+    }
+
     pub(crate) fn of_plan(plan: &crate::neutral::plan::HostPlan) -> Self {
         First::Plan {
             item: plan.items.first().cloned(),
@@ -105,8 +114,13 @@ impl First {
     /// `before` at or before its first history message. For render plans this is the
     /// view library's `first_change` over the two plans' first items: whatever follows
     /// the first item cannot move the first difference to item 0, so comparing the first
-    /// items alone gives `from_first_message` exactly.
+    /// items alone gives `from_first_message` exactly. Either side naming no first item
+    /// says nothing: a model request always carries at least its prompt, so such a record
+    /// was taken before the prompt was stored ([`First::known`]).
     pub(crate) fn rewrites_from(&self, before: &First) -> bool {
+        if !self.known() || !before.known() {
+            return false;
+        }
         match (before, self) {
             (First::Plan { item: before }, First::Plan { item: after }) => first_change(
                 &RenderPlan {
@@ -438,6 +452,11 @@ impl Runner {
             return Ok(());
         };
         let run_id = self.active_run(session_ref).map(|run| run.run_id);
+        // A first item not known yet is never kept: it would make the next run's request
+        // look like a rewrite of the history.
+        if !first.known() {
+            return Ok(());
+        }
         let mark = session
             .change
             .last_request

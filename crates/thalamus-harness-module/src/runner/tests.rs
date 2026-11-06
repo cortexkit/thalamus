@@ -31,6 +31,8 @@ mod lineage;
 mod native_hold;
 #[path = "tests_parking_safety.rs"]
 mod parking_safety;
+#[path = "tests_plan_notes.rs"]
+mod plan_notes_tests;
 #[path = "fixtures/pi/contract_tests.rs"]
 mod pi_fixtures;
 #[path = "tests_recovery.rs"]

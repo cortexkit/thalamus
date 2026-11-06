@@ -42,7 +42,6 @@ fn a_request_changing_the_first_message_is_a_reconcile_point() {
     )
     .unwrap();
     assert!(plan_first(&[summary, entry(1, "m1", 1)]).rewrites_from(&before));
-    assert!(First::Plan { item: None }.rewrites_from(&before));
     assert!(First::Transcript {
         mid: Some("m2".into())
     }
@@ -56,13 +55,26 @@ fn a_request_changing_the_first_message_is_a_reconcile_point() {
     .rewrites_from(&before));
 }
 
+/// A record naming no first item was taken before the run's prompt was stored, so it
+/// says nothing either way: never a reconcile point.
+#[test]
+fn a_record_without_a_first_item_is_no_reconcile_point() {
+    let known = plan_first(&[entry(1, "m1", 1)]);
+    assert!(!known.rewrites_from(&First::Plan { item: None }));
+    assert!(!First::Plan { item: None }.rewrites_from(&known));
+    assert!(!First::Transcript {
+        mid: Some("m1".into())
+    }
+    .rewrites_from(&First::Transcript { mid: None }));
+}
+
 /// The comparison of first items gives the view library's own answer over whole plans.
 #[test]
 fn first_items_agree_with_first_change_over_whole_plans() {
     let cases = [
         (vec![entry(1, "m1", 1), entry(2, "m2", 2)], vec![entry(1, "m1", 1), entry(2, "m2", 3)]),
         (vec![entry(1, "m1", 1)], vec![entry(1, "m1", 7), entry(2, "m2", 2)]),
-        (vec![], vec![entry(1, "m1", 1)]),
+        (vec![entry(1, "m1", 1)], vec![entry(3, "m3", 1)]),
         (vec![entry(1, "m1", 1)], vec![entry(1, "m1", 1)]),
     ];
     for (before, after) in cases {
