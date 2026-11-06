@@ -7,4 +7,4 @@
 //! journal Claude Code writes there), never copied. The design and the measurements behind
 //! it are in `.cortexkit/internal-docs/designs/claude-code-runner.md`.
 
-pub(crate) mod tool_names;
+pub mod tool_names;
