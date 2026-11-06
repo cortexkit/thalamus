@@ -43,6 +43,48 @@ pub(crate) trait EntryCodec: Sync {
     /// order the message holds them. A run's call records name their call this way,
     /// never by the model's call id, which another step may reuse.
     fn tool_call_at(&self, value: &Value, position: usize) -> Option<ToolCallRef>;
+    /// Every tool call this message holds, in the order [`Self::tool_call_at`] counts
+    /// them, with what became of each, for the run's call records. Empty for a harness
+    /// whose messages the runner takes no call records from: Pi keeps a call's result in
+    /// an entry of its own, and an `anthropic-messages` body is a request's message as a
+    /// client sent it, whose host reports its own steps.
+    fn tool_calls(&self, _value: &Value) -> Vec<StoredCall> {
+        Vec::new()
+    }
+}
+
+/// What became of a tool call, as the stored message holding it says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallState {
+    /// The model is still writing the call: its arguments may still change.
+    Writing,
+    /// Handed to its tool, with no result yet.
+    Running,
+    /// Its tool answered.
+    Completed,
+    /// It failed: its tool answered with an error, or the host refused to run it.
+    Failed,
+    /// No tool ever ran it: the runner gave it its never-executed result (the run's last
+    /// allowed step asked for it), or the message is final and the model was still
+    /// writing the call when its step stopped.
+    NotExecuted,
+    /// The message is final and the call has no result: the host stopped the step
+    /// while the call was out, so it may or may not have run, and never will answer.
+    CutOff,
+}
+
+/// A tool call as a stored message holds it, for a run's call records.
+pub(crate) struct StoredCall {
+    /// The model's id for the call.
+    pub tool_call_id: String,
+    pub name: String,
+    pub input: Value,
+    pub state: CallState,
+    /// What the host stored as the call's result: a completed call's output, a failed
+    /// or never-executed call's error.
+    pub result: Option<Value>,
+    /// The call's stable key, where the harness has one.
+    pub call_key: Option<String>,
 }
 
 /// A tool call as a stored message holds it, for describing live tool events.

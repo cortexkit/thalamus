@@ -395,6 +395,67 @@ async fn with_no_tool_result_coming_a_tool_result_send_falls_through() {
     );
 }
 
+/// A plan tool call the module runs for the session is out, so its result is about to
+/// reach the model for the first time, even though no stored row shows the call yet
+/// (OpenCode 2 stores a reply only once its step's tools have answered). A send listing
+/// `tool_result` first waits for that result instead of being steered in, and rides it
+/// once the finished reply is stored and the request carrying the result goes out.
+#[tokio::test]
+async fn a_plan_call_out_holds_a_tool_result_send_for_its_result() {
+    let h = hosted();
+    let first =
+        h.f.call(&owner(), "session.send", send("hello", "first"))
+            .await
+            .unwrap();
+    let parent = first_user(&h);
+    let reference = h.session_ref();
+    // The host stores no row for the call while it runs; only the module knows of it.
+    h.f.runner.plan_call_dispatched(&reference, "p-c1");
+    let rides = ordered("rides", json!(["tool_result", "steer", "idle_start"]));
+    assert_eq!(
+        h.f.call(&owner(), "session.send", rides.clone())
+            .await
+            .unwrap()["state"],
+        "pending"
+    );
+    h.f.observe(&reference).await;
+    let chosen: Vec<SendRecord> =
+        h.f.runner
+            .store
+            .read(&reference, |tx| tx.live_sends())
+            .unwrap();
+    let chosen = chosen
+        .iter()
+        .find(|send| send.send_id.contains("rides"))
+        .expect("the send is recorded");
+    // Held for the request that sends the call's result: no other mode was chosen
+    // (a steer would be `steer` here).
+    assert_eq!(
+        chosen.delivery, "",
+        "a mode was chosen while a tool result was coming"
+    );
+
+    // The call answers, the host stores the reply holding it, and the request that
+    // sends its result carries the send.
+    h.f.host
+        .push_raw(&tool_step("a1", &parent, "c1", true).to_string());
+    h.f.host.push_raw(&next_step("a2", &parent).to_string());
+    assert_eq!(
+        appends(&h.step().await),
+        vec![Edit::Append {
+            mid: "a1".into(),
+            part: 1,
+            text: "\n\nreminder rides".into(),
+            field: Field::Output,
+        }]
+    );
+    let reply = h.f.call(&owner(), "session.send", rides).await.unwrap();
+    assert_eq!(reply["run_id"], first["run_id"], "{reply}");
+    assert_eq!(reply["delivered"], json!({"as": "step", "ref": "p-c1"}));
+    // The stored reply now says whether a result is due; the module keeps no call out.
+    assert_eq!(h.f.runner.plan_calls_out(&reference), 0);
+}
+
 #[tokio::test]
 async fn pending_tool_result_send_is_retractable_before_its_boundary() {
     let h = hosted();

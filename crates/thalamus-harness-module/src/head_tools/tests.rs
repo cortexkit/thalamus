@@ -141,6 +141,54 @@ async fn a_call_asked_for_twice_at_once_runs_once() {
     assert_eq!(first["result"]["outcome"], "completed", "{first}");
     assert_eq!(second, first);
     assert_eq!(hosted.runs("bash"), 1, "the provider ran the call twice");
+    // Its result is still to reach the model, so the session counts the call as out
+    // until it stores its next reply.
+    assert_eq!(hosted.tools.runner.plan_calls_out(&hosted.reference), 1);
+}
+
+/// A call cancelled while its tool runs leaves no call counted as out for its session,
+/// before and after the call's own task sees the cancel: no result of it follows.
+#[tokio::test]
+async fn a_call_cancelled_mid_flight_leaves_no_call_out() {
+    let hosted = hosted().await;
+    hosted.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "RAN"}]}),
+    );
+    // The tool answers only once the gate opens, which it never does here.
+    *hosted.provider.tool_gate.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    let call = bash("call_3", json!({"command": "sleep 100"}));
+    let runner = hosted.tools.runner.clone();
+    let (answer, ()) = tokio::join!(hosted.execute(call.clone()), async {
+        // Until the provider holds the call, mid-flight.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while hosted.runs("bash") == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the call reached its provider");
+        assert_eq!(runner.plan_calls_out(&hosted.reference), 1, "a running call is out");
+        let cancelled = hosted
+            .tools
+            .call(
+                NoticeTarget::Host(hosted.host.clone(), hosted.key.clone()),
+                &hosted.reference,
+                SESSION,
+                ToolOp::Cancel,
+                &call,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancelled, json!({"accepted": true}));
+        assert_eq!(runner.plan_calls_out(&hosted.reference), 0, "cancelled");
+    });
+    assert_eq!(
+        answer.unwrap()["result"]["outcome"],
+        "cancelled",
+        "the call's own task saw the cancel"
+    );
+    assert_eq!(runner.plan_calls_out(&hosted.reference), 0);
 }
 
 /// A call that can't start frees its key: a request that came for it meanwhile gets the

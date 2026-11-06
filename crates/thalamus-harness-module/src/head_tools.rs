@@ -136,6 +136,8 @@ impl HeadTools {
         let running_key = (session.to_owned(), key.to_owned());
         match op {
             ToolOp::Cancel => {
+                // The host stopped waiting for the call, so no result of it follows.
+                self.runner.plan_call_cancelled(reference, key);
                 let lane = self.lane(reference, session).await?;
                 // The lane knows a running call by its key.
                 lane.cancel(key).await;
@@ -186,9 +188,13 @@ impl HeadTools {
         };
         let transport = self.transport.clone();
         let running = self.running.clone();
+        let runner = self.runner.clone();
         let reference = reference.to_owned();
         let (call, key, args) = (call.to_owned(), key.to_owned(), value["args"].clone());
         let forget = running_key.clone();
+        // From here the call is out, and the session's next model request carries its
+        // result, which decides how a queued send may go out (`runner::dispatched_calls`).
+        runner.plan_call_dispatched(&reference, &key);
         tokio::spawn(async move {
             let dispatch = |module: &str, pin: &str| {
                 transport
@@ -208,6 +214,9 @@ impl HeadTools {
                     args,
                 )
                 .await;
+            if matches!(outcome, Outcome::Cancelled) {
+                runner.plan_call_cancelled(&reference, &key);
+            }
             let _ = settled.send(Some(json!({"result": outcome})));
             // The host collects the answer with its next request; one it never asks for
             // again is dropped after a while, unless the key now names a newer call.

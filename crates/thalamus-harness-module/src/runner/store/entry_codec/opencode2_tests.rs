@@ -55,6 +55,67 @@ fn a_finished_step_reads_its_run_facts_and_usage() {
     );
 }
 
+/// A reply's tool items are its run's calls, with what became of each: OpenCode 2
+/// keeps them in `content`, not in an OpenCode 1 `parts` list. A finished reply's item
+/// left running was cut off with its step; one the model was still writing never ran.
+#[test]
+fn a_replys_tool_items_are_its_calls_with_what_became_of_each() {
+    use super::super::CallState;
+    let items = json!([
+        {"type": "text", "text": "reading"},
+        {"type": "tool", "id": "call-1", "name": "read",
+         "state": {"status": "completed", "input": {"path": "a"}, "content": [{"type": "text", "text": "body"}]}},
+        {"type": "tool", "id": "call-2", "name": "bash",
+         "state": {"status": "error", "input": {}, "error": {"message": "exit 1"}}},
+        {"type": "tool", "id": "call-3", "name": "bash",
+         "state": {"status": "error", "input": {},
+             "error": {"message": crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT}}},
+        {"type": "tool", "id": "call-4", "name": "read", "state": {"status": "running", "input": {}}},
+        {"type": "tool", "id": "call-5", "name": "read", "state": {"status": "streaming", "input": "{\"pa"}},
+    ]);
+    let states = |row: &Value| -> Vec<(String, CallState, Option<String>)> {
+        OpenCode2
+            .tool_calls(row)
+            .into_iter()
+            .map(|call| (call.tool_call_id, call.state, call.call_key))
+            .collect()
+    };
+    let live = assistant(None, None, items.clone());
+    assert_eq!(
+        states(&live),
+        [
+            ("call-1".into(), CallState::Completed, Some("msg_a/call-1".into())),
+            ("call-2".into(), CallState::Failed, Some("msg_a/call-2".into())),
+            ("call-3".into(), CallState::NotExecuted, Some("msg_a/call-3".into())),
+            ("call-4".into(), CallState::Running, Some("msg_a/call-4".into())),
+            ("call-5".into(), CallState::Writing, None),
+        ]
+    );
+    let finished = assistant(Some(20), Some("tool-calls"), items);
+    let finished_states: Vec<_> = states(&finished).into_iter().map(|(_, s, _)| s).collect();
+    assert_eq!(
+        finished_states,
+        [
+            CallState::Completed,
+            CallState::Failed,
+            CallState::NotExecuted,
+            CallState::CutOff,
+            CallState::NotExecuted,
+        ]
+    );
+    let calls = OpenCode2.tool_calls(&finished);
+    assert_eq!(calls[0].name, "read");
+    assert_eq!(calls[0].input, json!({"path": "a"}));
+    assert_eq!(
+        calls[0].result,
+        Some(json!([{"type": "text", "text": "body"}]))
+    );
+    assert_eq!(calls[1].result, Some(json!({"message": "exit 1"})));
+    assert_eq!(calls[3].result, None);
+    let user = json!({"id": "msg_u", "type": "user", "text": "hi", "time": {"created": 5}});
+    assert!(OpenCode2.tool_calls(&user).is_empty());
+}
+
 #[test]
 fn an_unfinished_step_is_not_settled_and_an_error_is_no_completed_step() {
     let running = assistant(None, None, json!([]));

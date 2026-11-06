@@ -1013,9 +1013,11 @@ impl Runner {
             return Ok(host::HostState::Unknown);
         };
         if session.expired_at.is_some() {
+            self.dispatched_calls.forget(session_ref);
             return Ok(host::HostState::Unknown);
         }
         if session.parked {
+            self.dispatched_calls.forget(session_ref);
             return Ok(host::HostState::Unknown);
         }
         // The record as this pass read it, before it releases the session lock for host
@@ -1101,6 +1103,10 @@ impl Runner {
             Err(thalamus_harness::read_surface::ReadError::NotAdmitted) => host::HostState::Ended,
             Err(_) => host::HostState::Unknown,
         };
+        // No step runs on an idle or ended host, so no call of it is out.
+        if matches!(state, host::HostState::Idle | host::HostState::Ended) {
+            self.dispatched_calls.forget(session_ref);
+        }
         if state == host::HostState::Idle && !unfinished_assistants.is_empty() {
             self.retire_abandoned(
                 session_ref,
@@ -1155,6 +1161,10 @@ impl Runner {
             }
             Ok(false)
         })?;
+        // A plan tool call handed out since the newest stored reply: its result is still
+        // to be sent, though a host that stores a reply only once its step has finished
+        // holds no row showing the call yet (`dispatched_calls`).
+        let calls_out = self.dispatched_calls.any(session_ref);
         let active_before: BTreeSet<_> = runs
             .iter()
             .filter(|r| r.state == "active")
@@ -1259,7 +1269,7 @@ impl Runner {
                 }
                 let tool_due = if !busy || ordered.tool_result_passed {
                     false
-                } else if open_tools {
+                } else if open_tools || calls_out {
                     true
                 } else {
                     if newest_reply_due.is_none() {
@@ -2528,6 +2538,8 @@ impl Runner {
             "expired"
         };
         let now = self.now();
+        // An ended lifetime has no step running, so no call of it is out.
+        self.dispatched_calls.forget(session_ref);
         // Journaled before anything is erased, so an older copy of the store that still
         // holds this lifetime loses it again when it is opened or placed. A journal record
         // whose erase finds the cleanup started is replayed the same way: as a no-op.
