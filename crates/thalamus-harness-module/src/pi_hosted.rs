@@ -1,4 +1,4 @@
-//! Pi heads that thalamus-pi runs itself, with no terminal.
+//! Pi heads that thalamus-pi runs itself, headless.
 //!
 //! For each listed head, thalamus-pi starts `pi --mode rpc --session <file>
 //! --no-extensions -e <extension> -e <anthropic-auth>` and keeps it running. The module
@@ -173,7 +173,7 @@ pub fn check(data: &Path, name: &str, session_file: &Path) -> Result<HeadRecord,
     let agent = agent_folder(data, name);
     if !agent.is_dir() {
         return Err(format!(
-            "no agent folder at {}; make the head's agent folder first: a settings.json turning compaction and cache warming off, and an auth.json holding only anthropic-auth's vault placeholder",
+            "no agent folder at {}; make it first, with a settings.json that sets \"compaction\": {{\"enabled\": false}} and \"cacheWarming\": \"off\", and an auth.json holding only anthropic-auth's vault placeholder as its anthropic entry",
             agent.display()
         ));
     }

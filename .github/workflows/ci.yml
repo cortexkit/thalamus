@@ -22,10 +22,9 @@ env:
 # Jobs run on GitHub-hosted runners pinned to Ubuntu 24.04, so a runner image rollout
 # can't change the toolchain under a gate.
 jobs:
-  # Linux-only. thalamus has no cfg(windows) code: the gateway spine is portable
-  # loopback HTTP + rustls, and the live real-CC drive is a separate manual gate
-  # (needs a real Claude Code binary + credentials, not CI). macOS stays the
-  # development platform (local cargo test + clippy).
+  # Linux-only. The Windows build check is in scripts/gate.sh, and the tests that drive
+  # a real OpenCode, Pi or Claude Code are separate manual gates (they need those
+  # binaries, not CI). macOS stays the development platform (local cargo test + clippy).
   test:
     name: Test (ubuntu)
     runs-on: ubuntu-24.04

@@ -211,9 +211,10 @@ definite report or a reconciled value, never a guess.
 `cortexkit_role_llm_runner::session_ref(&SessionIdentity { runner, harness, session })`
 (llm-runner 0.7.0 and later) from three inputs:
 
-- `runner`: the publishing module's id, `thalamus-harness`, exactly as the daemon records it
-  (never the `reserved:thalamus-harness` display form);
-- `harness`: the harness wire name, `opencode`, `pi`, `claude-code` or `codex`;
+- `runner`: always `thalamus-harness`, exactly as the daemon records it (never the
+  `reserved:thalamus-harness` display form), including for the events `thalamus-pi`
+  publishes;
+- `harness`: the harness wire name, `opencode`, `opencode2`, `pi`, `claude-code` or `codex`;
 - `session`: the host's native session id (for OpenCode, its `ses_…` id).
 
 The project root is not an input, so every spelling of one folder names the same session.
@@ -251,9 +252,9 @@ move.
 ## Module publication and retrieval
 
 The live publisher takes `cortexkit-bus-naming =0.2.0` and `cortexkit-bus-nats =0.3.0` from
-crates.io. Subjects come from `AccountNames::event_subject`, using the module's fixed id
-`thalamus-harness`. The manifest declares all four v1 session events and the v1
-`compaction.advanced` notice even when publication is off.
+crates.io. Subjects come from `AccountNames::event_subject`, using the publishing module's
+id, `thalamus-harness` or `thalamus-pi`. Both modules' manifests declare all four v1
+session events, with the `session_ref` and `agent` headers.
 The account is taken only from `ckbus.credential`, never from config, an environment variable
 or a session. When opening the route to ckbus's management surface, the supervised module
 presents its module id and launch nonce so the daemon can attest who is requesting credentials.
@@ -322,23 +323,9 @@ is independent of `harness_ledger`: an older build ignores it rather than interp
 version as a raised ledger floor. The compatibility test opens the unchanged ledger code
 after applying the event migration.
 
-### Optional private-daemon smoke test (Mac)
+### Private-bus smoke test
 
-The pinned daemon source contains ck-bus, but the repository's normal daemon fixture does
-not configure that service. The real-bus smoke test is ignored by default and was not run
-for this change. With an explicitly private daemon configured with ckbus, its NATS event
-stream, and a live supervised `thalamus-harness` generation, run from this worktree:
-
-```sh
-THALAMUS_ALLOW_PRIVATE_BUS_TEST=yes \
-THALAMUS_CKBUS_CONNECTION_FILE="$PRIVATE_SUBC_CONNECTION_FILE" \
-SUBC_LAUNCH_NONCE="$PRIVATE_HARNESS_LAUNCH_NONCE" \
-cargo test --locked -p thalamus-harness-module --lib \
-  session_events::live::tests::private_daemon_publication_smoke \
-  -- --ignored --exact --test-threads=1
-```
-
-Both variables must refer to that private daemon, not the operator's running system. The
-nonce attests the private module's live generation; it is not a NATS seed. The test uses the
-real credential, remote nonce signing, naming and JetStream publish-ack path twice with the
-same canonical body/key. Fake-bus tests, not this smoke test, assert header and body vectors.
+A real-bus publication test lives in `probes/harness-session-events-bus/`, with its own
+workspace and lockfile. It is opt-in, not part of CI, and needs a private daemon with
+ck-bus and a NATS server; its README gives the command. Fake-bus tests in the module,
+not this smoke test, pin the header and body vectors.
