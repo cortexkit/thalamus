@@ -95,6 +95,9 @@ class Mock(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"error":{"message":"PROBE_FAILURE","type":"invalid_request_error"}}')
             return
+        if self.path.endswith("/messages"):
+            self.anthropic(body)
+            return
         text = json.dumps(body.get("messages", []))
         messages = body.get("messages", [])
         last = messages[-1] if messages else {}
@@ -197,6 +200,47 @@ class Mock(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             payload = json.dumps(answer)
+        try:
+            self.wfile.write(payload.encode())
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def anthropic(self, body):
+        """Answer an Anthropic Messages request as a stream: `PROBE_DONE`, or, when the
+        newest user turn is a prompt carrying `CALL_TOOL:<name>`, one call to that tool.
+        A turn whose newest user message holds tool results always gets text, so a call
+        never repeats."""
+        messages = body.get("messages", [])
+        # The newest user turn: a plan note, a system message, may follow it.
+        last = next((m for m in reversed(messages) if m.get("role") == "user"), {})
+        asked = json.dumps(last.get("content"))
+        named = re.search(r"CALL_TOOL:([A-Za-z0-9_]+)", asked)
+        if named and '"tool_result"' not in asked:
+            block = {"type": "tool_use", "id": "toolu_probe_%d" % len(Mock.requests), "name": named.group(1),
+                     "input": {}}
+            delta = {"type": "input_json_delta", "partial_json": json.dumps(
+                {"command": "printf PROBE_TOOL", "description": "Print a probe marker"})}
+            stop = "tool_use"
+        else:
+            block = {"type": "text", "text": ""}
+            delta = {"type": "text_delta", "text": "PROBE_DONE"}
+            stop = "end_turn"
+        usage = {"input_tokens": 1, "output_tokens": 0}
+        events = [
+            ("message_start", {"type": "message_start", "message": {"id": "msg_probe", "type": "message",
+                "role": "assistant", "model": body.get("model", "probe"), "content": [], "stop_reason": None,
+                "stop_sequence": None, "usage": usage}}),
+            ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": block}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": delta}),
+            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            ("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
+                "usage": {"output_tokens": 1}}),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        payload = "".join("event: %s\ndata: %s\n\n" % (name, json.dumps(data)) for name, data in events)
         try:
             self.wfile.write(payload.encode())
         except (BrokenPipeError, ConnectionResetError):
