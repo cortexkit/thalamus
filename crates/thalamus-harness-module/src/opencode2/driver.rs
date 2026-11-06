@@ -421,7 +421,7 @@ impl Driver {
 /// What a pass failed with when the runner refused the messages it handed over with
 /// `detail`. The runner refuses `session_busy` or `store_busy` before reading anything
 /// when other work holds the session's lock or the store's writer past its wait: one
-/// head's long store work then delays another head's messages but is no fault in them,
+/// session's long store work then delays another session's messages but is no fault in them,
 /// so it is [`Failure::Busy`], which is retried and never ends the session's turn. Any
 /// other refusal is about the messages themselves: [`Failure::Ingest`], with `at` the
 /// oldest message the pass couldn't get past.
