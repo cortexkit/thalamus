@@ -8,6 +8,9 @@ sent, and answers from markers in the newest user text:
 - `SLOW_TURN`: the plain-text answer comes after half a second, in two pieces 0.3 s apart.
 - `STALL_TURN`: as `SLOW_TURN`, but the second piece comes only after 30 seconds, so a
   probe can stop the turn while its reply is still streaming.
+- `HOLD_TURN`: as `SLOW_TURN`, but the second piece waits for a `POST /release` (at most
+  30 seconds), so a probe can act while the turn is provably still running and then let it
+  finish. A release that comes before the reply reaches its hold is kept for it.
 - `TOOL_TURN`: while the newest message is that user text, the answer is a `bash` tool call
   (`printf PROBE_TOOL`); once a tool result follows it the answer is plain text `PROBE_DONE`.
 - `GATE_DENY`: as `TOOL_TURN`, but the command prints `PROBE_GATE`, which the probe
@@ -53,6 +56,8 @@ class Mock(BaseHTTPRequestHandler):
     release = threading.Event()
     arrived = threading.Event()
     hold_next = False
+    # Set by `POST /release`: the `HOLD_TURN` reply holding its second piece goes on.
+    turn_released = threading.Event()
 
     def log_message(self, format, *args):
         pass
@@ -67,6 +72,12 @@ class Mock(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        if self.path == "/release":
+            Mock.turn_released.set()
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         with Mock.lock:
             Mock.requests.append({"path": self.path, "body": body})
@@ -113,7 +124,8 @@ class Mock(BaseHTTPRequestHandler):
             finish = "tool_calls"
         # `SLOW_TURN` answers like a real model: after a pause, its text in two pieces
         # with a gap, so the host's lifecycle and live text spread over the turn.
-        slow = ("SLOW_TURN" in newest_user or "STALL_TURN" in newest_user) and isinstance(delta.get("content"), str)
+        held = "HOLD_TURN" in newest_user
+        slow = ("SLOW_TURN" in newest_user or "STALL_TURN" in newest_user or held) and isinstance(delta.get("content"), str)
         if slow:
             time.sleep(0.5)
         self.send_response(200)
@@ -128,11 +140,14 @@ class Mock(BaseHTTPRequestHandler):
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 return
-            gap = 30.0 if "STALL_TURN" in newest_user else 0.3
+            gap = 30.0 if "STALL_TURN" in newest_user or held else 0.3
             # A stalled reply keeps the connection visibly alive and stops as soon as the
             # client goes away, as a real provider's stream does.
             waited = 0.0
             while waited < gap:
+                if held and Mock.turn_released.is_set():
+                    Mock.turn_released.clear()
+                    break
                 step = min(0.2, gap - waited)
                 time.sleep(step)
                 waited += step
