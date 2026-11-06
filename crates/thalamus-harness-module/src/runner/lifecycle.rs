@@ -520,8 +520,16 @@ impl Runner {
         reason: &str,
         cut_off: Option<&str>,
     ) -> Result<(), Error> {
-        tracing::warn!(target: "runner", reason, session_ref = reference,
-            "a session's host could not be relaunched; the session stays, and its next run ends host_relaunch_failed unless a relaunch then succeeds");
+        if reason == "resume_unsupported" {
+            // A host that is never launched by the runner, such as a Pi head whose Pi
+            // attaches itself: after a module restart this is how every such session
+            // starts, until its host attaches again. Expected, so not a warning.
+            tracing::info!(target: "runner", reason, session_ref = reference,
+                "a session waits for its host to attach again; its next send resumes it then");
+        } else {
+            tracing::warn!(target: "runner", reason, session_ref = reference,
+                "a session's host could not be relaunched; the session stays, and its next run ends host_relaunch_failed unless a relaunch then succeeds");
+        }
         session.relaunch_failure = Some(reason.to_owned());
         session.parked = true;
         let now = self.now();

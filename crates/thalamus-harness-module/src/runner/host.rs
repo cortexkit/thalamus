@@ -110,6 +110,12 @@ pub enum TurnEnding {
     Failed(Box<cortexkit_role_llm_runner::run::RunError>),
 }
 
+/// A host can't say yet whether it can select a model in a folder: it learns which
+/// models it may select from something that isn't up at the moment, such as a Pi that
+/// hasn't attached since the module started. A model check then gets a retryable
+/// refusal, never "unsupported model", because asking again shortly gets the real answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelsUnknown;
 #[async_trait]
 pub trait Host: Send + Sync {
     /// How this host takes a steer for its running turn.
@@ -263,8 +269,14 @@ pub trait Host: Send + Sync {
     /// `None` when it can't select or serve that model there. Read without changing any
     /// session: a selected model is checked against it before it is accepted. Only a host
     /// whose harness declares `head_selection` is asked; others select no model.
-    async fn model_route(&self, _model: &OpenModel, _directory: &str) -> Option<String> {
-        None
+    /// [`ModelsUnknown`] when the host can't say yet, because what it learns its models
+    /// from isn't up at the moment.
+    async fn model_route(
+        &self,
+        _model: &OpenModel,
+        _directory: &str,
+    ) -> Result<Option<String>, ModelsUnknown> {
+        Ok(None)
     }
     /// The model the host has in use for the session now, when it keeps one on the
     /// session and can say; `None` otherwise. Read without changing anything.

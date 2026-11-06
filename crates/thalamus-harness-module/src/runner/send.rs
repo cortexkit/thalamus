@@ -1023,6 +1023,7 @@ impl Runner {
                         selected_host.model_route(named, &project_root),
                     )
                     .await?
+                    .map_err(super::head_selection::models_unknown)?
                     .is_none()
                 {
                     return Err(super::head_selection::send_model_refusal());

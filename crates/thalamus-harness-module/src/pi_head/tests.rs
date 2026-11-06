@@ -739,6 +739,8 @@ async fn a_model_pi_refuses_ends_the_run_with_pis_error() {
 }
 
 /// A model can be chosen for a session in a folder where an attached head's Pi lists it.
+/// A folder where no Pi has attached since the module started has no list, so a check
+/// there can't be answered yet: it is never "unsupported".
 #[tokio::test]
 async fn a_model_route_comes_from_the_models_pi_lists_in_the_sessions_folder() {
     let f = fixture().await;
@@ -748,31 +750,31 @@ async fn a_model_route_comes_from_the_models_pi_lists_in_the_sessions_folder() {
     };
     assert_eq!(
         f.host.model_route(&named("other-model"), "/project").await,
-        Some("openai-completions".into())
+        Ok(Some("openai-completions".into()))
     );
     assert_eq!(
         f.host
             .model_route(&named("no-such-model"), "/project")
             .await,
-        None
+        Ok(None)
     );
     assert_eq!(
         f.host
             .model_route(&named("other-model"), "/elsewhere")
             .await,
-        None
+        Err(crate::runner::host::ModelsUnknown)
     );
     // While the head's Pi starts again, its last list answers.
     f.host.release_pi(LAUNCH);
     assert_eq!(
         f.host.model_route(&named("other-model"), "/project").await,
-        Some("openai-completions".into())
+        Ok(Some("openai-completions".into()))
     );
     assert_eq!(
         f.host
             .model_route(&named("no-such-model"), "/project")
             .await,
-        None
+        Ok(None)
     );
 }
 

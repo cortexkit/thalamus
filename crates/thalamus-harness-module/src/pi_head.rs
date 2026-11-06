@@ -8,7 +8,7 @@ use crate::{
     management::{OpenModel, SharedLedger},
     pi_hosted::rpc::{PiRpc, RpcError, THINKING_LEVELS},
     runner::{
-        host::{Host, HostState, Launch, Launched},
+        host::{Host, HostState, Launch, Launched, ModelsUnknown},
         store::{Store, Tx},
     },
 };
@@ -1120,11 +1120,18 @@ impl Host for PiHeadHost {
 
     /// Pi can select `model` for a session in `directory` when the Pi of a head attached
     /// there lists it among its available models; while that Pi is starting again, its
-    /// last list answers, so a send isn't refused for the moments no Pi is attached. Each
-    /// head has its own models list, and this check names only a folder; should two
-    /// heads in one folder differ, a model only one of them has is refused at its run's
-    /// start instead, with Pi's error.
-    async fn model_route(&self, model: &OpenModel, directory: &str) -> Option<String> {
+    /// last list answers, so a send isn't refused for the moments no Pi is attached. A
+    /// module that has had no Pi attached there since it started has no list at all, and
+    /// says so ([`ModelsUnknown`]) rather than calling every model unsupported: core's
+    /// plan refresh right after a restart would otherwise be refused for good. Each head
+    /// has its own models list, and this check names only a folder; should two heads in
+    /// one folder differ, a model only one of them has is refused at its run's start
+    /// instead, with Pi's error.
+    async fn model_route(
+        &self,
+        model: &OpenModel,
+        directory: &str,
+    ) -> Result<Option<String>, ModelsUnknown> {
         let pis: Vec<Arc<PiRpc>> = self
             .attached
             .lock()
@@ -1139,14 +1146,7 @@ impl Host for PiHeadHost {
                 .find(|found| found["provider"] == model.provider && found["id"] == model.id)
                 .map(|found| found["api"].as_str().unwrap_or("pi").to_owned())
         };
-        if pis.is_empty() {
-            return self
-                .models
-                .lock()
-                .unwrap()
-                .get(directory)
-                .and_then(|models| named(models));
-        }
+        let mut read = false;
         for rpc in pis {
             let models = match rpc.available_models().await {
                 Ok(models) => models,
@@ -1155,16 +1155,24 @@ impl Host for PiHeadHost {
                     continue;
                 }
             };
+            read = true;
             let route = named(&models);
             self.models
                 .lock()
                 .unwrap()
                 .insert(directory.to_owned(), models);
             if route.is_some() {
-                return route;
+                return Ok(route);
             }
         }
-        None
+        if read {
+            return Ok(None);
+        }
+        // No Pi there answered: the last list read answers, if there is one.
+        match self.models.lock().unwrap().get(directory) {
+            Some(models) => Ok(named(models)),
+            None => Err(ModelsUnknown),
+        }
     }
 
     async fn message(

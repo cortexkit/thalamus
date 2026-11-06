@@ -1042,16 +1042,22 @@ impl Host for Opencode2Host {
     /// A model the server lists for `directory` can be selected there: the server lists
     /// only models of providers its configuration enables. Its wire API follows the
     /// provider, as the routing pairs this runner declares do (`wire::OPENCODE2_PAIRS`).
-    async fn model_route(&self, model: &OpenModel, directory: &str) -> Option<String> {
-        self.limits_in(model, directory).await?;
-        Some(
+    async fn model_route(
+        &self,
+        model: &OpenModel,
+        directory: &str,
+    ) -> Result<Option<String>, crate::runner::host::ModelsUnknown> {
+        if self.limits_in(model, directory).await.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(
             match model.provider.as_str() {
                 "anthropic" => "anthropic.messages",
                 "openai" => "openai.chatgpt_responses",
                 _ => "openai.chat_completions",
             }
             .to_owned(),
-        )
+        ))
     }
 
     /// OpenCode 2 parks a handed prompt in the session's inbox, under the message id the
