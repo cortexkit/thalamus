@@ -62,6 +62,8 @@ mod turn_events;
 #[cfg(test)]
 pub(crate) use tests::fakes as test_fakes;
 #[cfg(test)]
+mod tests_adopt_speed;
+#[cfg(test)]
 mod tests_claude_code;
 #[cfg(test)]
 mod tests_claude_code_real;
@@ -126,6 +128,11 @@ pub const RETENTION_DELETE_WITHIN_MS: u64 = 5 * 60 * 1000;
 /// session seeded into the module's head folder, applying the head's plan at host start.
 /// `session.adopt` then confirms that plan. It is not part of `llm-runner/v1`.
 pub const HOST_START_EXTENSION: &str = "harness.host_start";
+/// How long `session.adopt` waits for the host to report its changes before it answers
+/// with the history committed so far. A host with nothing new reports in milliseconds, so
+/// most adoptions still answer with the whole history; a head moved in with tens of
+/// thousands of messages takes minutes to take in, and core gives a head call 120 s.
+const ADOPT_CATCH_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 use cortexkit_role_llm_runner::run::interrupt_reasons::{
     HOST_EXITED, RUNNER_CRASH, RUNNER_SHUTDOWN,
@@ -1658,6 +1665,23 @@ impl Runner {
         }
     }
 
+    /// [`Self::catch_up`], waited for until `wait` at most. The report runs as a task of
+    /// its own, so one that outlasts the wait still finishes in the background and the
+    /// history it brings in arrives whole and in order. An operation that waits for the
+    /// host's report meanwhile sees that history too: OpenCode 2's driver runs one pass
+    /// over a session at a time, so the operation's own pass starts once this one ends.
+    async fn catch_up_until(&self, session_ref: &str, wait: tokio::time::Instant) {
+        let Some(runner) = self.self_ref.upgrade() else {
+            return;
+        };
+        let reference = session_ref.to_owned();
+        let report = tokio::spawn(async move { runner.catch_up(&reference).await });
+        if tokio::time::timeout_at(wait, report).await.is_err() {
+            tracing::info!(target: "runner", session = %session_ref,
+                "the host's report of its changes is still running; it goes on in the background");
+        }
+    }
+
     fn host_for(&self, session: &SessionRecord) -> Result<&Arc<dyn host::Host>, Error> {
         self.hosts.get(&session.harness).ok_or_else(|| {
             format!(
@@ -1787,7 +1811,16 @@ impl Runner {
             self.wait_for_recovery(&binding.session_ref()?, deadline)
                 .await?;
         }
-        if method != ops::ROLE_DESCRIBE {
+        if method == ops::SESSION_ADOPT {
+            // Adopt reads nothing of the history but where it stands, and a head moved in
+            // with a long history is still being taken in when its owner adopts it: that
+            // first report can take minutes, longer than the owner waits for an answer.
+            // So adopt waits for it only briefly and answers with what is committed then
+            // (the contract's `last_ordinal` is the newest ordinal committed when the
+            // session was adopted). Every other operation still waits for the report.
+            let wait = deadline.min(tokio::time::Instant::now() + ADOPT_CATCH_UP_WAIT);
+            self.catch_up_until(&binding.session_ref()?, wait).await;
+        } else if method != ops::ROLE_DESCRIBE {
             self.catch_up(&binding.session_ref()?).await;
         }
         if matches!(method, ops::SESSION_SEND | ops::SESSION_USER_COMMAND) {
