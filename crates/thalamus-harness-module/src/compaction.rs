@@ -21,6 +21,10 @@ pub const PI_SERIALIZER_PROFILE: &str = "pi";
 /// An OpenCode 2 session's entries are its messages as OpenCode 2's HTTP API serves them,
 /// the profile the contracts name `opencode-v2`.
 pub const OPENCODE2_SERIALIZER_PROFILE: &str = "opencode-v2";
+/// A Claude Code session's entries are the messages of its model requests, as Claude Code
+/// sent them, the profile the contracts name `anthropic-messages`.
+pub const ANTHROPIC_SERIALIZER_PROFILE: &str =
+    cortexkit_role_llm_runner::serializer_profile::ANTHROPIC_MESSAGES;
 
 /// The serializer profile a session's Setup declares, chosen by the native harness
 /// stored with the session. None for a harness this runner doesn't serve entries for.
@@ -29,6 +33,7 @@ pub fn serializer_profile(harness: &str) -> Option<&'static str> {
         "opencode" => Some(SERIALIZER_PROFILE),
         "pi" => Some(PI_SERIALIZER_PROFILE),
         "opencode2" => Some(OPENCODE2_SERIALIZER_PROFILE),
+        crate::claude_code::HARNESS => Some(ANTHROPIC_SERIALIZER_PROFILE),
         _ => None,
     }
 }

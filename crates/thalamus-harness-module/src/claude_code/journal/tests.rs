@@ -1,0 +1,334 @@
+use super::*;
+use std::io::Write;
+
+const SESSION: &str = include_str!("../fixtures/session-2.1.318.jsonl");
+const WIRE: &str = include_str!("../fixtures/wire-2.1.318.json");
+
+/// The uuids the capture's stdin lines carried, in the order they were sent: a prompt
+/// whose turn called a tool, a prompt whose turn was steered, the steer, a prompt whose
+/// turn was interrupted, and the prompt after `--resume`.
+const PROMPTS: [&str; 5] = [
+    "4e715c07-a686-4be5-9a7e-570ed31c75ff",
+    "c8e8348f-e329-466d-a24e-ebe566cb5aa7",
+    "94ad3054-4ccb-4ed2-a939-6780d4e61c6e",
+    "c4e95b1b-2f91-4297-9c1a-2e1f57813747",
+    "763741f3-9efe-4c53-87df-97dbec3089ec",
+];
+
+fn wire() -> Vec<Vec<Value>> {
+    serde_json::from_str(WIRE).unwrap()
+}
+
+/// A message as a request carried it, without cache markers and with string content as
+/// one text block: the form the journal records it in.
+fn block_form(message: &Value) -> Value {
+    fn strip(value: &Value) -> Value {
+        match value {
+            Value::Object(members) => Value::Object(
+                members
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != "cache_control")
+                    .map(|(key, value)| (key.clone(), strip(value)))
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(items.iter().map(strip).collect()),
+            other => other.clone(),
+        }
+    }
+    let mut message = strip(message);
+    let content = message["content"].clone();
+    message["content"] = Value::Array(as_blocks(&content));
+    message
+}
+
+fn whole(dir: &tempfile::TempDir, text: &str) -> Journal {
+    let path = dir.path().join("session.jsonl");
+    std::fs::write(&path, text).unwrap();
+    let mut journal = Journal::new(&path);
+    journal.refresh().unwrap();
+    journal
+}
+
+#[test]
+fn every_request_is_rebuilt_as_the_wire_carried_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = whole(&dir, SESSION);
+    let wire = wire();
+    assert_eq!(journal.request_count(), wire.len());
+    for (index, sent) in wire.iter().enumerate() {
+        let id = journal.requests[index].id.clone();
+        let rebuilt = journal.request_messages(&id).unwrap().unwrap();
+        let sent: Vec<Value> = sent.iter().map(block_form).collect();
+        assert_eq!(rebuilt, sent, "request {index} ({id})");
+    }
+}
+
+#[test]
+fn entries_are_the_newest_request_with_its_answer_once_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = whole(&dir, SESSION);
+    let last = wire().pop().unwrap();
+    let entries = journal.entries(false).unwrap();
+    assert_eq!(
+        entries.iter().map(|e| e.mid.clone()).collect::<Vec<_>>(),
+        last.iter().map(message_hash).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        entries.iter().map(|e| e.role.as_str()).collect::<Vec<_>>(),
+        last.iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    );
+    // The answer to the newest request, written as rows after it, joins once the turn
+    // has ended.
+    let with_reply = journal.entries(true).unwrap();
+    assert_eq!(with_reply.len(), entries.len() + 1);
+    assert_eq!(with_reply[..entries.len()], entries[..]);
+    let answer = journal.bodies(&[&with_reply.last().unwrap().mid]).unwrap();
+    assert_eq!(
+        answer[&with_reply.last().unwrap().mid],
+        json!({"role": "assistant", "content": [{"type": "text", "text": "Plain answer."}]})
+    );
+}
+
+#[test]
+fn bodies_are_served_as_the_wire_sends_a_message_it_does_not_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = whole(&dir, SESSION);
+    let last = wire().pop().unwrap();
+    let entries = journal.entries(false).unwrap();
+    let mids: Vec<&str> = entries.iter().map(|e| e.mid.as_str()).collect();
+    let bodies = journal.bodies(&mids).unwrap();
+    for (at, (entry, sent)) in entries.iter().zip(&last).enumerate() {
+        assert_eq!(bodies[&entry.mid], served_form(sent), "entry {at}");
+        // Every message but the last went out unmarked, exactly as it is served once
+        // its plan tool names are the model's.
+        if at + 1 < last.len() {
+            let mut sent = sent.clone();
+            for block in sent["content"].as_array_mut().into_iter().flatten() {
+                if block["type"] == "tool_use" {
+                    block["name"] = json!("echo");
+                }
+            }
+            assert_eq!(bodies[&entry.mid], sent, "entry {at}");
+        }
+    }
+    // The last message carried the request's cache marker, which kept it a one-block
+    // list; unmarked it goes as the string every later request sends.
+    let newest = last.last().unwrap();
+    assert_eq!(
+        newest["content"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    assert_eq!(
+        bodies[mids[mids.len() - 1]]["content"],
+        "[[script:plain]] after resume"
+    );
+    // Plan tools are served under the names the model sees.
+    assert_eq!(bodies[mids[2]]["content"][1]["name"], "echo");
+    assert_eq!(last[2]["content"][1]["name"], "mcp__thalamus__echo");
+    // The first prompt went out as a string every time but its first request.
+    assert_eq!(
+        bodies[mids[0]]["content"],
+        "[[script:tt-echo]] call echo please"
+    );
+    // Claude Code's own role `system` message keeps the member it sends with it.
+    assert_eq!(
+        bodies[mids[1]],
+        json!({"role": "system", "content": [], "output_config": {"effort": "medium"}})
+    );
+}
+
+#[test]
+fn a_reader_following_the_file_as_it_grows_gives_the_same_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("growing.jsonl");
+    let mut growing = Journal::new(&path);
+    let mut out = std::fs::File::create(&path).unwrap();
+    let bytes = SESSION.as_bytes();
+    // Written in odd-sized pieces, so most refreshes meet a line cut in two.
+    let mut written = 0;
+    let mut seen_requests = 0;
+    for size in [1usize, 7, 300, 4096, 13].iter().cycle() {
+        if written == bytes.len() {
+            break;
+        }
+        let end = (written + size).min(bytes.len());
+        out.write_all(&bytes[written..end]).unwrap();
+        out.flush().unwrap();
+        written = end;
+        growing.refresh().unwrap();
+        if growing.request_count() != seen_requests {
+            seen_requests = growing.request_count();
+            // A reader of the same file read whole, from the start, at this point.
+            let complete = bytes[..written]
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .map_or(0, |at| at + 1);
+            let fresh = whole(
+                &tempfile::tempdir().unwrap(),
+                std::str::from_utf8(&bytes[..complete]).unwrap(),
+            );
+            assert_eq!(growing.entries(true).unwrap(), fresh.entries(true).unwrap());
+        }
+    }
+    let fresh = whole(&tempfile::tempdir().unwrap(), SESSION);
+    assert_eq!(
+        growing.entries(false).unwrap(),
+        fresh.entries(false).unwrap()
+    );
+    assert_eq!(growing.entries(true).unwrap(), fresh.entries(true).unwrap());
+    assert_eq!(seen_requests, 6);
+}
+
+#[test]
+fn a_prompt_lands_in_the_first_request_that_carried_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = whole(&dir, SESSION);
+    let wire = wire();
+    let landing = |at: usize, text: &str| journal.landing(PROMPTS[at], text).unwrap();
+    assert_eq!(
+        landing(0, "[[script:tt-echo]] call echo please"),
+        Some(message_hash(&wire[0][0]))
+    );
+    assert_eq!(
+        landing(1, "[[script:tt-slow]] start slow"),
+        Some(message_hash(&wire[2][5]))
+    );
+    // This capture's mod dropped Claude Code's notice of the steer, so no request
+    // carried it: a steer that never reached the model never lands.
+    assert_eq!(landing(2, "steer: also mention the weather"), None);
+    // The interrupted prompt landed as the request before the interrupt carried it; the
+    // request after `--resume` merged it with the interruption's record.
+    assert_eq!(
+        landing(3, "[[script:tt-int]] start long"),
+        Some(message_hash(&wire[4][9]))
+    );
+    assert_eq!(
+        landing(4, "[[script:plain]] after resume"),
+        Some(message_hash(&wire[5][11]))
+    );
+    assert_eq!(journal.landing("not-a-delivery", "x").unwrap(), None);
+}
+
+/// A journal line for a blob holding `message`.
+fn blob(message: &Value) -> String {
+    json!({"type": "api-request-blob", "hash": message_hash(message), "message": message})
+        .to_string()
+}
+
+fn request(id: &str, base: Option<&str>, keep: usize, tail: &[&Value]) -> String {
+    json!({"type": "api-request", "id": id, "base": base, "keep": keep,
+        "tail": tail.iter().map(|m| message_hash(m)).collect::<Vec<_>>()})
+    .to_string()
+}
+
+#[test]
+fn a_repeated_message_takes_its_place_in_the_id() {
+    let ok = json!({"role": "user", "content": [{"type": "text", "text": "ok"}]});
+    let done = json!({"role": "assistant", "content": [{"type": "text", "text": "Done."}]});
+    let text = [
+        blob(&ok),
+        blob(&done),
+        request("r1", None, 0, &[&ok, &done, &ok]),
+        request("r2", Some("r1"), 3, &[&done, &ok]),
+    ]
+    .join("\n")
+        + "\n";
+    let dir = tempfile::tempdir().unwrap();
+    let journal = whole(&dir, &text);
+    let (ok, done) = (message_hash(&ok), message_hash(&done));
+    assert_eq!(
+        journal
+            .entries(false)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.mid)
+            .collect::<Vec<_>>(),
+        vec![
+            ok.clone(),
+            done.clone(),
+            format!("{ok}.1"),
+            format!("{done}.1"),
+            format!("{ok}.2")
+        ]
+    );
+    // Every repeat reads back the same body.
+    let bodies = journal
+        .bodies(&[&ok, &format!("{ok}.2"), &format!("{done}.1")])
+        .unwrap();
+    assert_eq!(bodies[&ok]["content"], "ok");
+    assert_eq!(bodies[&format!("{ok}.2")]["content"], "ok");
+    assert_eq!(bodies[&format!("{done}.1")]["role"], "assistant");
+}
+
+#[test]
+fn a_request_naming_what_the_file_lacks_is_refused() {
+    let ok = json!({"role": "user", "content": "ok"});
+    let dir = tempfile::tempdir().unwrap();
+    // A tail hash with no blob or row behind it.
+    let journal = whole(&dir, &(request("r1", None, 0, &[&ok]) + "\n"));
+    assert!(matches!(
+        journal.entries(false),
+        Err(JournalError::Unresolved(_))
+    ));
+    // A base the file doesn't hold.
+    let text = [blob(&ok), request("r2", Some("gone"), 1, &[&ok])].join("\n") + "\n";
+    let journal = whole(&tempfile::tempdir().unwrap(), &text);
+    assert!(matches!(
+        journal.entries(false),
+        Err(JournalError::Unresolved(_))
+    ));
+}
+
+#[test]
+fn a_body_changed_in_place_is_refused_not_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = whole(&dir, SESSION);
+    let first = journal.entries(false).unwrap()[0].mid.clone();
+    // Same length, other text: the reader's byte ranges still fit, the hash doesn't.
+    let changed = SESSION.replace("call echo please", "call echo PLEASE");
+    std::fs::write(journal.path(), changed).unwrap();
+    assert!(matches!(
+        journal.bodies(&[&first]),
+        Err(JournalError::Changed(_))
+    ));
+}
+
+#[test]
+fn an_answer_whose_request_was_never_journalled_is_reported() {
+    let answer = json!({"type": "assistant", "uuid": "a1", "requestRef": "r-missing",
+        "message": {"id": "msg_1", "role": "assistant", "content": [{"type": "text", "text": "hi"}]}});
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    std::fs::write(&path, format!("{answer}\n")).unwrap();
+    let mut journal = Journal::new(&path);
+    journal.refresh().unwrap();
+    assert_eq!(journal.unjournalled(Duration::ZERO), vec!["r-missing"]);
+    assert!(journal.unjournalled(Duration::from_secs(3600)).is_empty());
+    let mut out = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(out, "{}", request("r-missing", None, 0, &[])).unwrap();
+    journal.refresh().unwrap();
+    assert!(journal.unjournalled(Duration::ZERO).is_empty());
+}
+
+#[test]
+fn canonical_json_sorts_keys_keeps_text_and_drops_cache_markers() {
+    let value = json!({"b": 1, "a": {"cache_control": {"type": "ephemeral"}, "z": "é ✓", "y": [true, null]}});
+    assert_eq!(
+        canonical(&value, true),
+        r#"{"a":{"y":[true,null],"z":"é ✓"},"b":1}"#
+    );
+    assert_eq!(
+        canonical(&value, false),
+        r#"{"a":{"cache_control":{"type":"ephemeral"},"y":[true,null],"z":"é ✓"},"b":1}"#
+    );
+    // String content and one text block are the same message to Claude Code.
+    assert_eq!(
+        message_hash(&json!({"role": "user", "content": "hi"})),
+        message_hash(&json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}))
+    );
+}

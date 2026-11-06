@@ -160,7 +160,9 @@ impl Runner {
         let decoded: Vec<_> = batch
             .messages
             .iter()
-            .map(|message| codec.decode(&message.message))
+            .map(|message| {
+                store::entry_codec::decode_with_id(codec, &message.message, &message.mid)
+            })
             .collect();
         let raw: Vec<_> = batch
             .messages

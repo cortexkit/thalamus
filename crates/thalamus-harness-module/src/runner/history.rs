@@ -355,6 +355,9 @@ impl Runner {
             crate::compaction::OPENCODE2_SERIALIZER_PROFILE => {
                 display::opencode_v2(&entry.message, limits)
             }
+            crate::compaction::ANTHROPIC_SERIALIZER_PROFILE => {
+                display::anthropic_messages(&entry.message, limits)
+            }
             _ => display::opencode_aisdk(&entry.message, limits),
         };
         // In a session whose requests show the model a number before each message part,

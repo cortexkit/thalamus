@@ -834,6 +834,16 @@ impl Runner {
         Ok(surface(&session))
     }
 
+    /// [`Self::surface_in_effect`] read from the session's record without taking its lock:
+    /// for a host that starts its process while the runner hands it a delivery, which
+    /// the runner may do holding that lock.
+    pub(crate) fn surface_on_record(&self, session_ref: &str) -> Result<Value, Refusal> {
+        let session = self
+            .session(session_ref)?
+            .ok_or_else(|| Refusal::invalid("session_id"))?;
+        Ok(surface(&session))
+    }
+
     /// The run the runner holds active for the session, if any.
     pub(crate) fn active_run_id(&self, session_ref: &str) -> Option<String> {
         self.store

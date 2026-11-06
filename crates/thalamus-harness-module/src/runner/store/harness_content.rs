@@ -25,6 +25,9 @@ pub enum ContentLocator {
     /// A session on the module's shared OpenCode 2 server, read through its HTTP API.
     /// `server` is that server's state folder, which names it across restarts.
     Opencode2 { session: String, server: String },
+    /// A Claude Code session file, read through the request journal Claude Code writes
+    /// into it, and the session id it belongs to.
+    ClaudeCode { file: PathBuf, session: String },
 }
 
 impl ContentLocator {
@@ -33,6 +36,7 @@ impl ContentLocator {
             Self::Opencode { .. } => "opencode",
             Self::Pi { .. } => "pi",
             Self::Opencode2 { .. } => crate::opencode2::HARNESS,
+            Self::ClaudeCode { .. } => crate::claude_code::HARNESS,
         }
     }
 
@@ -40,10 +44,11 @@ impl ContentLocator {
     /// writes a message's rows before its plugin sees it finished. Pi writes nothing to
     /// a new session's journal until the session's first assistant message, so a
     /// message it reports may not be on disk yet: the runner keeps such a body until
-    /// the journal holds the same message.
+    /// the journal holds the same message. A Claude Code message is handed to the runner
+    /// only once the session file's journal holds it.
     pub(crate) fn stored_before_report(&self) -> bool {
         match self {
-            Self::Opencode { .. } | Self::Opencode2 { .. } => true,
+            Self::Opencode { .. } | Self::Opencode2 { .. } | Self::ClaudeCode { .. } => true,
             Self::Pi { .. } => false,
         }
     }
@@ -120,6 +125,10 @@ fn clean_reply_text(profile: &str, message: &mut Value) {
             message
                 .get_mut("message")
                 .and_then(|inner| inner.get_mut("content"))
+        }
+        // A Messages API message: `{"role": "assistant", "content": [...]}`.
+        crate::compaction::ANTHROPIC_SERIALIZER_PROFILE if message["role"] == "assistant" => {
+            message.get_mut("content")
         }
         _ => None,
     };
@@ -200,6 +209,7 @@ impl ContentSources {
                 session: session.clone(),
                 server: server.clone(),
             }),
+            ContentLocator::ClaudeCode { file, .. } => claude_code_journal(file),
         };
         open.insert(session_ref.to_owned(), reader.clone());
         Ok(reader)
@@ -343,6 +353,37 @@ pub(crate) fn pi_journal(file: &std::path::Path, session: &str) -> Arc<dyn Harne
     Arc::new(PiJournal {
         journal: Mutex::new(thalamus_harness_pi::content::Journal::new(file, session)),
     })
+}
+
+/// Claude Code: each message read back from the session file by its content hash, through
+/// the request journal Claude Code keeps there ([`crate::claude_code::journal`]). The
+/// reader follows the file as it grows: each read first takes in the lines appended since
+/// the last one.
+struct ClaudeCodeJournal {
+    journal: Mutex<crate::claude_code::journal::Journal>,
+}
+
+/// A reader of the Claude Code session file `file`.
+pub(crate) fn claude_code_journal(file: &std::path::Path) -> Arc<dyn HarnessContent> {
+    Arc::new(ClaudeCodeJournal {
+        journal: Mutex::new(crate::claude_code::journal::Journal::new(file)),
+    })
+}
+
+impl HarnessContent for ClaudeCodeJournal {
+    fn profile(&self) -> &'static str {
+        crate::compaction::ANTHROPIC_SERIALIZER_PROFILE
+    }
+
+    fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {
+        let mut journal = self.journal.lock().unwrap_or_else(|p| p.into_inner());
+        journal
+            .refresh()
+            .map_err(|error| format!("harness store unreadable: {error}"))?;
+        journal
+            .bodies(mids)
+            .map_err(|error| format!("harness store unreadable: {error}"))
+    }
 }
 
 /// OpenCode 2: messages as the module's shared server serves them over HTTP, which decodes

@@ -137,6 +137,16 @@ LOCAL_HOST_BINARY = {
     # every event type a turn publishes is one the driver lists.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_an_undo_is_confirmed_by_id_before_history_is_rewritten",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_streamed_text_starts_no_pass",
+    # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.318, staged by probes/claude-code-linux/
+    # fetch.sh) and python3 (probes/claude-code-linux/standin.py as the model): the module
+    # starts each session's headless Claude Code with a private HOME and config folder and
+    # a placeholder key, runs a plan tool, takes a steer into a running turn, stops a turn,
+    # resumes a session after a module restart, and serves the history Claude Code's
+    # session file holds. No real account or quota.
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_runs_a_plan_tool_and_serves_what_the_model_was_sent",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_takes_a_steer_into_the_running_turn",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_stops_a_running_turn",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_resumes_after_a_module_restart",
     # THALAMUS_OPENCODE_BIN (1.18.35): a private server stopped as a module restart does,
     # then deletion of its owned state; no prompts, operator database, provider
     # credentials, or model requests.

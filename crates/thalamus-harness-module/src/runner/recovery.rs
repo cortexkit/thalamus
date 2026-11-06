@@ -361,6 +361,8 @@ impl Runner {
             Ok(super::store::transcript::FullSnapshot {
                 cut: tx.window_cut(&session.lineage)?,
                 history: page.entries.iter().map(|e| e.raw.clone()).collect(),
+                // Crash recovery rewrites OpenCode 1 messages, which name their own ids.
+                mids: Vec::new(),
                 written_at: page.entries.iter().map(|e| e.written_at).collect(),
                 entries: page.entries,
                 lineage: session.lineage.clone(),

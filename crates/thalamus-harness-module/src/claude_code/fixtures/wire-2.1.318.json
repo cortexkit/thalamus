@@ -1,0 +1,474 @@
+[
+ [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "[[script:tt-echo]] call echo please",
+     "cache_control": {
+      "type": "ephemeral"
+     }
+    }
+   ]
+  },
+  {
+   "role": "system",
+   "content": [],
+   "output_config": {
+    "effort": "medium"
+   }
+  }
+ ],
+ [
+  {
+   "role": "user",
+   "content": "[[script:tt-echo]] call echo please"
+  },
+  {
+   "role": "system",
+   "content": [],
+   "output_config": {
+    "effort": "medium"
+   }
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Calling echo."
+    },
+    {
+     "type": "tool_use",
+     "id": "toolu_standin_0001_0",
+     "name": "mcp__thalamus__echo",
+     "input": {
+      "text": "hi"
+     }
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "tool_use_id": "toolu_standin_0001_0",
+     "type": "tool_result",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo: hi"
+      }
+     ],
+     "cache_control": {
+      "type": "ephemeral"
+     }
+    }
+   ]
+  }
+ ],
+ [
+  {
+   "role": "user",
+   "content": "[[script:tt-echo]] call echo please"
+  },
+  {
+   "role": "system",
+   "content": [],
+   "output_config": {
+    "effort": "medium"
+   }
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Calling echo."
+    },
+    {
+     "type": "tool_use",
+     "id": "toolu_standin_0001_0",
+     "name": "mcp__thalamus__echo",
+     "input": {
+      "text": "hi"
+     }
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "tool_use_id": "toolu_standin_0001_0",
+     "type": "tool_result",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo: hi"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Echo said hi."
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "[[script:tt-slow]] start slow",
+     "cache_control": {
+      "type": "ephemeral"
+     }
+    }
+   ]
+  }
+ ],
+ [
+  {
+   "role": "user",
+   "content": "[[script:tt-echo]] call echo please"
+  },
+  {
+   "role": "system",
+   "content": [],
+   "output_config": {
+    "effort": "medium"
+   }
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Calling echo."
+    },
+    {
+     "type": "tool_use",
+     "id": "toolu_standin_0001_0",
+     "name": "mcp__thalamus__echo",
+     "input": {
+      "text": "hi"
+     }
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "tool_use_id": "toolu_standin_0001_0",
+     "type": "tool_result",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo: hi"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Echo said hi."
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": "[[script:tt-slow]] start slow"
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Working."
+    },
+    {
+     "type": "tool_use",
+     "id": "toolu_standin_0003_0",
+     "name": "mcp__thalamus__echo",
+     "input": {
+      "text": "slow"
+     }
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "tool_use_id": "toolu_standin_0003_0",
+     "type": "tool_result",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo: slow"
+      }
+     ],
+     "cache_control": {
+      "type": "ephemeral"
+     }
+    }
+   ]
+  }
+ ],
+ [
+  {
+   "role": "user",
+   "content": "[[script:tt-echo]] call echo please"
+  },
+  {
+   "role": "system",
+   "content": [],
+   "output_config": {
+    "effort": "medium"
+   }
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Calling echo."
+    },
+    {
+     "type": "tool_use",
+     "id": "toolu_standin_0001_0",
+     "name": "mcp__thalamus__echo",
+     "input": {
+      "text": "hi"
+     }
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "tool_use_id": "toolu_standin_0001_0",
+     "type": "tool_result",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo: hi"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Echo said hi."
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": "[[script:tt-slow]] start slow"
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Working."
+    },
+    {
+     "type": "tool_use",
+     "id": "toolu_standin_0003_0",
+     "name": "mcp__thalamus__echo",
+     "input": {
+      "text": "slow"
+     }
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "tool_use_id": "toolu_standin_0003_0",
+     "type": "tool_result",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo: slow"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Finished after steer."
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "[[script:tt-int]] start long",
+     "cache_control": {
+      "type": "ephemeral"
+     }
+    }
+   ]
+  }
+ ],
+ [
+  {
+   "role": "user",
+   "content": "[[script:tt-echo]] call echo please"
+  },
+  {
+   "role": "system",
+   "content": [],
+   "output_config": {
+    "effort": "medium"
+   }
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Calling echo."
+    },
+    {
+     "type": "tool_use",
+     "id": "toolu_standin_0001_0",
+     "name": "mcp__thalamus__echo",
+     "input": {
+      "text": "hi"
+     }
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "tool_use_id": "toolu_standin_0001_0",
+     "type": "tool_result",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo: hi"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Echo said hi."
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": "[[script:tt-slow]] start slow"
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Working."
+    },
+    {
+     "type": "tool_use",
+     "id": "toolu_standin_0003_0",
+     "name": "mcp__thalamus__echo",
+     "input": {
+      "text": "slow"
+     }
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "tool_use_id": "toolu_standin_0003_0",
+     "type": "tool_result",
+     "content": [
+      {
+       "type": "text",
+       "text": "echo: slow"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "Finished after steer."
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "[[script:tt-int]] start long\n"
+    },
+    {
+     "type": "text",
+     "text": "[Request interrupted by user]"
+    }
+   ]
+  },
+  {
+   "role": "assistant",
+   "content": [
+    {
+     "type": "text",
+     "text": "No response requested."
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "[[script:plain]] after resume",
+     "cache_control": {
+      "type": "ephemeral"
+     }
+    }
+   ]
+  }
+ ]
+]

@@ -97,6 +97,19 @@ pub enum SteerHandoff {
     Delivered,
 }
 
+/// How a host's own turn ended, for a host that reports the end of a turn itself rather
+/// than in the messages it stores.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TurnEnding {
+    /// The turn ran to its answer.
+    Completed,
+    /// The turn was stopped before its answer: an interrupt, or the host's process
+    /// going away mid-turn.
+    Interrupted,
+    /// The turn ended with an error the host reported.
+    Failed(Box<cortexkit_role_llm_runner::run::RunError>),
+}
+
 #[async_trait]
 pub trait Host: Send + Sync {
     /// How this host takes a steer for its running turn.
@@ -129,6 +142,19 @@ pub trait Host: Send + Sync {
     /// (`cortexkit-role-compaction`).
     fn renders_compaction(&self) -> bool {
         false
+    }
+    /// How the host's turn ended for a run whose deliveries are `deliveries`, for a host
+    /// whose stored messages don't say how a step ended (an `anthropic-messages` body
+    /// carries no finish reason) but which reports the end of each turn itself. `None`
+    /// while one of them is still waiting or running, and from a host whose messages
+    /// tell the run's end.
+    async fn turn_ending(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _deliveries: &[DeliveryId],
+    ) -> Option<TurnEnding> {
+        None
     }
     /// Bring the runner up to date with what the host stored for the session since its
     /// last look, before an operation reads or writes it: new messages, and messages a
