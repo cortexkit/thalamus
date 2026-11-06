@@ -294,7 +294,11 @@ impl BodyRead {
             if !entry.raw.is_empty() {
                 continue;
             }
-            match self.cached.then(|| self.cache.get(&self.key(entry))).flatten() {
+            match self
+                .cached
+                .then(|| self.cache.get(&self.key(entry)))
+                .flatten()
+            {
                 Some(body) => entry.raw = body,
                 None => wanted.push(index),
             }
@@ -1146,7 +1150,9 @@ impl Tx<'_> {
     pub(crate) fn json_value(&self, raw: &str, path: &str) -> rusqlite::Result<Option<String>> {
         let value: Option<String> =
             self.tx
-                .query_row("SELECT json_extract(?1, ?2)", params![raw, path], |r| r.get(0))?;
+                .query_row("SELECT json_extract(?1, ?2)", params![raw, path], |r| {
+                    r.get(0)
+                })?;
         #[cfg(test)]
         if let Some(value) = &value {
             visit(|v| {

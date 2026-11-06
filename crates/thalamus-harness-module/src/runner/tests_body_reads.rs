@@ -187,8 +187,7 @@ async fn no_body_read_waits_on_the_harness_with_a_store_connection_held() {
 /// that doesn't answer, say). Observation goes on, reads that don't need that reply are
 /// served, and once the harness serves it again the run it answered ends.
 #[tokio::test]
-async fn a_newest_reply_the_harness_cant_serve_yet_holds_up_no_read_and_its_run_ends_once_it_can()
-{
+async fn a_newest_reply_the_harness_cant_serve_yet_holds_up_no_read_and_its_run_ends_once_it_can() {
     let f = fixture();
     let (harness, _dir, _) = hosted(&f, 1).await;
     let sent = f

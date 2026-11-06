@@ -206,9 +206,11 @@ impl Runner {
         let tools = if wanted_tools(&page.events).is_empty() {
             HashMap::new()
         } else {
-            let (live, stored) = self.store.entries_unlocked(&subscription.session_ref, |tx| {
-                tool_index(tx, &subscription.lineage, &page.events)
-            })?;
+            let (live, stored) = self
+                .store
+                .entries_unlocked(&subscription.session_ref, |tx| {
+                    tool_index(tx, &subscription.lineage, &page.events)
+                })?;
             tool_sources(&page.harness, &page.events, live, stored)?
         };
         self.poll_page(subscription, page, tools)

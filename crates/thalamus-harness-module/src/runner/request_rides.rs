@@ -5,11 +5,11 @@
 //! sends a tool result for the first time. When the plugin asks for a request's surface,
 //! the host's newest finished messages are already stored, so the newest assistant
 //! message is the one whose results this request carries. If it asked for tool results
-//! (`finish: "tool-calls"`) and no earlier request carried them, each waiting send lands
-//! on its last completed tool call. The landing is recorded durably before the surface
-//! answers, and is the send's whole record: the send has no transcript entry of its own,
-//! and readers are served it as a notice on the message holding that result (`notices`).
-//! The host's stored tool result is never changed.
+//! (`finish: "tool-calls"`) and no earlier request carried sends on them, each waiting
+//! send lands on its last completed tool call. The landing is recorded durably before the
+//! surface answers, and is the send's whole record: the send has no transcript entry of
+//! its own, and readers are served it as a notice on the message holding that result
+//! (`notices`). The host's stored tool result is never changed.
 //!
 //! Rides reach the model one way: from a render plan, where the view library lists the
 //! sends riding each tool part, and the plugin appends each one's text after that

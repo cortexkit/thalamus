@@ -459,19 +459,20 @@ impl Runner {
             // between `session.read` and `session.history`. History entries carry no
             // run stamp or display facts, but do carry the sender and display marks of
             // the send that wrote them; a display row takes its run's stamp below.
-            let page = self.page(
-                reference,
-                session,
-                ReadMode::Range { from_ordinal: next },
-                (to - next) as usize,
-                MAX_BYTES_MAXIMUM as usize,
-                request.media.unwrap_or_default(),
-                super::read::ReadOptions {
-                    senders: super::declares_group(&session.harness, groups::MESSAGE_SENDERS),
-                    ..super::read::ReadOptions::default()
-                },
-            )
-            .await?;
+            let page = self
+                .page(
+                    reference,
+                    session,
+                    ReadMode::Range { from_ordinal: next },
+                    (to - next) as usize,
+                    MAX_BYTES_MAXIMUM as usize,
+                    request.media.unwrap_or_default(),
+                    super::read::ReadOptions {
+                        senders: super::declares_group(&session.harness, groups::MESSAGE_SENDERS),
+                        ..super::read::ReadOptions::default()
+                    },
+                )
+                .await?;
             let page: Value = serde_json::from_str(&page)
                 .map_err(|_| Refusal::transient("history page unavailable"))?;
             let messages = page["messages"].as_array().cloned().unwrap_or_default();

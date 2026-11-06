@@ -2092,7 +2092,9 @@ impl Runner {
         // there is none, the run's newest entry of any role.
         let index = facts.final_assistant.or(facts.last_entry);
         let final_row = match (run.state == "completed", index) {
-            (true, Some(index)) => Some((index, self.entry_row(session_ref, session, index).await?)),
+            (true, Some(index)) => {
+                Some((index, self.entry_row(session_ref, session, index).await?))
+            }
             _ => None,
         };
         result.directives = super::directives::evaluate(run, || {

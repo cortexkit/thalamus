@@ -1137,7 +1137,9 @@ impl Runner {
             sends.sort_by_key(|send| send.ordered.is_none());
         }
         for send in &sends {
-            let ids = self.receipts.record(&DeliveryId(send.delivery_id.clone()))?
+            let ids = self
+                .receipts
+                .record(&DeliveryId(send.delivery_id.clone()))?
                 .and_then(|receipt| receipt.host_metadata);
             if let Some(ids) = ids {
                 self.store.write(session_ref, |tx| {
@@ -1358,7 +1360,9 @@ impl Runner {
             // land now: it expires if it carries an expiry, and otherwise returns to the
             // queue for a later run. While the host's state is unknown it waits.
             if send.delivery == "steer" && send.ordered.is_some() {
-                let receipt = self.receipts.record(&DeliveryId(send.delivery_id.clone()))?;
+                let receipt = self
+                    .receipts
+                    .record(&DeliveryId(send.delivery_id.clone()))?;
                 if receipt
                     .as_ref()
                     .is_none_or(|receipt| receipt.state == ReceiptState::Accepted)
@@ -1491,7 +1495,9 @@ impl Runner {
                     continue;
                 }
             }
-            let receipt = self.receipts.record(&DeliveryId(send.delivery_id.clone()))?;
+            let receipt = self
+                .receipts
+                .record(&DeliveryId(send.delivery_id.clone()))?;
             let receipt = match receipt {
                 Some(receipt) => receipt,
                 None => {
@@ -1511,7 +1517,9 @@ impl Runner {
                             )
                             .await?;
                     }
-                    match self.receipts.record(&DeliveryId(send.delivery_id.clone()))?
+                    match self
+                        .receipts
+                        .record(&DeliveryId(send.delivery_id.clone()))?
                     {
                         Some(receipt) => receipt,
                         None => {
@@ -1555,7 +1563,9 @@ impl Runner {
                     )
                     .await?;
             }
-            let mut receipt = self.receipts.record(&DeliveryId(send.delivery_id.clone()))?
+            let mut receipt = self
+                .receipts
+                .record(&DeliveryId(send.delivery_id.clone()))?
                 .unwrap_or(receipt);
             if let Some(ids) = &receipt.host_metadata {
                 let delivery =
@@ -2021,7 +2031,9 @@ impl Runner {
                 let Some(send) = sends.iter().find(|send| send.send_id == run.send_id) else {
                     continue;
                 };
-                let receipt = self.receipts.record(&DeliveryId(send.delivery_id.clone()))?;
+                let receipt = self
+                    .receipts
+                    .record(&DeliveryId(send.delivery_id.clone()))?;
                 let Some((message, since)) = receipt
                     .filter(|receipt| receipt.state == ReceiptState::HandedToHost)
                     .and_then(|receipt| {
@@ -2349,7 +2361,9 @@ impl Runner {
             {
                 continue;
             }
-            let landed = self.receipts.record(&DeliveryId(send.delivery_id.clone()))?
+            let landed = self
+                .receipts
+                .record(&DeliveryId(send.delivery_id.clone()))?
                 .is_some_and(|receipt| matches!(receipt.state, ReceiptState::Landed { .. }));
             if landed {
                 send.delivered = Some(Delivered::new("unknown"));
