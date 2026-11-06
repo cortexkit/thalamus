@@ -422,7 +422,11 @@ export function createThalamus({
 
   // Every prompt registers the session's plan tools first. Text the person typed into an
   // attached terminal then passes the session's pre-user hooks before OpenCode stores it;
-  // the runner's own deliveries passed them when written.
+  // the runner's own deliveries passed them when written. When the module can't be asked
+  // (it is restarting, or doesn't answer in time) the hooks haven't run, and the plan may
+  // require one of them, so the text is refused as a hook planned to refuse would refuse
+  // it. The plugin doesn't know which sessions have such hooks, so this holds for every
+  // session the module hosts; admitting the prompt just above needs the module anyway.
   async function prompt(ctx, event) {
     await admit(ctx, event.sessionID);
     if (event?.metadata?.[DELIVERY_KEY]) return;
@@ -435,7 +439,7 @@ export function createThalamus({
         PRE_USER_DEADLINE_MS + 1_000);
     } catch (error) {
       onError(error);
-      return;
+      throw failure("pre_user_unavailable");
     }
     if (reply?.managed === false) return;
     if (reply?.refused === "pre_user_unavailable") throw failure("pre_user_unavailable");

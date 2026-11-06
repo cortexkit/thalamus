@@ -265,6 +265,23 @@ test("a hook planned to refuse refuses the typed message", async () => {
     { code: "pre_user_unavailable" });
 });
 
+test("typed text is refused when the module can't be asked for its pre-user hooks", async () => {
+  const timedOut = Object.assign(new Error("The operation timed out."), { name: "TimeoutError" });
+  const refusedByHttp = Object.assign(new Error("module_http_502"), { code: "module_http_502" });
+  for (const cause of [timedOut, refusedByHttp]) {
+    const errors = [];
+    const endpoint = module({ "/oc2/surface": plan, "/oc2/pre_user": () => { throw cause; } });
+    const thalamus = createThalamus({ call: endpoint.call, onError: (error) => errors.push(error) });
+    await assert.rejects(thalamus.prompt(context(), { sessionID: "ses_1", prompt: { text: "typed" } }),
+      { code: "pre_user_unavailable" });
+    assert.deepEqual(errors, [cause], "the transport failure is reported");
+    // The runner's own deliveries passed the hooks when written, so they never ask.
+    const delivered = { sessionID: "ses_1", prompt: { text: "sent" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } };
+    await thalamus.prompt(context(), delivered);
+    assert.equal(endpoint.calls.filter((call) => call.path === "/oc2/pre_user").length, 1);
+  }
+});
+
 test("a folder whose plugin can't reach the module refuses every request", async () => {
   const ctx = context();
   await Promise.all(setupWith(ctx, () => { throw Object.assign(new Error("x"), { code: "invalid_launch_settings" }); }));
