@@ -1,6 +1,6 @@
 use super::supervise::{
     anthropic_auth_package, commit_of, failures_after, launch_for, reconcile, restart_delay,
-    start_with, Change, Settings, MAX_RESTART_DELAY, STABLE_RUN,
+    start_with, Change, Settings, ATTACH_WITHIN, MAX_RESTART_DELAY, STABLE_RUN,
 };
 use super::*;
 use crate::config::HostedHeadsConfig;
@@ -24,8 +24,8 @@ fn kill_hard(pid: u32) {
     assert!(status.success(), "kill -KILL {pid}: {status}");
 }
 
-/// A thalamus-pi data folder with one head's agent folder made as `pi-head.sh init`
-/// makes it, and a session file whose header names `work` as its folder.
+/// A thalamus-pi data folder with one head's agent folder as a head needs it, and a
+/// session file whose header names `work` as its folder.
 struct Layout {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -97,8 +97,9 @@ impl Layout {
     }
 }
 
+/// A head name is also a folder and a file name: lowercase letters, digits, - and _.
 #[test]
-fn head_names_are_what_pi_head_sh_accepts() {
+fn head_names_are_safe_folder_and_file_names() {
     for good in ["antauth", "a", "0x", "head_2-b", &"a".repeat(40)] {
         assert!(valid_name(good), "{good}");
     }
@@ -425,6 +426,10 @@ fn anthropic_auth_is_the_single_package_the_shared_settings_name() {
 }
 
 fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
+    let store = layout
+        .root
+        .join(format!("store-{}.db", uuid::Uuid::new_v4()));
+    let (_, ledger) = crate::tests::open(&store);
     Settings {
         data: layout.data.clone(),
         discovery: layout.root.join("run/thalamus-pi-heads.json"),
@@ -440,6 +445,8 @@ fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
         home: home.to_path_buf(),
         commit: commit.map(str::to_owned),
         poll: Duration::from_millis(100),
+        host: std::sync::Arc::new(crate::pi_head::PiHeadHost::new(ledger).unwrap()),
+        attach_within: Duration::from_secs(120),
     }
 }
 
@@ -451,9 +458,10 @@ fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
     let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
     let head = check(&layout.data, "demo", &layout.session_file).unwrap();
 
-    let error = launch_for(&head, &settings(&layout, &home, None)).unwrap_err();
+    let error = launch_for(&head, &settings(&layout, &home, None), "token").unwrap_err();
     assert!(error.contains("names no commit"), "{error}");
-    let error = launch_for(&head, &settings(&layout, &home, Some("012345678"))).unwrap_err();
+    let error =
+        launch_for(&head, &settings(&layout, &home, Some("012345678")), "token").unwrap_err();
     assert!(
         error.contains(
             &layout
@@ -468,7 +476,12 @@ fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
     let extension = layout.data.join("pi-extension-012345678");
     std::fs::create_dir_all(&extension).unwrap();
     std::fs::write(extension.join("index.mjs"), "export default () => {};\n").unwrap();
-    let launch = launch_for(&head, &settings(&layout, &home, Some("012345678"))).unwrap();
+    let launch = launch_for(
+        &head,
+        &settings(&layout, &home, Some("012345678")),
+        "the-launch-token",
+    )
+    .unwrap();
     assert_eq!(launch.executable, layout.root.join("bin/pi"));
     assert_eq!(launch.node_dir, layout.root.join("node"));
     assert_eq!(launch.home, home);
@@ -490,6 +503,10 @@ fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
                 OsString::from(layout.root.join("run/thalamus-pi-heads.json"))
             ),
             (
+                "THALAMUS_HEAD_LAUNCH".to_owned(),
+                OsString::from("the-launch-token")
+            ),
+            (
                 "PI_ANTHROPIC_AUTH_FILE".to_owned(),
                 OsString::from(home.join(".pi/agent/anthropic-auth.json"))
             ),
@@ -501,7 +518,12 @@ fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
     );
 
     let (_dir, no_auth) = home_with(json!([]));
-    let error = launch_for(&head, &settings(&layout, &no_auth, Some("012345678"))).unwrap_err();
+    let error = launch_for(
+        &head,
+        &settings(&layout, &no_auth, Some("012345678")),
+        "token",
+    )
+    .unwrap_err();
     assert!(error.contains("@cortexkit/pi-anthropic-auth"), "{error}");
 }
 
@@ -606,6 +628,74 @@ exec /bin/cat > /dev/null
         assert!(!alive(third), "shutdown left the head running");
         assert_eq!(process_records(&layout.data), 0);
         assert_eq!(pids(&bin).len(), 3);
+    }
+
+    /// A stand-in for Pi whose extension never attaches: notes its PID and its launch
+    /// token, then runs until its stdin ends.
+    const SILENT_PI: &str = r#"#!/bin/sh
+here=$(/usr/bin/dirname "$0")
+echo $$ >> "$here/pids"
+printf '%s\n' "$THALAMUS_HEAD_LAUNCH" > "$here/token-$$"
+exec /bin/cat > /dev/null
+"#;
+
+    /// A Pi whose attach hasn't come by the deadline, or is refused, is stopped by
+    /// closing its stdin (Pi's orderly shutdown), and started again with the backoff.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pi_that_doesnt_attach_or_is_refused_is_stopped_and_started_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let layout = Layout::new("demo");
+        let bin = layout.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("pi"), SILENT_PI).unwrap();
+        std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(layout.root.join("node")).unwrap();
+        let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
+        let extension = layout.data.join("pi-extension-012345678");
+        std::fs::create_dir_all(&extension).unwrap();
+        std::fs::write(extension.join("index.mjs"), "export default () => {};\n").unwrap();
+        assert_eq!(layout.add("demo", &layout.session_file), 0);
+
+        let mut quick = settings(&layout, &home, Some("012345678"));
+        quick.attach_within = Duration::from_secs(1);
+        let hosted = start_with(quick);
+        until("the head to start", || pids(&bin).len() == 1).await;
+        let first = pids(&bin)[0];
+        let started = std::time::Instant::now();
+        until("the Pi that didn't attach to stop", || !alive(first)).await;
+        let stopped_after = started.elapsed();
+        assert!(
+            stopped_after < Duration::from_secs(10),
+            "stopped after {stopped_after:?}"
+        );
+        until("the head to start again", || pids(&bin).len() == 2).await;
+        hosted.shutdown().await;
+
+        // A refused attach stops Pi at once, long before its deadline would.
+        let patient = settings(&layout, &home, Some("012345678"));
+        let host = patient.host.clone();
+        let hosted = start_with(patient);
+        until("the head to start", || pids(&bin).len() == 3).await;
+        let third = pids(&bin)[2];
+        let token_file = bin.join(format!("token-{third}"));
+        until("the Pi's launch token", || token_file.exists()).await;
+        let token = std::fs::read_to_string(&token_file).unwrap();
+        let token = token.trim();
+        assert_eq!(token.len(), 64);
+        assert_ne!(
+            token,
+            std::fs::read_to_string(bin.join(format!("token-{first}")))
+                .unwrap()
+                .trim(),
+            "each start has its own launch token"
+        );
+        let refused = std::time::Instant::now();
+        host.refuse_launch(token, "fetch_unavailable");
+        until("the refused Pi to stop", || !alive(third)).await;
+        assert!(refused.elapsed() < Duration::from_secs(10));
+        until("the head to start again", || pids(&bin).len() == 4).await;
+        hosted.shutdown().await;
+        assert_eq!(process_records(&layout.data), 0);
     }
 }
 

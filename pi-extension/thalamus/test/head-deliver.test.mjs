@@ -76,7 +76,7 @@ async function rig(t, options = {}) {
     head: { session: () => attached ? { connection, initial: { lineage: "line", first_ordinal: 0, pushes: [] } } : undefined },
     create: (session) => {
       window = createDeliveryWindow({ ...session, client: client(), handoff: authority.handoff,
-        confirmPush: authority.confirmPush, confirmInterrupt: async () => {}, onError: (error) => errors.push(error) });
+        confirmPush: authority.confirmPush, onError: (error) => errors.push(error) });
       return window;
     },
     subscribe(_session, callback) {
@@ -339,17 +339,39 @@ test("reoffered pushes and a failed landing callback do not resend to Pi", async
   assert.equal(attempts, 2);
 });
 
-test("an interrupt is applied and confirmed once across repeated watch rows", async () => {
+test("a stop an older module left in the watch row is neither applied nor claimed", async () => {
   const applied = [];
-  const confirmed = [];
-  const delivery = createDeliveries({ pi: {}, handoff() {}, confirmPush() {},
-    confirmInterrupt: (proof) => confirmed.push(proof.id) });
+  const claimed = [];
+  const delivery = createDeliveries({ pi: {}, handoff: ({ id }) => { claimed.push(id); return "handed"; }, confirmPush() {} });
   const ctx = { isIdle: () => false, abort: async () => applied.push("abort") };
   const row = { pushes: [{ kind: "interrupt", id: "interrupt" }] };
   await delivery.watch(row, ctx);
   await delivery.watch(row, ctx);
-  assert.deepEqual(applied, ["abort"]);
-  assert.deepEqual(confirmed, ["interrupt"]);
+  // Stopping Pi's turn is the module's, over Pi's RPC pipe.
+  assert.deepEqual(applied, []);
+  assert.deepEqual(claimed, []);
+});
+
+test("a delivery a stop cleared from Pi's queue no longer holds the next one back", async () => {
+  const sends = [];
+  const claimed = [];
+  const pi = { sendUserMessage: (text, mode) => { sends.push({ text, mode }); } };
+  const delivery = createDeliveries({ pi, confirmPush() {},
+    handoff: ({ id }) => { claimed.push(id); return "handed"; } });
+  let idle = false;
+  const ctx = { isIdle: () => idle, sessionManager: { getLeafEntry: () => undefined, getEntry: () => undefined } };
+  // A steer handed to Pi for the running turn, which Pi queues.
+  await delivery.watch({ pushes: [push("steer")] }, ctx);
+  assert.deepEqual(claimed, ["steer"]);
+  // The module stops the turn, clearing Pi's queue; Pi settles without storing it.
+  idle = true;
+  await delivery.settled(ctx);
+  const next = push("next", "next", "queue");
+  await delivery.watch({ pushes: [next] }, ctx);
+  assert.deepEqual(claimed, ["steer"], "the next delivery went out past one Pi might still store");
+  await delivery.watch({ pushes: [next], cleared: ["steer"] }, ctx);
+  assert.deepEqual(claimed, ["steer", "next"]);
+  assert.deepEqual(sends.map((send) => send.text), ["steer", "next"]);
 });
 
 test("the registrar scopes watch and window lifetime to an attached connection", async (t) => {

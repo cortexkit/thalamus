@@ -1,4 +1,4 @@
-// A person-started Pi head's tools and system text come from its plan, which the
+// A Pi head's tools and system text come from its plan, which the
 // module froze when the head attached. Each plan tool is registered in Pi under its
 // own name and runs in the module, through the provider that serves it. Pi's own
 // built-in tools are switched off: the plan decides the whole tool set.

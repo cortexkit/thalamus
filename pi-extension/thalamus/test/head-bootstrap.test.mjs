@@ -4,11 +4,13 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync, symlinkSync, write
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import thalamus from "../index.mjs";
-import { readPiVersion, registerHead } from "../head/bootstrap.mjs";
+import { readPiVersion, registerHead, takeLaunchToken } from "../head/bootstrap.mjs";
 import { fakePi, TOKEN } from "./helpers.mjs";
 import { fakePi as multiPi } from "./fake-pi.mjs";
 
 const safe = () => ({ compaction: { enabled: false }, cacheWarming: "off" });
+// A launch token as the Pi heads module makes one.
+const LAUNCH = "ab".repeat(32);
 
 test("version_is_read_from_the_executing_pi_package_not_an_extension_dependency", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "pi-head-version-"));
@@ -34,14 +36,15 @@ test("version_is_read_from_the_executing_pi_package_not_an_extension_dependency"
   await assert.rejects(readPiVersion({ entry: bin }), /unknown_pi_install/);
   await assert.rejects(readPiVersion({ entry: join(root, "missing") }));
 });
-function fixture({ version = "1.3.0", settings = safe(), tools = [], commands = [], connectError, readError, register = registerHead } = {}) {
+function fixture({ version = "1.3.0", settings = safe(), tools = [], commands = [], connectError, readError, register = registerHead,
+  launch = LAUNCH, runControl = "rpc" } = {}) {
   const hooks = new Map();
   const notices = [];
   const opens = [];
-  const models = [];
   let connections = 0;
   let closes = 0;
   let aborts = 0;
+  let shutdowns = 0;
   const pi = {
     on: (name, fn) => hooks.set(name, fn), getSettings: () => settings,
     getAllTools: () => tools, getCommands: () => commands,
@@ -49,70 +52,86 @@ function fixture({ version = "1.3.0", settings = safe(), tools = [], commands = 
     registerTool() { assert.fail("bootstrap must check Magic Context before registering plan tools"); },
   };
   const ctx = { cwd: "/project", model: { provider: "test", id: "test-model", api: "test-api", contextWindow: 100_000, maxTokens: 16_000 },
-    sessionManager: { getSessionId: () => "person-session", getSessionFile: () => "/project/person-session.jsonl",
+    sessionManager: { getSessionId: () => "head-session", getSessionFile: () => "/project/head-session.jsonl",
       getLeafId: () => null, getEntry: () => undefined },
     ui: { notify: (message, level) => notices.push({ message, level }) }, abort: () => { aborts++; },
-    isIdle: () => true };
-  const initial = { lineage: "head-lineage", first_ordinal: 0, system_text: "core's project plan", tools: [] };
-  const options = { readVersion: async () => { if (readError) throw readError; return version; }, connect: () => {
+    shutdown: () => { shutdowns++; }, isIdle: () => true };
+  const initial = { lineage: "head-lineage", first_ordinal: 0, system_text: "core's project plan", tools: [],
+    ...(runControl ? { run_control: runControl } : {}) };
+  const options = { launch, readVersion: async () => { if (readError) throw readError; return version; }, connect: () => {
     connections++;
     return { open: async (payload) => { opens.push(payload); if (connectError) throw connectError; return initial; },
-      model: async (payload) => { models.push(payload); }, close: () => { closes++; } };
+      close: () => { closes++; } };
   } };
   const head = register(pi, options);
-  return { pi, ctx, head, tools, commands, notices, opens, models, initial, start: () => hooks.get("session_start")({}, ctx),
-    hooks, connections: () => connections, closes: () => closes, aborts: () => aborts };
+  return { pi, ctx, head, tools, commands, notices, opens, initial, start: () => hooks.get("session_start")({}, ctx),
+    hooks, connections: () => connections, closes: () => closes, aborts: () => aborts, shutdowns: () => shutdowns };
 }
 
 async function refused(f, reason) {
   await f.start();
   await f.start();
-  assert.equal(f.head.session("person-session"), undefined, "unsafe Pi was attached");
+  assert.equal(f.head.session("head-session"), undefined, "unsafe Pi was attached");
   assert.equal(f.connections(), 0, "unsafe Pi reached the connector");
   assert.equal(f.opens.length, 0);
   assert.equal(f.notices.length, 1, "a failed check must show exactly one notice");
   assert.match(f.notices[0].message, reason);
   assert.equal(f.notices[0].level, "warning");
-  assert.equal(f.aborts(), 0, "a refused head must continue as plain Pi");
-  // The model hook only reports to an attached session, so it is no turn fence.
-  assert.deepEqual([...f.hooks.keys()], ["session_start", "model_select", "session_shutdown"], "unmanaged Pi must have no turn fences");
+  assert.equal(f.aborts(), 0, "a refused head must not abort turns");
+  // Whether turns run and stopping them are the module's; bootstrap reports neither.
+  assert.deepEqual([...f.hooks.keys()], ["session_start", "session_shutdown"], "an unattached Pi must have no turn fences");
 }
 
-test("supported_versions_attach_with_project_metadata_without_persona", async () => {
+test("supported_versions_attach_with_project_metadata_and_the_launch_token_without_persona", async () => {
   for (const version of ["1.3.0", "1.4.0", "1.5.0"]) {
     const f = fixture({ version });
     await Promise.all([f.start(), f.start()]);
-    assert.deepEqual(f.opens, [{ session_id: "person-session", session_file: "/project/person-session.jsonl", cwd: "/project",
+    assert.deepEqual(f.opens, [{ session_id: "head-session", session_file: "/project/head-session.jsonl", cwd: "/project",
       pi_version: version, model: { provider: "test", id: "test-model", api: "test-api", context_window: 100_000, max_output_tokens: 16_000 },
-      loop_state: "idle" }]);
-    assert.equal(f.head.session("person-session").initial, f.initial);
+      launch: LAUNCH }]);
+    assert.equal(f.head.session("head-session").initial, f.initial);
     assert.equal(f.connections(), 1);
     assert.equal(f.notices.length, 0);
     f.hooks.get("session_shutdown")({}, f.ctx);
-    assert.equal(f.head.session("person-session"), undefined);
+    assert.equal(f.head.session("head-session"), undefined);
     assert.equal(f.closes(), 1);
   }
 });
 
-test("a_model_picked_in_pi_is_reported_to_the_module", async () => {
-  const f = fixture();
-  await f.start();
-  const picked = { provider: "anthropic", id: "claude-sonnet-5-5", api: "anthropic-messages", contextWindow: 200_000, maxTokens: 64_000 };
-  await f.hooks.get("model_select")({ model: picked }, f.ctx);
-  assert.deepEqual(f.models, [{ model: { provider: "anthropic", id: "claude-sonnet-5-5", api: "anthropic-messages",
-    context_window: 200_000, max_output_tokens: 64_000 } }]);
-  // An unattached session reports nothing.
-  const unmanaged = fixture({ version: "0.9.0" });
-  await unmanaged.start();
-  await unmanaged.hooks.get("model_select")({ model: picked }, unmanaged.ctx);
-  assert.deepEqual(unmanaged.models, []);
+test("a_pi_the_module_did_not_start_does_not_attach", async () => {
+  await refused(fixture({ launch: null }), /Only a Pi head that thalamus-pi starts attaches/);
+});
+
+test("the_launch_token_is_taken_from_the_environment_once_and_removed", () => {
+  const env = { THALAMUS_HEAD_LAUNCH: LAUNCH, OTHER: "kept" };
+  assert.equal(takeLaunchToken(env), LAUNCH);
+  assert.deepEqual(env, { OTHER: "kept" }, "the tools Pi runs would inherit the token");
+  assert.equal(takeLaunchToken(env), undefined);
+  for (const bad of ["", "abc", LAUNCH.toUpperCase(), `${LAUNCH}0`]) {
+    const malformed = { THALAMUS_HEAD_LAUNCH: bad };
+    assert.equal(takeLaunchToken(malformed), undefined, bad);
+    assert.deepEqual(malformed, {});
+  }
+});
+
+test("a_module_that_does_not_control_turns_over_rpc_is_refused_and_pi_shuts_down", async () => {
+  for (const runControl of [null, "extension"]) {
+    const f = fixture({ runControl });
+    await f.start();
+    assert.equal(f.head.session("head-session"), undefined, "attached to a module that expects turn reports");
+    assert.equal(f.opens.length, 1);
+    assert.equal(f.closes(), 1);
+    assert.equal(f.shutdowns(), 1);
+    assert.equal(f.notices.length, 1);
+    assert.equal(f.notices[0].level, "error");
+  }
 });
 
 test("unsupported_versions_do_not_attach", async () => {
   for (const version of ["1.2.0", "1.3.1", "1.4.0-dev", "1.5.1", "2.0.0", "", undefined]) {
     const f = fixture();
     // Supplying undefined explicitly must not fall back to the fixture's default.
-    const head = registerHead(f.pi, { readVersion: async () => version, connect: () => assert.fail("unsupported version connected") });
+    const head = registerHead(f.pi, { launch: LAUNCH, readVersion: async () => version, connect: () => assert.fail("unsupported version connected") });
     f.head = head;
     await refused(f, /Unsupported Pi version/);
   }
@@ -157,7 +176,7 @@ test("normal_pi_tools_and_settings_do_not_require_lifecycle_only_constraints", a
   const f = fixture({ settings: { ...safe(), retry: { enabled: true }, steeringMode: "one-at-a-time", extensions: ["/plugins/example/index.mjs"] },
     tools: [{ name: "bash" }, { name: "read" }], commands: [{ name: "ctx" }, { name: "context" }] });
   await f.start();
-  assert(f.head.session("person-session"));
+  assert(f.head.session("head-session"));
   assert.equal(f.notices.length, 0);
 });
 
@@ -174,11 +193,11 @@ test("failed_safety_reads_and_missing_session_metadata_show_one_notice", async (
   await refused(inventory, /Could not verify/);
 });
 
-test("module_failure_leaves_pi_unmanaged_with_one_notice_and_no_token_leak", async () => {
+test("module_failure_leaves_pi_unattached_with_one_notice_and_no_token_leak", async () => {
   const f = fixture({ connectError: new Error(`failed Bearer ${TOKEN}`) });
   await f.start();
   await f.start();
-  assert.equal(f.head.session("person-session"), undefined);
+  assert.equal(f.head.session("head-session"), undefined);
   assert.equal(f.closes(), 1);
   assert.equal(f.notices.length, 1);
   assert(!f.notices[0].message.includes(TOKEN));
@@ -189,7 +208,7 @@ test("shutdown_during_open_cannot_publish_an_attached_session", async () => {
   const f = fixture();
   let finish;
   let closes = 0;
-  const head = registerHead(f.pi, { readVersion: async () => "1.3.0", connect: () => ({
+  const head = registerHead(f.pi, { launch: LAUNCH, readVersion: async () => "1.3.0", connect: () => ({
     open: () => new Promise((resolve) => { finish = resolve; }), close: () => { closes++; },
   }) });
   const opening = f.start();
@@ -197,7 +216,7 @@ test("shutdown_during_open_cannot_publish_an_attached_session", async () => {
   f.hooks.get("session_shutdown")({}, f.ctx);
   finish(f.initial);
   await opening;
-  assert.equal(head.session("person-session"), undefined);
+  assert.equal(head.session("head-session"), undefined);
   assert.equal(closes, 1);
 });
 
@@ -209,16 +228,19 @@ test("no_launch_descriptor_selects_head_mode", async () => {
   const opens = [];
   const notices = [];
   const ctx = { cwd: "/project", isIdle: () => true, model: { provider: "test", id: "test-model", api: "test-api", contextWindow: 100_000, maxTokens: 16_000 },
-    sessionManager: { getSessionId: () => "person-session", getSessionFile: () => "/project/person-session.jsonl",
+    sessionManager: { getSessionId: () => "head-session", getSessionFile: () => "/project/head-session.jsonl",
       getLeafId: () => null, getEntry: () => undefined },
     ui: { notify: (message, level) => notices.push({ message, level }) } };
-  const connection = { open: async (payload) => { opens.push(payload); return { lineage: "head-lineage", first_ordinal: 0 }; },
+  const connection = { open: async (payload) => { opens.push(payload); return { lineage: "head-lineage", first_ordinal: 0, run_control: "rpc" }; },
     watch: () => new Promise(() => {}), close() {} };
-  const head = thalamus(pi, { env: {}, headOptions: { readVersion: async () => "1.3.0", connect: () => connection },
+  const env = { THALAMUS_HEAD_LAUNCH: LAUNCH };
+  const head = thalamus(pi, { env, headOptions: { readVersion: async () => "1.3.0", connect: () => connection },
     compose: { loadHelpers: async () => ({ toMessages: () => [] }) } });
+  assert.deepEqual(env, {}, "the launch token stays where Pi's tools would inherit it");
   await pi.emit("session_start", {}, ctx);
-  assert(head.session("person-session"));
+  assert(head.session("head-session"));
   assert.equal(opens.length, 1);
+  assert.equal(opens[0].launch, LAUNCH);
   assert.deepEqual(notices, []);
   await pi.emit("session_shutdown", {}, ctx);
 });

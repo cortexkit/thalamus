@@ -1,20 +1,24 @@
-//! Host control for a person-started Pi. Pi remains the only session-file writer;
-//! deliveries share the runner's durable protocol-4 watch snapshot.
+//! Host control for a Pi head the module started (`pi_hosted`). Pi remains the only
+//! session-file writer. The Pi process is driven over Pi's RPC mode ([`PiRpc`]): whether
+//! it runs a turn, stopping a turn, and the model a run uses. Everything about messages
+//! goes through the Thalamus extension inside Pi: deliveries share the runner's durable
+//! protocol-4 watch snapshot, which the extension reads.
 use crate::{
     bridge::shim_v4::WatchState,
     management::{OpenModel, SharedLedger},
+    pi_hosted::rpc::{PiRpc, RpcError, THINKING_LEVELS},
     runner::{
         host::{Host, HostState, Launch, Launched},
         store::{Store, Tx},
     },
 };
 use async_trait::async_trait;
-use cortexkit_role_llm_runner::errors::ContextCeilingDetail;
 use cortexkit_store::SqliteStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 use std::{
     collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use thalamus_harness::{
@@ -23,7 +27,8 @@ use thalamus_harness::{
         NativeSessionId, SessionHandle, SessionId,
     },
     ledger::{
-        DeliveryRequest, HostDeliveryMetadata, LedgerError, LedgerRefusal, Receipt, ReceiptState,
+        DeliveryRequest, HostDeliveryMetadata, LedgerError, LedgerRefusal, NotSentReason, Receipt,
+        ReceiptState, RunModel,
     },
     read_surface::{ReadError, Usage},
 };
@@ -31,9 +36,19 @@ use thalamus_harness::{
 /// The encoding recorded with a Pi landing: the receipt's message id is the id of
 /// the Pi session entry that stored the delivery, and there is no part id.
 pub const PI_ENTRY_ENCODING: &str = "pi-entry-v1";
+/// The encoding recorded with a delivery Pi never got because Pi refused the model its
+/// run names: the message id names that refusal ([`Host::refused_delivery`]), not an
+/// entry, and there is no part id.
+pub const PI_REFUSED_ENCODING: &str = "pi-model-refused-v1";
 /// The member of a Pi compaction entry's `details` that names the marker the runner
 /// asked for, so the runner recognises the entry as that marker.
 pub const MARKER_DETAIL: &str = "thalamus_marker";
+
+/// The member of a Pi session's watch row naming the deliveries a stop cleared from Pi's
+/// queue, newest last, so the extension stops waiting for Pi to store them.
+pub const CLEARED: &str = "cleared";
+/// How many cleared deliveries the watch row keeps naming.
+const CLEARED_KEPT: usize = 32;
 
 /// Who won a push: the extension's claim, or a withdrawal that removed it first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,25 +84,15 @@ pub struct OpenRequest {
     pub cwd: String,
     pub pi_version: String,
     pub model: Model,
-    /// Whether Pi's loop is idle or running when the extension attaches. Pi has no
-    /// status API the module can read, and the extension otherwise reports only when
-    /// its loop starts or settles, so without this the state stays unknown until the
-    /// first turn, and a send waiting for an idle head never goes out.
+    /// The token the module gave the Pi it started (`pi_hosted::LAUNCH_ENV`), which ties
+    /// this attach to that Pi's RPC pipe. An attach without one, or with one the module
+    /// didn't give, is refused: a Pi the module can't control never runs as a head.
     #[serde(default)]
-    pub loop_state: Option<LoopState>,
-}
-
-/// Pi's loop state as the extension reports it.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum LoopState {
-    Idle,
-    Busy,
+    pub launch: Option<String>,
 }
 
 impl OpenRequest {
-    /// The session's model as the owner records it at attach and repeats on every
-    /// send, and as the runner freezes it: a send naming any other model is refused.
+    /// The model the attach reports Pi running, as the session records it.
     pub fn recorded_model(&self) -> Value {
         json!({"provider": self.model.model.provider, "model": self.model.model.id})
     }
@@ -96,8 +101,8 @@ impl OpenRequest {
 pub mod core_plan;
 pub mod open;
 
-/// Pending controls in the flat watch reply's `pushes` array. Delivery ids are
-/// the ledger's ids; interrupt ids are stable, generated control identities.
+/// Pending deliveries in the flat watch reply's `pushes` array. Delivery ids are the
+/// ledger's ids.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Push {
@@ -105,9 +110,10 @@ pub enum Push {
         id: DeliveryId,
         request: Box<DeliveryRequest>,
     },
-    Interrupt {
-        id: String,
-    },
+    /// A stop the extension applied, written by builds that stopped Pi's turns through
+    /// the extension. Pi's turns are now stopped over RPC, so one still in a stored row
+    /// is read only to be dropped ([`pending`]).
+    Interrupt { id: String },
 }
 impl Push {
     pub fn id(&self) -> &str {
@@ -118,14 +124,70 @@ impl Push {
     }
 }
 
+/// How far the extension inside a Pi the module started has got with attaching it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachState {
+    Waiting,
+    Attached,
+    /// The module refused the attach, for this reason.
+    Refused(String),
+}
+
+/// A Pi the module started, known by the launch token it was given.
+struct HostedPi {
+    rpc: Arc<PiRpc>,
+    /// The session file the module started Pi on.
+    session_file: PathBuf,
+    attach: tokio::sync::watch::Sender<AttachState>,
+}
+
 struct Attached {
     reference: String,
     session: SessionId,
     model: Model,
-    state: HostState,
-    usage: Option<Usage>,
-    context_tokens: Option<u64>,
+    /// The session's folder, which a model choice is checked in ([`Host::model_route`]).
+    cwd: String,
+    /// The RPC pipe of the Pi this session runs in, and its launch token, once bound.
+    rpc: Option<(String, Arc<PiRpc>)>,
+    /// Each delivery handed to Pi and not yet landed, with [`PiRpc::stored`] when it was
+    /// handed. A stop that leaves that count where it was means Pi never stored the
+    /// delivery: it was still in Pi's queue, which the stop cleared.
+    handed: BTreeMap<String, u64>,
+    /// Run-starting deliveries waiting for Pi to take their run's model, oldest first:
+    /// each waits until those before it went out, so runs start in the order sent.
+    switching: Vec<String>,
+    /// Pi's error for each delivery whose model Pi refused, by the message id recorded on
+    /// its receipt ([`PI_REFUSED_ENCODING`]).
+    refused: BTreeMap<String, Value>,
 }
+
+impl Attached {
+    fn rpc(&self) -> Option<Arc<PiRpc>> {
+        self.rpc.as_ref().map(|(_, rpc)| rpc.clone())
+    }
+
+    /// Pi's run state, from its RPC pipe; unknown until a Pi is bound and has said.
+    fn state(&self) -> HostState {
+        match self.rpc.as_ref().and_then(|(_, rpc)| rpc.busy()) {
+            Some(true) => HostState::Busy,
+            Some(false) => HostState::Idle,
+            None => HostState::Unknown,
+        }
+    }
+}
+
+/// Where a run-starting delivery stands with its run's model.
+enum ModelStep {
+    /// Pi runs the model: the delivery goes out.
+    Ready,
+    /// Pi can't switch now: the delivery waits in the ledger, and the runner offers it
+    /// again once Pi is idle.
+    Wait,
+    /// Pi refused the model: its run ends with Pi's error, and nothing goes out.
+    Refused(Box<Receipt>),
+}
+
+type StateListener = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[cfg(test)]
 type OfferObserver = Arc<dyn Fn(&str) + Send + Sync>;
@@ -135,8 +197,16 @@ pub struct PiHeadHost {
     store: Store,
     ledger: SharedLedger,
     attached: Mutex<BTreeMap<String, Attached>>,
+    /// The Pis the module started, by launch token, until each is stopped or gone.
+    hosted: Mutex<BTreeMap<String, HostedPi>>,
     signals: Mutex<BTreeMap<String, tokio::sync::watch::Sender<u64>>>,
     liveness: std::sync::RwLock<Option<Arc<dyn open::Liveness>>>,
+    /// Told the runner session reference whose Pi changed state, so the runner looks
+    /// again: a run starts, ends or is cancelled from what it sees.
+    listener: std::sync::RwLock<Option<StateListener>>,
+    /// The models the Pi of a head in each folder last listed, by folder: a send's model
+    /// is checked against them while that Pi is starting again.
+    models: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
     #[cfg(test)]
     offer_observer: Mutex<Option<OfferObserver>>,
 }
@@ -146,9 +216,14 @@ fn sql_error(error: impl std::error::Error + Send + Sync + 'static) -> rusqlite:
 }
 
 fn pending(state: &Value) -> rusqlite::Result<Vec<Push>> {
-    state.get("pushes").map_or(Ok(Vec::new()), |value| {
+    let pushes: Vec<Push> = state.get("pushes").map_or(Ok(Vec::new()), |value| {
         serde_json::from_value(value.clone()).map_err(sql_error)
-    })
+    })?;
+    // A stop an older build left for the extension: the Pi it was for has stopped since.
+    Ok(pushes
+        .into_iter()
+        .filter(|push| matches!(push, Push::Deliver { .. }))
+        .collect())
 }
 
 /// A receipt read inside the caller's transaction, so a claim decides on the same
@@ -204,8 +279,11 @@ impl PiHeadHost {
             db,
             ledger,
             attached: Mutex::new(BTreeMap::new()),
+            hosted: Mutex::new(BTreeMap::new()),
             signals: Mutex::new(BTreeMap::new()),
             liveness: std::sync::RwLock::new(None),
+            listener: std::sync::RwLock::new(None),
+            models: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(test)]
             offer_observer: Mutex::new(None),
         })
@@ -215,18 +293,22 @@ impl PiHeadHost {
         *self.liveness.write().unwrap() = Some(liveness);
     }
 
-    /// Replace an attached session's model after the person picks another in Pi,
-    /// keeping its state, usage and history.
-    pub fn set_model(&self, key: &str, model: Model) -> Result<(), crate::Error> {
-        let mut attached = self.attached.lock().unwrap();
-        let current = attached.get_mut(key).ok_or("pi_head_detached")?;
-        current.model = model;
-        Ok(())
+    /// Who hears that a session's Pi changed state: given the runner session reference.
+    pub fn set_state_listener(&self, listener: StateListener) {
+        *self.listener.write().unwrap() = Some(listener);
     }
 
-    /// Register an already-running Pi. `reference` is the runner session reference,
-    /// distinct from its host key. Reattaching keeps every push Pi hasn't confirmed yet
-    /// (a delivered message or an interrupt), so the new connection offers it again.
+    fn state_changed(&self, reference: &str) {
+        let listener = self.listener.read().unwrap().clone();
+        if let Some(listener) = listener {
+            listener(reference);
+        }
+    }
+
+    /// Register an attached Pi's session. `reference` is the runner session reference,
+    /// distinct from its host key. Reattaching keeps every push Pi hasn't confirmed yet,
+    /// so the new connection offers it again, and keeps the session's Pi and what was
+    /// handed to it.
     pub fn attach(
         &self,
         key: &str,
@@ -239,11 +321,12 @@ impl PiHeadHost {
         if record.is_some_and(|record| record["harness"] != "pi") {
             return Err("pi_head_requires_pi_session".into());
         }
-        if attached
-            .get(key)
-            .is_some_and(|current| current.session != session || current.reference != reference)
-        {
-            return Err("pi_head_session_mismatch".into());
+        if let Some(current) = attached.get_mut(key) {
+            if current.session != session || current.reference != reference {
+                return Err("pi_head_session_mismatch".into());
+            }
+            current.model = model;
+            return Ok(());
         }
         attached.insert(
             key.into(),
@@ -251,32 +334,163 @@ impl PiHeadHost {
                 reference: reference.into(),
                 session,
                 model,
-                state: HostState::Unknown,
-                usage: None,
-                context_tokens: None,
+                cwd: String::new(),
+                rpc: None,
+                handed: BTreeMap::new(),
+                switching: Vec::new(),
+                refused: BTreeMap::new(),
             },
         );
         Ok(())
     }
 
-    /// Feed extension observations without adding an event route. Context size is
-    /// a measured input size, not a token count invented from the model's capacity.
-    pub fn report_state(
+    /// A Pi the module started on `session_file`, given launch token `token`: its
+    /// extension's attach is tied to `rpc` by the token. The answer follows the attach.
+    pub fn host_pi(
         &self,
+        token: &str,
+        session_file: PathBuf,
+        rpc: Arc<PiRpc>,
+    ) -> tokio::sync::watch::Receiver<AttachState> {
+        let (attach, state) = tokio::sync::watch::channel(AttachState::Waiting);
+        self.hosted.lock().unwrap().insert(
+            token.to_owned(),
+            HostedPi {
+                rpc,
+                session_file,
+                attach,
+            },
+        );
+        state
+    }
+
+    /// The Pi started with `token` is stopping or gone: its session's state is unknown
+    /// until a Pi attaches it again.
+    pub fn release_pi(&self, token: &str) {
+        self.hosted.lock().unwrap().remove(token);
+        let released: Vec<String> = {
+            let mut attached = self.attached.lock().unwrap();
+            attached
+                .values_mut()
+                .filter(|current| {
+                    current
+                        .rpc
+                        .as_ref()
+                        .is_some_and(|(bound, _)| bound == token)
+                })
+                .map(|current| {
+                    current.rpc = None;
+                    current.reference.clone()
+                })
+                .collect()
+        };
+        for reference in released {
+            self.state_changed(&reference);
+        }
+    }
+
+    /// Whether `token` names a Pi the module started on `session_file`. A refusal
+    /// reason otherwise.
+    pub(crate) fn check_launch(&self, token: &str, session_file: &str) -> Result<(), &'static str> {
+        let hosted = self.hosted.lock().unwrap();
+        let pi = hosted.get(token).ok_or("pi_head_not_hosted")?;
+        // Tests that let Pi make a new session file can't name it before Pi starts.
+        #[cfg(test)]
+        if pi.session_file.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let named = Path::new(session_file);
+        if pi.session_file == named
+            || std::fs::canonicalize(named).is_ok_and(|named| named == pi.session_file)
+        {
+            Ok(())
+        } else {
+            Err("pi_head_session_mismatch")
+        }
+    }
+
+    /// The module refused the attach of the Pi started with `token`: its supervisor
+    /// stops it.
+    pub(crate) fn refuse_launch(&self, token: &str, reason: &str) {
+        if let Some(pi) = self.hosted.lock().unwrap().get(token) {
+            pi.attach
+                .send_replace(AttachState::Refused(reason.to_owned()));
+        }
+    }
+
+    /// An attach that names no launch token, from an extension that doesn't know about
+    /// them: every Pi the module started on `session_file` is refused, so it stops at
+    /// once rather than when its attach deadline passes.
+    pub(crate) fn refuse_unnamed_launch(&self, session_file: &str, reason: &str) {
+        let named = Path::new(session_file);
+        let canonical = std::fs::canonicalize(named).ok();
+        for pi in self.hosted.lock().unwrap().values() {
+            if pi.session_file == named || canonical.as_ref() == Some(&pi.session_file) {
+                pi.attach
+                    .send_replace(AttachState::Refused(reason.to_owned()));
+            }
+        }
+    }
+
+    /// Tie the attached session `key` to the Pi started with `token`: its run state now
+    /// comes from that Pi's RPC pipe, starting with `get_state`, and its supervisor
+    /// learns it attached.
+    pub(crate) fn bind_launch(
+        &self,
+        token: &str,
         key: &str,
         session: &SessionId,
-        state: HostState,
-        usage: Option<Usage>,
-        context_tokens: Option<u64>,
-    ) -> Result<(), ReadError> {
-        let mut attached = self.attached.lock().unwrap();
-        let current = attached
-            .get_mut(key)
-            .filter(|current| &current.session == session)
-            .ok_or(ReadError::SessionGone)?;
-        current.state = state;
-        current.usage = usage;
-        current.context_tokens = context_tokens;
+        cwd: &str,
+    ) -> Result<(), crate::Error> {
+        let (rpc, attach) = {
+            let hosted = self.hosted.lock().unwrap();
+            let pi = hosted.get(token).ok_or("pi_head_not_hosted")?;
+            (pi.rpc.clone(), pi.attach.clone())
+        };
+        let reference = {
+            let mut attached = self.attached.lock().unwrap();
+            let current = attached
+                .get_mut(key)
+                .filter(|current| &current.session == session)
+                .ok_or("pi_head_detached")?;
+            let same = current
+                .rpc
+                .as_ref()
+                .is_some_and(|(bound, _)| bound == token);
+            if !same {
+                // What was handed to another Pi can't be judged by this one's counts.
+                current.handed.clear();
+            }
+            current.rpc = Some((token.to_owned(), rpc.clone()));
+            current.cwd = cwd.to_owned();
+            current.reference.clone()
+        };
+        let listener = self.listener.read().unwrap().clone();
+        let changed = reference.clone();
+        rpc.on_change(Arc::new(move || {
+            if let Some(listener) = &listener {
+                listener(&changed);
+            }
+        }));
+        attach.send_replace(AttachState::Attached);
+        // Pi reads its stdin only once its extensions have started, and the attach is
+        // part of that start, so the answers are awaited apart from the attach. The
+        // state comes in order with Pi's events and sets the run state the runner reads;
+        // the models are what a send's model is checked against.
+        let (models, folder) = (self.models.clone(), cwd.to_owned());
+        tokio::spawn(async move {
+            if let Err(error) = rpc.get_state().await {
+                tracing::warn!(target: "pi_head", session = %reference, %error, "the attached Pi head's state could not be read");
+            }
+            match rpc.available_models().await {
+                Ok(listed) => {
+                    models.lock().unwrap().insert(folder, listed);
+                }
+                Err(error) => {
+                    tracing::warn!(target: "pi_head", session = %reference, %error, "the attached Pi head's models could not be read");
+                }
+            }
+        });
         Ok(())
     }
 
@@ -354,7 +568,7 @@ impl PiHeadHost {
     }
 
     /// Remove a confirmed push and hand its delivery receipt to the host in one
-    /// transaction. Repeated confirmations are no-ops. Interrupts have no receipt.
+    /// transaction. Repeated confirmations are no-ops.
     ///
     /// This is the extension's claim before it gives Pi the message, so the answer
     /// says who won: [`Claim::Handed`] when this or an earlier claim took the push,
@@ -366,15 +580,18 @@ impl PiHeadHost {
         session: &SessionId,
         id: &str,
     ) -> Result<Claim, crate::Error> {
-        let attached = self.attached.lock().unwrap();
-        if !attached
-            .get(key)
-            .is_some_and(|current| &current.session == session)
-        {
+        let mut attached = self.attached.lock().unwrap();
+        let Some(current) = attached
+            .get_mut(key)
+            .filter(|current| &current.session == session)
+        else {
             return Err("pi_head_detached".into());
-        }
+        };
+        // How many messages Pi had stored before it got this one: a stop that leaves
+        // the count here means this one never left Pi's queue.
+        let stored = current.rpc.as_ref().map(|(_, rpc)| rpc.stored());
         let ledger = self.ledger.lock().unwrap();
-        let reference = attached.get(key).unwrap().reference.clone();
+        let reference = current.reference.clone();
         // `None`: the push had already left the row before this claim.
         let mut found: Option<Claim> = None;
         let notification = self.db.with_conn_fenced(|tx| {
@@ -412,25 +629,26 @@ impl PiHeadHost {
                         }
                     }
                 }
-                Push::Interrupt { .. } => {
-                    found = Some(Claim::Handed);
-                    None
-                }
+                // `pending` reads deliveries only.
+                Push::Interrupt { .. } => None,
             };
             state["pushes"] = serde_json::to_value(pushes).map_err(sql_error)?;
             transport.put_transport(&state)?;
             Ok(notification)
         })?;
         // A push already gone repeats a claim that won only if its receipt moved past
-        // acceptance. An interrupt has no receipt and nothing to lose.
+        // acceptance; one with no receipt at all was never a delivery Pi may see.
         let claim = match found {
             Some(claim) => claim,
             None => match ledger.record(&DeliveryId(id.into()))? {
                 Some(receipt) => claim_of(Some(&receipt.state)),
-                None => Claim::Handed,
+                None => Claim::Withdrawn,
             },
         };
         drop(ledger);
+        if let (Some(stored), Some(_)) = (stored, &notification) {
+            current.handed.insert(id.to_owned(), stored);
+        }
         drop(attached);
         if let Some(notification) = notification {
             notification.publish();
@@ -449,9 +667,9 @@ impl PiHeadHost {
         id: &str,
         entry_id: &str,
     ) -> Result<(), crate::Error> {
-        let attached = self.attached.lock().unwrap();
+        let mut attached = self.attached.lock().unwrap();
         let current = attached
-            .get(key)
+            .get_mut(key)
             .filter(|current| &current.session == session)
             .ok_or("pi_head_detached")?;
         let receipt = self
@@ -472,6 +690,7 @@ impl PiHeadHost {
             },
             crate::now(),
         )?;
+        current.handed.remove(id);
         let reference = current.reference.clone();
         drop(attached);
         self.offer(&reference);
@@ -489,6 +708,232 @@ impl PiHeadHost {
                 liveness.detached(&session.0);
             }
         }
+    }
+
+    /// The attached session `key`'s runner reference and Pi, when it is `session`.
+    fn bound(&self, key: &str, session: &SessionId) -> Option<(String, Option<Arc<PiRpc>>)> {
+        let attached = self.attached.lock().unwrap();
+        attached
+            .get(key)
+            .filter(|current| &current.session == session)
+            .map(|current| (current.reference.clone(), current.rpc()))
+    }
+
+    /// After a stop: each delivery handed to Pi that Pi never stored was still in its
+    /// queue, which the stop cleared, so it is recorded as not delivered. One Pi stored
+    /// stays handed: it lands with the next model step that carries it.
+    fn record_cleared(&self, key: &str, rpc: &PiRpc) {
+        let stored = rpc.stored();
+        let (cleared, reference) = {
+            let mut attached = self.attached.lock().unwrap();
+            let Some(current) = attached.get_mut(key) else {
+                return;
+            };
+            let cleared: Vec<String> = current
+                .handed
+                .iter()
+                .filter(|(_, handed_at)| **handed_at == stored)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &cleared {
+                current.handed.remove(id);
+            }
+            (cleared, current.reference.clone())
+        };
+        if cleared.is_empty() {
+            return;
+        }
+        let mut ledger = self.ledger.lock().unwrap();
+        for id in &cleared {
+            let withdrawn = ledger.transition(
+                &DeliveryId(id.clone()),
+                ReceiptState::NotSent {
+                    reason: NotSentReason::WithdrawnByInterrupt,
+                },
+                crate::now(),
+            );
+            match withdrawn {
+                Ok(_) => {
+                    tracing::info!(target: "pi_head", session = %reference, delivery = %id, "a stop cleared a delivery from Pi's queue; it is recorded as not delivered")
+                }
+                Err(error) => {
+                    tracing::warn!(target: "pi_head", session = %reference, delivery = %id, %error, "a delivery the stop cleared could not be recorded as not delivered")
+                }
+            }
+        }
+        drop(ledger);
+        // The extension still holds each one as handed and not yet stored, and hands Pi
+        // nothing more until it is stored, so the watch row names the cleared ones.
+        let named = self.store.write(&reference, |tx| {
+            let (_, mut state) = tx.transport()?;
+            let mut named: Vec<Value> = state[CLEARED].as_array().cloned().unwrap_or_default();
+            named.extend(cleared.iter().map(|id| json!(id)));
+            let excess = named.len().saturating_sub(CLEARED_KEPT);
+            named.drain(..excess);
+            state[CLEARED] = Value::Array(named);
+            tx.put_transport(&state)?;
+            Ok(())
+        });
+        if let Err(error) = named {
+            tracing::warn!(target: "pi_head", session = %reference, %error, "the deliveries a stop cleared could not be named to the extension");
+        }
+        self.offer(&reference);
+        self.state_changed(&reference);
+    }
+
+    /// Whether Pi can take another model now: idle, with no delivery waiting for the
+    /// extension and none handed to Pi and not stored yet. Pi switches the model of a
+    /// turn already running, so a switch at any other time would change a turn that
+    /// isn't this delivery's.
+    fn quiet(&self, key: &str, reference: &str, rpc: &PiRpc) -> Result<bool, DeliverError> {
+        if rpc.busy() != Some(false) {
+            return Ok(false);
+        }
+        let stored = rpc.stored();
+        if self
+            .attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|current| current.handed.values().any(|at| *at == stored))
+        {
+            return Ok(false);
+        }
+        let waiting = self
+            .store
+            .snapshot(reference, |tx| {
+                let (_, state) = tx.transport()?;
+                pending(&state)
+            })
+            .map_err(|_| DeliverError::TransportUnavailable)?;
+        Ok(waiting.is_empty())
+    }
+
+    /// Before a run-starting delivery goes out, have Pi run the model its run was
+    /// started under: `set_model` when Pi runs another model, or to bring back Pi's own
+    /// thinking level after a run that named one, then `set_thinking_level` for a run
+    /// whose variant names a level. Deliveries switch in the order they arrive.
+    async fn run_model(
+        &self,
+        key: &str,
+        reference: &str,
+        request: &DeliveryRequest,
+        model: &RunModel,
+    ) -> Result<ModelStep, DeliverError> {
+        let id = request.delivery_id.0.clone();
+        let rpc = {
+            let mut attached = self.attached.lock().unwrap();
+            let current = attached.get_mut(key).ok_or(DeliverError::SessionGone)?;
+            let ledger = self.ledger.lock().unwrap();
+            // A waiting delivery the runner withdrew meanwhile holds nothing up.
+            current.switching.retain(|waiting| {
+                *waiting == id
+                    || ledger
+                        .record(&DeliveryId(waiting.clone()))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|receipt| receipt.state == ReceiptState::Accepted)
+            });
+            if !current.switching.contains(&id) {
+                current.switching.push(id.clone());
+            }
+            if current.switching[0] != id {
+                return Ok(ModelStep::Wait);
+            }
+            current.rpc().ok_or(DeliverError::TransportUnavailable)?
+        };
+        // Right after an attach, Pi may not have answered `get_state` yet; its model is
+        // read first, so a run whose model Pi already runs needs no switch.
+        if rpc.model().is_none() {
+            rpc.get_state()
+                .await
+                .map_err(|_| DeliverError::TransportUnavailable)?;
+        }
+        let level = model.variant.as_deref();
+        let switch = rpc.model() != Some((model.provider.clone(), model.model.clone()));
+        if switch || rpc.level().as_deref() != level {
+            if let Some(level) = level.filter(|level| !THINKING_LEVELS.contains(level)) {
+                let error = format!(
+                    "{level} isn't one of Pi's thinking levels ({})",
+                    THINKING_LEVELS.join(", ")
+                );
+                return self.refuse_model(key, reference, request, error);
+            }
+            if !self.quiet(key, reference, &rpc)? {
+                return Ok(ModelStep::Wait);
+            }
+            let mut applied = Ok(());
+            if switch || level.is_none() {
+                applied = rpc.set_model(&model.provider, &model.model).await;
+            }
+            if let (Ok(()), Some(level)) = (&applied, level) {
+                applied = rpc.set_thinking_level(level).await;
+            }
+            match applied {
+                Ok(()) => {
+                    tracing::info!(target: "pi_head", session = %reference, provider = %model.provider, model = %model.model, variant = ?model.variant, "Pi runs the model of the run its next delivery starts")
+                }
+                Err(RpcError::Refused(error)) => {
+                    return self.refuse_model(key, reference, request, error)
+                }
+                Err(error) => {
+                    tracing::warn!(target: "pi_head", session = %reference, %error, "Pi could not be asked to run a delivery's model; the runner offers it again");
+                    return Err(DeliverError::TransportUnavailable);
+                }
+            }
+        }
+        self.done_switching(key, &id);
+        Ok(ModelStep::Ready)
+    }
+
+    fn done_switching(&self, key: &str, id: &str) {
+        if let Some(current) = self.attached.lock().unwrap().get_mut(key) {
+            current.switching.retain(|waiting| waiting != id);
+        }
+    }
+
+    /// Pi refused the model a delivery's run names: the delivery never reaches Pi, and
+    /// its run ends with Pi's error ([`Host::refused_delivery`]) before any model call.
+    /// The receipt is handed over under a message id naming the refusal, which is how
+    /// the runner asks for it.
+    fn refuse_model(
+        &self,
+        key: &str,
+        reference: &str,
+        request: &DeliveryRequest,
+        error: String,
+    ) -> Result<ModelStep, DeliverError> {
+        tracing::warn!(target: "pi_head", session = %reference, delivery = %request.delivery_id.0, %error, "Pi refused the model of a run; the run ends with Pi's error");
+        self.done_switching(key, &request.delivery_id.0);
+        let message = format!("pi-model-refused:{}", uuid::Uuid::new_v4());
+        let receipt = {
+            let mut ledger = self.ledger.lock().unwrap();
+            ledger
+                .bind_host_metadata(
+                    &request.delivery_id,
+                    HostDeliveryMetadata {
+                        encoding: PI_REFUSED_ENCODING.into(),
+                        message_id: MessageId(message.clone()),
+                        part_id: String::new(),
+                    },
+                )
+                .map_err(delivery_error)?;
+            ledger
+                .transition(
+                    &request.delivery_id,
+                    ReceiptState::HandedToHost,
+                    crate::now(),
+                )
+                .map_err(delivery_error)?
+        };
+        if let Some(current) = self.attached.lock().unwrap().get_mut(key) {
+            current.refused.insert(
+                message,
+                json!({"name": "set_model_failed", "data": {"message": error}}),
+            );
+        }
+        self.state_changed(reference);
+        Ok(ModelStep::Refused(Box::new(receipt)))
     }
 }
 
@@ -515,7 +960,7 @@ impl Host for PiHeadHost {
             let attached = self.attached.lock().unwrap();
             attached
                 .get(key)
-                .filter(|current| &current.session == session && current.state != HostState::Ended)
+                .filter(|current| &current.session == session)
                 .map(|current| current.reference.clone())
                 .ok_or("the session isn't attached")?
         };
@@ -531,13 +976,14 @@ impl Host for PiHeadHost {
         Ok(())
     }
 
-    /// A Pi head runs as its own Pi process and attaches; the module never starts one.
-    /// So a relaunch (after a module restart, or to resume a parked session) succeeds
-    /// only while the session's Pi is attached, and resumes that attachment. Without
-    /// one it is refused for good (`resume_unsupported`): restart recovery then parks
-    /// the session and ends the runs the restart cut off, instead of retrying a launch
-    /// that can never happen while every operation on the session waits for it. The
-    /// session carries on when its Pi attaches again.
+    /// A Pi head's Pi is started by the hosted-heads supervisor from the list of heads,
+    /// never by a runner launch, and its extension attaches the session. So a relaunch
+    /// (after a module restart, or to resume a parked session) succeeds only while the
+    /// session's Pi is attached, and resumes that attachment. Without one it is refused
+    /// for good (`resume_unsupported`): restart recovery then parks the session and ends
+    /// the runs the restart cut off, instead of retrying a launch that can never happen
+    /// while every operation on the session waits for it. The session carries on when
+    /// its Pi attaches again.
     async fn launch(
         &self,
         key: &str,
@@ -582,8 +1028,8 @@ impl Host for PiHeadHost {
         true
     }
 
-    /// Pi is the person's own process and can't be restarted, but the extension can
-    /// register tools, choose the offered set and replace the system text at any point.
+    /// Pi isn't restarted for a plan change: the extension can register tools, choose
+    /// the offered set and replace the system text at any point.
     fn reinstalls_in_place(&self) -> bool {
         true
     }
@@ -593,10 +1039,7 @@ impl Host for PiHeadHost {
         key: &str,
         request: DeliveryRequest,
     ) -> Result<Receipt, DeliverError> {
-        let attached = self.attached.lock().unwrap();
-        if !attached.get(key).is_some_and(|current| {
-            current.session == request.session && current.state != HostState::Ended
-        }) {
+        if self.bound(key, &request.session).is_none() {
             return Err(DeliverError::SessionGone);
         }
         self.ledger
@@ -607,13 +1050,14 @@ impl Host for PiHeadHost {
             .map_err(delivery_error)
     }
 
+    /// A delivery that starts a run names the model the run was started under, and Pi
+    /// is switched to it first ([`Self::run_model`]); a steer joins the running turn
+    /// on its model. Only then does the delivery go to the extension, which hands it to
+    /// Pi.
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
-        let attached = self.attached.lock().unwrap();
-        if !attached.get(key).is_some_and(|current| {
-            current.session == request.session && current.state != HostState::Ended
-        }) {
-            return Err(DeliverError::SessionGone);
-        }
+        let (reference, _) = self
+            .bound(key, &request.session)
+            .ok_or(DeliverError::SessionGone)?;
         let receipt = self
             .ledger
             .lock()
@@ -621,34 +1065,106 @@ impl Host for PiHeadHost {
             .accept(request.clone(), crate::now())
             .map_err(delivery_error)?
             .receipt;
-        if receipt.state == ReceiptState::Accepted {
-            self.enqueue(
-                &attached.get(key).unwrap().reference,
-                Push::Deliver {
-                    id: request.delivery_id.clone(),
-                    request: Box::new(request),
-                },
-            )
-            .map_err(|_| DeliverError::TransportUnavailable)?;
+        if receipt.state != ReceiptState::Accepted {
+            return Ok(receipt);
         }
+        if let Some(model) = &request.model {
+            match self.run_model(key, &reference, &request, model).await? {
+                ModelStep::Ready => {}
+                ModelStep::Wait => return Ok(receipt),
+                ModelStep::Refused(receipt) => return Ok(*receipt),
+            }
+        }
+        self.enqueue(
+            &reference,
+            Push::Deliver {
+                id: request.delivery_id.clone(),
+                request: Box::new(request),
+            },
+        )
+        .map_err(|_| DeliverError::TransportUnavailable)?;
         Ok(receipt)
     }
 
+    /// Stop Pi's turn over RPC: `clear_queue`, so Pi doesn't run what was queued once
+    /// the turn stops, then `abort`, whose answer comes once Pi is idle. Deliveries the
+    /// clear removed are recorded as not delivered.
     async fn interrupt(&self, key: &str, session: &SessionId) -> Result<(), InterruptError> {
-        let attached = self.attached.lock().unwrap();
-        if !attached
-            .get(key)
-            .is_some_and(|current| &current.session == session && current.state != HostState::Ended)
-        {
-            return Err(InterruptError::SessionGone);
+        let (reference, rpc) = self
+            .bound(key, session)
+            .ok_or(InterruptError::SessionGone)?;
+        let rpc = rpc.ok_or(InterruptError::TransportUnavailable)?;
+        if let Err(error) = rpc.stop_turn().await {
+            tracing::warn!(target: "pi_head", session = %reference, %error, "Pi's turn could not be stopped");
+            return Err(InterruptError::TransportUnavailable);
         }
-        self.enqueue(
-            &attached.get(key).unwrap().reference,
-            Push::Interrupt {
-                id: format!("pi-interrupt:{}", uuid::Uuid::new_v4()),
-            },
-        )
-        .map_err(|_| InterruptError::TransportUnavailable)
+        self.record_cleared(key, &rpc);
+        Ok(())
+    }
+
+    async fn refused_delivery(
+        &self,
+        key: &str,
+        session: &SessionId,
+        message: &str,
+        _since_ms: u64,
+    ) -> Option<Value> {
+        let attached = self.attached.lock().unwrap();
+        attached
+            .get(key)
+            .filter(|current| &current.session == session)?
+            .refused
+            .get(message)
+            .cloned()
+    }
+
+    /// Pi can select `model` for a session in `directory` when the Pi of a head attached
+    /// there lists it among its available models; while that Pi is starting again, its
+    /// last list answers, so a send isn't refused for the moments no Pi is attached. Each
+    /// head has its own models list, and this check names only a folder; should two
+    /// heads in one folder differ, a model only one of them has is refused at its run's
+    /// start instead, with Pi's error.
+    async fn model_route(&self, model: &OpenModel, directory: &str) -> Option<String> {
+        let pis: Vec<Arc<PiRpc>> = self
+            .attached
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|current| current.cwd == directory)
+            .filter_map(Attached::rpc)
+            .collect();
+        let named = |models: &[Value]| {
+            models
+                .iter()
+                .find(|found| found["provider"] == model.provider && found["id"] == model.id)
+                .map(|found| found["api"].as_str().unwrap_or("pi").to_owned())
+        };
+        if pis.is_empty() {
+            return self
+                .models
+                .lock()
+                .unwrap()
+                .get(directory)
+                .and_then(|models| named(models));
+        }
+        for rpc in pis {
+            let models = match rpc.available_models().await {
+                Ok(models) => models,
+                Err(error) => {
+                    tracing::warn!(target: "pi_head", %error, "Pi's available models could not be read");
+                    continue;
+                }
+            };
+            let route = named(&models);
+            self.models
+                .lock()
+                .unwrap()
+                .insert(directory.to_owned(), models);
+            if route.is_some() {
+                return route;
+            }
+        }
+        None
     }
 
     async fn message(
@@ -677,39 +1193,46 @@ impl Host for PiHeadHost {
             .get(key)
             .filter(|current| &current.session == session)
             .ok_or(ReadError::SessionGone)?;
-        Ok((current.state, current.usage.clone()))
+        Ok((current.state(), None))
     }
 
+    /// The attach's model's limits, as the extension reported them; another model's
+    /// as its Pi lists them.
     async fn model_limits(
         &self,
         key: &str,
         session: &SessionId,
         model: &OpenModel,
     ) -> Result<Option<(u64, Option<u64>)>, crate::Error> {
-        let attached = self.attached.lock().unwrap();
-        Ok(attached
-            .get(key)
-            .filter(|current| &current.session == session && &current.model.model == model)
-            .map(|current| {
-                (
+        let rpc = {
+            let attached = self.attached.lock().unwrap();
+            let Some(current) = attached
+                .get(key)
+                .filter(|current| &current.session == session)
+            else {
+                return Ok(None);
+            };
+            if &current.model.model == model {
+                return Ok(Some((
                     current.model.context_window,
                     current.model.max_output_tokens,
-                )
+                )));
+            }
+            current.rpc()
+        };
+        let Some(rpc) = rpc else {
+            return Ok(None);
+        };
+        let models = rpc.available_models().await?;
+        Ok(models
+            .iter()
+            .find(|found| found["provider"] == model.provider && found["id"] == model.id)
+            .and_then(|found| {
+                let window = found["contextWindow"]
+                    .as_u64()
+                    .filter(|window| *window > 0)?;
+                Some((window, found["maxTokens"].as_u64().filter(|cap| *cap > 0)))
             }))
-    }
-
-    async fn context_ceiling(
-        &self,
-        key: &str,
-        session: &SessionId,
-    ) -> Option<ContextCeilingDetail> {
-        let attached = self.attached.lock().unwrap();
-        let current = attached
-            .get(key)
-            .filter(|current| &current.session == session)?;
-        let size = current.context_tokens?;
-        (size >= current.model.context_window)
-            .then(|| ContextCeilingDetail::new(current.model.context_window, size, "over_window"))
     }
 
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {

@@ -24,14 +24,11 @@ pub const OPEN: &str = "/bridge/v4/shim/open";
 pub const PI_OPEN: &str = "/pi/open";
 
 /// Pi has its own entry point, but shares the existing post-open transport routes.
-/// A person-started Pi's extension claims a pushed delivery before giving it to Pi,
-/// and reports the entry Pi stored it as. Interrupts are claimed the same way.
+/// A Pi head's extension claims a pushed delivery before giving it to Pi, and reports
+/// the entry Pi stored it as. Whether Pi runs a turn, stopping one and the model a run
+/// uses go over Pi's RPC pipe, which the module holds (`pi_hosted::rpc`), not here.
 pub const PI_PUSH_CLAIM: &str = "/pi/push/claim";
 pub const PI_PUSH_LANDED: &str = "/pi/push/landed";
-/// Whether Pi's agent loop is running. Pi has no status API the module can read.
-pub const PI_STATE: &str = "/pi/state";
-/// The model the person picked in Pi, which becomes the session's model.
-pub const PI_MODEL: &str = "/pi/model";
 /// At a run's start, the tools and system text that run must use, with any plan change
 /// now due offered for install.
 pub const PI_SURFACE: &str = "/pi/surface";
@@ -73,8 +70,6 @@ pub fn pi_route(path: &str) -> bool {
             | "/bridge/v4/shim/hold"
             | PI_PUSH_CLAIM
             | PI_PUSH_LANDED
-            | PI_STATE
-            | PI_MODEL
             | PI_SURFACE
             | PI_SURFACE_CONFIRM
             | PI_SURFACE_DIVERGED

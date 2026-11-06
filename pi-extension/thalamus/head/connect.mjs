@@ -189,15 +189,10 @@ export function createHeadConnector({
     events: (payload) => route("events", payload),
     // A message the person typed, through the session's pre-user hooks.
     preUser: (payload, deadline) => route("pre_user", payload, deadline),
-    // Answers whether this claim or a withdrawal won a pushed delivery or interrupt.
+    // Answers whether this claim or a withdrawal won a pushed delivery.
     claim: (payload) => routePath("/pi/push/claim", payload),
     // Reports the entry Pi stored a claimed delivery as.
     landed: (payload) => routePath("/pi/push/landed", payload),
-    // Reports whether Pi's agent loop is running, so the module can end runs and
-    // offer queued deliveries once Pi settles.
-    state: (payload) => routePath("/pi/state", payload),
-    // The model the person picked in Pi, which becomes the session's model.
-    model: (payload) => routePath("/pi/model", payload),
     // At a run's start, the tools and system text that run must use, and whether an
     // installed change was read back.
     surface: (payload) => routePath("/pi/surface", payload),

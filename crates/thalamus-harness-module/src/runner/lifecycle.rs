@@ -71,6 +71,7 @@ impl Runner {
                 }
                 // Pi may have restarted on another model since the session froze one.
                 let record = self.record_pi_model(&reference, record, &request.model)?;
+                let record = self.seed_pi_selection(&reference, record, &request.model)?;
                 self.record_pi_journal(&reference, record, request)?
             }
             None => {
@@ -182,7 +183,7 @@ impl Runner {
                     compaction: spec.compaction,
                     lineage_generation: self.store.lineage_floor(),
                     host_model: Some(request.model.model.clone()),
-                    head_selection: Default::default(),
+                    head_selection: pi_selection(&request.model, self.now()),
                     render_tags: false,
                     awaiting_adopt: true,
                     ended_reason: None,
@@ -212,44 +213,34 @@ impl Runner {
             }
         };
         let native = thalamus_harness::contract::SessionId(request.session_id.clone());
-        host.attach(
-            &record.key,
-            &reference,
-            native.clone(),
-            request.model.clone(),
-        )
-        .map_err(|_| {
-            Refusal::new(
-                errors::FETCH_UNAVAILABLE,
-                "head attachment unavailable",
-                None,
-            )
-        })?;
-        if let Some(loop_state) = request.loop_state {
-            let state = match loop_state {
-                crate::pi_head::LoopState::Idle => crate::runner::host::HostState::Idle,
-                crate::pi_head::LoopState::Busy => crate::runner::host::HostState::Busy,
-            };
-            // The session was attached just above, so it is there to report on.
-            let _ = host.report_state(&record.key, &native, state, None, None);
-        }
+        host.attach(&record.key, &reference, native, request.model.clone())
+            .map_err(|_| {
+                Refusal::new(
+                    errors::FETCH_UNAVAILABLE,
+                    "head attachment unavailable",
+                    None,
+                )
+            })?;
         Ok((reference, super::session_change::surface(&record)))
     }
 
-    /// The person picked another model in Pi. Pi, not the runner, chooses the model a
-    /// head runs on, so the session takes it as its model: a send naming it is
-    /// accepted, one naming the old model is refused, and `session.head` names it.
-    pub(crate) async fn pi_model_selected(
+    /// A session attached before Pi took per-run models has no selection yet: the model
+    /// its Pi reports now becomes it. A selection already recorded stays, since a Pi
+    /// started again resumes the model of its last run, which may have been a send's
+    /// own choice.
+    fn seed_pi_selection(
         &self,
         reference: &str,
+        mut record: SessionRecord,
         model: &crate::pi_head::Model,
-    ) -> Result<(), Refusal> {
-        let _gate = self.send_gate(reference).await;
-        let record = self
-            .session(reference)?
-            .ok_or_else(|| Refusal::invalid("session_id"))?;
-        self.record_pi_model(reference, record, model)?;
-        Ok(())
+    ) -> Result<SessionRecord, Refusal> {
+        if record.head_selection.current.is_some() {
+            return Ok(record);
+        }
+        record.head_selection = pi_selection(model, self.now());
+        self.store
+            .write(reference, |tx| tx.put_session(&record, self.now()))?;
+        Ok(record)
     }
 
     fn record_pi_model(
@@ -807,6 +798,15 @@ impl Runner {
 
 /// Where Pi keeps an attached session's entries: the journal the extension reported, when
 /// it names an absolute file.
+/// A Pi head's selection (`head_selection`) seeded from the model its Pi reports at
+/// attach: a run whose send names no model runs under it, as a host switch would make
+/// it on OpenCode 2.
+fn pi_selection(model: &crate::pi_head::Model, now: u64) -> super::head_selection::HeadSelection {
+    let mut selection = super::head_selection::HeadSelection::default();
+    selection.host_switched(&model.model.provider, &model.model.id, None, now);
+    selection
+}
+
 fn pi_journal(
     request: &crate::pi_head::OpenRequest,
 ) -> Option<super::store::harness_content::ContentLocator> {

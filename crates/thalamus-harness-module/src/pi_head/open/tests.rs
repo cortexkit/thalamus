@@ -89,11 +89,18 @@ pub(crate) struct Fixture {
     provider: Arc<fakes::FakeProvider>,
     source: Arc<Source>,
     health: Arc<crate::health::Health>,
+    /// A stand-in for the RPC pipe of the Pi [`payload`]'s attach comes from.
+    pi: crate::pi_hosted::rpc::tests::FakePi,
 }
+/// The launch token [`payload`] names, and the session file it was given for.
+const TEST_LAUNCH: &str = "test-launch-token";
+const TEST_SESSION_FILE: &str = "/must-not-be-opened/pi.jsonl";
 pub(crate) fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let host = Arc::new(PiHeadHost::new(ledger.clone()).unwrap());
+    let pi = crate::pi_hosted::rpc::tests::FakePi::start();
+    let _attach = host.host_pi(TEST_LAUNCH, TEST_SESSION_FILE.into(), pi.rpc.clone());
     let provider = fakes::FakeProvider::with_modules(&["aft", "prefrontal-core"]);
     provider
         .texts
@@ -129,19 +136,62 @@ pub(crate) fn fixture() -> Fixture {
         provider,
         source,
         health,
+        pi,
     }
 }
 /// The runner behind `f`'s endpoint, for tests outside this module that send to a head.
 pub(crate) fn runner(f: &Fixture) -> Arc<Runner> {
     f.endpoint.runner.clone()
 }
+/// The Pi host behind `f`'s endpoint, which the hosted-heads supervisor drives.
+pub(crate) fn host(f: &Fixture) -> Arc<PiHeadHost> {
+    f.endpoint.host.clone()
+}
+/// Makes every plan fetch fail, so an attach is refused (`fetch_unavailable`).
+pub(crate) fn refuse_plans(f: &Fixture) {
+    f.provider.down.lock().unwrap().insert("aft".into());
+}
+/// Makes the plan `f`'s plan source answers at attach name senders, among them
+/// `stopper`, which may stop a turn.
+pub(crate) fn name_senders(f: &Fixture) {
+    f.source.senders.store(true, Ordering::SeqCst);
+}
+/// The module after a restart: a new Pi host, runner and endpoint on `f`'s store, as a
+/// new module process makes them. Nothing of the old ones' memory carries over.
+pub(crate) fn restarted(f: &Fixture) -> Arc<Endpoint> {
+    let ledger = f.endpoint.host.ledger();
+    let host = Arc::new(PiHeadHost::new(ledger.clone()).unwrap());
+    let runner = Runner::pi_heads_with(
+        f.store.clone(),
+        crate::high_water::test_handle(&f.store),
+        ledger,
+        host.clone(),
+        Some(Arc::new(fakes::ProviderHandle(f.provider.clone()))),
+    )
+    .unwrap();
+    Endpoint::new(
+        runner,
+        host,
+        f.source.clone(),
+        Arc::new(HealthLiveness(f.health.clone())),
+    )
+}
+/// The runner and Pi host behind `endpoint`.
+pub(crate) fn parts(endpoint: &Endpoint) -> (Arc<Runner>, Arc<PiHeadHost>) {
+    (endpoint.runner.clone(), endpoint.host.clone())
+}
 /// Whether a Pi has attached `session` to `f`'s endpoint.
 pub(crate) fn attached(f: &Fixture, session: &str) -> bool {
-    f.endpoint.sessions.lock().unwrap().contains_key(session)
+    attached_to(&f.endpoint, session)
+}
+/// Whether a Pi has attached `session` to `endpoint`.
+pub(crate) fn attached_to(endpoint: &Endpoint, session: &str) -> bool {
+    endpoint.sessions.lock().unwrap().contains_key(session)
 }
 fn payload(session: &str) -> Value {
     json!({"protocol_version":4,"request_id":uuid::Uuid::new_v4(),"session_id":session,
-        "session_file":"/must-not-be-opened/pi.jsonl","cwd":"/project","pi_version":"1.4.0",
+        "session_file":TEST_SESSION_FILE,"cwd":"/project","pi_version":"1.4.0",
+        "launch":TEST_LAUNCH,
         "model":{"provider":"test","id":"pi-model","context_window":1000,"max_output_tokens":200}})
 }
 async fn open(f: &Fixture, session: &str) -> Value {
@@ -152,6 +202,16 @@ async fn open(f: &Fixture, session: &str) -> Value {
     assert_eq!(status, StatusCode::OK);
     assert_ne!(reply["accepted"], false, "{reply}");
     reply
+}
+/// A launch token for a Pi started on `file`, tied to `f`'s stand-in pipe, for an
+/// attach that names a session file of its own.
+fn launch_for_file(f: &Fixture, file: &Path) -> String {
+    let token = format!("launch-{}", uuid::Uuid::new_v4());
+    let _attach = f
+        .endpoint
+        .host
+        .host_pi(&token, file.to_path_buf(), f.pi.rpc.clone());
+    token
 }
 fn reference(session: &str) -> String {
     cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
@@ -426,9 +486,20 @@ async fn watch_observes_host_pushes_in_the_shared_transport_row() {
         .session(&reference("pi-one"))
         .unwrap()
         .unwrap();
+    let delivery = thalamus_harness::ledger::DeliveryRequest {
+        delivery_id: thalamus_harness::contract::DeliveryId("watched".into()),
+        session: SessionId("pi-one".into()),
+        class: thalamus_harness::contract::DeliveryClass::Steer,
+        origin: thalamus_harness::contract::DeliveryOrigin::Person,
+        text: "watched".into(),
+        template: None,
+        caller: thalamus_harness::ledger::DeliveryCaller::Core,
+        hold_limit: None,
+        model: None,
+    };
     f.endpoint
         .host
-        .interrupt(&record.key, &SessionId("pi-one".into()))
+        .deliver(&record.key, delivery)
         .await
         .unwrap();
     let (_, reply) = tokio::time::timeout(std::time::Duration::from_secs(5), watch)
@@ -436,7 +507,96 @@ async fn watch_observes_host_pushes_in_the_shared_transport_row() {
         .unwrap()
         .unwrap();
     assert_eq!(reply["pushes"].as_array().unwrap().len(), 1);
-    assert_eq!(reply["pushes"][0]["kind"], "interrupt");
+    assert_eq!(reply["pushes"][0]["kind"], "deliver");
+}
+
+/// The attach reply says the module controls the Pi's turns over RPC, and the attach
+/// reads Pi's state through that Pi's pipe.
+#[tokio::test]
+async fn an_attach_names_rpc_control_and_reads_pis_state() {
+    let f = fixture();
+    let opened = open(&f, "pi-one").await;
+    assert_eq!(opened["run_control"], "rpc");
+    f.pi.until_busy(Some(false)).await;
+    assert_eq!(f.pi.kinds(), ["get_state"]);
+    let record = f
+        .endpoint
+        .runner
+        .session(&reference("pi-one"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        f.endpoint
+            .host
+            .state(&record.key, &SessionId("pi-one".into()))
+            .await
+            .unwrap()
+            .0,
+        HostState::Idle
+    );
+}
+
+/// Only a Pi the module started attaches: an attach naming no launch token, or one the
+/// module didn't give, or naming another session file than its Pi was started on, is
+/// refused, and the Pi's supervisor hears of each refusal of its Pi.
+#[tokio::test]
+async fn an_attach_from_a_pi_the_module_didnt_start_is_refused() {
+    let f = fixture();
+    let mut attach = f
+        .endpoint
+        .host
+        .host_pi("started", TEST_SESSION_FILE.into(), f.pi.rpc.clone());
+    let refused = |reply: &Value, reason: &str| {
+        assert_eq!(reply["accepted"], false, "{reply}");
+        assert_eq!(reply["reason"], reason, "{reply}");
+    };
+    let mut unnamed = payload("pi-one");
+    unnamed.as_object_mut().unwrap().remove("launch");
+    let (_, reply) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, unnamed)
+        .await;
+    refused(&reply, "pi_head_not_hosted");
+    assert_eq!(
+        *attach.borrow_and_update(),
+        AttachState::Refused("pi_head_not_hosted".into())
+    );
+    let mut unknown = payload("pi-one");
+    unknown["launch"] = json!("not-given");
+    let (_, reply) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, unknown)
+        .await;
+    refused(&reply, "pi_head_not_hosted");
+    let mut elsewhere = payload("pi-one");
+    elsewhere["launch"] = json!("started");
+    elsewhere["session_file"] = json!("/another/session.jsonl");
+    let (_, reply) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, elsewhere)
+        .await;
+    refused(&reply, "pi_head_session_mismatch");
+    // A plan refusal of a started Pi's attach reaches its supervisor too.
+    let _ = attach.borrow_and_update();
+    f.provider.down.lock().unwrap().insert("aft".into());
+    let mut started = payload("pi-one");
+    started["launch"] = json!("started");
+    let (_, reply) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, started)
+        .await;
+    refused(&reply, "fetch_unavailable");
+    assert_eq!(
+        *attach.borrow_and_update(),
+        AttachState::Refused("fetch_unavailable".into())
+    );
+    assert!(f.endpoint.sessions.lock().unwrap().is_empty());
+    assert!(f
+        .endpoint
+        .runner
+        .session(&reference("pi-one"))
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
@@ -477,11 +637,15 @@ use std::time::{Duration, Instant};
 
 /// A real Pi in head mode, with this repository's extension, attached to a fixture's
 /// endpoint and talking to a loopback stand-in for the model service
-/// (probes/pi/mock_provider.py). `PI_BIN` names the `pi` binary (1.3.0, 1.4.0 or 1.5.0).
+/// (probes/pi/mock_provider.py). The test holds Pi's RPC pipe as the hosted-heads
+/// supervisor does for a Pi it starts, and gives Pi a launch token the same way.
+/// `PI_BIN` names the `pi` binary (1.3.0, 1.4.0 or 1.5.0).
 struct RealPi {
-    child: std::process::Child,
+    child: tokio::process::Child,
     mock: std::process::Child,
-    stdin: std::process::ChildStdin,
+    /// Pi's RPC pipe, through which the module reads Pi's run state and stops turns.
+    rpc: Arc<crate::pi_hosted::rpc::PiRpc>,
+    /// Every record Pi writes, as the pipe reads it.
     rx: mpsc::Receiver<Value>,
     /// Pi's events read so far, in order.
     events: Vec<Value>,
@@ -496,8 +660,7 @@ struct RealPi {
 
 impl Drop for RealPi {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.child.start_kill();
         let _ = self.mock.kill();
         let _ = self.mock.wait();
     }
@@ -597,7 +760,12 @@ async fn start_real_pi_with(f: &Fixture, extra: &[std::ffi::OsString]) -> RealPi
         .to_string(),
     )
     .unwrap();
-    let mut child = Command::new(&pi)
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let mut child = tokio::process::Command::new(&pi)
         .args(["--mode", "rpc", "--session-dir"])
         .arg(root.path().join("sessions"))
         .args(extra)
@@ -626,31 +794,26 @@ async fn start_real_pi_with(f: &Fixture, extra: &[std::ffi::OsString]) -> RealPi
         .env("PI_TELEMETRY", "0")
         .env("PI_CODING_AGENT_DIR", &agent)
         .env("THALAMUS_HEAD_DISCOVERY_FILE", &discovery)
+        .env(crate::pi_hosted::LAUNCH_ENV, &token)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
     eprintln!("pi head test: pi spawned");
+    let rpc = crate::pi_hosted::rpc::PiRpc::spawn(
+        "real-pi",
+        child.stdout.take().unwrap(),
+        child.stdin.take().unwrap(),
+    );
     let (tx, rx) = mpsc::channel::<Value>();
-    let stdout = child.stdout.take().unwrap();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            if let Ok(value) = serde_json::from_str::<Value>(&line) {
-                if tx.send(value).is_err() {
-                    break;
-                }
-            }
-        }
-    });
+    rpc.tap(tx);
+    // Pi makes its session file itself here, so the launch names none in advance.
+    let _attach = f.endpoint.host.host_pi(&token, PathBuf::new(), rpc.clone());
     let mut events: Vec<Value> = Vec::new();
-    writeln!(stdin, "{}", json!({"id": "state", "type": "get_state"})).unwrap();
-    stdin.flush().unwrap();
-    eprintln!("pi head test: asked state");
-    let at = wait(&mut events, &rx, |e| e["id"] == "state", "get_state", 0);
-    let session = events[at]["data"]["sessionId"]
+    let state = rpc.get_state().await.expect("Pi answers get_state");
+    let session = state["sessionId"]
         .as_str()
         .expect("get_state names the session")
         .to_owned();
@@ -672,7 +835,7 @@ async fn start_real_pi_with(f: &Fixture, extra: &[std::ffi::OsString]) -> RealPi
     RealPi {
         child,
         mock,
-        stdin,
+        rpc,
         rx,
         events,
         port,
@@ -698,17 +861,17 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
     let mut pi = start_real_pi(&f).await;
     let port = pi.port;
     let session = pi.session.clone();
-    let RealPi {
-        stdin, rx, events, ..
-    } = &mut pi;
+    let rpc = pi.rpc.clone();
+    let RealPi { rx, events, .. } = &mut pi;
     let captures = || captures(port);
-    let mut send = |command: Value| {
-        writeln!(stdin, "{command}").unwrap();
-        stdin.flush().unwrap();
-    };
     eprintln!("pi head test: attached");
     let mark = events.len();
-    send(json!({"id": "tool-turn", "type": "prompt", "message": "TOOL_TURN"}));
+    rpc.call(
+        json!({"type": "prompt", "message": "TOOL_TURN"}),
+        crate::pi_hosted::rpc::COMMAND_DEADLINE,
+    )
+    .await
+    .unwrap();
     wait(
         events,
         rx,
@@ -854,11 +1017,9 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
         let runner = f.endpoint.runner.clone();
         let core = core.clone();
         async move {
-            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
-            match runner.dispatch(&core, &body).await {
-                Ok(reply) => serde_json::from_str::<Value>(&reply).unwrap(),
-                Err(refusal) => panic!("{method} refused: {refusal:?}"),
-            }
+            call_as(&runner, &core, method, params)
+                .await
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"))
         }
     };
     let plan: Value = serde_json::from_str(include_str!(
@@ -916,7 +1077,12 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
                     json!({"from_mid": mid, "limit": 1, "form": "display"}),
                 )
                 .await;
-                if row["messages"][0]["row"]["role"] == "user" {
+                // The turn handed to Pi directly above (DELIVERED_TURN) has no sender, and
+                // under load its start can still arrive on this new subscription: only
+                // core's prompt counts.
+                if row["messages"][0]["row"]["role"] == "user"
+                    && row["messages"][0]["row"]["text"] == "CORE_TURN SLOW_TURN"
+                {
                     plain_early.extend(frames.iter().cloned());
                     break 'found row;
                 }
@@ -1108,7 +1274,12 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
             e["type"] == "message_started" && e["mid"] == reply
         })
         .unwrap();
-        let first_text = position(frames, &|e| e["type"] == "text_delta").unwrap_or(reply_start);
+        // The reply's own words: the words of DELIVERED_TURN's reply, handed to Pi
+        // before these readers subscribed, can still arrive on them under load.
+        let first_text = position(frames, &|e| {
+            e["type"] == "text_delta" && (e["mid"] == reply || e["live_id"] == live_id.as_str())
+        })
+        .unwrap_or(reply_start);
         assert!(
             run_start < reply_start.min(first_text),
             "the run started after its reply streamed: {frames:?}"
@@ -1185,34 +1356,30 @@ async fn routing_is_relayed_for_the_attached_session_only_while_a_run_is_active(
     assert_ne!(status, StatusCode::OK);
 }
 
-/// Pi chooses a head's model, so a model the person picks there becomes the session's:
-/// the route records it, and a reattach after a restart on another model does too.
+/// A Pi started again resumes its session's last model, and the reattach records it as
+/// the session's model; the selection a send without a model runs under stays the model
+/// the first attach reported.
 #[tokio::test]
-async fn a_model_picked_in_pi_becomes_the_sessions_model() {
+async fn a_reattach_records_pis_model_and_keeps_the_selection() {
     let f = fixture();
-    let opened = open(&f, "pi-one").await;
-    let token = opened["session_token"].as_str().unwrap().to_owned();
-    let model_of = |f: &Fixture| {
+    open(&f, "pi-one").await;
+    let session = |f: &Fixture| {
         f.endpoint
             .runner
             .session(&reference("pi-one"))
             .unwrap()
             .unwrap()
-            .frozen["model"]
-            .clone()
     };
-    assert_eq!(model_of(&f), json!({"provider":"test","model":"pi-model"}));
-    let mut picked = payload("pi-one");
-    picked["model"] =
-        json!({"provider":"test","id":"other-model","context_window":2000,"max_output_tokens":300});
-    let (status, reply) = f.endpoint.exchange(&token, shim_v4::PI_MODEL, picked).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_ne!(reply["accepted"], false, "{reply}");
+    let selected = |f: &Fixture| {
+        let record = session(f);
+        let current = record.head_selection.current.as_ref().unwrap();
+        (current.provider.clone(), current.model.clone())
+    };
     assert_eq!(
-        model_of(&f),
-        json!({"provider":"test","model":"other-model"})
+        session(&f).frozen["model"],
+        json!({"provider":"test","model":"pi-model"})
     );
-    // Pi restarted on a third model: the reattach records it.
+    assert_eq!(selected(&f), ("test".to_owned(), "pi-model".to_owned()));
     let mut reopen = payload("pi-one");
     reopen["model"] =
         json!({"provider":"test","id":"third-model","context_window":3000,"max_output_tokens":400});
@@ -1222,9 +1389,10 @@ async fn a_model_picked_in_pi_becomes_the_sessions_model() {
         .await;
     assert_ne!(reply["accepted"], false, "{reply}");
     assert_eq!(
-        model_of(&f),
+        session(&f).frozen["model"],
         json!({"provider":"test","model":"third-model"})
     );
+    assert_eq!(selected(&f), ("test".to_owned(), "pi-model".to_owned()));
 }
 
 #[tokio::test]
@@ -1253,11 +1421,9 @@ async fn a_delivered_user_message_starts_once_its_landing_names_the_sender() {
         let runner = f.endpoint.runner.clone();
         let core = core.clone();
         async move {
-            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
-            match runner.dispatch(&core, &body).await {
-                Ok(reply) => serde_json::from_str::<Value>(&reply).unwrap(),
-                Err(refusal) => panic!("{method} refused: {refusal:?}"),
-            }
+            call_as(&runner, &core, method, params)
+                .await
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"))
         }
     };
     let plan: Value = serde_json::from_str(include_str!(
@@ -1427,6 +1593,9 @@ pub(crate) fn head_binding(session: &str, module: &str) -> crate::runner::Bindin
     }
 }
 
+/// Calls `method` as `binding`. A `transient` refusal (the session changed while the
+/// runner waited on its host) is asked again, as a caller does; every other answer is
+/// returned.
 pub(crate) async fn call_as(
     runner: &crate::runner::Runner,
     binding: &crate::runner::Binding,
@@ -1434,10 +1603,16 @@ pub(crate) async fn call_as(
     params: Value,
 ) -> Result<Value, crate::runner::Refusal> {
     let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
-    runner
-        .dispatch(binding, &body)
-        .await
-        .map(|reply| serde_json::from_str(&reply).unwrap())
+    let mut attempts = 0;
+    loop {
+        match runner.dispatch(binding, &body).await {
+            Err(refusal) if refusal.code == "transient" && attempts < 20 => {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            answer => return answer.map(|reply| serde_json::from_str(&reply).unwrap()),
+        }
+    }
 }
 
 /// The apps' Stop on a Pi head (runner contract `run_cancel_by_interrupt`): a sender
@@ -1465,15 +1640,14 @@ async fn a_plan_named_sender_stops_a_running_pi_turn() {
     .await
     .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
     let mark = pi.events.len();
-    let sent = call_as(
+    // The send's reply names its run once the extension has claimed its prompt.
+    let sent = went_out(
         &runner,
         &core,
-        "session.send",
-        json!({"send_id": "stop-send", "prompt": "STOP_ME STALL_TURN",
+        &json!({"send_id": "stop-send", "prompt": "STOP_ME STALL_TURN",
             "model": {"provider": "probe", "model": "probe"}}),
     )
-    .await
-    .unwrap_or_else(|refusal| panic!("session.send refused: {refusal:?}"));
+    .await;
     let run_id = sent["run_id"].clone();
     // Wait until the reply is streaming: the provider has the request and has sent its
     // first piece.
@@ -1793,12 +1967,9 @@ async fn real_pi_head_applies_a_plan_change_at_the_next_run() {
         let runner = f.endpoint.runner.clone();
         let core = core.clone();
         async move {
-            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
-            let reply = runner
-                .dispatch(&core, &body)
+            call_as(&runner, &core, method, params)
                 .await
-                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
-            serde_json::from_str::<Value>(&reply).unwrap()
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"))
         }
     };
     let plan = head_plan(false, false, false);
@@ -1899,15 +2070,15 @@ async fn real_pi_head_passes_typed_and_sent_prompts_through_pre_user() {
     let session = pi.session.clone();
     let hooks = |mc: &Mc| mc.calls_to("transform.hook");
 
-    // The person types a message into Pi.
+    // The person types a message into Pi, which reaches Pi as an RPC prompt.
     let mark = pi.events.len();
-    writeln!(
-        pi.stdin,
-        "{}",
-        json!({"id": "typed", "type": "prompt", "message": "TYPED_TURN"})
-    )
-    .unwrap();
-    pi.stdin.flush().unwrap();
+    pi.rpc
+        .call(
+            json!({"type": "prompt", "message": "TYPED_TURN"}),
+            crate::pi_hosted::rpc::COMMAND_DEADLINE,
+        )
+        .await
+        .unwrap();
     {
         let RealPi { rx, events, .. } = &mut pi;
         wait(
@@ -1977,12 +2148,9 @@ async fn real_pi_head_passes_typed_and_sent_prompts_through_pre_user() {
         let runner = f.endpoint.runner.clone();
         let core = core.clone();
         async move {
-            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
-            let reply = runner
-                .dispatch(&core, &body)
+            call_as(&runner, &core, method, params)
                 .await
-                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
-            serde_json::from_str::<Value>(&reply).unwrap()
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"))
         }
     };
     let plan = with_pre_user(head_plan(false, false, false));
@@ -2567,8 +2735,7 @@ async fn real_pi_head_sends_a_reminder_with_the_next_tool_result() {
     // reminder's carrier up among the tool part's stored ids, which on Pi are positions,
     // not call ids, and refused every reattach after a reminder had ridden.
     let original = session_file(pi.root.path());
-    let _ = pi.child.kill();
-    let _ = pi.child.wait();
+    let _ = pi.child.kill().await;
     let mut again = start_real_pi_with(&f, &["--session".into(), original.into()]).await;
     core_turn(&runner, &core, &mut again, "reattached", "REATTACHED_TURN").await;
 }
@@ -2906,6 +3073,7 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
         std::fs::write(&file, lines.join("\n") + "\n").unwrap();
         let mut open_payload = payload(&session);
         open_payload["session_file"] = json!(file);
+        open_payload["launch"] = json!(launch_for_file(&f, &file));
         open_payload["model"]["context_window"] = json!(1_000_000);
         open_payload["model"]["max_output_tokens"] = json!(32_000);
         let (_, opened) = f
@@ -2924,6 +3092,7 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
         drop(history);
         // Each step: Pi's extension hands over the turn's new entries, the module sends
         // the provider their notice, and serves the step.
+        let pi = &f.pi;
         let step = |at: u64, appended: Vec<Value>| {
             let endpoint = f.endpoint.clone();
             let runner = runner.clone();
@@ -2934,22 +3103,11 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
             async move {
                 let started = Instant::now();
                 let cpu = process_cpu_us();
-                // Pi reports its loop busy when a turn starts and idle when it settles, as
-                // its extension does; the idle report is what ends the person's run.
-                let state = |state: &'static str| {
-                    let endpoint = endpoint.clone();
-                    let token = token.clone();
-                    let session = session.clone();
-                    async move {
-                        let (_, reply) = endpoint
-                            .exchange(&token, shim_v4::PI_STATE, json!({"protocol_version": 4,
-                                "request_id": uuid::Uuid::new_v4(), "session_id": session, "state": state}))
-                            .await;
-                        assert!(reply.get("refused").is_none(), "{reply}");
-                    }
-                };
+                // Pi's loop is busy while a turn runs and idle once it settles, as Pi's
+                // RPC events say; settling is what ends the person's run.
                 if !appended.is_empty() {
-                    state("busy").await;
+                    pi.emit(json!({"type": "agent_start"}));
+                    pi.until_busy(Some(true)).await;
                 }
                 hand_over_entries(&endpoint, &token, &session, &lineage, &appended).await;
                 // The batch starts the provider's notice in the background, as it does in
@@ -2965,7 +3123,9 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
                     .await;
                 assert!(answer.get("refused").is_none(), "{answer}");
                 if !appended.is_empty() {
-                    state("idle").await;
+                    pi.emit(json!({"type": "agent_settled", "aborted": false}));
+                    pi.until_busy(Some(false)).await;
+                    runner.host_reported(&reference).await;
                 }
                 (process_cpu_us() - cpu, started.elapsed().as_micros() as u64)
             }
@@ -3162,6 +3322,7 @@ async fn an_entries_page_and_a_render_report_each_log_one_line() {
     std::fs::write(&file, lines.join("\n") + "\n").unwrap();
     let mut open_payload = payload(&session);
     open_payload["session_file"] = json!(file);
+    open_payload["launch"] = json!(launch_for_file(&f, &file));
     let (_, opened) = f
         .endpoint
         .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, open_payload)
@@ -3256,6 +3417,7 @@ async fn a_first_view_starts_its_window_where_the_whole_transcript_would() {
     std::fs::write(&file, lines.join("\n") + "\n").unwrap();
     let mut open_payload = payload(&session);
     open_payload["session_file"] = json!(file);
+    open_payload["launch"] = json!(launch_for_file(&f, &file));
     open_payload["model"]["context_window"] = json!(1_000_000);
     open_payload["model"]["max_output_tokens"] = json!(32_000);
     let (_, opened) = f
@@ -3426,6 +3588,7 @@ async fn pi_history_handover_memory() {
     std::fs::write(&file, lines.join("\n") + "\n").unwrap();
     let mut open_payload = payload(&session);
     open_payload["session_file"] = json!(file);
+    open_payload["launch"] = json!(launch_for_file(&f, &file));
     let (_, opened) = f
         .endpoint
         .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, open_payload)
@@ -3481,6 +3644,7 @@ async fn history_a_head_arrives_with_starts_no_run() {
     std::fs::write(&file, lines.join("\n") + "\n").unwrap();
     let mut open_payload = payload(&session);
     open_payload["session_file"] = json!(file);
+    open_payload["launch"] = json!(launch_for_file(&f, &file));
     let (_, opened) = f
         .endpoint
         .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, open_payload)
@@ -3517,17 +3681,13 @@ async fn history_a_head_arrives_with_starts_no_run() {
         .iter()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
     hand_over_entries(&f.endpoint, &token, &session, &lineage, &typed).await;
-    let (_, reply) = f
-        .endpoint
-        .exchange(
-            &token,
-            shim_v4::PI_STATE,
-            json!({"protocol_version": 4,
-            "request_id": uuid::Uuid::new_v4(), "session_id": session, "state": "idle"}),
-        )
-        .await;
-    assert!(reply.get("refused").is_none(), "{reply}");
+    // Pi settling, as its RPC events say, ends the typed turn's run.
+    f.pi.emit(json!({"type": "agent_settled", "aborted": false}));
+    f.pi.until_busy(Some(false)).await;
+    runner.host_reported(&reference).await;
     let typed_runs = runs(&f.store);
     assert_eq!(typed_runs.len(), 1, "{typed_runs:?}");
     assert_eq!(
@@ -3557,6 +3717,7 @@ async fn batches_before_setup_send_no_notice() {
     std::fs::write(&file, lines.join("\n") + "\n").unwrap();
     let mut open_payload = payload(&session);
     open_payload["session_file"] = json!(file);
+    open_payload["launch"] = json!(launch_for_file(&f, &file));
     open_payload["model"]["context_window"] = json!(1_000_000);
     open_payload["model"]["max_output_tokens"] = json!(32_000);
     let (_, opened) = f

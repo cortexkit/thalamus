@@ -5,8 +5,8 @@ import { createWindow, counted, registerWindow } from "./window.mjs";
 // handoff({id, request}) commits the module's atomic winner and returns "handed"
 // or "withdrawn" (possibly asynchronously); it is not a landing confirmation.
 // confirmPush({id, entry_id, step: {included_through_mid}}) publishes step landing
-// evidence; confirmInterrupt({id}) acknowledges an applied abort. Both may retry.
-export function createDeliveries({ pi, handoff, confirmPush, confirmInterrupt, onError = () => {} }) {
+// evidence, and may retry. Stopping Pi's turn is the module's, over Pi's RPC pipe.
+export function createDeliveries({ pi, handoff, confirmPush, onError = () => {} }) {
   const offers = new Map();
   const pending = [];
   const landed = [];
@@ -25,23 +25,10 @@ export function createDeliveries({ pi, handoff, confirmPush, confirmInterrupt, o
   async function pump() {
     if (closed || !ctx) return;
     for (const item of offers.values()) {
-      if (closed) return;
-      if (item.status !== "offered" || item.push.kind !== "interrupt") continue;
-      await ctx.abort();
-      item.status = "interrupted";
-    }
-    for (const item of offers.values()) {
-      if (closed) return;
-      if (item.status === "interrupted") {
-        await confirmInterrupt({ id: item.push.id });
-        item.status = "confirmed";
-      }
-    }
-    for (const item of offers.values()) {
       // sendUserMessage returns before async input hooks enqueue the message.
       // Keep at most one unwalked send so a later send's input hooks cannot overtake it.
       if (closed || idleStart || pending.length) break;
-      if (item.status !== "offered" || item.push.kind !== "deliver") continue;
+      if (item.status !== "offered") continue;
       const { id, request } = item.push;
       // Only the steer FIFO is used during a run. A queued next-turn send stays
       // withdrawable at the module until settled, then starts its own idle run.
@@ -90,6 +77,15 @@ export function createDeliveries({ pi, handoff, confirmPush, confirmInterrupt, o
     watch(state, context) {
       ctx = context;
       running ??= !ctx.isIdle();
+      // Deliveries a stop cleared from Pi's queue were handed and never stored: Pi won't
+      // store them, and the module records them as not delivered. Nothing waits on them.
+      for (const id of state.cleared ?? []) {
+        const index = pending.findIndex((item) => item.push.id === id);
+        if (index === -1) continue;
+        const [item] = pending.splice(index, 1);
+        item.status = "cleared";
+        if (idleStart === item) idleStart = undefined;
+      }
       const pushes = state.pushes ?? [];
       const ids = new Set(pushes.map((push) => push.id));
       for (const item of offers.values()) {
@@ -97,10 +93,12 @@ export function createDeliveries({ pi, handoff, confirmPush, confirmInterrupt, o
       }
       for (const push of pushes) {
         if (offers.has(push.id)) continue;
-        if (push.kind !== "interrupt" && push.kind !== "deliver") continue;
-        if (push.kind === "deliver" && (push.request?.delivery_id !== push.id ||
+        // Only deliveries are offered here. A stop an older module left in the row is
+        // not for this extension: the module stops Pi's turns itself.
+        if (push.kind !== "deliver") continue;
+        if (push.request?.delivery_id !== push.id ||
             !["steer", "queue"].includes(push.request.class) || typeof push.request.text !== "string" ||
-            (push.request.template !== undefined && (typeof push.request.template !== "string" || !push.request.template)))) {
+            (push.request.template !== undefined && (typeof push.request.template !== "string" || !push.request.template))) {
           throw new Error("invalid_delivery_push");
         }
         offers.set(push.id, { push, status: "offered" });
@@ -163,9 +161,9 @@ function countedLeaf(manager) {
 
 // Reuse the window's persisted-entry walk and shared queue, including replay and
 // backpressure. The callbacks translate landing evidence to the module protocol.
-export function createDeliveryWindow({ pi, handoff, confirmPush, confirmInterrupt, onError, ...options }) {
+export function createDeliveryWindow({ pi, handoff, confirmPush, onError, ...options }) {
   const window = createWindow(options);
-  const deliveries = createDeliveries({ pi, handoff, confirmPush, confirmInterrupt, onError });
+  const deliveries = createDeliveries({ pi, handoff, confirmPush, onError });
   const close = window.queue.close;
   window.queue.close = () => { deliveries.close(); close(); };
   return {
