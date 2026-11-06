@@ -1,17 +1,20 @@
 # thalamus-harness-module
 
-`ck-thalamus-harness`, the supervised harness module: it serves `llm-runner/v1`
-for sessions it runs in private OpenCode 1 hosts, records every delivery in the
-receipt ledger and serves `agent-data/v1`.
+`ck-thalamus-harness`, the binary that runs as the `thalamus-harness` module (OpenCode 2
+sessions on one shared server) and the `thalamus-pi` module (Pi heads). Each serves
+`llm-runner/v1` for its sessions, records every delivery in the receipt ledger and
+applies Magic Context through the compaction contract.
 
-- [Architecture](../../docs/architecture.md#the-harness-module): hosts, bridges
-  and the delivery flow.
-- [The harness module as an llm-runner](../../docs/harness-llm-runner.md): the
-  role surface and its `harness.host_start` extension.
-- [Module surface](../../docs/module-surface.md#3-ck-thalamus-harness): flags,
-  configuration, management operations and health.
+- [Architecture](../../docs/architecture.md): the modules, one turn's flow, compaction,
+  storage and lifecycle.
+- [Structure](../../docs/structure.md#crates): what each folder of this crate holds.
+- [The llm-runner surface](../../docs/harness-llm-runner.md): what each module declares
+  and how it behaves.
+- [Module surface](../../docs/module-surface.md): command line, configuration, data
+  folders, management operations and health.
 - [Delivery receipt contract](../../docs/delivery-receipt-contract.md).
-- [Agent data](../../docs/agent-data.md): moves through Engram's session door.
+- [Data model](../../docs/data-model.md): the store, its migration chains and restore
+  detection.
 
 ## Operator: placing a restored store
 
@@ -63,6 +66,7 @@ copy, the directory has no `store.db` but the undo folder holds the old one and 
 the restored file and taken the lease, it puts those files back, says so, and
 then installs. Do not start the module until it has.
 
-A restore brings back whatever the snapshot holds. Sessions deleted or expired
-after the backup was taken come back with it: nothing outside the store records
-their removal yet.
+A restore brings back whatever the snapshot holds, except removals: expired and
+deleted sessions are recorded in the removals journal (`removals/` beside `store.db`),
+which the command replays onto the restored copy before placing it and every start
+replays again, so they stay removed.
